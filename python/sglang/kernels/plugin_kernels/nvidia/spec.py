@@ -60,6 +60,9 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     SupportsStateSlotReset as SupportsStateSlotReset,
 )
 from sglang.kernels.plugin_kernels.megakernel.spec import (
+    VerifyLogitBiasView as VerifyLogitBiasView,
+)
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     VerifyLogitsView as VerifyLogitsView,
 )
 from sglang.kernels.plugin_kernels.megakernel.spec import (

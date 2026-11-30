@@ -13,10 +13,11 @@ register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
 
 class TestMLPSyncBatchMetadata(unittest.TestCase):
     def test_mixed_cohort_is_an_independent_immutable_snapshot(self):
-        rows = torch.zeros((3, 16), dtype=torch.int64)
+        rows = torch.zeros((3, 17), dtype=torch.int64)
         rows[:, 0] = torch.tensor([128, 4, 0])
         rows[:, 5] = torch.tensor([3, 2, 4])
-        rows[:, -3:] = torch.tensor([[8, 2, 4096], [4, 4, 8193], [0, 0, 0]])
+        rows[:, 13:16] = torch.tensor([[8, 2, 4096], [4, 4, 8193], [0, 0, 0]])
+        rows[:, 16] = torch.tensor([1, 0, 0])  # elastic EP departure votes
         snapshot = MLPSyncBatchMetadata.from_exchange(rows)
         rows.zero_()
 
