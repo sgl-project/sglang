@@ -16,8 +16,11 @@ def dcp_can_reuse_tp(
     tp_size: int,
     tp_group: GroupCoordinator,
     world_group: GroupCoordinator,
+    elastic_ep: bool,
 ) -> bool:
-    if dcp_size != tp_size:
+    # Elastic EP joiners initialize only part of the world, so the world vote below
+    # could hang; keep the separate DCP group there, as on other platforms.
+    if elastic_ep or dcp_size != tp_size:
         return False
     # An enabled TP QR must not serve DCP (see use_quick_allreduce=False on its group).
     # A disabled QR never dispatches.

@@ -2745,6 +2745,7 @@ def initialize_model_parallel(
                 tp_size=tensor_model_parallel_size,
                 tp_group=_TP,
                 world_group=get_world_group(),
+                elastic_ep=get_exec().moe.elastic_ep_backend is not None,
             )
         if dcp_reuses_tp:
             # Full-width DCP preserves TP rank order.

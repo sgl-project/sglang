@@ -37,6 +37,7 @@ not the per-rank group membership logic.
 from __future__ import annotations
 
 import sys
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -409,7 +410,11 @@ def test_parallel_group_construction_tp8_moe_ep4_cp2():
 
 
 def _init_tp8_dcp(
-    is_hip, dcp_size=8, tp_quick_allreduce=None, other_rank_qr_runs=False
+    is_hip,
+    dcp_size=8,
+    tp_quick_allreduce=None,
+    other_rank_qr_runs=False,
+    elastic_ep_backend=None,
 ):
     # tp_quick_allreduce: None (no QR communicator), "disabled" or "enabled".
     # other_rank_qr_runs: the flag another rank contributes to the world all-reduce.
@@ -427,21 +432,25 @@ def _init_tp8_dcp(
     mock_world = Mock(world_size=8, local_rank=0)
 
     def fake_world_all_reduce(tensor, op=None, group=None, async_op=False):
+        assert elastic_ep_backend is None, "no world vote under elastic EP"
         assert op == torch.distributed.ReduceOp.MAX
         assert group is mock_world.cpu_group
         tensor.fill_(max(int(tensor.item()), int(other_rank_qr_runs)))
 
     with (
-        patch.object(parallel_state, "_WORLD", None),
-        patch.object(parallel_state, "_TP", None),
-        patch.object(parallel_state, "_DCP", None),
-        patch.object(parallel_state, "_ATTN_CP", None),
-        patch.object(parallel_state, "_ATTN_TP", None),
-        patch.object(parallel_state, "_PP", None),
-        patch.object(parallel_state, "_MOE_EP", None),
-        patch.object(parallel_state, "_MOE_TP", None),
-        patch.object(parallel_state, "_MOE_DP", None),
-        patch.object(parallel_state, "_SHARED_EXPERTS_TP", None),
+        patch.multiple(
+            parallel_state,
+            _WORLD=None,
+            _TP=None,
+            _DCP=None,
+            _ATTN_CP=None,
+            _ATTN_TP=None,
+            _PP=None,
+            _MOE_EP=None,
+            _MOE_TP=None,
+            _MOE_DP=None,
+            _SHARED_EXPERTS_TP=None,
+        ),
         patch.object(parallel_state, "is_hip", return_value=is_hip),
         patch.object(parallel_state, "is_cuda", return_value=not is_hip),
         patch("torch.distributed.is_initialized", return_value=True),
@@ -459,6 +468,13 @@ def _init_tp8_dcp(
             side_effect=mock_init_model_parallel_group,
         ),
         patch.object(parallel_state, "get_world_group", return_value=mock_world),
+        patch.object(
+            parallel_state,
+            "get_exec",
+            return_value=SimpleNamespace(
+                moe=SimpleNamespace(elastic_ep_backend=elastic_ep_backend)
+            ),
+        ),
     ):
         publish_build_topology(tp_size=8, pp_size=1, dcp_size=dcp_size)
         parallel_state.initialize_model_parallel()
@@ -489,6 +505,14 @@ class TestDcpReusesTpGroup(CustomTestCase):
         self.assertIs(created["dcp"], dcp)
         self.assertIsNot(dcp, tp)
         self.assertEqual(dcp_destroys, 1)
+
+    def test_hip_full_width_dcp_keeps_separate_group_under_elastic_ep(self):
+        """Elastic EP joiners skip the world vote, so DCP keeps its own group (no hang)."""
+        created, tp, dcp, _, _ = _init_tp8_dcp(
+            is_hip=True, elastic_ep_backend="mooncake"
+        )
+        self.assertIs(created["dcp"], dcp)
+        self.assertIsNot(dcp, tp)
 
     def test_hip_full_width_dcp_keeps_separate_group_when_tp_quick_allreduce_runs(self):
         """An enabled TP QuickAllReduce keeps DCP on its own QR-free group."""
