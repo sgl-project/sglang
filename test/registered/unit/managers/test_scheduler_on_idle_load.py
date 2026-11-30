@@ -160,6 +160,7 @@ class TestAsyncShmIdleAccounting(CustomTestCase):
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         scheduler.dllm_manager = MagicMock()
         scheduler.last_batch = None
+        scheduler.decode_rows = {}
         scheduler.enable_overlap = False
         scheduler._pp_microbatches_drained = MagicMock(return_value=True)
         scheduler.waiting_queue = []
