@@ -5,15 +5,16 @@
 //!
 //! Two concurrent requests, because the worker answers two different
 //! questions on two different endpoints: `/model_info` reports the identity
-//! the worker currently serves under (a weight update moves it), while
-//! `/server_info` reports its launch configuration — kv-event publisher,
-//! disaggregation role, and whether the engine serves cleartext h2c. The
-//! result is dispatched by the manager: registry consumes
-//! `served_model_name` and `enable_http2`, the optional `KvEventIndex`
-//! consumes the resolved `EventConfig`.
+//! and PD role the worker currently serves under (a weight update or
+//! `/pd_role_switch` moves them), while `/server_info` reports its launch
+//! configuration — kv-event publisher, disaggregation role and bootstrap
+//! port, and whether the engine serves cleartext h2c. The result is
+//! dispatched by the manager: registry consumes `served_model_name` and
+//! `enable_http2`, the optional `KvEventIndex` consumes the resolved
+//! `EventConfig`.
 //!
-//! `served_model_name` is taken from `/model_info`, falling back to
-//! `/server_info` for workers that predate the field there.
+//! `served_model_name` and `disaggregation_mode` are taken from `/model_info`,
+//! falling back to `/server_info` for workers that predate the fields there.
 //!
 //! # Failure semantics
 //!
@@ -83,7 +84,7 @@ pub struct ServerInfo {
     pub prefill_before_bootstrap: Option<bool>,
 }
 
-/// PD classification derived from a worker's `/server_info` response.
+/// PD classification derived from a worker's introspection.
 ///
 /// `Some(_)` means the worker self-disclosed its role and we should trust
 /// it over the discovery backend's classification. `None` (the
@@ -165,12 +166,14 @@ impl WorkerIntrospector {
             })
             .unwrap_or_default();
 
-        // `/model_info` is the effective identity; `/server_info` is the launch
-        // record, kept as the fallback for workers that predate the field
-        // there. An empty string is the same as absent on either.
-        let non_empty = |name: String| Some(name).filter(|name| !name.is_empty());
-        let served_model_name = model_info
-            .and_then(|body| body.served_model_name)
+        // `/model_info` is the effective identity and role; `/server_info` is
+        // the launch record, kept as the fallback for workers that predate the
+        // fields there. An empty string is the same as absent on either.
+        let non_empty = |value: String| Some(value).filter(|value| !value.is_empty());
+        let (live_name, live_mode) = model_info
+            .map(|body| (body.served_model_name, body.disaggregation_mode))
+            .unwrap_or_default();
+        let served_model_name = live_name
             .and_then(non_empty)
             .or_else(|| parsed.served_model_name.and_then(non_empty));
         if served_model_name.is_none() {
@@ -190,8 +193,13 @@ impl WorkerIntrospector {
             .kv_events
             .map(|block| resolve_event_config(block, worker_url, is_bigram));
 
+        // The launch port stays valid after a switch: with `--enable-pd-role-switch`,
+        // every PD instance binds its bootstrap server at launch.
         let disaggregation_role = resolve_disaggregation_role(
-            parsed.disaggregation_mode.as_deref(),
+            live_mode
+                .and_then(non_empty)
+                .or(parsed.disaggregation_mode)
+                .as_deref(),
             parsed.disaggregation_bootstrap_port,
             worker_url,
         );
@@ -282,12 +290,12 @@ impl WorkerIntrospector {
     }
 }
 
-/// Map the two `disaggregation_*` fields from `/server_info` into a
-/// `DisaggregationRole`. Returns `None` when the worker hasn't told us
-/// enough to be useful — the caller treats that as "defer to the
-/// discovery backend's classification" instead of forcing Plain, which
-/// preserves backwards compatibility with SGLang versions that predate
-/// the field.
+/// Map the worker's resolved `disaggregation_mode` and its `/server_info`
+/// `disaggregation_bootstrap_port` into a `DisaggregationRole`. Returns
+/// `None` when the worker hasn't told us enough to be useful — the caller
+/// treats that as "defer to the discovery backend's classification" instead
+/// of forcing Plain, which preserves backwards compatibility with SGLang
+/// versions that predate the field.
 ///
 /// Resolution table:
 ///
@@ -312,9 +320,9 @@ fn resolve_disaggregation_role(
             None => {
                 warn!(
                     worker_url = %worker_url,
-                    "introspect: /server_info reports disaggregation_mode=\"prefill\" but \
-                     disaggregation_bootstrap_port is missing; deferring to the discovery \
-                     backend's classification"
+                    "introspect: worker reports disaggregation_mode=\"prefill\" but \
+                     /server_info has no disaggregation_bootstrap_port; deferring to the \
+                     discovery backend's classification"
                 );
                 None
             }
@@ -324,7 +332,7 @@ fn resolve_disaggregation_role(
             warn!(
                 worker_url = %worker_url,
                 disaggregation_mode = %other,
-                "introspect: /server_info has unknown disaggregation_mode value; \
+                "introspect: worker reports an unknown disaggregation_mode value; \
                  deferring to the discovery backend's classification"
             );
             None
@@ -376,13 +384,16 @@ pub(crate) fn resolve_event_config(
     }
 }
 
-/// Projection of `/model_info` used by the introspector: the identity the
-/// worker currently serves under. `#[serde(default)]` so an engine that
-/// predates the field still deserialises.
+/// Projection of `/model_info` used by the introspector: the identity and PD
+/// role the worker currently serves under. `#[serde(default)]` so an engine
+/// that predates either field still deserialises.
 #[derive(Debug, Default, Deserialize)]
 struct ModelInfoBody {
     #[serde(default)]
     served_model_name: Option<String>,
+    /// The live `disaggregation_mode`, which `/pd_role_switch` moves.
+    #[serde(default)]
+    disaggregation_mode: Option<String>,
 }
 
 /// Projection of `/server_info` used by the introspector. Every field is
@@ -405,14 +416,14 @@ struct ServerInfoBody {
     /// under EAGLE.
     #[serde(default)]
     uses_mamba_radix_cache: bool,
-    /// Carries the value of `ServerArgs.disaggregation_mode`
-    /// (`"null"` | `"prefill"` | `"decode"`). Absent on older SGLang
-    /// versions that predate the field.
+    /// Carries the launch value of `ServerArgs.disaggregation_mode`
+    /// (`"null"` | `"prefill"` | `"decode"`), the fallback for a worker whose
+    /// `/model_info` predates the field. Absent on older SGLang versions.
     #[serde(default)]
     disaggregation_mode: Option<String>,
-    /// `ServerArgs.disaggregation_bootstrap_port`. Meaningful only when
-    /// `disaggregation_mode == "prefill"`; the prefill server's
-    /// bootstrap server binds to exactly this port (no internal offset).
+    /// `ServerArgs.disaggregation_bootstrap_port`. Meaningful only when the
+    /// resolved role is prefill; the prefill server's bootstrap server binds
+    /// to exactly this port (no internal offset).
     #[serde(default)]
     disaggregation_bootstrap_port: Option<u16>,
     /// `ServerArgs.enable_http2`. `true` ⇒ the engine runs Granian and
@@ -834,6 +845,42 @@ mod tests {
         .await;
         let got = fast_introspector().fetch(&url).await;
         assert_eq!(got.disaggregation_role, Some(DisaggregationRole::Plain));
+    }
+
+    /// `/pd_role_switch` moves `/model_info.disaggregation_mode` while
+    /// `/server_info` keeps the launch role and port, so a switched worker must
+    /// resolve to its live role, using the launch bootstrap port when live as prefill.
+    #[tokio::test]
+    async fn fetch_prefers_the_live_pd_role_from_model_info() {
+        let prefill = Some(DisaggregationRole::Prefill {
+            bootstrap_port: 8998,
+        });
+        for (launch, live, want) in [
+            ("decode", Some("prefill"), prefill),
+            ("prefill", Some("decode"), Some(DisaggregationRole::Decode)),
+            // `/model_info` predates the field, or reports it empty.
+            ("prefill", None, prefill),
+            ("decode", Some(""), Some(DisaggregationRole::Decode)),
+        ] {
+            let mut model_info = json!({"served_model_name": "m"});
+            if let Some(live) = live {
+                model_info["disaggregation_mode"] = json!(live);
+            }
+            let (url, _shutdown) = spawn_fake_worker_with_model_info(
+                json!({
+                    "served_model_name": "m",
+                    "disaggregation_mode": launch,
+                    "disaggregation_bootstrap_port": 8998,
+                }),
+                Some(model_info),
+            )
+            .await;
+            assert_eq!(
+                fast_introspector().fetch(&url).await.disaggregation_role,
+                want,
+                "launch={launch} live={live:?}",
+            );
+        }
     }
 
     /// `enable_http2: true` is surfaced so the manager forwards over h2c.

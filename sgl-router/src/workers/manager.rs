@@ -535,11 +535,10 @@ async fn register_one(
     if let Some(name) = info.served_model_name {
         spec.model_ids = vec![ModelId(name)];
     }
-    // Trust `/server_info` over the discovery backend when the worker
-    // self-disclosed its PD role: the server's own ServerArgs is the
-    // authoritative source for `disaggregation_mode` and
-    // `disaggregation_bootstrap_port`. The backend's mode (from K8s
-    // labels, static-urls seed, etc.) was a best-guess seed; if the
+    // Trust the worker over the discovery backend when it self-disclosed
+    // its PD role: its live `disaggregation_mode` and its
+    // `disaggregation_bootstrap_port` are authoritative. The backend's mode
+    // (from K8s labels, static-urls seed, etc.) was a best-guess seed; if the
     // server says it's actually a prefill peer on port 8998, that wins.
     // `None` here means the worker didn't tell us — keep the backend's
     // classification (older SGLang without the field, partial response,
@@ -559,7 +558,7 @@ async fn register_one(
                 resolved_mode = ?new_mode,
                 backend_bootstrap_port = ?spec.bootstrap_port,
                 resolved_bootstrap_port = ?new_port,
-                "/server_info overrode discovery-backend classification",
+                "worker introspection overrode discovery-backend classification",
             );
             spec.mode = new_mode;
             spec.bootstrap_port = new_port;
