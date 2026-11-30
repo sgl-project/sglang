@@ -18,20 +18,23 @@ import pytest
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.scheduler_test_utils import release_only_retirer
+from sglang.test.scheduler_test_utils import (
+    idle_sampling_params_pool,
+    release_only_retirer,
+)
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.req_types import MultimodalDataItem
-    from sglang.srt.managers.schedule_batch import Req
 
 
 def _types():
     from sglang.srt.managers.mm_utils import release_inserted_mm_features
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
-    from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.multimodal.modality import Modality
 
     return (
@@ -55,7 +58,7 @@ def _image_item(offsets: list[tuple[int, int]], feature: object) -> MultimodalDa
 
 
 def _req(rid: str, input_len: int = 3) -> Req:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.sampling.sampling_params import SamplingParams
 
     return Req(rid, "", array("q", range(input_len)), SamplingParams())
@@ -112,6 +115,7 @@ def _abort_scheduler():
     scheduler.hisparse_coordinator = None
     scheduler.uocr_runtime = None
     scheduler.output_streamer = SimpleNamespace(stream_output=None)
+    scheduler.sampling_params_pool = idle_sampling_params_pool()
     scheduler.init_request_retirer()
     return scheduler, sent, retired, finished
 
@@ -184,7 +188,8 @@ def test_session_turn_with_evicted_released_history_aborts_503() -> None:
 def test_retraction_holds_prompt_kv_after_media_release() -> None:
     from unittest.mock import MagicMock
 
-    from sglang.srt.managers.schedule_batch import ReqKvInfo, release_req
+    from sglang.srt.managers.req import ReqKvInfo
+    from sglang.srt.managers.schedule_batch import release_req
     from sglang.srt.mem_cache.base_prefix_cache import (
         EvictParams,
         InsertParams,
