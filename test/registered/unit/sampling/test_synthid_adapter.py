@@ -335,9 +335,7 @@ class TestSynthIDEngine(CustomTestCase):
         engine = adapter.SynthIDEngine(watermark, allow_fused_sample=False)
         logits = torch.randn(3, 16)
         logits[1, 0] = float("nan")
-        verify = engine.bind_verify(
-            SynthIDRows.from_candidates([True], "cpu"), full_mask=True
-        )
+        verify = engine.bind_verify(_rows([True]), full_mask=True)
         # The NaN probe would raise first when a run enables it (rerun CI does).
         with (
             envs.SGLANG_SANITIZE_NAN_LOGITS.override(True),
