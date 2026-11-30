@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import heapq
 import math
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
+
+from sglang.srt.mem_cache import host_checkpoint_fence as _hostckpt_fence
 
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
@@ -284,17 +287,27 @@ class MambaComponent(TreeComponent):
             raise RuntimeError(
                 "Not enough host memory for a mamba host-only checkpoint"
             )
-        device_indices = slot.reshape(-1).to(dtype=torch.int64)
+        fence = insert_params.mamba_host_src_fence
+        # Fenced: the cast runs on the copy stream (inside _backup_mamba_slot).
+        device_indices = (
+            slot.reshape(-1)
+            if fence is not None
+            else slot.reshape(-1).to(dtype=torch.int64)
+        )
         try:
-            self._backup_mamba_slot(host_indices, device_indices)
+            self._backup_mamba_slot(host_indices, device_indices, fence=fence)
         except Exception:
             self.free_host_values([host_indices])
             raise
         insert_params.mamba_host_value = host_indices
         insert_params.mamba_host_src = None
+        insert_params.mamba_host_src_fence = None
 
     def _backup_mamba_slot(
-        self, host_indices: torch.Tensor, device_indices: torch.Tensor
+        self,
+        host_indices: torch.Tensor,
+        device_indices: torch.Tensor,
+        fence=None,
     ) -> None:
         from sglang.srt.managers.cache_controller import CacheOperation
 
@@ -304,26 +317,55 @@ class MambaComponent(TreeComponent):
                 "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT requires the hicache "
                 "transfer engine"
             )
-        transfer = PoolTransfer(
-            name=PoolName.MAMBA,
-            host_indices=host_indices,
-            device_indices=device_indices,
-        )
-        empty = host_indices.new_empty(0)
-        operation = CacheOperation(empty, empty, node_id=-1, pool_transfers=[transfer])
-        write_host, write_device, write_pools = controller._move_write_operation(
-            operation
-        )
-        completion = controller.l2_transfer_engine.submit_device_to_host(
-            controller._l2_transfers(write_host, write_device, write_pools)
-        )
+        engine = controller.l2_transfer_engine
+        t0 = time.perf_counter() if _hostckpt_fence.STATS_ENABLED else 0.0
+
+        def submit(device_indices, start_event=None):
+            transfer = PoolTransfer(
+                name=PoolName.MAMBA,
+                host_indices=host_indices,
+                device_indices=device_indices,
+            )
+            empty = host_indices.new_empty(0)
+            operation = CacheOperation(
+                empty, empty, node_id=-1, pool_transfers=[transfer]
+            )
+            write_host, write_device, write_pools = controller._move_write_operation(
+                operation
+            )
+            transfers = controller._l2_transfers(write_host, write_device, write_pools)
+            if fence is not None:
+                # Recorded after the index moves, on the copy stream.
+                start_event = torch.cuda.Event()
+                start_event.record()
+            return engine.submit_device_to_host(transfers, start_event=start_event)
+
+        if fence is not None:
+            # Producer fence: the forward that wrote this state has
+            # completed (its result is being processed). Order the copy and its
+            # index moves behind the schedule-stream work queued before the WAR
+            # barrier, not behind the in-flight next forward.
+            stream = engine.device_to_host_stream
+            stream.wait_event(fence)
+            with torch.cuda.stream(stream):
+                completion = submit(device_indices.to(dtype=torch.int64))
+        else:
+            completion = submit(device_indices)
         # The transfer engine owns the layout lease. Finish before the host
         # index is stored or the source slot is freed.
         completion.finish_event.synchronize()
+        if _hostckpt_fence.STATS_ENABLED:
+            _hostckpt_fence.note_ckpt((time.perf_counter() - t0) * 1e3, fence is not None)
 
     def _stash_host_checkpoint_source(
-        self, insert_params: InsertParams, slot: torch.Tensor
+        self, insert_params: InsertParams, slot: torch.Tensor, fence=None
     ) -> None:
+        insert_params.mamba_host_src_fence = fence
+        if fence is not None:
+            # The fenced copy casts on its own stream; a cast here would queue
+            # behind the WAR barrier.
+            insert_params.mamba_host_src = slot.reshape(-1)
+            return
         insert_params.mamba_host_src = slot.reshape(-1).to(dtype=torch.int64)
 
     def materialize_host_only_checkpoint(
@@ -1001,6 +1043,18 @@ class MambaComponent(TreeComponent):
         if is_finished:
             if cache_len is None:
                 cache_len = 0
+            # Producer fence for the host-only copy (None: stock order).
+            # A fenced source is a view: a clone would queue behind the WAR
+            # barrier; the copy finishes before the request is released.
+            # Only the extra-buffer tracked slot: a request that finished by a stop
+            # token can still sit in the in-flight decode, which writes its working
+            # slot but tracks into the other ping-pong slot.
+            fence = (
+                _hostckpt_fence.active_pre_war_event(self.cache)
+                if self._mamba_host_only_checkpoint()
+                and self.cache.enable_mamba_extra_buffer
+                else None
+            )
             if self.cache.enable_mamba_extra_buffer:
                 checkpoint = self._select_finished_checkpoint(req, token_ids_len)
                 if checkpoint is None:
@@ -1008,13 +1062,13 @@ class MambaComponent(TreeComponent):
                 cache_len, keep_idx = checkpoint
                 if not self._mamba_host_only_checkpoint():
                     insert_params.mamba_keep_idx = keep_idx
-                active_value = (
-                    req.kv.mamba_ping_pong_track_buffer[keep_idx].unsqueeze(-1).clone()
-                )
+                active_value = req.kv.mamba_ping_pong_track_buffer[keep_idx].unsqueeze(-1)
             else:
-                active_value = req.kv.mamba_pool_idx.unsqueeze(-1).clone()
+                active_value = req.kv.mamba_pool_idx.unsqueeze(-1)
+            if fence is None:
+                active_value = active_value.clone()
             if self._mamba_host_only_checkpoint():
-                self._stash_host_checkpoint_source(insert_params, active_value)
+                self._stash_host_checkpoint_source(insert_params, active_value, fence)
                 return cache_len
             if self.quantizes_checkpoints:
                 insert_params.mamba_value = self._commit_int8_checkpoint(active_value)
@@ -1035,9 +1089,28 @@ class MambaComponent(TreeComponent):
                     src_slot = req.kv.mamba_ping_pong_track_buffer[keep_idx]
                 else:
                     src_slot = req.kv.mamba_pool_idx
-                if int(src_slot.reshape(-1)[0].item()) < 0:
+                # Producer fence, only at a PD prefill worker's publish point
+                # (prompt fully computed): its forward has completed and the request
+                # never decodes here, so no in-flight forward touches its slots.
+                fence = (
+                    _hostckpt_fence.active_pre_war_event(self.cache)
+                    if get_disagg().disaggregation_mode == "prefill"
+                    and token_ids_len >= len(req.origin_input_ids)
+                    else None
+                )
+                if fence is not None:
+                    # Read the slot id on the copy stream, not behind the barrier.
+                    stream = (
+                        self.cache.cache_controller.l2_transfer_engine.device_to_host_stream
+                    )
+                    stream.wait_event(fence)
+                    with torch.cuda.stream(stream):
+                        slot_id = int(src_slot.reshape(-1)[0].item())
+                else:
+                    slot_id = int(src_slot.reshape(-1)[0].item())
+                if slot_id < 0:
                     return 0
-                self._stash_host_checkpoint_source(insert_params, src_slot)
+                self._stash_host_checkpoint_source(insert_params, src_slot, fence)
                 return cache_len
             # Donate the mamba index to the radix cache instead of copying.
             if self.quantizes_checkpoints:
