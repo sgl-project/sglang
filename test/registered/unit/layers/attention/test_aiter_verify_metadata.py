@@ -11,6 +11,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention import aiter_backend
 from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.layers.dcp import planner as dcp_planner
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -142,22 +143,15 @@ class TestAiterDcpVerifyGraphReplay(CustomTestCase):
         )
 
 
-class _MHAPool:
-    start_layer = 0
-    layer_num = 1
-    requires_physical_write_loc = False
-
-    def __init__(self, kv_cache_layout):
-        self.kv_cache_layout = kv_cache_layout
-        self.layer_router = PlainPoolRouter(self, "full")
-
-    def get_v_head_dim(self):
-        return 128
-
-
 def _init_mha_backend(kv_cache_layout, *, physical_write_loc=False, runner_ids=None):
-    pool = _MHAPool(kv_cache_layout)
-    pool.requires_physical_write_loc = physical_write_loc
+    pool = SimpleNamespace(
+        start_layer=0,
+        layer_num=1,
+        requires_physical_write_loc=physical_write_loc,
+        kv_cache_layout=kv_cache_layout,
+        get_v_head_dim=lambda: 128,
+    )
+    pool.layer_router = PlainPoolRouter(pool, "full")
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(),
         dtype=torch.bfloat16,
@@ -187,7 +181,7 @@ def _init_mha_backend(kv_cache_layout, *, physical_write_loc=False, runner_ids=N
         return aiter_backend.AiterAttnBackend(model_runner, skip_prefill=True)
 
 
-class TestAiterUnifiedMemoryOptIn(CustomTestCase):
+class TestAiterUnifiedMemory(CustomTestCase):
     def test_static_pool_is_unaffected_by_arena_opt_in(self):
         for enabled in (False, True):
             with (
@@ -209,40 +203,30 @@ class TestAiterUnifiedMemoryOptIn(CustomTestCase):
             _init_mha_backend("nhd", physical_write_loc=True)
 
     def test_fused_draft_is_rejected_even_with_arena_opt_in(self):
-        runner_ids = SimpleNamespace(
-            is_fused_draft=True,
-            needs_read_translate=True,
-            reads_are_translated=True,
-        )
+        runner_ids = SimpleNamespace(is_fused_draft=True, reads_are_translated=True)
         with (
             envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override("1"),
             self.assertRaisesRegex(ValueError, "fused-draft caches are not supported"),
         ):
             _init_mha_backend("nhd", physical_write_loc=True, runner_ids=runner_ids)
 
-
-class TestAiterArenaPageTables(CustomTestCase):
     def test_prefill_preserves_full_and_window_physical_page_ids(self):
-        from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-        from sglang.srt.mem_cache.kv.alloc.runner_ids import ReadTable
-
         plan = object()
-        full = torch.tensor([[91, 73, 85], [37, 45, 0]], dtype=torch.int32)
-        window = torch.tensor([[0, 11, 19], [13, 27, 0]], dtype=torch.int32)
+        tables = {
+            IdSpaceKind.FULL: torch.tensor(
+                [[91, 73, 85], [37, 45, 0]], dtype=torch.int32
+            ),
+            IdSpaceKind.SLIDING_WINDOW: torch.tensor(
+                [[0, 11, 19], [13, 27, 0]], dtype=torch.int32
+            ),
+        }
         calls = []
 
         def read_table(actual_plan, *, kind=IdSpaceKind.FULL, rows):
             self.assertIs(actual_plan, plan)
             self.assertEqual(rows, 2)
             calls.append(kind)
-            ids = full if kind == IdSpaceKind.FULL else window
-            return ReadTable(
-                ids=ids,
-                row_ids=torch.arange(2),
-                row_stride=ids.stride(0),
-                entry_page_size=16,
-                is_translated=True,
-            )
+            return SimpleNamespace(ids=tables[kind])
 
         backend = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
         backend.use_unified_memory = True
@@ -250,16 +234,10 @@ class TestAiterArenaPageTables(CustomTestCase):
         backend.page_size = 16
         backend.runner_ids = SimpleNamespace(read_table=read_table)
         actual_full, actual_window = backend._build_extend_unified_page_table(
-            2,
-            torch.tensor([33, 17]),
-            torch.tensor([5, 2]),
-            33,
-            plan=plan,
+            2, torch.tensor([33, 17]), torch.tensor([5, 2]), 33, plan=plan
         )
-        # These are page IDs in batch order already, including a retired window
-        # page. Sampling every 16th entry or dividing the IDs again is incorrect.
-        self.assertIs(actual_full, full)
-        self.assertIs(actual_window, window)
+        self.assertIs(actual_full, tables[IdSpaceKind.FULL])
+        self.assertIs(actual_window, tables[IdSpaceKind.SLIDING_WINDOW])
         self.assertEqual(calls, [IdSpaceKind.FULL, IdSpaceKind.SLIDING_WINDOW])
 
 
