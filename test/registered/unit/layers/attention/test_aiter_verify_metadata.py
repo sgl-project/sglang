@@ -163,16 +163,7 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
     """With SGLANG_AITER_MLA_PERSIST=0 the module modes are off,
     so the opt-in's verify metadata must be planned with the modes its launch passes."""
 
-    def _planned_modes(self, use_mla_auto_kv_splits):
-        sized, planned = [], []
-
-        def metadata_info(*_args, **kwargs):
-            sized.append((kwargs["fast_mode"], kwargs["intra_batch_mode"]))
-            return ((1, torch.int32),) * 6
-
-        def metadata(*_args, **kwargs):
-            planned.append((kwargs["fast_mode"], kwargs["intra_batch_mode"]))
-
+    def _opt_in_backend(self, use_mla_auto_kv_splits):
         backend = _dcp_verify_backend(asm_cprr=False)
         # Run SGLang's own planners; only the aiter calls under them are stubbed.
         del backend.make_mla_decode_meta_data_buffer, backend.make_mla_meta_data
@@ -183,6 +174,19 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
         backend.mla_kernel_num_head_padded = 16
         backend.kv_cache_dtype = fp8_dtype
         backend.attn_dp_enabled = False
+        return backend
+
+    def _planned_modes(self, use_mla_auto_kv_splits, *, eager):
+        sized, planned = [], []
+
+        def metadata_info(*_args, **kwargs):
+            sized.append((kwargs["fast_mode"], kwargs["intra_batch_mode"]))
+            return ((1, torch.int32),) * 6
+
+        def metadata(*_args, **kwargs):
+            planned.append((kwargs["fast_mode"], kwargs["intra_batch_mode"]))
+
+        backend = self._opt_in_backend(use_mla_auto_kv_splits)
         with (
             patch.object(
                 aiter_backend, "create_flashinfer_kv_indices_triton", _NoopKernel()
@@ -191,34 +195,59 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
                 aiter_backend, "get_mla_metadata_info_v1", metadata_info, create=True
             ),
             patch.object(aiter_backend, "get_mla_metadata_v1", metadata, create=True),
+            patch.object(
+                aiter_backend, "reset_verify_attn_plan_cache", lambda: None, create=True
+            ),
             patch.object(torch, "empty", _host_empty),
             patch.object(aiter_backend, "_use_mla_ps_kernel", False),
             patch.object(aiter_backend, "fast_mode", False),
             patch.object(aiter_backend, "intra_batch_mode", False),
         ):
-            backend.init_cuda_graph_state(
-                max_bs=_BATCH_SIZE, max_num_tokens=_BATCH_SIZE * _DRAFT_TOKENS
-            )
-            backend._apply_cuda_graph_metadata(
-                bs=_BATCH_SIZE,
-                req_pool_indices=torch.arange(_BATCH_SIZE, dtype=torch.int32),
-                seq_lens=_DCP_SEQ_LENS.clone(),
-                seq_lens_sum=int(_DCP_SEQ_LENS.sum()),
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                spec_info=None,
-                seq_lens_cpu=None,
-                verify_tokens_per_req=_DRAFT_TOKENS,
-            )
+            if eager:
+                backend.kv_last_page_len = torch.ones(_BATCH_SIZE, dtype=torch.int32)
+                backend._kv_indices_scratch = None
+                backend.init_forward_metadata(
+                    SimpleNamespace(
+                        forward_mode=ForwardMode.TARGET_VERIFY,
+                        batch_size=_BATCH_SIZE,
+                        spec_info=SimpleNamespace(draft_token_num=_DRAFT_TOKENS),
+                        seq_lens=_DCP_SEQ_LENS.clone(),
+                        seq_lens_sum=int(_DCP_SEQ_LENS.sum()),
+                        seq_lens_cpu=_DCP_SEQ_LENS,
+                        req_pool_indices=torch.arange(_BATCH_SIZE, dtype=torch.int32),
+                        out_cache_loc=None,
+                    )
+                )
+            else:
+                backend.init_cuda_graph_state(
+                    max_bs=_BATCH_SIZE, max_num_tokens=_BATCH_SIZE * _DRAFT_TOKENS
+                )
+                backend._apply_cuda_graph_metadata(
+                    bs=_BATCH_SIZE,
+                    req_pool_indices=torch.arange(_BATCH_SIZE, dtype=torch.int32),
+                    seq_lens=_DCP_SEQ_LENS.clone(),
+                    seq_lens_sum=int(_DCP_SEQ_LENS.sum()),
+                    forward_mode=ForwardMode.TARGET_VERIFY,
+                    spec_info=None,
+                    seq_lens_cpu=None,
+                    verify_tokens_per_req=_DRAFT_TOKENS,
+                )
         return sized, planned, backend._mla_decode_metadata_modes()
 
     def test_verify_metadata_is_planned_with_the_launch_modes(self):
-        for auto_kv_splits, modes in ((False, (False, True)), (True, (True, False))):
-            with self.subTest(use_mla_auto_kv_splits=auto_kv_splits):
-                sized, planned, launch_modes = self._planned_modes(auto_kv_splits)
-                self.assertEqual(launch_modes, modes)
-                # aiter sizes the graph buffers and plans the replay with the launch modes.
-                self.assertEqual(sized, [modes])
-                self.assertEqual(planned, [modes])
+        """Eager verify and CUDA-graph verify both size and plan aiter's work schedule with the launch modes."""
+        for eager in (False, True):
+            for auto_kv_splits, modes in (
+                (False, (False, True)),
+                (True, (True, False)),
+            ):
+                with self.subTest(eager=eager, use_mla_auto_kv_splits=auto_kv_splits):
+                    sized, planned, launch_modes = self._planned_modes(
+                        auto_kv_splits, eager=eager
+                    )
+                    self.assertEqual(launch_modes, modes)
+                    self.assertEqual(sized, [modes])
+                    self.assertEqual(planned, [modes])
 
     def test_graph_verify_rejects_a_window_other_than_the_selected_one(self):
         """CUDA-graph verify plans with the selected window, so a batch with another window must raise,
@@ -579,12 +608,19 @@ class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
     The default route launches with the module intra_batch_mode and the caller's split count."""
 
     def _launch(
-        self, *, verify, auto_kv_splits, fp8_q_asm=True, launch_has_fast_mode=True
+        self,
+        *,
+        verify,
+        auto_kv_splits,
+        fp8_q_asm=True,
+        launch_has_fast_mode=True,
+        draft_extend_run_graph=None,
     ):
         from sglang.srt.layers.attention import aiter_backend
         from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
 
-        qlen = 8 if verify else 1
+        draft_extend = draft_extend_run_graph is not None
+        qlen = 4 if draft_extend else 8 if verify else 1
         be = AiterAttnBackend.__new__(AiterAttnBackend)
         be.use_mla = True
         be.num_head = 12
@@ -602,13 +638,19 @@ class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
         be.mla_verify_backend = "asm"
         be.k_scale = be.v_scale = torch.tensor([1.0])
         layer_kv = mock.Mock()
-        layer_kv.key.return_value = torch.zeros(8, 1, 576, dtype=fp8_dtype)
+        kv = torch.zeros(8, 1, 576, dtype=fp8_dtype)
+        # Row 0 holds a nonzero sentinel, as CUDA-graph padding tokens can leave there.
+        kv[0] = 1.0
+        layer_kv.key.return_value = kv
         layer_kv.value.return_value = torch.zeros(8, 1, 512, dtype=fp8_dtype)
         be.token_to_kv_pool = mock.Mock()
         be.token_to_kv_pool.layer_router.read.return_value = layer_kv
         # make_mla_meta_data takes -1 as the auto split cap.
         be.forward_metadata = mock.Mock(
-            max_q_len=qlen, num_kv_splits=-1 if auto_kv_splits else 32
+            max_q_len=qlen,
+            num_kv_splits=-1 if auto_kv_splits else 32,
+            qo_indptr=torch.tensor([0, qlen], dtype=torch.int32),
+            run_graph=draft_extend_run_graph,
         )
         q = torch.zeros(qlen, 12, 576, dtype=torch.bfloat16)
         # The opt-in runs under PERSIST=0 (module modes off);
@@ -636,11 +678,19 @@ class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
                 aiter_backend, "scaled_fp8_quant", side_effect=_static_fp8_quant
             ),
             mock.patch.object(aiter_backend, "mla_decode_fwd", create=True) as kernel,
+            # Eager draft extend pads its rows first; one request of qlen rows needs none.
+            mock.patch.object(
+                aiter_backend,
+                "pad_sequence_with_mask",
+                lambda q, *_args: (1, q, None),
+            ),
         ):
-            if verify:
+            if verify or draft_extend:
                 forward_batch = mock.Mock(attn_attend_prefix_cache=False)
-                forward_batch.forward_mode.is_target_verify.return_value = True
-                forward_batch.forward_mode.is_draft_extend_v2.return_value = False
+                forward_batch.forward_mode.is_target_verify.return_value = verify
+                forward_batch.forward_mode.is_draft_extend_v2.return_value = (
+                    draft_extend
+                )
                 be.forward_extend(
                     q,
                     torch.zeros(qlen, 1, 576, dtype=torch.bfloat16),
@@ -652,7 +702,7 @@ class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
             else:
                 be._forward_mla_decode(q, _layer(), mock.Mock(), k_descale=1.0)
         # What aiter's kernel receives, past SGLang's head-pad wrapper.
-        return kernel.call_args, be
+        return kernel.call_args, be, bool(kv[0].float().any())
 
     def test_opt_in_launches_with_the_planned_schedule(self):
         """Under PERSIST=0 the module modes are off, but the opt-in plans with the PERSIST=1 schedule.
@@ -665,7 +715,7 @@ class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
                 (True, (True, False)),
             ):
                 with self.subTest(verify=verify, auto_kv_splits=auto_kv_splits):
-                    call, be = self._launch(
+                    call, be, _ = self._launch(
                         verify=verify, auto_kv_splits=auto_kv_splits
                     )
                     kwargs = call.kwargs
@@ -682,7 +732,7 @@ class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
                 with self.subTest(
                     control="opt-in off", verify=verify, auto_kv_splits=auto_kv_splits
                 ):
-                    call, _ = self._launch(
+                    call, _, _ = self._launch(
                         verify=verify, auto_kv_splits=auto_kv_splits, fp8_q_asm=False
                     )
                     kwargs = call.kwargs
@@ -690,9 +740,23 @@ class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
                     self.assertEqual(kwargs["intra_batch_mode"], not auto_kv_splits)
                     self.assertEqual(kwargs["num_kv_splits"], num_kv_splits)
 
+    def test_draft_extend_keeps_its_query_and_kv_row_0(self):
+        """Draft extend on an opt-in instance under PERSIST=0 must reach aiter as on main:
+        its bf16 query and incoming scale, and KV row 0 untouched, from both draft-extend call sites."""
+        for run_graph in (True, False):
+            with self.subTest(run_graph=run_graph):
+                call, be, row0_kept = self._launch(
+                    verify=False,
+                    auto_kv_splits=False,
+                    draft_extend_run_graph=run_graph,
+                )
+                self.assertEqual(call.args[0].dtype, torch.bfloat16)
+                self.assertIsNot(call.kwargs["q_scale"], be.q_scale)
+                self.assertTrue(row0_kept)
+
     def test_opt_in_skips_fast_mode_on_an_older_aiter(self):
         """An aiter whose mla_decode_fwd has no fast_mode must not get one."""
-        call, _ = self._launch(
+        call, _, _ = self._launch(
             verify=True, auto_kv_splits=False, launch_has_fast_mode=False
         )
         self.assertNotIn("fast_mode", call.kwargs)
@@ -702,7 +766,7 @@ class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
         """mla_decode_fwd reads -1 as a real split count; None lets aiter pick."""
         for verify in (False, True):
             with self.subTest(verify=verify):
-                call, _ = self._launch(verify=verify, auto_kv_splits=True)
+                call, _, _ = self._launch(verify=verify, auto_kv_splits=True)
                 self.assertIsNone(call.kwargs["num_kv_splits"])
 
 
