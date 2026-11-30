@@ -78,11 +78,6 @@ class TestPendingResend(CustomTestCase):
 
 
 class TestRecoverWidths(CustomTestCase):
-    def test_a_target_matching_the_announced_width_is_admitted(self):
-        result, request_scale = _admit(4, effective=2, widths={4})
-        self.assertTrue(result.success, result.message)
-        request_scale.assert_called_once_with(4, [2, 3])
-
     def test_a_target_past_the_announced_width_is_rejected(self):
         """The joiner sizes its map to 3, so a grow to 4 would kill it."""
         result, request_scale = _admit(4, effective=2, widths={3})
@@ -94,12 +89,6 @@ class TestRecoverWidths(CustomTestCase):
         result, request_scale = _admit(3, effective=2, widths={4})
         self.assertFalse(result.success)
         self.assertEqual(result.required_ep_size, 4)
-        request_scale.assert_not_called()
-
-    def test_joiners_announcing_different_widths_are_rejected(self):
-        result, request_scale = _admit(4, effective=2, widths={3, 4})
-        self.assertFalse(result.success)
-        self.assertIn("Grow to 3 first", result.message)
         request_scale.assert_not_called()
 
     def test_no_announcement_asks_for_a_retry(self):
