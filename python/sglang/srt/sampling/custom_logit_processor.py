@@ -13,7 +13,7 @@ import torch
 from sglang.srt.models.unlimited_ocr_v2_support.window_params import KEY_LOOKAHEAD
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 logger = logging.getLogger(__name__)
@@ -23,6 +23,13 @@ UOCR_PAGE_GUARD_PROCESSOR = "sglang:uocr-page-guard"
 # custom_params key set on each speculative verify row: the draft tokens between
 # the request's committed output and that row.
 ROW_PREFIX_KEY = "__row_prefix__"
+
+
+def output_ids_with_row_prefix(req: "Req", params: Dict[str, Any]) -> array:
+    row_prefix = params.get(ROW_PREFIX_KEY)
+    if not row_prefix:
+        return req.output_ids
+    return req.output_ids + array("q", row_prefix)
 
 
 @lru_cache(maxsize=None)
@@ -41,10 +48,9 @@ class CustomLogitProcessor(ABC):
 
     # Whether the processor is right on every speculative verify row: it reads a
     # row's tokens as req.output_ids followed by params[ROW_PREFIX_KEY], or reads
-    # no history at all. Under overlap req.output_ids lags by the previous step,
-    # whose tokens lead every row's prefix, the first row's included. Otherwise
-    # verify runs it on each request's first row only and commits one token per
-    # round for that request. Each row gets its own copy of the request's params.
+    # no history at all. Otherwise verify runs it on each request's first row
+    # only and commits one token per round for that request. Each row gets its
+    # own copy of the request's params.
     supports_row_prefix: bool = False
 
     @abstractmethod
@@ -134,7 +140,7 @@ class ThinkingBudgetLogitProcessor(CustomLogitProcessor):
             ):
                 continue
             req: Req = param_dict.get("__req__")
-            output_ids = [*req.output_ids, *param_dict.get(ROW_PREFIX_KEY, ())]
+            output_ids = output_ids_with_row_prefix(req, param_dict)
             cur_ids: list[int] = [*req.origin_input_ids, *output_ids]
 
             # Check if out of thinking stage
@@ -476,12 +482,7 @@ class DeepseekOCRNoRepeatNGramLogitProcessor(CustomLogitProcessor):
             if req is None:
                 continue
 
-            row_prefix = params.get(ROW_PREFIX_KEY)
-            output_ids = (
-                req.output_ids + array("q", row_prefix)
-                if row_prefix
-                else req.output_ids
-            )
+            output_ids = output_ids_with_row_prefix(req, params)
             rep = _repeat_stop_params(params)
             forced = _repeat_stop(output_ids, rep, vocab_size=vocab_size)
             if forced is None:
@@ -557,15 +558,8 @@ def apply_custom_logit_processor(
     row_prefixes: Optional[List[List[int]]] = None,
 ):
     """Apply each request's custom logit processor to its `rows_per_request`
-    consecutive logits rows, in place.
-
-    `row_prefixes`, at speculative verify: per logits row, the tokens between
-    req.output_ids and that row: the committed ones not appended yet (overlap),
-    then the row's drafts. A processor that supports them runs on every row
-    with them in its params; any other runs on each request's first row only,
-    which has no draft token before it.
-    """
-    if not sampling_info.has_custom_logit_processor:
+    consecutive logits rows, in place."""
+    if not sampling_info.facts.custom_logit_processor:
         return
 
     batch_size = len(sampling_info.custom_params)
@@ -624,12 +618,9 @@ def apply_custom_logit_processor(
         )
 
 
-def first_row_only_requests(
+def first_row_only_indices(
     sampling_info: "SamplingBatchInfo",
 ) -> Optional[torch.Tensor]:
-    """The batch indices of the requests whose custom logit processor does not
-    support row prefixes, so verify ran it on their first row only; None when
-    there are none."""
     indices = [
         entry.indices
         for entry in sampling_info.custom_logit_processor.values()

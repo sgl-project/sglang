@@ -11,7 +11,8 @@ from unittest.mock import MagicMock
 
 import torch
 
-from sglang.srt.speculative.spec_utils import HostVerifyTree, traverse_tree
+from sglang.srt.speculative.host_verify_tree import HostVerifyTree
+from sglang.srt.speculative.spec_utils import traverse_tree
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
