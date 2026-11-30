@@ -24,7 +24,7 @@ import torch
 from torch import nn
 
 from sglang.srt.environ import envs
-from sglang.srt.utils import print_warning_once
+from sglang.srt.utils import print_info_once, print_warning_once
 
 
 def _k3_channel_fp8_to_bf16(module: nn.Module, weight: torch.Tensor) -> torch.Tensor:
@@ -104,6 +104,10 @@ def k3_kv_b_for_absorb(
 
     weight, scale = channel_quant_to_tensor_quant(
         x_q_channel=weight, x_s=module.weight_scale
+    )
+    print_info_once(
+        "Kimi-K3 MLA absorb: running AITER's a8w8 BMM on a per-tensor FP8 requant "
+        "of kv_b_proj (SGLANG_OPT_HIP_K3_MLA_ABSORB_FP8)."
     )
     if isinstance(w_scale, torch.Tensor):
         w_scale.copy_(scale)

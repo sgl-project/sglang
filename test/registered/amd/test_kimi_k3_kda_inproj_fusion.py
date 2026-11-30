@@ -21,7 +21,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.kernels.ops.gemm import kimi_k3_tiny_gemm
-from sglang.srt.layers.quantization.quark.quark import QuarkLinearMethod
+from sglang.srt.layers.quantization.quark.quark import QuarkConfig, QuarkLinearMethod
 from sglang.srt.layers.quantization.quark.schemes import QuarkW8A8Fp8
 from sglang.srt.models.kimi_k3 import (
     KimiK3DeltaAttention,
@@ -194,8 +194,11 @@ class _QuarkFp8Linear(torch.nn.Module):
         return self.quant_method.apply(self, x, None), None
 
 
-class _QuarkFp8Config:
+class _QuarkFp8Config(QuarkConfig):
     """Resolves every linear to Quark per-channel FP8 with dynamic activations."""
+
+    def __init__(self):
+        pass
 
     def get_quant_method(self, layer, prefix):
         layer.scheme = QuarkW8A8Fp8(
@@ -289,7 +292,7 @@ class TestKimiK3QuarkFp8KDAInProj(CustomTestCase):
                 )
                 want_f_a = self.split.f_a_proj(x)[0]
                 # Same FP8 bytes, channel scales and per-token activation quant;
-                # only the GEMM tiling may differ (bitwise on aiter 285579b62).
+                # only the GEMM tiling may differ.
                 for name, got, want in (
                     ("qkv", qkv, want_qkv),
                     ("g", g, want_g),

@@ -12,7 +12,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.quantization.quark.quark import QuarkLinearMethod
+from sglang.srt.layers.quantization.quark.quark import QuarkConfig, QuarkLinearMethod
 from sglang.srt.layers.quantization.quark.schemes import QuarkW8A8Fp8
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
@@ -246,7 +246,7 @@ def _dequant(linear) -> torch.Tensor:
     return linear.weight.float() * linear.weight_scale.view(-1, 1)
 
 
-class _QuarkFp8Config:
+class _QuarkFp8Config(QuarkConfig):
     """Resolves every linear to Quark per-channel FP8 unless its prefix or class
     name is excluded; Quark's layer_type_quant_config matches the class name."""
 
@@ -308,13 +308,24 @@ class TestKdaInprojFp8TailRows(CustomTestCase):
     def test_tail_follows_the_quant_config_of_each_real_class(self):
         """A config that resolves linears by class name must see each one's own class,
         or the tail is sized for layers that do not load as FP8."""
-        for cls in ("MergedColumnParallelLinear", "ReplicatedLinear"):
+        for cls in (
+            "MergedColumnParallelLinear",
+            "ReplicatedLinear",
+            "ColumnParallelLinear",
+        ):
             with self.subTest(cls=cls):
                 self.assertEqual(_tail_rows(_QuarkFp8Config(excluded=(cls,))), 0)
 
     def test_env_disables_the_tail(self):
         with envs.SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ.override(False):
             self.assertEqual(_tail_rows(), 0)
+
+    def test_other_quant_configs_are_not_probed(self):
+        """The probe is a linear without weights or parallel state; only Quark's
+        get_quant_method is known to resolve it, so other configs must not see it."""
+        other = mock.Mock(spec=["get_quant_method"])
+        other.get_quant_method.side_effect = AssertionError("probed")
+        self.assertEqual(_tail_rows(other), 0)
 
 
 class TestMergeKdaInprojFp8(CustomTestCase):

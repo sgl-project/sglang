@@ -2036,7 +2036,7 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_OPT_HIP_K3_MLA_ABSORB_FP8</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Opt-in, lossy. Kimi-K3 on gfx950 with AITER: requantize a Quark per-channel FP8 <code>kv_b_proj</code> to per-tensor FP8 so the MLA absorb BMMs run AITER's a8w8 kernel (about 2.3% weight error, vs 0.12% for the default BF16 dequant). Other ROCm targets always use the BF16 dequant. The server logs how many MLA layers took the FP8 absorb.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Opt-in, lossy. Kimi-K3 on gfx950 with AITER: requantize a Quark per-channel FP8 <code>kv_b_proj</code> to per-tensor FP8 so the MLA absorb BMMs run AITER's a8w8 kernel (about 2.3% weight error, vs 0.12% for the default BF16 dequant). Other ROCm targets always use the BF16 dequant. The server logs once when the FP8 absorb is taken.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>

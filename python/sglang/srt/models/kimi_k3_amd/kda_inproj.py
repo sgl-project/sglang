@@ -21,6 +21,7 @@ from sglang.srt.layers.linear import (
     ReplicatedLinear,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.quark.quark import QuarkConfig
 from sglang.srt.models.kimi_k3_rocm_quant import (
     _is_processed_quark_channel_fp8,
     _is_quark_channel_fp8,
@@ -97,7 +98,9 @@ class KimiK3KdaInprojFp8Hip:
         )
         if merged is None:
             raise RuntimeError(
-                "fused_qkvg_proj was built with a [f_a | b] tail but holds no extra rows."
+                "fused_qkvg_proj was built with a [f_a | b] tail but holds no extra "
+                "rows. Save and load the state with the same "
+                "SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ setting."
             )
         self.sizes, f_b_weight = merged
         # The BF16-only tiny GEMM rejects other activation dtypes (--dtype float16).
@@ -165,7 +168,11 @@ def k3_kda_inproj_fp8_tail_rows(
     one per layer, which strands caching-allocator segments that empty_cache
     cannot return (~1 GB per GPU at Kimi-K3 TP8).
     """
-    if not envs.SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ.get():
+    # Other quant configs never get a weightless probe.
+    if not (
+        envs.SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ.get()
+        and isinstance(quant_config, QuarkConfig)
+    ):
         return 0
     wide_rows = 4 * head_dim * local_num_heads
     # (class, name, input size, full output size) as KimiK3DeltaAttention builds them.
