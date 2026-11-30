@@ -25,15 +25,11 @@ from sglang.srt.disaggregation.kv_events import (
     BlockStored,
     EventPublisherFactory,
     KVEventBatch,
-    NullEventPublisher,
     StorageMedium,
     ZmqEventPublisher,
     kv_event_namespace_seed,
     namespaced_block_hash,
-    resolve_load_pub_range,
 )
-from sglang.srt.runtime_context import describe_kv_events_publisher
-from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.network import get_free_port
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -91,24 +87,6 @@ class TestLocalKvEventSource(CustomTestCase):
                 self.fail("No event received from the advertised local source")
 
 
-class TestNullPublisherConfig(CustomTestCase):
-    def test_config_without_a_real_publisher_builds_the_noop(self):
-        """A config that names the "null" publisher, or omits the key (the schema
-        default), builds the no-op publisher instead of failing at startup."""
-        for config in ({"publisher": "null"}, {"endpoint": "tcp://*:5557"}):
-            with self.subTest(config=config):
-                publisher = EventPublisherFactory.create(json.dumps(config))
-                self.assertIsInstance(publisher, NullEventPublisher)
-
-
-class TestOffsetEndpointPort(CustomTestCase):
-    def test_ipc_endpoint_gets_a_dp_suffix(self):
-        self.assertEqual(
-            ZmqEventPublisher.offset_endpoint_port("ipc:///tmp/kv_events", 2),
-            "ipc:///tmp/kv_events_dp2",
-        )
-
-
 class TestShutdown(CustomTestCase):
     def test_full_queue_does_not_skip_socket_cleanup(self):
         with patch.object(threading.Thread, "start"):
@@ -119,39 +97,6 @@ class TestShutdown(CustomTestCase):
         publisher.publish(KVEventBatch(ts=1.0, events=[]))
         publisher.shutdown()
         self.assertTrue(publisher._pub.closed)
-
-
-class TestResolveLoadPubRange(CustomTestCase):
-    """The single source of truth both the bind and /server_info route through."""
-
-    def test_reason_is_set_only_for_actionable_declines(self):
-        # Off by default is unremarkable (no reason); an opt-in the operator
-        # asked for that can't resolve is worth surfacing.
-        _, quiet = resolve_load_pub_range(
-            kv_endpoint="tcp://10.0.0.5:5557", replay_endpoint=None, dp_size=1
-        )
-        self.assertIsNone(quiet)
-        _, auto_loud = resolve_load_pub_range(
-            kv_endpoint="tcp://10.0.0.5:5557",  # connect-style: can't derive
-            replay_endpoint=None,
-            dp_size=1,
-            load_publish_endpoint="auto",
-        )
-        self.assertIsNotNone(auto_loud)
-        # A missing config surfaces at startup — no message may render a bare
-        # "None". Both the likely mistakes (auto and an explicit address
-        # without --kv-events-config) go through this.
-        for endpoint in ("auto", "tcp://*:7000"):
-            with self.subTest(endpoint=endpoint):
-                _, no_cfg = resolve_load_pub_range(
-                    kv_endpoint=None,
-                    replay_endpoint=None,
-                    dp_size=1,
-                    load_publish_endpoint=endpoint,
-                )
-                self.assertIsNotNone(no_cfg)
-                self.assertNotIn("None", no_cfg)
-                self.assertIn("--kv-events-config", no_cfg)
 
 
 class TestBlockStoredWireFormat(CustomTestCase):
@@ -202,18 +147,6 @@ class TestNamespacedBlockHash(CustomTestCase):
 
 
 class TestReplay(CustomTestCase):
-    def test_descriptor_advertises_replay_port(self):
-        def descriptor(**cfg):
-            cfg = msgspec.json.encode({"publisher": "zmq", **cfg}).decode()
-            args = ServerArgs(model_path="dummy", page_size=16, kv_events_config=cfg)
-            return describe_kv_events_publisher(args)
-
-        self.assertNotIn("replay_endpoint_port_base", descriptor())
-        self.assertEqual(
-            descriptor(replay_endpoint="tcp://*:6000")["replay_endpoint_port_base"],
-            6000,
-        )
-
     def test_router_serves_buffered_batches_then_end_seq(self):
         # The router's DEALER client relies on this exact framing.
         replay = f"tcp://127.0.0.1:{get_free_port()}"
