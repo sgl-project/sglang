@@ -4,9 +4,9 @@ import unittest
 from unittest.mock import patch
 
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
+from sglang.srt.function_call.deepseekv4_detector import DeepSeekV4Detector
 from sglang.srt.function_call.deepseekv32_detector import DeepSeekV32Detector
 from sglang.srt.function_call.deepseekv41_detector import DeepSeekV41Detector
-from sglang.srt.function_call.deepseekv4_detector import DeepSeekV4Detector
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -33,16 +33,12 @@ class TestDeepSeekStreamingUnknownToolsAndGuards(unittest.TestCase):
 
     @staticmethod
     def _detector_classes():
-        from sglang.srt.function_call.deepseekv32_detector import DeepSeekV32Detector
-        from sglang.srt.function_call.deepseekv41_detector import DeepSeekV41Detector
-        from sglang.srt.function_call.deepseekv4_detector import DeepSeekV4Detector
-
         return (DeepSeekV32Detector, DeepSeekV4Detector, DeepSeekV41Detector)
 
     def _feed_all(self, chunks, detector_cls=None):
+        """Returns (normal_text, calls) accumulated over chunks plus finish()."""
         if detector_cls is None:
             detector_cls = self._detector_classes()[1]
-        """Returns (normal_text, calls) accumulated over chunks plus finish()."""
         detector = detector_cls()
         normal, calls = "", []
         for chunk in chunks:
