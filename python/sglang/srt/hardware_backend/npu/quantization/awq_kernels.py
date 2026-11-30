@@ -99,10 +99,7 @@ class AWQAscendLinearKernel:
             layer.use_npu_matmul = True
             layer.npu_group_size = group_size
         else:
-            # ----- Fallback: asymmetric dequantisation on CPU/NPU via standard linear -----
-            # When group_size doesn't meet the NPU constraint, we fall back to
-            # a standard dequantisation + FP16 linear. This is gives memory overhead but correct
-            # for all group_size values.
+            # Dequantize in FP32 for the dense linear fallback.
             weight_u8 = torch.zeros((K, N), dtype=torch.int8, device=raw_qweight.device)
             zeros_u8 = torch.zeros(
                 (num_groups, N), dtype=torch.int8, device=raw_qzeros.device
@@ -115,19 +112,14 @@ class AWQAscendLinearKernel:
                 nib_z = (raw_qzeros >> shift) & 0xF
                 zeros_u8[:, i::pack_factor] = nib_z.to(torch.int8)
 
-            # Dequantize: weight_fp = (weight_u8 - zeros) * scales
-            if group_size > 0:
-                zeros_exp = zeros_u8.repeat_interleave(group_size, dim=0)
-                scales_exp = layer.scales.data.repeat_interleave(group_size, dim=0)
-            else:
-                zeros_exp = zeros_u8
-                scales_exp = layer.scales.data
-
-            weight_float = (weight_u8.float() - zeros_exp.float()) * scales_exp.float()
-            weight_float = weight_float.t().contiguous().to(layer.scales.dtype)
+            # Broadcast each group's zeros and scales across its K rows.
+            weight_float = weight_u8.view(num_groups, group_size, N).float()
+            weight_float.sub_(zeros_u8.float().unsqueeze(1))
+            weight_float.mul_(layer.scales.data.float().unsqueeze(1))
+            weight = weight_float.view(K, N).to(layer.scales.dtype).t().contiguous()
 
             layer.register_parameter(
-                "weight", torch.nn.Parameter(weight_float, requires_grad=False)
+                "weight", torch.nn.Parameter(weight, requires_grad=False)
             )
             delattr(layer, "scales")
             layer.use_npu_matmul = False
