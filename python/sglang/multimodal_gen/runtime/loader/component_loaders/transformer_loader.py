@@ -47,9 +47,6 @@ from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
     get_diffusers_component_config,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import get_log_level, init_logger
-from sglang.srt.utils import is_npu
-
-_is_npu = is_npu()
 
 logger = init_logger(__name__)
 
@@ -610,4 +607,6 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
 
         _warn_if_expected_param_dtype_missing(model, quant_spec.param_dtype)
 
+        if component_server_args.pp_size > 1 and not hasattr(model, "_pp_owned"):
+            raise ValueError(f"{type(model).__name__} does not support --pp-size > 1")
         return model
