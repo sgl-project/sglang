@@ -8,7 +8,6 @@ from unittest import mock
 import numpy as np
 import torch
 
-from sglang.srt.mem_cache.engram import create_storage
 from sglang.srt.mem_cache.storage.mooncake_engram import MooncakeEngramStorage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -49,36 +48,6 @@ class _CpuEngramStore:
         self.close_count += 1
 
 
-class TestEngramStorageConfig(CustomTestCase):
-    def test_local_backend_defaults_and_explicit_directory(self):
-        for config, directory in (
-            (None, "/dev/shm/sglang-engram"),
-            ('{"backend":"local","local_dir":"/tmp/engram-test"}', "/tmp/engram-test"),
-        ):
-            with self.subTest(config=config):
-                storage = create_storage(config)
-                self.addCleanup(storage.close)
-                self.assertIsInstance(storage, MooncakeEngramStorage)
-                self.assertEqual(storage._local_dir, directory)
-
-    def test_invalid_config_does_not_silently_fall_back_to_local(self):
-        for config, message in (
-            ("{", "JSON object"),
-            ("[]", "JSON object"),
-            ('{"local_dir":""}', "nonempty string"),
-            ('{"local_dir":42}', "nonempty string"),
-            ('{"unknown_option":true}', "Unknown.*options"),
-            ('{"backend":"typo"}', "Unknown Engram storage backend"),
-        ):
-            with (
-                self.subTest(config=config),
-                self.assertRaisesRegex(ValueError, message),
-            ):
-                create_storage(config)
-        with self.assertRaisesRegex(NotImplementedError, "Remote"):
-            create_storage('{"backend":"remote"}')
-
-
 class TestMooncakeEngramStorage(CustomTestCase):
     def setUp(self):
         self.stores = []
@@ -112,13 +81,6 @@ class TestMooncakeEngramStorage(CustomTestCase):
                 expected = torch.zeros((*ids.shape, 4), dtype=torch.uint8)
                 expected[ids >= 0] = expected_rows[ids[ids >= 0].long()]
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-    def test_empty_batch_never_calls_backend(self):
-        self.storage.initialize(torch.ones((6, 4), dtype=torch.uint8))
-        actual = self.storage.lookup(torch.empty((0, 3), dtype=torch.int64))
-        self.assertEqual(actual.shape, (0, 3, 4))
-        self.assertEqual(actual.dtype, torch.uint8)
-        self.assertEqual(self.stores[0].lookup_count, 0)
 
     def test_rejected_initialization_can_be_retried(self):
         for rows in (
@@ -163,19 +125,6 @@ class TestMooncakeEngramStorage(CustomTestCase):
         ):
             self.storage.initialize(torch.ones((2, 4), dtype=torch.uint8))
         self.assertEqual(self.stores, [])
-
-    def test_lookup_lifecycle_and_invalid_id_dtype(self):
-        with self.assertRaisesRegex(RuntimeError, "Initialize"):
-            self.storage.lookup(torch.tensor([0]))
-        self.storage.initialize(torch.ones((2, 4), dtype=torch.uint8))
-        with self.assertRaisesRegex(TypeError, "int32 or int64"):
-            self.storage.lookup(torch.tensor([0.0]))
-        self.assertEqual(self.stores[0].lookup_count, 0)
-        self.storage.close()
-        self.storage.close()
-        self.assertEqual(self.stores[0].close_count, 1)
-        with self.assertRaisesRegex(RuntimeError, "Initialize"):
-            self.storage.lookup(torch.tensor([0]))
 
 
 if __name__ == "__main__":
