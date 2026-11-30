@@ -172,7 +172,11 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             self.soft_watchdog.feed()
 
     def trim_matched_stop(
-        self, output: Union[str, List[int]], finished_reason: Dict, no_stop_trim: bool
+        self,
+        output: Union[str, List[int]],
+        finished_reason: Dict,
+        no_stop_trim: bool,
+        last_token_text_len: Optional[int] = None,
     ):
         if not finished_reason:
             return output
@@ -184,8 +188,44 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         # TODO(lmzheng): handle the case where multiple stop strs are hit
 
         # Trim stop str.
+        # The scheduler already truncated `output_ids` to `finished_len`, and
+        # `_locate_str_stop_finished_len` finds that length by scanning growing
+        # token prefixes, so it stops at the first complete hit — which means the
+        # hit ENDS inside the last token's text. Two naive anchors both break:
+        #
+        #   - `find` over the whole string lands in the thinking block when
+        #     reasoning is enabled (the model quotes the stop string while
+        #     planning), so the answer is trimmed away.
+        #   - `rfind` overshoots when the last token's own text holds the stop
+        #     more than once ("\n\n" token with stop "\n"), and a walk back
+        #     through adjacent hits still overshoots when they are separated by
+        #     other text ("here" with stop "e" must cut at "h", not "her").
+        #
+        # So bound the search to the region that can hold the real hit: a match
+        # ending in the last token starts at most `len(matched) - 1` characters
+        # before it. `last_token_text_len` gives that token's own text length,
+        # and `find` inside the window takes the first hit, matching the
+        # scheduler's growing-prefix scan. Same rule as
+        # `_cut_at_stop_string` in parser/deepseek_recipe_output.py and
+        # parser/inkling_output.py.
         if isinstance(matched, str) and isinstance(output, str):
-            pos = output.find(matched)
+            # An empty match is a degenerate request ("stop": [""]). `find`
+            # answers 0, which is also where the previous behaviour cut, but the
+            # window arithmetic below would look at `rfind("", 0, -1)` forever.
+            if not matched:
+                return ""
+            if last_token_text_len is None:
+                pos = output.find(matched)
+            else:
+                window_start = max(
+                    0, len(output) - (last_token_text_len + len(matched) - 1)
+                )
+                pos = output.find(matched, window_start)
+                if pos == -1:
+                    # A character split across the token boundary can push the
+                    # real hit outside the window; fall back to the first
+                    # occurrence rather than leaving the stop string in place.
+                    pos = output.find(matched)
             if pos == -1:
                 return output
             end = pos + len(matched)
@@ -311,6 +351,11 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         bs = len(recv_obj.rids)
 
         read_ids, surr_ids, skip_list, space_list = [], [], [], []
+        # Rows whose finish carries a nonempty string match: the trim for those
+        # needs the last token's contribution to the decoded text, so their ids
+        # before the last token get decoded below. Collected here to avoid a
+        # second pass over the batch; an all-streaming batch stays empty.
+        need_prefix: List[int] = []
         for i, s in enumerate(states):
             if s is None:
                 # Empty ids decode to "", whatever the flags.
@@ -319,14 +364,22 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 skip_list.append(True)
                 space_list.append(True)
                 continue
+            finished_reason = recv_obj.finished_reasons[i]
             row_read_ids, row_surr_ids = s.decode_inputs(
-                finished_reason=recv_obj.finished_reasons[i],
+                finished_reason=finished_reason,
                 trim_matched_stop=self.trim_matched_stop,
             )
             read_ids.append(row_read_ids)
             surr_ids.append(row_surr_ids)
             skip_list.append(s.header.skip_special_tokens)
             space_list.append(s.header.spaces_between_special_tokens)
+            if (
+                finished_reason is not None
+                and row_read_ids
+                and isinstance(finished_reason.get("matched"), str)
+                and finished_reason["matched"]
+            ):
+                need_prefix.append(i)
 
         # Decode token ids to strings
         if not self.disable_tokenizer_batch_decode:
@@ -347,6 +400,36 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 for read, skip, space in zip(read_ids, skip_list, space_list)
             ]
 
+        # Decode the prefixes collected above through the same path as
+        # `read_texts`: a tokenizer's output for a token depends on its context
+        # (SentencePiece "▁▁" supplies two spaces after "x" but only one on its
+        # own), and a slow tokenizer rejects the HF keyword arguments that
+        # `_grouped_batch_decode` already works around via
+        # `decode_without_hf_kwargs`. An all-streaming batch allocates nothing.
+        prefix_texts: Optional[List[Optional[str]]] = None
+        if need_prefix:
+            prefix_texts = [None] * bs
+            prefix_ids = [read_ids[i][:-1] for i in need_prefix]
+            if not self.disable_tokenizer_batch_decode:
+                decoded_prefix = self._grouped_batch_decode(
+                    prefix_ids,
+                    [skip_list[i] for i in need_prefix],
+                    [space_list[i] for i in need_prefix],
+                )
+            else:
+                decoded_prefix = [
+                    self.tokenizer.decode(
+                        ids,
+                        skip_special_tokens=skip_list[i],
+                        spaces_between_special_tokens=space_list[i],
+                    )
+                    if ids
+                    else ""
+                    for ids, i in zip(prefix_ids, need_prefix)
+                ]
+            for i, text in zip(need_prefix, decoded_prefix):
+                prefix_texts[i] = text
+
         # Incremental decoding
         output_strs = []
         for i in range(bs):
@@ -357,12 +440,29 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             finished_reason = recv_obj.finished_reasons[i]
             if finished_reason is not None:
                 self.detokenize_state_table.release(recv_obj.rids[i])
+            # Only the trim uses the boundary, and only on the finishing step, so
+            # streaming steps pay nothing.
+            last_token_text_len = None
+            if prefix_texts is not None and prefix_texts[i] is not None:
+                # The last token's contribution is where its text starts to
+                # differ from the prefix. Length subtraction alone is wrong when
+                # the prefix's final byte is still incomplete: `A的B` + a partial
+                # character decodes to `A的B�`, the same length as `A的B的`, so the
+                # difference would be zero and the window would skip the hit.
+                read_text = read_texts[i]
+                prefix_text = prefix_texts[i]
+                boundary = 0
+                limit = min(len(read_text), len(prefix_text))
+                while boundary < limit and read_text[boundary] == prefix_text[boundary]:
+                    boundary += 1
+                last_token_text_len = len(read_text) - boundary
             output_strs.append(
                 s.step(
                     read_text=read_texts[i],
                     surr_text=surr_texts[i],
                     finished_reason=finished_reason,
                     trim_matched_stop=self.trim_matched_stop,
+                    last_token_text_len=last_token_text_len,
                 )
             )
 
