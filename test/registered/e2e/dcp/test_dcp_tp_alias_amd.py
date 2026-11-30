@@ -4,7 +4,7 @@ On ROCm, full-width DCP reuses the TP coordinator unless TP carries an enabled Q
 Each torchrun worker builds TP8/DCP8 through ``initialize_model_parallel``, checks
 which coordinator DCP got, and compares the DCP collectives (all-gather,
 all-gather-into-tensor, reduce-scatter along a dim, all-to-all, FP32 and BF16
-all-reduce) with exact references, once eagerly and once from a replayed graph.
+all-reduce) with exact references, eagerly and from two CUDA graph replays.
 
 This file doubles as the torchrun worker script.
 """
@@ -15,12 +15,14 @@ import os
 import socket
 import subprocess
 import sys
+import unittest
 
-import pytest
 import torch
 
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.process import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=90, suite="base-c-test-large-8-gpu-amd-mi35x")
 
@@ -168,37 +170,47 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-@pytest.mark.skipif(not is_hip(), reason="DCP reuses the TP coordinator on ROCm only")
-@pytest.mark.parametrize("mode", list(MODES))
-def test_dcp8_collectives_eager_and_graph(mode: str) -> None:
-    if torch.cuda.device_count() < WORLD:
-        pytest.skip(f"needs {WORLD} GPUs")
-    # A loopback rendezvous: --standalone resolves the hostname, which containers may not.
-    cmd = [
-        sys.executable,
-        "-m",
-        "torch.distributed.run",
-        "--nnodes=1",
-        f"--nproc_per_node={WORLD}",
-        "--master_addr=127.0.0.1",
-        f"--master_port={_free_port()}",
-        __file__,
-        f"--mode={mode}",
-    ]
-    env = dict(
-        os.environ,
-        ROCM_QUICK_REDUCE_QUANTIZATION=MODES[mode][1],
-        ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16="1",
-    )
-    result = subprocess.run(
-        cmd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=600,
-    )
-    assert result.returncode == 0 and "ALL PASSED" in result.stdout, result.stdout
+@unittest.skipIf(not is_hip(), "DCP reuses the TP coordinator on ROCm only")
+class TestDcpTpAliasAmd(CustomTestCase):
+    def _run_mode(self, mode: str) -> None:
+        if torch.cuda.device_count() < WORLD:
+            self.skipTest(f"needs {WORLD} GPUs")
+        # Loopback rendezvous: --standalone resolves the hostname; containers may not.
+        cmd = [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--nnodes=1",
+            f"--nproc_per_node={WORLD}",
+            "--master_addr=127.0.0.1",
+            f"--master_port={_free_port()}",
+            __file__,
+            f"--mode={mode}",
+        ]
+        env = dict(
+            os.environ,
+            ROCM_QUICK_REDUCE_QUANTIZATION=MODES[mode][1],
+            ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16="1",
+        )
+        proc = subprocess.Popen(
+            cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        )
+        try:
+            stdout, _ = proc.communicate(timeout=600)
+        finally:
+            # On a timeout or interrupt, a hung collective keeps the workers alive.
+            kill_process_tree(proc.pid)
+        self.assertEqual(proc.returncode, 0, stdout)
+        self.assertIn("ALL PASSED", stdout)
+
+    def test_dcp8_collectives_without_custom_all_reduce(self):
+        self._run_mode("no-custom-ar")
+
+    def test_dcp8_collectives_with_quick_allreduce_disabled(self):
+        self._run_mode("qr-disabled")
+
+    def test_dcp8_collectives_with_quick_allreduce_int8(self):
+        self._run_mode("qr-int8")
 
 
 if __name__ == "__main__":
@@ -207,4 +219,4 @@ if __name__ == "__main__":
             mode=next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--mode="))
         )
     else:
-        sys.exit(pytest.main([__file__, "-v", "-s"]))
+        unittest.main()

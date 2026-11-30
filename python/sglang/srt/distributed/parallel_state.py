@@ -2736,16 +2736,17 @@ def initialize_model_parallel(
                 dcp_group_ranks.append(
                     tp_group[start : start + decode_context_parallel_size]
                 )
-        if (
-            is_hip()
-            and decode_context_parallel_size == tensor_model_parallel_size
-            # DCP must not reach TP's QuickAllReduce: its MHA merge all-reduces bf16,
-            # which a quantized QR regime would round. A disabled QR never dispatches.
-            # Every rank must agree, since the else branch builds groups collectively.
-            and not _any_rank_in_world(
-                _TP.qr_comm is not None and not _TP.qr_comm.disabled
+        dcp_reuses_tp = False
+        if is_hip():
+            from sglang.srt.distributed.parallel_state_rocm import dcp_can_reuse_tp
+
+            dcp_reuses_tp = dcp_can_reuse_tp(
+                dcp_size=decode_context_parallel_size,
+                tp_size=tensor_model_parallel_size,
+                tp_group=_TP,
+                world_group=get_world_group(),
             )
-        ):
+        if dcp_reuses_tp:
             # Full-width DCP preserves TP rank order.
             _DCP = _TP
         else:
@@ -2753,8 +2754,8 @@ def initialize_model_parallel(
                 dcp_group_ranks,
                 get_world_group().local_rank,
                 backend,
-                # DCP's MHA merge all-reduces bf16, which a quantized QR regime would
-                # round, and the QR communicator reserves a large workspace per rank.
+                # DCP's MHA merge all-reduces bf16, which a quantized QR regime
+                # would round; the QR communicator also reserves a large workspace.
                 use_quick_allreduce=False,
                 use_message_queue_broadcaster=_use_message_queue_broadcaster(),
                 group_name="dcp",
@@ -3321,18 +3322,6 @@ def destroy_model_parallel():
     )
     _SHARED_EXPERTS_TP = _TP = _PP = _DCP = None
     _MOE_EP = _MOE_TP = _MOE_DP = _ATTN_CP = _ATTN_TP = None
-
-
-def _any_rank_in_world(flag: bool) -> bool:
-    """Whether ``flag`` holds on any rank, from one CPU all-reduce over the world."""
-    world = get_world_group()
-    if world.world_size == 1:
-        return flag
-    value = torch.tensor([int(flag)], dtype=torch.int32, device="cpu")
-    torch.distributed.all_reduce(
-        value, op=torch.distributed.ReduceOp.MAX, group=world.cpu_group
-    )
-    return bool(value.item())
 
 
 def _destroy_groups_once(*groups: Optional[GroupCoordinator]) -> None:

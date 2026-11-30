@@ -411,18 +411,25 @@ def test_parallel_group_construction_tp8_moe_ep4_cp2():
 def _init_tp8_dcp(
     is_hip, dcp_size=8, tp_quick_allreduce=None, other_rank_qr_runs=False
 ):
-    """tp_quick_allreduce: None (no QR communicator), "disabled" or "enabled";
-    other_rank_qr_runs: whether another rank's TP group runs QR."""
+    # tp_quick_allreduce: None (no QR communicator), "disabled" or "enabled".
+    # other_rank_qr_runs: the flag another rank contributes to the world all-reduce.
     created = {}
 
     def mock_init_model_parallel_group(group_ranks, local_rank, backend, **kwargs):
         group = Mock()
         group.device_group = Mock()
         group.qr_comm = None
-        if tp_quick_allreduce is not None and kwargs.get("group_name") == "tp":
+        if tp_quick_allreduce is not None and kwargs.get("use_quick_allreduce", True):
             group.qr_comm = Mock(disabled=tp_quick_allreduce == "disabled")
         created[kwargs.get("group_name", "unknown")] = group
         return group
+
+    mock_world = Mock(world_size=8, local_rank=0)
+
+    def fake_world_all_reduce(tensor, op=None, group=None, async_op=False):
+        assert op == torch.distributed.ReduceOp.MAX
+        assert group is mock_world.cpu_group
+        tensor.fill_(max(int(tensor.item()), int(other_rank_qr_runs)))
 
     with (
         patch.object(parallel_state, "_WORLD", None),
@@ -437,6 +444,7 @@ def _init_tp8_dcp(
         patch("torch.distributed.get_world_size", return_value=8),
         patch("torch.distributed.get_rank", return_value=0),
         patch("torch.distributed.get_backend", return_value="nccl"),
+        patch("torch.distributed.all_reduce", side_effect=fake_world_all_reduce),
         patch.dict(
             sys.modules,
             {"sglang.srt.layers.sampler": Mock(SYNC_TOKEN_IDS_ACROSS_TP=False)},
@@ -446,18 +454,8 @@ def _init_tp8_dcp(
             "init_model_parallel_group",
             side_effect=mock_init_model_parallel_group,
         ),
-        patch.object(parallel_state, "get_world_group") as mock_world_group,
-        patch.object(
-            parallel_state,
-            "_any_rank_in_world",
-            side_effect=lambda flag: flag or other_rank_qr_runs,
-        ),
+        patch.object(parallel_state, "get_world_group", return_value=mock_world),
     ):
-        mock_world = Mock()
-        mock_world.device_group = Mock()
-        mock_world.local_rank = 0
-        mock_world_group.return_value = mock_world
-
         publish_build_topology(tp_size=8, pp_size=1, dcp_size=dcp_size)
         parallel_state.initialize_model_parallel()
         tp, dcp = parallel_state._TP, parallel_state._DCP
@@ -483,9 +481,18 @@ def test_non_hip_full_width_dcp_keeps_separate_group():
     assert dcp_destroys == 1
 
 
+def test_hip_partial_width_dcp_keeps_separate_group():
+    """On ROCm, DCP narrower than TP has different ranks, so it keeps its own group."""
+    created, tp, dcp, dcp_destroys, _ = _init_tp8_dcp(is_hip=True, dcp_size=4)
+    assert created["dcp"] is dcp
+    assert dcp is not tp
+    assert dcp_destroys == 1
+
+
 def test_hip_full_width_dcp_keeps_separate_group_when_tp_quick_allreduce_runs():
-    """DCP must not reach an enabled TP QuickAllReduce: a quantized QR regime would
-    round the bf16 all-reduce of DCP's MHA merge, so DCP keeps its own QR-free group."""
+    """DCP must not reach an enabled TP QuickAllReduce; it keeps its own QR-free group.
+
+    A quantized QR regime would round the bf16 all-reduce of DCP's MHA merge."""
     created, tp, dcp, dcp_destroys, _ = _init_tp8_dcp(
         is_hip=True, tp_quick_allreduce="enabled"
     )
@@ -496,8 +503,9 @@ def test_hip_full_width_dcp_keeps_separate_group_when_tp_quick_allreduce_runs():
 
 
 def test_hip_full_width_dcp_follows_any_rank_whose_tp_quick_allreduce_runs():
-    """Ranks must agree on building DCP groups: if another TP group runs QR, a rank
-    whose own QR is disabled still builds the DCP group instead of aliasing."""
+    """Ranks must agree on building DCP groups.
+
+    If another rank's TP group runs QR, a rank with a disabled QR builds DCP too."""
     created, tp, dcp, _, _ = _init_tp8_dcp(
         is_hip=True, tp_quick_allreduce="disabled", other_rank_qr_runs=True
     )
@@ -506,16 +514,16 @@ def test_hip_full_width_dcp_follows_any_rank_whose_tp_quick_allreduce_runs():
 
 
 def test_hip_full_width_dcp_reuses_tp_group_when_tp_quick_allreduce_is_disabled():
-    """A disabled QR (ROCM_QUICK_REDUCE_QUANTIZATION=NONE, the default) never
-    dispatches, so DCP still reuses TP's coordinator."""
+    """A disabled QR never dispatches, so DCP still reuses TP's coordinator.
+
+    ROCM_QUICK_REDUCE_QUANTIZATION=NONE, the default, builds QR disabled."""
     created, tp, dcp, _, _ = _init_tp8_dcp(is_hip=True, tp_quick_allreduce="disabled")
     assert "dcp" not in created
     assert dcp is tp
 
 
 def test_destroy_model_parallel_destroys_each_aliased_group_once():
-    """Groups that alias TP (DCP, attention CP/TP, MoE) must not destroy the shared
-    coordinator again, whichever of them aliases it."""
+    """Each coordinator is destroyed once, whichever slots alias it (DCP, attn, MoE)."""
     tp, pp = Mock(), Mock()
     with (
         patch.object(parallel_state, "_SHARED_EXPERTS_TP", tp),
