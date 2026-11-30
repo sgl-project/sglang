@@ -524,6 +524,32 @@ _SP_AG_BLOCKS = 32
 _SP_BLOCK_SIZE = 1024
 
 
+def _sp_moe_plane_is_tp_plane() -> bool:
+    """Whether the SP-MoE collective's plane can carry the LN-SP collectives.
+
+    Under an EP a2a MoE backend (MegaMoE / DeepEP) k3_ar_fusion stays off (its
+    auto-probe skips EP a2a), so its TP plane never registers sp_collective's
+    communicator; the SP-MoE collective (_init_state) has registered one over the
+    attention-TP group instead. When that group is the TP group (attention TP ==
+    TP, as on a TP8 LN-SP prefill), it is the same peers and the same shared
+    group workspace (request_group_workspace), so the LN-SP pull reduce-scatter
+    and direct all-gather launch over it unchanged; their buffers are
+    k3_ar_fusion.symm_buffer slices over the TP group, which do not need the
+    fusion's state. Opt-in: SGLANG_OPT_K3_LNSP_ON_SPMOE_PLANE=1 (unset keeps
+    the stock NCCL fallback)."""
+    if not envs.SGLANG_OPT_K3_LNSP_ON_SPMOE_PLANE.get() or k3_ar_fusion.enabled():
+        return False
+    state = _init_state()
+    if state is None:
+        return False
+    tp_group = get_parallel().tp_group
+    return (
+        tp_group.world_size in _SUPPORTED_WORLD_SIZES
+        and state.group.world_size == tp_group.world_size
+        and state.group.cpu_group.group_name == tp_group.cpu_group.group_name
+    )
+
+
 @cache
 def _sp_multicast() -> bool:
     ready = (
@@ -531,13 +557,18 @@ def _sp_multicast() -> bool:
         and get_parallel().tp_group.world_size in _SUPPORTED_WORLD_SIZES
         and k3_ar_fusion.register_sp_collective_comm()
     )
+    shared = not ready and _sp_moe_plane_is_tp_plane()
     logger.info(
-        "K3 LayerNorm SP collectives: %s",
+        "K3 LayerNorm SP collectives: %s%s",
         "pull reduce-scatter / direct all-gather on the TP multicast plane"
-        if ready
+        if ready or shared
         else "NCCL",
+        " (the SP-MoE collective's plane over the same TP group; K3 AR "
+        "fusion is off under EP a2a)"
+        if shared
+        else "",
     )
-    return ready
+    return ready or shared
 
 
 def _sp_tuning(num_blocks: int):

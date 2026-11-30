@@ -2632,6 +2632,12 @@ class Envs:
     # copy-engine gather has a ~0.6 ms floor, so the overlap wins on 16k-token
     # passes and loses on 10k ones; smaller passes keep the serial path.
     SGLANG_OPT_K3_SP_OVERLAP_MIN_TOKENS = EnvInt(14336)
+    # Under an EP a2a MoE backend (prefill MegaMoE EP8 on the LN-SP rows) the K3
+    # AR fusion stays off, so the LN-SP collectives (and the overlap above) run
+    # on the SP-MoE collective's multicast plane when attention TP is the TP
+    # group (k3_sp_collective._sp_moe_plane_is_tp_plane). Off by default (the
+    # stock NCCL fallback); set 1 for the T5 LN-SP + MegaMoE EP8 prefill.
+    SGLANG_OPT_K3_LNSP_ON_SPMOE_PLANE = EnvBool(False)
     # DCP MLA decode: push each peer's head partials straight into its
     # CustomAllReduceV2 push slot and combine by LSE in one kernel, in place of
     # the pack + all-to-all + combine (W_UV-before-reduce path, 128-wide heads).
