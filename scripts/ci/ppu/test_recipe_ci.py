@@ -2920,6 +2920,7 @@ def _sample_sglang_parser() -> argparse.ArgumentParser:
         "--ssl-keyfile-password",
         "--load-format",
         "--json-model-override-args",
+        "--engram-config",
         "--cp-strategy",
         "--schedule-policy",
         "--load-balance-method",
