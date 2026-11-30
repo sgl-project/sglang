@@ -1286,6 +1286,11 @@ pub struct GenerateRequest {
     /// Private language-only ingress. Names the encoder an external router has
     /// already asked to encode this request's media, so the worker only registers
     /// its receive address there. Requires unexpanded input_ids and a rid.
+    /// Image-only metadata transfer on Prefill also accepts an ordered image_sources
+    /// array instead of encoder_url/parts. Each {url, items} identifies a trusted
+    /// live encoder or cached-embedding publisher and its contiguous image count.
+    /// The caller stages part i under {rid}_local_part_{i}; P registers there via
+    /// /scheduler_receive_url. All sources use the native encoder artifact layout.
     #[prost(string, optional, tag = "41")]
     pub encoder_handoff: ::core::option::Option<::prost::alloc::string::String>,
 }
