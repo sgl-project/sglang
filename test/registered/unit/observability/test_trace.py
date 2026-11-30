@@ -248,8 +248,11 @@ class TestTraceReqContextAsyncCopyAndReplay(unittest.TestCase):
         from sglang.srt.runtime_context import get_resources
 
         self.orig_level = get_resources().trace_level
+        self.provider = None
 
         if _has_otel:
+            self.orig_tracer_provider = otel_trace._TRACER_PROVIDER
+            self.orig_set_once_done = otel_trace._TRACER_PROVIDER_SET_ONCE._done
             otel_trace._TRACER_PROVIDER_SET_ONCE._done = False
             otel_trace._TRACER_PROVIDER = None
             self.provider = TracerProvider(id_generator=mod.TraceCustomIdGenerator())
@@ -260,6 +263,11 @@ class TestTraceReqContextAsyncCopyAndReplay(unittest.TestCase):
         set_global_trace_level(3)
 
     def tearDown(self):
+        if _has_otel:
+            if self.provider is not None:
+                self.provider.shutdown()
+            otel_trace._TRACER_PROVIDER = self.orig_tracer_provider
+            otel_trace._TRACER_PROVIDER_SET_ONCE._done = self.orig_set_once_done
         mod.opentelemetry_initialized = self.orig_initialized
         mod.tracer = self.orig_tracer
         self.async_mod.is_async_tracing_available = self.orig_async_avail
@@ -433,6 +441,8 @@ class TestTraceReqContextEnabled(unittest.TestCase):
         self.orig_level = get_resources().trace_level
 
         # Reset OTel global TracerProvider so set_tracer_provider works each test
+        self.orig_tracer_provider = otel_trace._TRACER_PROVIDER
+        self.orig_set_once_done = otel_trace._TRACER_PROVIDER_SET_ONCE._done
         otel_trace._TRACER_PROVIDER_SET_ONCE._done = False
         otel_trace._TRACER_PROVIDER = None
 
@@ -443,6 +453,9 @@ class TestTraceReqContextEnabled(unittest.TestCase):
         set_global_trace_level(3)
 
     def tearDown(self):
+        self.provider.shutdown()
+        otel_trace._TRACER_PROVIDER = self.orig_tracer_provider
+        otel_trace._TRACER_PROVIDER_SET_ONCE._done = self.orig_set_once_done
         mod.opentelemetry_initialized = self.orig_initialized
         mod.tracer = self.orig_tracer
         mod.threads_info.clear()
