@@ -800,7 +800,7 @@ class Envs:
     # host on the copy stream, before the result event. Synchronous copies on the
     # scheduler stream wait for the forward just launched.
     SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H = EnvBool(False)
-    # PD prefill: a KV send whose sender takes host indices copies the DSA indexer
+    # PP PD prefill: a KV send whose sender takes host indices copies the DSA indexer
     # pages to the host asynchronously, like the other state rows, instead of a
     # synchronous copy that waits for the forward on the scheduler stream.
     SGLANG_ENABLE_PD_PREFILL_DSA_PAGES_ASYNC_D2H = EnvBool(False)

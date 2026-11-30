@@ -2134,6 +2134,8 @@ class SchedulerDisaggregationPrefillMixin:
                     device_rows=(
                         host_indices
                         and envs.SGLANG_ENABLE_PD_PREFILL_DSA_PAGES_ASYNC_D2H.get()
+                        # The PP loop's ordering is the audited scope.
+                        and get_parallel().pp_size > 1
                         and not get_parallel().enable_kv_cache_sharding
                         and not get_memory().enable_unified_memory
                     ),
