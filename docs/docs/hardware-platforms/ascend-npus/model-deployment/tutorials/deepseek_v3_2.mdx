@@ -163,13 +163,19 @@ python3 -m sglang.launch_server \
     --moe-dense-tp-size 1 \
     --enable-dp-attention --dp-size 8 \
     --enable-dp-lm-head \
+    --reasoning-parser deepseek-v3 \
+    --tool-call-parser deepseekv32 \
+    --mem-fraction-static 0.8
+```
+
+The command above runs without speculative decoding. To enable NEXTN speculative decoding with the built-in MTP head,
+insert these flags before the last line of the launch command:
+
+```shell
     --speculative-algorithm NEXTN \
     --speculative-num-steps 3 \
     --speculative-eagle-topk 1 \
     --speculative-num-draft-tokens 4 \
-    --reasoning-parser deepseek-v3 \
-    --tool-call-parser deepseekv32 \
-    --mem-fraction-static 0.8
 ```
 
 For complete configurations and benchmark data, see the

@@ -67,7 +67,7 @@ For multi-node deployment, download the weights to a shared directory accessible
 
 - [Qwen3-235B-A22B-Instruct-2507](https://www.modelscope.cn/models/Qwen/Qwen3-235B-A22B-Instruct-2507) (BF16, 470.21GB)
 - [Qwen3-235B-A22B-W8A8](https://www.modelscope.cn/models/vllm-ascend/Qwen3-235B-A22B-W8A8) (W8A8 quantized version, 236.80GB)
-- [Qwen3-235B-A22B-Eagle3](https://www.modelscope.cn/models/nv-community/Qwen3-235B-A22B-Eagle3) (EAGLE3 draft model for speculative decoding)
+- [Qwen3-235B-A22B-Eagle3](https://www.modelscope.cn/models/nv-community/Qwen3-235B-A22B-Eagle3) (EAGLE3 draft model, used in the best practices)
 
 <Info>
 The BF16 variant (470.21GB) can be deployed on 16 × 64GB of device memory (`--tp-size 16`), which corresponds to one full
@@ -136,17 +136,15 @@ docker exec -it "$NAME" bash
 
 Single-node deployment completes both prefill and decode within the same node (PD mixed mode), suitable for scenarios
 with limited hardware resources. The command below deploys `Qwen/Qwen3-235B-A22B-Instruct-2507` on all 8 A3 Series
-cards of one node (16 dies) with TP16 and EAGLE3 speculative decoding.
+cards of one node (16 dies) with TP16.
 
 ```shell
 # ============================================================
 # Before running, update the following variables:
 #   MODEL_PATH: path to the model weights directory
-#   DRAFT_MODEL_PATH: path to the draft model weights directory
 # ============================================================
 
 MODEL_PATH=/path/to/Qwen3-235B-A22B-Instruct-2507
-DRAFT_MODEL_PATH=/path/to/Qwen3-235B-A22B-Eagle3
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
@@ -163,12 +161,6 @@ python3 -m sglang.launch_server \
     --tp-size 16 \
     --mem-fraction-static 0.78 \
     --enable-dp-lm-head \
-    --speculative-algorithm EAGLE3 \
-    --speculative-draft-model-path $DRAFT_MODEL_PATH \
-    --speculative-num-steps 4 \
-    --speculative-eagle-topk 1 \
-    --speculative-num-draft-tokens 5 \
-    --speculative-draft-model-quantization unquant \
     --reasoning-parser qwen3 \
     --tool-call-parser qwen
 ```

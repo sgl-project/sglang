@@ -61,7 +61,7 @@ For multi-node deployment, download the weights to a shared directory accessible
 
 - [Qwen3-8B](https://www.modelscope.cn/models/Qwen/Qwen3-8B) (BF16, 16.40GB)
 - [Qwen3-8B-W8A8](https://www.modelscope.cn/models/vllm-ascend/Qwen3-8B-w8a8) (W8A8 quantized version, 11.27GB)
-- [Eagle3-Qwen3-8B-zh](https://www.modelscope.cn/models/Zjcxy-SmartAI/Eagle3-Qwen3-8B-zh) (EAGLE3 draft model for speculative decoding)
+- [Eagle3-Qwen3-8B-zh](https://www.modelscope.cn/models/Zjcxy-SmartAI/Eagle3-Qwen3-8B-zh) (EAGLE3 draft model, used in the best practices)
 
 <Info>
 We recommend deploying the W8A8 variant for reduced resource usage and higher throughput.
@@ -133,11 +133,9 @@ with limited hardware resources. Use the `Qwen/Qwen3-8B` checkpoint on one A3 Se
 # ============================================================
 # Before running, update the following variables:
 #   MODEL_PATH: path to the model weights directory
-#   DRAFT_MODEL_PATH: path to the draft model weights directory
 # ============================================================
 
 MODEL_PATH=/path/to/Qwen3-8B
-DRAFT_MODEL_PATH=/path/to/Eagle3-Qwen3-8B-zh
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
@@ -153,12 +151,6 @@ python3 -m sglang.launch_server \
     --tp-size 2 \
     --dtype bfloat16 \
     --mem-fraction-static 0.894 \
-    --speculative-algorithm EAGLE3 \
-    --speculative-draft-model-path $DRAFT_MODEL_PATH \
-    --speculative-num-steps 3 \
-    --speculative-eagle-topk 1 \
-    --speculative-num-draft-tokens 4 \
-    --speculative-draft-model-quantization unquant \
     --reasoning-parser qwen3 \
     --tool-call-parser qwen
 ```

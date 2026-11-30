@@ -61,7 +61,7 @@ For multi-node deployment, download the weights to a shared directory accessible
 
 - [Qwen3-30B-A3B-Instruct-2507](https://www.modelscope.cn/models/Qwen/Qwen3-30B-A3B-Instruct-2507) (BF16, 61.08GB, recommended)
 - [Qwen3-30B-A3B-w8a8](https://www.modelscope.cn/models/Eco-Tech/Qwen3-30B-A3B-w8a8) (W8A8 quantized version, 31.29GB)
-- [Qwen3-a3B_eagle3](https://www.modelscope.cn/models/vllm-ascend/Qwen3-a3B_eagle3) (EAGLE3 draft model for speculative decoding)
+- [Qwen3-a3B_eagle3](https://www.modelscope.cn/models/vllm-ascend/Qwen3-a3B_eagle3) (EAGLE3 draft model, used in the best practices)
 
 <Info>
 Both variants fit within a single 64GB die. For single-node deployment, `--tp-size 1` is sufficient on A3 Series.
@@ -133,11 +133,9 @@ with TP2.
 # ============================================================
 # Before running, update the following variables:
 #   MODEL_PATH: path to the model weights directory
-#   DRAFT_MODEL_PATH: path to the draft model weights directory
 # ============================================================
 
 MODEL_PATH=/path/to/Qwen3-30B-A3B-Instruct-2507
-DRAFT_MODEL_PATH=/path/to/Qwen3-a3B_eagle3
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
@@ -154,12 +152,6 @@ python3 -m sglang.launch_server \
     --tp-size 2 \
     --dtype bfloat16 \
     --mem-fraction-static 0.85 \
-    --speculative-algorithm EAGLE3 \
-    --speculative-draft-model-path $DRAFT_MODEL_PATH \
-    --speculative-num-steps 7 \
-    --speculative-eagle-topk 1 \
-    --speculative-num-draft-tokens 8 \
-    --speculative-draft-model-quantization unquant \
     --reasoning-parser qwen3 \
     --tool-call-parser qwen
 ```

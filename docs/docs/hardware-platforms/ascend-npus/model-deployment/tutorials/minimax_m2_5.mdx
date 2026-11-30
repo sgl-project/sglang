@@ -61,7 +61,7 @@ Before following this tutorial, complete the environment setup in the documents 
 Before downloading model weights, check the model size to reserve enough disk space.
 
 - [MiniMax-M2.5-w8a8-QuaRot](https://www.modelscope.cn/models/Eco-Tech/MiniMax-M2.5-w8a8-QuaRot) (W8A8 quantized version, 230.82GB)
-- [MiniMax-M2.5-eagle-model](https://www.modelscope.cn/models/sgl-npu/MiniMax-M2.5-eagel-model-0318) (EAGLE3 draft model for speculative decoding)
+- [MiniMax-M2.5-eagle-model](https://www.modelscope.cn/models/sgl-npu/MiniMax-M2.5-eagel-model-0318) (EAGLE3 draft model, used in the best practices)
 
 <Info>
 The W8A8 variant (230.82GB) can be deployed on 8 × 64GB of device memory (`--tp-size 8`), which corresponds to
@@ -128,18 +128,15 @@ docker exec -it "$NAME" bash
 
 Single-node deployment completes both prefill and decode within the same node (PD mixed mode), suitable for scenarios
 with limited hardware resources. The command below deploys `MiniMax-M2.5-w8a8-QuaRot` on 4 A3 Series cards (8 dies)
-with TP8 and EAGLE3 speculative decoding.
+with TP8.
 
 ```shell
 # ============================================================
 # Before running, update the following variables:
 #   MODEL_PATH: path to the model weights directory
-#   DRAFT_MODEL_PATH: path to the draft model weights directory
 # ============================================================
 
 MODEL_PATH=/path/to/MiniMax-M2.5-w8a8-QuaRot
-DRAFT_MODEL_PATH=/path/to/MiniMax-M2.5-eagle-model
-export PYTHONPATH=${DRAFT_MODEL_PATH}:$PYTHONPATH
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
@@ -149,7 +146,6 @@ export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
 export HCCL_BUFFSIZE=128
 export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=640
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
-export SGLANG_EXTERNAL_MODEL_PACKAGE=custom_eagle3
 
 python3 -m sglang.launch_server \
     --model-path $MODEL_PATH \
@@ -162,12 +158,6 @@ python3 -m sglang.launch_server \
     --moe-a2a-backend deepep \
     --deepep-mode auto \
     --quantization modelslim \
-    --speculative-algorithm EAGLE3 \
-    --speculative-draft-model-path $DRAFT_MODEL_PATH \
-    --speculative-num-steps 3 \
-    --speculative-eagle-topk 1 \
-    --speculative-num-draft-tokens 4 \
-    --speculative-draft-model-quantization unquant \
     --dtype bfloat16 \
     --reasoning-parser minimax-append-think \
     --tool-call-parser minimax-m2

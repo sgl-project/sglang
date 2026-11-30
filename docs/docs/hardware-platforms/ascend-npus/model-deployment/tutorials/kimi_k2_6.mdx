@@ -68,7 +68,7 @@ For multi-node deployment, download the weights to a shared directory accessible
 
 - [Kimi-K2.6](https://www.modelscope.cn/models/moonshotai/Kimi-K2.6) (BF16, 595.21GB)
 - [Kimi-K2.6-w4a8](https://www.modelscope.cn/models/Eco-Tech/Kimi-K2.6-w4a8) (W4A8 quantized version, 535.91GB)
-- [kimi-k2.6-eagle3](https://www.modelscope.cn/models/lightseekorg/kimi-k2.6-eagle3) (EAGLE3 draft model for speculative decoding)
+- [kimi-k2.6-eagle3](https://www.modelscope.cn/models/lightseekorg/kimi-k2.6-eagle3) (EAGLE3 draft model, used in the best practices)
 - You can use [msmodelslim](https://gitcode.com/Ascend/msmodelslim) to quantize `Kimi-K2.6-w4a8` from `Kimi-K2.6`.
 
 <Info>
@@ -141,11 +141,9 @@ with limited hardware resources. The command below deploys `Kimi-K2.6-w4a8` on 8
 # ============================================================
 # Before running, update the following variables:
 #   MODEL_PATH: path to the model weights directory
-#   DRAFT_MODEL_PATH: path to the draft model weights directory
 # ============================================================
 
 MODEL_PATH=/path/to/Kimi-K2.6-w4a8
-DRAFT_MODEL_PATH=/path/to/kimi-k2.6-eagle3
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
@@ -172,12 +170,6 @@ python3 -m sglang.launch_server \
     --enable-dp-attention --dp-size 16 \
     --moe-a2a-backend deepep \
     --deepep-mode auto \
-    --speculative-algorithm EAGLE3 \
-    --speculative-draft-model-path $DRAFT_MODEL_PATH \
-    --speculative-num-steps 4 \
-    --speculative-eagle-topk 1 \
-    --speculative-num-draft-tokens 5 \
-    --speculative-draft-model-quantization unquant \
     --reasoning-parser kimi_k2 \
     --tool-call-parser kimi_k2
 ```

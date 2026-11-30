@@ -176,7 +176,6 @@ sglang serve \
     --max-running-requests 64 \
     --dtype bfloat16 --mamba-ssm-dtype bfloat16 \
     --enable-multimodal --mm-attention-backend ascend_attn \
-    --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \
     --attn-dp-size 2 --enable-dp-lm-head \
     --cuda-graph-bs-decode 8 12 16 20 24 32
 ```
@@ -230,7 +229,6 @@ sglang serve \
     --max-running-requests 64 \
     --dtype bfloat16 --mamba-ssm-dtype bfloat16 \
     --enable-multimodal --mm-attention-backend ascend_attn \
-    --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \
     --attn-dp-size 2 --enable-dp-lm-head \
     --cuda-graph-bs-decode 8 12 16 20 24 32 \
     --quantization modelslim
@@ -238,6 +236,16 @@ sglang serve \
 
   </Tab>
 </Tabs>
+
+The commands above run without speculative decoding. To enable NEXTN speculative decoding with the built-in MTP head,
+insert these flags before the last line of the launch command:
+
+```shell
+    --speculative-algorithm NEXTN \
+    --speculative-num-steps 3 \
+    --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 4 \
+```
 
 For the complete benchmark data and additional single-node configurations, see
 [Qwen3.6-27B Best Practice — PD Mixed On A3 Series](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_6_27b#single-node-pd-mixed).
