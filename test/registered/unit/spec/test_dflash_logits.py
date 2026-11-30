@@ -561,17 +561,25 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
 
     rounds = [worker_mod.DFlashWorkerV2._accept_block(worker, **inputs) for _ in "ab"]
 
-    for slot, (_, commit_lens, _, out_tokens, new_seq_lens, _) in enumerate(rounds):
-        assert out_tokens.tolist() == [[11, 2, 3, 0], [4, 5, 6, 12], [7, 13, 0, 0]]
-        assert commit_lens.dtype == torch.int32
-        assert commit_lens.tolist() == [1, 4, 2]
+    for slot, accept in enumerate(rounds):
+        assert accept.out_tokens.tolist() == [
+            [11, 2, 3, 0],
+            [4, 5, 6, 12],
+            [7, 13, 0, 0],
+        ]
+        assert accept.commit_lens.dtype == torch.int32
+        assert accept.commit_lens.tolist() == [1, 4, 2]
         if branch == "triton_failed":
-            assert new_seq_lens is None
+            assert accept.new_seq_lens is None
             continue
-        assert new_seq_lens.tolist() == [101, 204, 302]
-        assert out_tokens.data_ptr() == worker._out_tokens_bufs[slot].data_ptr()
-        assert commit_lens.data_ptr() == worker._commit_lens_bufs[slot].data_ptr()
-        assert new_seq_lens.data_ptr() == worker._new_seq_lens_bufs[slot].data_ptr()
+        assert accept.new_seq_lens.tolist() == [101, 204, 302]
+        assert accept.out_tokens.data_ptr() == worker._out_tokens_bufs[slot].data_ptr()
+        assert (
+            accept.commit_lens.data_ptr() == worker._commit_lens_bufs[slot].data_ptr()
+        )
+        assert (
+            accept.new_seq_lens.data_ptr() == worker._new_seq_lens_bufs[slot].data_ptr()
+        )
     assert len(launches) == (0 if branch == "triton_failed" else 2)
 
 
