@@ -143,6 +143,7 @@ from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
@@ -248,7 +249,6 @@ from sglang.srt.managers.req_types import (
     MultimodalProcessorOutput,
 )
 from sglang.srt.managers.schedule_batch import (
-    DecodeRows,
     NextBatchPlan,
     Req,
     ScheduleBatch,
@@ -5523,28 +5523,18 @@ class Scheduler(
         return forward_done
 
     def _set_sampling_step_state(self, batch: ScheduleBatch, mb_id: int = 0) -> None:
-        # A beam tail's member rows follow the requests' rows; they take no params.
-        num_reqs = len(batch.reqs)
-        req_pool_indices = batch.req_pool_indices[:num_reqs]
-        req_pool_indices_cpu = batch.req_pool_indices_cpu[:num_reqs]
         if not batch.forward_mode.is_decode():
+            # A beam tail's member rows follow the requests' rows; they take no params.
+            num_reqs = len(batch.reqs)
             rows = self.sampling_params_pool.gather(
-                req_pool_indices, req_pool_indices_cpu
+                batch.req_pool_indices[:num_reqs],
+                batch.req_pool_indices_cpu[:num_reqs],
             )
         else:
             decode_rows = self.decode_rows.get(mb_id)
-            slots = req_pool_indices_cpu.tolist()
-            if (
-                decode_rows is None
-                or decode_rows.reqs != batch.reqs
-                or decode_rows.slots != slots
-            ):
-                decode_rows = self.decode_rows[mb_id] = DecodeRows(
-                    reqs=list(batch.reqs),
-                    slots=slots,
-                    sampling_rows=self.sampling_params_pool.gather(
-                        req_pool_indices, req_pool_indices_cpu
-                    ),
+            if decode_rows is None or not decode_rows.matches(batch):
+                decode_rows = self.decode_rows[mb_id] = DecodeRows.build(
+                    batch, self.sampling_params_pool
                 )
             rows = decode_rows.sampling_rows.for_another_launch()
         batch.sampling_info.set_step_state(

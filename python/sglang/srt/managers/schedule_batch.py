@@ -2011,17 +2011,6 @@ def branch_checkpoint(
 
 
 @dataclasses.dataclass
-class DecodeRows:
-    """The sampling rows a decode step reads from its requests' slots of the
-    sampling params pool. Consecutive decode steps share them while the same
-    requests stay in the same order, each in the same slot."""
-
-    reqs: List[Req]
-    slots: List[int]
-    sampling_rows: SamplingRows
-
-
-@dataclasses.dataclass
 class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     """Store all information of a batch on the scheduler."""
 
