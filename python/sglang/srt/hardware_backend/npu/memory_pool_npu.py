@@ -1648,30 +1648,39 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
 
     def _get_kv_cache_cpu_copy(self, indices):
         chunk_size = self.cpu_offloading_chunk_size
-        kv_cache_cpu = []
-        for local_layer_id in range(self.layer_num):
-            buffers = self._get_kv_cache_layer_buffers(local_layer_id)
-            layer_chunks = []
-            for i in range(0, len(indices), chunk_size):
-                chunk_indices = indices[i : i + chunk_size]
-                rows_per_buffer = self._cpu_offload_kv_rows(chunk_indices, buffers)
+        layers = [
+            self._get_kv_cache_layer_buffers(layer) for layer in range(self.layer_num)
+        ]
+        if not layers:
+            return []
+        kv_cache_cpu = [[] for _ in layers]
+        for i in range(0, len(indices), chunk_size):
+            # K and RoPE buffers have uniform geometry across the stack.
+            rows_per_buffer = self._cpu_offload_kv_rows(
+                indices[i : i + chunk_size], layers[0]
+            )
+            for buffers, layer_chunks in zip(layers, kv_cache_cpu, strict=True):
                 layer_chunks.append(
                     [
                         buffer[rows].to("cpu", non_blocking=True)
                         for buffer, rows in zip(buffers, rows_per_buffer, strict=True)
                     ]
                 )
-            kv_cache_cpu.append(layer_chunks)
         return kv_cache_cpu
 
     def _load_kv_cache_cpu_copy(self, kv_cpu, indices):
         chunk_size = self.cpu_offloading_chunk_size
-        for local_layer_id in range(self.layer_num):  # each layer
-            buffers = self._get_kv_cache_layer_buffers(local_layer_id)
-            for i in range(0, len(indices), chunk_size):  # a chunk of kv rows
-                chunk_indices = indices[i : i + chunk_size]
+        layers = [
+            self._get_kv_cache_layer_buffers(layer) for layer in range(self.layer_num)
+        ]
+        if not layers:
+            return
+        for i in range(0, len(indices), chunk_size):
+            rows_per_buffer = self._cpu_offload_kv_rows(
+                indices[i : i + chunk_size], layers[0]
+            )
+            for local_layer_id, buffers in enumerate(layers):
                 chunk = kv_cpu[local_layer_id][i // chunk_size]
-                rows_per_buffer = self._cpu_offload_kv_rows(chunk_indices, buffers)
                 for buffer, cpu, rows in zip(
                     buffers, chunk, rows_per_buffer, strict=True
                 ):

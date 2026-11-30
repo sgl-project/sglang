@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -20,12 +21,15 @@ class TestNPUMLANZCPUOffload(unittest.TestCase):
                 with self.subTest(dtype=dtype, layout=layout, owner=owner):
                     self._check_round_trip(dtype, layout, owner)
 
-    def _check_round_trip(self, dtype, layout, owner):
+    def test_dcp_nz_indices_are_reused_across_layers(self):
+        self._check_round_trip(torch.bfloat16, "nz", "dcp", layers=3)
+
+    def _check_round_trip(self, dtype, layout, owner, *, layers=1):
         pool = object.__new__(NPUMLATokenToKVPool)
         pool.page_size = 4
         pool.index_kpool = 1
         pool.start_layer = 5
-        pool.layer_num = 1
+        pool.layer_num = layers
         pool.cpu_offloading_chunk_size = 2
         pool.kv_lora_rank = 64
         pool.qk_rope_head_dim = 32
@@ -35,12 +39,18 @@ class TestNPUMLANZCPUOffload(unittest.TestCase):
         pool.is_draft_worker = owner == "draft"
         pool.dcp_size, pool.dcp_rank = (1, 0) if owner == "local" else (2, 1)
 
-        def make_buffer(width):
-            values = torch.arange(8 * pool.page_size * width).remainder(97)
+        def make_buffer(width, layer):
+            values = (torch.arange(8 * pool.page_size * width) + 7 * layer).remainder(
+                97
+            )
             return values.to(dtype).view(8, pool.page_size, 1, width)
 
-        pool.k_buffer = [make_buffer(pool.kv_lora_rank)]
-        pool.v_buffer = [make_buffer(pool.qk_rope_head_dim)]
+        pool.k_buffer = [
+            make_buffer(pool.kv_lora_rank, layer) for layer in range(layers)
+        ]
+        pool.v_buffer = [
+            make_buffer(pool.qk_rope_head_dim, layer) for layer in range(layers)
+        ]
         source = torch.tensor([1, 3, 4, 5, 7, 8])
         destination = source + 8
         # Rank 1 owns global pages 1 and 3. Their local pages are 0 and 1.
@@ -64,8 +74,12 @@ class TestNPUMLANZCPUOffload(unittest.TestCase):
                 dst_page, dst_slot = divmod(dst, slots)
                 want[dst_page, dst_slot].copy_(buffer[src_page, src_slot])
 
-        saved = pool._get_kv_cache_cpu_copy(source)
-        pool._load_kv_cache_cpu_copy(saved, destination)
+        with patch.object(
+            pool, "_copy_indices_for_buffer", wraps=pool._copy_indices_for_buffer
+        ) as localize:
+            saved = pool._get_kv_cache_cpu_copy(source)
+            pool._load_kv_cache_cpu_copy(saved, destination)
+        self.assertEqual(localize.call_count, 6)  # Three chunks in each direction.
 
         for buffer, want in zip(buffers, expected, strict=True):
             torch.testing.assert_close(buffer, want, rtol=0, atol=0)
