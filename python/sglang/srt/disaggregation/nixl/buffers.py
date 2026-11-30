@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import enum
-from typing import Iterable, List, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import msgspec
 import numpy as np
@@ -102,6 +102,37 @@ class BufferKeys(msgspec.Struct, frozen=True):
         for keys, values in zip(self.state, state_data_ptrs):
             pairs += zip(keys, values)
         return pairs
+
+
+KV_MEM_KINDS = {"VRAM", "DRAM"}
+
+
+def normalize_kv_mem_kinds(kinds: Optional[List[str]], expected_len: int) -> List[str]:
+    if kinds is None:
+        return ["VRAM"] * expected_len
+    kinds = [str(kind) for kind in kinds]
+    if len(kinds) != expected_len:
+        raise ValueError(
+            f"kv_data_mem_kinds length mismatch: got {len(kinds)}, "
+            f"expected {expected_len}"
+        )
+    invalid = sorted(set(kinds) - KV_MEM_KINDS)
+    if invalid:
+        raise ValueError(f"Unsupported NIXL KV memory kind(s): {invalid}")
+    return kinds
+
+
+def buffer_devices(
+    *, keys: BufferKeys, kv_mem_kinds: Sequence[str], gpu_id: int
+) -> Dict[BufferKey, int]:
+    """Registration device of each buffer: -1 for host memory, else the GPU."""
+    return dict(
+        keys.pair(
+            [-1 if kind == "DRAM" else gpu_id for kind in kv_mem_kinds],
+            [-1] * len(keys.aux),
+            [[gpu_id] * len(state) for state in keys.state],
+        )
+    )
 
 
 def copy_ranges(blocks: Iterable[Tuple[int, int, int]]) -> npt.NDArray[np.uint64]:

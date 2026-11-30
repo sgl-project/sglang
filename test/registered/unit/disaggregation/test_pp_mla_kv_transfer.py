@@ -8,6 +8,7 @@ from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.nixl_utils import nixl_peer_layout
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
@@ -58,7 +59,7 @@ class _StubKVManager:
 
 
 def _peer(*, n_dst: int, dst_kv_layer_ids: list = (), item_len: int = ITEM_LEN):
-    return SimpleNamespace(
+    return nixl_peer_layout(
         dst_kv_layer_ids=list(dst_kv_layer_ids),
         dst_kv_item_lens=[item_len] * n_dst,
     )
@@ -66,7 +67,7 @@ def _peer(*, n_dst: int, dst_kv_layer_ids: list = (), item_len: int = ITEM_LEN):
 
 def _resolve(manager, peer, n_src, n_dst):
     return NixlKVManager._build_transfer_dst_indices(
-        manager, peer_info=peer, n_src=n_src, n_dst=n_dst
+        manager, layout=peer, n_src=n_src, n_dst=n_dst
     )
 
 
