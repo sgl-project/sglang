@@ -466,7 +466,7 @@ class StagingBuffer:
         Resolved per call: the current stream is thread-local and the transfer
         workers run on their own threads. This edge does not order the gather
         after the prefill forward that wrote the KV rows. An early cached-prefix
-        send (under overlap or PP) and an intermediate chunk send under PP queue
+        send under overlap and an intermediate chunk send under PP queue
         a chunk while that forward may still be running, and
         TransferKVChunk.wait_event, synchronized before the gather, provides the
         ordering; every other send runs after the forward has resolved.
