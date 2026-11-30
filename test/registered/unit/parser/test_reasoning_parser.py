@@ -451,6 +451,15 @@ class TestStep5Detector(CustomTestCase):
             '<tool_call>{"code": "<think>x"}</tool_call>',
         )
 
+    def test_continued_prefix_inside_a_tool_call_is_normal_text(self):
+        detector = Step5Detector(
+            continue_final_message=True,
+            previous_content="plan<tool_call>\n<function=write>\n<parameter=code>\n",
+        )
+        result = detector.parse_streaming_increment("print(1)\n</parameter>")
+        self.assertEqual(result.reasoning_text, "")
+        self.assertEqual(result.normal_text, "print(1)\n</parameter>")
+
     def test_think_in_tool_arguments_of_the_first_chunk_is_kept(self):
         result = Step5Detector().parse_streaming_increment(
             'plan<tool_call>{"code": "<think>x"}</tool_call>'

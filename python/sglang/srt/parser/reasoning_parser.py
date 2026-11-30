@@ -543,6 +543,8 @@ class Step5Detector(BaseReasoningFormatDetector):
             previous_content=previous_content,
             force_nonempty_content=force_nonempty_content,
         )
+        if self._find_tool_start(self.previous_content) != -1:
+            self._in_reasoning = False
 
     def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
         # The template opens the think block; text after it ends cannot reopen it,
