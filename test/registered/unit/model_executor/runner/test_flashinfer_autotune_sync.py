@@ -30,7 +30,7 @@ from sglang.srt.model_executor.runner.flashinfer_autotune import (
     _drop_diverged_autotune_cache,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.test.test_utils import CustomTestCase, find_available_port
+from sglang.test.test_utils import CustomTestCase, find_available_port, run_in_child
 
 ENV = {"flashinfer_version": "0.6.17", "gpu": "NVIDIA GB300"}
 
@@ -113,11 +113,15 @@ class TestDropDivergedAutotuneCache(CustomTestCase):
         self.dir = Path(self.tmp.name)
 
     def _run_gate(self, scenarios) -> list:
-        """Gate each scenario's per-rank caches in one spawn; return what each
+        """Gate each scenario's per-rank caches in one launch; return what each
         rank kept, per scenario."""
         world_size = len(scenarios[0])
         port = find_available_port(23456)
-        ctx = multiprocessing.get_context("spawn")
+        # A forked child reuses this process's imports, but cannot reach the CUDA
+        # driver once this process may have; a GPU host keeps spawn.
+        ctx = multiprocessing.get_context(
+            "spawn" if torch.cuda.is_available() else "fork"
+        )
         procs, readers = [], []
         for rank in range(world_size):
             paths = []
@@ -127,8 +131,8 @@ class TestDropDivergedAutotuneCache(CustomTestCase):
                 paths.append(str(path))
             reader, writer = ctx.Pipe(duplex=False)
             proc = ctx.Process(
-                target=_gate_worker,
-                args=(rank, world_size, port, paths, writer),
+                target=run_in_child,
+                args=(_gate_worker, rank, world_size, port, paths, writer),
             )
             proc.start()
             writer.close()

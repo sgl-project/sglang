@@ -1,20 +1,22 @@
-"""Sampler._sync_token_ids_across_tp skips the all-reduce on a one-rank TP sync group."""
+"""Sampler._sync_token_ids_across_tp reduces sampled token ids with min across a two-rank TP group."""
 
 import socket
 import unittest
 from types import SimpleNamespace
-from unittest import mock
 
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    maybe_stub_sgl_kernel,
+    run_in_child,
+)
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.layers import sampler as sampler_module
 from sglang.srt.layers.sampler import Sampler
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
@@ -48,37 +50,15 @@ def _two_rank_worker(rank: int, port: int, results) -> None:
 
 
 class TestSamplerTokenIdSync(CustomTestCase):
-    @classmethod
-    def setUpClass(cls):
-        dist.init_process_group(
-            "gloo",
-            init_method=f"tcp://127.0.0.1:{_free_port()}",
-            rank=0,
-            world_size=1,
-        )
-
-    @classmethod
-    def tearDownClass(cls):
-        dist.destroy_process_group()
-
-    def _sync(self, batch, sync_env=False):
-        ids = torch.tensor([5, 1, 7])
-        with (
-            mock.patch.object(sampler_module, "SYNC_TOKEN_IDS_ACROSS_TP", sync_env),
-            mock.patch.object(
-                torch.distributed, "all_reduce", wraps=torch.distributed.all_reduce
-            ) as all_reduce,
-        ):
-            _sampler(dist.group.WORLD)._sync_token_ids_across_tp(ids, batch)
-        return ids, all_reduce
-
     def test_two_rank_group_still_reduces_with_min(self):
-        ctx = mp.get_context("spawn")
+        ctx = mp.get_context("fork")
         with ctx.Manager() as manager:
             results = manager.dict()
             port = _free_port()
             procs = [
-                ctx.Process(target=_two_rank_worker, args=(rank, port, results))
+                ctx.Process(
+                    target=run_in_child, args=(_two_rank_worker, rank, port, results)
+                )
                 for rank in range(2)
             ]
             for p in procs:
