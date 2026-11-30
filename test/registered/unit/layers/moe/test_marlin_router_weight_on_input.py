@@ -154,6 +154,25 @@ class TestMarlinRouterWeightOnInput(CustomTestCase):
             with self.assertRaisesRegex(RuntimeError, "not supported by Marlin"):
                 method.process_weights_after_loading(layer)
 
+    def test_mxfp4_marlin_method_refuses_router_weight_on_input_with_w13_bias(self):
+        """Mxfp4MarlinMoEMethod passes a w13 bias to the Marlin runner when the
+        layer has one, so such a layer with its router weight on the input
+        stops at weight prep."""
+        from sglang.srt.layers.quantization import mxfp4_marlin_moe
+
+        method = mxfp4_marlin_moe.Mxfp4MarlinMoEMethod.__new__(
+            mxfp4_marlin_moe.Mxfp4MarlinMoEMethod
+        )
+        method._fp8 = mock.Mock()
+        layer = torch.nn.Module()
+        layer.hidden_size, layer.intermediate_size_per_partition = 256, 128
+        layer.moe_runner_config = _runner_config()
+        layer.w13_weight_bias = torch.nn.Parameter(torch.zeros(4, 256))
+        platform = SimpleNamespace(is_sm90=True, is_sm120=False)
+        with mock.patch.object(mxfp4_marlin_moe, "get_platform", return_value=platform):
+            with self.assertRaisesRegex(RuntimeError, "Marlin constraints"):
+                method.process_weights_after_loading(layer)
+
     def test_fused_marlin_moe_refuses_router_weight_on_input_with_w1_bias(self):
         """Marlin adds the w1 bias before it weights GEMM1's rows, so the call
         stops before any kernel runs."""

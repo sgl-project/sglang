@@ -163,7 +163,12 @@ class Mxfp4MarlinMoEMethod:
         if not get_platform().is_sm90 and not get_platform().is_sm120:
             raise RuntimeError("MXFP4 Marlin requires SM90 or SM120.")
 
-        if not check_moe_marlin_supports_layer(layer, 32, allow_tile_padding=True):
+        if not check_moe_marlin_supports_layer(
+            layer,
+            32,
+            allow_tile_padding=True,
+            has_w13_bias=getattr(layer, "w13_weight_bias", None) is not None,
+        ):
             raise RuntimeError(
                 "Current MXFP4 MoE layer does not satisfy Marlin constraints."
             )
