@@ -1,6 +1,7 @@
 import math
 import pickle
 import random
+import tempfile
 import uuid
 from argparse import Namespace
 from dataclasses import dataclass
@@ -361,7 +362,16 @@ def sample_generated_shared_prefix_requests(
     if should_cache:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         print(f"Caching generated input data to {cache_path}")
-        with open(cache_path, "wb") as f:
-            pickle.dump(input_requests, f)
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=cache_path.parent, prefix=".gsp-", delete=False
+            ) as f:
+                temporary_path = Path(f.name)
+                pickle.dump(input_requests, f)
+            temporary_path.replace(cache_path)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
 
     return input_requests
