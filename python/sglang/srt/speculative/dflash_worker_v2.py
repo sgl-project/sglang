@@ -3666,12 +3666,12 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         def accept_core(logits, info):
             # Drop the shard here, after run's NaN probe read it: the skip
-            # requires no stage that edits the logits and no logprobs, so
-            # neither the stages nor commit read it.
+            # requires no stage that edits the logits, no logprobs, and no
+            # sampling mask, so nothing after the accept reads it.
             target_predict = None
             if argmax_on_shard:
-                target_predict, logits = target_lp.deferred_argmax(logits), None
-                logits_output.next_token_logits = None
+                target_predict = target_lp.deferred_argmax(logits)
+                logits = logits_output.next_token_logits = None
             return self._accept_block(
                 candidates=draft_tokens,
                 next_token_logits=logits,
