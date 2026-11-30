@@ -21,7 +21,20 @@ from sglang.kernels.ops.moe.inkling_moe import (
     compute_grouped_gemm_metadata,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
+
+
+@triton.jit
+def _e4m3_bits_to_f16(b):
+    """OCP e4m3fn bytes (as int32) -> FP16 with integer ops, bitwise torch's
+    float8_e4m3fn -> float16 for all 256 codes. e4m3's exponent and mantissa land in
+    FP16's low exponent and top mantissa bits; * 2^8 is the bias difference (15 - 7),
+    exact for subnormals too. The NaN codes keep their mantissa as torch does."""
+    bits = (((b & 0x80) << 8) | ((b & 0x7F) << 7)).to(tl.int16)
+    value = bits.to(tl.float16, bitcast=True) * 256.0
+    nan = (bits | 0x7C00).to(tl.float16, bitcast=True)
+    return tl.where((b & 0x7F) == 0x7F, nan, value)
 
 
 @triton.jit
@@ -72,11 +85,22 @@ def _mxfp8_weight_tile(
     K: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    INT_DECODE: tl.constexpr,
 ):
     """(BN, BK) BF16 tile of e4m3 values times their ue8m0 block-32 scales."""
     rows = expert * N + cols
     k = k0 + tl.arange(0, BK)
-    w = tl.load(W + rows[:, None] * K + k[None, :], col_mask[:, None]).to(tl.float32)
+    if INT_DECODE:
+        # Off gfx950 Triton emulates the fp8 -> fp32 convert in software.
+        b = tl.load(
+            W.to(tl.pointer_type(tl.uint8)) + rows[:, None] * K + k[None, :],
+            col_mask[:, None],
+        )
+        w = _e4m3_bits_to_f16(b.to(tl.int32)).to(tl.float32)
+    else:
+        w = tl.load(W + rows[:, None] * K + k[None, :], col_mask[:, None]).to(
+            tl.float32
+        )
     scale_cols = k0 // 32 + tl.arange(0, BK // 32)
     exponent = tl.load(
         WS + rows[:, None] * (K // 32) + scale_cols[None, :],
@@ -102,6 +126,10 @@ else:
     experts_gluon = None
 # Whether experts can take the MFMA order of experts_gluon (mfma_order_*).
 MFMA_ORDER = experts_gluon is not None
+# Read once: the software MXFP8 tile decodes its e4m3 weights with integer ops.
+MXFP8_INT_DECODE = (
+    not NATIVE_CVT and envs.SGLANG_OPT_INKLING2_ROCM_MXFP8_INT_DECODE.get()
+)
 
 
 @triton.jit
@@ -296,6 +324,7 @@ def _grouped_dequant_gemm(
     BN: tl.constexpr,
     BK: tl.constexpr,
     K_SPLIT: tl.constexpr,
+    MXFP8_INT_DECODE: tl.constexpr,
 ):
     entry = tl.load(Schedule + tl.program_id(0))
     if entry == -1:
@@ -326,7 +355,9 @@ def _grouped_dequant_gemm(
         elif NATIVE_CVT:
             w = _mxfp8_native_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
         else:
-            w = _mxfp8_weight_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
+            w = _mxfp8_weight_tile(
+                W, WS, expert, cols, col_mask, k0, N, K, BN, BK, MXFP8_INT_DECODE
+            )
         w = w.to(x.dtype)
         acc = tl.dot(x, tl.trans(w), acc)
     # With a split K the partials go to slab `split` of Y, reduced in split order.
@@ -441,6 +472,16 @@ def expert_gemm(
     run the Gluon kernel, which is bitwise the Triton one."""
     dst2src, counts, offsets = route_info.dst2src, route_info.counts, route_info.offsets
     nvfp4 = weight.dtype == torch.uint8
+    if (
+        not nvfp4
+        and MXFP8_INT_DECODE
+        and not NATIVE_CVT
+        and weight.dtype != torch.float8_e4m3fn
+    ):
+        raise TypeError(
+            f"SGLANG_OPT_INKLING2_ROCM_MXFP8_INT_DECODE decodes the MXFP8 weights "
+            f"as OCP float8_e4m3fn bytes; got {weight.dtype}"
+        )
     assert x.dtype == activation_dtype(weight.dtype), x.dtype
     assert not mfma_order or MFMA_ORDER
     num_local = weight.shape[0]
@@ -504,6 +545,7 @@ def expert_gemm(
             cfg.bn,
             cfg.bk,
             k_split,
+            MXFP8_INT_DECODE,
             num_warps=cfg.warps,
             num_stages=cfg.stages,
         )
