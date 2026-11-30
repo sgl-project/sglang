@@ -86,8 +86,8 @@ sgl-eval run gsm8k \\
   },
 
   cells: [
-    ...["bf16", "fp8"].map((quant) => ({
-      match: { hw: "arc_b", variant: "default", quant, strategy: "high-throughput", nodes: "single" },
+    {
+      match: { hw: "arc_b", variant: "default", quant: "bf16", strategy: "high-throughput", nodes: "single" },
       verified: false,
       flags: [
         "--model {{MODEL_NAME}}",
@@ -96,7 +96,18 @@ sgl-eval run gsm8k \\
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
-    })),
+    },
+    {
+      match: { hw: "arc_b", variant: "default", quant: "fp8", strategy: "high-throughput", nodes: "single" },
+      verified: false,
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
     {
       match: { hw: "h200", variant: "default", quant: "bf16", strategy: "high-throughput", nodes: "single" },
       verified: true,

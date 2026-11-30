@@ -113,22 +113,31 @@ export const config = {
   },
 
   cells: [
-    ...[
-      { variant: "3b" },
-      { variant: "8b", mem: "--mem-fraction-static 0.8" },
-    ].map(({ variant, mem }) => ({
-      match: { hw: "arc_b", variant, quant: "bf16", strategy: "balanced", nodes: "single" },
+    {
+      match: { hw: "arc_b", variant: "3b", quant: "bf16", strategy: "balanced", nodes: "single" },
       verified: false,
       env: [],
       flags: [
         "--model {{MODEL_NAME}}",
         "--device xpu",
         "--attention-backend intel_xpu",
-        ...(mem ? [mem] : []),
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
-    })),
+    },
+    {
+      match: { hw: "arc_b", variant: "8b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: false,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--mem-fraction-static 0.8",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
     {
       match: { hw: "h200", variant: "3b", quant: "bf16", strategy: "balanced", nodes: "single" },
       verified: true,
