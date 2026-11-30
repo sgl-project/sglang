@@ -79,6 +79,13 @@ class SamplingRows(NamedTuple):
             watermark=None,
         )
 
+    def for_another_launch(self) -> SamplingRows:
+        """The same rows for another launch of the same requests in the same
+        slots; only `step_penalties` holds per-launch state."""
+        if self.step_penalties is None:
+            return self
+        return self._replace(step_penalties=self.step_penalties.for_another_launch())
+
 
 class SamplingParamsTable:
     """Each request slot's sampling state on the device, one column per slot,

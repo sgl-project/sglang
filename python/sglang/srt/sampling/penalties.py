@@ -389,6 +389,11 @@ class StepPenalties:
             kinds=kinds,
         )
 
+    def for_another_launch(self) -> StepPenalties:
+        """The same rows for another launch, whose penalties are built from the
+        counts then."""
+        return dataclasses.replace(self)
+
     def _params(self, tables: PenaltyTables) -> _StepParams:
         uses_min_new_tokens = bool(self.kinds & _MIN_NEW_TOKENS)
         return _StepParams(
