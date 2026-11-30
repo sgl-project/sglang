@@ -10,12 +10,9 @@ TEST_ROOT = Path(__file__).resolve().parents[2]
 if str(TEST_ROOT) not in sys.path:
     sys.path.insert(0, str(TEST_ROOT))
 
-# Set these before importing the manual module: it reads the values into
-# module-level constants during import.
+# Set this before importing the manual module: it reads the value into a
+# module-level constant during import.
 os.environ.setdefault("SGLANG_ELASTIC_RECOVER_REQUEST_TIMEOUT_S", "300")
-os.environ.setdefault(
-    "SGLANG_ELASTIC_RECOVER_EXTRA_SERVER_ARGS", "--moe-a2a-backend deepep"
-)
 
 from manual.ep.test_elastic_recover import (  # noqa: E402
     TestElasticRecover4To4 as _TestElasticRecover4To4,
