@@ -38,6 +38,50 @@ class TestDecodeSessionPlacement(CustomTestCase):
             forced,
         )
 
+    def test_unbound_requests_prefer_a_captured_next_batch(self):
+        placement = DecodeSessionPlacement(2, reserved_decode_tokens=5)
+        placement.graph_batch_sizes = (1, 2, 4, 8, 16, 32)
+
+        def pick(counts, capacity=(1000, 1000), forced=None):
+            return placement.select(
+                None, 10, 4, [0, 1], [0, 400], counts, capacity, forced
+            )
+
+        self.assertEqual(pick([32, 1]), 1)
+        self.assertEqual(pick([32, 1], forced=0), 0)
+        self.assertEqual(pick([7, 1], capacity=(1000, 405)), 0)
+        self.assertEqual(pick([10, 9]), 0)  # Same padded bucket, compare KV.
+        placement.graph_padding = False
+        self.assertEqual(pick([4, 7]), 1)  # 5 is uncaptured, 8 is exact.
+        placement.graph_batch_sizes = ()
+        self.assertEqual(pick([32, 1]), 0)
+
+    def test_init_reports_intersect_actual_worker_capture_sizes(self):
+        import threading
+
+        ctl = DataParallelController.__new__(DataParallelController)
+        ctl._scheduler_init_info_lock = threading.Lock()
+        ctl._scheduler_init_infos = []
+        ctl.decode_sessions = DecodeSessionPlacement(2)
+
+        def report(sizes):
+            ctl._record_scheduler_init_infos(
+                [
+                    {
+                        "decode_graph_batch_sizes": sizes,
+                        "max_total_num_tokens": 100,
+                        "max_req_len": 90,
+                        "max_req_input_len": 88,
+                    }
+                ]
+            )
+
+        report([1, 4, 7])
+        report([1, 2, 4])
+        self.assertEqual(ctl.decode_sessions.graph_batch_sizes, (1, 4))
+        report([])
+        self.assertEqual(ctl.decode_sessions.graph_batch_sizes, ())
+
     def test_capacity_and_observed_output_budget_affect_new_sessions(self):
         placement = DecodeSessionPlacement(2)
         self.assertEqual(self.select(placement, ("one", None), capacity=[100, 200]), 1)

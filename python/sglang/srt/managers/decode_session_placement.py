@@ -1,6 +1,7 @@
 """Bounded decode session affinity with capacity-aware spill."""
 
 import time
+from bisect import bisect_left
 from collections import OrderedDict
 from dataclasses import dataclass
 
@@ -20,6 +21,7 @@ class DecodeSessionPlacement:
         max_sessions: int = 4096,
         idle_seconds: int = 1800,
         reserved_decode_tokens: int = 0,
+        graph_padding: bool = True,
     ):
         if min(num_ranks, max_sessions, idle_seconds) <= 0:
             raise ValueError("Session placement limits must be positive")
@@ -30,6 +32,8 @@ class DecodeSessionPlacement:
         self.max_sessions = max_sessions
         self.idle_seconds = idle_seconds
         self.reserved_decode_tokens = reserved_decode_tokens
+        self.graph_padding = graph_padding
+        self.graph_batch_sizes: tuple[int, ...] = ()
 
     def _remove(self, key):
         previous = self.sessions.pop(key)
@@ -112,7 +116,20 @@ class DecodeSessionPlacement:
             def score(worker):
                 projected = max(self.retained[worker], live_tokens[worker]) + footprint
                 usage = projected / capacity[worker] if normalize else projected
-                return usage, live_requests[worker], worker
+                next_batch = live_requests[worker] + 1
+                sizes = self.graph_batch_sizes
+                bucket = bisect_left(sizes, next_batch)
+                if bucket < len(sizes):
+                    kv = (
+                        live_tokens[worker]
+                        + input_tokens
+                        + self.reserved_decode_tokens * next_batch
+                    )
+                    if (capacity[worker] > 0 and kv > capacity[worker]) or (
+                        not self.graph_padding and sizes[bucket] != next_batch
+                    ):
+                        bucket = len(sizes)
+                return bucket, usage, live_requests[worker], worker
 
             rank = min(active, key=score)
         if key:
