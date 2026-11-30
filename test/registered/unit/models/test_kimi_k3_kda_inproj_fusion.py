@@ -259,6 +259,7 @@ class TestKimiK3QuarkFp8KDAInProj(CustomTestCase):
             _kda_inproj_fp8_hip=KimiK3KdaInprojFp8Hip(
                 tail_rows=tail,
                 head_tp_size=8,
+                hidden_size=HIDDEN,
                 head_dim=HEAD_DIM,
                 local_num_heads=HEADS_TP,
             ),
@@ -277,7 +278,7 @@ class TestKimiK3QuarkFp8KDAInProj(CustomTestCase):
         cls.split, cls.merged = split, merged
 
     def test_merged_rows_replace_the_wide_weight(self):
-        """The merged rows must be fused_qkvg_proj's only copy, not a second one."""
+        """The merged rows live in fused_qkvg_proj, with no second merged layer."""
         self.assertIsNone(self.merged._qkvgbfa_layer)
         weight = self.merged.fused_qkvg_proj.weight
         self.assertEqual(weight.shape[0], HIDDEN)

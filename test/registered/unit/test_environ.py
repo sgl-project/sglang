@@ -145,8 +145,8 @@ class TestEnvField(unittest.TestCase):
                 self.assertTrue(field.is_set())
 
 
-# (new name, former name, former raw, former parsed, new raw, new parsed); the former
-# value is non-default so a read that ignores the alias shows up.
+# (new name, former name, former raw, former parsed, new raw, new parsed);
+# each former value is non-default, so a read that ignores the alias shows up.
 RENAMED_ENV_ALIASES = [
     (
         "SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ",

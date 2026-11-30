@@ -143,7 +143,7 @@ def _is_quark_channel_fp8(module: nn.Module) -> bool:
         weight.dim() == 2
         and weight.dtype == torch.float8_e4m3fn
         and isinstance(scale, torch.Tensor)
-        and scale.numel() == weight.shape[0]
+        and scale.shape == (weight.shape[0],)
     )
 
 

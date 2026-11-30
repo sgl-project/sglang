@@ -41,17 +41,24 @@ class KimiK3KdaInprojFp8Hip:
     weight_update_error = (
         "Online weight updates are not supported with the merged Quark FP8 "
         "Kimi-K3 KDA input projection: f_a/b live inside fused_qkvg_proj and "
-        "f_b is cached in BF16. Restart with SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ=0 "
+        "f_b may be cached in BF16. Restart with SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ=0 "
         "before updating weights."
     )
 
     def __init__(
-        self, *, tail_rows: int, head_tp_size: int, head_dim: int, local_num_heads: int
+        self,
+        *,
+        tail_rows: int,
+        head_tp_size: int,
+        hidden_size: int,
+        head_dim: int,
+        local_num_heads: int,
     ) -> None:
         # Per-rank rows fused_qkvg_proj holds after [q,k,v,g] for [f_a | b | pad].
         self.tail_rows = tail_rows
         self.head_tp_size = head_tp_size
-        # Per-rank widths: f_a is head_dim, b one per head, f_b head_dim per head.
+        # Shapes the merge checks: f_a is head_dim, b one per head, f_b head_dim per head.
+        self.hidden_size = hidden_size
         self.head_dim = head_dim
         self.local_num_heads = local_num_heads
         # Split of the merged output; None until merge() runs.
@@ -84,6 +91,7 @@ class KimiK3KdaInprojFp8Hip:
         return cls(
             tail_rows=tail_rows,
             head_tp_size=head_tp_size,
+            hidden_size=hidden_size,
             head_dim=head_dim,
             local_num_heads=local_num_heads,
         )
@@ -109,6 +117,7 @@ class KimiK3KdaInprojFp8Hip:
             qkvg_proj=qkvg_proj,
             qkvg_sizes=qkvg_sizes,
             tail_rows=self.tail_rows,
+            hidden_size=self.hidden_size,
             head_dim=self.head_dim,
             local_num_heads=self.local_num_heads,
             f_a_proj=f_a_proj,
@@ -186,6 +195,9 @@ def k3_kda_inproj_fp8_tail_rows(
         and isinstance(quant_config, QuarkConfig)
     ):
         return 0
+    # The pad makes AITER preshuffle the wide weight, which needs K % 32 == 0.
+    if hidden_size % 32 != 0:
+        return 0
     wide_rows = 4 * head_dim * local_num_heads
     # (class, name, input size, full output size) as KimiK3DeltaAttention builds them.
     linears = (
@@ -237,6 +249,7 @@ def k3_merge_kda_inproj_fp8(
     qkvg_proj: nn.Module,
     qkvg_sizes: list[int],
     tail_rows: int,
+    hidden_size: int,
     head_dim: int,
     local_num_heads: int,
     f_a_proj: nn.Module,
@@ -252,6 +265,7 @@ def k3_merge_kda_inproj_fp8(
             qkvg_proj=qkvg_proj,
             qkvg_sizes=qkvg_sizes,
             tail_rows=tail_rows,
+            in_dim=hidden_size,
             n_fa=head_dim,
             n_b=local_num_heads,
             f_a_proj=f_a_proj,
@@ -264,9 +278,9 @@ def k3_merge_kda_inproj_fp8(
     tail = weight.shape[0] - wide
     if tail == 0:
         return None
-    in_dim, n_fa, n_b = weight.shape[1], head_dim, local_num_heads
+    in_dim, n_fa, n_b = hidden_size, head_dim, local_num_heads
     if not (
-        tail == tail_rows
+        weight.shape == (wide + tail_rows, in_dim)
         and all(_is_quark_channel_fp8(m) for m in mods)
         and f_a_proj.weight.shape == (n_fa, in_dim)
         and b_proj.weight.shape == (n_b, in_dim)
@@ -296,22 +310,24 @@ def _kda_inproj_fp8_processed(
     qkvg_proj: nn.Module,
     qkvg_sizes: list[int],
     tail_rows: int,
+    in_dim: int,
     n_fa: int,
     n_b: int,
     f_a_proj: nn.Module,
     b_proj: nn.Module,
     f_b_proj: nn.Module,
 ) -> Optional[tuple[list[int], torch.Tensor]]:
-    in_dim, rows = qkvg_proj.weight.shape
     wide = sum(qkvg_sizes)
-    tail = rows - wide
+    tail = qkvg_proj.weight.shape[1] - wide
     if tail == 0:
         return None
+    mods = (qkvg_proj, f_a_proj, b_proj, f_b_proj)
+    # Quark normalizes all four to one FP8 format (e4m3fnuz on gfx94x).
+    fp8_dtype = qkvg_proj.weight.dtype
     if not (
-        tail == tail_rows
-        and all(
-            _is_processed_layout(m) for m in (qkvg_proj, f_a_proj, b_proj, f_b_proj)
-        )
+        qkvg_proj.weight.shape == (in_dim, wide + tail_rows)
+        and all(_is_processed_layout(m) for m in mods)
+        and all(m.weight_scale is None or m.weight.dtype == fp8_dtype for m in mods)
         and f_a_proj.weight.shape == (in_dim, n_fa)
         and b_proj.weight.shape == (in_dim, n_b)
         and f_b_proj.weight.shape == (n_fa, n_fa * n_b)
@@ -320,7 +336,7 @@ def _kda_inproj_fp8_processed(
             "fused_qkvg_proj has a processed [f_a | b] tail but the KDA in-proj "
             "weights are not the processed Quark per-channel FP8 layout it holds."
         )
-    # A state saved without the tail loads into a narrowed view,
+    # A state saved without the tail fills only its first columns, leaving a stale tail,
     # so the tail must hold f_a_proj/b_proj's own bytes and scales.
     tail_weight = _k3_channel_fp8_checkpoint_weight(qkvg_proj)[wide:]
     tail_scale = qkvg_proj.weight_scale.reshape(-1)[wide:]
@@ -355,8 +371,8 @@ def _kda_inproj_fp8_processed(
 
 
 def _is_processed_layout(linear: nn.Module) -> bool:
-    # What QuarkW8A8Fp8 leaves on ROCm: an [in, out] weight, dequantized to out_dtype
-    # without a scale when N % 16 != 0, else FP8 with one scale per output channel.
+    # What QuarkW8A8Fp8 leaves on ROCm, as an [in, out] weight:
+    # scale-less out_dtype when N % 16 != 0, else FP8 with one scale per output channel.
     if not _is_processed_quark_channel_fp8(linear):
         return False
     weight, scale = linear.weight, linear.weight_scale
@@ -378,12 +394,7 @@ def _tail_holds(
     if linear.weight_scale is None:
         dequant = tail_weight.to(torch.float32) * tail_scale.view(-1, 1)
         return torch.equal(dequant.to(linear.weight.dtype), linear.weight.t())
-    # The same bytes encode different values in e4m3fn and e4m3fnuz.
-    return (
-        tail_weight.dtype == linear.weight.dtype
-        and torch.equal(tail_scale, linear.weight_scale.reshape(-1))
-        and torch.equal(
-            tail_weight.view(torch.uint8),
-            _k3_channel_fp8_checkpoint_weight(linear).view(torch.uint8),
-        )
+    return torch.equal(tail_scale, linear.weight_scale.reshape(-1)) and torch.equal(
+        tail_weight.view(torch.uint8),
+        _k3_channel_fp8_checkpoint_weight(linear).view(torch.uint8),
     )
