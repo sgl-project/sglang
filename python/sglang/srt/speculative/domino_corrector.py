@@ -144,6 +144,14 @@ def _sampling_params(
     )
 
 
+def _version(tensor: torch.Tensor) -> Optional[int]:
+    """The in-place version counter; None for an inference tensor, which has none."""
+    try:
+        return tensor._version
+    except RuntimeError:
+        return None
+
+
 # ``corrector_draw`` holds a request's whole pool in one program.
 _FUSED_DRAW_MAX_POOL = 8192
 
@@ -413,6 +421,9 @@ class TransformerCorrector(nn.Module):
         num_unary_slots: int,
         pool: int,
         sampling: Optional[CorrectorSampling],
+        context_valid: Optional[torch.Tensor] = None,
+        hidden_products: Optional[Callable] = None,
+        hidden_rows: Optional[torch.Tensor] = None,
     ) -> Optional[dict]:
         """The inputs of ``corrector_rollout`` that do not depend on the candidate pool
         (the two products over the draft hidden, the contiguous context, the sampling
@@ -433,12 +444,21 @@ class TransformerCorrector(nn.Module):
             num_slots
         )  # built here on a first call, not between the pool and the launch
         corrected = num_slots - num_unary_slots
-        head_weight = embed_proj[0].weight
-        # The two products over the draft hidden, as in the reference.
-        hidden_part = F.linear(
-            hidden.to(plan.wide), head_weight[:, :hidden_size].to(plan.wide)
-        )
-        hidden_query = self.input_hidden(hidden)
+        # The two products over the draft hidden, as in the reference; ``hidden_products``
+        # (CorrectorDraftSampler's) computes both from the block's rows ``hidden_rows``, or
+        # returns None for a batch it does not serve.
+        if hidden_products is not None:
+            # The MK products give an FP32 hidden_part (the reference's wide dtype here).
+            assert plan.wide == torch.float32, f"hidden_products: plan.wide {plan.wide}"
+        products = None if hidden_products is None else hidden_products(hidden_rows)
+        if products is None:
+            hidden_part = F.linear(
+                hidden.to(plan.wide),
+                self._wide_head(embed_proj[0].weight, hidden_size, plan.wide),
+            )
+            hidden_query = self.input_hidden(hidden)
+        else:
+            hidden_part, hidden_query = products
         if sampling is None:
             temperatures = hidden_part.new_ones((bs,))
             greedy = torch.ones((bs,), dtype=torch.uint8, device=hidden.device)
@@ -458,11 +478,32 @@ class TransformerCorrector(nn.Module):
             hidden_query=hidden_query.contiguous(),
             hidden_part=hidden_part,
             context_kv=context_kv.contiguous(),
-            context_valid=context_mask.to(torch.uint8).contiguous(),
+            context_valid=(
+                context_mask.to(torch.uint8).contiguous()
+                if context_valid is None
+                else context_valid
+            ),
             noise=noise,
             temperatures=temperatures.contiguous(),
             greedy=greedy.contiguous(),
         )
+
+    def _wide_head(self, weight: torch.Tensor, hidden_size: int, dtype: torch.dtype):
+        """``weight[:, :hidden_size]`` in ``dtype``, converted once per weight version (the
+        conversion was a 3584-CTA copy in every draft replay)."""
+        try:
+            version = weight._version
+        except RuntimeError:  # an inference tensor has no version counter
+            version = None
+        key = (weight.data_ptr(), version, hidden_size, dtype)
+        cached = getattr(self, "_wide_head_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        wide = weight[:, :hidden_size].to(dtype)
+        # A copy made during a capture holds data only once that graph replays: keep only eager ones.
+        if not torch.cuda.is_current_stream_capturing():
+            self._wide_head_cache = (key, wide)
+        return wide
 
     def _propose_in_one_launch(
         self,
@@ -857,6 +898,19 @@ class CorrectorDraftSampler:
         # the draft hidden [batch * block_size, hidden]), set by a runtime before the draft
         # graph captures; it returns None for a batch it does not serve.
         self.pool_head: Optional[Callable] = None
+        # Another implementation of the rollout's two products over the draft hidden
+        # (one_launch_inputs' hidden_part [batch, slots, emb] in FP32 and hidden_query
+        # [batch, slots, width] in BF16) from the draft hidden [batch * block_size, hidden],
+        # set by a runtime before the draft graph captures; None for a batch it does not serve.
+        self.hidden_products: Optional[Callable] = None
+        # capture_head_hook's side stream, its block inputs for the tail hook, and every captured
+        # graph's copies of them (kept alive: the graphs read them on replay).
+        self._staged: Optional[tuple] = (
+            None  # stage_sampling_params' last (bs, sources)
+        )
+        self._side: Optional[torch.cuda.Stream] = None
+        self._early: Optional[tuple] = None
+        self._early_kept: list = []
         device, slots = lm_head.weight.device, block_size - 1
         # Read by the worker after a replay; the address is baked into the graph.
         self.out = torch.empty((max_bs * slots,), dtype=torch.int64, device=device)
@@ -878,11 +932,33 @@ class CorrectorDraftSampler:
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
         if not self.sampling_enabled:
             return
+        # A decode batch keeps its sampling tensors from round to round: restage only when the
+        # batch size or a source tensor (object or in-place version) changes. Holding the staged
+        # sources keeps their memory from being reused by another tensor meanwhile.
+        sources = (
+            ()
+            if sampling_info is None
+            else (sampling_info.temperatures, sampling_info.top_ks)
+        )
+        staged = (bs, tuple((t, _version(t)) for t in sources))
+        last = self._staged
+        if (
+            last is not None
+            and last[0] == staged[0]
+            and len(last[1]) == len(staged[1])
+            and all(a is b and va == vb for (a, va), (b, vb) in zip(last[1], staged[1]))
+        ):
+            return
+        if self._staged is None:
+            logger.info(
+                "DFLASH corrector: sampling staging only when its sources change"
+            )
         temperatures, greedy_mask = _sampling_params(
             bs=bs, sampling_info=sampling_info, device=self.out.device
         )
         self.temperatures[:bs].copy_(temperatures)
         self.greedy_mask[:bs].copy_(greedy_mask)
+        self._staged = staged
 
     def eager_sampling(self, *, bs: int, sampling_info) -> Optional[CorrectorSampling]:
         """The sampling state of a block that runs outside the draft graph."""
@@ -915,6 +991,7 @@ class CorrectorDraftSampler:
         positions: torch.Tensor,
         in_cuda_graph: bool,
         sampling: Optional[CorrectorSampling] = None,
+        early: Optional[tuple] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """[batch, block_size - 1] proposals for a draft block given token-major.
 
@@ -923,10 +1000,14 @@ class CorrectorDraftSampler:
         """
         bs = hidden_states.shape[0] // self.block_size
         hidden = hidden_states.view(bs, self.block_size, -1)[:, 1:]
-        # A block's first position is its anchor's.
-        context_kv, context_mask = self.context.gather(
-            req_pool_indices, positions.view(bs, self.block_size)[:, 0]
-        )
+        # A block's first position is its anchor's. ``early``: computed by capture_head_hook.
+        if early is None:
+            context_kv, context_mask = self.context.gather(
+                req_pool_indices, positions.view(bs, self.block_size)[:, 0]
+            )
+            context_valid = None
+        else:
+            context_kv, context_mask, context_valid = early
         prepared, drawn = None, False
         if self.pool_head is not None:
             # The rollout kernel's inputs that do not depend on the pool, and the block's
@@ -945,6 +1026,9 @@ class CorrectorDraftSampler:
                 num_unary_slots=self.num_unary_slots,
                 pool=min(self.candidate_pool_size, self.vocab_size),
                 sampling=sampling,
+                context_valid=context_valid,
+                hidden_products=self.hidden_products,
+                hidden_rows=hidden_states,
             )
         scored = self.pool_head(hidden_states) if self.pool_head is not None else None
         overlap_previous = scored is not None
@@ -995,10 +1079,33 @@ class CorrectorDraftSampler:
         )
         return tokens, candidates, q_rows
 
+    def capture_head_hook(self, runner, forward_batch) -> None:
+        """Draft graph head hook: the block's rollout inputs that do not depend on the draft
+        layers (the context window gather and its validity) on a side stream from the graph's
+        start, so they overlap the layers; the tail hook joins it before its first kernel."""
+        del runner
+        if self._side is None:
+            self._side = torch.cuda.Stream(device=self.out.device)
+            logger.info(
+                "DFLASH corrector: context gather on a side stream beside the draft layers"
+            )
+        self._side.wait_stream(torch.cuda.current_stream())
+        bs = forward_batch.input_ids.shape[0] // self.block_size
+        with torch.cuda.stream(self._side):
+            anchor_positions = forward_batch.positions.view(bs, self.block_size)[:, 0]
+            context_kv, valid = self.context.gather(
+                forward_batch.req_pool_indices, anchor_positions
+            )
+            self._early = (context_kv, valid, valid.to(torch.uint8))
+        self._early_kept.append(self._early)
+
     def capture_hook(self, runner, out, forward_batch, num_tokens) -> None:
         """Draft graph tail hook. The request slots and positions it reads are the
         graph's own input buffers, so a replay stages only the sampling parameters."""
         del runner, num_tokens
+        early, self._early = self._early, None
+        if early is not None:
+            torch.cuda.current_stream().wait_stream(self._side)
         bs = out.hidden_states.shape[0] // self.block_size
         sampling = None
         if self.sampling_enabled:
@@ -1014,6 +1121,7 @@ class CorrectorDraftSampler:
             positions=forward_batch.positions,
             in_cuda_graph=True,
             sampling=sampling,
+            early=early,
         )
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         if q_rows is not None:

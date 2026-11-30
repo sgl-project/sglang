@@ -1123,6 +1123,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                         if self.corrector is not None
                         else make_draft_sampler_capture_hook(self._draft_sampler)
                     )
+                    if self.corrector is not None:
+                        # The corrector's layer-independent inputs, beside the draft layers.
+                        self.draft_model_runner.capture_head_hooks.append(
+                            self._draft_sampler.capture_head_hook
+                        )
                 if is_cuda() and envs.SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH.get():
                     self._install_draft_l2_prefetch()
             self._draft_worker.init_cuda_graphs(
