@@ -2521,6 +2521,7 @@ class OpenAIServingChat(OpenAIServingBase):
             tool_call_constraint_covers_answer=(
                 processed_messages.tool_call_constraint_covers_answer
             ),
+            preferred_sampling_params=self.tokenizer_manager.preferred_sampling_params,
         )
         set_request_reasoning_end_token_ids(
             sampling_params, processed_messages.reasoning_end_token_ids
