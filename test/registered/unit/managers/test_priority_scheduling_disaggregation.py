@@ -1034,6 +1034,7 @@ class TestDecodePrebuilt(unittest.TestCase):
 
         self.assertEqual([req.rid for req in init_new.call_args.args[0]], ["high"])
         self.assertEqual([req.rid for req in scheduler.waiting_queue], ["low"])
+        scheduler.sampling_params_pool.admit.assert_called_once_with(batch.reqs)
 
     def test_tail_checksum_survivors_define_batch_grammar(self):
         scheduler = self._new_scheduler(enable_overlap=False)

@@ -12,7 +12,7 @@ requests are outside this initial mode.
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -29,7 +29,8 @@ from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import pre_alloc_fill_len, tail_transfer_input_len
 from sglang.srt.managers.io_struct import GenerateReqInput, TokenizedGenerateReqInput
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo, ScheduleBatch
+from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -111,6 +112,8 @@ class TailModelGuardTest(CustomTestCase):
             disaggregation_decode_allocation_policy="early",
             disaggregation_mode="prefill",
             disaggregation_decode_host_receive_threshold=1,
+            disaggregation_decode_first_token_stream=None,
+            disaggregation_enable_kv_checksum=False,
             dcp_size=1,
             disaggregation_decode_tail_tokens=4,
             max_prefill_tokens=128,
@@ -214,12 +217,7 @@ class PrepareForTailExtendTest(CustomTestCase):
             )
         batch.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
 
-        with patch.object(
-            mixin_module.SamplingBatchInfo,
-            "from_schedule_batch",
-            staticmethod(lambda batch, vocab_size: SimpleNamespace()),
-        ):
-            ScheduleBatchDisaggregationDecodeMixin.prepare_for_tail_extend(batch)
+        ScheduleBatchDisaggregationDecodeMixin.prepare_for_tail_extend(batch)
         return batch
 
     def test_extend_covers_only_the_tail(self):
@@ -228,6 +226,9 @@ class PrepareForTailExtendTest(CustomTestCase):
         self.assertEqual(pre_alloc_fill_len(req), self.PROMPT_LEN)
 
         batch = self._prepare([req])
+        self.assertIsInstance(batch.sampling_info, mixin_module.SamplingBatchInfo)
+        self.assertEqual(batch.sampling_info.vocab_size, 128)
+        self.assertEqual(batch.sampling_info.device, "cpu")
         self.assertEqual(batch.extend_num_tokens, 8)
         # The attention prefix is the transferred range, not the tree view.
         self.assertEqual(batch.prefix_lens, [self.COMMITTED])
@@ -490,7 +491,10 @@ class PrefillTailClampAndGateTest(CustomTestCase):
             )
 
     def test_forward_batch_is_pd_tail_prefill_gates(self):
-        runner = SimpleNamespace(
+        class LightweightModelRunner(SimpleNamespace):
+            pass
+
+        runner = LightweightModelRunner(
             device="cpu",
             is_draft_worker=False,
             model_config=SimpleNamespace(
@@ -504,8 +508,15 @@ class PrefillTailClampAndGateTest(CustomTestCase):
             lora_manager=None,
         )
 
-        def _make_req(*, disagg_rebootstrap=False, bootstrap_host="10.0.0.5"):
-            req = Req("r1", "", array("q", range(8)), SamplingParams())
+        def _make_req(
+            *, disagg_rebootstrap=False, bootstrap_host="10.0.0.5", max_new_tokens=16
+        ):
+            req = Req(
+                "r1",
+                "",
+                array("q", range(8)),
+                SamplingParams(max_new_tokens=max_new_tokens),
+            )
             req.sampling_params.normalize(None)
             req.refresh_fill_ids()
             req.extend_end = 8
@@ -554,6 +565,10 @@ class PrefillTailClampAndGateTest(CustomTestCase):
                     "clamp_position",
                     lambda seq_lens: torch.clamp(seq_lens - 1, min=0).to(torch.int64),
                 ),
+                patch(
+                    "sglang.srt.model_executor.model_runner.ModelRunner",
+                    LightweightModelRunner,
+                ),
             ):
                 return ForwardBatch.init_new(
                     batch,
@@ -577,6 +592,64 @@ class PrefillTailClampAndGateTest(CustomTestCase):
             _run_init(ForwardMode.DECODE, [_make_req()]).is_pd_tail_prefill
         )
         self.assertFalse(_run_init(ForwardMode.IDLE, []).is_pd_tail_prefill)
+        # A hostless one-token request is answered by prefill itself. It must
+        # retain the LM head instead of returning the elision placeholder.
+        self.assertFalse(
+            _run_init(
+                ForwardMode.EXTEND,
+                [_make_req(bootstrap_host=None, max_new_tokens=1)],
+            ).is_pd_tail_prefill
+        )
+
+
+class OptimisticTailGrammarRollbackTest(CustomTestCase):
+    def _retry(self, tail_tokens):
+        req = Req(
+            "optimistic-tail",
+            "",
+            array("q", [1, 2, 3, 4]),
+            SamplingParams(max_new_tokens=1),
+        )
+        req.skip_radix_cache_insert = True
+        req.grammar = SimpleNamespace(rollback=Mock(), finished=True)
+        # Tail mode appends the placeholder but deliberately never accepts it
+        # into the grammar, so a retry has no grammar token to roll back.
+        req.output_ids.append(42)
+        scheduler = SimpleNamespace(
+            tree_cache=SimpleNamespace(finish=Mock()),
+            waiting_queue=IndexedReqList(ListKind.WAITING),
+            disagg_prefill_bootstrap_queue=SimpleNamespace(queue=[]),
+            metrics_reporter=SimpleNamespace(enable_metrics=False),
+            processed_tokens_counter=0,
+        )
+        with (
+            patch.object(
+                prefill_module,
+                "get_disagg",
+                return_value=SimpleNamespace(
+                    optimistic_prefill_attempts=3,
+                    disaggregation_decode_allocation_policy="early",
+                    disaggregation_decode_tail_tokens=tail_tokens,
+                ),
+            ),
+            patch.object(prefill_module, "checkpoint_kv_cache"),
+            patch.object(prefill_module, "release_kv_cache"),
+        ):
+            prefill_module.SchedulerDisaggregationPrefillMixin.optimistic_release_and_requeue(
+                scheduler, req
+            )
+        return req, scheduler
+
+    def test_unsampled_tail_placeholder_does_not_roll_back_grammar(self):
+        req, scheduler = self._retry(tail_tokens=4)
+        req.grammar.rollback.assert_not_called()
+        self.assertEqual(list(req.output_ids), [])
+        self.assertEqual(list(scheduler.waiting_queue), [req])
+
+    def test_sampled_token_still_rolls_back_grammar(self):
+        req, _ = self._retry(tail_tokens=0)
+        req.grammar.rollback.assert_called_once_with(1)
+        self.assertFalse(req.grammar.finished)
 
 
 class StagingPrefetchTailBoundaryTest(CustomTestCase):
@@ -600,6 +673,7 @@ class StagingPrefetchTailBoundaryTest(CustomTestCase):
             origin_input_ids=list(range(prompt_len)),
             disagg_rebootstrap=rebootstrap,
             extend_end=prompt_len if extend_end is None else extend_end,
+            pending_bootstrap=False,
         )
         with (
             patch.object(

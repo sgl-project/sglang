@@ -1035,21 +1035,26 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             and bool(batch.reqs)
         )
         if is_pd_tail_prefill:
-            from sglang.srt.disaggregation.utils import _is_fake_transfer
+            from sglang.srt.disaggregation.mode import DisaggregationMode
+            from sglang.srt.disaggregation.utils import (
+                TransferBackend,
+                _is_fake_transfer,
+                answered_by_prefill,
+            )
 
             is_pd_tail_prefill = all(
-                not getattr(r, "disagg_rebootstrap", False) and not _is_fake_transfer(r)
+                not getattr(r, "disagg_rebootstrap", False)
+                and not _is_fake_transfer(r)
+                and not answered_by_prefill(
+                    r,
+                    disaggregation_mode=DisaggregationMode.PREFILL,
+                    transfer_backend=TransferBackend(
+                        get_disagg().disaggregation_transfer_backend
+                    ),
+                )
                 for r in batch.reqs
             )
 
-        from sglang.srt.model_executor.model_runner import ModelRunner
-
-        # Only a real ModelRunner owns watermark state; lightweight stand-ins skip it.
-        watermark_state = (
-            model_runner.watermark_state
-            if isinstance(model_runner, ModelRunner)
-            else None
-        )
         ret = cls(
             # Required core inputs
             forward_mode=batch.forward_mode,

@@ -4562,6 +4562,7 @@ class SchedulerDisaggregationDecodeMixin:
             self.spec_algorithm,
         )
         new_batch.prepare_for_tail_extend()
+        self.sampling_params_pool.admit(new_batch.reqs)
         return new_batch
 
     def _get_new_prebuilt_batch(

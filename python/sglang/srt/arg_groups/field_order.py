@@ -427,7 +427,6 @@ POSITIONAL_FIELD_ORDER = (
     "disaggregation_decode_extra_slots",
     "disaggregation_decode_polling_interval",
     "optimistic_prefill_attempts",
-    "disaggregation_decode_tail_tokens",
     "encoder_only",
     "language_only",
     "language_model_only",
@@ -601,5 +600,6 @@ POSITIONAL_FIELD_ORDER = (
     "_moe_runner_backend_explicitly_set",
     "_speculative_moe_runner_backend_explicitly_set",
     "speculative_dfly_block_size",
+    "disaggregation_decode_tail_tokens",
 )
 # fmt: on

@@ -2340,7 +2340,12 @@ class SchedulerDisaggregationPrefillMixin:
         if req.output_ids:
             # A parked request sampled its first token. The retry samples it
             # again, so drop what the discarded token left on the request.
-            if req.grammar is not None:
+            if (
+                req.grammar is not None
+                and not get_disagg().disaggregation_decode_tail_tokens
+            ):
+                # Tail prefill appends a placeholder without accepting it into
+                # the grammar, so its untouched history must not be rolled back.
                 req.grammar.rollback(len(req.output_ids))
                 req.grammar.finished = False
             if req.return_logprob:
