@@ -11,18 +11,22 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     TargetVerifyExecutor,
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
+from sglang.srt.utils import get_device
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cpu_ci,
     register_cuda_ci,
+    register_xpu_ci,
 )
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
+register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
 
 BS, STRIDE, VOCAB = 3, 5, 50
+_ACCELERATOR = torch.cuda.is_available() or torch.xpu.is_available()
 
 
 class _RecordingTpSync:
@@ -165,7 +169,7 @@ def _verify_batch(candidates, prefix_lens):
 
 class TestFusedStaticAcceptTail(CustomTestCase):
     """SGLANG_DSPARK_FUSED_ACCEPT_TAIL: the one-launch accept tail (the Triton kernel on
-    CUDA) writes what the static epilogue's separate ops write."""
+    CUDA and XPU) writes what the static epilogue's separate ops write."""
 
     def _static_accept(self, *, fused, simulated, tp_sync, device="cpu"):
         candidates, logits, prefix_lens = (t.to(device) for t in _greedy_inputs())
@@ -183,7 +187,7 @@ class TestFusedStaticAcceptTail(CustomTestCase):
         return epilogue
 
     def test_fused_matches_separate_ops(self):
-        devices = ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)
+        devices = ("cpu", get_device()) if _ACCELERATOR else ("cpu",)
         for device in devices:
             for simulated in (None, torch.tensor([1], device=device)):
                 with self.subTest(device=device, simulated=simulated is not None):
@@ -201,7 +205,7 @@ class TestFusedStaticAcceptTail(CustomTestCase):
                         self.assertTrue(torch.equal(got[field], value), field)
 
 
-@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+@unittest.skipUnless(_ACCELERATOR, "needs CUDA or XPU")
 class TestSimBonusSharedLength(CustomTestCase):
     def test_a_stride_0_view_of_the_shared_length_reads_like_a_full_tensor(self):
         """The simulated bonus takes the one shared length as expand(bs) of its [1]
@@ -210,12 +214,13 @@ class TestSimBonusSharedLength(CustomTestCase):
             simulated_bonus_partials_graph,
         )
 
+        dev = get_device()
         bs, rows = 8, 6
-        shared = torch.tensor([2], dtype=torch.int64, device="cuda")
+        shared = torch.tensor([2], dtype=torch.int64, device=dev)
         args = dict(
-            target_logits=torch.randn(bs * rows, 9000, device="cuda"),
-            temperatures=torch.ones(bs, device="cuda"),
-            seed=torch.tensor([77], dtype=torch.int32, device="cuda"),
+            target_logits=torch.randn(bs * rows, 9000, device=dev),
+            temperatures=torch.ones(bs, device=dev),
+            seed=torch.tensor([77], dtype=torch.int32, device=dev),
             bs=bs,
             rows_per_request=rows,
         )

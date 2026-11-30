@@ -8,22 +8,28 @@ import pytest
 import torch
 
 from sglang.srt.speculative.dspark_components import dspark_verify
+from sglang.srt.utils import get_device
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cpu_ci,
     register_cuda_ci,
+    register_xpu_ci,
 )
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
+register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() or torch.xpu.is_available()),
+    reason="needs CUDA or XPU",
+)
 def test_gated_kernel_skips_dead_rows_and_closed_gate():
     from sglang.kernels.ops.embeddings.engram_hash import engram_commit_history
 
-    dev = "cuda"
+    dev = get_device()
     history = torch.arange(4 * 3, dtype=torch.int32, device=dev).view(4, 3)
     tokens = torch.arange(100, 112, dtype=torch.int64, device=dev).view(2, 6)
     slots = torch.tensor([1, 3], device=dev)

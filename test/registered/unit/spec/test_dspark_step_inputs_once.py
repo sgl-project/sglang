@@ -4,24 +4,28 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.utils import get_device
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cpu_ci,
     register_cuda_ci,
+    register_xpu_ci,
 )
 
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
+register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
 
-_TRITON_OK = torch.cuda.is_available() or os.environ.get("TRITON_INTERPRET") == "1"
+_ACCELERATOR = torch.cuda.is_available() or torch.xpu.is_available()
+_TRITON_OK = _ACCELERATOR or os.environ.get("TRITON_INTERPRET") == "1"
 
 
 def _device():
-    return "cuda" if torch.cuda.is_available() else "cpu"
+    return get_device() if _ACCELERATOR else "cpu"
 
 
-@unittest.skipUnless(_TRITON_OK, "needs CUDA or TRITON_INTERPRET=1")
+@unittest.skipUnless(_TRITON_OK, "needs CUDA, XPU or TRITON_INTERPRET=1")
 class TestUniformVerifyWindowExtras(unittest.TestCase):
     """The one-launch verify window matches the separate positions add,
     cache-loc gather and anchor copy bit for bit."""

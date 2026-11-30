@@ -9,17 +9,23 @@ import pytest
 import torch
 
 from sglang.kernels.ops.speculative.dspark import blockwise_rejection as bwr
+from sglang.srt.utils import get_device
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cpu_ci,
     register_cuda_ci,
+    register_xpu_ci,
 )
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
+register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
 
-needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+needs_accelerator = pytest.mark.skipif(
+    not (torch.cuda.is_available() or torch.xpu.is_available()),
+    reason="needs CUDA or XPU",
+)
 
 
 def _case(*, stride, vocab, device, seed=0, scale=2.0):
@@ -97,14 +103,16 @@ def _blockwise_counts(
     return counts.view(stride, vocab)
 
 
-@needs_cuda
+@needs_accelerator
 @pytest.mark.parametrize(
     "t_temp,d_temp,one_hot,seed",
     [(0.7, 1.3, False, 1), (1.0, 1.0, True, 2)],
 )
 def test_law_matches_exact(t_temp, d_temp, one_hot, seed):
     stride, vocab, rows, calls = 4, 40, 8192, 64
-    target, draft, cand = _case(stride=stride, vocab=vocab, device="cuda", seed=seed)
+    target, draft, cand = _case(
+        stride=stride, vocab=vocab, device=get_device(), seed=seed
+    )
     law = _expected_law(target, draft, cand, t_temp, d_temp, one_hot)
     n = rows * calls
     kw = dict(rows=rows, calls=calls, t_temp=t_temp, d_temp=d_temp, one_hot=one_hot)
@@ -113,16 +121,17 @@ def test_law_matches_exact(t_temp, d_temp, one_hot, seed):
     assert ok, detail
 
 
-@needs_cuda
+@needs_accelerator
 def test_graph_replay_equals_eager_and_advances_counter():
+    dev = get_device()
     stride, vocab, rows = 6, 129280, 4
-    gen = torch.Generator(device="cuda").manual_seed(4)
-    target = torch.randn(rows * stride, vocab, device="cuda", generator=gen) * 4
+    gen = torch.Generator(device=dev).manual_seed(4)
+    target = torch.randn(rows * stride, vocab, device=dev, generator=gen) * 4
     draft = target.view(rows, stride, vocab)[:, :-1].clone()
-    cand = torch.zeros(rows, stride, dtype=torch.int64, device="cuda")
+    cand = torch.zeros(rows, stride, dtype=torch.int64, device=dev)
     cand[:, 1:] = draft.argmax(-1)
-    temps = torch.full((rows,), 0.8, device="cuda")
-    noise = bwr.make_rejection_noise(11, "cuda")
+    temps = torch.full((rows,), 0.8, device=dev)
+    noise = bwr.make_rejection_noise(11, dev)
 
     def run():
         return bwr.BlockwiseRejection.execute(
@@ -135,37 +144,37 @@ def test_graph_replay_equals_eager_and_advances_counter():
         )
 
     run()  # compile
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    device_module = torch.get_device_module(dev)
+    graph = torch.xpu.XPUGraph() if dev == "xpu" else torch.cuda.CUDAGraph()
+    with device_module.graph(graph):
         static = run()
     for step in range(3):
         noise.counter.fill_(100 + step)
         ref = [t.clone() for t in run()]
         noise.counter.fill_(100 + step)
         graph.replay()
-        torch.cuda.synchronize()
+        device_module.synchronize()
         assert noise.counter.item() == 101 + step
         for x, y in zip(static, ref):
             assert torch.equal(x, y), step
 
 
-@needs_cuda
+@needs_accelerator
 def test_cutoff_caps_length_and_bonus_is_the_next_draft():
+    dev = get_device()
     stride, vocab, rows = 6, 512, 64
-    target = torch.zeros(rows * stride, vocab, device="cuda")
-    cand = torch.randint(0, vocab, (rows, stride), device="cuda")
+    target = torch.zeros(rows * stride, vocab, device=dev)
+    cand = torch.randint(0, vocab, (rows, stride), device=dev)
     # Identical draft and target laws: every draft is accepted.
     draft = target.view(rows, stride, vocab)[:, :-1].clone()
-    verify_lens = torch.randint(
-        1, stride + 1, (rows,), device="cuda", dtype=torch.int32
-    )
+    verify_lens = torch.randint(1, stride + 1, (rows,), device=dev, dtype=torch.int32)
     k, x, trim = bwr.BlockwiseRejection.execute(
         candidates=cand,
         target_logits=target,
         draft_logits=draft,
-        target_temperatures=torch.ones(rows, device="cuda"),
-        draft_temperatures=torch.ones(rows, device="cuda"),
-        noise=bwr.make_rejection_noise(0, "cuda"),
+        target_temperatures=torch.ones(rows, device=dev),
+        draft_temperatures=torch.ones(rows, device=dev),
+        noise=bwr.make_rejection_noise(0, dev),
         cutoff_verify_lens=verify_lens,
     )
     expect_len = torch.minimum(
