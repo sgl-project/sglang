@@ -741,6 +741,23 @@ def test_gated_residual_prepare_fused_weights_skips_in_deterministic_mode(monkey
     assert hc._packed_up_weight is None
     assert _direct_weight_update_error(hc) is None
 
+    # 3) A 32-row batch falls between decode (<=24) and prefill (>=48) fused paths
+    # and must skip the batch-invariant lookup altogether.
+    calls = 0
+
+    def _counting_batch_invariant() -> bool:
+        nonlocal calls
+        calls += 1
+        return False
+
+    monkeypatch.setattr(
+        hc_mod, "is_batch_invariant_mode_enabled", _counting_batch_invariant
+    )
+    x_32 = torch.randn(32, 4 * 512, device="cuda", dtype=torch.bfloat16) * 0.2
+    with torch.no_grad():
+        hc.mix(x_32)
+    assert calls == 0
+
 
 if __name__ == "__main__":
     import sys

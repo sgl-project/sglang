@@ -533,7 +533,6 @@ class GatedResidual(nn.Module):
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
         gate_state = None
-        batch_invariant = is_batch_invariant_mode_enabled()
         if _is_npu:
             from sgl_kernel_npu.operators.hyper_conn import hc_mix
 
@@ -546,10 +545,10 @@ class GatedResidual(nn.Module):
             ).to(self.params_dtype)
         elif (
             self._jit_mix_ok
-            and not batch_invariant
+            and hyper_input_normed.shape[0] <= 24
             and hyper_input_normed.is_cuda
             and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
-            and hyper_input_normed.shape[0] <= 24
+            and not is_batch_invariant_mode_enabled()
         ):
             from sglang.kernels.ops.gemm.hc_mix_splitk import (
                 hc_mix,
@@ -579,10 +578,13 @@ class GatedResidual(nn.Module):
             mixed_input = hc_mix(hyper_input_normed, *self._mix_flydsl_weights).to(
                 self.params_dtype
             )
-        elif not batch_invariant and fused_hc_mix_supported(
-            hyper_input_normed,
-            self.input_mix_weight_down.weight,
-            self.input_mix_weight_up.weight,
+        elif (
+            fused_hc_mix_supported(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+            )
+            and not is_batch_invariant_mode_enabled()
         ):
             mixed_input = fused_hc_mix(
                 hyper_input_normed,
@@ -593,16 +595,16 @@ class GatedResidual(nn.Module):
             ).to(self.params_dtype)
         elif (
             self._jit_mix_prefill_ok
-            and not batch_invariant
+            and hyper_input_normed.shape[0] >= 48
             and hyper_input_normed.is_cuda
             and hyper_input_normed.ndim == 2
             and hyper_input_normed.is_contiguous()
-            and hyper_input_normed.shape[0] >= 48
             and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
             and self.input_mix_weight_down.weight.dtype == hyper_input_normed.dtype
             and self.input_mix_weight_up.weight.dtype == hyper_input_normed.dtype
             and self.input_mix_weight_up.weight.is_contiguous()
             and not torch.compiler.is_compiling()
+            and not is_batch_invariant_mode_enabled()
         ):
             from sglang.kernels.ops.elementwise.hc_mix import hc_mix_up_gate
 
@@ -638,14 +640,14 @@ class GatedResidual(nn.Module):
             ).to(self.params_dtype)
         elif (
             self._jit_combine_logits_ok
-            and not batch_invariant
+            and hyper_input_normed.shape[0] > 256
             and hyper_input_normed.is_cuda
             and hyper_input_normed.ndim == 2
-            and hyper_input_normed.shape[0] > 256
             and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
             and self.input_mix_weight_down.weight.dtype == hyper_input_normed.dtype
             and self.block_inject_weight.weight.dtype == hyper_input_normed.dtype
             and not torch.compiler.is_compiling()
+            and not is_batch_invariant_mode_enabled()
         ):
             # Fallback when up-projection cannot use hc_mix_up_gate.
             mixed_input, gate_state = self._mix_and_gate_compute(
