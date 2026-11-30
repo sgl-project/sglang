@@ -272,6 +272,41 @@ def reg_reduce_scatter_tensor(
 
 
 @register_custom_op(mutates_args=["output"])
+def reg_reduce_scatterv(
+    output: torch.Tensor,
+    input: torch.Tensor,
+    sizes: Optional[List[int]],
+    group_name: str,
+) -> None:
+    assert group_name in _groups, f"Group {group_name} is not found."
+    group = _groups[group_name]()
+    if group is None:
+        raise ValueError(f"Group {group_name} is destroyed.")
+    comm = group.require_pynccl_comm("reduce_scatterv")
+    with comm.change_state(enable=True):
+        comm.reduce_scatter(output, input, sizes=sizes)
+
+
+@register_custom_op(mutates_args=["outputs"])
+def reg_all_gatherv(
+    outputs: List[torch.Tensor],
+    inputs: List[torch.Tensor],
+    sizes: Optional[List[int]],
+    group_name: str,
+) -> None:
+    assert group_name in _groups, f"Group {group_name} is not found."
+    group = _groups[group_name]()
+    if group is None:
+        raise ValueError(f"Group {group_name} is destroyed.")
+    comm = group.require_pynccl_comm("all_gatherv")
+    with comm.change_state(enable=True):
+        comm.group_start()
+        for out, inp in zip(outputs, inputs):
+            comm.all_gather(out, inp, sizes=sizes)
+        comm.group_end()
+
+
+@register_custom_op(mutates_args=["output"])
 def reg_all_to_all_single(
     output: torch.Tensor, input: torch.Tensor, group_name: str
 ) -> None:
@@ -1313,26 +1348,21 @@ class GroupCoordinator:
         if envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get():
             return self._deterministic_reduce_scatterv(input_, output, sizes)
 
-        pynccl_comm = self.require_pynccl_comm("reduce_scatterv")
-        with pynccl_comm.change_state(enable=True):
-            if sizes is not None:
-                assert len(sizes) == world_size
-                assert input_.shape[0] == sum(sizes)
-                chunk_size = sizes[self.rank_in_group]
-            else:
-                assert input_.shape[0] % world_size == 0
-                chunk_size = input_.shape[0] // world_size
-            output_shape = (chunk_size,) + input_.shape[1:]
-
-            if output is None:
-                output = torch.empty(
-                    output_shape, dtype=input_.dtype, device=input_.device
-                )
-            else:
-                assert output.shape == output_shape
-
-            pynccl_comm.reduce_scatter(output, input_, sizes=sizes)
-            return output
+        self.require_pynccl_comm("reduce_scatterv")
+        if sizes is not None:
+            assert len(sizes) == world_size
+            assert input_.shape[0] == sum(sizes)
+            chunk_size = sizes[self.rank_in_group]
+        else:
+            assert input_.shape[0] % world_size == 0
+            chunk_size = input_.shape[0] // world_size
+        output_shape = (chunk_size,) + input_.shape[1:]
+        if output is None:
+            output = torch.empty(output_shape, dtype=input_.dtype, device=input_.device)
+        else:
+            assert output.shape == output_shape
+        reg_reduce_scatterv(output, input_, sizes, group_name=self.unique_name)
+        return output
 
     def _all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
         # Aiter custom all-gather (ROCm). Set SGLANG_USE_AITER_AG=0 to disable.
@@ -1500,59 +1530,38 @@ class GroupCoordinator:
             extra output allocation + caller-side copy.
         """
         world_size = self.world_size
-        pynccl_comm = self.require_pynccl_comm("all_gatherv")
+        self.require_pynccl_comm("all_gatherv")
+        if isinstance(input_, torch.Tensor):
+            input_ = [input_]
+        elif output is not None:
+            raise ValueError("all_gatherv `output` requires a single-tensor input")
+        if not input_:
+            return []
 
-        with pynccl_comm.change_state(enable=True):
+        if sizes is not None:
+            assert len(sizes) == world_size
+            assert all(inp.shape[0] == sizes[self.rank_in_group] for inp in input_)
+            # NCCL can use a single all-gather for equal row counts.
+            if all(s == sizes[0] for s in sizes):
+                sizes = None
 
-            def _all_gather_allocate_output(
-                input_: torch.Tensor,
-                sizes: Optional[List[int]] = None,
-                output: Optional[torch.Tensor] = None,
-            ):
-                input_size = input_.size()
-                if sizes is not None:
-                    assert len(sizes) == world_size
-                    assert input_.shape[0] == sizes[self.rank_in_group]
-                    output_size = (sum(sizes),) + input_size[1:]
-                    # 'sizes' is not needed if all inputs in the same group have the same shape
-                    if all(s == sizes[0] for s in sizes):
-                        sizes = None
-                else:
-                    output_size = (input_size[0] * world_size,) + input_size[1:]
-                if output is not None:
-                    assert tuple(output.shape) == tuple(output_size), (
-                        f"all_gatherv output buffer shape {tuple(output.shape)} "
-                        f"!= expected {tuple(output_size)}"
-                    )
-                    return output, sizes
-                # Allocate output tensor.
-                with self.use_symmetric_memory(self, disabled=sizes is not None):
-                    output_tensor = torch.empty(
-                        output_size, dtype=input_.dtype, device=input_.device
-                    )
-                return output_tensor, sizes
-
-            single_input = isinstance(input_, torch.Tensor)
-            if single_input:
-                input_ = [input_]
-            elif output is not None:
-                raise ValueError("all_gatherv `output` requires a single-tensor input")
-
-            output_list = []
-            size_list = []
-            for inp in input_:
-                output_tensor, s = _all_gather_allocate_output(
-                    inp, sizes=sizes, output=output
+        outputs = []
+        for inp in input_:
+            rows = sum(sizes) if sizes is not None else inp.shape[0] * world_size
+            output_shape = (rows,) + inp.shape[1:]
+            if output is not None:
+                assert output.shape == output_shape, (
+                    f"all_gatherv output buffer shape {tuple(output.shape)} "
+                    f"!= expected {tuple(output_shape)}"
                 )
-                output_list.append(output_tensor)
-                size_list.append(s)
-
-            pynccl_comm.group_start()
-            for i, inp in enumerate(input_):
-                pynccl_comm.all_gather(output_list[i], inp, sizes=size_list[i])
-            pynccl_comm.group_end()
-
-            return output_list
+                outputs.append(output)
+            else:
+                with self.use_symmetric_memory(self, disabled=sizes is not None):
+                    outputs.append(
+                        torch.empty(output_shape, dtype=inp.dtype, device=inp.device)
+                    )
+        reg_all_gatherv(outputs, input_, sizes, group_name=self.unique_name)
+        return outputs
 
     def broadcast(self, input_: torch.Tensor, src: int = 0):
         """Broadcast the input tensor.
