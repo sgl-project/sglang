@@ -1217,6 +1217,29 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
         self.assertLessEqual(sum(not c.args[0] for c in decode.call_args_list), 2)
         self.assertLessEqual(sum(c.args[0] == "" for c in encode.call_args_list), 2)
 
+    def test_gsp_zero_ids_can_decode_to_a_nonempty_question(self):
+        original_decode = self.tokenizer.decode
+
+        def decode(ids, *args, **kwargs):
+            if not ids:
+                return "tok_1"
+            return original_decode(ids, *args, **kwargs)
+
+        with patch.object(self.tokenizer, "decode", side_effect=decode) as decode_mock:
+            rows = self._run_gsp(
+                question_len=0, num_turns=2, fast_prepare=False, seed=9
+            )
+
+        self.assertEqual(len(rows), 20)
+        for row in rows:
+            first_turn, followup = row.prompt
+            self.assertTrue(first_turn.endswith("\n\ntok_1"))
+            self.assertEqual(followup, "tok_1")
+            self.assertEqual(row.prompt_len, len(self.tokenizer.encode(first_turn)))
+        self.assertEqual(
+            sum(not call.args[0] for call in decode_mock.call_args_list), 2
+        )
+
     def test_gsp_default_ignores_legacy_fast_cache(self):
         common = dict(num_groups=3, prompts_per_group=4, seed=7)
         fast_rows = self._run_gsp(ordered=False, fast_prepare=True, **common)
