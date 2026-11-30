@@ -14,6 +14,8 @@ from transformers import PretrainedConfig
 
 from sglang.srt.environ import envs
 
+MAX_TREE_TRITON_NUMEL = 1 << 20
+
 
 class UBTreeConfig(msgspec.Struct, frozen=True):
     block_size: int
@@ -119,6 +121,17 @@ def parse_ubtree_config(config: Any) -> UBTreeConfig:
             )
     if parsed.tree_budget > parsed.depth_count * parsed.supertree_width:
         raise ValueError("UBTree tree_budget exceeds the generated supertree")
+    if parsed.depth_count * parsed.supertree_width > MAX_TREE_TRITON_NUMEL:
+        raise ValueError(
+            "UBTree depth_condition_count * tree_supertree_width "
+            f"({parsed.depth_count * parsed.supertree_width}) exceeds Triton "
+            f"tensor limit ({MAX_TREE_TRITON_NUMEL})"
+        )
+    if parsed.verify_node_count > MAX_TREE_TRITON_NUMEL:
+        raise ValueError(
+            f"UBTree tree_budget + 1 ({parsed.verify_node_count}) exceeds "
+            f"Triton tensor limit ({MAX_TREE_TRITON_NUMEL})"
+        )
     if not math.isfinite(parsed.depth_bonus) or parsed.depth_bonus > 0:
         raise ValueError("UBTree tree_depth_bonus must be finite and non-positive")
     if (

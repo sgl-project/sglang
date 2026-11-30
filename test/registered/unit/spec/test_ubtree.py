@@ -15,6 +15,7 @@ from msgspec.structs import replace
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.ubtree_components.config import (
+    MAX_TREE_TRITON_NUMEL,
     parse_ubtree_config,
     resolve_verify_width,
     validate_runtime_config,
@@ -363,6 +364,44 @@ class TestUBTreeRuntimeConfig(CustomTestCase):
         ):
             with self.subTest(bad_kwargs=bad_kwargs), self.assertRaises(ValueError):
                 _run_ubtree_hook(**bad_kwargs)
+        from sglang.srt.speculative.ubtree_components.tree import build_ubtree_batch
+
+        for block_size, width, budget, pattern in (
+            (1026, 1024, 16, "Triton tensor limit"),
+            (1025, 1024, MAX_TREE_TRITON_NUMEL, "tree_budget"),
+        ):
+            bad_limit = _config()
+            bad_limit.block_size = block_size
+            bad_limit.vocab_size = 2048
+            bad_limit.ubtree_config = dict(
+                bad_limit.ubtree_config,
+                candidate_k=1025,
+                tree_supertree_width=width,
+                depth_condition_count=block_size - 1,
+                tree_budget=budget,
+            )
+            with self.assertRaisesRegex(ValueError, pattern):
+                parse_ubtree_config(bad_limit)
+        with self.assertRaisesRegex(ValueError, "Triton tensor limit"):
+            build_ubtree_batch(
+                anchor_tokens=torch.zeros((1,), dtype=torch.long),
+                candidate_ids=torch.zeros((1, 1, 1), dtype=torch.long).expand(
+                    1, 1025, 1024
+                ),
+                edge_log_probs=torch.zeros((1, 1, 1, 1)).expand(1, 1025, 1024, 1024),
+                budget=16,
+                supertree_width=1024,
+            )
+        with self.assertRaisesRegex(ValueError, "budget \\+ 1"):
+            build_ubtree_batch(
+                anchor_tokens=torch.zeros((1,), dtype=torch.long),
+                candidate_ids=torch.zeros((1, 1, 1), dtype=torch.long).expand(
+                    1, 1024, 1024
+                ),
+                edge_log_probs=torch.zeros((1, 1, 1, 1)).expand(1, 1024, 1024, 1024),
+                budget=MAX_TREE_TRITON_NUMEL,
+                supertree_width=1024,
+            )
 
     def test_hook_fills_single_valued_graph_settings(self):
         from sglang.srt.arg_groups.overrides import resolution_result

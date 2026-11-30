@@ -589,13 +589,23 @@ class TpModelWorker(BaseTpWorker):
                 kv_capacity,
                 self.model_config.context_len,
             )
+        dllm_block_size = (
+            self.dllm_algorithm.block_size if self.dllm_algorithm is not None else 0
+        )
+        num_reserved_tokens = compute_num_reserved_tokens()
         effective_kv_capacity = kv_capacity
         spec = get_spec()
         if spec.speculative_algorithm == "UBTREE":
             # Reserve the double-buffered speculative decode write-ahead on the
             # physical KV pool so admitted requests fit decode_alloc_targets.
             reserve = get_max_decode_ahead(get_alloc_page_size())
-            min_kv_capacity = reserve + 8
+            _, zero_cap_input_len = get_request_length_limits(
+                0,
+                0,
+                dllm_block_size=dllm_block_size,
+                num_reserved_tokens=num_reserved_tokens,
+            )
+            min_kv_capacity = reserve + 1 - zero_cap_input_len
             if kv_capacity < min_kv_capacity:
                 raise ValueError(
                     f"UBTREE requires a KV pool of at least {min_kv_capacity} "
@@ -608,10 +618,8 @@ class TpModelWorker(BaseTpWorker):
         max_req_len, max_req_input_len = get_request_length_limits(
             self.model_config.context_len,
             effective_kv_capacity,
-            dllm_block_size=(
-                self.dllm_algorithm.block_size if self.dllm_algorithm is not None else 0
-            ),
-            num_reserved_tokens=compute_num_reserved_tokens(),
+            dllm_block_size=dllm_block_size,
+            num_reserved_tokens=num_reserved_tokens,
         )
         assert max_req_input_len >= 1, (
             f"No prompt fits: max_req_input_len={max_req_input_len} from "

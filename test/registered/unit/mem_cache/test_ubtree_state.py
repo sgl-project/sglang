@@ -231,9 +231,9 @@ class TestUBTreeState(CustomTestCase):
                 self.assertEqual(info[4], expected_max_req)
                 self.assertEqual(info[5], expected_max_req - 6)
 
-        worker.model_runner.effective_logical_max_total_num_tokens = 106
-        worker.model_runner.logical_max_total_num_tokens = 106
-        worker.model_runner.token_to_kv_pool.size = 106
+        worker.model_runner.effective_logical_max_total_num_tokens = 105
+        worker.model_runner.logical_max_total_num_tokens = 105
+        worker.model_runner.token_to_kv_pool.size = 105
         with get_context().override_server_args(
             speculative_algorithm="UBTREE",
             speculative_num_steps=15,
@@ -242,11 +242,11 @@ class TestUBTreeState(CustomTestCase):
             page_size=1,
         ):
             info = TpModelWorker.get_worker_info(worker)
-            self.assertEqual((info[4], info[5]), (8, 2))
-            worker.model_runner.effective_logical_max_total_num_tokens = 105
-            worker.model_runner.logical_max_total_num_tokens = 105
-            worker.model_runner.token_to_kv_pool.size = 105
-            with self.assertRaisesRegex(ValueError, "106"):
+            self.assertEqual((info[4], info[5]), (7, 1))
+            worker.model_runner.effective_logical_max_total_num_tokens = 104
+            worker.model_runner.logical_max_total_num_tokens = 104
+            worker.model_runner.token_to_kv_pool.size = 104
+            with self.assertRaisesRegex(ValueError, "105"):
                 TpModelWorker.get_worker_info(worker)
 
 

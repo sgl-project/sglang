@@ -13,6 +13,10 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.speculative.ubtree_components.config import MAX_TREE_TRITON_NUMEL
+
+_FRONTIER_SCORE_TILE = 4096
+
 
 class UBTreeBatch(msgspec.Struct):
     tokens: torch.Tensor
@@ -139,20 +143,22 @@ def _score_frontier_kernel(
     candidate_k: tl.constexpr,
     width: tl.constexpr,
     max_nodes: tl.constexpr,
-    expansion_count: tl.constexpr,
+    expansion_stride: tl.constexpr,
+    active_expansion: tl.constexpr,
     expansion_block: tl.constexpr,
 ):
     """Build the flattened frontier scores consumed by exact torch.topk."""
 
     batch_index = tl.program_id(0)
-    offsets = tl.arange(0, expansion_block)
-    valid = offsets < expansion_count
+    tile_index = tl.program_id(1)
+    offsets = tile_index * expansion_block + tl.arange(0, expansion_block)
+    valid = offsets < active_expansion
     parent_slots = offsets // candidate_k
     successors = offsets % candidate_k
 
     if depth == 0:
         frontier_candidates = tl.zeros((expansion_block,), tl.int64)
-        frontier_scores = tl.where(parent_slots == 0, 0.0, -3.402823466e38)
+        frontier_scores = tl.zeros((expansion_block,), tl.float32)
     else:
         previous_start: tl.constexpr = 1 + (depth - 1) * width
         safe_parent_slots = tl.minimum(parent_slots, width - 1)
@@ -171,7 +177,7 @@ def _score_frontier_kernel(
         edge_log_probs + edge_offsets, mask=valid, other=-3.402823466e38
     )
     tl.store(
-        expanded_scores + batch_index * expansion_count + offsets,
+        expanded_scores + batch_index * expansion_stride + offsets,
         frontier_scores + edge_scores,
         mask=valid,
     )
@@ -357,10 +363,14 @@ def _build_ubtree_batch_fused(
     expanded_scores = torch.empty(
         (batch, expansion_count), dtype=torch.float32, device=device
     )
-    expansion_block = triton.next_power_of_2(expansion_count)
     rank_block = triton.next_power_of_2(width)
     for depth in range(depth_count):
-        _score_frontier_kernel[(batch,)](
+        active_expansion = candidate_k if depth == 0 else expansion_count
+        expansion_block = min(
+            triton.next_power_of_2(active_expansion), _FRONTIER_SCORE_TILE
+        )
+        grid = (batch, triton.cdiv(active_expansion, expansion_block))
+        _score_frontier_kernel[grid](
             edge_log_probs,
             candidate_indices,
             super_scores,
@@ -370,7 +380,8 @@ def _build_ubtree_batch_fused(
             candidate_k=candidate_k,
             width=width,
             max_nodes=max_nodes,
-            expansion_count=expansion_count,
+            expansion_stride=expansion_count,
+            active_expansion=active_expansion,
             expansion_block=expansion_block,
             num_warps=8 if expansion_block >= 512 else 4,
         )
@@ -378,7 +389,7 @@ def _build_ubtree_batch_fused(
         # Real GSM8K traces contain exact ties; replacing this with repeated
         # Triton argmax changes selected token order and can change generation.
         chosen_scores, chosen_flat = torch.topk(
-            expanded_scores, width, dim=-1, sorted=True
+            expanded_scores[:, :active_expansion], width, dim=-1, sorted=True
         )
         _materialize_frontier_kernel[(batch,)](
             candidate_ids,
@@ -473,6 +484,15 @@ def build_ubtree_batch(
         raise ValueError("supertree_width must be in [1, candidate_k]")
     if budget <= 0 or budget > depth_count * supertree_width:
         raise ValueError("budget must be in [1, depth * supertree_width]")
+    if depth_count * supertree_width > MAX_TREE_TRITON_NUMEL:
+        raise ValueError(
+            "depth * supertree_width exceeds Triton tensor limit "
+            f"({MAX_TREE_TRITON_NUMEL})"
+        )
+    if budget + 1 > MAX_TREE_TRITON_NUMEL:
+        raise ValueError(
+            f"budget + 1 exceeds Triton tensor limit ({MAX_TREE_TRITON_NUMEL})"
+        )
     if not math.isfinite(depth_bonus) or depth_bonus > 0:
         raise ValueError(
             "depth_bonus must be finite and non-positive for prefix closure"
