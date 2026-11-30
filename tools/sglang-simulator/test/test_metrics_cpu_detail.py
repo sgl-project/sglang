@@ -26,6 +26,7 @@ from test_native_public_sdk import (  # noqa: PLC0414 -- pytest fixture export
     public_adapter as public_adapter,
 )
 from test_native_public_sdk import (
+    names_run,
     step_for,
 )
 
@@ -212,6 +213,8 @@ def test_numeric_late_failure_does_not_draw_progress_or_commit(
 
 def compact_step(adapter, step):
     """The compact transport refers only to this factory's verified profile."""
+    if not names_run():
+        pytest.skip("a case that names no run has no runtime document")
     group = step.groups[0]
     value = json.loads(group.execution_json)
     inputs = value["native_region_stage_inputs"]
@@ -231,6 +234,8 @@ def compact_step(adapter, step):
 def test_execution_resolver_emits_compact_profile_only_for_numeric_mode(
     public_adapter, leaves, monkeypatch
 ):
+    if not names_run():
+        pytest.skip("a case that names no run has no runtime document")
     full, _, _ = public_adapter
     original = step_for(full)
     adapter = numeric_adapter(public_adapter, monkeypatch)

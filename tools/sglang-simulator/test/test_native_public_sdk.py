@@ -1,8 +1,10 @@
 """Frozen CPU source contracts and synthetic leaves, never timing admission."""
 
 import copy
+import functools
 import gzip
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -23,6 +25,21 @@ from sglang_simulator.time_predictor.base import PredictorError
 from sglang_simulator.time_predictor.simopus_native import SimOpusNativeCostAdapter
 
 
+@functools.cache
+def names_run():
+    """Transitional: whether the installed SimOpus has a case name the run of its set-up.
+
+    Such a case carries the runtime document of that run. Removed with that path, by the
+    next push to this pull request. Asked once, before the fixture replaces the loader.
+    """
+    from simopus import sdk
+
+    return (
+        "native_segment_profile_id"
+        in inspect.signature(sdk.load_native_segment_assets).parameters
+    )
+
+
 @pytest.fixture(params=[2, 4])
 def public_adapter(request, monkeypatch):
     require_sdk = os.getenv("SGLANG_SIMULATOR_REQUIRE_SIMOPUS_SDK", "0")
@@ -38,8 +55,19 @@ def public_adapter(request, monkeypatch):
             "simopus.sdk",
             reason="install the current SimOpus SDK for native public integration controls",
         )
+    from simopus import sdk
     from simopus.sdk import DatabaseMode, DatabaseProvenance, DecodeExecutionProfile
 
+    if not names_run():
+        # The callers below still name a run; this SDK takes the TP size in its place.
+        load = sdk.load_native_segment_assets
+        monkeypatch.setattr(
+            sdk,
+            "load_native_segment_assets",
+            lambda database, *, native_segment_profile_id=None, tp_size=request.param, **options: (
+                load(database, tp_size=tp_size, **options)
+            ),
+        )
     root = (
         Path(__file__).parent / "fixtures/simopus-native-source" / f"tp{request.param}"
     )
@@ -136,9 +164,10 @@ def step_for(adapter, mode="DECODE", batch=2):
         if mode == "DECODE"
         else ReferenceCPUView(tuple(8192 + i for i in range(batch)), None)
     )
+    runtime_profile_json = getattr(adapter.assets, "runtime_profile_json", None)
     execution = adapter.execution_for(
         group=group,
-        runtime_profile_json=adapter.assets.runtime_profile_json,
+        runtime_profile_json=runtime_profile_json,
         native_batch=native,
         reference_view=view,
         buffer_capacity=8,
@@ -152,7 +181,7 @@ def step_for(adapter, mode="DECODE", batch=2):
         0,
         DSparkTopology(adapter.native_source_policy.tp_size, 1),
         (group,),
-        adapter.assets.runtime_profile_json,
+        runtime_profile_json,
     )
 
 
