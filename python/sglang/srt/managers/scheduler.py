@@ -3646,6 +3646,10 @@ class Scheduler(
                         self.model_config.hf_config.architectures
                     ),
                 )
+                # A queued abort still prefills and samples with the refused feature.
+                if error_msg is not None:
+                    self._reject_bad_request(req, error_msg)
+                    return
             else:
                 error_msg = validate_dflash_request(
                     req,
@@ -3653,11 +3657,11 @@ class Scheduler(
                     bound_runtime=isinstance(self.draft_worker, BaseSpecWorker)
                     and self.draft_worker.has_bound_runtime,
                 )
-            if error_msg is not None:
-                req.set_finish_with_abort(error_msg)
-                self.init_req_max_new_tokens(req)
-                self._add_request_to_queue(req)
-                return
+                if error_msg is not None:
+                    req.set_finish_with_abort(error_msg)
+                    self.init_req_max_new_tokens(req)
+                    self._add_request_to_queue(req)
+                    return
 
         if self.spec_algorithm.is_uno():
             error_msg = validate_uno_request(req)

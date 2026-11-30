@@ -65,11 +65,22 @@ class DisallowedTokensLogitsProcessor(CustomLogitProcessor):
         logits: torch.Tensor,
         custom_param_list: Optional[List[Dict[str, Any]]] = None,
     ) -> torch.Tensor:
-        disallowed_token_ids = custom_param_list[0]["token_ids"]
-        assert all(disallowed_token_ids == c["token_ids"] for c in custom_param_list), (
+        # Rows without token_ids (no custom_params, or private keys only) stay unmasked.
+        row_token_ids = [
+            (params or {}).get("token_ids") for params in custom_param_list
+        ]
+        masked_rows = [row for row, ids in enumerate(row_token_ids) if ids is not None]
+        if not masked_rows:
+            return logits
+        disallowed_token_ids = row_token_ids[masked_rows[0]]
+        assert all(row_token_ids[row] == disallowed_token_ids for row in masked_rows), (
             f"{custom_param_list=}"
         )
-        logits[..., disallowed_token_ids] = -float("inf")
+        if len(masked_rows) == len(row_token_ids):
+            logits[..., disallowed_token_ids] = -float("inf")
+        else:
+            rows = torch.tensor(masked_rows, device=logits.device)
+            logits[rows[:, None], disallowed_token_ids] = -float("inf")
         return logits
 
 

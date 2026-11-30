@@ -34,6 +34,7 @@ from sglang.srt.sampling.sampling_batch_info import (
     SamplingBatchInfo,
     SamplingFacts,
 )
+from sglang.srt.sampling.sampling_params import REQUEST_REASONING_END_TOKEN_IDS_KEY
 from sglang.srt.sampling.sampling_params_pool import SamplingRows
 from sglang.test.test_utils import CustomTestCase
 
@@ -177,6 +178,24 @@ class TestDisallowedTokensLogitsProcessor(CustomTestCase):
         params = [{"token_ids": [1, 2]}, {"token_ids": [3, 4]}]
         with self.assertRaises(AssertionError):
             self.processor(logits, params)
+
+    def test_rows_without_token_ids_stay_unmasked(self):
+        """A request that selects the processor without token_ids must not crash
+        sampling; its row stays unmasked while other rows keep their mask."""
+        result = self.processor(torch.ones(1, 10), [None])
+        torch.testing.assert_close(result, torch.ones(1, 10))
+
+        params = [
+            {"token_ids": [2, 5]},
+            None,
+            {REQUEST_REASONING_END_TOKEN_IDS_KEY: [7]},
+            {"token_ids": [2, 5]},
+        ]
+        result = self.processor(torch.ones(4, 10), params)
+        expected = torch.ones(4, 10)
+        expected[0, [2, 5]] = -float("inf")
+        expected[3, [2, 5]] = -float("inf")
+        torch.testing.assert_close(result, expected)
 
 
 # ThinkingBudgetLogitProcessor (using Qwen3 variant)

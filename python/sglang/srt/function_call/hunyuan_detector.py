@@ -921,6 +921,30 @@ class HunyuanDetector(BaseFormatDetector):
         reasoning = self._free_text(open_token=None, close_token=self.think_end_token)
         return StructuralTag(format=SequenceFormat(elements=[reasoning, suffix]))
 
+    def get_auto_tool_call_structural_tag(
+        self,
+        tools: Union[List[Tool], None] = None,
+        thinking_mode: bool = False,
+        parallel_tool_calls: bool = True,
+    ) -> Optional[StructuralTag]:
+        # Non-strict auto stays unconstrained unless the call count must be capped.
+        if parallel_tool_calls:
+            return None
+        tag = self.get_structural_tag(
+            tools=tools,
+            tool_choice="auto",
+            thinking_mode=thinking_mode,
+            parallel_tool_calls=False,
+        )
+        if tag is None:
+            return None
+        # The parser also reads bare <tool_call> blocks, so free text that opens
+        # one would bypass the one-call cap.
+        fmt = tag.format
+        triggered = fmt.elements[-1] if isinstance(fmt, SequenceFormat) else fmt
+        triggered.excludes = [self.tool_call_start_token]
+        return tag
+
     def _newline(self) -> Optional[Format]:
         # Hy3 may break lines between its tags; Hy4 emits them back to back.
         if not self._has_tool_sep:

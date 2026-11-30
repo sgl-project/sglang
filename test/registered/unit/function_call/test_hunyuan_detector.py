@@ -434,6 +434,34 @@ class TestHunyuanForcedToolGrammar(CustomTestCase):
             rejected=[_hy4_calls(self.weather, self.date)],
         )
 
+    def test_auto_parallel_tool_calls_false_allows_one_call(self):
+        """Non-strict auto with parallel_tool_calls=false must not emit anything the
+        parser reads as two calls; with parallel calls allowed it stays unconstrained."""
+        two_calls = [
+            _hy4_calls(self.weather, self.date),
+            _hy4_calls(self.weather) + _hy4_calls(self.date),
+            self.weather + self.date,
+            self.weather + _hy4_calls(self.date),
+        ]
+        detector = HunyuanDetector(tokenizer=_Hy4Tokenizer())
+        for text in two_calls:
+            self.assertEqual(len(detector.detect_and_parse(text, self.tools).calls), 2)
+        reasoning = f"Need the weather.</think{_S}>"
+        for thinking_mode, prefix in ((False, ""), (True, reasoning)):
+            with self.subTest(thinking_mode=thinking_mode):
+                self._assert_accepts(
+                    self._grammar(
+                        "auto", parallel_tool_calls=False, thinking_mode=thinking_mode
+                    ),
+                    accepted=[
+                        prefix + "Paris is sunny.",
+                        prefix + "Checking. " + _hy4_calls(self.weather),
+                    ],
+                    rejected=[prefix + text for text in two_calls],
+                )
+        parser = FunctionCallParser(self.tools, "hunyuan", tokenizer=_Hy4Tokenizer())
+        self.assertIsNone(parser.get_structure_constraint("auto"))
+
     def test_thinking_mode_skips_reasoning_before_the_call(self):
         reasoning = f"Need the weather.</think{_S}>"
         self._assert_accepts(
