@@ -637,10 +637,11 @@ class WorkloadGenerator:
             return sorted_vals[-1] if sorted_vals else 0.0
 
         tpot_statistics = calculate_tpot_statistics(self.performance_metrics["tpot"])
+        successful_requests = len(sorted_ttft)
 
         performance_data = {
             "summary": {
-                "total_requests": len(self.performance_metrics["ttft"]),
+                "total_requests": successful_requests,
                 "request_rate": self.request_rate,
                 "average_prompt_len": (
                     sum(self.performance_metrics["prompt_len"])
@@ -687,7 +688,7 @@ class WorkloadGenerator:
                     self.performance_metrics["generated_len"]
                 )
                 / duration,
-                "throughput": self.pbar.total / duration,
+                "throughput": successful_requests / duration,
                 "cache_hit_rate": (
                     0
                     if sum(self.performance_metrics["prompt_len"]) == 0
