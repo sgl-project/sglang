@@ -2077,7 +2077,6 @@ class KimiK3DeltaAttention(nn.Module):
                     prefix=f"{prefix}.g_proj",
                 )
             else:
-                qkvg_output_sizes = [projection_size] * 4
                 # Quark FP8 on ROCm: fused_qkvg_proj also holds the [f_a | b | pad] rows.
                 self._kda_inproj_fp8_hip = (
                     KimiK3KdaInprojFp8Hip.build(
@@ -2091,16 +2090,15 @@ class KimiK3DeltaAttention(nn.Module):
                     if _is_hip
                     else None
                 )
-                if self._kda_inproj_fp8_hip is not None:
-                    qkvg_output_sizes.append(
-                        self._kda_inproj_fp8_hip.tail_rows * self.head_tp_size
+                qkvg_output_sizes = (
+                    [projection_size] * 4
+                    if self._kda_inproj_fp8_hip is None
+                    else self._kda_inproj_fp8_hip.qkvg_output_sizes(
+                        projection_size=projection_size
                     )
-                # Fuse only the wide projections [q, k, v, g]: folding b (12/rank)
-                # and f_a (128, replicated) in skews the output dim and degrades
-                # GEMM kernel selection; they stay as separate tiny GEMVs. ROCm
-                # reverses this below the token threshold
-                # (_merge_kda_inproj_weights_hip), or for Quark FP8 at every batch
-                # size (KimiK3KdaInprojFp8Hip).
+                )
+                # Plain: [q,k,v,g] only, as folding in b and f_a hurts GEMM choice;
+                # Quark FP8 reserves their rows; unquantized ROCm merges under a limit.
                 self.fused_qkvg_proj = MergedColumnParallelLinear(
                     self.hidden_size,
                     qkvg_output_sizes,
@@ -4317,7 +4315,7 @@ class KimiK3LinearForCausalLM(nn.Module):
             if self_attn._dcp_v_weights is not None:
                 self_attn._prepare_dcp_v_weights(get_parallel().dcp_group)
             kv_b_scale = getattr(self_attn.kv_b_proj, "weight_scale", None)
-            if kv_b_tensor_scale is not None:
+            if _is_hip and kv_b_tensor_scale is not None:
                 self_attn.w_scale = kv_b_tensor_scale
             elif _is_hip and (
                 scale_folded_into_weight

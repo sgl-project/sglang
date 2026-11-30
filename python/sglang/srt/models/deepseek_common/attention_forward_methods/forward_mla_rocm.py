@@ -240,9 +240,8 @@ def _absorb_weight_bf16(w: torch.Tensor, w_scale) -> torch.Tensor:
     return w.to(torch.bfloat16) * w_scale
 
 
+# True when both absorb BMMs run this dtype on AITER's a8w8 BMM in every mode.
 def rocm_absorb_bmm_runs_fp8(weight_dtype: torch.dtype) -> bool:
-    """Whether the absorb BMMs run this FP8 dtype on AITER's a8w8 BMM in every mode;
-    otherwise non-MXFP4 weights dequantize to BF16 (gfx942 FP8 only under capture)."""
     return _use_aiter_gfx95 and weight_dtype == torch.float8_e4m3fn
 
 

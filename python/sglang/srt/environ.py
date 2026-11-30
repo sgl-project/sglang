@@ -1284,13 +1284,12 @@ class Envs:
     # Quark MXFP4 dense linear on gfx95: use AITER's preshuffled ASM/CK FP4 GEMM
     # (shared a4w4 tuned CSVs) instead of the Triton gemm_afp4wfp4 path.
     SGLANG_ROCM_USE_AITER_FP4_ASM_GEMM = EnvBool(False)
-    # Fold the KDA [f_a|b] tail into the wide [q,k,v,g] projection so the whole
-    # in-proj is one GEMM. Decode is bandwidth bound there, so the 144 extra
-    # output columns ride along nearly free.
+    # Fold the KDA [f_a|b] tail into the wide [q,k,v,g] in-proj GEMM;
+    # bandwidth-bound decode carries the tail (TP8: 144 rows/rank, 192 Quark FP8) ~free.
     SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ = EnvBoolWithAlias(
         True, deprecated_name="SGLANG_ROCM_K3_FUSE_KDA_INPROJ"
     )
-    # Largest batch (tokens) that takes the merged in-proj GEMM for BF16 weights;
+    # Largest batch (tokens) taking the merged in-proj GEMM for unquantized weights;
     # Quark FP8 merges into fused_qkvg_proj itself, so every batch takes it.
     SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ_MAX_TOKENS = EnvIntWithAlias(
         256, deprecated_name="SGLANG_ROCM_K3_FUSE_KDA_INPROJ_MAX_TOKENS"

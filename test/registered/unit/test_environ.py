@@ -179,11 +179,12 @@ class TestRenamedEnvAliases(CustomTestCase):
 
     def test_former_name_applies_with_a_visible_warning(self):
         for new_name, old_name, old_raw, old_value, _, _ in RENAMED_ENV_ALIASES:
-            # The former name has no descriptor;
-            # patch.dict also drops the copy the alias fallback writes.
-            with self.subTest(new_name), patch.dict(os.environ):
+            field = getattr(envs, new_name)
+            # The former name has no descriptor, so patch.dict scopes it;
+            # override() restores the canonical name, which the alias fallback writes.
+            with self.subTest(new_name), patch.dict(os.environ), field.override(None):
                 self.assertEqual(vars(type(envs))[new_name].deprecated_name, old_name)
-                getattr(envs, new_name).clear()
+                field.clear()
                 os.environ[old_name] = old_raw
                 value, deprecations = self._get(new_name)
                 self.assertEqual(value, old_value)

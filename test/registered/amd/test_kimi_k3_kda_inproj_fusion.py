@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.kernels.ops.gemm import kimi_k3_tiny_gemm
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.quark.quark import QuarkConfig, QuarkLinearMethod
 from sglang.srt.layers.quantization.quark.schemes import QuarkW8A8Fp8
 from sglang.srt.models.kimi_k3 import (
@@ -34,7 +35,7 @@ from sglang.srt.models.kimi_k3_amd.kda_inproj import (
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=310, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=310, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 HIDDEN = 7168
 HEADS_TP = 12  # num_heads / tp8
@@ -169,7 +170,7 @@ class TestKimiK3KDAInProjFusion(CustomTestCase):
 
 
 class _QuarkFp8Linear(torch.nn.Module):
-    """Quark per-channel FP8 linear with dynamic per-token activations."""
+    # Quark per-channel FP8 linear with dynamic per-token activations.
 
     def __init__(self, rows, cols, device):
         super().__init__()
@@ -195,7 +196,7 @@ class _QuarkFp8Linear(torch.nn.Module):
 
 
 class _QuarkFp8Config(QuarkConfig):
-    """Resolves every linear to Quark per-channel FP8 with dynamic activations."""
+    # Resolves every linear to Quark per-channel FP8 with dynamic activations.
 
     def __init__(self):
         pass
@@ -240,20 +241,21 @@ class TestKimiK3QuarkFp8KDAInProj(CustomTestCase):
         }
         merged = copy.deepcopy(split)
         # fused_qkvg_proj with the [f_a | b | pad] rows reserved at init.
-        tail = k3_kda_inproj_fp8_tail_rows(
-            quant_config=_QuarkFp8Config(),
-            prefix="kda",
-            hidden_size=HIDDEN,
-            head_dim=HEAD_DIM,
-            local_num_heads=HEADS_TP,
-            head_tp_size=8,
-        )
+        with envs.SGLANG_OPT_HIP_K3_FUSE_KDA_INPROJ.override(True):
+            tail = k3_kda_inproj_fp8_tail_rows(
+                quant_config=_QuarkFp8Config(),
+                prefix="kda",
+                hidden_size=HIDDEN,
+                head_dim=HEAD_DIM,
+                local_num_heads=HEADS_TP,
+                head_tp_size=8,
+            )
         wide = merged.fused_qkvg_proj
         for param in (wide.weight, wide.weight_scale):
             pad = param.data.new_empty((tail, *param.shape[1:]))
             param.data = torch.cat([param.data, pad])
         merged.__dict__.update(
-            _kda_inproj_fp8_hip=KimiK3KdaInprojFp8Hip(tail_rows=tail),
+            _kda_inproj_fp8_hip=KimiK3KdaInprojFp8Hip(tail_rows=tail, head_tp_size=8),
             _qkvgbfa_layer=None,
             _qkvgbfa_bs_limit=256,
             _bfa_f_b_w=None,
@@ -300,8 +302,8 @@ class TestKimiK3QuarkFp8KDAInProj(CustomTestCase):
                 ):
                     rel = _relative_error(got, want)
                     self.assertLess(rel, TOL / 2, f"{name} rel err {rel:.2e}")
-                # beta quantizes its activation (the split b_proj is BF16) and f_b runs in BF16;
-                # the e4m3 activation alone costs ~2.7% here, as for qkv.
+                # FP32 oracle of the dequantized weights;
+                # the e4m3 activation alone costs ~2.7% here, and f_b runs in BF16.
                 exact_f_a = x.float() @ self.exact["f_a_proj"].t()
                 for name, got, want in (
                     ("beta", beta, x.float() @ self.exact["b_proj"].t()),
