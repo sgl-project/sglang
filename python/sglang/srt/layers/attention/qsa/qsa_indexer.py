@@ -407,10 +407,7 @@ class QSAIndexer(MultiPlatformOp):
         owner_mask = metadata.write_owner_mask
         compressed_locs = metadata.local_write_locs
         if owner_mask is None or compressed_locs is None:
-            raise RuntimeError(
-                "QSA eager compression metadata requires owner mask and local "
-                "write locations"
-            )
+            raise RuntimeError("QSA requires owner mask and local write locations")
         owner_mask = owner_mask.bool()
         if is_extend:
             # Extend chunks are group-aligned; each planned group lies in this forward,
@@ -470,11 +467,9 @@ class QSAIndexer(MultiPlatformOp):
             raise RuntimeError("QSA CUDA graph compression metadata is incomplete")
         pool = metadata.token_to_kv_pool
         group_locs = metadata.graph_ring_group_locs
-        owner_mask = (
-            metadata.write_owner_mask
-            if metadata.write_owner_mask is not None
-            else metadata.graph_write_locs != 0
-        )
+        owner_mask = metadata.write_owner_mask
+        if owner_mask is None:
+            owner_mask = metadata.graph_write_locs != 0
         if self._use_fused_compress(pool):
             self._fused_compress_store(
                 pool,
@@ -500,9 +495,20 @@ class QSAIndexer(MultiPlatformOp):
             qsa_store_compressed_keys(
                 compressed, buffer, metadata.graph_write_locs, owner_mask
             )
+        elif _is_npu:
+            import torch_npu
+
+            # ATB skips unique negative slots and copies FP8 bytes via int8 views.
+            keys, cache = compressed.to(buffer.dtype).contiguous(), buffer
+            if buffer.dtype == torch.float8_e4m3fn:
+                keys, cache = keys.view(torch.int8), cache.view(torch.int8)
+            inactive = -1 - torch.arange(keys.shape[0], device=keys.device)
+            slots = torch.where(owner_mask, metadata.graph_write_locs, inactive)
+            torch_npu._npu_reshape_and_cache_siso(
+                keys, cache.unsqueeze(1), slots.to(torch.int32)
+            )
         else:
-            # Fixed-width updates preserve masked destinations, including real
-            # slot zero. Serial rows avoid collisions with inactive safe slots.
+            # Serial reference updates preserve inactive rows sharing slot zero.
             local_locs = metadata.graph_write_locs.long()
             for row in range(compressed.shape[0]):
                 loc = local_locs[row : row + 1]
@@ -565,6 +571,7 @@ class QSAIndexer(MultiPlatformOp):
             return local_indices
         if logical_block_positions is None:
             raise ValueError("distributed QSA top-k requires logical block positions")
+        logical = logical_block_positions
         if (
             static_buffers is not None
             and getattr(static_buffers, "candidate_symm_state", None) is not None
@@ -587,19 +594,15 @@ class QSAIndexer(MultiPlatformOp):
             )
             return merged_indices
         valid = local_indices >= 0
-        if logical_block_positions.shape[1] == 0:
+        if logical.shape[1] == 0:
             valid = torch.zeros_like(valid)
             mapped_logical_positions = torch.full_like(
                 local_indices, -1, dtype=torch.int64
             )
         else:
-            within_local_row = local_indices < logical_block_positions.shape[1]
-            safe_local_indices = local_indices.clamp(
-                0, logical_block_positions.shape[1] - 1
-            ).long()
-            mapped_logical_positions = logical_block_positions.gather(
-                1, safe_local_indices
-            )
+            within_local_row = local_indices < logical.shape[1]
+            safe_local_indices = local_indices.clamp(0, logical.shape[1] - 1).long()
+            mapped_logical_positions = logical.gather(1, safe_local_indices)
             valid &= within_local_row & (mapped_logical_positions >= 0)
         if logits is None or logits.shape[1] == 0:
             local_scores = torch.full_like(
@@ -609,15 +612,12 @@ class QSAIndexer(MultiPlatformOp):
             absolute_indices = (
                 local_indices.clamp_min(0).long() + row_starts[:, None].long()
             )
-            within_logits = absolute_indices < logits.shape[1]
-            valid &= within_logits
+            valid &= absolute_indices < logits.shape[1]
             safe_absolute_indices = torch.where(valid, absolute_indices, 0)
             local_scores = logits.gather(1, safe_absolute_indices).masked_fill(
                 ~valid, float("-inf")
             )
-        global_indices = torch.where(valid, mapped_logical_positions, -1).to(
-            torch.int32
-        )
+        global_indices = torch.where(valid, mapped_logical_positions.int(), -1)
         _, merged_indices = gather_and_merge_qsa_topk_candidates(
             local_scores,
             global_indices,
