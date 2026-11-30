@@ -146,13 +146,9 @@ class TestKvProvenanceForwardPaths(CustomTestCase):
             seq_lens=torch.tensor([2]),
             input_ids=None,
             out_cache_loc=None,
-            has_grammar=False,
             return_logprob=False,
             sampling_info=SimpleNamespace(
                 step_penalties=None,
-                logit_bias=None,
-                has_custom_logit_processor=False,
-                watermark=None,
                 facts=SamplingFacts(),
             ),
         )
