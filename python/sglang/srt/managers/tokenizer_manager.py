@@ -778,6 +778,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.is_generation = self.model_config.is_generation
         self.max_req_len = None
         self.max_req_input_len = None
+        # Read by ai-dynamo's dynamo.sglang (_get_token_budget: context_len -
+        # num_reserved_tokens) through at least 1.8.0.dev20261128; keep until it reads max_req_len.
+        self.context_len = self.model_config.context_len
         self.enable_priority_scheduling = get_schedule().enable_priority_scheduling
         self.default_priority_value = get_schedule().default_priority_value
         self.num_reserved_tokens = compute_num_reserved_tokens()
