@@ -1816,7 +1816,6 @@ def retract_all(
     *,
     reqs: List[Req],
     request_retirer: RequestRetirer,
-    offload_kv: bool = True,
 ) -> List[Req]:
     """Returns the requests to abort, each with its abort reason recorded: those
     that cannot be resumed, and beam leaders, since beam groups cannot be
@@ -1836,8 +1835,10 @@ def retract_all(
             )
             reqs_to_abort.append(req)
             continue
+        # Decode-side retract rebootstraps or aborts, so a host backup would be
+        # discarded; non-decode modes never offload.
         if not request_retirer.retract(
-            req, remaining_req_count=len(reqs) - idx, offload_kv=offload_kv
+            req, remaining_req_count=len(reqs) - idx, offload_kv=False
         ):
             req.request_finish(
                 FINISH_ABORT(
@@ -1890,7 +1891,6 @@ def _retract_victim(
             remaining_req_count=remaining_req_count,
         )
         return False
-    # release memory and don't insert into the tree because we need the space instantly
     if request_retirer.retract(
         req, remaining_req_count=remaining_req_count, offload_kv=True
     ):
