@@ -1068,22 +1068,21 @@ def _static_state_entries(
                 c128_ptrs, c128_lens, c128_item_lens = (
                     token_to_kv_pool.get_request_state_buf_infos()
                 )
-                # Register unconditionally: a layer-split rank may own no
-                # c128 layers, and the bootstrap requires an identical state
-                # wire across the ranks of one pipeline stage. The empty
-                # component transfers nothing. Layer ids pair a split
-                # prefill's owned rings with the full decode peer's.
-                add(
-                    StateType.DSV4_REQUEST_STATE,
-                    c128_ptrs,
-                    c128_lens,
-                    c128_item_lens,
-                    layer_ids=(
-                        token_to_kv_pool.get_request_state_layer_ids()
-                        if hasattr(token_to_kv_pool, "get_request_state_layer_ids")
-                        else None
-                    ),
-                )
+                # Layer ids pair a split prefill's rings with the full decode
+                # peer's; request rings are unsharded, so ptrs stay non-empty
+                # for split ranks too.
+                if c128_ptrs:
+                    add(
+                        StateType.DSV4_REQUEST_STATE,
+                        c128_ptrs,
+                        c128_lens,
+                        c128_item_lens,
+                        layer_ids=(
+                            token_to_kv_pool.get_request_state_layer_ids()
+                            if hasattr(token_to_kv_pool, "get_request_state_layer_ids")
+                            else None
+                        ),
+                    )
         elif router.wrapped_view() is not None:
             dim = (
                 token_to_kv_pool.get_state_dim_per_tensor()

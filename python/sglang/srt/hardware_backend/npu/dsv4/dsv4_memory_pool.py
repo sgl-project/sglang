@@ -782,7 +782,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         then cross-pair the groups. Band each kv_score group above the row
         id space so every entry pairs by a unique id.
         """
-        band = len(self.compression_ratios)
+        band = len(getattr(self, "compression_ratios", None) or ())
         ids = self.swa_layer_ids()
         for pools, offset in (
             (self.compress_state_pools, band),
