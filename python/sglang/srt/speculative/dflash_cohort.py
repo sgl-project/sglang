@@ -225,7 +225,7 @@ class DFlashCohort:
             generations=[int(target_requests.req_generation[s]) for s in slots],
             ids=[r.rid for r in batch.reqs],
             prefixes=prefixes,
-            greedy=batch.sampling_info is None or batch.sampling_info.is_all_greedy,
+            greedy=batch.sampling_info is None or batch.sampling_info.facts.all_greedy,
         )
 
     def _slots(self, owner, descriptor):
