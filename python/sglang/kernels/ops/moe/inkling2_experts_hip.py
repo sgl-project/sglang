@@ -21,6 +21,7 @@ from sglang.kernels.ops.moe.inkling_moe import (
     compute_grouped_gemm_metadata,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
 
 
@@ -379,6 +380,33 @@ def default_config(rows, num_experts, nvfp4=False, mfma_order=False):
     return GemmConfig(128, 128, 128, 1, 4, 1)
 
 
+# Read once: off gfx950 the software expert GEMM takes GFX942_TILES.
+EXPERT_TILES = not NATIVE_CVT and envs.SGLANG_OPT_INKLING2_ROCM_EXPERT_TILES.get()
+# MI300X sweep at Inkling-2-Small's shapes (EP4 / EP8, 1-8192 tokens): (nvfp4,
+# default_config tile) -> (bn, bk, warps, stages). Block height and K split stay
+# default_config's, so the routing schedule is shared and the result is bitwise.
+GFX942_TILES = {
+    (True, GemmConfig(16, 64, 256, 1, 4, 1)): (64, 128, 4, 2),
+    (True, GemmConfig(16, 64, 256, 2, 4, 1)): (64, 128, 4, 2),
+    (True, GemmConfig(128, 128, 128, 1, 4, 1)): (256, 64, 4, 1),
+    (False, GemmConfig(64, 128, 64, 1, 8, 2)): (128, 128, 4, 1),
+    (False, GemmConfig(128, 128, 128, 1, 4, 1)): (256, 32, 4, 1),
+}
+
+
+def gfx942_tile(default, cfg, nvfp4, width, out_size):
+    """cfg (default_config's tile `default` with the K split expert_gemm runs) in
+    GFX942_TILES' tile shape, keeping its block height and K split; cfg itself where
+    there is no entry or the tile does not divide the problem."""
+    tile = GFX942_TILES.get((nvfp4, default))
+    if tile is None:
+        return cfg
+    bn, bk, warps, stages = tile
+    if out_size % bn or (width // cfg.split_k) % bk:
+        return cfg
+    return cfg._replace(bn=bn, bk=bk, warps=warps, stages=stages)
+
+
 def activation_dtype(weight_dtype):
     """The dtype expert_gemm takes the fake-quantized activations in."""
     return (
@@ -457,7 +485,9 @@ def expert_gemm(
     # The largest split of at most cfg.split_k that divides the K tiles evenly.
     tiles = width // cfg.bk
     split_k = max(s for s in range(1, cfg.split_k + 1) if tiles % s == 0)
-    cfg = cfg._replace(split_k=split_k)
+    default, cfg = cfg, cfg._replace(split_k=split_k)
+    if config is None and EXPERT_TILES and not mfma_order:
+        cfg = gfx942_tile(default, cfg, nvfp4, width, out_size)
     k_split = width // split_k
     if route_info.block_m == cfg.bm:
         schedule = route_info.schedule
