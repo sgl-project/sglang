@@ -13,11 +13,11 @@ FROM ${BASE_IMAGE}
 ARG K31PRO_RUN=seq1619-c44
 ARG SGLANG_REPO=https://github.com/nvpohanh/sglang.git
 ARG SGLANG_BRANCH=k31pro-agentx/seq1619-c44
-# The code commit: this branch's de-vendored commit (the parent of the commit that added this file).
-ARG SGLANG_COMMIT=420bb7a585c5f20664172e2600d7e81fa759c0d8
+# The code commit: this branch's code commit (the parent of the commit that last set these pins).
+ARG SGLANG_COMMIT=10228b4fd6802c80d1dc0faf88ab9e9fca83d84c
 ARG MEGA_REPO=https://github.com/nvpohanh/sgl-nvidia-mega.git
 ARG MEGA_BRANCH=k31pro-agentx/seq1619-c44
-ARG MEGA_COMMIT=10a574c8a8fb8de53b2bc1952734d788ac0ba818
+ARG MEGA_COMMIT=19f3cb819cc043bfe5626704aba0a9c2ea9e8d1b
 # ai-dynamo's dynamo/sglang/register.py as installed in the base image (= ai-dynamo/dynamo 17d644fe)
 # and after the late-bind patch (= da2eed82, the measured image v3's register.py).
 ARG DYNAMO_REGISTER_SHA256_BEFORE=0d003d7793df95b4075cc1c3adc1995c9374be46435f5fd4e04f33dee05fc5b3
@@ -62,7 +62,7 @@ RUN set -eux; \
 
 ENV K31PRO_AGENTX_RUN=seq1619-c44
 LABEL ai.k31pro-agentx.run="seq1619-c44" \
-      ai.k31pro-agentx.sglang.commit="420bb7a585c5f20664172e2600d7e81fa759c0d8" \
-      ai.k31pro-agentx.mega.commit="10a574c8a8fb8de53b2bc1952734d788ac0ba818" \
+      ai.k31pro-agentx.sglang.commit="10228b4fd6802c80d1dc0faf88ab9e9fca83d84c" \
+      ai.k31pro-agentx.mega.commit="19f3cb819cc043bfe5626704aba0a9c2ea9e8d1b" \
       ai.k31pro-agentx.dynamo.latebind="da2eed82ace2033b19775d092de6ba3831011b72"
 WORKDIR /sgl-workspace/sglang
