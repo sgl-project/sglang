@@ -94,3 +94,7 @@ def test_ascend_moe_gathers_clamped_features_for_w2(monkeypatch, int8_weights):
     torch.testing.assert_close(
         result, torch.cat((expected_local, peer), dim=-1), rtol=0, atol=0
     )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
