@@ -357,7 +357,7 @@ class DSparkNativeRuntime:
         *,
         session: DSparkSession,
         topology: DSparkTopology,
-        runtime_profile_json: str,
+        runtime_profile_json: str | None,
         output_token_id: int,
         execution_resolver=None,
         result_factory=None,

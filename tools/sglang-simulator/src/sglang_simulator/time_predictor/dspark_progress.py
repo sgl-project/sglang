@@ -99,8 +99,11 @@ class EmpiricalDSparkProgress:
             or data["definition"] != DEFINITION
         ):
             _error("progress artifact fields or definition differ")
+        # Transitional (see SimOpusDSparkTimePredictor): only a case that names a
+        # run has a runtime document to compare.
         if (
-            data["runtime_profile_sha256"]
+            runtime_profile_json is not None
+            and data["runtime_profile_sha256"]
             != hashlib.sha256(runtime_profile_json.encode()).hexdigest()
             or data["source_pin"] != NATIVE_SOURCE_0522.name
         ):
@@ -371,7 +374,8 @@ class EmpiricalDSparkProgress:
         runtime/topology/recipe/heldout-support gates apply as to prediction.
         """
         if (
-            hashlib.sha256(step.runtime_profile_json.encode()).hexdigest()
+            step.runtime_profile_json is not None
+            and hashlib.sha256(step.runtime_profile_json.encode()).hexdigest()
             != self.profile_digest
         ):
             raise PredictorError(

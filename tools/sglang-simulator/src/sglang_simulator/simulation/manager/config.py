@@ -284,7 +284,7 @@ class ConfigManager:
                 miss_knn_k=predictor_config.get("miss_knn_k", 3),
             )
         elif predictor_name == "simopus":
-            if predictor_config.get("native_segment_profile_id") is not None:
+            if predictor_config.get("native_capture_profile") is not None:
                 from sglang_simulator.time_predictor.simopus_dspark import (
                     SimOpusDSparkTimePredictor,
                 )

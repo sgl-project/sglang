@@ -50,11 +50,10 @@ Unavailable cold cost cells remain explicit data gaps.
 ## Configuration
 
 Use a compatible SimOpus SDK exposing the public `PerfDB` and native
-prepared-region APIs. Use SDK commit
-`2a78cfd2cbc0757605322791497ed4ce095832b7` for the integration checks below.
-Pin the actual installed revision in `provider_revision`; it is `null` for an SDK installed
-without a source revision. Use a reviewed local model config
-matching the SDK's authoritative model revision, without downloading weights.
+prepared-region APIs. Pin the actual installed revision in `provider_revision`;
+it is `null` for an SDK installed without a source revision. Use a reviewed
+local model config matching the SDK's authoritative model revision, without
+downloading weights.
 
 The `predictor` object selects these inputs:
 
@@ -63,8 +62,8 @@ The `predictor` object selects these inputs:
 | `name`, `model_id` | `simopus`, `deepseek-ai/DeepSeek-V4.1-Flash` |
 | `model_revision`, `provider_revision` | Full lowercase checkpoint and installed SDK commits; `provider_revision` is `null` when the SDK has no source revision |
 | `systems_root`, `database_mode` | PerfDB file or directory; `SILICON`, or explicit `HYBRID` with its matching analytic asset |
-| `native_segment_profile_id` | PerfDB run ID or the retained published profile name |
-| `native_capture_profile` | Original capture profile `{path, sha256}` |
+| `native_capture_profile` | Original capture profile `{path, sha256}`; selects this route |
+| `native_segment_profile_id` | Only with a SimOpus whose cases name a run: the PerfDB run ID or the retained published profile name |
 | `native_source_binding` | Optional SDK-verified `{root, profile, cohort, stack}` originals |
 | `native_analytic_model` | Optional original `{path, sha256}`; required only for `HYBRID` |
 | `native_source_work_policy` | Optional existing versioned SDK policy; does not qualify costs |
@@ -138,10 +137,7 @@ API or an incompatible pair fails initialization with
 `provider_initialization_failed`; numeric mode does not silently fall back or
 relax source/runtime/topology guards.
 
-Software controls for both paths have also run with SDK commit
-`284f19f736cda6275870dc1b032ff850635aa01f`. This records the tested SDK identity;
-it does not relabel earlier measurements or qualify GPU timing or end-to-end
-accuracy. With that exact SDK installed, require the integration checks:
+With the SimOpus SDK installed, require the integration checks:
 
 ```bash
 SGLANG_SIMULATOR_REQUIRE_SIMOPUS_SDK=1 python -m pytest -q \
@@ -168,7 +164,7 @@ for its integration controls; the simulator does not install an older SDK.
 ### Required SDK integration check
 
 The default optional-dependency CPU job can skip SDK-backed fixtures. In an
-environment with the pinned SimOpus SDK installed, make that dependency required:
+environment with the SimOpus SDK installed, make that dependency required:
 
 ```bash
 SGLANG_SIMULATOR_REQUIRE_SIMOPUS_SDK=1 python -m pytest -q \

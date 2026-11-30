@@ -77,6 +77,21 @@ def test_default_source_guards_remain_and_mean_does_not_clip_tail(policy):
         model.predict_progress(step(mode="EXTEND"))
 
 
+@pytest.mark.parametrize("version", ["counters", "published"])
+def test_an_input_names_the_runtime_document_exactly_when_its_case_names_a_run(
+    policy, version
+):
+    named = given() if version == "counters" else published()
+    unnamed = {k: v for k, v in named.items() if k != "runtime_profile_sha256"}
+    with pytest.raises(PredictorError, match="complete counter or published-mean"):
+        GivenMeanDSparkProgress(policy, model_seed=42, given=unnamed)
+    policy.golden_material_sha256 = policy.runtime_profile_json = None
+    with pytest.raises(PredictorError, match="complete counter or published-mean"):
+        GivenMeanDSparkProgress(policy, model_seed=42, given=named)
+    model = GivenMeanDSparkProgress(policy, model_seed=42, given=unnamed)
+    assert model.identity["given"] == unnamed
+
+
 def published(mean="2.20"):
     return dict(
         schema_version=2,

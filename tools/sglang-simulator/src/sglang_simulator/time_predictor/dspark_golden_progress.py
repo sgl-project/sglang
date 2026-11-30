@@ -49,25 +49,28 @@ class SourceGoldenDSparkProgress:
         material = getattr(source_policy, "golden_material_sha256", None)
         _require(
             getattr(source_policy, "golden_law", None) == LAW
-            and type(material) is str
-            and re.fullmatch("[0-9a-f]{64}", material) is not None
+            and (
+                material is None
+                or type(material) is str
+                and re.fullmatch("[0-9a-f]{64}", material) is not None
+            )
             and type(source_policy.tp_size) is int
             and source_policy.tp_size in (2, 4),
             "native source policy has no matching verified golden351 material",
         )
         self.topology = (source_policy.tp_size, 1, 1)
-        self.runtime_profile_json = source_policy.runtime_profile_json
+        self.runtime_profile_json = getattr(source_policy, "runtime_profile_json", None)
         self.material_sha256 = material
         self.seed = model_seed
-        identity = {
-            "law": LAW,
-            "algorithm": ALGORITHM,
-            "model_seed": model_seed,
-            "runtime_profile_sha256": hashlib.sha256(
+        # The draws of a law depend on the law, the algorithm and the seed.
+        identity = {"law": LAW, "algorithm": ALGORITHM, "model_seed": model_seed}
+        if material is not None:
+            # Transitional (see SimOpusDSparkTimePredictor): a case that names a run
+            # keeps the draws it had.
+            identity["runtime_profile_sha256"] = hashlib.sha256(
                 self.runtime_profile_json.encode()
-            ).hexdigest(),
-            "golden_material_sha256": material,
-        }
+            ).hexdigest()
+            identity["golden_material_sha256"] = material
         self.model_ref = (
             "sha256:" + hashlib.sha256(_canonical(identity).encode()).hexdigest()
         )

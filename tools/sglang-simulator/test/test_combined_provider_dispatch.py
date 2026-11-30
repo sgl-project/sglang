@@ -35,12 +35,12 @@ def test_combined_factory_preserves_provider_selection_and_field_guards(
         provider_revision="b" * 40,
     )
     if native:
-        options["native_segment_profile_id"] = "c" * 64
+        options["native_capture_profile"] = {}
     monkeypatch.setattr(ConfigManager, "_raw_config", dict(predictor=options))
     result = ConfigManager.get_inference_time_predictor(None, None, None)
     assert result.route == ("native" if native else "ordinary")
     assert len(calls) == 1 and calls[0][0] == result.route
-    assert ("native_segment_profile_id" in calls[0][2]) is native
+    assert ("native_capture_profile" in calls[0][2]) is native
     options["unrecognized_field"] = True
     with pytest.raises(ValueError, match="unknown .*SimOpus"):
         ConfigManager.get_inference_time_predictor(None, None, None)

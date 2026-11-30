@@ -1,5 +1,6 @@
 """CPU source-law contracts; policy doubles are not qualified native evidence."""
 
+import hashlib
 import json
 import sys
 from types import ModuleType
@@ -116,8 +117,8 @@ def test_explicit_seed_is_required(policy, seed):
     [
         ("golden_law", None),
         ("golden_law", "natural"),
-        ("golden_material_sha256", None),
         ("golden_material_sha256", "A" * 64),
+        ("golden_material_sha256", 7),
         ("tp_size", 8),
     ],
 )
@@ -125,6 +126,31 @@ def test_old_or_mismatched_policy_fails_closed(policy, field, value):
     setattr(policy, field, value)
     with pytest.raises(PredictorError, match="matching verified golden351"):
         SourceGoldenDSparkProgress(policy, model_seed=42)
+
+
+def test_a_case_that_names_no_run_draws_by_law_algorithm_and_seed(policy):
+    policy.golden_material_sha256 = policy.runtime_profile_json = None
+    model = SourceGoldenDSparkProgress(policy, model_seed=42)
+    assert model.identity == {
+        "law": LAW,
+        "algorithm": dspark_golden_progress.ALGORITHM,
+        "model_seed": 42,
+    }
+    steps = (step(fid=i, runtime_profile_json=None) for i in range(3000))
+    values = [model.predict_progress(s).committed_tokens[0][1] for s in steps]
+    assert set(values) == {3, 4}
+    assert sum(values) / len(values) == pytest.approx(3.51, abs=0.04)
+
+
+def test_a_case_that_names_a_run_keeps_its_identity(policy):
+    model = SourceGoldenDSparkProgress(policy, model_seed=42)
+    assert model.identity == {
+        "law": LAW,
+        "algorithm": dspark_golden_progress.ALGORITHM,
+        "model_seed": 42,
+        "runtime_profile_sha256": hashlib.sha256(RUNTIME.encode()).hexdigest(),
+        "golden_material_sha256": "a" * 64,
+    }
 
 
 def test_caller_approved_boolean_cannot_replace_sdk_policy(policy):

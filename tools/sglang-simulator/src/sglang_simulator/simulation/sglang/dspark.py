@@ -205,8 +205,9 @@ class DSparkStep(msgspec.Struct, frozen=True):
     topology: DSparkTopology
     # All attention-DP groups, in rank order, including idle participants.
     groups: tuple[DSparkGroup, ...]
-    # Complete pinned model/runtime/source identity, supplied before work.
-    runtime_profile_json: str
+    # Transitional (see SimOpusDSparkTimePredictor): the runtime document of the
+    # run a case names, None for a case that names none.
+    runtime_profile_json: str | None = None
 
     def __post_init__(self):
         _integer(self.forward_id, 0, "forward_id")
@@ -219,7 +220,8 @@ class DSparkStep(msgspec.Struct, frozen=True):
         ids = [request.rid for group in self.groups for request in group.requests]
         if len(set(ids)) != len(ids) or not ids:
             _fail("DSPark step requires unique live requests across all groups")
-        _canonical_budget(self.runtime_profile_json, "runtime_profile_json")
+        if self.runtime_profile_json is not None:
+            _canonical_budget(self.runtime_profile_json, "runtime_profile_json")
 
     @property
     def requests(self):

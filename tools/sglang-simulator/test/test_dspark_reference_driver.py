@@ -695,7 +695,7 @@ def test_launch_preparation_and_validation_enable_overlap_only_for_native_region
     config = tmp_path / "sim.json"
     predictor = {"name": "simopus", "proposal_profile_id": "a" * 64}
     if native:
-        predictor = {"name": "simopus", "native_segment_profile_id": "b" * 64}
+        predictor = {"name": "simopus", "native_capture_profile": {}}
     config.write_text(json.dumps({"predictor": predictor}), encoding="utf-8")
     monkeypatch.setenv("SGLANG_SIMULATOR_CONFIG_PATH", "")
     monkeypatch.delenv("SGLANG_SIMULATOR_COORDINATOR", raising=False)

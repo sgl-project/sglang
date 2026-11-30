@@ -133,7 +133,7 @@ def test_native_region_config_activates_original_overlap_before_cpu_resolution(
             {
                 "predictor": {
                     "name": "simopus",
-                    "native_segment_profile_id": "b" * 64,
+                    "native_capture_profile": {},
                 }
             }
         ),

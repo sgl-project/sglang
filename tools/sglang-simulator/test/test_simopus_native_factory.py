@@ -163,9 +163,7 @@ def test_native_config_rejects_excluded_warm_and_joint_routes(monkeypatch):
             ConfigManager,
             "_raw_config",
             dict(
-                predictor=dict(
-                    name="simopus", native_segment_profile_id="a" * 64, **{field: {}}
-                )
+                predictor=dict(name="simopus", native_capture_profile={}, **{field: {}})
             ),
         )
         with pytest.raises(ValueError, match="unknown native SimOpus"):
@@ -198,7 +196,7 @@ def test_native_config_delegates_source_binding_to_sdk(monkeypatch, tmp_path, ro
         {
             "predictor": {
                 "name": "simopus",
-                "native_segment_profile_id": "a" * 64,
+                "native_capture_profile": {},
                 "native_source_binding": binding,
             }
         },

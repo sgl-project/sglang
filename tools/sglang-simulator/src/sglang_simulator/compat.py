@@ -65,7 +65,7 @@ def native_reference_requested(target=None) -> bool:
     predictor = _native_predictor_config(target)
     return (
         predictor.get("name") == "simopus"
-        and predictor.get("native_segment_profile_id") is not None
+        and predictor.get("native_capture_profile") is not None
     )
 
 

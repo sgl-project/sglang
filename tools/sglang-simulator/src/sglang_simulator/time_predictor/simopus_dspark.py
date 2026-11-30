@@ -33,9 +33,9 @@ class SimOpusDSparkTimePredictor(InferTimePredictor):
         provider_revision,
         system,
         systems_root,
-        native_segment_profile_id,
         native_capture_profile,
         progress_kind,
+        native_segment_profile_id=None,
         progress_artifact=None,
         given_acceptance=None,
         model_seed=None,
@@ -167,14 +167,25 @@ class SimOpusDSparkTimePredictor(InferTimePredictor):
                 native_capture_profile, "native_capture_profile"
             )
             capture = sdk.DecodeExecutionProfile.from_dict(json.loads(capture_raw))
+            # Transitional. A case of a SimOpus that still names a run passes
+            # native_segment_profile_id, and the runtime document of that run is
+            # then part of every step, of the cost queries and of the identity of
+            # the draws. A case that names none has no such document. Removed by
+            # the next push to this pull request, when SimOpus main names no run.
+            named_run = native_segment_profile_id is not None
             assets = sdk.load_native_segment_assets(
                 database,
                 execution_profile=capture,
-                native_segment_profile_id=native_segment_profile_id,
+                **(
+                    {"native_segment_profile_id": native_segment_profile_id}
+                    if named_run
+                    else {"tp_size": config.tp_size}
+                ),
                 source_binding=native_source_binding,
                 analytic_model=native_analytic_model,
                 source_work_policy=native_source_work_policy,
             )
+            runtime_profile_json = assets.runtime_profile_json if named_run else None
             _require(
                 assets.source_policy.tp_size == config.tp_size,
                 "native source TP differs",
@@ -196,7 +207,7 @@ class SimOpusDSparkTimePredictor(InferTimePredictor):
                 progress = EmpiricalDSparkProgress(
                     progress_path,
                     expected_sha256=progress_sha,
-                    runtime_profile_json=assets.runtime_profile_json,
+                    runtime_profile_json=runtime_profile_json,
                 )
             elif progress_kind == "source_golden351":
                 from sglang_simulator.time_predictor.dspark_golden_progress import (
@@ -245,7 +256,7 @@ class SimOpusDSparkTimePredictor(InferTimePredictor):
             self.dspark_runtime = DSparkNativeRuntime(
                 session=DSparkSession(costs, progress),
                 topology=DSparkTopology(config.tp_size, 1, 1),
-                runtime_profile_json=assets.runtime_profile_json,
+                runtime_profile_json=runtime_profile_json,
                 output_token_id=output_token_id,
                 reference_events=True,
                 initial_draft_buffer_capacity=0,

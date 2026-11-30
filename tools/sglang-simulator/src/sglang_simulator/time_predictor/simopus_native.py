@@ -126,10 +126,18 @@ class SimOpusNativeCostAdapter:
                 "metrics CPU detail off requires public SDK factory initialization",
             )
         self._numeric_forward = _numeric_forward
-        self._runtime_profile_json = assets.runtime_profile_json
-        self._runtime_profile_sha256 = hashlib.sha256(
-            self._runtime_profile_json.encode()
-        ).hexdigest()
+        # Transitional (see SimOpusDSparkTimePredictor): the assets of a case that
+        # names a run carry the name and the runtime document of that run.
+        self._runtime_profile_json = getattr(assets, "runtime_profile_json", None)
+        named_run = self._runtime_profile_json is not None
+        self._runtime_profile_sha256 = (
+            hashlib.sha256(self._runtime_profile_json.encode()).hexdigest()
+            if named_run
+            else None
+        )
+        self._metrics_reference = "simopus-metrics:" + (
+            f"{assets.execution_profile_id}:" if named_run else ""
+        )
         self._prepared_step = None
         self._prepared_inputs = None
         self._last_metrics_phases = []
@@ -176,7 +184,7 @@ class SimOpusNativeCostAdapter:
             group.attention_dp_rank != 0
             or group.forward_mode not in {"EXTEND", "TARGET_VERIFY"}
             or facts.forward_mode != mode
-            or runtime_profile_json != self.assets.runtime_profile_json
+            or runtime_profile_json != self._runtime_profile_json
             or tuple((r.rid, r.max_new_tokens) for r in facts.requests)
             != tuple((r.rid, r.max_new_tokens) for r in group.requests)
             or tuple(sampling_snapshot(r.sampling_params) for r in native_batch.reqs)
@@ -187,7 +195,9 @@ class SimOpusNativeCostAdapter:
                 "native ordered requests, sampling, mode or runtime changed",
             )
         profile = (
-            {"runtime_profile_sha256": self._runtime_profile_sha256}
+            {}
+            if runtime_profile_json is None
+            else {"runtime_profile_sha256": self._runtime_profile_sha256}
             if self._omit_cpu_detail
             else {"runtime_profile_json": runtime_profile_json}
         )
@@ -249,9 +259,8 @@ class SimOpusNativeCostAdapter:
                 raise ValueError("stage runtime profile identity differs")
             inputs["runtime_profile_json"] = self._runtime_profile_json
         if (
-            set(inputs)
+            set(inputs) - {"runtime_profile_json"}
             != {
-                "runtime_profile_json",
                 "normalized_sampling",
                 "request_metadata",
                 "seq_lens_cpu",
@@ -259,7 +268,7 @@ class SimOpusNativeCostAdapter:
                 "buffer_capacity",
                 "buffer_device_matches",
             }
-            or inputs["runtime_profile_json"] != step.runtime_profile_json
+            or inputs.get("runtime_profile_json") != step.runtime_profile_json
             or inputs["normalized_sampling"]
             != [json.loads(r.sampling_params_json) for r in group.requests]
         ):
@@ -268,9 +277,10 @@ class SimOpusNativeCostAdapter:
             ExtendRequestShape(prefix_len=r.target_prefix_len, extend_len=r.extend_len)
             for r in group.requests
         )
-        # Restore the verified immutable instance instead of a fresh 600-KiB
-        # string from JSON. SDK-owned profile validation/cache remains intact.
-        inputs["runtime_profile_json"] = self._runtime_profile_json
+        if self._runtime_profile_json is not None:
+            # Restore the verified immutable instance instead of a fresh 600-KiB
+            # string from JSON. SDK-owned profile validation/cache remains intact.
+            inputs["runtime_profile_json"] = self._runtime_profile_json
         if self._omit_cpu_detail and type(step) is DSparkStep:
             self._prepared_step = step
             self._prepared_inputs = inputs, requests
@@ -301,8 +311,7 @@ class SimOpusNativeCostAdapter:
                 cost = DSparkPhaseCost(
                     phase,
                     milliseconds / 1000,
-                    f"simopus-metrics:{self.assets.execution_profile_id}:"
-                    f"{step.forward_id}:{phase}",
+                    f"{self._metrics_reference}{step.forward_id}:{phase}",
                 )
                 self._last_metrics_phases.append((step.forward_id, phase))
                 counts = self._counts.setdefault(
@@ -341,10 +350,13 @@ class SimOpusNativeCostAdapter:
                 expected_source.add("sol")
             if not (
                 scope["complete_dspark_worker_phase"] == phase
-                and scope["native_segment_profile_id"]
-                == self.assets.execution_profile_id
-                and scope["native_segment_runtime_profile_sha256"]
-                == hashlib.sha256(step.runtime_profile_json.encode()).hexdigest()
+                and (
+                    self._runtime_profile_json is None
+                    or scope["native_segment_profile_id"]
+                    == self.assets.execution_profile_id
+                    and scope["native_segment_runtime_profile_sha256"]
+                    == hashlib.sha256(step.runtime_profile_json.encode()).hexdigest()
+                )
                 and scope["complete_worker_partition"] is False
                 and scope["unmodeled_worker_segments"]
                 and scope["token_progress_modeled"] is False
