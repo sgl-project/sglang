@@ -189,7 +189,6 @@ class SimOpusTimePredictor(InferTimePredictor):
             "attn_dtype": attn_dtype,
             "kv_cache_dtype": kv_cache_dtype,
             "model_revision": model_revision,
-            "provider_revision": provider_revision,
         }
         missing = sorted(name for name, value in required.items() if not value)
         if missing:
@@ -215,10 +214,12 @@ class SimOpusTimePredictor(InferTimePredictor):
                 "incompatible_runtime",
                 "SimOpus provider requires database_mode='SILICON'",
             )
-        if not _FULL_COMMIT.fullmatch(str(provider_revision)):
+        if provider_revision is not None and not _FULL_COMMIT.fullmatch(
+            str(provider_revision)
+        ):
             raise _error(
                 "provider_initialization_failed",
-                "provider_revision must be a full lowercase commit",
+                "provider_revision must be null or a full lowercase commit",
             )
         if not _FULL_COMMIT.fullmatch(str(model_revision)):
             raise _error(
@@ -230,7 +231,9 @@ class SimOpusTimePredictor(InferTimePredictor):
         self._model_id = str(model_id)
         self._model_revision = str(model_revision)
         self._system = str(system)
-        self._provider_revision = str(provider_revision)
+        self._provider_revision = (
+            None if provider_revision is None else str(provider_revision)
+        )
         self._context_attn_kernel_impl = str(attn_kernel_impl)
         self._decode_attn_kernel_impl = str(decode_attn_kernel_impl or attn_kernel_impl)
         self._runtime = {
@@ -363,15 +366,9 @@ class SimOpusTimePredictor(InferTimePredictor):
             package, sdk = load_sdk()
             build_umd_static_model = sdk.build_umd_static_model
 
+            # An SDK without a source revision reports None, and so does a
+            # configuration written for it.
             actual_revision = getattr(package, "__revision__", None)
-            if not isinstance(actual_revision, str) or not _FULL_COMMIT.fullmatch(
-                actual_revision
-            ):
-                raise _error(
-                    "incompatible_runtime",
-                    "installed SimOpus has no verifiable source revision",
-                    actual_revision=actual_revision,
-                )
             if actual_revision != self._provider_revision:
                 raise _error(
                     "incompatible_runtime",

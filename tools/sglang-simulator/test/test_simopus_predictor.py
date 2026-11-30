@@ -461,6 +461,19 @@ def test_installed_revision_must_match_before_database_access(
     assert sdk_double.opened == [] and sdk_double.built == []
 
 
+def test_sdk_without_a_revision_serves_a_configuration_without_one(sdk_double):
+    sys.modules["simopus"].__revision__ = None
+    predictor = _predictor(_Provider(), revision=None)
+    assert predictor.get_metrics()["simopus"]["provider_revision"] is None
+
+
+def test_configuration_without_a_revision_refuses_a_stamped_sdk(sdk_double):
+    with pytest.raises(PredictorError) as exc_info:
+        _predictor(_Provider(), revision=None)
+    assert exc_info.value.code == "incompatible_runtime"
+    assert sdk_double.opened == [] and sdk_double.built == []
+
+
 @pytest.mark.parametrize(
     "field",
     ["hidden_size", "num_layers", "num_mla_heads", "kv_lora_rank", "qk_rope_head_dim"],

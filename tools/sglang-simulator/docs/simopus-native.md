@@ -52,7 +52,8 @@ Unavailable cold cost cells remain explicit data gaps.
 Use a compatible SimOpus SDK exposing the public `PerfDB` and native
 prepared-region APIs. Use SDK commit
 `2a78cfd2cbc0757605322791497ed4ce095832b7` for the integration checks below.
-Pin the actual installed revision in `provider_revision`. Use a reviewed local model config
+Pin the actual installed revision in `provider_revision`; it is `null` for an SDK installed
+without a source revision. Use a reviewed local model config
 matching the SDK's authoritative model revision, without downloading weights.
 
 The `predictor` object selects these inputs:
@@ -60,7 +61,7 @@ The `predictor` object selects these inputs:
 | Input | Meaning |
 | --- | --- |
 | `name`, `model_id` | `simopus`, `deepseek-ai/DeepSeek-V4.1-Flash` |
-| `model_revision`, `provider_revision` | Full lowercase checkpoint and installed SDK commits |
+| `model_revision`, `provider_revision` | Full lowercase checkpoint and installed SDK commits; `provider_revision` is `null` when the SDK has no source revision |
 | `systems_root`, `database_mode` | PerfDB file or directory; `SILICON`, or explicit `HYBRID` with its matching analytic asset |
 | `native_segment_profile_id` | PerfDB run ID or the retained published profile name |
 | `native_capture_profile` | Original capture profile `{path, sha256}` |

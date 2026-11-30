@@ -53,14 +53,19 @@ class SimOpusDSparkTimePredictor(InferTimePredictor):
             "native route requires V4.1 Flash",
             code="unsupported_model",
         )
-        for name, value in (
-            ("model_revision", model_revision),
-            ("provider_revision", provider_revision),
-        ):
-            _require(
-                type(value) is str and re.fullmatch("[0-9a-f]{40}", value),
-                name + " must be a full lowercase commit",
-            )
+        _require(
+            type(model_revision) is str
+            and re.fullmatch("[0-9a-f]{40}", model_revision),
+            "model_revision must be a full lowercase commit",
+        )
+        _require(
+            provider_revision is None
+            or (
+                type(provider_revision) is str
+                and re.fullmatch("[0-9a-f]{40}", provider_revision)
+            ),
+            "provider_revision must be null or a full lowercase commit",
+        )
         _require(
             type(config.tp_size) is int and config.tp_size in (2, 4),
             "native route requires TP2/TP4",

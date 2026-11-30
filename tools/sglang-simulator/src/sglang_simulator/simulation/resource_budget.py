@@ -135,9 +135,11 @@ def estimate_simopus_budget(
     if not isinstance(model_id, str) or not model_id or model_id != model_id.strip():
         raise ValueError("memory_budget.model_id must be a nonempty trimmed string")
     revision = budget_config.get("provider_revision")
-    if not isinstance(revision, str) or not _FULL_COMMIT.fullmatch(revision):
+    if revision is not None and (
+        not isinstance(revision, str) or not _FULL_COMMIT.fullmatch(revision)
+    ):
         raise ValueError(
-            "memory_budget.provider_revision must be a full lowercase commit"
+            "memory_budget.provider_revision must be null or a full lowercase commit"
         )
     model_revision = budget_config.get("model_revision")
     if model_revision is not None and (

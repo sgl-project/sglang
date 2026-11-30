@@ -772,16 +772,14 @@ path remains valid:
 ```bash
 python3 - <<'PY'
 import json
-import re
 from pathlib import Path
 
 import simopus
 
 source = Path("tools/sglang-simulator/examples/sim_configs/replay_simopus_budget.json")
 config = json.loads(source.read_text())
-revision = simopus.__revision__
-assert re.fullmatch(r"[0-9a-f]{40}", revision), "Install a revision-stamped SDK build"
-config["memory_budget"]["provider_revision"] = revision
+# None, written as null, for an SDK installed without a source revision.
+config["memory_budget"]["provider_revision"] = simopus.__revision__
 source.with_name("replay_simopus_budget.local.json").write_text(
     json.dumps(config, indent=2) + "\n"
 )

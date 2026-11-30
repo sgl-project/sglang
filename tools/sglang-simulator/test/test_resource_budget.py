@@ -234,6 +234,24 @@ def test_provider_source_revision_must_match(sdk_double, tmp_path, actual_revisi
     assert sdk_double.calls == []
 
 
+def test_sdk_without_a_revision_serves_a_budget_without_one(sdk_double, tmp_path):
+    sys.modules["simopus"].__revision__ = None
+    _, metrics = estimate_simopus_budget(
+        _model(tmp_path), _hw(), _target(), _config(provider_revision=None)
+    )
+    assert metrics["provider_revision"] is None
+    assert metrics["provenance"]["simopus_revision"] is None
+    json.dumps(metrics, allow_nan=False)
+
+
+def test_budget_without_a_revision_refuses_a_stamped_sdk(sdk_double, tmp_path):
+    with pytest.raises(ValueError, match="does not match installed"):
+        estimate_simopus_budget(
+            _model(tmp_path), _hw(), _target(), _config(provider_revision=None)
+        )
+    assert sdk_double.calls == []
+
+
 @pytest.mark.parametrize("capacity", [None, True, 0, -1, math.nan, math.inf, "288"])
 def test_target_memory_is_required_without_host_fallback(
     sdk_double, tmp_path, capacity
