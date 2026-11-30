@@ -410,6 +410,8 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler.dllm_config = None
         scheduler.kv_events_publisher = Mock()
         scheduler.metrics_reporter.current_scheduler_metrics_enabled = False
+        # No request for a retract to take.
+        scheduler.request_lists = dict
         if mode == "pp_retract":
             enter_scope(self, get_parallel().override(pp_size=2, pp_rank=0))
             # The micro-batch retract has its own tests; this checks the clock.

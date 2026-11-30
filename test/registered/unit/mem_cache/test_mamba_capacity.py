@@ -48,7 +48,7 @@ def _storage(pool):
 
 
 def make_req(*, holds_mamba=False, has_buffer=False):
-    return SimpleNamespace(
+    return FakeReq(
         kv=SimpleNamespace(
             holds_mamba=holds_mamba,
             mamba_ping_pong_track_buffer=object() if has_buffer else None,
@@ -186,8 +186,8 @@ class TestMambaCapacity(unittest.TestCase):
         cache = MagicMock()
         cache.supports_mamba.return_value = True
         cache.token_to_kv_pool_allocator = chain
-        bound = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=4))
-        fresh = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=None))
+        bound = FakeReq(kv=SimpleNamespace(req_pool_idx=4))
+        fresh = FakeReq(kv=SimpleNamespace(req_pool_idx=None))
         self.assertTrue(ensure_mamba_capacity(pool, state, [bound, fresh], cache))
         demand = KVDemand(
             full_tokens=0, window_tokens={}, state_slots=4, request_rows=1

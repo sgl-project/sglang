@@ -156,6 +156,7 @@ class TestPrefillAdder(CustomTestCase):
     def create_mock_req(self, rid, priority, max_new_tokens, output_len=0, wait_time=0):
         req = MagicMock(spec=Req)
         req.kv = ReqKvInfo()
+        req.admission_kv.side_effect = lambda: req.kv
         req.rid = str(rid)
         req.cache_request_handle = CacheRequestHandle(req.rid, 0)
         req.priority = priority
@@ -1882,7 +1883,8 @@ class TestPrefillAdder(CustomTestCase):
         self.assertIsNotNone(
             session.try_match_prefix(SimpleNamespace(req=next_turn, key=list(range(4))))
         )
-        self.assertIs(next_turn.kv, session.slots["idle"].kv)
+        self.assertIs(next_turn.session_slot_to_borrow, session.slots["idle"])
+        self.assertFalse(next_turn.kv.holds_kv)
         self.assertFalse(storage.others_hold_rows(None))
         continuation = self.create_shared_req("continuation")
         continuation.full_untruncated_fill_ids = list(range(64))
@@ -1891,6 +1893,7 @@ class TestPrefillAdder(CustomTestCase):
         self.assertIs(again.add_chunked_req(continuation), continuation)
         self.assertEqual(again.can_run_list, [continuation])
         # Allocating the admitted turn's rows puts the row in use again.
+        Req.borrow_session_slot(next_turn)
         session.take(next_turn)
         self.assertTrue(storage.others_hold_rows(None))
 

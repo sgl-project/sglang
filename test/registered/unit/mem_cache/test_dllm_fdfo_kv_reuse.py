@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.scheduler_test_utils import FakeReq
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -87,7 +88,7 @@ class _FakeTreeCache:
 
 
 def _make_req(rid, prefix, block_size, *, req_pool_idx=None, reuse=False):
-    return SimpleNamespace(
+    return FakeReq(
         rid=rid,
         tree_prefix=torch.tensor(prefix, dtype=torch.int32),
         prefix_len=len(prefix),

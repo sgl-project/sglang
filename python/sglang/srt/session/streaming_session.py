@@ -103,6 +103,9 @@ class StreamingSession:
     def try_match_prefix(self, params: MatchPrefixParams) -> Optional[MatchResult]:
         """Returns a MatchResult iff the request hits an active session slot;
         otherwise None (caller falls back to its raw match)."""
+        if params.req is not None:
+            # Each match records its slot afresh: an earlier one may be gone.
+            params.req.session_slot_to_borrow = None
         if self.uocr_doc_reuse is not None:
             reuse = self.uocr_doc_reuse.try_match_prefix(params)
             if reuse is not None:
@@ -128,15 +131,16 @@ class StreamingSession:
                 self.release_session(req.session.session_id)
                 return None
 
-        # Lend the record; the slot keeps the tree lock. A rejected chunked
-        # request matches again next cycle and borrows the same record. The
-        # row stays parked until `take`: a match is not admission.
-        req.kv = slot.kv
+        # Record the slot to borrow; it keeps the tree lock. The request runs on
+        # it only from admission (`Req.borrow_session_slot`): a match is not
+        # admission, so a request that waits, aborts or retracts leaves the
+        # slot's record and parked row alone.
+        req.session_slot_to_borrow = slot
 
         # token_ids = get_fill_ids()[:input_len-1] (1-token logit reserve
         # already applied). min handles retract retry where committed_len
         # can exceed len(token_ids) by 1.
-        prefix_len = min(req.kv.kv_committed_len, len(params.key))
+        prefix_len = min(slot.kv.kv_committed_len, len(params.key))
 
         # Streaming sessions are append-only (session_controller rollback
         # ensures turns always points to the last successful req).
@@ -149,12 +153,12 @@ class StreamingSession:
         # cursor must also land on a page boundary -- free_kv_row_segments
         # splits dead/alive at the cursor, and a mid-page cut frees a page twice.
         if self.cache.page_size > 1 and (
-            is_npu() or req.kv.max_evicted_seqlen > prefix_len
+            is_npu() or slot.kv.max_evicted_seqlen > prefix_len
         ):
             prefix_len = (prefix_len // self.cache.page_size) * self.cache.page_size
-            req.kv.truncate_committed(prefix_len)
+            slot.kv.truncate_committed(prefix_len)
 
-        self._free_tail(req.kv, prefix_len)
+        self._free_tail(slot.kv, prefix_len)
 
         return MatchResult(
             device_prefix_len=prefix_len,

@@ -259,6 +259,15 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
             shutdown_vote_pending=lambda: False,
         )
 
+    def request_lists(self):
+        return {
+            ListKind.WAITING: self.waiting_queue,
+            ListKind.CHUNKED: self.chunked_reqs,
+            ListKind.PREFILL_LAUNCHED: self.prefill_launched_reqs,
+            ListKind.DECODING: self.running_reqs,
+            ListKind.PD_SENDING: self.disagg_prefill_transfer_queue,
+        }
+
     def _process_hicache_events(self, should_retry_storage_prefetch=True):
         self.actions.append((self.iteration, "hicache", should_retry_storage_prefetch))
 

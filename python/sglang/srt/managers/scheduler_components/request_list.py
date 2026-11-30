@@ -59,6 +59,19 @@ PD_KINDS = frozenset(
     }
 )
 
+# The lists whose requests can hold KV that a retract-mode pause retracts;
+# requests handed to a PD transfer, held for one or done with it stay out.
+PAUSE_RETRACTED_KINDS = frozenset(
+    {
+        ListKind.WAITING,
+        ListKind.DECODING,
+        ListKind.CHUNKED,
+        ListKind.PREFILL_LAUNCHED,
+        ListKind.HISPARSE_STAGING,
+        ListKind.DLLM,
+    }
+)
+
 
 def assert_empty(lists: Mapping[ListKind, ReqList], kinds: Iterable[ListKind]) -> None:
     """A teardown runs behind an idle gate that leaves these lists empty; a

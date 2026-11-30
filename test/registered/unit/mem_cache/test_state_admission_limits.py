@@ -13,6 +13,7 @@ from sglang.srt.mem_cache.kv.decl import MHAGeometry, StateGeometry, kv_layer_de
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.scheduler_test_utils import FakeReq
 from sglang.test.token_demand import demand_windows
 from sglang.test.unified_allocator_fixtures import (
     hold_band,
@@ -315,7 +316,7 @@ class TestCachedStateHitMakesProgress(unittest.TestCase):
         self.assertIsNotNone(ids)
         allocator.free_window(window, ids[: self.PREFIX - 64])
         working, checkpoint = allocator.alloc_state_slots(2).tolist()
-        req = SimpleNamespace(
+        req = FakeReq(
             kv=SimpleNamespace(
                 req_pool_idx=None,
                 holds_mamba=True,

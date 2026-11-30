@@ -13,6 +13,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
@@ -37,6 +38,8 @@ NUM_ROWS = 4
 
 class _Req:
     owner_list = None
+    session_slot_to_borrow = None
+    admission_kv = Req.admission_kv
 
     def __init__(self, holds_row, rid=None, input_len=0, prefix_len=0):
         self.rid = rid

@@ -1366,7 +1366,7 @@ class PrefillAdder:
         if extend_input_len is None:
             extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         return self.token_to_kv_pool_allocator.request_slot_reserve(
-            has_req_pool_slot=req.kv.req_pool_idx is not None,
+            has_req_pool_slot=req.admission_kv().req_pool_idx is not None,
             prefill_tokens=req.prefix_len + extend_input_len,
         )
 
@@ -1688,7 +1688,7 @@ class PrefillAdder:
         # allocation reuses them), so it is priced and charged no new rows.
         reuses_kv = (
             bool(req.dllm_incomplete_ids)
-            and req.kv.holds_kv
+            and req.admission_kv().holds_kv
             and self.memory_budget.prices_by_demand
         )
         if (
@@ -2303,7 +2303,7 @@ class PrefillAdder:
                         return admission
                 req.prefix_len += req.host_loaded_length
                 if self.tree_cache.load_back_is_cache_owned():
-                    req.kv.protect_prefix(req.prefix_len)
+                    req.admission_kv().protect_prefix(req.prefix_len)
 
             if (
                 self.kv_shard_scratch_spec is not None

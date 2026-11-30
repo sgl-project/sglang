@@ -805,7 +805,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             windows.update(window_tokens)
         # The preallocation binds a request row unless the request holds one.
         request_rows = int(
-            bool(allocator.request_allocators) and req.kv.req_pool_idx is None
+            bool(allocator.request_allocators)
+            and req.admission_kv().req_pool_idx is None
         )
         return KVDemand(full_tokens, windows, state_slots, request_rows)
 
@@ -2540,6 +2541,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 )
                 for (_, host_pool, _, _), transfer in zip(window_entries, transfers)
             ]
+        # Admitted to a host receive: the backup goes on the record it runs on.
+        decode_req.req.borrow_session_slot()
         assert decode_req.req.kv.retraction_backup is None
         decode_req.req.kv.retraction_backup = RetractionBackup(
             host_indices=host_indices,
@@ -2992,6 +2995,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if total_prefix_len is None:
             total_prefix_len = prefix_len
 
+        # Admitted: a streaming turn runs on the session record its match lent.
+        req.borrow_session_slot()
         req_pool_indices = kv_storage_of(
             self.req_to_token_pool, self.token_to_kv_pool_allocator
         ).acquire([req])

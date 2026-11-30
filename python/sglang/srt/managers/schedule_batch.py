@@ -60,7 +60,6 @@ from sglang.srt.beam_search.batch_tail import (
     num_beam_member_rows,
     strip_beam_tail,
 )
-from sglang.srt.beam_search.fork import free_member_rows
 from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
     ScheduleBatchDisaggregationDecodeMixin,
 )
@@ -233,16 +232,6 @@ def unresumable_abort_message() -> str:
     )
 
 
-def free_beam_member_rows(
-    req: Req, req_to_token_pool, token_to_kv_pool_allocator
-) -> None:
-    """Free a beam leader's member rows. Call before releasing the leader:
-    the member rows are found through its lockstep allocated length."""
-    free_member_rows(
-        req.beam_group, kv_storage_of(req_to_token_pool, token_to_kv_pool_allocator)
-    )
-
-
 def retract_all(
     *,
     reqs: List[Req],
@@ -290,11 +279,6 @@ def _abort_victim(
 ) -> None:
     """Abort a retraction victim and release what it holds."""
     req.request_finish(reason)
-    if req.beam_group is not None:
-        tree_cache = request_retirer.tree_cache
-        free_beam_member_rows(
-            req, tree_cache.req_to_token_pool, tree_cache.token_to_kv_pool_allocator
-        )
     # Aborting, so a host backup to resume from would be wasted.
     request_retirer.retract(
         req, remaining_req_count=remaining_req_count, offload_kv=False
@@ -343,12 +327,51 @@ def _retract_victim(
     return False
 
 
+def decode_retraction_order(reqs: List[Req]) -> List[int]:
+    """Return indices ordered from most-preferred to least-preferred to keep.
+
+    The retraction loop pops from the end of this list, so the least-preferred
+    request is retracted first.
+    """
+    sorted_indices = list(range(len(reqs)))
+
+    # TODO(lsyin): improve retraction policy for radix cache
+
+    def length_key(req: Req) -> Tuple[int, int]:
+        return (len(req.output_ids), -len(req.origin_input_ids))
+
+    if get_schedule().retraction_policy == "priority":
+        priority_sign = 1 if get_schedule().schedule_low_priority_values_first else -1
+
+        def retraction_key(req: Req) -> Tuple[int, int, int]:
+            priority = req.priority
+            if priority is None:
+                priority = (
+                    sys.maxsize
+                    if get_schedule().schedule_low_priority_values_first
+                    else -sys.maxsize - 1
+                )
+            return (priority * (-priority_sign), *length_key(req))
+
+        sorted_indices.sort(
+            key=lambda i: retraction_key(reqs[i]),
+            reverse=True,
+        )
+        return sorted_indices
+
+    sorted_indices.sort(
+        key=lambda i: length_key(reqs[i]),
+        reverse=True,
+    )
+    return sorted_indices
+
+
 @capacity_decision
 def retract_decode(
     *, batch: ScheduleBatch, request_retirer: RequestRetirer
 ) -> Tuple[List[Req], float, List[Req]]:
     """Retract the decoding requests when there is not enough memory."""
-    sorted_indices = batch._get_decode_retraction_order(batch.reqs)
+    sorted_indices = decode_retraction_order(batch.reqs)
     sorted_indices = beam_retraction_order(sorted_indices, batch.reqs)
 
     retracted_reqs = []
@@ -1514,47 +1537,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             requests=requests,
             spec_algorithm=self.spec_algorithm,
         )
-
-    @staticmethod
-    def _get_decode_retraction_order(reqs: List[Req]) -> List[int]:
-        """Return indices ordered from most-preferred to least-preferred to keep.
-
-        The retraction loop pops from the end of this list, so the least-preferred
-        request is retracted first.
-        """
-        sorted_indices = list(range(len(reqs)))
-
-        # TODO(lsyin): improve retraction policy for radix cache
-
-        def length_key(req: Req) -> Tuple[int, int]:
-            return (len(req.output_ids), -len(req.origin_input_ids))
-
-        if get_schedule().retraction_policy == "priority":
-            priority_sign = (
-                1 if get_schedule().schedule_low_priority_values_first else -1
-            )
-
-            def retraction_key(req: Req) -> Tuple[int, int, int]:
-                priority = req.priority
-                if priority is None:
-                    priority = (
-                        sys.maxsize
-                        if get_schedule().schedule_low_priority_values_first
-                        else -sys.maxsize - 1
-                    )
-                return (priority * (-priority_sign), *length_key(req))
-
-            sorted_indices.sort(
-                key=lambda i: retraction_key(reqs[i]),
-                reverse=True,
-            )
-            return sorted_indices
-
-        sorted_indices.sort(
-            key=lambda i: length_key(reqs[i]),
-            reverse=True,
-        )
-        return sorted_indices
 
     def prepare_encoder_info_decode(self):
         # Reset the encoder cached status

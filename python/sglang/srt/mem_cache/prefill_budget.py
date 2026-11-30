@@ -714,7 +714,7 @@ class ChainPrefillBudget(PrefillBudget):
 
     def request_rows(self, req) -> int:
         """Request rows ``req`` binds when admitted: one unless it holds one."""
-        return int(self.has_request_rows and req.kv.req_pool_idx is None)
+        return int(self.has_request_rows and req.admission_kv().req_pool_idx is None)
 
     def _others_hold_memory(self, req) -> bool:
         """Whether anything but ``req`` holds memory it gives back when it ends;

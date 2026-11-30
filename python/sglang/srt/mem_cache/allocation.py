@@ -270,7 +270,7 @@ def ensure_mamba_capacity(
     if req_to_token_pool.binds_row_units and supports_mamba:
         # The rows these requests bind take request units from the same bytes,
         # before the state slots: reclaim for both at once.
-        rows = sum(req.kv.req_pool_idx is None for req in reqs)
+        rows = sum(req.admission_kv().req_pool_idx is None for req in reqs)
         chain = tree_cache.token_to_kv_pool_allocator
         demand = KVDemand(state_slots=needed, request_rows=rows).completed(
             chain.window_pool_names()
@@ -371,6 +371,10 @@ def alloc_for_extend(
     (the last is the host/CPU mirror). ``alloc_req_slots`` raises ``RuntimeError``
     if the pool can't satisfy the batch (fail-loud — see its docstring).
     """
+    # Admitted: a streaming turn runs on the session record its match lent.
+    for req in batch.reqs:
+        req.borrow_session_slot()
+
     # free out-of-window swa tokens
     batch.maybe_evict_swa()
 

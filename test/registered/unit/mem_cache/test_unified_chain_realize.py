@@ -29,6 +29,7 @@ from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.runtime_context import mamba_cache_chunk_size
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.scheduler_test_utils import FakeReq
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.token_demand import demand_windows, token_demand
 from sglang.test.unified_allocator_fixtures import (
@@ -993,7 +994,7 @@ class TestDecodePreallocationTakesItsStateSlots(CustomTestCase):
         return queue
 
     def _check(self, device):
-        req = SimpleNamespace(kv=SimpleNamespace(holds_mamba=False))
+        req = FakeReq(kv=SimpleNamespace(holds_mamba=False))
         split_admits = 0
         for lazy in (True,):
             for held_slots in range(8):

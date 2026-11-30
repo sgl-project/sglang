@@ -80,6 +80,7 @@ if TYPE_CHECKING:
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import UocrReqState
     from sglang.srt.sampling.custom_logit_processor import PageGuardState
     from sglang.srt.session.session_controller import Session
+    from sglang.srt.session.streaming_session import SessionSlot
 
 logger = logging.getLogger(__name__)
 
@@ -388,6 +389,9 @@ class Req(ReqDllmMixin):
 
         # For req-level memory management
         self.kv = ReqKvInfo()
+        # A streaming session's slot whose record the prefix match lent; the
+        # request runs on it from admission (`borrow_session_slot`).
+        self.session_slot_to_borrow: Optional[SessionSlot] = None
 
         # Full-KV-derived boundary whose SWA window should be inserted after
         # the current prefill pass.
@@ -847,6 +851,21 @@ class Req(ReqDllmMixin):
             min(prefix_len, self.storage_hit_start + self.storage_hit_length)
             - self.storage_hit_start,
         )
+
+    def admission_kv(self) -> ReqKvInfo:
+        """The KV record the request runs on once admitted: the record of the
+        session slot found at its prefix match, else its own. Admission prices
+        by it."""
+        if self.session_slot_to_borrow is not None:
+            return self.session_slot_to_borrow.kv
+        return self.kv
+
+    def borrow_session_slot(self) -> None:
+        """At admission, run on the record of the session slot found at the
+        prefix match."""
+        if self.session_slot_to_borrow is not None:
+            self.kv = self.session_slot_to_borrow.kv
+            self.session_slot_to_borrow = None
 
     def detach_kv(self) -> ReqKvInfo:
         # Hand the KV record to a new holder; the req keeps a fresh empty one.
@@ -1411,6 +1430,7 @@ class Req(ReqDllmMixin):
         self.kv_rotation_base = None
         self.num_matched_prefix_tokens = 0
         self.lock = None
+        self.session_slot_to_borrow = None
         self.swa_branching_seqlen = None
         self.extend_end = None
         self.is_retracted = True
