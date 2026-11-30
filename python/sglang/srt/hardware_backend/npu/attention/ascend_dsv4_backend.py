@@ -386,7 +386,6 @@ class CompressorAscendBackendMixin:
                 out_cache_loc_dsv4=forward_batch.out_cache_loc_dsv4,
             )
 
-            # [Compact] V4 的字典按压缩比返回字段，验证长度可能改变页表列数。
             for k, v in result.items():
                 setattr(fm, k, v)
             if is_decode:
@@ -405,8 +404,7 @@ class CompressorAscendBackendMixin:
 
             if _verify_compress:
                 self._build_npu_compress_metadata_verify(forward_batch)
-        else:  # dsv4.1的路径
-            #  [Compact] V4.1 eager 走 ratio 1/2。ACLGraph 回放走 _refresh_graph_verify_rows。
+        else:
             # V4.1: no allocator bundle and no c4/c128 tables; only the shared
             # seq scalars the fused low-ratio compressor consumes.
             if is_decode:
@@ -1979,44 +1977,33 @@ class LowRatioCompressAscendBackendMixin:
         length, not ``seq_lens > 0``: the latter misreads an idle DP rank's
         dummy verify batch (seq_lens == 1 < W) as live. Anything else returns
         None and leaves the lengths untouched.
-        给每个 token 标记：这一行是真请求的，还是为了凑 graph 大小补进去的假行。
         """
-        """返回逐 query token 的有效性；无法确定时返回 None。"""
         seq_lens = getattr(forward_batch, "seq_lens", None)
         if seq_lens is None:
             return None
 
-        seq_lens = seq_lens.reshape(-1)  # 请求长度数组的容量，不是 token 数
+        seq_lens = seq_lens.reshape(-1)
         n = int(seq_lens.numel())
         mode = getattr(forward_batch, "forward_mode", None)
         layout = getattr(forward_batch, "ragged_verify_layout", None)
 
-        # ==================== 新增：compact / ragged 路径 ====================
         if layout is not None and mode is not None and mode.is_target_verify():
             raw_num_requests = int(layout.bs)
-            # 原始布局layout描述的输入请求数，不包含图回放新增的 BS padding 槽位。 ctx.ragged_layout才会包含padding后的信息
 
-            if raw_num_requests == 0:  # 后续检视看是否删除
+            if raw_num_requests == 0:
                 return torch.zeros(t, dtype=torch.bool, device=seq_lens.device)
 
-            # ragged_verify_token_rows： 给 compact 后的一维 verify token 数组中的每个位置，找出它属于 batch 中的第几个请求。
             request_rows = ragged_verify_token_rows(layout, t).to(
                 device=seq_lens.device
             )  # (num_token, )
-            # [Compact] 例 verify_lens=[3, 4, 5]，request_rows [12] 为
-            # [0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2]。24 行图的尾部 12 行归到越界编号 3。
 
             valid_request = request_rows < raw_num_requests
-            # 布尔 mask 的形状和 token 行数一致。真实 KV 槽有效时，12 行图全为 True，
-            # 24 行图的前 12 行为 True，尾部 12 行为 False。
 
             out_loc = forward_batch.out_cache_loc.reshape(-1)
             valid_cache_loc = out_loc > 0
-            # 排除没有实际 KV 写入槽位的 padding / dummy token。
 
             return valid_request & valid_cache_loc
 
-        # ==================== 保留：原有路径 ====================
         if n == t:
             return seq_lens > 0
         mode = getattr(forward_batch, "forward_mode", None)
@@ -2166,7 +2153,6 @@ class LowRatioCompressAscendBackendMixin:
         if mode.is_target_verify():
             layout = getattr(forward_batch, "ragged_verify_layout", None)
             if layout is not None:
-                # 保留 Compact token tier，包含图容量 padding。
                 return int(layout.graph_num_tokens)
             # Fixed-width verify may be graph-captured: use host geometry.
             width = int(forward_batch.spec_info.draft_token_num)
@@ -2497,16 +2483,10 @@ class LowRatioCompressAscendBackendMixin:
     ) -> None:
         """Allocate the aclgraph-persistent low-ratio buffers for one bs bucket."""
         # t = bs * tokens_per_req
-        # static：默认 t = bs * tokens_per_req。
-        # compact：调用者传入 num_tokens = graph_num_tokens。
-        # bs 是图的请求槽位容量；t 是图的 token 容量，两者不能混用。
+
         t = bs * tokens_per_req if num_tokens is None else int(num_tokens)
 
-        # [Compact] 图与 padding。相同 token 档位下，请求槽更多也可能增大 C2 输出容量。
-        # 例图 token 容量 12、请求槽容量 8 时，C2 缓冲区长度为 min(12, 12 // 2 + 8)=12。
-        for ratio in (
-            self._dsv41_low_ratios()
-        ):  # 压缩输出容量：为各请求跨前缀完成的压缩组预留余量
+        for ratio in self._dsv41_low_ratios():
             pad = min(t, t // ratio + bs)
             setattr(
                 metadata,
@@ -2593,10 +2573,6 @@ class LowRatioCompressAscendBackendMixin:
         # Variable-size dispatch tables: probe one tensor per attention type.
         ds41 = _ds41_ops()
 
-        # 复用调用者已经生成的请求累计偏移，shape: (bs + 1,)。
-        # static 示例：bs=3、w=6 → [0, 6, 12, 18]。
-        # compact 示例：verify_lens=[2,3,1] → [0, 2, 5, 6]。
-        # 实际图若补齐请求槽位，使用的也是上层准备好的对应分段。
         cu_seqlens_q = getattr(metadata, "actual_seq_lengths_q_pa", None)
         if cu_seqlens_q is None:
             cu_seqlens_q = (
@@ -2832,22 +2808,11 @@ class LowRatioCompressAscendBackendMixin:
                 else fm.seqused
             ).repeat_interleave(w)
         for ratio in self._dsv41_low_ratios():
-            """
- # 为每个 token 判断是否需要产生一个压缩 KV，并计算对应的组起始位置和压缩缓存槽位，
-            # 和_fill_ragged_verify_positions_cmp_padding_one的作用是类似的
-
-            # 12 行图的 ratio 1 保留 12 行。ratio 2 只保留 5 个组结束行，
-            # 用物理槽整除 2 得到压缩写入槽 [562, 1124, 1125, 1686, 1687]。
- """
             keep, pos_values, slot_values = self._dsv41_ratio_row_values(
                 positions, out_loc, ratio, int(self.page_size), row_live=row_live
             )
-            pos_dst = getattr(
-                fm, f"positions_cmp_padding_c{ratio}"
-            )  # 已分配的压缩位置缓冲区，shape: (P,) 记录压缩的KV对应原本哪个token
-            slot_dst = getattr(
-                fm, f"c{ratio}_loc"
-            )  # 已分配的压缩槽位缓冲区，shape: (P,)，与 pos_dst 逐行对应, 记录压缩的KV对应缓存池里哪个物理槽位
+            pos_dst = getattr(fm, f"positions_cmp_padding_c{ratio}")
+            slot_dst = getattr(fm, f"c{ratio}_loc")
             if ratio == 1:
                 # Per-token rows (native projection): identity, not compacted.
                 pos_dst.copy_(
@@ -3774,8 +3739,7 @@ class DeepseekV4AscendAttnBackend(
             # The graph-owned Q indptr remains device-side and is refreshed
             # without reallocating. This mirror can later be replaced by an
             # NPU metadata kernel without changing the captured interface.
-            # [Compact] 同步开销。保留 CPU 镜像时，回放前另有一次设备到 host 的读回。
-            # 例 8 槽布局将设备上的 [3, 4, 5, 0, 0, 0, 0, 0] 读为 CPU 张量 [8]。
+
             verify_lens_cpu = verify_lens if mirrorless else verify_lens.cpu()
 
         is_idle_replay = runtime_mode.is_idle()
@@ -3945,8 +3909,6 @@ class DeepseekV4AscendAttnBackend(
     def _refresh_graph_seq_metadata(self, ctx) -> None:
         fm = ctx.fm
         if ctx.ragged_layout is not None:
-            # [Compact] Target 计算。实际 Q 边界由逐请求 verify_lens 的累加偏移给出。
-            # 例 12 行图的实际 Q 偏移为 [0, 3, 7, 12, 12, 12, 12, 12, 12]，形状 [9]。
             fm.actual_seq_lengths_q_pa.copy_(
                 ctx.ragged_layout.qo_indptr_device.to(
                     device=ctx.device, dtype=torch.int32
@@ -4065,8 +4027,6 @@ class DeepseekV4AscendAttnBackend(
         else:
             fm.start_pos.copy_(ctx.live_seq_lens.to(torch.int32))
         if ctx.ragged_layout is not None:
-            # [Compact] 例 8 槽的 start_pos=[100, 200, 300, 0, 0, 0, 0, 0]，
-            # seqused=[3, 4, 5, 0, 0, 0, 0, 0]，压缩算子按这两个 [8] 张量分段。
             fm.seqused.copy_(
                 torch.where(valid, ctx.verify_lens, torch.zeros_like(ctx.verify_lens))
             )
