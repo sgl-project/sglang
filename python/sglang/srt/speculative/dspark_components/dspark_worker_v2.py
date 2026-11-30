@@ -681,6 +681,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         memory_pool_config=None,
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
     ):
         if not self._hosts_draft:
             return
@@ -688,6 +689,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            sampling_params_pool=sampling_params_pool,
         )
         if self._static_epilogue_needs_draft_fold and not draft_folds_static_commit(
             draft_model=self.draft_model, kv_injector=self._kv_injector
@@ -771,6 +773,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             noise=self._proposer.noise,
             greedy_draft=self._greedy_draft,
             tp_sync=self._tp_sync,
+            sampling_params_table=self.draft_model_runner.sampling_params_pool.table,
             sharded_accept=self._sharded_accept,
             out=(
                 self._verify_epilogue.draft_tokens_buf
