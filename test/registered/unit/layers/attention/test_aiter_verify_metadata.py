@@ -221,6 +221,8 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
                 self.assertEqual(planned, [modes])
 
     def test_graph_verify_rejects_a_window_other_than_the_selected_one(self):
+        """CUDA-graph verify plans with the selected window, so a batch with another window must raise,
+        not run on metadata planned for the wrong length."""
         backend = _dcp_verify_backend(asm_cprr=False)
         backend.dcp_world_size = 1
         backend.use_mla_fp8_q_asm = True
@@ -242,6 +244,8 @@ class TestFp8QAsmVerifyMetadataModes(CustomTestCase):
             )
 
     def test_eager_verify_rejects_a_window_other_than_the_selected_one(self):
+        """The route was selected for one verify window (2-4 tokens are wrong on current aiter);
+        eager verify with another window must raise, even under python -O."""
         backend = _dcp_verify_backend(asm_cprr=False)
         backend.use_mla_fp8_q_asm = True
         backend.num_draft_tokens = 8
@@ -324,6 +328,22 @@ class TestFp8QAsmSelection(CustomTestCase):
         )
         kwargs.update(overrides)
         return _fp8_q_asm_mla_skip_reason(**kwargs)
+
+    def test_backend_feeds_its_draft_window_to_the_gate(self):
+        """Without speculative decoding (None) the route sees a 1-token decode;
+        an explicit 0-token window is refused, not read as 1."""
+        be = aiter_backend.AiterAttnBackend.__new__(aiter_backend.AiterAttnBackend)
+        be.head_pad_mode = "zero"
+        be.num_head = 12
+        be.kv_cache_dtype = fp8_dtype
+        be.mla_verify_backend = "asm"
+        be.dcp_world_size = 1
+        with mock.patch.object(aiter_backend, "_is_gfx950", return_value=True):
+            for num_draft_tokens, selected in ((None, True), (8, True), (0, False)):
+                with self.subTest(num_draft_tokens=num_draft_tokens):
+                    be.num_draft_tokens = num_draft_tokens
+                    skip_reason = be._mla_fp8_q_asm_skip_reason(is_draft_worker=False)
+                    self.assertEqual(skip_reason is None, selected)
 
     def test_decode_and_folded_windows_are_selected(self):
         for qlen in (1, 5, 6, 7, 8):
@@ -555,8 +575,8 @@ class TestFp8QAsmPersistScope(CustomTestCase):
 
 
 class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
-    """The opt-in launches with the schedule its metadata was planned with and an fp8 query;
-    the default route launches with the module intra_batch_mode and the caller's split count."""
+    """The opt-in launches with an fp8 query and the schedule its metadata was planned with.
+    The default route launches with the module intra_batch_mode and the caller's split count."""
 
     def _launch(
         self, *, verify, auto_kv_splits, fp8_q_asm=True, launch_has_fast_mode=True
@@ -635,10 +655,10 @@ class TestFp8QAsmLaunchMatchesPlan(CustomTestCase):
         return kernel.call_args, be
 
     def test_opt_in_launches_with_the_planned_schedule(self):
-        """Under PERSIST=0 the module modes are off, but the opt-in plans with the PERSIST=1 schedule;
-        the launch must take the same modes and the statically quantized fp8 query.
-        Control: with the opt-in off, PERSIST=1 launches keep the module intra_batch_mode, omit fast_mode
-        and keep the caller's split count."""
+        """Under PERSIST=0 the module modes are off, but the opt-in plans with the PERSIST=1 schedule.
+        Its launch must take the same modes and the statically quantized fp8 query.
+        Control: with the opt-in off, PERSIST=1 launches keep the module intra_batch_mode,
+        omit fast_mode, and keep the caller's split count."""
         for verify in (False, True):
             for auto_kv_splits, planned in (
                 (False, (False, True)),
@@ -706,6 +726,9 @@ class TestFp8QAsmQueryCast(CustomTestCase):
         q = torch.linspace(-1.0, 1.0, steps=2 * 12 * 576).view(2, 12, 576)
         q = q.to(query_dtype)
         q_scale = torch.tensor(0.25)
+        # Row 0 holds a nonzero sentinel, as CUDA-graph padding tokens can leave there.
+        kv = torch.zeros(8, 1, 1, 576, dtype=fp8_dtype)
+        kv[0] = 1.0
 
         def decode(q, kv, out, **kwargs):
             out.fill_(2)
@@ -722,7 +745,7 @@ class TestFp8QAsmQueryCast(CustomTestCase):
         ):
             out = be._mla_decode_fwd_with_head_pad(
                 q,
-                torch.zeros(8, 1, 1, 576, dtype=fp8_dtype),
+                kv,
                 layer,
                 use_fp8_q_asm=use_fp8_q_asm,
                 max_seqlen_q=qlen,
@@ -737,16 +760,27 @@ class TestFp8QAsmQueryCast(CustomTestCase):
         self.assertEqual(out.shape, (2, 12, 512))
         self.assertEqual(out.dtype, torch.bfloat16)
         self.assertTrue(torch.all(out == 2).item())
-        return q, q_in, kernel.call_args.kwargs["q_scale"], q_scale, be, quant
+        row0_zeroed = not kv[0].float().any().item()
+        return (
+            q,
+            q_in,
+            kernel.call_args.kwargs["q_scale"],
+            q_scale,
+            be,
+            quant,
+            row0_zeroed,
+        )
 
     def test_only_opt_in_calls_quantize_with_the_static_q_scale(self):
-        """Decode and verify on the opt-in take the saturating quant kernel and the resident q scale.
-        A call that does not pass the opt-in (draft extend, even with persist metadata under PERSIST=1)
-        keeps its bf16 query; a >4-token window off the opt-in keeps the plain cast at a fresh unit scale;
-        an fp8 query keeps its own scale."""
+        """Decode and verify on the opt-in take the saturating quant kernel and the resident q scale,
+        and zero KV row 0 for the persistent kernel.
+        A call without the opt-in (draft extend, even with persist metadata under PERSIST=1)
+        keeps its bf16 query and, under PERSIST=0, leaves KV row 0 alone.
+        Off the opt-in, a >4-token window keeps the plain cast at a fresh unit scale.
+        An fp8 query keeps its own scale."""
         for qlen in (1, 8):
             with self.subTest(qlen=qlen):
-                q, q_in, scale, _, be, quant = self._run_decode(
+                q, q_in, scale, _, be, quant, row0_zeroed = self._run_decode(
                     use_fp8_q_asm=True, qlen=qlen
                 )
                 self.assertEqual(q_in.dtype, fp8_dtype)
@@ -755,15 +789,19 @@ class TestFp8QAsmQueryCast(CustomTestCase):
                 )
                 self.assertIs(scale, be.q_scale)
                 quant.assert_called_once()
+                self.assertTrue(row0_zeroed)
         with self.subTest(control="draft extend, qlen 4"):
-            _, q_in, scale, original_scale, _, quant = self._run_decode(
+            _, q_in, scale, original_scale, _, quant, row0_zeroed = self._run_decode(
                 use_fp8_q_asm=False, qlen=4
             )
             quant.assert_not_called()
+            self.assertFalse(row0_zeroed)
             self.assertEqual(q_in.dtype, torch.bfloat16)
             self.assertIs(scale, original_scale)
         with self.subTest(control="opt-in off, qlen 8"):
-            q, q_in, scale, _, be, quant = self._run_decode(use_fp8_q_asm=False, qlen=8)
+            q, q_in, scale, _, be, quant, _ = self._run_decode(
+                use_fp8_q_asm=False, qlen=8
+            )
             quant.assert_not_called()
             self.assertTrue(
                 torch.equal(
@@ -773,7 +811,7 @@ class TestFp8QAsmQueryCast(CustomTestCase):
             self.assertEqual(scale.item(), 1.0)
             self.assertIsNot(scale, be.q_scale)
         with self.subTest(control="fp8 query"):
-            _, q_in, scale, original_scale, _, quant = self._run_decode(
+            _, q_in, scale, original_scale, _, quant, _ = self._run_decode(
                 use_fp8_q_asm=True, qlen=8, query_dtype=fp8_dtype
             )
             quant.assert_not_called()

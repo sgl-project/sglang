@@ -1435,7 +1435,7 @@ class AiterAttnBackend(AttentionBackend):
             verify_backend=self.mla_verify_backend,
             dcp_world_size=self.dcp_world_size,
             is_draft_worker=is_draft_worker,
-            verify_qlen=self.num_draft_tokens or 1,
+            verify_qlen=1 if self.num_draft_tokens is None else self.num_draft_tokens,
         )
 
     def _check_mla_fp8_q_asm_verify_window(self, verify_qlen: int) -> None:
@@ -2431,7 +2431,7 @@ class AiterAttnBackend(AttentionBackend):
         num_head = layer.tp_q_head_num
         max_q_len = kwargs.get("max_seqlen_q") or 1
         if (
-            self._mla_ps_kernel_enabled()
+            (_use_mla_ps_kernel or use_fp8_q_asm)
             and self.dcp_world_size <= 1
             and self._asm_ps_supports_qlen(max_q_len)
         ):
