@@ -310,6 +310,14 @@ Available fixtures in `python/sglang/test/server_fixtures/`:
 | `PDDisaggregationServerBase` | Disaggregated prefill/decode |
 | `MMMUServerBase` | Multimodal VLM tests |
 
+To share a launch between test files (a nightly file next to a per-PR one), put it in a
+mixin that is not a `TestCase` and import it with `from test_x import MyLaunchMixin`:
+
+- unittest collects every `TestCase` in a module's namespace, so importing a `Test*`
+  class runs its tests again in the importing file;
+- `scripts/ci/hf_repo_scan.py` follows only `from ... import` to find the models a file
+  needs, so `import test_x as x` leaves them out of the CI prefetch.
+
 ---
 
 ## CI Registration

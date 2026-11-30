@@ -46,6 +46,15 @@ the judgment:
 - **Failure evidence comes from failed runs' job logs.** `sglang-ci-stats` records only
   successful jobs, so whether a tier catches regressions the tier above misses is read
   from the failed scheduled runs on main.
+- **Prove a re-tier or trim lost nothing it did not mean to.** Without a GPU, collect the
+  test ids of every touched file before and after (`unittest.TestLoader` on the module;
+  importing must not launch a server) and diff them: every removed id belongs to a planned
+  change, every moved id appears in its new file. Then dump each kept class's launch
+  config and test-method source and diff those too.
+- **Measure a CPU speedup from CI, not from one run.** Each CPU shard log carries one
+  `{"file": ..., "passed": ..., "elapsed": ...}` line per file; compare a PR run against
+  the median of several runs of other PRs from the same hour. Runner-to-runner noise on
+  the whole suite is tens of seconds.
 
 ## Reporting
 
