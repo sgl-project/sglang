@@ -2594,6 +2594,16 @@ class Envs:
     # TP4/TP8 GB300 and TP16 GB200/GB300 tuning; set 0/1 to override. See
     # srt/layers/communication/k3_sp_collective.py.
     SGLANG_K3_SP_COLLECTIVE = EnvBool(False)
+    # On a K3 LayerNorm-SP pass, hide the attention block's all-gather
+    # behind the KDA input projections (copy-engine gather + per-shard GEMMs)
+    # and run o_proj (KDA and MLA) as one GEMM with a multicast reduce-scatter
+    # epilogue, using the Blackwell SP collective GEMMs. Off by default. See
+    # srt/layers/communication/k3_sp_collective.py (sp_overlap_enabled).
+    SGLANG_OPT_K3_SP_COLLECTIVE_OVERLAP = EnvBool(False)
+    # Smallest LN-SP pass (padded tokens) that takes it: on GB300 TP8 the
+    # copy-engine gather has a ~0.6 ms floor, so the overlap wins on 16k-token
+    # passes and loses on 10k ones; smaller passes keep the serial path.
+    SGLANG_OPT_K3_SP_OVERLAP_MIN_TOKENS = EnvInt(14336)
     # DCP MLA decode: push each peer's head partials straight into its
     # CustomAllReduceV2 push slot and combine by LSE in one kernel, in place of
     # the pack + all-to-all + combine (W_UV-before-reduce path, 128-wide heads).

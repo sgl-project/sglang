@@ -219,6 +219,10 @@ def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
 
 
+# A lazily resolved per-layer decision that has not been taken yet.
+_UNSET = object()
+
+
 def _uses_modelopt_fp8_pb_wo(
     quant_config: Optional[QuantizationConfig], prefix: str
 ) -> bool:
@@ -544,6 +548,28 @@ def _k3_symm_o_proj_out(o_proj: RowParallelLinear, x: torch.Tensor) -> torch.Ten
     return k3_ar_fusion.symm_buffer(
         k3_ar_fusion.ATTN_O_PROJ, x.shape[0], o_proj.weight.shape[0], x.dtype
     )
+
+
+def _is_plain_bf16_weight(w) -> bool:
+    return (
+        isinstance(w, torch.Tensor)
+        and w.dtype == torch.bfloat16
+        and w.ndim == 2
+        and w.stride(1) == 1
+    )
+
+
+def _sp_o_proj_reduce_scatter(o_proj, x: torch.Tensor, serial_partial) -> torch.Tensor:
+    """This rank's LN-SP rows of the TP-reduced ``o_proj(x)`` for the full-row
+    attention output ``x``: a plain BF16 o_proj takes the chunked GEMM + pull
+    RS pipeline (k3_sp_collective.sp_matmul_reduce_scatter); otherwise
+    ``serial_partial(x)`` runs o_proj and the serial reduce-scatter sums it."""
+    weight = getattr(o_proj, "weight", None)
+    if _is_plain_bf16_weight(weight) and getattr(o_proj, "bias", None) is None:
+        out = k3_sp_collective.sp_matmul_reduce_scatter(x, weight)
+        if out is not None:
+            return out
+    return k3_sp_collective.sp_reduce_scatter(serial_partial(x))
 
 
 def _uses_latent_moe(config: KimiLinearConfig) -> bool:
@@ -2031,6 +2057,9 @@ class KimiK3DeltaAttention(nn.Module):
         # experts; attention linears resolve to UnquantizedLinearMethod, so a
         # non-None quant_config is fine for the merged projection.
         self.do_fuse_qkvbfg = quant_config is None and self.head_tp_size == self.tp_size
+        # LN-SP overlap eligibility (forward_sp_overlap), resolved on first use
+        # once the merged weights exist.
+        self._sp_overlap_reason = _UNSET
 
         if self.use_full_rank_gate:
             self._qkvg_gate_float_shard = _qkvg_gate_shard_is_float(
@@ -2691,15 +2720,29 @@ class KimiK3DeltaAttention(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
+        projected: Optional[tuple[torch.Tensor, ...]] = None,
     ) -> torch.Tensor:
-        # Under interleave prefill CP the boundary hands the CP shards
-        # gathered rank-major; the recurrence needs sequence order.
-        gathered_rows = hidden_states.shape[0]
-        hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
-        defer_f_b = (
-            self._kda_hip_fused_decode_ready and forward_batch.forward_mode.is_decode()
-        )
-        if self.do_fuse_qkvbfg or self.use_full_rank_gate:
+        """``projected``: the in-proj outputs ``(qkv, beta, forget_gate,
+        g_proj_states)`` already computed in sequence order (the LN-SP overlap
+        path, forward_sp_overlap), which skips the in-proj; ``hidden_states``
+        is then unused."""
+        if projected is not None:
+            gathered_rows = projected[0].shape[0]
+            defer_f_b = False
+        else:
+            # Under interleave prefill CP the boundary hands the CP shards
+            # gathered rank-major; the recurrence needs sequence order.
+            gathered_rows = hidden_states.shape[0]
+            hidden_states = cp_interleave_to_sequence_order(
+                hidden_states, forward_batch
+            )
+            defer_f_b = (
+                self._kda_hip_fused_decode_ready
+                and forward_batch.forward_mode.is_decode()
+            )
+        if projected is not None:
+            mixed_qkv, beta, forget_gate, g_proj_states = projected
+        elif self.do_fuse_qkvbfg or self.use_full_rank_gate:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
                 hidden_states, defer_f_b=defer_f_b
             )
@@ -2763,11 +2806,78 @@ class KimiK3DeltaAttention(nn.Module):
             forward_batch=forward_batch,
             zero_allocator=zero_allocator,
         )
+        return self._o_proj_partial(core_attn_out)
+
+    def _o_proj_partial(self, core_attn_out: torch.Tensor) -> torch.Tensor:
         if self.all_reduce_fusion:
             out = _k3_symm_o_proj_out(self.o_proj, core_attn_out)
             partial, _ = self.o_proj(core_attn_out, output_tensor=out)
             return partial
         return self.o_proj(core_attn_out)[0]
+
+    def _sp_overlap_inactive_reason(self) -> Optional[str]:
+        """Why this layer cannot take the LN-SP overlap path (None: it can).
+        Static: the full-rank-gate in-proj ([q,k,v,g] plus the merged [f_a|b]
+        GEMV) and o_proj must be plain BF16 weights, and no prefill CP may
+        reorder the rows."""
+        if _is_hip or _is_npu or not self.use_full_rank_gate:
+            return "KDA in-proj is not the CUDA full-rank-gate layout"
+        if get_parallel().attn_cp_size != 1:
+            return "prefill CP reorders the KDA rows"
+        if getattr(self, "_qkvg_gate_float_shard", False):
+            # K3.1 ModelSlim keeps g_proj outside the merged in-proj
+            # (fused_qkv_proj + g_proj, no fused_qkvg_proj).
+            return "the KDA g_proj is not part of a fused [q,k,v,g] in-proj"
+        weights = (
+            getattr(self.fused_qkvg_proj, "weight", None),
+            self._bfa_w,
+            self._bfa_f_b_w,
+        )
+        if not all(_is_plain_bf16_weight(w) for w in weights):
+            return "a KDA in-proj weight is not a 2-D BF16 tensor"
+        return None
+
+    def forward_sp_overlap(
+        self,
+        local_rows: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        zero_allocator: BumpAllocator,
+    ) -> Optional[torch.Tensor]:
+        """An LN-SP pass: this rank's token rows of the TP-reduced attention
+        output, with the all-gather of ``local_rows`` pipelined against the
+        [q,k,v,g] and [f_a|b] in-proj GEMMs and the o_proj GEMM against its
+        reduce-scatter (k3_sp_collective.sp_all_gather_matmuls /
+        sp_matmul_reduce_scatter). None when the layer or the multicast plane
+        cannot take it; nothing has run then, and the caller runs the serial
+        path."""
+        if self._sp_overlap_reason is _UNSET:
+            self._sp_overlap_reason = self._sp_overlap_inactive_reason()
+        if self._sp_overlap_reason is not None:
+            return None
+        num_tokens = layernorm_sp.sp_num_tokens()
+        projected = k3_sp_collective.sp_all_gather_matmuls(
+            local_rows, num_tokens, (self.fused_qkvg_proj.weight, self._bfa_w)
+        )
+        if projected is None:
+            return None
+        fused_states, bfa = projected
+        qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
+        n_fa, n_b = self._bfa_fa_size, self._bfa_b_size
+        from sglang.kernels.ops.gemm import kimi_k3_tiny_gemm
+
+        forget_gate = kimi_k3_tiny_gemm(bfa[..., :n_fa], self._bfa_f_b_w)
+        beta = bfa[..., n_fa : n_fa + n_b]
+        core_attn_out = self.forward_pre_o_proj(
+            hidden_states=None,
+            positions=positions,
+            forward_batch=forward_batch,
+            zero_allocator=zero_allocator,
+            projected=(qkv, beta, forget_gate, g_proj_states),
+        )
+        return _sp_o_proj_reduce_scatter(
+            self.o_proj, core_attn_out, self._o_proj_partial
+        )
 
 
 class KimiK3MLAAttention(DeepseekV2AttentionMLA):
@@ -3016,6 +3126,18 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         return super().forward(
             positions, hidden_states, forward_batch, zero_allocator, **kwargs
         )
+
+    def sp_overlap_inactive_reason(self) -> Optional[str]:
+        """Why an LN-SP pass of this layer cannot pipeline o_proj against its
+        reduce-scatter (None: it can). forward_pre_o_proj hands back the gated
+        bf16 o_proj input only through the output-gate wrapper."""
+        if not self.use_output_gate:
+            return "MLA has no output-gate o_proj wrapper"
+        if not _is_plain_bf16_weight(getattr(self.o_proj, "weight", None)):
+            return "MLA o_proj is not a 2-D BF16 weight"
+        if get_parallel().attn_cp_size != 1:
+            return "prefill CP reorders the MLA rows"
+        return None
 
     def forward_pre_o_proj(
         self,
@@ -3291,6 +3413,9 @@ class KimiK3DecoderLayer(nn.Module):
             )
 
         self._ffn_writes_stream = _latent_moe_writes_stream(config, layer_idx)
+        # SGLANG_OPT_K3_SP_COLLECTIVE_OVERLAP for this layer, resolved on the
+        # first LN-SP pass (_resolve_sp_overlap).
+        self._sp_overlap = _UNSET
         self._kda_dwdp = (
             kda_dwdp
             if kda_dwdp is not None and kda_dwdp.needs_layer_hook(layer_idx)
@@ -3350,6 +3475,15 @@ class KimiK3DecoderLayer(nn.Module):
     ) -> torch.Tensor:
         if not get_forward().sp_active:
             return self._attend(hidden_states, positions, forward_batch, zero_allocator)
+        if self._sp_overlap is _UNSET:
+            self._sp_overlap = self._resolve_sp_overlap()
+        if self._sp_overlap:
+            with get_forward().scoped(sp_active=False):
+                out = self._attend_sp_overlap(
+                    hidden_states, positions, forward_batch, zero_allocator
+                )
+            if out is not None:
+                return out
         # Attention takes every row, and its output is a TP-partial sum.
         rows = k3_sp_collective.sp_all_gather(
             hidden_states, layernorm_sp.sp_num_tokens()
@@ -3358,13 +3492,75 @@ class KimiK3DecoderLayer(nn.Module):
             partial = self._attend(rows, positions, forward_batch, zero_allocator)
         return k3_sp_collective.sp_reduce_scatter(partial)
 
+    def _resolve_sp_overlap(self) -> bool:
+        """SGLANG_OPT_K3_SP_COLLECTIVE_OVERLAP for this layer's attention block
+        (first LN-SP pass; logs the decision once per process)."""
+        if not envs.SGLANG_OPT_K3_SP_COLLECTIVE_OVERLAP.get():
+            return False
+        if not k3_sp_collective.sp_overlap_enabled():
+            k3_sp_collective.log_sp_overlap(
+                False, "the LN-SP multicast collectives are not on (NCCL path)"
+            )
+            return False
+        if isinstance(self.self_attn, KimiK3DeltaAttention):
+            reason = self.self_attn._sp_overlap_inactive_reason()
+            self.self_attn._sp_overlap_reason = reason
+        else:
+            reason = self.self_attn.sp_overlap_inactive_reason()
+        if reason is not None:
+            logger.warning(
+                "K3 SP collective overlap requested but inactive on layer %d: %s",
+                self.layer_idx,
+                reason,
+            )
+            return False
+        k3_sp_collective.log_sp_overlap(
+            True,
+            "KDA copy-engine all-gather under the in-proj GEMMs + o_proj "
+            "GEMM-RS; MLA o_proj GEMM-RS; LN-SP passes >= %d tokens"
+            % envs.SGLANG_OPT_K3_SP_OVERLAP_MIN_TOKENS.get(),
+        )
+        return True
+
+    def _attend_sp_overlap(
+        self,
+        local_rows: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        zero_allocator: BumpAllocator,
+    ) -> Optional[torch.Tensor]:
+        """This rank's LN-SP rows of the TP-reduced attention output with the
+        block's collectives pipelined against its GEMMs, or None (nothing ran)
+        for the serial path."""
+        if forward_batch.forward_mode.is_idle():
+            return None
+        attn = self.self_attn
+        if isinstance(attn, KimiK3DeltaAttention):
+            return attn.forward_sp_overlap(
+                local_rows, positions, forward_batch, zero_allocator
+            )
+        # MLA: its q_a/kv_a and indexer read the gathered rows in several
+        # places, so the gather stays whole; o_proj pipelines its RS.
+        rows = k3_sp_collective.sp_all_gather(
+            local_rows, layernorm_sp.sp_num_tokens()
+        )
+        gated = self._attend(
+            rows, positions, forward_batch, zero_allocator, pre_o_proj=True
+        )
+        return _sp_o_proj_reduce_scatter(
+            attn.o_proj, gated, lambda x: attn.o_proj(x)[0]
+        )
+
     def _attend(
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
+        pre_o_proj: bool = False,
     ) -> torch.Tensor:
+        """``pre_o_proj``: return the attention's o_proj input instead
+        (forward_pre_o_proj); o_proj and its TP sum are left to the caller."""
         # DP attention: idle ranks (padded to the global shape) have no
         # attention metadata; pass hidden_states through shape-preserving
         # (matching the idle skip in other DP-attention models).
@@ -3383,7 +3579,10 @@ class KimiK3DecoderLayer(nn.Module):
             attn_inputs = AttentionInputs(hidden_states, forward_batch, qkv_latent_func)
             get_attn_tp_context().set_attn_inputs(attn_inputs)
 
-        result = self.self_attn(
+        attn_forward = (
+            self.self_attn.forward_pre_o_proj if pre_o_proj else self.self_attn
+        )
+        result = attn_forward(
             hidden_states=hidden_states,
             positions=positions,
             forward_batch=forward_batch,
