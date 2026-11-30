@@ -98,7 +98,7 @@ jobs:
           JOB_FILTER="$(echo "${JOB_FILTER}" | tr -d '[:space:]')"
           # TEMP (validation only): PR runs validate the three PR1 cases on B060.
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            JOB_FILTER="nightly-acc-test-4-npu-a5,temp-pr1-acc-16-npu-a3,temp-pr1-glm53-mix-a3"
+            JOB_FILTER="temp-pr1-acc-16-npu-a3,temp-pr1-glm53-mix-a3"
           fi
           echo "job_filter=${JOB_FILTER:-all}" | tee -a $GITHUB_OUTPUT
           if [ -z "${{ inputs.image_a3 }}" ]; then
