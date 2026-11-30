@@ -39,12 +39,9 @@ def test_nccl_uses_current_stream_native_handle(monkeypatch, cuda_handle):
         assert stream.stream_id != stream.native_handle
         expected = stream.native_handle
     else:
-        # torch.cuda.Stream exposes cuda_stream directly (including default stream 0).
-        class CudaStreamStub(torch.cuda.Stream):
-            pass
-
-        stream = object.__new__(CudaStreamStub)
-        stream.cuda_stream = cuda_handle
+        # Mock(spec=...) satisfies isinstance(..., torch.cuda.Stream) on both
+        # CPU-only builds and CUDA C-extension wheels without calling __new__.
+        stream = Mock(spec=torch.cuda.Stream, cuda_stream=cuda_handle)
         expected = cuda_handle
     module = SimpleNamespace(
         current_device=lambda: 0, current_stream=lambda index: stream
