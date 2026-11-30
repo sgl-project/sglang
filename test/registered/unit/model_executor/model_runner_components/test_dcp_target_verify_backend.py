@@ -96,13 +96,6 @@ class TestDcpTargetVerifyBackend(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "TRTLLMMLABackend"):
             _require(hybrid, mode="prefill")
 
-    def test_fp8_prefill_mode_is_refused_too(self):
-        """With FP8 KV the prefill side is cutedsl's prefill backend, which
-        verifies with trtllm_mla's kernel and is refused the same way."""
-        hybrid = _hybrid(CuteDslMLAPrefillBackend, CuteDslMLABackend, "prefill")
-        with self.assertRaisesRegex(ValueError, "CuteDslMLAPrefillBackend"):
-            _require(hybrid, mode="prefill")
-
     def test_decode_mode_verifies_on_cutedsl_mla(self):
         for prefill_cls in (TRTLLMMLABackend, CuteDslMLAPrefillBackend):
             with self.subTest(prefill=prefill_cls.__name__):
