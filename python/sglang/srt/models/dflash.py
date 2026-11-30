@@ -1502,12 +1502,12 @@ class DFlashDraftModel(nn.Module):
             and self.fc.out_features % get_parallel().tp_size == 0
         ):
             projected = self._project_target_hidden_tp(target_hidden)
-        elif getattr(self.fc, "_npu_arch35_mxfp8_cache", None) is not None:
-            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
-                npu_arch35_online_mxfp8_matmul,
+        elif (
+            projected := current_platform.maybe_project_mxfp8_draft_linear(
+                target_hidden, self.fc
             )
-
-            projected = npu_arch35_online_mxfp8_matmul(target_hidden, self.fc)
+        ) is not None:
+            pass
         else:
             projected = self.fc(target_hidden)
         return self.hidden_norm(projected)

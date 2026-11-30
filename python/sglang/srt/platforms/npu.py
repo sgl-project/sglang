@@ -128,7 +128,9 @@ class NPUSRTPlatform(NPUDeviceMixin, SRTPlatform):
         )
 
     def prefer_native_dtype_verify_logits(self) -> bool:
-        return True
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        return is_npu_arch35()
 
     def on_destroy_model_parallel(self) -> None:
         from sglang.srt.hardware_backend.npu.moe.mega_moe import (

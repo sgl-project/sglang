@@ -378,7 +378,7 @@ def _get_or_quantize_mxfp8_weight(
         w_src
         if w_src.dtype in (torch.bfloat16, torch.float16)
         else w_src.to(torch.bfloat16)
-    )
+    ).contiguous()
     qw, w_scale = torch.ops.npu.npu_dynamic_mx_quant(w_in, dst_type=torch.float8_e4m3fn)
     # Keep non-contiguous transpose views (stride-1 reduction along K).
     w_q_t, w_scale_t = qw.transpose(0, 1), w_scale.transpose(0, 1)
@@ -546,15 +546,7 @@ def npu_arch35_post_load_model(model: torch.nn.Module, *, is_draft: bool) -> Non
             if isinstance(model, DFlashDraftModel):
                 npu_arch35_quantize_dspark_draft_model(model)
     else:
-        from sglang.srt.runtime_context import get_spec
-
-        try:
-            has_spec = bool(get_spec().speculative_algorithm)
-        except Exception:
-            has_spec = False
-        if npu_arch35_mxfp8_lm_head_enabled(is_draft=False) or (
-            has_spec and npu_arch35_mxfp8_lm_head_enabled(is_draft=True)
-        ):
+        if npu_arch35_mxfp8_lm_head_enabled(is_draft=False):
             head = _find_unquantized_lm_head(model)
             if head is not None:
                 npu_arch35_prepare_online_mxfp8_cache(head)
