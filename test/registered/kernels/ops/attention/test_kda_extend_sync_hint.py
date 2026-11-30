@@ -14,7 +14,7 @@ from sglang.kernels.ops.attention.fla.kda import chunk_kda
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=60, stage="jit-kernel-unit", runner_config="amd")
+register_amd_ci(est_time=60, suite="base-a-jit-kernel-unit-test-amd")
 
 CHUNK = 64
 # heterogeneous lengths around the chunk boundary
