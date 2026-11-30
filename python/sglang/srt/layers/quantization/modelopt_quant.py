@@ -2413,22 +2413,23 @@ def _share_w13_scale(
     if not untied.any():
         return shared
     halves = (up_scale, gate_scale) if up_first else (gate_scale, up_scale)
-    ratios = torch.where(
-        untied[:, None], torch.stack(halves, dim=1) / shared[:, None], 1.0
-    )
+    experts = untied.nonzero().squeeze(1)
+    ratios = torch.stack(halves, dim=1)[experts] / shared[experts, None]
     if not _w13_scale_fold_warned:
         _w13_scale_fold_warned = True
         smallest = (torch.minimum(gate_scale, up_scale) / shared)[untied].min()
         logger.warning(
             "w1 and w3 scales differ in %d of %d experts (the smaller down to "
-            "%.3g of the larger); the runner takes one, so the smaller half's "
-            "E4M3 block scales absorb the ratio.",
+            "%.3g of the larger); they are folded onto one GEMM1 scale, so the "
+            "smaller half's E4M3 block scales absorb the ratio.",
             int(untied.sum()),
             untied.numel(),
             smallest.item(),
         )
+    # Only the untied experts' block scales change, so only they are copied.
     block_scales = layer.w13_weight_scale.data.unflatten(1, (2, -1))
-    block_scales.copy_(block_scales.float().mul_(ratios[:, :, None, None]))
+    folded = block_scales[experts].float() * ratios[:, :, None, None]
+    block_scales[experts] = folded.to(block_scales.dtype)
     return shared
 
 

@@ -117,11 +117,11 @@ def resolve_cutedsl_standard_scales(
         alpha = alpha.to(torch.float32)
         if scale.ndim == 0:
             return scale
-        # Gated weight scales may be (num_experts, 2) with separate gate/up
-        # columns. Collapse to 1D by taking the first column (gate == up for
-        # well-formed checkpoints; mismatch is warned in process_weights_after_loading).
+        # Gated weight scales may be (num_experts, 2) with gate/up columns.
+        # CUTLASS and CuTe DSL weight prep fold w1 and w3 onto the larger of
+        # the two (_share_w13_scale) and leave the columns as loaded.
         if scale.ndim == 2 and scale.shape[1] <= 2:
-            scale = scale[:, 0]
+            scale = scale.amax(dim=1)
         if scale.numel() == alpha.numel():
             return scale
         if scale.numel() == 1:
@@ -164,13 +164,8 @@ def resolve_cutedsl_standard_scales(
         scalar = torch.clamp(used_input_scale.to(torch.float32).reshape(()), min=eps)
 
         if hasattr(layer, "w13_weight_scale_2"):
-            # Weight prep folds w1 and w3 onto the larger of their scales
-            # (_share_w13_scale) and leaves the checkpoint's columns as loaded.
-            scale_2 = layer.w13_weight_scale_2
-            if scale_2.ndim == 2:
-                scale_2 = scale_2.amax(dim=1)
             w13_weight_scale_2 = _align_scale_to_alpha(
-                scale_2, layer.g1_alphas, "w13_weight_scale_2"
+                layer.w13_weight_scale_2, layer.g1_alphas, "w13_weight_scale_2"
             )
             return w13_weight_scale_2.to(torch.float32) / scalar
 
