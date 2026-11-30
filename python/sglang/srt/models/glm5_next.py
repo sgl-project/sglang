@@ -662,6 +662,62 @@ class Glm5NextLinearAttention(nn.Module):
             "decode buffers; update weights with the default load format."
         )
 
+        # KCP Plan B (SSM pool head-sharded over the attention-CP group): the
+        # KCP prefill path keeps full-head compute on the replicated weights;
+        # every other path (decode / verify / plain extend) must compute only
+        # this rank's head slice — the pool no longer holds the other heads —
+        # and all-reduce the o_proj partial over the CP group (the stock TP8
+        # KDA pattern, shifted onto the CP group).
+        self.attn_shard: Optional[RadixLinearAttention] = None
+        from sglang.srt.layers.cp.kda_kcp import (
+            head_shard_channel_index,
+            kcp_ssm_head_range,
+            kcp_ssm_head_shard_enabled,
+        )
+
+        if kcp_ssm_head_shard_enabled():
+            h0, h1 = kcp_ssm_head_range(self.num_heads)
+            local_heads = h1 - h0
+            if type(self.o_proj.quant_method).__name__ != "UnquantizedLinearMethod":
+                raise RuntimeError(
+                    "SGLANG_KCP_SSM_HEAD_SHARD requires an unquantized KDA o_proj "
+                    f"(got {type(self.o_proj.quant_method).__name__})"
+                )
+            self._hs_h0, self._hs_h1 = h0, h1
+            projection = self.head_dim * self.num_heads
+            self.register_buffer(
+                "_hs_chan_idx",
+                head_shard_channel_index(
+                    (projection, projection, projection),
+                    get_parallel().attn_cp_size,
+                    get_parallel().attn_cp_rank,
+                ),
+                persistent=False,
+            )
+            self.attn_shard = RadixLinearAttention(
+                layer_id=self.layer_idx,
+                num_q_heads=local_heads,
+                num_k_heads=local_heads,
+                num_v_heads=local_heads,
+                head_q_dim=self.head_k_dim,
+                head_k_dim=self.head_k_dim,
+                head_v_dim=self.head_v_dim,
+                # Materialized post-load (a gathered copy of qkv_conv1d rows).
+                conv_weights=None,
+                bias=None,
+                A_log=self.A_log[:, :, h0:h1, :],
+                dt_bias=self.dt_bias[h0 * self.head_dim : h1 * self.head_dim],
+            )
+            self.attn_shard.lower_bound = self.attn.lower_bound
+
+    def _ensure_head_shard_conv_weights(self):
+        """Snapshot this rank's conv channel rows once weights are loaded."""
+        if self.attn_shard.conv_weights is not None:
+            return
+        w = self.qkv_conv1d.weight.squeeze(1)  # [C_full, K], view of the param
+        idx = self._hs_chan_idx.to(w.device)
+        self.attn_shard.conv_weights = w.index_select(0, idx).contiguous()
+
     def forward_qkvbfg(self, hidden_states: torch.Tensor, forward_batch: ForwardBatch):
         qkv, _ = self.qkv_proj(hidden_states)
 
@@ -726,6 +782,30 @@ class Glm5NextLinearAttention(nn.Module):
         # chrono restore / AG'd activation replay inside KDA).
         kcp = use_zigzag_kcp(forward_batch)
 
+        # Plan B head shard: outside KCP prefill the pool holds only this
+        # rank's heads, so compute that slice (stock TP8 KDA math on the CP
+        # group) and all-reduce the o_proj partial below.
+        head_shard = self.attn_shard is not None and not kcp
+        if head_shard and (
+            is_interleave_extend(forward_batch) or is_zigzag_extend(forward_batch)
+        ):
+            raise RuntimeError(
+                "KCP SSM head shard: CP extends must take the KCP path; got a "
+                "non-KCP CP extend batch"
+            )
+        if head_shard and forward_batch.forward_mode.is_extend():
+            # The piecewise-prefill custom op resolves the layer by id and
+            # would pick the full-head instance; fail loudly instead.
+            from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+                get_tc_piecewise_forward_context,
+            )
+
+            if get_tc_piecewise_forward_context() is not None:
+                raise RuntimeError(
+                    "KCP SSM head shard: non-KCP extend under TC piecewise "
+                    "capture is not supported yet"
+                )
+
         # Layer-boundary AG stacks equal rank shards; KDA needs chronological
         # token order. Interleave and zigzag each restore (and later undo) that
         # layout; a no-op here leaves zigzag rank-major and corrupts recurrence.
@@ -748,6 +828,19 @@ class Glm5NextLinearAttention(nn.Module):
                 hidden_states, forward_batch
             )
 
+        if head_shard:
+            self._ensure_head_shard_conv_weights()
+            h0, h1 = self._hs_h0, self._hs_h1
+            hd = self.head_dim
+            # Repack [q|k|v] to this rank's per-block channel slice (the pool's
+            # conv channel order) and slice the per-head gates.
+            mixed_qkv = mixed_qkv.index_select(
+                -1, self._hs_chan_idx.to(mixed_qkv.device)
+            )
+            beta = beta[..., h0:h1]
+            forget_gate = forget_gate[..., h0 * hd : h1 * hd]
+            g_proj_states = g_proj_states[..., h0 * hd : h1 * hd]
+
         if not forward_batch.logical_forward_mode.is_decode():
             forget_gate = forget_gate.unsqueeze(0)
         beta = beta.unsqueeze(0)
@@ -763,7 +856,8 @@ class Glm5NextLinearAttention(nn.Module):
             self.attn._k3_onorm_gate = g_proj_states
             self.attn._k3_onorm_consumed = False
 
-        core_attn_out = self.attn(
+        attn = self.attn_shard if head_shard else self.attn
+        core_attn_out = attn(
             forward_batch,
             mixed_qkv=mixed_qkv,
             a=forget_gate,
@@ -777,6 +871,19 @@ class Glm5NextLinearAttention(nn.Module):
             norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
             core_attn_out = self.o_norm(core_attn_out, norm_gate)
         core_attn_out = core_attn_out.squeeze(0).flatten(-2)
+
+        if head_shard:
+            # Column-sliced partial o_proj; the CP all-reduce completes the sum
+            # (decode/verify/plain-extend batches are token-replicated across
+            # the CP group). Kept inside the layer rather than declared on the
+            # boundary: the KCP prefill path's output is already complete and
+            # must not be summed.
+            h0, h1 = self._hs_h0, self._hs_h1
+            out = F.linear(
+                core_attn_out,
+                self.o_proj.weight[:, h0 * self.head_dim : h1 * self.head_dim],
+            )
+            return get_parallel().attn_cp_group.all_reduce(out)
 
         out = self.o_proj(core_attn_out)[0]
         if is_interleave_extend(forward_batch):

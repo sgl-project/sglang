@@ -73,6 +73,105 @@ def skip_attn_cp_activation_exchange(forward_batch) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Plan B: SSM pool head-sharded over the attention-CP group
+# ---------------------------------------------------------------------------
+
+
+def kcp_ssm_head_shard_enabled() -> bool:
+    """Plan B gate: the KDA state pool shards heads over the attention-CP group.
+
+    Rank r owns heads ``[r*H/P, (r+1)*H/P)`` of every slot while KDA weights
+    stay replicated (attn-TP width 1 under CP-TP group sharing off). The KCP
+    prefill exchange becomes an all-to-all head-slice dispatch + per-rank fold
+    + all-to-all initial collect; non-KCP paths (decode/verify/plain extend)
+    compute only the local head slice and all-reduce over the CP group.
+    """
+    if not envs.SGLANG_KCP_SSM_HEAD_SHARD.get():
+        return False
+    parallel = get_parallel()
+    if (
+        not glm_zigzag_kcp_enabled()
+        or parallel.attn_cp_size <= 1
+        or parallel.enable_cp_tp_group_sharing
+    ):
+        raise RuntimeError(
+            "SGLANG_KCP_SSM_HEAD_SHARD requires SGLANG_ENABLE_GLM_ZIGZAG_KCP=1, "
+            "attention CP size > 1 and CP-TP group sharing disabled"
+        )
+    return True
+
+
+def kcp_ssm_head_range(num_heads: int) -> Tuple[int, int]:
+    """This rank's ``[h0, h1)`` global head slice under Plan B."""
+    parallel = get_parallel()
+    cp_size = parallel.attn_cp_size
+    if num_heads % cp_size != 0:
+        raise RuntimeError(
+            f"KCP SSM head shard: num_heads {num_heads} not divisible by "
+            f"attention CP size {cp_size}"
+        )
+    local = num_heads // cp_size
+    h0 = parallel.attn_cp_rank * local
+    return h0, h0 + local
+
+
+def head_shard_channel_index(
+    block_sizes: Sequence[int], cp_size: int, cp_rank: int
+) -> torch.Tensor:
+    """Local q|k|v channel ids in the packed full-head layout for this rank.
+
+    Both the pool conv state and head-sliced activations keep the stock
+    per-block sharded order ``[q_shard | k_shard | v_shard]``; the returned
+    index gathers exactly those columns from a packed full ``[q|k|v]`` tensor.
+    """
+    idx = []
+    base = 0
+    for size in block_sizes:
+        if int(size) % cp_size != 0:
+            raise RuntimeError(
+                f"KCP head shard: channel block {size} not divisible by CP {cp_size}"
+            )
+        shard = int(size) // cp_size
+        idx.append(torch.arange(base + cp_rank * shard, base + (cp_rank + 1) * shard))
+        base += int(size)
+    return torch.cat(idx).to(dtype=torch.int64)
+
+
+_HS_CHAN_CACHE: Dict[Tuple, torch.Tensor] = {}
+
+
+def _head_shard_channels(block_sizes: Sequence[int], device) -> torch.Tensor:
+    """Cached per-rank channel gather index (``head_shard_channel_index``)."""
+    parallel = get_parallel()
+    key = (
+        tuple(int(x) for x in block_sizes),
+        parallel.attn_cp_size,
+        parallel.attn_cp_rank,
+        str(device),
+    )
+    idx = _HS_CHAN_CACHE.get(key)
+    if idx is None:
+        idx = head_shard_channel_index(
+            block_sizes, parallel.attn_cp_size, parallel.attn_cp_rank
+        ).to(device)
+        _HS_CHAN_CACHE[key] = idx
+    return idx
+
+
+def _head_shard_inv_perm(block_sizes: Sequence[int], cp_size: int) -> torch.Tensor:
+    """Inverse of the per-rank channel partition: ``inv[c]`` is the position of
+    full-layout channel ``c`` in the rank-major concatenation
+    ``[rank0 q|k|v shard, rank1 ...]`` produced by an all-gather."""
+    total = sum(int(x) for x in block_sizes)
+    inv = torch.empty(total, dtype=torch.int64)
+    c_local = total // cp_size
+    for j in range(cp_size):
+        chan_j = head_shard_channel_index(block_sizes, cp_size, j)
+        inv[chan_j] = torch.arange(j * c_local, (j + 1) * c_local, dtype=torch.int64)
+    return inv
+
+
+# ---------------------------------------------------------------------------
 # HybridPCPLayout / KcpPlan (vLLM #59304-shaped, SGLang zigzag packing)
 # ---------------------------------------------------------------------------
 
@@ -1112,6 +1211,73 @@ def conv_windows(
     return out
 
 
+def _head_shard_tails_local(
+    tails: torch.Tensor, conv_states: torch.Tensor, channels_full: int
+) -> torch.Tensor:
+    """Slice gathered full-channel conv tails to this rank's pool channels."""
+    cp_size = get_parallel().attn_cp_size
+    if channels_full % 3 != 0:
+        raise RuntimeError(f"KCP head shard: conv channels {channels_full} not 3x")
+    chan = _head_shard_channels((channels_full // 3,) * 3, tails.device)
+    if chan.numel() != conv_states.shape[1]:
+        raise RuntimeError(
+            f"KCP head shard: pool conv channels {conv_states.shape[1]} != "
+            f"local channel slice {chan.numel()} (of {channels_full})"
+        )
+    return tails.index_select(-1, chan)
+
+
+def _head_shard_prefix_conv_windows(
+    plan: KcpPlan,
+    conv_states: torch.Tensor,
+    slots: torch.Tensor,
+    *,
+    channels_full: int,
+) -> torch.Tensor:
+    """Full-channel prefix conv windows from the head-sharded pool.
+
+    The pool keeps only this rank's channel slice of each slot, so a prefix-hit
+    initial window needs one small all-gather of the live slices
+    (``[N, C/P, halo]`` per rank) plus a permutation back to the packed
+    ``[q|k|v]`` channel order. Without any prefix hit the windows are fully
+    masked downstream; skip the collective and return a shape placeholder.
+    """
+    n_req = plan.layout.num_prefill_reqs
+    halo = int(plan.halo_size)
+    device = conv_states.device
+    prep = _kcp_step_prep(plan, None, device)
+    if not prep.has_init_any:
+        return conv_states.new_empty(n_req, channels_full, halo)
+    cp_size = get_parallel().attn_cp_size
+    group = get_parallel().attn_cp_group
+    local = conv_states.index_select(0, slots)  # [N, C_l, halo]
+    c_local = local.shape[1]
+    if c_local * cp_size != channels_full:
+        raise RuntimeError(
+            f"KCP head shard: pool conv channels {c_local} x CP {cp_size} != "
+            f"activation channels {channels_full}"
+        )
+    flat = local.reshape(n_req, -1).contiguous()
+    scratch = get_ag_scratch(
+        "hs_prefix_conv", (cp_size * n_req, flat.shape[1]), flat.dtype, device
+    )
+    if hasattr(group, "all_gather_into_tensor"):
+        group.all_gather_into_tensor(scratch, flat)
+        gathered = scratch
+    else:
+        parts = [torch.empty_like(flat) for _ in range(cp_size)]
+        torch.distributed.all_gather(parts, flat, group=group.device_group)
+        gathered = torch.cat(parts, dim=0)
+    rank_major = gathered.view(cp_size, n_req, c_local, halo)
+    rank_major = rank_major.permute(1, 0, 2, 3).reshape(n_req, cp_size * c_local, halo)
+    key = ("hs_inv_perm", channels_full, cp_size, str(device))
+    inv = _HS_CHAN_CACHE.get(key)
+    if inv is None:
+        inv = _head_shard_inv_perm((channels_full // 3,) * 3, cp_size).to(device)
+        _HS_CHAN_CACHE[key] = inv
+    return rank_major.index_select(1, inv).contiguous()
+
+
 def run_local_kcp_conv(
     plan: KcpPlan,
     mixed_qkv: torch.Tensor,
@@ -1132,6 +1298,12 @@ def run_local_kcp_conv(
     mid-boundary track windows (appended rows from every owner) and write
     them into ``track_meta.dst_state[track_meta.dst_indices]`` — no extra
     collective.
+
+    Plan B (``SGLANG_KCP_SSM_HEAD_SHARD``): the pool holds only this rank's
+    channel slice. Initial windows read a small all-gathered full-channel
+    prefix buffer; final/track windows are assembled from the local channel
+    slice of the (full-channel) gathered tails and written to the local pool
+    slice. The conv itself still runs full-channel on local tokens.
     """
     from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_fn
 
@@ -1140,7 +1312,21 @@ def run_local_kcp_conv(
     tails = gather_conv_tails(
         plan, mixed_qkv, extra_src=None if track_meta is None else track_meta.extra_src
     )
-    windows = conv_windows(plan, tails, conv_states, slots, final=False)
+    head_shard = kcp_ssm_head_shard_enabled()
+    if head_shard:
+        init_state = _head_shard_prefix_conv_windows(
+            plan, conv_states, slots, channels_full=mixed_qkv.shape[-1]
+        )
+        init_indices = torch.arange(
+            layout.num_prefill_reqs, dtype=torch.int64, device=conv_states.device
+        )
+        windows = conv_windows(plan, tails, init_state, init_indices, final=False)
+    else:
+        windows = conv_windows(plan, tails, conv_states, slots, final=False)
+    if head_shard:
+        # Final/track windows write only this rank's pool channels; the source
+        # columns of the gathered tails follow the same per-block partition.
+        tails = _head_shard_tails_local(tails, conv_states, mixed_qkv.shape[-1])
     if layout.num_segments == 0:
         conv_windows(plan, tails, conv_states, slots, final=True)
         return mixed_qkv.new_empty(0, mixed_qkv.shape[-1])
@@ -1163,13 +1349,13 @@ def run_local_kcp_conv(
     if track_meta is not None and int(track_meta.dst_indices.numel()) > 0:
         halo = int(plan.halo_size)
         R = track_meta.flat_idx.shape[0]
-        win = mixed_qkv.new_zeros(R, halo, mixed_qkv.shape[-1])
+        win = mixed_qkv.new_zeros(R, halo, tails.shape[-1])
         if track_meta.has_valid:
             # Mask-multiply instead of boolean-mask indexing (which calls
             # nonzero() -> a GPU->CPU sync per layer).
             idx = track_meta.flat_idx.clamp(min=0)
             keep = (track_meta.flat_idx >= 0).to(win.dtype).unsqueeze(-1)
-            win = tails.reshape(-1, mixed_qkv.shape[-1])[idx] * keep
+            win = tails.reshape(-1, tails.shape[-1])[idx] * keep
         if track_meta.has_prefix:
             rows, cols = track_meta.prefix_cols.nonzero(as_tuple=True)
             # Prefix column p = T - halo + col < 0 lives in the LIVE conv
@@ -2151,6 +2337,70 @@ def merge_packed_flash_summaries(
     ).contiguous()
 
 
+def _head_shard_dump_segment_map(plan: KcpPlan) -> Tuple[torch.Tensor, int]:
+    """Identity dump map for the head-sharded fold: write the initial state of
+    EVERY present (request, slot) to row ``slot * N + n`` (instead of only this
+    rank's local segments), so the a2a collect can route each initial to the
+    rank that scans it. ``slot_present`` is replicated metadata, so the map is
+    identical on every rank."""
+    cached = plan.layout.shared.get("kcp_hs_dump_map")
+    if cached is not None:
+        return cached
+    n_req, num_slots = plan.slot_present.shape
+    ids = torch.arange(
+        num_slots * n_req, dtype=torch.int32, device=plan.slot_present.device
+    )
+    ids = ids.view(num_slots, n_req).t().contiguous()  # ids[n, s] = s * N + n
+    seg = torch.where(plan.slot_present, ids, torch.full_like(ids, -1))
+    cached = (seg.contiguous(), num_slots * n_req)
+    plan.layout.shared["kcp_hs_dump_map"] = cached
+    return cached
+
+
+def _head_shard_collect_initials(
+    plan: KcpPlan,
+    prep: KcpStepPrep,
+    initial_dump: torch.Tensor,
+    *,
+    num_local: int,
+) -> torch.Tensor:
+    """Route per-slot head-slice initials to the ranks whose segments scan them.
+
+    ``initial_dump`` is value-first FP32 ``[2P*N, H/P, V, K]``, row
+    ``slot * N + n``. Rank r sends peer j the rows of j's local segments —
+    early slot j then late slot ``2P-1-j``, request order, which is exactly the
+    receiver's segment order — zero-padded to a uniform ``2N`` rows per peer
+    for an equal-split all-to-all. One permute then reassembles the full-head
+    ``[L, H, V, K]`` scan initials (FP32 transport keeps the fold bit-exact).
+    """
+    layout = plan.layout
+    cp_size, n_req = layout.world, layout.num_prefill_reqs
+    device = initial_dump.device
+    send_idx = layout.shared.get("kcp_hs_send_idx")
+    if send_idx is None:
+        slot_lens = prep.slot_lens_host
+        rows: List[List[int]] = []
+        for j in range(cp_size):
+            late = 2 * cp_size - 1 - j
+            peer = [j * n_req + n for n in range(n_req) if slot_lens[n][j] > 0]
+            peer += [late * n_req + n for n in range(n_req) if slot_lens[n][late] > 0]
+            peer += [0] * (2 * n_req - len(peer))
+            rows.append(peer)
+        send_idx = torch.tensor(rows, dtype=torch.int64, device=device)
+        layout.shared["kcp_hs_send_idx"] = send_idx
+    send = initial_dump.index_select(0, send_idx.reshape(-1))
+    send = send.view(cp_size, 2 * n_req, -1).contiguous()
+    recv = _kcp_buf(plan, "hs_collect", tuple(send.shape), send.dtype, device)
+    get_parallel().attn_cp_group.all_to_all_single(recv, send)
+    tail = initial_dump.shape[1:]  # [H/P, V, K]
+    gathered = recv.view(cp_size, 2 * n_req, *tail)
+    full = gathered.permute(1, 0, 2, 3, 4).reshape(
+        2 * n_req, cp_size * tail[0], *tail[1:]
+    )
+    # Real rows come first in each peer block, in this rank's segment order.
+    return full[:num_local]
+
+
 def run_zigzag_kcp_flash(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2277,45 +2527,63 @@ def run_zigzag_kcp_flash(
         )
 
     group = get_parallel().attn_cp_group
-    flat = local_sum.reshape(local_rows, -1).contiguous()
-    gathered = get_ag_scratch(
-        "kcp_flash_summary",
-        (local_rows * cp_size, flat.shape[1]),
-        flat.dtype,
-        flat.device,
-    )
-    if hasattr(group, "all_gather_into_tensor"):
-        group.all_gather_into_tensor(gathered, flat)
+    head_shard = kcp_ssm_head_shard_enabled()
+    if head_shard:
+        # Plan B: all-to-all head-slice dispatch replaces the summary AG. Rank
+        # r sends head slice j of its summaries to rank j and ends with every
+        # rank's rows for its own heads only — 1/P the AG receive volume, same
+        # bytes sent. The fold below then runs on the local head slice.
+        fold_heads = heads // cp_size
+        send = (
+            local_sum.view(local_rows, cp_size, fold_heads, dim + dim, dim)
+            .permute(1, 0, 2, 3, 4)
+            .contiguous()
+        )
+        gathered3 = _kcp_buf(plan, "hs_dispatch", tuple(send.shape), send.dtype, device)
+        group.all_to_all_single(gathered3, send)
     else:
-        parts = [torch.empty_like(flat) for _ in range(cp_size)]
-        torch.distributed.all_gather(parts, flat, group=group.device_group)
-        gathered = torch.cat(parts, dim=0)
-    gathered3 = gathered.view(cp_size, local_rows, heads, dim + dim, dim)
-    packed = gathered3[:, : 2 * n_req].reshape(cp_size, 2, n_req, heads, dim + dim, dim)
+        fold_heads = heads
+        flat = local_sum.reshape(local_rows, -1).contiguous()
+        gathered = get_ag_scratch(
+            "kcp_flash_summary",
+            (local_rows * cp_size, flat.shape[1]),
+            flat.dtype,
+            flat.device,
+        )
+        if hasattr(group, "all_gather_into_tensor"):
+            group.all_gather_into_tensor(gathered, flat)
+        else:
+            parts = [torch.empty_like(flat) for _ in range(cp_size)]
+            torch.distributed.all_gather(parts, flat, group=group.device_group)
+            gathered = torch.cat(parts, dim=0)
+        gathered3 = gathered.view(cp_size, local_rows, heads, dim + dim, dim)
+    packed = gathered3[:, : 2 * n_req].reshape(
+        cp_size, 2, n_req, fold_heads, dim + dim, dim
+    )
     # Physical [2P, N, H, V+K, K] via the cached chrono->physical index.
     phys = _kcp_buf(
         plan,
         "phys",
-        (2 * cp_size, n_req, heads, dim + dim, dim),
+        (2 * cp_size, n_req, fold_heads, dim + dim, dim),
         torch.bfloat16,
         device,
     )
     torch.index_select(
-        packed.reshape(2 * cp_size, n_req, heads, dim + dim, dim),
+        packed.reshape(2 * cp_size, n_req, fold_heads, dim + dim, dim),
         0,
         _chrono_phys_idx(cp_size, device),
         out=phys,
     )
-    # Partial summaries ride the same AG: read the OWNER rank's row.
+    # Partial summaries ride the same exchange: read the OWNER rank's row.
     partial_s = None
     partial_m = None
     if n_straddle:
-        blk = gathered3.reshape(-1, heads, dim + dim, dim)
+        blk = gathered3.reshape(-1, fold_heads, dim + dim, dim)
         ext = blk[prep.partial_rows_t]  # [R, H, V+K, K]
         partial_s = _kcp_buf(
             plan,
             "partial_s",
-            (n_req, heads, dim, dim),
+            (n_req, fold_heads, dim, dim),
             torch.float32,
             device,
             zero=True,
@@ -2323,7 +2591,7 @@ def run_zigzag_kcp_flash(
         partial_m = _kcp_buf(
             plan,
             "partial_m",
-            (n_req, heads, dim, dim),
+            (n_req, fold_heads, dim, dim),
             torch.float32,
             device,
             zero=True,
@@ -2335,19 +2603,43 @@ def run_zigzag_kcp_flash(
     dump_kf = None
     if mid_enabled:
         dump_kf = _kcp_buf(
-            plan, "dump_kf", (n_req, heads, dim, dim), torch.float32, device, zero=True
+            plan,
+            "dump_kf",
+            (n_req, fold_heads, dim, dim),
+            torch.float32,
+            device,
+            zero=True,
         )
 
-    initial, final_flash = merge_packed_flash_summaries(
-        phys,
-        plan.slot_present,
-        plan.segment_of_slot,
-        cp_size=cp_size,
-        s_base_flash=s_base_flash,
-        num_segments=layout.num_segments,
-        dump_slot=dump_slot_t,
-        dump_out_kf=dump_kf,
-    )
+    if head_shard:
+        # The fold only owns this rank's head slice, so it dumps the initial
+        # state of EVERY present (request, slot); the a2a collect then routes
+        # each local segment's full-head initial to the rank that scans it.
+        dump_seg, dump_rows = _head_shard_dump_segment_map(plan)
+        initial_dump, final_flash = merge_packed_flash_summaries(
+            phys,
+            plan.slot_present,
+            dump_seg,
+            cp_size=cp_size,
+            s_base_flash=s_base_flash,
+            num_segments=dump_rows,
+            dump_slot=dump_slot_t,
+            dump_out_kf=dump_kf,
+        )
+        initial = _head_shard_collect_initials(
+            plan, prep, initial_dump, num_local=layout.num_segments
+        )
+    else:
+        initial, final_flash = merge_packed_flash_summaries(
+            phys,
+            plan.slot_present,
+            plan.segment_of_slot,
+            cp_size=cp_size,
+            s_base_flash=s_base_flash,
+            num_segments=layout.num_segments,
+            dump_slot=dump_slot_t,
+            dump_out_kf=dump_kf,
+        )
 
     mid_flash = None
     if mid_enabled:
@@ -2454,6 +2746,12 @@ def run_zigzag_kcp_from_plan(
         and lower_bound is not None
         and q.shape[-1] == 128
     )
+    if not use_flash and kcp_ssm_head_shard_enabled():
+        raise RuntimeError(
+            "SGLANG_KCP_SSM_HEAD_SHARD requires the FlashKDA kcp_flash_* path; "
+            "the fused_recurrent reference path does not implement the "
+            "head-slice exchange"
+        )
     if use_flash:
         s_base_flash = None
         if s_base is not None:

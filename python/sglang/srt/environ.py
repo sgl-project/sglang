@@ -2546,6 +2546,14 @@ class Envs:
     # KDA layer-boundary activation AG/RS). DSA zigzag materialize lands first;
     # full FlashKDA prepare/summary/scan still gated behind this flag.
     SGLANG_ENABLE_GLM_ZIGZAG_KCP = EnvBool(False)
+    # KCP Plan B: shard the KDA SSM/conv state pool's heads over the
+    # attention-CP group (rank r owns heads [r*H/P, (r+1)*H/P) of every slot)
+    # while KDA weights stay replicated. Restores the stock per-slot pool cost
+    # under CP-TP group sharing off; the KCP prefill summary all-gather becomes
+    # an all-to-all head-slice dispatch + fold + initial-collect, and non-KCP
+    # paths (decode/verify/plain extend) compute only the local head slice plus
+    # one all-reduce over the CP group. Requires SGLANG_ENABLE_GLM_ZIGZAG_KCP.
+    SGLANG_KCP_SSM_HEAD_SHARD = EnvBool(False)
     # Opt-in: fuse the Q8KV8 non-prefix KV prep — cast-concat k/k_rope
     # directly into the persistent fp8 kv buffer and zero the pad band in one
     # Triton kernel (replaces bf16 _cat + copy_ cast + zero_ tail).
