@@ -179,7 +179,7 @@ class DsparkDraftSampler:
         return self.step_logits
 
     def prepare_step(self, *, bs: int, sampling_info) -> None:
-        self._force_greedy.set(sampling_info is None)
+        self._force_greedy.set(sampling_info.facts.all_greedy)
 
     def __call__(self, hidden_states, input_ids, req_pool_indices):
         bs = hidden_states.shape[0] // self.query_token_num

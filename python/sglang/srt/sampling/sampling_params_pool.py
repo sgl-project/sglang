@@ -203,14 +203,11 @@ class SamplingParamsPool:
             top_ps=floats[self.table.TOP_P],
             top_ks=values[self.table.TOP_K],
             min_ps=floats[self.table.MIN_P],
-            facts=SamplingFacts(
-                all_greedy=hi <= 1,
-                any_greedy=lo <= 1,
+            facts=SamplingFacts.from_top_ks(
+                lo,
+                hi,
                 need_top_p=bool(self.uses_top_p_host[slots].any()),
-                need_top_k=(lo, hi) != (TOP_K_ALL, TOP_K_ALL),
                 need_min_p=bool(self.uses_min_p_host[slots].any()),
-                npu_top_k_top_p_eligible=lo >= 1 and hi <= 1024,
-                max_top_k=hi if lo >= 1 and hi < TOP_K_ALL else None,
             ),
             sampling_seed=seeds,
             step_penalties=StepPenalties.build(
