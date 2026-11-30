@@ -1299,16 +1299,21 @@ class SchedulerDisaggregationPrefillMixin:
         aborted_reqs: List[Req] = []
         assert batch.spec_info is result.next_draft_input
         draft_input = result.next_draft_input
+        draft_host = result.prefill_draft_host
         draft_hidden_states_cpu = None
         draft_dsa_topk_indices_cpu = None
         if self.spec_algorithm.is_eagle() and draft_input is not None:
-            draft_hidden_states_cpu = draft_input.hidden_states.to(
-                "cpu", non_blocking=False
-            )
-            if batch.spec_info.dsa_topk_indices is not None:
-                draft_dsa_topk_indices_cpu = batch.spec_info.dsa_topk_indices.to(
+            if draft_host is not None:
+                draft_hidden_states_cpu = draft_host.hidden_states
+                draft_dsa_topk_indices_cpu = draft_host.dsa_topk_indices
+            else:
+                draft_hidden_states_cpu = draft_input.hidden_states.to(
                     "cpu", non_blocking=False
                 )
+                if batch.spec_info.dsa_topk_indices is not None:
+                    draft_dsa_topk_indices_cpu = batch.spec_info.dsa_topk_indices.to(
+                        "cpu", non_blocking=False
+                    )
         # Transfer kv for prefill completed requests and add it into disagg_prefill_transfer_queue
         next_token_ids = result.next_token_ids.tolist()
         self.batch_result_processor.move_logprobs_to_cpu(
@@ -1400,8 +1405,12 @@ class SchedulerDisaggregationPrefillMixin:
                     self.disagg_prefill_transfer_queue,
                 )
                 if self.spec_algorithm.is_eagle() and draft_input is not None:
-                    req.output_topk_p = draft_input.topk_p[i]
-                    req.output_topk_index = draft_input.topk_index[i]
+                    if draft_host is not None:
+                        req.output_topk_p = draft_host.topk_p[i].clone()
+                        req.output_topk_index = draft_host.topk_index[i].clone()
+                    else:
+                        req.output_topk_p = draft_input.topk_p[i]
+                        req.output_topk_index = draft_input.topk_index[i]
                     req.hidden_states_tensor = draft_hidden_states_cpu[i].clone()
                     if draft_dsa_topk_indices_cpu is not None:
                         req.output_dsa_topk_indices = draft_dsa_topk_indices_cpu[
