@@ -96,10 +96,11 @@ examples:
     parser.add_argument(
         "--median",
         type=_bool01,
-        default=False,
+        default=True,
         help=(
-            "1: winner from the median of per-call (eager) or per-replay "
-            "(graph) times. 0 (default): mean of one timed loop."
+            "Each call (eager) or replay (graph) counts as the time of the "
+            "slowest rank. 1 (default): winner from the median of those "
+            "times. 0: their mean."
         ),
     )
     parser.add_argument(

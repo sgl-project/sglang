@@ -26,6 +26,7 @@ import dataclasses
 import inspect
 import json
 import logging
+import math
 import os
 import statistics
 import time
@@ -307,12 +308,15 @@ def _reclaim_size_cache(tries: int = 8) -> None:
 def _time_eager(
     step: StepFn,
     num_iters: int,
-    use_median: bool,
     barrier: BarrierFn,
     sync_every: int,
     num_warmups: int = DEFAULT_NUM_WARMUP,
-) -> float:
-    """Microseconds per call, launched from Python one call at a time."""
+) -> List[float]:
+    """Microseconds of each call, launched from Python one call at a time.
+
+    This rank's own times, one per call. ``_combine_ranks`` turns the samples
+    of all ranks into one number.
+    """
     import torch
 
     for _ in range(num_warmups):
@@ -329,14 +333,7 @@ def _time_eager(
         if sync_every and (i + 1) % sync_every == 0:
             barrier()
     torch.cuda.synchronize()
-    if use_median:
-        return statistics.median(
-            starts[i].elapsed_time(ends[i]) * 1000 for i in range(num_iters)
-        )
-    else:
-        return statistics.mean(
-            starts[i].elapsed_time(ends[i]) * 1000 for i in range(num_iters)
-        )
+    return [starts[i].elapsed_time(ends[i]) * 1000 for i in range(num_iters)]
 
 
 def _replay(
@@ -354,15 +351,16 @@ def _time_graph(
     capture: CaptureFn,
     num_iters: int,
     ingraph_calls: int,
-    use_median: bool,
     barrier: BarrierFn,
     sync_every: int,
     num_warmups: int = DEFAULT_NUM_WARMUP,
-) -> float:
-    """Microseconds per call, from replays of a graph that holds ``ingraph_calls`` calls.
+) -> List[float]:
+    """Microseconds per call of each replay of a graph that holds ``ingraph_calls`` calls.
 
     The calls are recorded back to back, as consecutive layers' all-reduces
-    are in a decode graph. ``num_iters`` is the number of timed replays.
+    are in a decode graph. ``num_iters`` is the number of timed replays, and
+    the result has one time per replay, this rank's own. ``_combine_ranks``
+    turns the samples of all ranks into one number.
 
     ``barrier`` brings every rank to the same point. It is called the same
     number of times on every rank, so it cannot itself hang.
@@ -402,12 +400,11 @@ def _time_graph(
         if sync_every and (i + 1) % sync_every == 0:
             barrier()
     torch.cuda.synchronize()
-    samples = (
+    samples = [
         starts[i].elapsed_time(ends[i]) * 1000 / ingraph_calls for i in range(num_iters)
-    )
-    elapsed = statistics.median(samples) if use_median else statistics.mean(samples)
+    ]
     del graph
-    return elapsed
+    return samples
 
 
 def _time_backend(
@@ -416,11 +413,12 @@ def _time_backend(
     mode: str,
     num_iters: int,
     ingraph_calls: int,
-    use_median: bool,
     barrier: BarrierFn,
     sync_every: int,
     num_warmups: int = DEFAULT_NUM_WARMUP,
-) -> float:
+) -> List[float]:
+    """This rank's time of every timed call (eager) or replay (graph), in microseconds."""
+
     def step() -> "torch.Tensor":
         out = backend.call(tensor)
         if out is None:
@@ -433,14 +431,43 @@ def _time_backend(
             backend.capture,
             num_iters,
             ingraph_calls,
-            use_median,
             barrier,
             sync_every,
             num_warmups,
         )
-    return _time_eager(
-        step, num_iters, use_median, barrier, sync_every, num_warmups
-    )
+    return _time_eager(step, num_iters, barrier, sync_every, num_warmups)
+
+
+def _combine_ranks(
+    samples: Optional[List[float]],
+    num_iters: int,
+    use_median: bool,
+    cpu_group: "ProcessGroup",
+) -> Optional[float]:
+    """One time for the whole group, the same on every rank.
+
+    A collective ends when the slowest rank ends, so on each iteration the
+    time is the largest over the ranks. The result is the median (or the mean)
+    of those ``num_iters`` values. Only rank 0 writes the table, so without
+    this its winner would rest on rank 0's own times.
+
+    A rank that has no samples (``None``) sends ``inf``, which makes the
+    result ``None`` on every rank, so the backend is dropped everywhere. Every
+    rank must call this, in the same order, whether or not its timing worked,
+    or the others would wait here.
+    """
+    import torch
+    import torch.distributed as dist
+
+    own = samples if samples is not None else [float("inf")] * num_iters
+    slowest = torch.tensor(own, dtype=torch.float64)
+    dist.all_reduce(slowest, op=dist.ReduceOp.MAX, group=cpu_group)
+    per_iteration = slowest.tolist()
+    if any(math.isinf(v) for v in per_iteration):
+        return None
+    if use_median:
+        return statistics.median(per_iteration)
+    return statistics.mean(per_iteration)
 
 
 # ---------------------------------------------------------------------------
@@ -975,7 +1002,7 @@ def tune_allreduce(
     ignore_scr_max_size: bool = False,
     qr_cast_bf16_to_fp16: bool = True,
     fly_algorithm: str = "mesh",
-    use_median: bool = False,
+    use_median: bool = True,
     sync_every: int = _SYNC_EVERY,
     aiter_dir: str = DEFAULT_AITER_DIR,
     sglang_dir: str = DEFAULT_SGLANG_DIR,
@@ -1092,13 +1119,15 @@ def tune_allreduce(
         if mode == "graph":
             print(
                 f"  Timing: {stat} of {num_iters} replays of a graph with "
-                f"{ingraph_calls} captured calls, per call.",
+                f"{ingraph_calls} captured calls, per call. Each replay counts "
+                f"as its slowest rank's time.",
                 flush=True,
             )
         else:
             print(
                 f"  Timing: {stat} of {num_iters} eager calls after "
-                f"{num_warmups} warm-up calls.",
+                f"{num_warmups} warm-up calls. Each call counts as its "
+                f"slowest rank's time.",
                 flush=True,
             )
         print(
@@ -1129,30 +1158,34 @@ def tune_allreduce(
                 barrier()
                 reason = _check_backend(backend, tensor)
                 # Every rank must agree before any rank enters the collectives.
-                t: Optional[float]
+                samples: Optional[List[float]]
                 if not _agree(reason is None, cpu_group):
                     reason = reason or "another rank declined the tensor"
-                    t = None
+                    samples = None
                 else:
                     try:
-                        t = _time_backend(
+                        samples = _time_backend(
                             backend,
                             tensor,
                             mode,
                             num_iters,
                             ingraph_calls,
-                            use_median,
                             barrier,
                             sync_every,
                             num_warmups,
                         )
                     except _Rejected as e:
-                        t = None
+                        samples = None
                         reason = str(e)
                     except Exception as e:
-                        t = None
+                        samples = None
                         reason = _reason_from(e, "timing")
                 barrier()
+                # One time for the whole group, so the winner, ``time_us`` and
+                # the measurements are the same on every rank.
+                t = _combine_ranks(samples, num_iters, use_median, cpu_group)
+                if t is None and reason is None:
+                    reason = "another rank failed while timing"
                 if verbose:
                     shown = f"{t:.2f} us" if t is not None else f"skipped: {reason}"
                     print(f"{tag}: {class_name} -> {shown}", flush=True)
@@ -1219,7 +1252,7 @@ def run_allreduce_tuning(
     ignore_scr_max_size: bool = False,
     qr_cast_bf16_to_fp16: bool = True,
     fly_algorithm: str = "mesh",
-    use_median: bool = False,
+    use_median: bool = True,
     sync_every: int = _SYNC_EVERY,
     aiter_dir: str = DEFAULT_AITER_DIR,
     sglang_dir: str = DEFAULT_SGLANG_DIR,
