@@ -10,7 +10,7 @@ import inspect
 import sys
 import unittest
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch, sentinel
+from unittest.mock import Mock, PropertyMock, patch, sentinel
 
 import torch
 
@@ -288,7 +288,8 @@ class TestPLAKDADispatch(CustomTestCase):
                         kernel._should_fall_back(-5.0, False, query_start_loc, [tokens])
                     )
 
-    def test_fused_decode_coverage_covers_pla_head_counts(self):
+    @patch.object(torch.Tensor, "is_cuda", new_callable=PropertyMock, return_value=True)
+    def test_fused_decode_coverage_covers_pla_head_counts(self, _is_cuda):
         with envs.SGLANG_SAIL_PLA.override(True):
             for num_heads in (12, 24, 48, 96):
                 self.assertTrue(
@@ -313,6 +314,13 @@ class TestPLAKDADispatch(CustomTestCase):
         # The community contract is unchanged by the SAIL overlay.
         self.assertFalse(kda_fused_decode.covered(*_fused_decode_coverage_inputs(24)))
         self.assertTrue(kda_fused_decode.covered(*_fused_decode_coverage_inputs(6)))
+
+    def test_fused_decode_coverage_rejects_cpu_tensors(self):
+        with envs.SGLANG_SAIL_PLA.override(True):
+            self.assertFalse(
+                sail_kda.fused_decode_covered(*_fused_decode_coverage_inputs(24))
+            )
+        self.assertFalse(kda_fused_decode.covered(*_fused_decode_coverage_inputs(6)))
 
     def test_fused_decode_skips_graph_padding_rows(self):
         num_heads, head_dim = 24, 128
