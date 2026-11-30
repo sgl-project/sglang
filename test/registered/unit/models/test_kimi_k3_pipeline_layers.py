@@ -208,6 +208,7 @@ class TestKimiK3LanguageModelOnly(CustomTestCase):
                 self.assertEqual([name for name, _ in streamed], ["model.norm.weight"])
 
     def test_get_image_feature_raises_clear_error_without_vision_tower(self):
+        """Without a vision tower, image inputs raise a flag-specific ValueError."""
         cases = (
             (
                 dict(language_only=True, language_model_only=False),
