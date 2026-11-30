@@ -138,16 +138,6 @@ enum PumpControl {
     /// them [`BootstrapState::Failed`]. Sent when no peer could supply a
     /// snapshot, or when the bootstrap deadline fires.
     AbandonBootstrap { obligations: Vec<(KvWorkerId, u64)> },
-    /// A worker was removed: drop everything the pump keeps for these ranks —
-    /// held batches, pending splice proofs, tree carriers and cursors — so a
-    /// re-added worker's fresh publisher inherits none of it.
-    ///
-    /// `done` fires once teardown has run, so nothing of these ranks survives
-    /// `remove_worker`.
-    ForgetRanks {
-        ranks: Vec<KvWorkerId>,
-        done: Option<oneshot::Sender<()>>,
-    },
     /// Result of asking the fleet whether a rank's publisher moved past the
     /// watermark of a snapshot whose splice was never proven locally.
     ///
@@ -254,6 +244,7 @@ pub struct KvEventIndex {
     engine_reported_load: Arc<EngineReportedLoadTable>,
     pump: Mutex<Option<JoinHandle<()>>>,
     pump_cancel: CancellationToken,
+    event_tx: mpsc::Sender<WorkerEvent>,
     workers: Mutex<HashMap<String, WorkerEntry>>,
     http: reqwest::Client,
     /// Set of currently-attached `(worker_url, dp_rank)` pairs. The pump
@@ -404,7 +395,10 @@ impl KvEventIndex {
         let tally = Arc::new(EventTally::new());
         let subscribers =
             Arc::new(KvEventSubscriberRegistry::new(tx.clone()).with_tally(Arc::clone(&tally)));
-        let load_subscribers = Arc::new(KvEventSubscriberRegistry::with_kind(tx, SubKind::Load));
+        let load_subscribers = Arc::new(KvEventSubscriberRegistry::with_kind(
+            tx.clone(),
+            SubKind::Load,
+        ));
         let engine_reported_load = EngineReportedLoadTable::new();
         let cursors: Arc<Mutex<HashMap<KvWorkerId, i64>>> = Arc::new(Mutex::new(HashMap::new()));
         let live_workers: Arc<Mutex<HashSet<KvWorkerId>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -436,6 +430,7 @@ impl KvEventIndex {
             engine_reported_load,
             pump: Mutex::new(Some(pump)),
             pump_cancel: pump_cancel.clone(),
+            event_tx: tx,
             workers: Mutex::new(HashMap::new()),
             http,
             live_workers,
@@ -728,23 +723,24 @@ impl KvEventIndex {
         //    further events for these ranks will be queued after this returns.
         self.subscribers.remove_worker(worker_url).await;
         self.load_subscribers.remove_worker(worker_url).await;
-        // 3. Drop the worker's engine load and each rank's bootstrap state, so
+        // 3. Drop each rank's bootstrap state, so
         //    a rank that never finished cannot hold the readiness gate open.
         //    Any event already in the mpsc buffer at this point will be
         //    filtered by the live-set check inside the pump.
-        self.engine_reported_load.forget_worker(worker_url);
         self.bootstrap.forget(&ids);
         // 4. Hand the per-rank teardown to the pump: `held`,
         //    `awaiting_splice_proof`, the tree carriers, and the cursor. Doing
         //    the tree/cursor half here would race a graft already past its
         //    gates (see the `ForgetRanks` arm).
+        //    Use the event queue so teardown follows every old subscriber event;
+        //    a control-channel acknowledgement could overtake that backlog.
         //
         //    `bootstrap.forget` above must precede this send: it is what makes
         //    an in-flight ApplySnapshot for these ranks a no-op.
         let (done_tx, done_rx) = oneshot::channel();
         let queued = self
-            .ctrl_tx
-            .send(PumpControl::ForgetRanks {
+            .event_tx
+            .send(WorkerEvent::ForgetRanks {
                 ranks: ids.clone(),
                 done: Some(done_tx),
             })
@@ -763,6 +759,8 @@ impl KvEventIndex {
                 cursors.remove(id);
             }
         }
+        // No old load event can still pass its live-worker check and write after this.
+        self.engine_reported_load.forget_worker(worker_url);
     }
 
     /// Number of worker URLs the index is currently subscribed to. The
@@ -900,20 +898,6 @@ async fn pump_loop(
                             &obligations,
                             *vetted,
                         );
-                    }
-                    Some(PumpControl::ForgetRanks { ranks, done }) => {
-                        for rank in ranks {
-                            held.remove(&rank);
-                            awaiting_splice_proof.remove(&rank);
-                            // On the single writer so it is strictly ordered with
-                            // any graft: a graft queued before this is undone here;
-                            // one queued after fails its gates.
-                            tree.clear_worker(&rank);
-                            cursors.lock().remove(&rank);
-                        }
-                        if let Some(done) = done {
-                            let _ = done.send(());
-                        }
                     }
                     Some(PumpControl::AbandonBootstrap { obligations }) => {
                         for (rank, epoch) in obligations {
@@ -1069,16 +1053,28 @@ async fn pump_loop(
         // load-bearing: `remove_worker` clears the live set BEFORE joining
         // the subscriber task, so any event still buffered when the pump
         // reaches it would otherwise re-pollute the tree.
-        let worker = ev.worker();
-        if !live_workers.lock().contains(worker) {
-            debug!(
-                worker = ?worker,
-                "kv-events pump: dropping event from detached worker",
-            );
-            continue;
+        if let Some(worker) = ev.worker() {
+            if !live_workers.lock().contains(worker) {
+                debug!(
+                    worker = ?worker,
+                    "kv-events pump: dropping event from detached worker",
+                );
+                continue;
+            }
         }
 
         match ev {
+            WorkerEvent::ForgetRanks { ranks, done } => {
+                for rank in ranks {
+                    held.remove(&rank);
+                    awaiting_splice_proof.remove(&rank);
+                    tree.clear_worker(&rank);
+                    cursors.lock().remove(&rank);
+                }
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
+            }
             WorkerEvent::Load { worker, load } => {
                 // Gauge: last value wins, no sequence/dedup. The live-worker
                 // filter above already dropped load from detached workers.
@@ -1139,8 +1135,8 @@ async fn pump_loop(
                     // a raw arrival seq, never a graft watermark: a graft moves
                     // the rank out of Pending, every path that discards one
                     // clears the cursor it seeded, and a fresh incarnation
-                    // starts with none, because its `ForgetRanks` is queued on
-                    // the control channel, which the pump drains first.
+                    // starts with none, because removal waits for `ForgetRanks`
+                    // to drain the old subscription's queued events and state.
                     let last_received = last_held.or_else(|| cursors.lock().get(&worker).copied());
                     if last_held.is_none() && seq == STREAM_ORIGIN_SEQ {
                         // Nothing to wait on a peer for: this stream starts at
