@@ -593,6 +593,14 @@ def prepare_moe_nvfp4_layer_for_marlin(
         raise ValueError(
             f"NVFP4 Marlin MoE needs hidden_size divisible by 128, got {hidden_size}."
         )
+    # w2's block scales group GEMM2's K (the intermediate size) by 16, so a
+    # shard that splits a group (MoE TP over an intermediate size not divisible
+    # by 16 * TP) has no scale layout to pad.
+    if intermediate_size % 16 != 0:
+        raise ValueError(
+            "NVFP4 Marlin MoE needs the intermediate size per partition divisible "
+            f"by 16, one block-scale group, got {intermediate_size}."
+        )
 
     device = w13.device
     layer.workspace = marlin_make_workspace(device, 4)

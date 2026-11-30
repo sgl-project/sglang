@@ -69,6 +69,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor as OSSLogitsProcessor
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.moe.utils import get_moe_runner_backend
 from sglang.srt.layers.muse_spark.muse_spark_bf16_moe import MuseSpark1xBf16Experts
 from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
 from sglang.srt.layers.muse_spark.muse_spark_layers import (
@@ -495,8 +496,12 @@ class MuseSpark1xMoE(nn.Module):
                         "Muse expert TP for non-int4 experts requires an SM10x "
                         "GPU; use EP equal to TP"
                     )
-                # TRT-LLM MoE kernels need a 128-aligned intermediate shard.
-                if config.moe_intermediate_size % (128 * parallel.moe_tp_size):
+                # TRT-LLM MoE kernels need a 128-aligned intermediate shard;
+                # NVFP4 Marlin weight prep pads the shard instead.
+                nvfp4_marlin = nvfp4_checkpoint and get_moe_runner_backend().is_marlin()
+                if not nvfp4_marlin and (
+                    config.moe_intermediate_size % (128 * parallel.moe_tp_size)
+                ):
                     raise ValueError(
                         f"Muse expert TP{parallel.moe_tp_size} needs "
                         f"moe_intermediate_size ({config.moe_intermediate_size}) "

@@ -411,6 +411,29 @@ def test_fused_marlin_moe_large_non_ep_schedule(m, has_bias):
     torch.testing.assert_close(output, output_ref.to(dtype), rtol=0.04, atol=0.06)
 
 
+def test_nvfp4_marlin_prep_refuses_a_split_scale_group():
+    """MoE TP32 over a 768-wide expert leaves 24 columns per rank, which splits
+    w2's 16-value block-scale groups, so weight prep refuses the shard before
+    padding it into a GEMM2 that has no scale layout."""
+    e, hidden, intermediate = 2, 256, 24
+    layer = torch.nn.Module()
+    layer.quant_config = SimpleNamespace(group_size=16)
+    layer.moe_runner_config = SimpleNamespace(is_gated=True)
+    layer.params_dtype = torch.bfloat16
+    for name, shape, dtype in (
+        ("w13_weight", (e, 2 * intermediate, hidden // 2), torch.uint8),
+        ("w2_weight", (e, hidden, intermediate // 2), torch.uint8),
+        ("w13_weight_scale", (e, 2 * intermediate, hidden // 16), torch.bfloat16),
+        ("w2_weight_scale", (e, hidden, intermediate // 16), torch.bfloat16),
+        ("w13_weight_scale_2", (e,), torch.bfloat16),
+        ("w2_weight_scale_2", (e,), torch.bfloat16),
+    ):
+        tensor = torch.zeros(shape, dtype=dtype)
+        setattr(layer, name, torch.nn.Parameter(tensor, requires_grad=False))
+    with pytest.raises(ValueError, match="divisible by 16"):
+        prepare_moe_nvfp4_layer_for_marlin(layer)
+
+
 @pytest.mark.skipif(
     not (is_sm80_supported() or is_sm90_supported()),
     reason="NVFP4 Marlin MoE padding test requires CUDA SM8X/SM9X",
