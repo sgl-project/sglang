@@ -157,6 +157,53 @@ def handle_platform_kv_cache_dtype_compatibility(server_args: Any) -> None:
         )
 
 
+def handle_int8_kv_cache_compatibility(server_args: Any) -> None:
+    """``--kv-cache-dtype int8`` stores the DSA MLA KV as the packed record
+    (INT8 latent | BF16 rope | per-tile scales) that arch35 stores in FP8.
+    Readers without a packed path are rejected when the pool is built, for
+    either dtype; this rejects what is specific to INT8."""
+    cfg = resolving_view(server_args)
+    if cfg.kv_cache_dtype != "int8":
+        return
+    if not get_platform().is_npu:
+        raise ValueError(
+            "--kv-cache-dtype int8 is supported on Ascend NPUs only; no other "
+            "platform has kernels that read an INT8 KV cache."
+        )
+    import torch
+
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
+    model_config = model_config_of(server_args)
+    hf_config = model_config.hf_config
+    if not is_deepseek_dsa(hf_config):
+        raise ValueError(
+            "--kv-cache-dtype int8 stores the packed DSA MLA record, which only "
+            "DSA sparse attention reads back; "
+            f"{hf_config.architectures[0]} is not a DSA model. Use "
+            "--kv-cache-dtype bf16 or auto."
+        )
+    rope_dim = model_config.qk_rope_head_dim
+    if rope_dim not in (0, 64):
+        raise ValueError(
+            "--kv-cache-dtype int8 needs a DSA model with qk_rope_head_dim "
+            f"0 or 64; this model has qk_rope_head_dim={rope_dim}. "
+            "Use --kv-cache-dtype bf16 or auto."
+        )
+    if model_config.dtype != torch.bfloat16:
+        raise ValueError(
+            "--kv-cache-dtype int8 needs a bfloat16 model dtype: the packed "
+            "record stores its RoPE in BF16 and is read with a BF16 query; got "
+            f"{model_config.dtype}. Use --dtype bfloat16, or --kv-cache-dtype "
+            "bf16 or auto."
+        )
+    if rope_dim == 0 and envs.SGLANG_NPU_USE_MLAPO.get():
+        raise ValueError(
+            "RoPE0 with --kv-cache-dtype int8 requires the regular KV writer. "
+            "Unset SGLANG_NPU_USE_MLAPO to use the compact INT8 record."
+        )
+
+
 def handle_kv4_compatibility(server_args: Any) -> None:
     """Check FP4 KV cache compatibility with the attention backend"""
 

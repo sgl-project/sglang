@@ -23,6 +23,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use sglang_mm::common::fetch::MediaPolicy;
 
 /// Python's `--grpc-response-timeout-secs` default.
 pub const DEFAULT_GRPC_RESPONSE_TIMEOUT_SECS: u64 = 300;
@@ -188,6 +189,13 @@ pub struct ServerArgs {
     /// Start accepting health checks immediately instead of waiting for the
     /// main process's startup warmup request to finish.
     pub skip_server_warmup: bool,
+    /// The image Python's startup warmup sends a VLM, as base64 PNG data
+    /// (`_execute_server_warmup`): the warmup then generates from it and a
+    /// chat prompt instead of from text. `None` warms with text.
+    pub vlm_warmup_image_base64: Option<String>,
+    /// That warmup's prompt, rendered by the launcher for a chat template
+    /// this server cannot render; `None` renders it with the served one.
+    pub vlm_warmup_prompt: Option<String>,
     /// `--gc-threshold`: the thresholds the scheduler ranks set when they
     /// freeze their garbage collectors after startup; `None` keeps Python's.
     pub gc_threshold: Option<Vec<i64>>,
@@ -229,6 +237,7 @@ pub struct ServerArgs {
     /// configured order: Python checks them in that order and reports the first
     /// one exceeded. Empty means no per-modality limit.
     pub limit_mm_data_per_request: Vec<(String, usize)>,
+    pub media_policy: MediaPolicy,
     /// Over-long inputs are truncated to fit the context instead of 400ing, and
     /// `max_new_tokens` is clamped rather than rejected (Python
     /// `TokenizerManager._validate_one_request`).
@@ -251,6 +260,9 @@ pub struct ServerArgs {
     /// and the scheduler-derived KV token capacity, reported by `/server_info`.
     pub version: String,
     pub max_total_num_tokens: u64,
+    /// The scheduler's request length limits (`get_request_length_limits`).
+    pub max_req_len: u64,
+    pub max_req_input_len: u64,
     /// Resolved deployment metadata used by out-of-process orchestrators.
     pub deployment_info: DeploymentInfo,
     /// Python's `/server_info` fields that are fixed at launch, which
@@ -315,6 +327,8 @@ impl ServerArgs {
         detokenizer_worker_num,
         skip_tokenizer_init,
         skip_server_warmup,
+        vlm_warmup_image_base64,
+        vlm_warmup_prompt,
         gc_threshold,
         custom_warmups_pending,
         health_generate_headers,
@@ -329,6 +343,7 @@ impl ServerArgs {
         lora_ids,
         enable_strict_thinking,
         limit_mm_data_per_request,
+        allowed_media_domains, allow_private_media_hosts, allow_local_media_files, media_max_file_bytes, media_url_timeout,
         allow_auto_truncate,
         enable_return_hidden_states,
         return_hidden_states_mode,
@@ -336,6 +351,8 @@ impl ServerArgs {
         tokenizer_model_max_length,
         version,
         max_total_num_tokens,
+        max_req_len,
+        max_req_input_len,
         deployment_info,
         launch_server_info,
         launch_model_info,
@@ -382,6 +399,8 @@ impl ServerArgs {
         detokenizer_worker_num: usize,
         skip_tokenizer_init: bool,
         skip_server_warmup: bool,
+        vlm_warmup_image_base64: Option<String>,
+        vlm_warmup_prompt: Option<String>,
         gc_threshold: Option<Vec<i64>>,
         custom_warmups_pending: bool,
         health_generate_headers: BTreeMap<String, String>,
@@ -396,6 +415,11 @@ impl ServerArgs {
         lora_ids: BTreeMap<String, String>,
         enable_strict_thinking: bool,
         limit_mm_data_per_request: Vec<(String, usize)>,
+        allowed_media_domains: Vec<String>,
+        allow_private_media_hosts: bool,
+        allow_local_media_files: bool,
+        media_max_file_bytes: u64,
+        media_url_timeout: Option<std::time::Duration>,
         allow_auto_truncate: bool,
         enable_return_hidden_states: bool,
         return_hidden_states_mode: Option<String>,
@@ -403,6 +427,8 @@ impl ServerArgs {
         tokenizer_model_max_length: i64,
         version: String,
         max_total_num_tokens: u64,
+        max_req_len: u64,
+        max_req_input_len: u64,
         deployment_info: DeploymentInfo,
         launch_server_info: JsonObject,
         launch_model_info: JsonObject,
@@ -447,6 +473,8 @@ impl ServerArgs {
             detokenizer_worker_num,
             skip_tokenizer_init,
             skip_server_warmup,
+            vlm_warmup_image_base64,
+            vlm_warmup_prompt,
             gc_threshold,
             custom_warmups_pending,
             health_generate_headers,
@@ -461,6 +489,13 @@ impl ServerArgs {
             lora_ids,
             enable_strict_thinking,
             limit_mm_data_per_request,
+            media_policy: MediaPolicy {
+                domains: allowed_media_domains,
+                allow_private: allow_private_media_hosts,
+                allow_local: allow_local_media_files,
+                max_file_bytes: media_max_file_bytes,
+                timeout: media_url_timeout,
+            },
             allow_auto_truncate,
             enable_return_hidden_states,
             return_hidden_states_mode,
@@ -468,6 +503,8 @@ impl ServerArgs {
             tokenizer_model_max_length,
             version,
             max_total_num_tokens,
+            max_req_len,
+            max_req_input_len,
             deployment_info,
             launch_server_info,
             launch_model_info,
@@ -489,6 +526,9 @@ impl Default for ServerArgs {
     /// complete `model_config` so the runtime boots. Real launches never use
     /// this — Python supplies every field.
     fn default() -> Self {
+        let model_config = ModelConfig::default();
+        // `get_request_length_limits` for an unbounded KV pool, no dLLM block, nothing reserved.
+        let max_req_len = model_config.context_len;
         Self {
             model_path: String::new(),
             served_model_name: String::new(),
@@ -519,6 +559,8 @@ impl Default for ServerArgs {
             detokenizer_worker_num: 1,
             skip_tokenizer_init: false,
             skip_server_warmup: false,
+            vlm_warmup_image_base64: None,
+            vlm_warmup_prompt: None,
             gc_threshold: None,
             custom_warmups_pending: false,
             health_generate_headers: BTreeMap::new(),
@@ -527,12 +569,13 @@ impl Default for ServerArgs {
             enable_request_decompression: false,
             incremental_streaming_output: false,
             disaggregation_mode: DisaggregationMode::Null,
-            model_config: ModelConfig::default(),
+            model_config,
             preferred_sampling_params: None,
             default_max_new_tokens: Some(128),
             lora_ids: BTreeMap::new(),
             enable_strict_thinking: false,
             limit_mm_data_per_request: Vec::new(),
+            media_policy: Default::default(),
             allow_auto_truncate: false,
             enable_return_hidden_states: false,
             return_hidden_states_mode: None,
@@ -540,6 +583,8 @@ impl Default for ServerArgs {
             tokenizer_model_max_length: -1,
             version: String::new(),
             max_total_num_tokens: 0,
+            max_req_len,
+            max_req_input_len: max_req_len - 1 - 5,
             deployment_info: DeploymentInfo::default(),
             launch_server_info: JsonObject::default(),
             launch_model_info: JsonObject::default(),
@@ -1099,6 +1144,102 @@ pub struct MmSpec {
     pub feature_shm: bool,
     /// The family pipeline and its resolved processor parameters.
     pub pipeline: sglang_processor::dynamo_multimodal::registry::ProcessorSpec,
+    /// SGLang's video sampling; `None` refuses video.
+    pub video: Option<sglang_processor::VideoSampling>,
+}
+
+/// Video input for an `MmSpec`, from `RustMmVideoSpec`: the token ids and HF
+/// video processor of the dynamo family, and SGLang's own sampling
+/// (`RustMmVideoSampling`). Typed keywords, as `MmSpec`.
+#[pyo3::pyclass(frozen, from_py_object, module = "sglang.srt.rust_extensions._server")]
+#[derive(Clone, Debug)]
+pub struct MmVideoSpec {
+    family: sglang_processor::dynamo_multimodal::models::qwen_vl::QwenVlVideoSpec,
+    sampling: sglang_processor::VideoSampling,
+}
+
+#[pyo3::pymethods]
+impl MmVideoSpec {
+    #[new]
+    #[pyo3(signature = (*,
+        video_token_id,
+        vision_start_token_id,
+        vision_end_token_id,
+        patch_size,
+        merge_size,
+        temporal_patch_size,
+        min_pixels,
+        max_pixels,
+        image_mean,
+        image_std,
+        config,
+        fps,
+        min_frames,
+        max_frames,
+        frame_factor,
+        factor,
+        sampling_min_pixels,
+        sampling_max_pixels,
+        sampling_total_pixels,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn py_new(
+        video_token_id: i32,
+        vision_start_token_id: i32,
+        vision_end_token_id: i32,
+        patch_size: usize,
+        merge_size: usize,
+        temporal_patch_size: usize,
+        min_pixels: usize,
+        max_pixels: usize,
+        image_mean: [f32; 3],
+        image_std: [f32; 3],
+        config: std::collections::HashMap<String, f64>,
+        fps: f64,
+        min_frames: f64,
+        max_frames: f64,
+        frame_factor: f64,
+        factor: f64,
+        sampling_min_pixels: f64,
+        sampling_max_pixels: f64,
+        sampling_total_pixels: f64,
+    ) -> pyo3::PyResult<Self> {
+        use sglang_processor::dynamo_multimodal::models::qwen_vl::{Qwen3VlVideo, QwenVlVideoSpec};
+        let invalid = |e: String| pyo3::exceptions::PyValueError::new_err(e);
+        let processor = Qwen3VlVideo::new(
+            patch_size,
+            merge_size,
+            temporal_patch_size,
+            min_pixels,
+            max_pixels,
+        )
+        .map_err(|e| invalid(e.to_string()))?;
+        let config = serde_json::to_value(&config)
+            .and_then(serde_json::from_value)
+            .map_err(|e| invalid(format!("video config: {e}")))?;
+        Ok(Self {
+            family: QwenVlVideoSpec {
+                video_token_id,
+                vision_start_token_id,
+                vision_end_token_id,
+                processor,
+                pre_resized: false,
+                image_mean,
+                image_std,
+            },
+            sampling: sglang_processor::VideoSampling {
+                config,
+                fps,
+                min_frames,
+                max_frames,
+                frame_factor,
+                factor,
+                min_pixels: sampling_min_pixels,
+                max_pixels: sampling_max_pixels,
+                total_pixels: sampling_total_pixels,
+            },
+        })
+    }
 }
 
 #[pyo3::pymethods]
@@ -1119,6 +1260,7 @@ impl MmSpec {
         image_mean,
         image_std,
         resample,
+        video,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -1133,6 +1275,7 @@ impl MmSpec {
         image_mean: [f32; 3],
         image_std: [f32; 3],
         resample: MmResample,
+        video: Option<MmVideoSpec>,
     ) -> Self {
         use sglang_processor::dynamo_multimodal::models::qwen_vl::QwenVlSpec;
         use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
@@ -1147,11 +1290,13 @@ impl MmSpec {
                 image_mean,
                 image_std,
                 resample: resample.into(),
+                video: video.as_ref().map(|v| v.family.clone()),
             }),
         };
         Self {
             feature_shm,
             pipeline,
+            video: video.map(|v| v.sampling),
         }
     }
 }
