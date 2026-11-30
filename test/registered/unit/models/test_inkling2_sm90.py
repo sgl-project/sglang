@@ -7,9 +7,7 @@ import types
 import pytest
 import torch
 
-from sglang.kernels.ops.attention.inkling2_decode_attention_sm90 import (
-    decode_partials,
-)
+from sglang.kernels.ops.attention import inkling2_decode_attention_sm90 as sm90_attn
 from sglang.kernels.ops.kvcache.mxfp8_quant_store_kv import quant_store_kv_mxfp8
 from sglang.srt.models.inkling2_mtp import Inkling2ForConditionalGenerationMTP
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -87,10 +85,13 @@ def _dequant_mxfp8(data, scale):
 
 
 @pytest.mark.parametrize("qlen", [1, 8])
-def test_decode_partials_reads_mxfp8_cache_as_its_bf16_dequant(qlen):
+def test_decode_partials_reads_mxfp8_cache_as_its_bf16_dequant(qlen, monkeypatch):
     """The MXFP8 cache reads the same values as the BF16 cache it dequantizes to."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("needs SM90")
+    # A BF16 verify of 16 to 64 rows splits its keys into unmasked interior tiles,
+    # so its partials differ from the MXFP8 cache's; keep both on the masked tiles.
+    monkeypatch.setattr(sm90_attn, "_verify_path", lambda *_: (0, False))
     torch.manual_seed(0)
     seq_lens = torch.tensor([2900, 1537, 130], dtype=torch.int32, device="cuda")
     seq_pages = [-(-n // PAGE) for n in seq_lens.tolist()]
@@ -123,7 +124,7 @@ def test_decode_partials_reads_mxfp8_cache_as_its_bf16_dequant(qlen):
     )
     q = torch.randn(len(seq_pages) * qlen, HEADS_K * GROUP, HEAD_DIM, device="cuda")
     attend = functools.partial(
-        decode_partials,
+        sm90_attn.decode_partials,
         q=q.bfloat16(),
         page_table=page_table,
         seqused_k=seq_lens,
