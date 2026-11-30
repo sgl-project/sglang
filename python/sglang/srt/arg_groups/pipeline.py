@@ -25,6 +25,9 @@ def run_resolution_pipeline(server_args: Any) -> None:
     Keep model-independent validation before the dummy-model return. Call steps
     through ``run_hook`` so plugins can replace them without changing their order.
     """
+    from sglang.srt.arg_groups.validation_hook import validate_page_size
+
+    run_hook(validate_page_size, server_args)
 
     from sglang.srt.kernel_plugins.nvidia.kimi_k31_gb_runtime_optimization import (
         apply_k31_gb_runtime_optimization,

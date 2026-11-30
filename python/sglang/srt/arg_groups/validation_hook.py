@@ -1105,3 +1105,16 @@ def check_two_batch_overlap(server_args: Any):
             "(moe_a2a_backend='none'), attention DP (--attn-dp-size) is required "
             "(DeepSeek-V4 non-EP DP TBO path)."
         )
+
+
+
+
+
+def validate_page_size(server_args: Any) -> None:
+
+    cfg = resolving_view(server_args)
+
+    if cfg.page_size is not None and cfg.page_size <= 0:
+
+        raise ValueError(f"page_size must be a positive integer, got {cfg.page_size}.")
+
