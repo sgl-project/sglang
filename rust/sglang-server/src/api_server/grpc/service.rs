@@ -57,6 +57,9 @@ pub(crate) struct GrpcService {
     core: CoreHandle,
     config: AdapterConfig,
     hicache_manager: Arc<HiCacheManager>,
+    // The native listener has its own credential. HTTP keys and --grpc-port
+    // cannot be configured together.
+    request_status_key: Option<String>,
     /// The launch args the data-plane adapters (Ollama, Anthropic) read.
     server_args: Arc<ServerArgs>,
     /// The served chat template, for the chat-shaped data planes.
@@ -82,6 +85,9 @@ impl GrpcService {
                 generation_policy: server_args.as_ref().into(),
             },
             hicache_manager,
+            request_status_key: std::env::var("SGLANG_GRPC_ADMIN_API_KEY")
+                .ok()
+                .filter(|value| !value.is_empty()),
             chat_formatter: load_chat_support(&server_args),
             server_args,
         }
@@ -101,6 +107,7 @@ impl GrpcService {
         };
         Self {
             hicache_manager: Arc::new(HiCacheManager::new(core.clone(), &args)),
+            request_status_key: Some("sk-status".into()),
             core,
             config: AdapterConfig {
                 preferred_sampling_params,
@@ -111,7 +118,6 @@ impl GrpcService {
                 generation_policy: GenerationPolicy::default(),
             },
             server_args: Arc::new(ServerArgs {
-                api_keys: args.api_keys,
                 model_config: crate::message::config::ModelConfig {
                     context_len: 4096,
                     vocab_size: 32_000,
@@ -318,11 +324,9 @@ impl SglangService for GrpcService {
         use crate::api_server::http::auth::bearer_matches;
 
         let key = self
-            .server_args
-            .api_keys
-            .admin_api_key
+            .request_status_key
             .as_deref()
-            .ok_or_else(|| Status::failed_precondition("an admin API key is required"))?;
+            .ok_or_else(|| Status::failed_precondition("SGLANG_GRPC_ADMIN_API_KEY is required"))?;
         let authorization = request
             .metadata()
             .get("authorization")
@@ -1594,13 +1598,13 @@ mod tests {
         let mut request = Request::new(body);
         request
             .metadata_mut()
-            .insert("authorization", "Bearer sk-admin".parse().unwrap());
+            .insert("authorization", "Bearer sk-status".parse().unwrap());
         request
     }
 
     #[tokio::test]
     async fn request_status_replays_completion_between_polls_and_rejects_old_instance() {
-        let harness = Harness::new(2, false, Duration::from_secs(1));
+        let mut harness = Harness::new(2, false, Duration::from_secs(1));
         let body = api::GetRequestStatusRequest {
             rids: vec!["tracked".into()],
             ..Default::default()
@@ -1614,6 +1618,30 @@ mod tests {
                 .code(),
             tonic::Code::Unauthenticated,
         );
+        let mut wrong_key = Request::new(body.clone());
+        wrong_key
+            .metadata_mut()
+            .insert("authorization", "Bearer sk-admin".parse().unwrap());
+        assert_eq!(
+            harness
+                .service
+                .get_request_status(wrong_key)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated,
+        );
+        let key = harness.service.request_status_key.take();
+        assert_eq!(
+            harness
+                .service
+                .get_request_status(status_request(body.clone()))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition,
+        );
+        harness.service.request_status_key = key;
         let start = harness
             .service
             .get_request_status(status_request(body.clone()))

@@ -186,6 +186,7 @@ pub mod sglang_service_client {
         }
         /// Listener-local native generation status. Requires the admin API key.
         /// A terminal event describes only the frontend call outcome.
+        /// Requires the bearer key set by SGLANG_GRPC_ADMIN_API_KEY.
         pub async fn get_request_status(
             &mut self,
             request: impl tonic::IntoRequest<super::GetRequestStatusRequest>,
@@ -1586,6 +1587,7 @@ pub mod sglang_service_server {
         ) -> std::result::Result<tonic::Response<super::GetLoadResponse>, tonic::Status>;
         /// Listener-local native generation status. Requires the admin API key.
         /// A terminal event describes only the frontend call outcome.
+        /// Requires the bearer key set by SGLANG_GRPC_ADMIN_API_KEY.
         async fn get_request_status(
             &self,
             request: tonic::Request<super::GetRequestStatusRequest>,

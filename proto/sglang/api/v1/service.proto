@@ -42,6 +42,7 @@ service SglangService {
 
   // Listener-local native generation status. Requires the admin API key.
   // A terminal event describes only the frontend call outcome.
+  // Requires the bearer key set by SGLANG_GRPC_ADMIN_API_KEY.
   rpc GetRequestStatus(GetRequestStatusRequest) returns (GetRequestStatusResponse);
 
   // `/hicache/storage-backend`: configuration snapshot and runtime attach/detach.
