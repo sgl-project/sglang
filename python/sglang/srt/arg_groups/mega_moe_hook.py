@@ -8,6 +8,7 @@ if TYPE_CHECKING:
 
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
@@ -54,7 +55,7 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
 MEGA_MOE_NO_FALLBACK_ARCHS = frozenset(
     {
         "DeepseekV4ForCausalLM",
-        "Ernie5_5_MoeForCausalLM",
+        ERNIE5_5_MOE_ARCH,
         "KimiK31ForConditionalGeneration",
         "InternS2PreviewForConditionalGeneration",
         "MellumForCausalLM",
@@ -95,14 +96,20 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         validate_mega_moe_token_budget(server_args, model_arch)
 
 
+def _requests_per_rank(cfg) -> int:
+    """--max-running-requests per attention-DP rank, rounded up to a multiple of
+    the rank's attention TP size."""
+    return ceil_align(
+        cfg.max_running_requests // cfg.attn_dp_size,
+        cfg.tp_size // cfg.attn_dp_size,
+    )
+
+
 def mega_moe_decode_tokens_per_rank(cfg) -> int:
     cg_config = cfg.cuda_graph_config
     decode_max_bs = (cg_config.decode.max_bs if cg_config is not None else 0) or 0
     if cfg.max_running_requests is not None:
-        per_rank_requests = ceil_align(
-            cfg.max_running_requests // cfg.attn_dp_size,
-            cfg.tp_size // cfg.attn_dp_size,
-        )
+        per_rank_requests = _requests_per_rank(cfg)
         decode_max_bs = min(decode_max_bs, per_rank_requests)
     num_tokens_per_req = (
         (cfg.speculative_num_draft_tokens or 1) if cfg.speculative_algorithm else 1
@@ -211,10 +218,7 @@ def _eagle_draft_extend_graph_rows(cfg) -> int:
         mul_base *= cfg.attn_cp_size
     largest_bs = max((bs for bs in decode.bs if bs % mul_base == 0), default=0)
     if cfg.max_running_requests is not None:
-        max_requests = ceil_align(
-            cfg.max_running_requests // cfg.attn_dp_size,
-            cfg.tp_size // cfg.attn_dp_size,
-        )
+        max_requests = _requests_per_rank(cfg)
         if max(decode.bs) > max_requests:
             # The runner captures the request cap in place of the larger buckets.
             largest_bs = max_requests
@@ -249,32 +253,34 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     )
     if cfg.disaggregation_mode != "prefill":
+        if model_label == ERNIE5_5_MOE_ARCH and cfg.max_running_requests is None:
+            # The request cap sized later from memory could exceed the buffer.
+            raise ValueError(
+                f"{model_label} with MegaMoE needs --max-running-requests to bound "
+                "eager decode and verify batches"
+            )
         decode_tokens = mega_moe_decode_tokens_per_rank(cfg)
         if (
-            model_label
-            in ("KimiK31ForConditionalGeneration", "Ernie5_5_MoeForCausalLM")
+            model_label in ("KimiK31ForConditionalGeneration", ERNIE5_5_MOE_ARCH)
             and cfg.max_running_requests is not None
         ):
             # Kimi and ERNIE run every batch through MegaMoE: an eager decode or
             # verify past the largest graph bucket has no fallback either.
-            eager_requests = ceil_align(
-                cfg.max_running_requests // cfg.attn_dp_size,
-                cfg.tp_size // cfg.attn_dp_size,
-            )
+            eager_requests = _requests_per_rank(cfg)
             tokens_per_request = (
                 (cfg.speculative_num_draft_tokens or 1)
                 if cfg.speculative_algorithm
                 else 1
             )
             decode_tokens = max(decode_tokens, eager_requests * tokens_per_request)
-        if model_label == "Ernie5_5_MoeForCausalLM":
+        if model_label == ERNIE5_5_MOE_ARCH:
             decode_tokens = _ernie_moe_decode_rows_per_rank(cfg, decode_tokens)
         if max_tokens_per_rank < decode_tokens:
             raise ValueError(
                 f"{model_label} with MegaMoE requires "
                 "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK to cover the "
                 "largest decode / verify forward on one rank. Current values: "
-                f"largest decode graph bucket x tokens per request = {decode_tokens}, "
+                f"largest decode / verify rows on one rank = {decode_tokens}, "
                 f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK="
                 f"{max_tokens_per_rank}. Raise the env var to at least "
                 f"{decode_tokens} or lower --cuda-graph-max-bs / "

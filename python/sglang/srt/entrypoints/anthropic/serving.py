@@ -890,7 +890,7 @@ class AnthropicServing:
 
                 # Custom tools always have a validated input_schema
                 # (enforced at Pydantic parse time). Pass no description when the
-                # client sent none, as the OpenAI path does, instead of "".
+                # client sent none, as the OpenAI path does.
                 function = {"name": tool.name}
                 if tool.description is not None:
                     function["description"] = tool.description

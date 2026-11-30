@@ -76,6 +76,8 @@ class Ernie55ChatEncodingAdapter:
     history_tool_call_arguments = "strict"
     uncounted_prompt_tokens = 0
     wire = OPENAI_CHAT_WIRE
+    output = None  # the standard ernie55 text parsers handle reasoning and tools
+    native_encoder = None
 
     def __init__(self, *, tokenizer: Any, chat_hooks: ChatOutputHooks):
         self._tokenizer = tokenizer
@@ -102,11 +104,6 @@ class Ernie55ChatEncodingAdapter:
             return_dict=False,
         )
 
-    @property
-    def output(self) -> None:
-        # Reasoning/tool output is parsed by the standard ernie55 text parsers.
-        return None
-
     def _supported_template_kwargs(
         self, template_kwargs: dict[str, Any]
     ) -> dict[str, Any]:
@@ -116,7 +113,7 @@ class Ernie55ChatEncodingAdapter:
         silently ignores names it never reads (e.g. a frontend's DeepSeek-style
         ``thinking``), but ErnieChatTokenizer's renderer raises on an unknown
         keyword. Keep Jinja's leniency at the serving layer; the tokenizer stays
-        strict. The thinking intent is applied separately via ``enable_thinking``.
+        strict.
         """
         out = dict(template_kwargs)
         accepted = self._accepted_render_kwargs
@@ -166,20 +163,16 @@ class Ernie55ChatEncodingAdapter:
         thinking: bool,
         image_data: list,
     ) -> list[int]:
-        """Render with the checkpoint's own Python template. ``thinking`` and
-        ``image_data`` are unused: thinking is left to the enable_thinking toggle
-        (see below), and multimodal is out of scope for this adapter."""
+        """Render with the checkpoint's own Python template. ``thinking`` is
+        unused: thinking follows the template's enable_thinking default, as the
+        ernie55 reasoning parser does. ``image_data`` is unused: multimodal is out
+        of scope for this adapter."""
         # The handler already merged the server's default template kwargs in.
         kwargs: dict[str, Any] = dict(request.chat_template_kwargs or {})
         if request.reasoning_effort is not None:
             # The request's effort outranks a default effort merged into the kwargs.
             kwargs["reasoning_effort"] = request.reasoning_effort
-        # Keep only keys the strict Python renderer accepts (the adapter sets
-        # tokenize/return_dict/add_generation_prompt/tools itself); this drops a
-        # frontend's DeepSeek-style ``thinking`` the renderer would reject.
         kwargs = self._supported_template_kwargs(kwargs)
-        # Thinking follows the template's enable_thinking default, as the ernie55
-        # reasoning parser does; the handler's `thinking` is not injected.
         if self.renders_response_format and request.response_format is not None:
             kwargs["response_format"] = request.response_format.model_dump(
                 exclude_unset=True, by_alias=True
