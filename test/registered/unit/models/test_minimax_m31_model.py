@@ -1,4 +1,4 @@
-"""M3.1 config resolution, DSpark draft wiring and the deferred MoE handoff."""
+"""M3.1 config resolution, DSpark draft wiring, the deferred MoE handoff and the DP vision encoder."""
 
 import copy
 import os
@@ -30,7 +30,9 @@ from sglang.srt.models.minimax_m3 import (
     get_spec_layer_idx_from_weight_name,
 )
 from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
-from sglang.srt.runtime_context import override_platform
+from sglang.srt.models.minimax_vl_common import MiniMaxVLVisionModel
+from sglang.srt.multimodal.mm_utils import run_dp_sharded_mrope_vision_model
+from sglang.srt.runtime_context import get_parallel, override_platform
 from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -601,7 +603,7 @@ class TestMiniMaxM31Forward(CustomTestCase):
 
 class TestMiniMaxM31Nvfp4Backend(CustomTestCase):
     def test_backend_uses_resolved_verify_window(self):
-        from sglang.srt.layers.attention import minimax_sparse_nvfp4_backend as backend
+        from sglang.srt.layers.attention.minimax_sparse import msa_v1_backend as backend
         from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
         from sglang.srt.runtime_context import get_context
 
@@ -621,7 +623,9 @@ class TestMiniMaxM31Nvfp4Backend(CustomTestCase):
         )
         runner = SimpleNamespace(
             token_to_kv_pool=pool,
-            req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros(1, 128)),
+            req_to_token_pool=SimpleNamespace(
+                row_width=128, req_to_token=torch.zeros(1, 128)
+            ),
             model_config=SimpleNamespace(
                 context_len=128, hf_config=config, hf_text_config=config
             ),
@@ -633,11 +637,11 @@ class TestMiniMaxM31Nvfp4Backend(CustomTestCase):
                 backend, "msa_v1_qmul4_decode_capability", return_value=(True, None)
             ),
         ):
-            attention = backend.MiniMaxSparseNvfp4AttnBackend(runner)
+            attention = backend.MiniMaxMSAV1AttnBackend(runner)
         self.assertEqual(attention.speculative_num_draft_tokens, 8)
 
     def test_verify_replans_after_prefix_growth_without_mutating_input_lengths(self):
-        from sglang.srt.layers.attention import minimax_sparse_nvfp4_backend as backend
+        from sglang.srt.layers.attention.minimax_sparse import msa_v1_backend as backend
         from sglang.srt.model_executor.forward_mode import ForwardMode
 
         class Plan:
@@ -707,6 +711,85 @@ class TestMiniMaxM31Nvfp4Backend(CustomTestCase):
             )
         # One refresh per prepare, on the cached plan.
         self.assertEqual((first.refreshes, decode.refreshes), (2, 1))
+
+    def test_decode_plan_pages_stay_within_indexer_limit_at_1m_context(self):
+        """A 1M context with speculative headroom must not size the plan past
+        the 8192 pages the MSA-v1 indexers address (server startup failed)."""
+        from sglang.srt.layers.attention.minimax_sparse import msa_v1_backend as backend
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        class Plan:
+            def __init__(self, **kwargs):
+                self.max_pages = kwargs["max_pages"]
+                self.fp8_attention = None
+                self.page_table = self.final_seq_lens = None
+
+            def refresh(self, **kwargs):
+                pass
+
+        obj = object.__new__(backend.MiniMaxSparseNvfp4AttnBackend)
+        obj.speculative_num_draft_tokens = 8
+        obj.page_size = obj.idx_head_dim = 128
+        obj.req_to_token = None
+        obj._msa_v1_attention_workspace = None
+        obj._msa_v1_qmul4_available = True
+        obj._msa_v1_num_q_heads, obj._msa_v1_num_kv_heads = 32, 2
+        obj._msa_v1_num_index_heads = 2
+        obj._msa_v1_index_fp8_scratch = None
+        obj._msa_v1_cuda_graph_plans = {}
+        obj._msa_v1_cuda_graph_attention_plans = {}
+        obj.forward_metadata = SimpleNamespace()
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            seq_lens=torch.tensor([1]),
+            req_pool_indices=torch.tensor([0]),
+        )
+        with (
+            patch.object(backend, "MSAV1DecodeIndexerPlan", Plan),
+            patch.object(backend, "MSAV1DecodeAttentionPlan", Plan),
+        ):
+            plan = obj._prepare_msa_v1_decode_plan(
+                fb, use_cuda_graph=True, max_seq_len=(1 << 20) + 256
+            )
+        self.assertEqual(plan.max_pages, 8192)
+
+
+class _TilingGather:
+    def __init__(self, world_size):
+        self.world_size = world_size
+        self.input = None
+
+    def all_gather(self, input_, dim):
+        self.input = input_
+        return torch.cat([input_] * self.world_size, dim=dim)
+
+
+class TestMiniMaxVLDataParallelEncoder(CustomTestCase):
+    def test_rank_without_an_image_builds_its_empty_embedding_on_the_tower_device(self):
+        """A DP-encoder rank assigned no image still builds an empty embedding for
+        the all-gather on `vision_model.device`, so the tower must define one."""
+        tower = MiniMaxVLVisionModel.__new__(MiniMaxVLVisionModel)
+        nn.Module.__init__(tower)
+        tower.vision_model = nn.Module()
+        tower.vision_model.embeddings = nn.Module()
+        tower.vision_model.embeddings.patch_embedding = nn.Linear(1, 1, device="meta")
+        tower.spatial_merge_size = 2
+        tower.out_hidden_size = 4
+        gather = _TilingGather(world_size=4)
+
+        # Two images go to ranks 0 and 1 of 4, so rank 2 holds none.
+        with get_parallel().override(
+            attn_tp_size=4, attn_tp_rank=2, attn_tp_group=gather
+        ):
+            run_dp_sharded_mrope_vision_model(
+                tower,
+                torch.zeros(8, 3),
+                [[1, 2, 2], [1, 2, 2]],
+                rope_type="rope_3d",
+            )
+
+        self.assertEqual(gather.input.shape, (1, 4))
+        self.assertEqual(gather.input.device, torch.device("meta"))
 
 
 if __name__ == "__main__":

@@ -24,11 +24,18 @@ from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.lora.lora_manager import LoRAManager  # noqa: E402
 from sglang.srt.managers.io_struct import AbortReq  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo  # noqa: E402
+from sglang.srt.managers.schedule_batch import (  # noqa: E402
+    Req,
+    ReqKvInfo,
+    ScheduleBatch,
+)
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
+from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
+    KeyedReqList,
     ListKind,
+    move,
 )
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache  # noqa: E402
@@ -41,6 +48,8 @@ from sglang.test.scheduler_test_utils import (
     FakeReq,
     decode_queue,
     empty_request_lists,
+    idle_sampling_params_pool,
+    leaving_retirer,
     release_only_retirer,
 )
 from sglang.test.separate_buffer_allocator_double import (
@@ -81,11 +90,12 @@ class TestDisaggregationPriorityQueueing(unittest.TestCase):
         scheduler.output_streamer = MagicMock()
         scheduler.beam_coordinator = MagicMock()
         scheduler.hisparse_coordinator = None
+        scheduler.sampling_params_pool = idle_sampling_params_pool()
         scheduler.init_request_retirer()
         return scheduler
 
     def _new_req(self, priority=None):
-        req = MagicMock()
+        req = MagicMock(owner_list=None)
         req.exit_via = req.send_via = None
         req.kv.holds_kv = req.kv.holds_mamba = False
         req.kv.retraction_backup = None
@@ -163,6 +173,7 @@ class TestDisaggregationPriorityQueueing(unittest.TestCase):
                 scheduler.abort_on_priority_when_disabled = True
                 scheduler.enable_hicache_storage = True
                 scheduler.tree_cache = MagicMock(spec=["finish"])
+                scheduler.sampling_params_pool = idle_sampling_params_pool()
                 scheduler.init_request_retirer()
                 req = self._new_req(priority=10)
 
@@ -188,10 +199,11 @@ class TestDisaggregationPriorityQueueing(unittest.TestCase):
                 scheduler.max_queued_requests = 1
                 scheduler.enable_hicache_storage = True
                 scheduler.tree_cache = MagicMock(spec=["finish"])
+                scheduler.sampling_params_pool = idle_sampling_params_pool()
                 scheduler.init_request_retirer()
                 queued = self._new_req(priority=1)
                 queued.rid = "queued"
-                scheduler.waiting_queue.join([queued])
+                move([queued], scheduler.waiting_queue)
                 incoming = self._new_req(priority=priority)
 
                 with patch(
@@ -241,6 +253,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
     def _new_unpublished_swa_state(self):
         cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
         cache.is_mamba_enabled = False
+        cache.request_mamba_only = False
         cache.tree_core = SimpleNamespace(is_eagle=False)
         cache.req_to_token_pool = SimpleNamespace(
             req_to_token=torch.arange(16, dtype=torch.int64).reshape(2, 8)
@@ -262,6 +275,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
             cache_salt=None,
             kv_rotation_base=None,
             last_node=object(),
+            swa_branching_seqlen=None,
         )
         return cache, component, req
 
@@ -271,6 +285,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         queue = queue_cls.__new__(queue_cls)
         queue.scheduler_stage_metrics = None
         queue.pp_size = 1
+        queue.room_waiters = IndexedReqList(ListKind.PD_ROOM_WAITERS)
         cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
         cache.cache_controller = SimpleNamespace(write_policy=write_policy)
         queue.scheduler = SimpleNamespace(
@@ -290,7 +305,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
             time_stats=MagicMock(),
         )
         queue.queue = IndexedReqList(ListKind.PD_BOOTSTRAP)
-        queue.queue.join([req])
+        move([req], queue.queue)
 
         with (
             patch(
@@ -302,7 +317,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
                 return_value=SimpleNamespace(optimistic_prefill_attempts=2),
             ),
         ):
-            result = queue.pop_bootstrapped()
+            result = queue.move_bootstrapped(IndexedReqList(ListKind.WAITING))
 
         return queue, req, result
 
@@ -461,17 +476,22 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         )
         scheduler.checkpoint_disagg_prefill.assert_called_once_with(req)
 
-    def test_scheduler_waiting_abort_releases_once_without_insert(self):
-        scheduler = Scheduler.__new__(Scheduler)
-        empty_request_lists(scheduler)
-        scheduler.mm_receiver = None
-        req = MagicMock(rid="req", metadata_buffer_index=3, pending_bootstrap=True)
+    @staticmethod
+    def _abortable_req(rid, **kwargs):
+        """A queued request mock that the retirer can abort and release."""
+        req = MagicMock(rid=rid, owner_list=None, **kwargs)
         req.exit_via = req.send_via = None
         req.finished_reason = None
         req.finish_outside_step.side_effect = lambda reason: setattr(
             req, "finished_reason", reason
         )
-        scheduler.waiting_queue.join([req])
+        return req
+
+    def _prefill_abort_scheduler(self, *, waiting_queue, room_waiters):
+        scheduler = Scheduler.__new__(Scheduler)
+        empty_request_lists(scheduler)
+        scheduler.mm_receiver = None
+        move(waiting_queue, scheduler.waiting_queue)
         scheduler.beam_coordinator = MagicMock()
         scheduler.enable_hicache_storage = False
         scheduler.ipc_channels = MagicMock()
@@ -480,11 +500,25 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         scheduler.disaggregation_mode = DisaggregationMode.PREFILL
         scheduler.disagg_prefill_pending_chunk_rids = {"req"}
         scheduler.req_to_metadata_buffer_idx_allocator = MagicMock()
+        queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
+        queue.scheduler = scheduler
+        queue.queue = IndexedReqList(ListKind.PD_BOOTSTRAP, abort=queue._abort)
+        queue.room_waiters = IndexedReqList(
+            ListKind.PD_ROOM_WAITERS,
+            abort=queue._abort_room_waiters,
+            req_of=lambda waiter: waiter[0],
+        )
+        move(room_waiters, queue.room_waiters)
+        scheduler.disagg_prefill_bootstrap_queue = queue
+        scheduler.send_abort_output = MagicMock()
         scheduler.collect_inflight_reqs = MagicMock(return_value=set())
         scheduler.tree_cache = MagicMock()
         scheduler.hisparse_coordinator = None
+        scheduler.sampling_params_pool = idle_sampling_params_pool()
         scheduler.init_request_retirer()
+        return scheduler
 
+    def _abort(self, scheduler, rid):
         with (
             patch("sglang.srt.managers.utils.get_serving") as get_serving,
             patch(
@@ -492,12 +526,63 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
             ) as release,
         ):
             get_serving.return_value.weight_version = None
-            scheduler.abort_request(AbortReq(rid="req"))
+            scheduler.abort_request(AbortReq(rid=rid))
+        return release
 
+    def test_scheduler_waiting_abort_releases_once_without_insert(self):
+        req = self._abortable_req(
+            "req", metadata_buffer_index=3, pending_bootstrap=True
+        )
+        scheduler = self._prefill_abort_scheduler(waiting_queue=[req], room_waiters=[])
+        release = self._abort(scheduler, "req")
         req.disagg_kv_sender.abort.assert_called_once()
         self.assertFalse(req.pending_bootstrap)
         scheduler.tree_cache.finish.assert_called_once()
         release.assert_called_once_with(req, scheduler.tree_cache, checkpoint=False)
+
+    def test_scheduler_abort_retires_room_waiting_recompute(self):
+        """A recompute waiting for its room's release sits in no scanned queue.
+        An AbortReq that reaches only prefill must still retire it; otherwise it
+        is prefilled after the release and parks until the bootstrap timeout."""
+        waiter = self._abortable_req("req-retract1", session=None)
+        other = self._abortable_req("other-retract1")
+        scheduler = self._prefill_abort_scheduler(
+            waiting_queue=[], room_waiters=[(waiter, 8), (other, 8)]
+        )
+        self._abort(scheduler, "req")
+        self.assertEqual(
+            list(scheduler.disagg_prefill_bootstrap_queue.room_waiters.items()),
+            [(other, 8)],
+        )
+        scheduler.tree_cache.finish.assert_called_once_with(
+            waiter.cache_request_handle, CacheRequestOutcome.ABORT
+        )
+        scheduler.send_abort_output.assert_called_once()
+        self.assertIs(scheduler.send_abort_output.call_args.args[1], waiter)
+
+    def test_room_waiting_recompute_keeps_prefill_busy(self):
+        """A recompute waiting for its room's release holds no KV but is live
+        work: a cache flush or weight update that waits for idleness waits for
+        it, while health checks do not count it."""
+        scheduler = self._prefill_abort_scheduler(
+            waiting_queue=[],
+            room_waiters=[(self._abortable_req("req-retract1"), 8)],
+        )
+        scheduler.running_batch = ScheduleBatch(reqs=[])
+        scheduler.last_batch = None
+        scheduler.enable_overlap = False
+        scheduler._pp_microbatches_drained = MagicMock(return_value=True)
+        scheduler.pause_state = PauseState()
+        scheduler.request_receiver = MagicMock()
+        scheduler.request_receiver.has_pending.return_value = False
+        scheduler.enable_hierarchical_cache = False
+        scheduler.enable_lmcache = False
+        scheduler.enable_unified_cache_external_linker = False
+
+        self.assertTrue(scheduler.is_fully_idle(for_health_check=True))
+        self.assertFalse(scheduler.is_fully_idle())
+        self._abort(scheduler, "req-retract1")
+        self.assertTrue(scheduler.is_fully_idle())
 
 
 class TestDecodePreallocQueuePriority(CustomTestCase):
@@ -532,10 +617,10 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
         queue.pp_size = 1
         queue.queue = decode_queue(ListKind.PD_PREALLOC, decode_reqs)
-        queue.pending_reqs = []
         queue.retracted_queue = []
         queue.num_reserved_decode_tokens = 0
-        # `pop_preallocated` credits this counter; `__new__` skips the __init__
+        queue.draft_kv_ring = None
+        # `move_preallocated` credits this counter; `__new__` skips the __init__
         # that seeds it.
         queue._num_published_destinations = 0
         queue._resolve_pending_reqs = MagicMock()
@@ -553,7 +638,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         queue.req_to_token_pool.available_size.return_value = 100
         # Non-hybrid pools have no mamba allocator; MagicMock would otherwise
         # auto-create one and break the `available_size() <= 0` comparison in
-        # pop_preallocated.
+        # move_preallocated.
         queue.req_to_token_pool.mamba_allocator = None
         queue.req_to_token_pool.holds_state_slots = False
         queue.req_to_token_pool.req_to_token = torch.arange(
@@ -583,7 +668,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         )
         queue.tree_cache = MagicMock()
 
-        scheduler = MagicMock()
+        scheduler = MagicMock(request_retirer=leaving_retirer())
         scheduler.enable_priority_scheduling = True
         scheduler.schedule_low_priority_values_first = low_priority_values_first
         scheduler.running_batch.reqs = []
@@ -634,7 +719,9 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
                 queue._uses_swa_reservation = MagicMock(return_value=False)
                 queue._send_kv_metadata = MagicMock()
 
-                preallocated, failed = queue.pop_preallocated()
+                preallocated, failed = queue.move_preallocated(
+                    queue.transfer_queue.queue
+                )
 
                 self.assertEqual(failed, [])
                 self.assertEqual(preallocated, reqs[:admitted])
@@ -678,8 +765,10 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         manager.num_pinned_loras = 0
         scheduler.tp_worker.model_runner.lora_manager = manager
 
-        preallocated, failed = queue.pop_preallocated(
-            pp_good_rids=[entry.req.rid for entry in reqs], pp_bad_rids=[]
+        preallocated, failed = queue.move_preallocated(
+            queue.transfer_queue.queue,
+            pp_good_rids=[entry.req.rid for entry in reqs],
+            pp_bad_rids=[],
         )
 
         self.assertEqual(preallocated, [reqs[0], reqs[2]])
@@ -699,7 +788,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         queue = self._new_queue(reqs)
 
         with patch("sglang.srt.disaggregation.decode.CLIP_MAX_NEW_TOKEN", 4096):
-            preallocated, failed = queue.pop_preallocated()
+            preallocated, failed = queue.move_preallocated(queue.transfer_queue.queue)
 
         self.assertEqual(
             [decode_req.req.rid for decode_req in preallocated],
@@ -720,7 +809,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         queue = self._new_queue(reqs, low_priority_values_first=True)
 
         with patch("sglang.srt.disaggregation.decode.CLIP_MAX_NEW_TOKEN", 4096):
-            preallocated, failed = queue.pop_preallocated()
+            preallocated, failed = queue.move_preallocated(queue.transfer_queue.queue)
 
         self.assertEqual(
             [decode_req.req.rid for decode_req in preallocated],
@@ -738,7 +827,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         queue = self._new_queue([failed_low, healthy_high])
 
         with patch("sglang.srt.disaggregation.decode.CLIP_MAX_NEW_TOKEN", 4096):
-            preallocated, failed = queue.pop_preallocated()
+            preallocated, failed = queue.move_preallocated(queue.transfer_queue.queue)
 
         self.assertEqual(
             [decode_req.req.rid for decode_req in preallocated], ["healthy-high"]
@@ -764,7 +853,9 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
                 queue.token_to_kv_pool_allocator.available_size.return_value = 100
                 queue._required_alloc_tokens = MagicMock(return_value=charge)
 
-                preallocated, failed = queue.pop_preallocated()
+                preallocated, failed = queue.move_preallocated(
+                    queue.transfer_queue.queue
+                )
 
                 queue._required_alloc_tokens.assert_called_once_with(
                     fill_len=3, prefix_len=0
@@ -1011,6 +1102,7 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.grammar_manager = MagicMock()
         scheduler.grammar_manager.has_waiting_grammars.return_value = False
         scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
+        scheduler.sampling_params_pool = MagicMock()
         scheduler.enable_priority_scheduling = False
         scheduler.running_batch = MagicMock()
         scheduler.running_batch.batch_size.return_value = 0
@@ -1020,6 +1112,7 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.model_config = MagicMock()
         scheduler.enable_overlap = enable_overlap
         scheduler.spec_algorithm = MagicMock()
+        scheduler.draft_worker = None
         scheduler.max_running_requests = 1
         scheduler.future_map = MagicMock()
         scheduler.policy = MagicMock()
@@ -1027,12 +1120,16 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.forward_stream = MagicMock()
         scheduler.ngram_embedding_manager = MagicMock()
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        scheduler.running_reqs = KeyedReqList(ListKind.DECODING)
         return scheduler
 
     def test_waiting_queue_is_sorted_before_prebuilt_selection(self):
         scheduler = self._new_scheduler(enable_overlap=False)
-        original_waiting_queue = [MagicMock(rid="low"), MagicMock(rid="high")]
-        scheduler.waiting_queue.join(original_waiting_queue)
+        original_waiting_queue = [
+            MagicMock(rid="low", owner_list=None),
+            MagicMock(rid="high", owner_list=None),
+        ]
+        move(original_waiting_queue, scheduler.waiting_queue)
         scheduler.waiting_queue[0].priority = 1
         scheduler.waiting_queue[1].priority = 10
         scheduler.enable_priority_scheduling = True
@@ -1067,7 +1164,7 @@ class TestDecodePrebuilt(unittest.TestCase):
 
     def test_overlap_waits_for_forward_before_processing_prebuilt(self):
         scheduler = self._new_scheduler(enable_overlap=True)
-        scheduler.waiting_queue.join([MagicMock(rid="request")])
+        move([MagicMock(rid="request", owner_list=None)], scheduler.waiting_queue)
 
         call_order = []
         new_batch = MagicMock()
@@ -1098,6 +1195,69 @@ class TestDecodePrebuilt(unittest.TestCase):
             scheduler.forward_stream
         )
         self.assertEqual(call_order, ["prepare", "wait", "process"])
+
+    def test_prebuilt_requests_run_from_their_admission(self):
+        """Admission moves the requests from waiting into running."""
+        scheduler = self._new_scheduler(enable_overlap=False)
+        scheduler.req_to_token_pool = MagicMock(size=2)
+        scheduler.max_running_requests = 2
+        scheduler.kv_checksum_computer = None
+        scheduler.enable_hisparse = False
+        scheduler.scheduler_stage_metrics = None
+        scheduler.update_running_batch = lambda batch: batch
+        scheduler.dp_attn_adapter = SimpleNamespace(
+            maybe_prepare_mlp_sync_batch=lambda batch: batch
+        )
+        kept = FakeReq(
+            rid="kept",
+            kv=SimpleNamespace(restore_done_event=None, kv_committed_len=None),
+            init_next_round_input=lambda tree_cache: None,
+            finished_reason=None,
+        )
+        kept.finished = lambda: kept.finished_reason is not None
+        move([kept], scheduler.waiting_queue)
+
+        def lists_of(req):
+            return [
+                reqs.kind
+                for reqs in (scheduler.waiting_queue, scheduler.running_reqs)
+                if req in reqs
+            ]
+
+        scheduler.batch_result_processor = SimpleNamespace(
+            process_batch_result_prebuilt=lambda batch: None
+        )
+
+        class _Batch(SimpleNamespace):
+            def is_empty(self):
+                return not self.reqs
+
+            def filter_batch(self):
+                self.reqs = [req for req in self.reqs if not req.finished()]
+
+        with (
+            patch(
+                "sglang.srt.disaggregation.decode.ScheduleBatch.init_new",
+                side_effect=lambda reqs, *args: _Batch(
+                    reqs=list(reqs),
+                    prepare_for_prebuilt=lambda: None,
+                    process_prebuilt=lambda future_map: None,
+                ),
+            ),
+            patch("sglang.srt.disaggregation.decode.set_time_batch"),
+            patch("sglang.srt.disaggregation.decode.set_schedule_time_batch"),
+            get_context().override_server_args(
+                disaggregation_decode_enable_radix_cache=False
+            ),
+        ):
+            plan = (
+                SchedulerDisaggregationDecodeMixin.get_next_disagg_decode_batch_to_run(
+                    scheduler, ScheduleBatch(reqs=[])
+                )
+            )
+
+        self.assertEqual(plan.running_batch.reqs, [kept])
+        self.assertEqual(lists_of(kept), [ListKind.DECODING])
 
 
 if __name__ == "__main__":

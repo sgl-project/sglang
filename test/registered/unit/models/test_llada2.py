@@ -20,7 +20,6 @@ from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.models.llada2 import (
     LLaDA2MoeGate,
     LLaDA2MoeSparseMoeBlock,
-    _make_block_routing_triton_output,
     _prepare_llada2_language_weights,
     _require_block_routing_ep1,
     _require_block_routing_runner_compatibility,
@@ -85,28 +84,15 @@ class TestLLaDA2BlockRoutingValidation(CustomTestCase):
             ):
                 LLaDA2MoeSparseMoeBlock(layer_id=0, config=config)
 
-    def test_block_routing_uses_five_field_triton_output(self):
-        ragged_metadata = object()
-        combine_indx = torch.tensor([5, 0, 7, 2], dtype=torch.int32)
-        gate_scal = torch.tensor([0.4, 0.3, 0.2, 0.1], dtype=torch.float32)
-
-        result = _make_block_routing_triton_output(
-            ragged_metadata,
-            combine_indx,
-            gate_scal,
-            n_expts_act=2,
-        )
-
-        self.assertIs(result.a_ragged_metadata, ragged_metadata)
-        torch.testing.assert_close(
-            result.gather_indx,
-            torch.tensor([2, 0, 3, 1], dtype=torch.int32),
-        )
-        self.assertIs(result.scatter_indx, combine_indx)
-        self.assertIs(result.gate_scal, gate_scal)
-        self.assertEqual(result.n_expts_act, 2)
-
     @patch("sglang.srt.layers.quantization.modelopt_quant.MoeRunner")
+    @patch(
+        "sglang.srt.layers.quantization.modelopt_quant.torch.cuda.current_device",
+        return_value=0,
+    )
+    @patch(
+        "sglang.srt.layers.quantization.modelopt_quant.get_cuda_version",
+        return_value=(12, 8),
+    )
     @patch(
         "sglang.srt.layers.quantization.modelopt_quant.get_device_capability",
         return_value=(10, 0),
@@ -116,10 +102,14 @@ class TestLLaDA2BlockRoutingValidation(CustomTestCase):
         self,
         _is_cuda,
         _capability,
+        _cuda_version,
+        _current_device,
         runner,
     ):
-        quant_method = ModelOptNvFp4FusedMoEMethod.__new__(ModelOptNvFp4FusedMoEMethod)
         with get_flags().moe.override(runner_backend=MoeRunnerBackend.AUTO):
+            quant_method = ModelOptNvFp4FusedMoEMethod(
+                SimpleNamespace(is_w4a16=False, use_per_token_activation=False)
+            )
             experts = self._build_experts(quant_method)
         self.assertIs(experts.runner_backend, MoeRunnerBackend.FLASHINFER_TRTLLM)
         runner.assert_called_once_with(
@@ -268,21 +258,6 @@ class TestLLaDA2BlockRoutingValidation(CustomTestCase):
                 torch.testing.assert_close(result.topk_weights, weights, rtol=0, atol=0)
                 self.assertIs(result.topk_ids, ids)
 
-    def test_block_shape_guard_follows_the_layer_backend(self):
-        with get_flags().moe.override(runner_backend=MoeRunnerBackend.TRITON):
-            with self.assertRaisesRegex(ValueError, "power of two"):
-                _require_block_routing_runner_compatibility(
-                    SimpleNamespace(runner_backend=MoeRunnerBackend.TRITON_KERNELS),
-                    top_k=3,
-                )
-            _require_block_routing_runner_compatibility(
-                SimpleNamespace(runner_backend=MoeRunnerBackend.TRITON_KERNELS), top_k=2
-            )
-        with get_flags().moe.override(runner_backend=MoeRunnerBackend.TRITON_KERNELS):
-            _require_block_routing_runner_compatibility(
-                SimpleNamespace(runner_backend=MoeRunnerBackend.TRITON), top_k=3
-            )
-
     def test_block_routing_rejects_uniform_expert_simulation(self):
         with (
             get_parallel().override(tp_size=1, moe_ep_size=1),
@@ -407,12 +382,17 @@ class TestLLaDA2LanguageModel(CustomTestCase):
     def test_language_checkpoint_layout_is_normalized(self):
         """Prefixed names and fused expert tensors load as the native layout."""
         fused = torch.arange(24).reshape(2, 3, 4)
+        fused_scale = torch.rand(2, 1, 1)
         lm_head = torch.randn(4, 3)
 
         expanded = list(
             _prepare_llada2_language_weights(
                 [
                     ("model.language_model.layers.1.mlp.experts.gate_proj", fused),
+                    (
+                        "model.language_model.layers.1.mlp.experts.gate_proj_scale",
+                        fused_scale,
+                    ),
                     ("model.lm_head.weight", lm_head),
                 ],
                 num_experts=2,
@@ -424,12 +404,16 @@ class TestLLaDA2LanguageModel(CustomTestCase):
             [
                 "model.layers.1.mlp.experts.0.gate_proj.weight",
                 "model.layers.1.mlp.experts.1.gate_proj.weight",
+                "model.layers.1.mlp.experts.0.gate_proj.weight_scale_inv",
+                "model.layers.1.mlp.experts.1.gate_proj.weight_scale_inv",
                 "lm_head.weight",
             ],
         )
         torch.testing.assert_close(expanded[0][1], fused[0])
         torch.testing.assert_close(expanded[1][1], fused[1])
-        torch.testing.assert_close(expanded[2][1], lm_head)
+        torch.testing.assert_close(expanded[2][1], fused_scale[0])
+        torch.testing.assert_close(expanded[3][1], fused_scale[1])
+        torch.testing.assert_close(expanded[4][1], lm_head)
         with self.assertRaisesRegex(ValueError, "expected first dimension 2"):
             list(
                 _prepare_llada2_language_weights(
