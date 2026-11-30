@@ -180,11 +180,9 @@ def enable_mm_routing_labels() -> None:
 def attach_mm_routing_labels(mm_items, labels_by_modality) -> None:
     """Attach caller routing labels to processed items, per media type.
 
-    Each type's inputs fill that type's placeholders in order, so the k-th
-    image item is the k-th image input however images and videos interleave
-    in the prompt. A type whose item count differs from its labels, such as
-    an unsplit bundle, stays unlabeled and its tokens are reported without
-    spans.
+    Each type's inputs fill that type's placeholders in order. Items split
+    from the same input share a label. If the number of media inputs represented
+    by the items differs from the label count, that type stays unlabeled.
     """
     if not labels_by_modality or not mm_items:
         return
@@ -195,19 +193,24 @@ def attach_mm_routing_labels(mm_items, labels_by_modality) -> None:
         if isinstance(item, MultimodalDataItem):
             items_by_modality.setdefault(item.modality.name.lower(), []).append(item)
     for modality, labels in labels_by_modality.items():
-        items = items_by_modality.get(modality, [])
-        if len(items) != len(labels):
+        groups = {}
+        for item in items_by_modality.get(modality, []):
+            index = item.routing_group_index
+            # An ungrouped item represents a separate media input.
+            groups.setdefault(object() if index is None else index, []).append(item)
+        if len(groups) != len(labels):
             logger.warning(
-                "mm_routing_labels has %d %s labels for %d %s items; "
+                "mm_routing_labels has %d %s labels for %d %s media groups; "
                 "leaving those items unlabeled.",
                 len(labels),
                 modality,
-                len(items),
+                len(groups),
                 modality,
             )
             continue
-        for item, label in zip(items, labels):
-            item.routing_label = label or None
+        for group, label in zip(groups.values(), labels):
+            for item in group:
+                item.routing_label = label or None
 
 
 def register_mm_routing_labels(mm_items) -> None:

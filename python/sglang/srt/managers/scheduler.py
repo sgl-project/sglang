@@ -3375,14 +3375,17 @@ class Scheduler(
         if mm is None or mm.mrope_positions is not None:
             return
 
-        mrope_positions, mrope_position_delta = (
-            self._mm_processor.compute_mrope_positions(
-                req.origin_input_ids, mm.mm_items
-            )
+        input_ids = req.origin_input_ids
+        # Use the original token values only when padding preserved sequence length.
+        if len(req.origin_input_ids_unpadded) == len(input_ids):
+            input_ids = req.origin_input_ids_unpadded
+
+        positions, delta = self._mm_processor.compute_mrope_positions(
+            input_ids, mm.mm_items
         )
-        if mrope_positions is not None:
-            mm.mrope_positions = mrope_positions
-            mm.mrope_position_delta = mrope_position_delta
+        if positions is not None:
+            mm.mrope_positions = positions
+            mm.mrope_position_delta = delta
 
     def _record_kv_event_lora_name(self, req: Req, lora_name: Optional[str]) -> None:
         # Keyed by the final extra_key, so it must run after elastic namespacing.

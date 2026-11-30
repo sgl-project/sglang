@@ -143,6 +143,8 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
     processor_fingerprint: Optional[str] = None
     # Caller routing label (routing metadata only; never part of identity).
     routing_label: Optional[str] = None
+    # Request-local group shared by items split from one media input.
+    routing_group_index: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.hash is not None and not 0 <= self.hash <= _MM_HASH_MASK:

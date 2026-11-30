@@ -261,6 +261,80 @@ def test_batched_colliding_hashes_with_different_lengths_are_not_deduplicated():
 
 
 @pytest.mark.parametrize("per_request", [False, True])
+@pytest.mark.parametrize("cache_bytes", [0, 2 * 2 * 4, 4096])
+def test_video_time_slices_encode_only_overlapping_misses(
+    monkeypatch, per_request, cache_bytes
+):
+    monkeypatch.setattr(mm_schedule, "_is_hip", per_request)
+    monkeypatch.setattr(mm_schedule, "_is_xpu", False)
+    mm_schedule.init_mm_embedding_cache(cache_bytes)
+
+    def make_item(value, h, w, offset):
+        return MultimodalDataItem(
+            modality=Modality.VIDEO,
+            offsets=[offset],
+            feature=torch.full((h * w, 2), value, dtype=torch.float32),
+            model_specific_data={"video_grid_thw": torch.tensor([[1, h, w]])},
+        )
+
+    a = make_item(1, 2, 4, (2, 3))
+    b = make_item(2, 2, 4, (6, 7))
+    c = make_item(3, 4, 4, (10, 13))
+    shared_a = make_item(1, 2, 4, (4, 5))
+    assert shared_a.cache_key == a.cache_key
+    calls = []
+
+    def encode(items):
+        calls.append([(item.cache_key, len(item.feature)) for item in items])
+        return torch.cat([item.feature[::4] for item in items])
+
+    def run(requests, prefixes, lengths):
+        flat = [item for request in requests for item in request]
+        sizes = [0]
+        for request in requests:
+            sizes.append(sizes[-1] + len(request))
+        chunk, _ = mm_schedule._get_chunked_prefill_embedding(
+            encode,
+            flat,
+            sizes,
+            prefixes,
+            lengths,
+            [[item.offsets[0] for item in request] for request in requests],
+            torch.zeros(sum(lengths), dtype=torch.long),
+        )
+        return chunk
+
+    def seen():
+        return [entry for batch in calls for entry in batch]
+
+    item_a = (a.cache_key, 8)
+    item_b = (b.cache_key, 8)
+    item_c = (c.cache_key, 16)
+    video = [a, b, c]
+    torch.testing.assert_close(
+        run([video, [shared_a]], [0, 4], [3, 1]), torch.ones(2, 2)
+    )
+    assert seen() == [item_a] * (2 if per_request and cache_bytes == 0 else 1)
+    assert run([video], [4], [2]) is None  # Timestamps, no vision rows.
+    torch.testing.assert_close(run([video], [3], [1]), torch.ones(1, 2))
+    assert seen() == [item_a] * (
+        3 if per_request and cache_bytes == 0 else 2 if cache_bytes == 0 else 1
+    )
+    calls.clear()
+
+    # B displaces A when the cache holds just one two-token slice.
+    torch.testing.assert_close(run([video], [6], [1]), torch.full((1, 2), 2.0))
+    torch.testing.assert_close(run([video], [3], [1]), torch.ones(1, 2))
+    assert seen() == ([item_b] if cache_bytes == 4096 else [item_b, item_a])
+
+    calls.clear()
+    mm_schedule.init_mm_embedding_cache(cache_bytes)
+    expected = torch.cat([item.feature[::4] for item in video])
+    torch.testing.assert_close(run([video], [0], [15]), expected)
+    assert calls == [[item_a, item_b, item_c]]
+
+
+@pytest.mark.parametrize("per_request", [False, True])
 def test_multi_offset_audio_item_is_chunked_and_cached_per_item(
     monkeypatch, per_request
 ):
