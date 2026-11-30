@@ -32,6 +32,8 @@ from sglang.srt.function_call.kimik3_format import (
     TOOLS_CLOSE,
     TOOLS_OPEN,
 )
+from sglang.srt.function_call.utils import localize_root_refs as _localize_root_refs
+from sglang.srt.function_call.utils import resolve_local_ref as _resolve_local_ref
 
 _JSON_TYPES = (
     "string",
@@ -109,22 +111,6 @@ def _matches_json_type(value: Any, json_type: str) -> bool:
     return value_type == json_type or (
         json_type == "number" and value_type == "integer"
     )
-
-
-def _resolve_local_ref(
-    ref: str, root_schema: Dict[str, Any]
-) -> Optional[Union[bool, Dict[str, Any]]]:
-    if not ref.startswith("#/"):
-        return None
-    value: Any = root_schema
-    for part in ref[2:].split("/"):
-        key = part.replace("~1", "/").replace("~0", "~")
-        if not isinstance(value, dict) or key not in value:
-            return None
-        value = value[key]
-    if isinstance(value, (bool, dict)):
-        return value
-    return None
 
 
 def _schema_types(
@@ -209,61 +195,6 @@ def _with_root_definitions(
     for key in ("$defs", "definitions"):
         if key in root_schema and key not in result:
             result[key] = root_schema[key]
-    return result
-
-
-def _is_root_structure_ref(ref: Any) -> bool:
-    # Every argument schema carries the root's definition pools; other local
-    # refs point into the root's own structure, which an argument schema lacks.
-    return (
-        isinstance(ref, str)
-        and (ref == "#" or ref.startswith("#/"))
-        and not ref.startswith(("#/$defs/", "#/definitions/"))
-    )
-
-
-def _localize_root_refs(
-    schema: Union[bool, Dict[str, Any]], root_schema: Dict[str, Any]
-) -> Union[bool, Dict[str, Any]]:
-    # Each argument value compiles as its own schema, so every root-structure ref
-    # target is copied under its $defs and the ref rewritten to point there.
-    if not isinstance(schema, dict):
-        return schema
-    pools = [schema.get(key) for key in ("$defs", "definitions")]
-    taken = {name for pool in pools if isinstance(pool, dict) for name in pool}
-    names: Dict[str, str] = {}
-    pending: List[str] = []
-
-    def rewrite(node: Any) -> Any:
-        if isinstance(node, list):
-            return [rewrite(item) for item in node]
-        if not isinstance(node, dict):
-            return node
-        result = {key: rewrite(value) for key, value in node.items()}
-        ref = node.get("$ref")
-        if _is_root_structure_ref(ref) and (
-            ref == "#" or _resolve_local_ref(ref, root_schema) is not None
-        ):
-            if ref not in names:
-                index = len(names)
-                while f"root_ref_{index}" in taken:
-                    index += 1
-                names[ref] = f"root_ref_{index}"
-                taken.add(names[ref])
-                pending.append(ref)
-            result["$ref"] = f"#/$defs/{names[ref]}"
-        return result
-
-    result = rewrite(schema)
-    if not pending:
-        return schema
-    hoisted: Dict[str, Any] = {}
-    while pending:
-        ref = pending.pop()
-        target = root_schema if ref == "#" else _resolve_local_ref(ref, root_schema)
-        hoisted[names[ref]] = rewrite(target)
-    defs = result.get("$defs")
-    result["$defs"] = {**(defs if isinstance(defs, dict) else {}), **hoisted}
     return result
 
 
