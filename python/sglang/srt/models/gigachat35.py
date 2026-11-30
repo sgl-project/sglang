@@ -42,7 +42,7 @@ from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
 from sglang.srt.models.qwen3_next import Qwen3GatedDeltaNet
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import BumpAllocator
+from sglang.srt.utils import BumpAllocator, is_npu
 
 _GATED_NORM_LOW_RANK = 16
 
@@ -274,6 +274,12 @@ class GigaChat35AttentionMLA(deepseek_v2.DeepseekV2AttentionMLA):
             self.q_a_layernorm = build_norm(config, q_lora_rank, scale=alpha_q)
         self.kv_a_layernorm = build_norm(config, kv_lora_rank, scale=alpha_kv)
 
+        # GigaChat's q/kv norms carry a low-rank sigmoid gate on top of the
+        # RMSNorm. The fused Ascend split+RMSNorm kernel reads the raw norm
+        # weight and would drop that gate, so force the unfused NPU path that
+        # calls the norm module itself. Mirrors the Kimi-K3 opt-out.
+        self._disable_npu_fused_split_qk_norm = True
+
         self.gated_attention = bool(getattr(config, "gated_attention", False))
         self._gate_input: Optional[torch.Tensor] = None
         if self.gated_attention:
@@ -304,13 +310,31 @@ class GigaChat35AttentionMLA(deepseek_v2.DeepseekV2AttentionMLA):
         AF = deepseek_v2.AttnForwardMethod
         if method in (AF.MLA_FUSED_ROPE_ROCM, AF.MLA_FUSED_ROPE_CPU):
             return AF.MLA
+        if method in (AF.MHA_NPU, AF.MLA_NPU):
+            # The Ascend MHA-prefill / MLA-decode paths call the norm modules
+            # directly once the fused variants are disabled, so they apply the
+            # gated norms. The remaining fused variants read raw norm weights,
+            # so reject them explicitly instead of producing wrong output.
+            if self.use_deepseek_yarn_rope:
+                raise NotImplementedError(
+                    "GigaChat gated q/kv norms are not supported by the fused "
+                    "Ascend RMSNorm+RoPE cache path (rope_scaling is set)."
+                )
+            from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
+                is_mla_preprocess_enabled,
+            )
+
+            if is_mla_preprocess_enabled():
+                raise NotImplementedError(
+                    "GigaChat gated q/kv norms are not supported by the fused "
+                    "Ascend MLA preprocess; unset SGLANG_NPU_USE_MLAPO."
+                )
+            return method
         if method in (
             AF.MLA_ROCM,
             AF.MHA_ROCM,
             AF.MHA_ONE_SHOT_ROCM,
             AF.MHA_CHUNKED_KV_ROCM,
-            AF.MHA_NPU,
-            AF.MLA_NPU,
             AF.DSA_NPU,
         ):
             raise NotImplementedError(
