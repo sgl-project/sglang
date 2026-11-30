@@ -16,7 +16,7 @@ from sglang.srt.disaggregation.decode import (
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import AbortReq
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.load_inquirer import (
     SchedulerLoadInquirer,
@@ -114,7 +114,6 @@ class TestDecodeLocalPrefillScheduler(CustomTestCase):
         scheduler.dllm_config = None
         scheduler.request_retirer = MagicMock()
         scheduler.sampling_params_pool = MagicMock()
-        scheduler.penalty_status_pool = MagicMock()
         return scheduler
 
     def test_local_request_waits_for_prefill_on_this_server(self):
@@ -280,7 +279,7 @@ class TestDecodeLocalPrefillScheduler(CustomTestCase):
             beam_coordinator=MagicMock(),
             hisparse_coordinator=None,
             uocr_runtime=None,
-            penalty_status_pool=MagicMock(),
+            sampling_params_pool=MagicMock(),
             send_abort_output=send_abort_output,
             stream_output=MagicMock(),
         )
@@ -378,7 +377,7 @@ class TestDecodeLocalPrefillMemory(CustomTestCase):
             beam_coordinator=MagicMock(),
             hisparse_coordinator=None,
             uocr_runtime=None,
-            penalty_status_pool=MagicMock(),
+            sampling_params_pool=MagicMock(),
             send_abort_output=MagicMock(),
             stream_output=MagicMock(),
         )

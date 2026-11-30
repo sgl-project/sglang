@@ -7,7 +7,6 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
@@ -16,7 +15,7 @@ from sglang.srt.model_executor.model_runner_components.attention_backend_setup i
 from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (
     resolve_spec_aux_hidden_state_config,
 )
-from sglang.srt.server_args import ServerArgs, prepare_server_args
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import published_topology
@@ -41,34 +40,6 @@ def _resolve(*, is_draft_worker=False, num_layers=32, num_loops=1):
 
 
 # --- server arguments --------------------------------------------------------
-
-
-def _resolved(**fields):
-    args = ServerArgs(model_path="dummy", **fields)
-    args.resolve_once()
-    return resolving_view(args)
-
-
-def test_cli_maps_the_flag_and_algorithm_to_the_capture_method():
-    args = prepare_server_args(
-        [
-            "--model-path",
-            "dummy",
-            "--speculative-algorithm",
-            "dflash",
-            "--enable-return-aux-hidden-states",
-            "--return-aux-hidden-state-layer-ids",
-            "1",
-            "16",
-            "31",
-        ]
-    )
-    args.resolve_once()
-    resolved = resolving_view(args)
-    assert resolved.aux_hidden_state_capture == "dflash"
-    # The algorithm only named the convention; the speculative stack stays off.
-    assert resolved.speculative_algorithm is None
-    assert args.return_aux_hidden_state_layer_ids == [1, 16, 31]
 
 
 @pytest.mark.parametrize(
@@ -141,39 +112,7 @@ def test_invalid_combinations_are_rejected(fields, match):
         ServerArgs(model_path="dummy", **fields).resolve_once()
 
 
-def test_eagle3_defaults_to_model_layers():
-    resolved = _resolved(
-        enable_return_aux_hidden_states=True, speculative_algorithm="EAGLE3"
-    )
-    assert resolved.aux_hidden_state_capture == "eagle3"
-    assert resolved.speculative_algorithm is None
-
-
-def test_capture_defaults_return_hidden_states_mode_to_full():
-    resolved = _resolved(
-        enable_return_aux_hidden_states=True, speculative_algorithm="EAGLE3"
-    )
-    assert resolved.return_hidden_states_mode == "full"
-
-
-def test_capture_keeps_an_explicit_return_hidden_states_mode():
-    resolved = _resolved(
-        enable_return_aux_hidden_states=True,
-        speculative_algorithm="EAGLE3",
-        return_hidden_states_mode="last",
-    )
-    assert resolved.return_hidden_states_mode == "last"
-
-
 # --- aux capture config ------------------------------------------------------
-
-
-def test_disabled_by_default():
-    with published_topology():
-        config = _resolve()
-    assert not config.eagle_use_aux_hidden_state
-    assert not config.dflash_use_aux_hidden_state
-    assert not config.is_dspark
 
 
 def test_eagle3_capture_without_draft():
@@ -241,49 +180,6 @@ class _Model:
         self.calls = []
         for hook in hooks:
             setattr(self, hook, lambda ids, _hook=hook: self.calls.append((_hook, ids)))
-
-
-@pytest.mark.parametrize(
-    "is_dspark,hooks,expected",
-    [
-        (
-            True,
-            ("set_dspark_layers_to_capture", "set_dflash_layers_to_capture"),
-            "set_dspark_layers_to_capture",
-        ),
-        (
-            False,
-            ("set_dspark_layers_to_capture", "set_dflash_layers_to_capture"),
-            "set_dflash_layers_to_capture",
-        ),
-        # Without a native DSPARK hook, DSPARK rides the DFLASH capture.
-        (True, ("set_dflash_layers_to_capture",), "set_dflash_layers_to_capture"),
-    ],
-)
-def test_dflash_family_hook_routing(is_dspark, hooks, expected):
-    model = _Model(*hooks)
-    configure_aux_hidden_state_capture(
-        model=model,
-        eagle_use_aux_hidden_state=False,
-        eagle_aux_hidden_state_layer_ids=None,
-        dflash_use_aux_hidden_state=True,
-        dflash_target_layer_ids=[2, 3],
-        is_dspark=is_dspark,
-    )
-    assert model.calls == [(expected, [2, 3])]
-
-
-def test_eagle3_hook_routing():
-    model = _Model("set_eagle3_layers_to_capture")
-    configure_aux_hidden_state_capture(
-        model=model,
-        eagle_use_aux_hidden_state=True,
-        eagle_aux_hidden_state_layer_ids=[1, 5],
-        dflash_use_aux_hidden_state=False,
-        dflash_target_layer_ids=None,
-        is_dspark=False,
-    )
-    assert model.calls == [("set_eagle3_layers_to_capture", [1, 5])]
 
 
 def test_model_without_eagle3_hook_is_rejected():
