@@ -2754,8 +2754,8 @@ def initialize_model_parallel(
                 dcp_group_ranks,
                 get_world_group().local_rank,
                 backend,
-                # DCP's MHA merge all-reduces bf16, which a quantized QR regime
-                # would round; the QR communicator also reserves a large workspace.
+                # A quantized QR regime would round DCP's bf16 MHA-merge all-reduce,
+                # and the QR communicator reserves a large workspace on every rank.
                 use_quick_allreduce=False,
                 use_message_queue_broadcaster=_use_message_queue_broadcaster(),
                 group_name="dcp",

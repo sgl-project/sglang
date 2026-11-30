@@ -43,7 +43,7 @@ import pytest
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import publish_build_topology
+from sglang.test.test_utils import CustomTestCase, publish_build_topology
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -464,82 +464,75 @@ def _init_tp8_dcp(
         return created, tp, dcp, dcp_destroys, tp.destroy.call_count
 
 
-def test_hip_full_width_dcp_reuses_tp_group():
-    """On ROCm, DCP spanning the whole TP group must not build a second coordinator,
-    and teardown must not destroy the shared TP group once more for DCP."""
-    created, tp, dcp, _, tp_destroys = _init_tp8_dcp(is_hip=True)
-    assert "dcp" not in created
-    assert dcp is tp
-    *_, tp_destroys_without_dcp = _init_tp8_dcp(is_hip=True, dcp_size=1)
-    assert tp_destroys == tp_destroys_without_dcp
+class TestDcpReusesTpGroup(CustomTestCase):
+    def test_hip_full_width_dcp_reuses_tp_group(self):
+        """On ROCm, full-width DCP reuses TP; teardown skips destroying TP again."""
+        created, tp, dcp, _, tp_destroys = _init_tp8_dcp(is_hip=True)
+        self.assertNotIn("dcp", created)
+        self.assertIs(dcp, tp)
+        *_, tp_destroys_without_dcp = _init_tp8_dcp(is_hip=True, dcp_size=1)
+        self.assertEqual(tp_destroys, tp_destroys_without_dcp)
 
+    def test_non_hip_full_width_dcp_keeps_separate_group(self):
+        created, tp, dcp, dcp_destroys, _ = _init_tp8_dcp(is_hip=False)
+        self.assertIn("dcp", created)
+        self.assertIsNot(dcp, tp)
+        self.assertEqual(dcp_destroys, 1)
 
-def test_non_hip_full_width_dcp_keeps_separate_group():
-    created, tp, dcp, dcp_destroys, _ = _init_tp8_dcp(is_hip=False)
-    assert "dcp" in created
-    assert dcp is not tp
-    assert dcp_destroys == 1
+    def test_hip_partial_width_dcp_keeps_separate_group(self):
+        """On ROCm, DCP narrower than TP has different ranks, so it keeps its own group."""
+        created, tp, dcp, dcp_destroys, _ = _init_tp8_dcp(is_hip=True, dcp_size=4)
+        self.assertIs(created["dcp"], dcp)
+        self.assertIsNot(dcp, tp)
+        self.assertEqual(dcp_destroys, 1)
 
+    def test_hip_full_width_dcp_keeps_separate_group_when_tp_quick_allreduce_runs(self):
+        """An enabled TP QuickAllReduce keeps DCP on its own QR-free group."""
+        created, tp, dcp, dcp_destroys, _ = _init_tp8_dcp(
+            is_hip=True, tp_quick_allreduce="enabled"
+        )
+        self.assertIsNot(dcp, tp)
+        self.assertIs(created["dcp"], dcp)
+        self.assertIsNone(dcp.qr_comm)
+        self.assertEqual(dcp_destroys, 1)
 
-def test_hip_partial_width_dcp_keeps_separate_group():
-    """On ROCm, DCP narrower than TP has different ranks, so it keeps its own group."""
-    created, tp, dcp, dcp_destroys, _ = _init_tp8_dcp(is_hip=True, dcp_size=4)
-    assert created["dcp"] is dcp
-    assert dcp is not tp
-    assert dcp_destroys == 1
+    def test_hip_full_width_dcp_follows_any_rank_whose_tp_quick_allreduce_runs(self):
+        """If another rank's TP QR runs, a rank with a disabled QR builds DCP too."""
+        created, tp, dcp, _, _ = _init_tp8_dcp(
+            is_hip=True, tp_quick_allreduce="disabled", other_rank_qr_runs=True
+        )
+        self.assertIsNot(dcp, tp)
+        self.assertIs(created["dcp"], dcp)
 
-
-def test_hip_full_width_dcp_keeps_separate_group_when_tp_quick_allreduce_runs():
-    """DCP must not reach an enabled TP QuickAllReduce; it keeps its own QR-free group.
-
-    A quantized QR regime would round the bf16 all-reduce of DCP's MHA merge."""
-    created, tp, dcp, dcp_destroys, _ = _init_tp8_dcp(
-        is_hip=True, tp_quick_allreduce="enabled"
-    )
-    assert dcp is not tp
-    assert created["dcp"] is dcp
-    assert dcp.qr_comm is None
-    assert dcp_destroys == 1
-
-
-def test_hip_full_width_dcp_follows_any_rank_whose_tp_quick_allreduce_runs():
-    """Ranks must agree on building DCP groups.
-
-    If another rank's TP group runs QR, a rank with a disabled QR builds DCP too."""
-    created, tp, dcp, _, _ = _init_tp8_dcp(
-        is_hip=True, tp_quick_allreduce="disabled", other_rank_qr_runs=True
-    )
-    assert dcp is not tp
-    assert created["dcp"] is dcp
-
-
-def test_hip_full_width_dcp_reuses_tp_group_when_tp_quick_allreduce_is_disabled():
-    """A disabled QR never dispatches, so DCP still reuses TP's coordinator.
-
-    ROCM_QUICK_REDUCE_QUANTIZATION=NONE, the default, builds QR disabled."""
-    created, tp, dcp, _, _ = _init_tp8_dcp(is_hip=True, tp_quick_allreduce="disabled")
-    assert "dcp" not in created
-    assert dcp is tp
-
-
-def test_destroy_model_parallel_destroys_each_aliased_group_once():
-    """Each coordinator is destroyed once, whichever slots alias it (DCP, attn, MoE)."""
-    tp, pp = Mock(), Mock()
-    with (
-        patch.object(parallel_state, "_SHARED_EXPERTS_TP", tp),
-        patch.object(parallel_state, "_TP", tp),
-        patch.object(parallel_state, "_PP", pp),
-        patch.object(parallel_state, "_DCP", tp),
-        patch.object(parallel_state, "_MOE_EP", tp),
-        patch.object(parallel_state, "_MOE_TP", tp),
-        patch.object(parallel_state, "_MOE_DP", tp),
-        patch.object(parallel_state, "_ATTN_CP", tp),
-        patch.object(parallel_state, "_ATTN_TP", tp),
+    def test_hip_full_width_dcp_reuses_tp_group_when_tp_quick_allreduce_is_disabled(
+        self,
     ):
-        parallel_state.destroy_model_parallel()
-        assert parallel_state._TP is None and parallel_state._ATTN_TP is None
-    assert tp.destroy.call_count == 1
-    assert pp.destroy.call_count == 1
+        """A disabled QR (the default) never dispatches, so DCP still reuses TP."""
+        created, tp, dcp, _, _ = _init_tp8_dcp(
+            is_hip=True, tp_quick_allreduce="disabled"
+        )
+        self.assertNotIn("dcp", created)
+        self.assertIs(dcp, tp)
+
+    def test_destroy_model_parallel_destroys_each_aliased_group_once(self):
+        """Each coordinator is destroyed once, whichever slots alias it."""
+        tp, pp = Mock(), Mock()
+        with (
+            patch.object(parallel_state, "_SHARED_EXPERTS_TP", tp),
+            patch.object(parallel_state, "_TP", tp),
+            patch.object(parallel_state, "_PP", pp),
+            patch.object(parallel_state, "_DCP", tp),
+            patch.object(parallel_state, "_MOE_EP", tp),
+            patch.object(parallel_state, "_MOE_TP", tp),
+            patch.object(parallel_state, "_MOE_DP", tp),
+            patch.object(parallel_state, "_ATTN_CP", tp),
+            patch.object(parallel_state, "_ATTN_TP", tp),
+        ):
+            parallel_state.destroy_model_parallel()
+            self.assertIsNone(parallel_state._TP)
+            self.assertIsNone(parallel_state._ATTN_TP)
+        self.assertEqual(tp.destroy.call_count, 1)
+        self.assertEqual(pp.destroy.call_count, 1)
 
 
 def _read_group_descs(group_name):

@@ -1,6 +1,6 @@
 """ROCm TP8/DCP8: the collectives DCP issues, eager and replayed from a CUDA graph.
 
-On ROCm, full-width DCP reuses the TP coordinator unless TP carries an enabled QuickAllReduce.
+On ROCm, full-width DCP reuses the TP coordinator unless TP's QuickAllReduce is enabled.
 Each torchrun worker builds TP8/DCP8 through ``initialize_model_parallel``, checks
 which coordinator DCP got, and compares the DCP collectives (all-gather,
 all-gather-into-tensor, reduce-scatter along a dim, all-to-all, FP32 and BF16
@@ -12,7 +12,6 @@ This file doubles as the torchrun worker script.
 from __future__ import annotations
 
 import os
-import socket
 import subprocess
 import sys
 import unittest
@@ -20,17 +19,16 @@ import unittest
 import torch
 
 from sglang.srt.utils import is_hip
-from sglang.srt.utils.process import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, terminate_and_kill_process_tree
 
 register_amd_ci(est_time=90, suite="base-c-test-large-8-gpu-amd-mi35x")
 
 WORLD = 8
 ROWS = 4
 COLS = 64
-# (custom all-reduce, ROCM_QUICK_REDUCE_QUANTIZATION): QR absent, built but disabled
-# (NONE, the default and Kimi-K3.1's setting), and enabled with a quantized regime.
+# (custom all-reduce, ROCM_QUICK_REDUCE_QUANTIZATION): QR absent, QR built but disabled,
+# and QR enabled with a quantized regime. NONE is the default and Kimi-K3.1's setting.
 MODES = {
     "no-custom-ar": (False, "NONE"),
     "qr-disabled": (True, "NONE"),
@@ -122,8 +120,8 @@ def _worker(mode: str) -> None:
         assert dcp is tp, (
             "full-width DCP must reuse a TP coordinator whose QR never runs"
         )
-    # 8 MB of bf16, cast to fp16 for QR (ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16=1, pinned
-    # below): inside its INT8 range at TP8 (4 MB up), so the check below is not vacuous.
+    # 8 MB of bf16 is inside QR's INT8 range at TP8 (4 MB up), so this is not vacuous.
+    # The launcher pins ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16=1, which casts bf16 to fp16.
     probe = torch.ones(4096, 1024, dtype=torch.bfloat16, device=device)
     if qr_runs:
         assert tp.qr_comm.should_quick_allreduce(probe)
@@ -164,26 +162,22 @@ def _worker(mode: str) -> None:
         print(f"ALL PASSED ({mode}, dcp_is_tp={dcp is tp})")
 
 
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 @unittest.skipIf(not is_hip(), "DCP reuses the TP coordinator on ROCm only")
 class TestDcpTpAliasAmd(CustomTestCase):
     def _run_mode(self, mode: str) -> None:
         if torch.cuda.device_count() < WORLD:
             self.skipTest(f"needs {WORLD} GPUs")
-        # Loopback rendezvous: --standalone resolves the hostname; containers may not.
+        # Like --standalone (the launcher binds a free port), but on loopback:
+        # --standalone resolves the hostname, which containers may not.
         cmd = [
             sys.executable,
             "-m",
             "torch.distributed.run",
             "--nnodes=1",
             f"--nproc_per_node={WORLD}",
-            "--master_addr=127.0.0.1",
-            f"--master_port={_free_port()}",
+            "--rdzv-backend=c10d",
+            "--rdzv-endpoint=127.0.0.1:0",
+            "--local-addr=127.0.0.1",
             __file__,
             f"--mode={mode}",
         ]
@@ -191,15 +185,18 @@ class TestDcpTpAliasAmd(CustomTestCase):
             os.environ,
             ROCM_QUICK_REDUCE_QUANTIZATION=MODES[mode][1],
             ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16="1",
+            GLOO_SOCKET_IFNAME="lo",
         )
         proc = subprocess.Popen(
             cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
         )
         try:
             stdout, _ = proc.communicate(timeout=600)
-        finally:
+        except BaseException:
             # On a timeout or interrupt, a hung collective keeps the workers alive.
-            kill_process_tree(proc.pid)
+            terminate_and_kill_process_tree(proc)
+            proc.stdout.close()
+            raise
         self.assertEqual(proc.returncode, 0, stdout)
         self.assertIn("ALL PASSED", stdout)
 
