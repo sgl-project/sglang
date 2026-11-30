@@ -21,7 +21,12 @@ from torch import nn
 from torch.nn import functional as F
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.diffusion import BitExactFusionGate
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    can_use_rmsnorm_mean_square,
+    rmsnorm_cast_before_weight_bitexact,
+    rmsnorm_mean_square_bitexact,
+)
 from sglang.multimodal_gen.configs.models.vaes.nomas import NomasVAEConfig
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_decode_parallel_group_coordinator,
@@ -40,12 +45,14 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 _QK_MROPE_FUSION = BitExactFusionGate("Nomas VAE Q/K norm + MRoPE", per_signature=True)
+_TOKEN_NORM_FUSION = BitExactFusionGate("Nomas VAE token RMSNorm", per_signature=True)
+_MEAN_SQUARE_FUSION = BitExactFusionGate("Nomas VAE mean-square", per_signature=True)
 TUBELET = (4, 16, 16)
 TUBE_DIM = TUBELET[0] * TUBELET[1] * TUBELET[2] * 3
 LATENT_CHANNELS = 32
 # A DCAE latent cell is (4, 32, 32) pixels: 1 tubelet in time, 2 x 2 in space.
 LATENT_TOKEN_GRID = 2
-# Target FP32 bytes per fused Q/K chunk; only the squares are materialised.
+# Bound the FP32 square buffer used by the mean-square fallback per Q/K chunk.
 _QK_FUSED_CHUNK_BYTES = 256 * 2**20
 
 
@@ -142,7 +149,7 @@ def apply_mrope(
     return x * cos + rotated * sin
 
 
-# Mean-square reductions stay in ATen to keep their summation order.
+# The fallback retains ATen's mean-square summation order.
 def _square(x):
     return x.float().pow(2)
 
@@ -188,7 +195,17 @@ def _compiled_silu_mul():
 
 
 def _mean_square(x):
-    return _compiled_square()(x).mean(-1, keepdim=True)
+    def reference():
+        return _compiled_square()(x).mean(-1, keepdim=True)
+
+    if can_use_rmsnorm_mean_square(x):
+        return _MEAN_SQUARE_FUSION.run(
+            lambda: rmsnorm_mean_square_bitexact(x),
+            reference,
+            sig=(x.shape, x.stride(), x.device),
+            logger=logger,
+        )
+    return reference()
 
 
 def local_attention_layout(grid: tuple[int, int, int], tile: int, device):
@@ -258,13 +275,31 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         dtype = x.dtype
-        if _fused_ok(x):
+        if not _fused_ok(x):
+            x = x.float()
+            x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+            return self.weight * x.to(dtype)
+
+        def reference():
             return _compiled_rms_scale()(
                 x, _mean_square(x), self.eps, self.weight, dtype
             )
-        x = x.float()
-        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-        return self.weight * x.to(dtype)
+
+        if (
+            x.shape[-1] == 4096
+            and current_arch().is_sm(12, 0)
+            and self.weight.dtype == dtype
+            and self.weight.is_contiguous()
+            and self.eps in (1e-6, 1e-5)
+            and can_use_rmsnorm_mean_square(x)
+        ):
+            return _TOKEN_NORM_FUSION.run(
+                lambda: rmsnorm_cast_before_weight_bitexact(x, self.weight, self.eps),
+                reference,
+                sig=(x.shape, x.device, self.eps),
+                logger=logger,
+            )
+        return reference()
 
 
 class GenAttention(nn.Module):
@@ -301,7 +336,7 @@ class GenAttention(nn.Module):
         return apply_mrope(normalized, cos, sin, self.arch.rope_sections).to(dtype)
 
     def _prepare_qk_fused(self, x, cos, sin, norm_t, norm_hw, dtype):
-        """Keep ATen mean squares and the compiled reference's FP32 rounding."""
+        """Keep ATen's reduction order and the compiled reference's FP32 rounding."""
         half = x.shape[-1] // 2
         result = torch.empty_like(x, dtype=dtype)
         use_fused = (
@@ -317,7 +352,7 @@ class GenAttention(nn.Module):
         if use_fused:
             from sglang.kernels.ops.diffusion import fused_nomas_qk_norm_mrope
 
-        # Only the FP32 squares are materialised now, so far larger chunks fit.
+        # First-use verification and unsupported layouts materialize FP32 squares.
         chunk = max(
             1, _QK_FUSED_CHUNK_BYTES // (x.shape[0] * x.shape[2] * x.shape[3] * 4)
         )

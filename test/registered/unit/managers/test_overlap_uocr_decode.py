@@ -25,10 +25,11 @@ from sglang.srt.models.unlimited_ocr_v2_support.greedy_graph import UocrGreedyGr
 from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
     UocrSchedulerRuntime,
 )
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.scheduler_test_utils import FakeReq
+from sglang.test.scheduler_test_utils import FakeReq, idle_sampling_params_pool
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -39,11 +40,11 @@ ROWS = 8
 def _decode_batch():
     """An all-greedy overlap decode batch the graph can feed itself."""
     sampling = Mock()
-    sampling.is_all_greedy = True
+    sampling.facts = SamplingFacts(all_greedy=True)
     sampling.logit_bias = None
-    sampling.grammar_mask = None
+    sampling.grammars = None
     sampling.has_custom_logit_processor = False
-    sampling.penalizer_orchestrator = None
+    sampling.step_penalties = None
     sampling.watermark = None
     batch = Mock()
     batch.forward_mode.is_decode.return_value = True
@@ -97,15 +98,18 @@ class TestUOCRDecodeGraphIO(CustomTestCase):
         sampling = batch.sampling_info
         self.assertTrue(graph_io.can_defer(batch))
 
-        sampling.is_all_greedy = False
+        sampling.facts = SamplingFacts(all_greedy=False)
         self.assertFalse(graph_io.can_defer(batch))
-        sampling.is_all_greedy = True
+        sampling.facts = SamplingFacts(all_greedy=True)
         sampling.logit_bias = torch.ones(1)
         self.assertFalse(graph_io.can_defer(batch))
         sampling.logit_bias = None
         sampling.watermark = object()
         self.assertFalse(graph_io.can_defer(batch))
         sampling.watermark = None
+        sampling.grammars = [object()]
+        self.assertFalse(graph_io.can_defer(batch))
+        sampling.grammars = None
         batch.return_logprob = True
         self.assertFalse(graph_io.can_defer(batch))
 
@@ -122,13 +126,13 @@ class TestUOCRDecodeGraphIO(CustomTestCase):
         self.assertEqual(graph_io.relay[indices].tolist(), [41, 43])
 
         result.can_run_cuda_graph = True
-        batch.sampling_info.is_all_greedy = False
+        batch.sampling_info.facts = SamplingFacts(all_greedy=False)
         result.next_token_ids = torch.tensor([47, 53])
         graph_io.relay_result(batch, result, indices)
         self.assertEqual(graph_io.relay[indices].tolist(), [47, 53])
 
         # watermarking samples after graph argmax; relay the actual sampled ids
-        batch.sampling_info.is_all_greedy = True
+        batch.sampling_info.facts = SamplingFacts(all_greedy=True)
         batch.sampling_info.watermark = object()
         result.next_token_ids = torch.tensor([59, 61])
         graph_io.relay_result(batch, result, indices)
@@ -158,6 +162,7 @@ class TestDeferredThenEagerDecode(CustomTestCase):
             has_sampled_token_ids=True,
             next_token_ids=published,
             can_run_cuda_graph=True,
+            logits_output=None,
         )
         deferred = _decode_batch()
         scheduler._relay_forward_payload(deferred, indices, result)
@@ -229,6 +234,15 @@ class TestUocrGreedyGraph(CustomTestCase):
         graph.before_forward(eager, replays_graph=False, decode_graph_runner=None)
         self.assertIsNone(graph.recorded_ids(logits, eager))
         self.assertIsNone(graph.recorded_ids(logits, replayed))
+
+    def test_a_grammar_step_samples_instead_of_taking_the_graph_argmax(self):
+        """The in-graph argmax ran before the grammar mask, so it cannot stand in."""
+        graph = UocrGreedyGraph(max_bs=4, device="cpu")
+        logits = Mock(next_token_logits=torch.zeros(2, 5))
+        batch = _decode_batch()
+        batch.sampling_info.grammars = [object(), None]
+        graph.before_forward(batch, replays_graph=True, decode_graph_runner=None)
+        self.assertIsNone(graph.recorded_ids(logits, batch))
 
 
 def _scheduler_for(architecture, training_stage):
@@ -362,6 +376,7 @@ class TestFlushWithDocumentState(CustomTestCase):
         ):
             setattr(scheduler, name, Mock())
         scheduler.hisparse_coordinator = None
+        scheduler.sampling_params_pool = idle_sampling_params_pool()
         scheduler.init_request_retirer()
 
         with patch("sglang.srt.managers.utils.get_serving"):

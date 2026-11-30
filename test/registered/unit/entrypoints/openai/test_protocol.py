@@ -492,6 +492,55 @@ class TestChatCompletionRequest(CustomTestCase):
         )
         self.assertNotIn("json_schema", sampling_params)
 
+    def test_legacy_schema_must_be_an_object(self):
+        """A non-object legacy `schema` is a validation error (400), not a 500."""
+        for schema in (True, False):
+            with self.subTest(schema=schema):
+                with self.assertRaises(ValidationError):
+                    self._chat_request(
+                        response_format={"type": "json_schema", "schema": schema}
+                    )
+
+    def test_legacy_empty_schema_is_converted(self):
+        """An empty legacy `schema` is a schema, not a missing one."""
+        request = self._chat_request(
+            response_format={"type": "json_schema", "schema": {}}
+        )
+        self.assertEqual(request.response_format.json_schema.schema_, {})
+        sampling_params = request.to_sampling_params(
+            stop=[], model_generation_config={}
+        )
+        self.assertEqual(json.loads(sampling_params["json_schema"]), {})
+
+    def test_legacy_schema_properties_must_be_an_object(self):
+        """A present non-object legacy `properties`, null included, is a 400.
+
+        Accepting it let the grammar backend reject it later, which a streaming
+        client saw as an SSE error under HTTP 200.
+        """
+        for properties in (["strict"], None):
+            with self.subTest(properties=properties):
+                with self.assertRaises(ValidationError):
+                    self._chat_request(
+                        response_format={
+                            "type": "json_schema",
+                            "schema": {"type": "object", "properties": properties},
+                        }
+                    )
+
+    def test_legacy_schema_keeps_boolean_strict_property(self):
+        """Only a model-field `strict` subschema is taken as the strict switch;
+        a boolean `strict` subschema stays in the schema."""
+        request = self._chat_request(
+            response_format={
+                "type": "json_schema",
+                "schema": {"type": "object", "properties": {"strict": True}},
+            }
+        )
+        json_schema = request.response_format.json_schema
+        self.assertIsNone(json_schema.strict)
+        self.assertEqual(json_schema.schema_["properties"], {"strict": True})
+
     def test_non_strict_response_format_constraint_gated_on_renderer(self):
         request = ChatCompletionRequest(
             model="test-model",

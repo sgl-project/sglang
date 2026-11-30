@@ -48,6 +48,7 @@ from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_o
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_override
@@ -108,7 +109,7 @@ class _DecodeNode:
         self.next_room = 1000
         self.req_to_token_pool = DecodeReqToTokenPool(
             size=ROWS,
-            max_context_len=pool_size,
+            row_width=pool_size,
             device="cpu",
             enable_memory_saver=False,
             pre_alloc_size=ROWS,
@@ -182,6 +183,11 @@ class _DecodeNode:
             last_batch=None,
             tree_cache=self.tree_cache,
             req_to_token_pool=self.req_to_token_pool,
+            sampling_params_pool=SamplingParamsPool(
+                num_rows=self.req_to_token_pool.req_to_token.shape[0],
+                vocab_size=1,
+                device="cpu",
+            ),
             token_to_kv_pool_allocator=self.allocator,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             max_running_requests=ROWS,
@@ -213,6 +219,7 @@ class _DecodeNode:
             beam_coordinator=SimpleNamespace(retire_group=lambda req: None),
             hisparse_coordinator=None,
             uocr_runtime=None,
+            sampling_params_pool=s.sampling_params_pool,
             send_abort_output=lambda abort_req, req: None,
             stream_output=lambda *a, **k: None,
         )

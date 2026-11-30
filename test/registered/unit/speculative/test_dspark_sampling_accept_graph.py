@@ -9,6 +9,8 @@ import msgspec
 import pytest
 import torch
 
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_pipeline import VerifyRoute
 from sglang.srt.speculative.dspark_components import dspark_sampling_accept_graph as sag
 from sglang.srt.speculative.dspark_components import (
     dspark_verify,
@@ -16,10 +18,15 @@ from sglang.srt.speculative.dspark_components import (
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
 
 STRIDE = 6
 GAMMA = STRIDE - 1
@@ -33,16 +40,11 @@ def _tp_sync():
 
 def _sampling_info(**overrides):
     fields = dict(
-        is_any_greedy=False,
-        is_all_greedy=False,
-        need_top_k_sampling=False,
-        need_top_p_sampling=False,
+        facts=SamplingFacts(),
         has_custom_logit_processor=False,
-        acc_additive_penalties=None,
-        acc_scaling_penalties=None,
-        penalizer_orchestrator=None,
-        grammar_mask=None,
+        step_penalties=None,
         logit_bias=None,
+        watermark=None,
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -57,7 +59,11 @@ def _worker(enabled=True, mode="static"):
 
 def _eligible(worker, info, *, folded=True, grammar=False, sim_bonus=None):
     return worker._sampling_graph_eligible(
-        batch=SimpleNamespace(has_grammar=grammar),
+        route=VerifyRoute.derive(
+            info,
+            has_grammar=grammar,
+            has_watermark=info is not None and info.watermark is not None,
+        ),
         proposal_folded=folded,
         sampling_info=info,
         simulate_bonus_sampling_info=sim_bonus,
@@ -69,9 +75,11 @@ def test_routes_only_all_sampled_static_steps():
     assert _eligible(worker, _sampling_info())
     # Greedy and mixed batches keep the greedy fold / the eager mixed accept.
     assert not _eligible(worker, None)
-    assert not _eligible(worker, _sampling_info(is_any_greedy=True))
-    assert not _eligible(worker, _sampling_info(need_top_k_sampling=True))
-    assert not _eligible(worker, _sampling_info(need_top_p_sampling=True))
+    assert not _eligible(worker, _sampling_info(facts=SamplingFacts(any_greedy=True)))
+    assert not _eligible(worker, _sampling_info(facts=SamplingFacts(need_top_k=True)))
+    assert not _eligible(worker, _sampling_info(facts=SamplingFacts(need_top_p=True)))
+    assert not _eligible(worker, _sampling_info(facts=SamplingFacts(need_min_p=True)))
+    assert not _eligible(worker, _sampling_info(watermark=object()))
     assert not _eligible(worker, _sampling_info(logit_bias=torch.zeros(1)))
     assert not _eligible(worker, _sampling_info(), folded=False)
     assert not _eligible(worker, _sampling_info(), grammar=True)
@@ -135,6 +143,7 @@ def _eager_reference(io, sampler, bs, rejection_noise=None):
         target_logits=io.logits[: bs * STRIDE],
         draft_block=block,
         sampling_info=info,
+        route=VerifyRoute(adjusts_logits=False, need_truncated_sampling=False),
         draft_input=None,
         gamma=GAMMA,
         verify_num_draft_tokens=STRIDE,
