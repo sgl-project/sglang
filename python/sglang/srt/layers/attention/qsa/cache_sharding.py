@@ -76,8 +76,8 @@ def validate_qsa_cache_sharding(
 ) -> None:
     if sharding_size == 1:
         return
-    if device != "cuda":
-        raise ValueError("QSA cache sharding currently requires CUDA")
+    if device != "cuda" or torch.version.hip is not None:
+        raise ValueError("QSA cache sharding currently requires NVIDIA CUDA")
     if not is_qsa:
         raise ValueError("QSA cache sharding requires a QSA model")
     if sharding_size < 1 or tp_size % sharding_size:
