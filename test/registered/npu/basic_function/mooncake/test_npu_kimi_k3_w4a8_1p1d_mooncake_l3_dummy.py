@@ -46,7 +46,7 @@ from sglang.test.ci.ci_register import register_npu_ci
 logger = logging.getLogger(__name__)
 
 register_npu_ci(
-    est_time=2400,
+    est_time=800,
     suite="",
     nightly=True,
     disabled="mooncake testcase",

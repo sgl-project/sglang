@@ -1,10 +1,11 @@
 # Key-model performance/accuracy data collection for NPU releases.
 #
 # Runs the curated release case: the multi-node 1P1D DeepSeek-V4-Flash-0731 W8A8
-# accuracy case (GPQA plus the L2/L3 Mooncake HiCache hit-rate check) through
-# the multi-node template. Metrics land in the versioned shared-disk
-# layout (/root/.cache/tests/output/...) consumed by the data dashboard, and are
-# also uploaded as workflow artifacts for direct download.
+# dummy-weight case (PD hand-off, basic serving, and the L2/L3 Mooncake HiCache
+# hit-rate check) through the multi-node template. Metrics land in the
+# versioned shared-disk layout (/root/.cache/tests/output/...) consumed by the
+# data dashboard, and are also uploaded as workflow artifacts for direct
+# download.
 #
 name: Release Model Data (NPU)
 
@@ -24,10 +25,10 @@ on:
         type: string
         default: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060'
       use_image_sglang:
-        description: "If 'false' (default), the job imports sglang from the checked-out source. Set 'true' to use the image's site-packages."
+        description: "If 'true' (default), the job imports sglang from the image's site-packages. Set 'false' to use the checked-out source."
         required: false
         type: string
-        default: 'false'
+        default: 'true'
 
 concurrency:
   group: npu-release-model-data-${{ github.ref }}
@@ -93,11 +94,11 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Multi-node PD separation: DeepSeek-V4-Flash-0731 W8A8 1P1D (16 NPUs per
-  # side), with the topology declared by the case's NPU_TEST_RESOURCE_INFO
-  # rather than here. The case file runs both its test methods: GPQA accuracy
-  # and the GSP L2/L3 HiCache hit-rate check, with the L3 Mooncake store
-  # started by the case on the prefill node.
+  # Multi-node PD separation: DeepSeek-V4-Flash-0731 W8A8 dummy weights in
+  # 1P1D (16 NPUs per side), with the topology declared by the case's
+  # NPU_TEST_RESOURCE_INFO rather than here. The case file runs its basic
+  # completion test plus the GSP L2/L3 HiCache hit-rate checks, with the L3
+  # Mooncake store started by the case on the prefill node.
   collect-multi-node:
     name: ${{ matrix.name }}
     needs: [metadata, prepare-sgl-router]
@@ -106,18 +107,16 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - name: test_npu_deepseek_v4_flash_0731_w8a8_1p1d_16p_gpqa
-            test_type: accuracy
-            test_case: test/registered/npu/accuracy/deepseek_v4_flash/test_npu_deepseek_v4_flash_0731_w8a8_1p1d_16p_gpqa.py
+          - name: test_npu_deepseek_v4_flash_0731_w8a8_1p1d_16p_mooncake_dummy
+            test_type: perf
+            test_case: test/registered/npu/basic_function/mooncake/test_npu_deepseek_v4_flash_0731_w8a8_1p1d_16p_mooncake_dummy.py
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
       runner: linux-amd64-cpu-4
       test_type: ${{ matrix.test_type }}
       test_config_name: ${{ matrix.name }}
       test_case: ${{ matrix.test_case }}
-      # Release data is collected on gsm8k (the case declares its baseline in
-      # dataset_baselines); NPU_ACCURACY_DATASET overrides datasets=["gpqa_diamond"].
-      accuracy_dataset: gsm8k
+      # Release data is collected from the case's dumped metrics.
       # workflow_dispatch defaults the image; pull_request runs have no inputs,
       # so fall back to the a3 image here as well.
       image: ${{ inputs.image || 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060' }}
@@ -125,7 +124,7 @@ jobs:
       # from the test case's NPU_TEST_RESOURCE_INFO mapping.
       container_patches: ${{ matrix.container_patches || '' }}
       run_start_metadata: ${{ needs.metadata.outputs.run_start_metadata }}
-      use_image_sglang: ${{ inputs.use_image_sglang || 'false' }}
+      use_image_sglang: ${{ inputs.use_image_sglang || 'true' }}
       test_method: ${{ matrix.test_method || '' }}
       sgl_router_artifact: sgl-router-aarch64-npu-obs
     secrets: inherit
