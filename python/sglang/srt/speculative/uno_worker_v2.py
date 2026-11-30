@@ -254,8 +254,7 @@ class UnoWorkerV2(BaseSpecWorker):
         if sampling_info.facts.edits_logits:
             raise NotImplementedError(
                 "UNO does not support logit adjustments (grammar, penalties, "
-                "logit bias, custom logit processors, watermarks, or "
-                "SGLANG_SANITIZE_NAN_LOGITS)."
+                "logit bias, custom logit processors, or watermarks)."
             )
 
         if batch.return_logprob:
