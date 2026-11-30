@@ -1799,9 +1799,7 @@ class HybridCacheController(BaseHiCacheController):
         return agreed_pages * self.page_size
 
     def _lease_agreed_prefix(self, operation, pages: int) -> None:
-        """A query leases only the windows ending at this rank's longest
-        restorable prefix. When the ranks agree on a shorter one, query it
-        again so the windows the prefetch reads are leased too."""
+        """Re-query an agreed prefix shorter than this rank's longest hit, which its query did not lease."""
         local = operation.pool_storage_result.restorable_prefix_pages
         if pages == 0 or not local or pages >= max(local):
             return
@@ -1812,7 +1810,6 @@ class HybridCacheController(BaseHiCacheController):
                 self._storage_read_extra_info(operation),
             )
         except Exception:
-            # Unleased windows only risk a failed read, which drops the hit.
             logger.warning("HiCache storage lease query failed", exc_info=True)
 
     def _move_pool_indices(

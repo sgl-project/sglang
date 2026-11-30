@@ -427,8 +427,6 @@ class UnifiedCacheLinkerWrapper:
             restorable, num_pages=len(tail_hashes), device_hit_pages=0
         )
         if hit_pages:
-            # A failed layer-wise load aborts its batch, so every rank must hold
-            # the agreed prefix before it is committed.
             leased = torch.tensor(
                 self._lease_agreed_prefix(req.rid, tail_hashes, restorable, hit_pages),
                 dtype=torch.int,
@@ -707,12 +705,7 @@ class UnifiedCacheLinkerWrapper:
     def _lease_agreed_prefix(
         self, rid: str, hashes: list[str], restorable: list[int], pages: int
     ) -> bool:
-        """Whether this rank can still restore the agreed ``pages``.
-
-        A lookup leases only the windows ending at this rank's longest
-        restorable prefix. When the ranks agree on a shorter one, look it up
-        again so the windows the load reads are leased too.
-        """
+        """Re-look up an agreed prefix shorter than this rank's longest hit, which its lookup did not lease."""
         if pages >= max(restorable, default=0):
             return True
         lookups = [

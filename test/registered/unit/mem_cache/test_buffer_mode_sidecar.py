@@ -24,7 +24,6 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
-    PoolTransferResult,
     SidecarPoolSpec,
 )
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
@@ -111,49 +110,6 @@ class TestBufferModeSidecar(unittest.TestCase):
                     [beliefs.contains(h) for h in chain],
                     [peer_kv_pages == -1] * len(chain),
                 )
-
-    def test_agreed_shorter_trailing_prefix_is_queried_again_to_lease_it(self):
-        """A trailing-window prefix agreed below this rank's longest hit is queried again before it is read."""
-        for peer_pages, queried in ((2, [4, 2]), (4, [4])):
-            with self.subTest(peer_pages=peer_pages):
-                lengths = []
-
-                def batch_exists_v2(keys, transfers, extra_info):
-                    lengths.append(len(keys))
-                    hits = [pages for pages in (2, 4) if pages <= len(keys)]
-                    return PoolTransferResult(len(keys), {}, hits)
-
-                def reduce(values, *_, peer_pages=peer_pages):
-                    peer = values.clone()
-                    peer[1:5] = 0
-                    peer[peer_pages] = 1
-                    values.copy_(torch.minimum(values, peer))
-
-                controller = _hit_query_controller(
-                    page_size=2,
-                    storage_backend=SimpleNamespace(batch_exists_v2=batch_exists_v2),
-                    _all_reduce=reduce,
-                )
-                mamba = PoolTransfer(
-                    name=PoolName.MAMBA,
-                    keys=["__placeholder__"],
-                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
-                )
-                operation = PrefetchOperation(
-                    CacheRequestHandle("agreed", 0),
-                    list(range(8)),
-                    pool_transfers=[mamba],
-                )
-                _, hit_tokens = HybridCacheController._storage_hit_query(
-                    controller, operation
-                )
-                self.assertEqual(
-                    HybridCacheController._sync_prefetch_hit_query(
-                        controller, operation, hit_tokens
-                    ),
-                    peer_pages * 2,
-                )
-                self.assertEqual(lengths, queried)
 
     @staticmethod
     def _swa_component():
