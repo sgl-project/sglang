@@ -1646,9 +1646,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "The server is not configured to enable custom logit processor. "
                     "Please set `--enable-custom-logit-processor` to enable this feature."
                 )
-            self._validate_bidir_prefix_len(
-                obj=obj, input_ids=input_ids, input_token_num=input_token_num
-            )
+            self._validate_bidir_prefix_len(obj=obj, input_ids=input_ids)
             if (
                 obj.return_sampling_mask
                 and obj.custom_logit_processor
@@ -1676,61 +1674,80 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         *,
         obj: GenerateReqInput,
         input_ids: Optional[List[int]],
-        input_token_num: int,
     ) -> None:
         if obj.bidir_prefix_len is None:
             return
         if type(obj.bidir_prefix_len) is not int or obj.bidir_prefix_len < -1:
             raise ValueError(
-                "bidir_prefix_len must be an integer >= -1 for each prompt; "
+                "bidir_prefix_len must be an integer >= -1 for each prompt, "
                 f"got {obj.bidir_prefix_len!r}."
             )
         if obj.bidir_prefix_len < 0:
             return
+        from transformers import PretrainedConfig
+
+        hf_text_cfg = self.model_config.hf_text_config
+        if isinstance(hf_text_cfg, PretrainedConfig):
+            hf_text_dict = hf_text_cfg.to_dict()
+        elif isinstance(hf_text_cfg, dict):
+            hf_text_dict = hf_text_cfg
+        elif hf_text_cfg is not None:
+            hf_text_dict = vars(hf_text_cfg)
+        else:
+            hf_text_dict = {}
+        attn_chunk = hf_text_dict.get("attention_chunk_size")
+        architectures = self.model_config.hf_config.architectures or ()
+        sliding_window = self.model_config.sliding_window_size
         budget_ratio = get_schedule().shortest_prefill_budget_min_ratio
+        memory = get_memory()
         if (
             attention_backends()[0] != "triton"
             or get_schedule().page_size != 1
-            # Hybrid SWA window pools price and cut a prompt by its chunks,
-            # never validated with block boundaries.
             or self.model_config.is_hybrid_swa
+            or (sliding_window is not None and sliding_window > 0)
+            or (isinstance(attn_chunk, int) and attn_chunk > 0)
+            or self.model_config.is_encoder_decoder
+            or not self.model_config.is_generation
+            or hf_text_dict.get("is_causal") is False
+            or bool(hf_text_dict.get("use_bidirectional_attention"))
+            or "HrmTextForCausalLM" in architectures
+            or get_exec().dllm.dllm_algorithm is not None
+            or memory.enable_flexkv
+            or memory.radix_cache_backend == "flexkv"
             or get_exec().deterministic.enable_deterministic_inference
             or get_parallel().attn_dcp_size > 1
-            # Two-batch overlap cannot split the block boundaries.
             or get_exec().overlap.enable_two_batch_overlap
-            # The shortest-prefill budget can cap every pass below the whole prompt;
-            # an unset ratio resolves to 1/8, as in ShortestPrefillLoadScaling.resolve.
             or (
                 get_schedule().shortest_prefill_boundary_halving_chunks
                 and (budget_ratio is None or 0 < budget_ratio < 1)
             )
         ):
             raise ValueError(
-                "bidir_prefix_len requires --attention-backend triton with "
-                "--page-size 1 and no hybrid sliding-window (SWA) KV pools, "
-                "without --enable-deterministic-inference, DCP, "
-                "--enable-two-batch-overlap or a "
-                "--shortest-prefill-boundary-halving-chunks prefill token "
-                "budget."
+                "bidir_prefix_len requires a causal generation model with "
+                "--attention-backend triton, --page-size 1, and no sliding-window, "
+                "chunked local attention, FlexKV, dLLM, "
+                "--enable-deterministic-inference, DCP, --enable-two-batch-overlap, "
+                "or --shortest-prefill-boundary-halving-chunks token budget."
             )
         if obj.session_params is not None:
-            # Legacy sessions prepend history, which would shift the boundary;
-            # radix-native sessions (session_id) are fine.
             raise ValueError("bidir_prefix_len cannot be combined with session_params.")
         if obj.contains_mm_input():
-            # The state digest hashes token ids before media pads are filled in.
             raise ValueError(
                 "bidir_prefix_len cannot be combined with multimodal input."
             )
-        prompt_len = len(input_ids) if input_ids is not None else 0
+        prompt_len = (
+            len(obj.input_embeds)
+            if obj.input_embeds is not None
+            else (len(input_ids) if input_ids is not None else 0)
+        )
         chunk = get_schedule().chunked_prefill_size
         if obj.bidir_prefix_len > prompt_len or (
-            chunk is not None and 0 < chunk < input_token_num
+            chunk is not None and 0 < chunk < prompt_len
         ):
             raise ValueError(
                 f"bidir_prefix_len ({obj.bidir_prefix_len}) must lie within "
                 f"the prompt ({prompt_len} tokens), and the prompt must fit "
-                f"in --chunked-prefill-size ({chunk}); got {input_token_num}."
+                f"in --chunked-prefill-size ({chunk})."
             )
 
     def _validate_joint_schema_request(

@@ -522,6 +522,8 @@ def _local_prefill_cuda_graph_vote(
             and local_batch.seq_lens_cpu.numel() > 0
             else None
         ),
+        has_bidir_blocks=mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+        and any(r.bidir_prefix_len >= 0 for r in local_batch.reqs),
     )
 
 

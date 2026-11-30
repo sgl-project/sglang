@@ -76,6 +76,111 @@ class TestValidateInputLength(CustomTestCase):
                 )
             )
 
+    def test_bidir_validation_rejects_unsupported_configs_and_measures_embeds(self):
+        from sglang.srt.managers.io_struct import GenerateReqInput
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.tokenizer_manager import TokenizerManager
+        from sglang.srt.runtime_context import get_context
+
+        # Validate error wording has no semicolons on bidir length overflow.
+        req_over = _req(1019)
+        req_over.bidir_prefix_len = 4
+        msg = validate_input_length(
+            req_over,
+            max_req_input_len=1018,
+            allow_auto_truncate=True,
+            is_multimodal=False,
+        )
+        self.assertIsNotNone(msg)
+        self.assertNotIn(chr(59), msg)
+
+        def _base_cfg(**overrides):
+            cfg = SimpleNamespace(
+                is_hybrid_swa=False,
+                sliding_window_size=None,
+                is_encoder_decoder=False,
+                is_generation=True,
+                hf_config=SimpleNamespace(architectures=["Qwen2ForCausalLM"]),
+                hf_text_config=SimpleNamespace(
+                    attention_chunk_size=None,
+                    is_causal=True,
+                    use_bidirectional_attention=False,
+                ),
+            )
+            for k, v in overrides.items():
+                setattr(cfg, k, v)
+            return cfg
+
+        tm = TokenizerManager.__new__(TokenizerManager)
+        override = get_context().override_server_args(
+            attention_backend="triton",
+            page_size=1,
+            chunked_prefill_size=16,
+            enable_deterministic_inference=False,
+            enable_two_batch_overlap=False,
+        )
+        override.install()
+        self.addCleanup(override.restore)
+
+        # Accepts input_embeds and measures embeds length over input_ids.
+        tm.model_config = _base_cfg()
+        emb_obj = GenerateReqInput(input_embeds=[[0.1, 0.2]] * 6, bidir_prefix_len=4)
+        tm._validate_bidir_prefix_len(obj=emb_obj, input_ids=None)
+        both_obj = GenerateReqInput(
+            input_ids=[1, 2], input_embeds=[[0.1, 0.2]] * 6, bidir_prefix_len=5
+        )
+        tm._validate_bidir_prefix_len(obj=both_obj, input_ids=[1, 2])
+        with self.assertRaises(ValueError) as ctx:
+            tm._validate_bidir_prefix_len(
+                obj=GenerateReqInput(input_embeds=[[0.1, 0.2]] * 4, bidir_prefix_len=5),
+                input_ids=[1] * 8,
+            )
+        self.assertNotIn(chr(59), str(ctx.exception))
+
+        # Rejects unsupported model and cache configurations.
+        bad_configs = [
+            _base_cfg(sliding_window_size=128),
+            _base_cfg(hf_text_config=SimpleNamespace(attention_chunk_size=64)),
+            _base_cfg(is_encoder_decoder=True),
+            _base_cfg(is_generation=False),
+            _base_cfg(hf_text_config=SimpleNamespace(is_causal=False)),
+            _base_cfg(hf_text_config=SimpleNamespace(use_bidirectional_attention=True)),
+            _base_cfg(hf_config=SimpleNamespace(architectures=["HrmTextForCausalLM"])),
+        ]
+        probe = GenerateReqInput(input_ids=[1, 2, 3, 4], bidir_prefix_len=2)
+        for bad in bad_configs:
+            tm.model_config = bad
+            with self.assertRaises(ValueError):
+                tm._validate_bidir_prefix_len(obj=probe, input_ids=[1, 2, 3, 4])
+
+        tm.model_config = _base_cfg()
+        for server_kwargs in (
+            dict(dllm_algorithm="LowConfidence"),
+            dict(enable_flexkv=True),
+            dict(radix_cache_backend="flexkv"),
+        ):
+            ov2 = get_context().override_server_args(
+                attention_backend="triton", page_size=1, **server_kwargs
+            )
+            ov2.install()
+            try:
+                with self.assertRaises(ValueError):
+                    tm._validate_bidir_prefix_len(obj=probe, input_ids=[1, 2, 3, 4])
+            finally:
+                ov2.restore()
+
+        # Scheduler rejects non-hybrid sliding_window_size > 0 too.
+        sched = Scheduler.__new__(Scheduler)
+        sched.token_to_kv_pool_allocator = SimpleNamespace(window_pool_names=lambda: ())
+        sched.sliding_window_size = 128
+        sched.truncation_align_size = None
+        sched.chunked_prefill_size = 16
+        err = sched._validate_bidir_prompt_cut(
+            SimpleNamespace(bidir_prefix_len=2, origin_input_ids=[1, 2, 3, 4])
+        )
+        self.assertIsNotNone(err)
+        self.assertNotIn(chr(59), err)
+
 
 if __name__ == "__main__":
     unittest.main()

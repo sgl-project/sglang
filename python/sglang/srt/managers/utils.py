@@ -387,7 +387,7 @@ def get_input_length_error(
         )
     if is_bidir:
         return (
-            f"{error_msg}Use a shorter input; "
+            f"{error_msg}Use a shorter input because "
             "a bidir_prefix_len prompt is never truncated."
         )
     return f"{error_msg}Use a shorter input or enable --allow-auto-truncate."

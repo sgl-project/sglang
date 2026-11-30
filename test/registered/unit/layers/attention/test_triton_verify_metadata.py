@@ -275,6 +275,117 @@ def test_unified_target_verify_uses_resolved_metadata(with_spec_info):
     )
 
 
+def test_bidir_triton_guards_non_causal_swa_fp8_hip_and_one_shot(monkeypatch):
+    from sglang.srt.layers.attention import triton_backend as tb_mod
+    from sglang.srt.layers.attention import triton_backend_hip as hip_mod
+    from sglang.srt.models.deepseek_common import attention_backend_handler as abh
+
+    backend = _make_extend_backend(batch_size=1, deterministic=False)
+    backend.forward_metadata.block_boundaries = torch.tensor(
+        [[2, 4]], dtype=torch.int32
+    )
+    backend.use_dense_fp8_chunked_prefill = True
+    q = torch.zeros((4, 1, 4))
+    fwd = SimpleNamespace(
+        batch_size=1,
+        forward_mode=ForwardMode.EXTEND,
+        mha_one_shot=False,
+        attn_attend_prefix_cache=True,
+        out_cache_loc=torch.zeros(4, dtype=torch.int64),
+        extend_seq_lens=torch.tensor([4], dtype=torch.int32),
+        extend_seq_lens_cpu=[4],
+        seq_lens=torch.tensor([4], dtype=torch.int64),
+        bidir_blocks=[(2, 4)],
+    )
+
+    # Non-causal, SWA, and HIP anchored window layers fail closed under bidir.
+    layer_enc = _make_layer(sliding_window_size=-1)
+    layer_enc.attn_type = AttentionType.ENCODER_ONLY
+    layer_enc.window_anchor_at_start = False
+    with pytest.raises(NotImplementedError):
+        backend.forward_extend(q, q, q, layer_enc, fwd, save_kv_cache=False)
+
+    layer_swa = _make_layer(sliding_window_size=16)
+    layer_swa.window_anchor_at_start = False
+    with pytest.raises(NotImplementedError):
+        backend.forward_extend(q, q, q, layer_swa, fwd, save_kv_cache=False)
+
+    layer_anchor = _make_layer(sliding_window_size=-1)
+    layer_anchor.window_anchor_at_start = True
+    monkeypatch.setattr(tb_mod, "_is_hip", True)
+    monkeypatch.setattr(tb_mod, "_hip", hip_mod, raising=False)
+    monkeypatch.setattr(
+        hip_mod,
+        "anchored_window_kv",
+        lambda _b, _l, _f: (
+            torch.zeros(2, dtype=torch.int32),
+            torch.zeros(1, dtype=torch.int64),
+        ),
+    )
+    monkeypatch.setattr(hip_mod, "check_extend", lambda *_a: None)
+    with pytest.raises(NotImplementedError):
+        backend.forward_extend(q, q, q, layer_anchor, fwd, save_kv_cache=False)
+
+    # Dense FP8 chunked MHA, dense one-shot, DeepSeek FP8 prefill, and HIP shortcuts reject bidir.
+    fp8_layer = SimpleNamespace(
+        tp_q_head_num=12,
+        tp_k_head_num=12,
+        qk_head_dim=192,
+        v_head_dim=128,
+        sliding_window_size=-1,
+        logit_cap=0.0,
+    )
+    fp8_q = torch.zeros((4, 12, 192), dtype=torch.float8_e4m3fn)
+    fp8_v = torch.zeros((4, 12, 128), dtype=torch.float8_e4m3fn)
+    assert not backend._can_run_dense_fp8_chunked_mha(
+        fp8_q, fp8_q, fp8_v, fp8_layer, fwd
+    )
+    with pytest.raises(NotImplementedError):
+        backend._forward_extend_dense_one_shot(
+            q, q, q, q, layer_enc, fwd, causal=True, logits_soft_cap=0.0
+        )
+
+    hip_be = SimpleNamespace(
+        forward_metadata=SimpleNamespace(
+            custom_mask=None,
+            block_boundaries=torch.tensor([[2, 4]], dtype=torch.int32),
+            max_extend_len=4,
+        ),
+        dllm_attention=None,
+        is_hip_dspark_draft=True,
+    )
+    hip_layer = SimpleNamespace(
+        k_scale=None,
+        window_anchor_at_start=False,
+        xai_temperature_len=None,
+        qk_head_dim=64,
+        v_head_dim=64,
+    )
+    assert not hip_mod.takes_rel_extend(hip_be, torch.zeros(1), None, hip_layer)
+    assert not hip_mod.takes_draft_block(hip_be, hip_layer, None, None, None, 0.0, -1)
+
+    monkeypatch.setattr(abh, "_is_hip", True)
+    monkeypatch.setattr(abh, "is_gfx95_supported", lambda: True)
+    monkeypatch.setattr(abh.envs.SGLANG_TRITON_FP8_PREFILL_ATTN, "get", lambda: True)
+    monkeypatch.setattr(abh, "get_parallel", lambda: SimpleNamespace(dcp_enabled=False))
+    ds_attn = SimpleNamespace(
+        kv_cache_dtype="fp8_e4m3",
+        num_local_heads=12,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        kv_lora_rank=512,
+    )
+    ds_fwd = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        extend_prefix_lens_cpu=[4],
+        bidir_blocks=[(2, 4)],
+    )
+    assert not abh._can_use_triton_dense_fp8_prefill(ds_attn, ds_fwd)
+    ds_fwd.bidir_blocks = None
+    assert abh._can_use_triton_dense_fp8_prefill(ds_attn, ds_fwd)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
 

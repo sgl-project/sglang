@@ -2024,10 +2024,12 @@ class Scheduler(
             return None
         # Window pools (a speculative draft's too) price a re-prefill by its chunk,
         # so the largest cut that fits after a retraction can split the prompt.
-        if self.token_to_kv_pool_allocator.window_pool_names():
+        if self.token_to_kv_pool_allocator.window_pool_names() or (
+            self.sliding_window_size is not None and self.sliding_window_size > 0
+        ):
             return (
-                "bidir_prefix_len cannot run with sliding-window KV pools "
-                "(the model's or a speculative draft's)."
+                "bidir_prefix_len cannot run with sliding-window attention "
+                "or sliding-window KV pools."
             )
         align = self.truncation_align_size
         if align is None:
@@ -2043,7 +2045,7 @@ class Scheduler(
         return (
             f"A bidir_prefix_len prompt may have at most {max_len} tokens on this "
             f"server, the chunked prefill size {chunk} rounded down to its "
-            f"{align}-token chunk alignment; got {len(req.origin_input_ids)}."
+            f"{align}-token chunk alignment, got {len(req.origin_input_ids)}."
         )
 
     def init_request_dispatcher(self):

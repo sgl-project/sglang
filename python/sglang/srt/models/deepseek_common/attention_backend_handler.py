@@ -224,6 +224,7 @@ def _can_use_triton_dense_fp8_prefill(attn, forward_batch) -> bool:
         and attn.kv_lora_rank == 512
         and not get_parallel().dcp_enabled
         and forward_batch.forward_mode.is_extend_without_speculative()
+        and forward_batch.bidir_blocks is None
         and prefix_lens is not None
         and any(prefix_lens)
     )
