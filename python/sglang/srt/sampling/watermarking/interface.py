@@ -34,21 +34,22 @@ class SampleWatermark(Protocol):
     """One ordinary sampling step's watermark, bound to its forward batch.
 
     ``apply`` edits logits only and leaves the draw to the pipeline;
-    ``fused_sample`` is a fast path that runs the stage and the draw in one kernel.
+    ``sample_if_fused`` is a fast path that runs the stage and the draw in one
+    kernel. An algorithm subclasses this and overrides what it has.
     """
 
     # Batch rows whose request top-p and min-p the stage already applied, which
     # the stock sampler draws with top_p=1 and min_p=0; None when there are none.
-    request_filtered_rows: Optional[Tensor]
+    request_filtered_rows: Optional[Tensor] = None
 
-    def fused_sample(self, logits: Tensor, *, keep_logits: bool) -> Optional[Tensor]:
+    def sample_if_fused(self, logits: Tensor, *, keep_logits: bool) -> Optional[Tensor]:
         """The step's token ids, from the stage and the draw in one kernel; None
         when the algorithm has no such kernel for this step, and the pipeline
         runs ``apply`` and the stock sampler instead. With token ids the stock
         sampler is skipped whole: no logprobs, no sampling masks, no grammar or
         TP token all-reduce; ``commit`` still runs on them, so this must not
         commit them."""
-        ...
+        return None
 
     def apply(self, logits: Tensor, *, keep_logits: bool) -> Optional[Tensor]:
         """Watermark ``logits`` in place; returns the pre-watermark logits iff
@@ -59,11 +60,12 @@ class SampleWatermark(Protocol):
 
 
 class VerifyWatermark(Protocol):
-    """One speculative verify's watermark, bound to its batch rows."""
+    """One speculative verify's watermark, bound to its batch rows. An algorithm
+    subclasses this."""
 
     # As in ``SampleWatermark``; the accept draws these rows with top_p=1 and
     # min_p=0.
-    request_filtered_rows: Optional[Tensor]
+    request_filtered_rows: Optional[Tensor] = None
 
     def apply(
         self,

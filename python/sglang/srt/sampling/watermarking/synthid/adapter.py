@@ -13,7 +13,7 @@ from sglang.srt.utils.device import is_cuda, rows_where
 
 from ..batch_layout import num_prefill_rows
 from ..config import SYNTHID_CONFIG_FIELDS, WatermarkRequestConfig
-from ..interface import NO_WATERMARK_VIEW_FIELDS
+from ..interface import NO_WATERMARK_VIEW_FIELDS, SampleWatermark, VerifyWatermark
 from .algorithm import SynthIDConfig
 from .watermark import FilterProbs, SynthIDWatermark
 
@@ -207,7 +207,7 @@ def _request_filter(
     return filter_probs
 
 
-class SynthIDSample:
+class SynthIDSample(SampleWatermark):
     def __init__(
         self,
         watermark: SynthIDWatermark,
@@ -223,19 +223,19 @@ class SynthIDSample:
         # apply runs the request filters of every row it watermarks.
         self.request_filtered_rows = rows.indices
 
-    def fused_sample(
+    def sample_if_fused(
         self, logits: torch.Tensor, *, keep_logits: bool
     ) -> Optional[torch.Tensor]:
         if not self._can_fuse(keep_logits):
             return None
-        slots, temperatures = self._seed_and_select(logits)
+        slots, temperatures = self._seed_sanitize_and_take(logits)
         return self.watermark.sample(logits, temperatures, slots)
 
     def apply(
         self, logits: torch.Tensor, *, keep_logits: bool
     ) -> Optional[torch.Tensor]:
         logprob_logits = logits.clone() if keep_logits else None
-        slots, temperatures = self._seed_and_select(logits)
+        slots, temperatures = self._seed_sanitize_and_take(logits)
         self.watermark.apply(
             logits,
             temperatures,
@@ -245,7 +245,7 @@ class SynthIDSample:
         )
         return logprob_logits
 
-    def _seed_and_select(
+    def _seed_sanitize_and_take(
         self, logits: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Seed the prefilled rows, sanitize ``logits``, and return the
@@ -285,7 +285,7 @@ class SynthIDSample:
         )
 
 
-class SynthIDVerify:
+class SynthIDVerify(VerifyWatermark):
     """``check_server_args`` requires rejection sampling, which allows only
     topk=1 drafts, so each row's draft is a chain whatever ``custom_mask`` holds."""
 
