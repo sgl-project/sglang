@@ -598,5 +598,7 @@ POSITIONAL_FIELD_ORDER = (
     "disaggregation_decode_first_token_stream",
     "mps_execution_backend",
     "allow_private_media_hosts",
+    "_moe_runner_backend_explicitly_set",
+    "_speculative_moe_runner_backend_explicitly_set",
 )
 # fmt: on
