@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import logging
 from dataclasses import dataclass
 from functools import lru_cache
@@ -16,6 +17,7 @@ from sglang.srt.layers.moe.moe_runner.base import (
 from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
 from sglang.srt.runtime_context import (
     cutedsl_moe_max_num_tokens,
+    get_disagg,
     get_parallel,
 )
 from sglang.srt.utils.log_utils import log_info_on_rank0, print_warning_once
@@ -290,6 +292,26 @@ def refresh_cutedsl_standard_scales_for_weight_update(
             current.copy_(new)
 
 
+def cutedsl_pdl_kwargs() -> dict:
+    """CuteDslMoEWrapper overrides for programmatic dependent launch: off on a PD
+    prefill server under SGLANG_DISABLE_CUTEDSL_MOE_PDL_ON_PREFILL, else the default."""
+    if (
+        envs.SGLANG_DISABLE_CUTEDSL_MOE_PDL_ON_PREFILL.get()
+        and get_disagg().disaggregation_mode == "prefill"
+    ):
+        return {"enable_pdl": False}
+    return {}
+
+
+@functools.lru_cache(maxsize=1)
+def _log_cutedsl_pdl_off() -> None:
+    log_info_on_rank0(
+        logger,
+        "CuteDSL MoE: PDL off on the prefill role "
+        "(SGLANG_DISABLE_CUTEDSL_MOE_PDL_ON_PREFILL)",
+    )
+
+
 def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
     """Lazily create CuteDslMoEWrapper and resolve scales on first forward.
 
@@ -348,6 +370,9 @@ def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
             situ_beta=layer.moe_runner_config.gemm1_alpha,
             situ_linear_beta=layer.moe_runner_config.gemm1_clamp_limit,
         )
+    pdl_kwargs = cutedsl_pdl_kwargs()
+    if pdl_kwargs:
+        _log_cutedsl_pdl_off()
     with torch.inference_mode(False):
         layer._cutedsl_wrapper = CuteDslMoEWrapper(
             num_experts=layer.num_experts,
@@ -368,6 +393,7 @@ def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
             swap_ab=use_cutedsl_moe_swap_ab(layer.w13_weight.device),
             **situ_kwargs,
             **(dict(swiglu_limit=swiglu_limit) if swiglu_limit is not None else {}),
+            **pdl_kwargs,
         )
 
         w1_alpha, fc2_input_scale, w2_alpha, used_input_scale = (

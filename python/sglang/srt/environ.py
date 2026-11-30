@@ -1485,6 +1485,10 @@ class Envs:
     SGLANG_TRTLLM_MLA_WORKSPACE_MB = EnvInt(_k31_gb_best(256, 150))
     # Use FlashInfer's fused atomic CUTLASS/CuTe DSL MoE finalize.
     SGLANG_FLASHINFER_MOE_FUSED_FINALIZE = EnvBool(False)
+    # PD prefill: build the CuteDSL MoE without programmatic dependent launch. On SM103
+    # its tuning can leave a 2-CTA FC1 unfinished under an early-launched FC2. PDL is
+    # in the tuning cache key, so such a server needs its own autotune seed.
+    SGLANG_DISABLE_CUTEDSL_MOE_PDL_ON_PREFILL = EnvBool(False)
     # Experimental Nemotron small-M NVFP4 path; validated only on SM120.
     SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT = EnvBool(False)
     # Master switch for the experimental TRT-LLM LoRA fast path; when OFF (default) every

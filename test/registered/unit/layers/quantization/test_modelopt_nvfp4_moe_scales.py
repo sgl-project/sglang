@@ -45,10 +45,12 @@ from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
 )
 
 # isort: on
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
     _use_cutedsl_moe_swap_ab,
+    cutedsl_pdl_kwargs,
     use_cutedsl_moe_swap_ab,
 )
 from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
@@ -151,6 +153,25 @@ class TestNvfp4MoeScaleLoading(CustomTestCase):
         with mock.patch("torch.cuda.get_device_capability") as get_capability:
             self.assertFalse(use_cutedsl_moe_swap_ab(torch.device("cpu")))
             get_capability.assert_not_called()
+
+    def test_cutedsl_pdl_stays_on_except_for_the_prefill_flag(self):
+        """Only a PD prefill server under the flag builds the MoE without PDL: decode
+        keeps it (off costs 3-6% per decode MoE call), and the default is unchanged."""
+        for mode, flag, expected in (
+            ("prefill", True, {"enable_pdl": False}),
+            ("decode", True, {}),
+            ("null", True, {}),
+            ("prefill", False, {}),
+        ):
+            with (
+                self.subTest(mode=mode, flag=flag),
+                envs.SGLANG_DISABLE_CUTEDSL_MOE_PDL_ON_PREFILL.override(flag),
+                mock.patch(
+                    "sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl.get_disagg",
+                    return_value=SimpleNamespace(disaggregation_mode=mode),
+                ),
+            ):
+                self.assertEqual(cutedsl_pdl_kwargs(), expected)
 
     def test_global_scales_keep_gate_up_order_across_weight_layouts(self):
         """Changing backend layout must not change which projection an alpha scales.
