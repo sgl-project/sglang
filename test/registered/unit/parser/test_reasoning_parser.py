@@ -1601,5 +1601,165 @@ class TestGraniteThinkingDetector(CustomTestCase):
         self.assertEqual(res.normal_text, "")
 
 
+class TestParseNonStreamStopTruncated(CustomTestCase):
+    """An EOS can cut the output before ``</think>``. The detector then has no
+    end marker and files everything under reasoning, leaving the response content
+    empty even though the model stopped on its own. ``parse_non_stream`` takes the
+    finish_reason so that case can reclassify the text.
+
+    The reclassification is deliberately limited to a token-based finish. When the
+    caller asked for the cut it knows what it will get, so a user ``stop`` string,
+    a ``stop_regex`` and a length cap all keep the detector's split.
+    """
+
+    TRUNCATED = "<think>the user asked hello, I should answer and append fei chang "
+    BODY = TRUNCATED[len("<think>") :]
+
+    # FINISH_MATCHED_TOKEN: `matched` is a token id (or a list of them).
+    EOS = {"type": "stop", "matched": 151643}
+    EOS_LIST = {"type": "stop", "matched": [151643, 100]}
+    # FINISH_MATCHED_STR / FINISHED_MATCHED_REGEX: `matched` is a str.
+    USER_STOP = {"type": "stop", "matched": "jingcai"}
+    STOP_REGEX = {"type": "stop", "matched": "jing.*", "_trim_str": "jingcai"}
+    LENGTH = {"type": "length", "length": 64}
+
+    def _parser(self, model_type="qwen3"):
+        return ReasoningParser(model_type, stream_reasoning=False, force_reasoning=True)
+
+    def test_caller_stop_token_id_is_not_a_natural_eos(self):
+        # `Req.get_stop_token_ids()` unions the caller's stop_token_ids with the
+        # EOS ids, so `stop_token_ids=[151668]` (`</think>`) also arrives as a
+        # token finish and `matched` is an int. It is the caller asking to stop
+        # there, not the model ending on its own.
+        parser = ReasoningParser(
+            "qwen3",
+            stream_reasoning=False,
+            force_reasoning=True,
+            request=SimpleNamespace(stop_token_ids=[151668]),
+        )
+        reasoning, normal = parser.parse_non_stream(
+            self.TRUNCATED, finish_reason={"type": "stop", "matched": 151668}
+        )
+        self.assertEqual(reasoning, self.BODY)
+        self.assertEqual(normal, "")
+        self.assertFalse(parser.reasoning_promoted_to_content)
+
+    def test_caller_stop_token_id_list_is_not_a_natural_eos(self):
+        parser = ReasoningParser(
+            "qwen3",
+            stream_reasoning=False,
+            force_reasoning=True,
+            request=SimpleNamespace(stop_token_ids=[151668]),
+        )
+        reasoning, normal = parser.parse_non_stream(
+            self.TRUNCATED, finish_reason={"type": "stop", "matched": [151668, 100]}
+        )
+        self.assertEqual(reasoning, self.BODY)
+        self.assertEqual(normal, "")
+
+    def test_eos_truncating_reasoning_moves_it_to_content(self):
+        parser = self._parser()
+        reasoning, normal = parser.parse_non_stream(
+            self.TRUNCATED, finish_reason=self.EOS
+        )
+        self.assertEqual(reasoning, "")
+        self.assertEqual(normal, self.BODY)
+        self.assertTrue(parser.reasoning_promoted_to_content)
+
+    def test_eos_list_form_is_also_a_token_finish(self):
+        parser = self._parser()
+        reasoning, normal = parser.parse_non_stream(
+            self.TRUNCATED, finish_reason=self.EOS_LIST
+        )
+        self.assertEqual(reasoning, "")
+        self.assertEqual(normal, self.BODY)
+
+    def test_user_stop_truncating_reasoning_keeps_the_detector_split(self):
+        parser = self._parser()
+        reasoning, normal = parser.parse_non_stream(
+            self.TRUNCATED, finish_reason=self.USER_STOP
+        )
+        self.assertEqual(reasoning, self.BODY)
+        self.assertEqual(normal, "")
+        self.assertFalse(parser.reasoning_promoted_to_content)
+
+    def test_stop_regex_truncating_reasoning_keeps_the_detector_split(self):
+        parser = self._parser()
+        reasoning, normal = parser.parse_non_stream(
+            self.TRUNCATED, finish_reason=self.STOP_REGEX
+        )
+        self.assertEqual(reasoning, self.BODY)
+        self.assertEqual(normal, "")
+
+    def test_length_finish_keeps_truncated_reasoning(self):
+        parser = self._parser()
+        reasoning, normal = parser.parse_non_stream(
+            self.TRUNCATED, finish_reason=self.LENGTH
+        )
+        self.assertEqual(reasoning, self.BODY)
+        self.assertEqual(normal, "")
+
+    def test_no_finish_reason_keeps_legacy_behavior(self):
+        parser = self._parser()
+        reasoning, normal = parser.parse_non_stream(self.TRUNCATED)
+        self.assertEqual(reasoning, self.BODY)
+        self.assertEqual(normal, "")
+
+    def test_stop_at_think_end_leaves_the_reasoning_alone(self):
+        # `stop=["</think>"]` cuts right after the thinking block, so the answer
+        # is empty on purpose and the reasoning must not become the reply.
+        parser = self._parser()
+        reasoning, normal = parser.parse_non_stream(
+            "<think>plan", finish_reason={"type": "stop", "matched": "</think>"}
+        )
+        self.assertEqual(reasoning, "plan")
+        self.assertEqual(normal, "")
+        self.assertFalse(parser.reasoning_promoted_to_content)
+
+    def test_complete_thinking_with_trimmed_answer_is_not_promoted(self):
+        # `stop=["The answer"]` trims `The answer is 42.` away, leaving a
+        # complete thinking block and no answer.
+        parser = self._parser()
+        reasoning, normal = parser.parse_non_stream(
+            "<think>plan</think>",
+            finish_reason={"type": "stop", "matched": "The answer"},
+        )
+        self.assertEqual(reasoning, "plan")
+        self.assertEqual(normal, "")
+
+    def test_complete_answer_is_untouched(self):
+        parser = self._parser()
+        reasoning, normal = parser.parse_non_stream(
+            "<think>plan</think>The answer is 42.", finish_reason=self.EOS
+        )
+        self.assertEqual(reasoning, "plan")
+        self.assertEqual(normal, "The answer is 42.")
+
+    def test_promotion_is_flagged_for_the_caller(self):
+        # serving_chat must not run tool-call detection over text reclassified
+        # from reasoning, and the flag has to clear again on the next parse.
+        parser = self._parser()
+        parser.parse_non_stream(self.TRUNCATED, finish_reason=self.EOS)
+        self.assertTrue(parser.reasoning_promoted_to_content)
+
+        parser.parse_non_stream(
+            "<think>plan</think>The answer is 42.", finish_reason=None
+        )
+        self.assertFalse(parser.reasoning_promoted_to_content)
+
+    def test_eos_truncated_reasoning_quoting_a_tool_call_is_promoted_not_parsed(self):
+        # The reasoning quotes a tool call and an EOS cuts it before </think>.
+        # The text becomes content so the response is not empty, and the flag
+        # keeps it out of tool-call detection. `step3p5` is used because qwen3
+        # treats `<tool_call>` as an implicit end of reasoning, which would
+        # leave normal_text non-empty and never exercise the promotion.
+        parser = self._parser("step3p5")
+        text = "<think>I should call <tool_call><function=get_time></function></tool_call> now "
+        reasoning, normal = parser.parse_non_stream(text, finish_reason=self.EOS)
+        self.assertEqual(reasoning, "")
+        self.assertIn("tool_call", normal)
+        self.assertTrue(parser.reasoning_promoted_to_content)
+
+
 if __name__ == "__main__":
     unittest.main()
