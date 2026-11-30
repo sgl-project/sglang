@@ -11,13 +11,16 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.eplb import expert_distribution
 from sglang.srt.eplb.expert_distribution import (
     _ExpertDistributionRecorderNoop,
     _ExpertDistributionRecorderReal,
     _SelectExpertsSinglePassGatherer,
 )
+from sglang.srt.layers.moe import hash_topk
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context, get_model
 from sglang.srt.utils import Withable
 from sglang.test.test_utils import CustomTestCase
 
@@ -181,6 +184,40 @@ class TestDisabledForwardPass(CustomTestCase):
         self.assertEqual(recorded["layer_idx"], 0)
         self.assertEqual(recorded["topk_ids"].tolist(), [[2, 3], [-1, -1]])
         self.assertEqual(ids.tolist(), [[2, 3], [0, 1]])
+
+
+class TestNpuHashTopKRecorder(CustomTestCase):
+    def test_hash_topk_forwards_padding_to_recorder(self):
+        recorder = Mock()
+        count = torch.tensor(1, dtype=torch.int32)
+        with (
+            get_context().override_server_args(),
+            get_model().override(shared_experts=SharedExpertsConfig()),
+            patch.object(hash_topk, "_is_npu", True),
+            hash_topk.envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.override(False),
+            patch.object(
+                hash_topk,
+                "get_global_expert_distribution_recorder",
+                return_value=recorder,
+            ),
+        ):
+            router = hash_topk.HashTopK(
+                topk=2, num_experts=4, vocab_size=2, layer_id=0, is_draft=False
+            )
+            router.tid2eid.copy_(torch.tensor([[0, 1], [2, 3]], dtype=torch.int32))
+            output = router(
+                hidden_states=torch.empty(2, 4),
+                router_logits=torch.ones(2, 4),
+                input_ids=torch.tensor([0, 1]),
+                num_token_non_padded=count,
+            )
+
+        recorder.on_select_experts.assert_called_once()
+        recorded = recorder.on_select_experts.call_args.kwargs
+        self.assertIs(recorded.get("num_token_non_padded"), count)
+        self.assertEqual(recorded["topk_ids"].tolist(), [[0, 1], [2, 3]])
+        self.assertEqual(output.topk_ids.tolist(), [[0, 1], [2, 3]])
+        self.assertEqual(output.topk_weights.tolist(), [[0.5, 0.5], [0.0, 0.0]])
 
 
 if __name__ == "__main__":
