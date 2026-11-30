@@ -96,11 +96,17 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         validate_mega_moe_token_budget(server_args, model_arch)
 
 
-def _requests_per_rank(cfg) -> int:
-    """--max-running-requests per attention-DP rank, rounded up to a multiple of
-    the rank's attention TP size."""
+# An automatically sized request pool holds at most this many requests per
+# attention-DP worker (KVCacheConfigurator.resolve_max_num_reqs, and
+# kv.sizing._request_estimate under unified memory).
+_AUTO_MAX_REQUESTS_PER_WORKER = 4096
+
+
+def _requests_per_rank(cfg, max_running_requests: int) -> int:
+    """Share one attention-DP rank gets of a request cap summed over all
+    attention-DP workers, rounded up to a multiple of its attention TP size."""
     return ceil_align(
-        cfg.max_running_requests // cfg.attn_dp_size,
+        max_running_requests // cfg.attn_dp_size,
         cfg.tp_size // cfg.attn_dp_size,
     )
 
@@ -109,7 +115,7 @@ def mega_moe_decode_tokens_per_rank(cfg) -> int:
     cg_config = cfg.cuda_graph_config
     decode_max_bs = (cg_config.decode.max_bs if cg_config is not None else 0) or 0
     if cfg.max_running_requests is not None:
-        per_rank_requests = _requests_per_rank(cfg)
+        per_rank_requests = _requests_per_rank(cfg, cfg.max_running_requests)
         decode_max_bs = min(decode_max_bs, per_rank_requests)
     num_tokens_per_req = (
         (cfg.speculative_num_draft_tokens or 1) if cfg.speculative_algorithm else 1
@@ -218,7 +224,7 @@ def _eagle_draft_extend_graph_rows(cfg) -> int:
         mul_base *= cfg.attn_cp_size
     largest_bs = max((bs for bs in decode.bs if bs % mul_base == 0), default=0)
     if cfg.max_running_requests is not None:
-        max_requests = _requests_per_rank(cfg)
+        max_requests = _requests_per_rank(cfg, cfg.max_running_requests)
         if max(decode.bs) > max_requests:
             # The runner captures the request cap in place of the larger buckets.
             largest_bs = max_requests
@@ -253,20 +259,17 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     )
     if cfg.disaggregation_mode != "prefill":
-        if model_label == ERNIE5_5_MOE_ARCH and cfg.max_running_requests is None:
-            # The request cap sized later from memory could exceed the buffer.
-            raise ValueError(
-                f"{model_label} with MegaMoE needs --max-running-requests to bound "
-                "eager decode and verify batches"
-            )
+        request_cap = cfg.max_running_requests
+        if model_label == ERNIE5_5_MOE_ARCH and request_cap is None:
+            request_cap = _AUTO_MAX_REQUESTS_PER_WORKER * cfg.attn_dp_size
         decode_tokens = mega_moe_decode_tokens_per_rank(cfg)
         if (
             model_label in ("KimiK31ForConditionalGeneration", ERNIE5_5_MOE_ARCH)
-            and cfg.max_running_requests is not None
+            and request_cap is not None
         ):
             # Kimi and ERNIE run every batch through MegaMoE: an eager decode or
             # verify past the largest graph bucket has no fallback either.
-            eager_requests = _requests_per_rank(cfg)
+            eager_requests = _requests_per_rank(cfg, request_cap)
             tokens_per_request = (
                 (cfg.speculative_num_draft_tokens or 1)
                 if cfg.speculative_algorithm
@@ -276,13 +279,18 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
         if model_label == ERNIE5_5_MOE_ARCH:
             decode_tokens = _ernie_moe_decode_rows_per_rank(cfg, decode_tokens)
         if max_tokens_per_rank < decode_tokens:
+            cap_note = ""
+            if request_cap is not None:
+                cap_note = f", request cap = {request_cap}"
+                if cfg.max_running_requests is None:
+                    cap_note += " (automatic)"
             raise ValueError(
                 f"{model_label} with MegaMoE requires "
                 "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK to cover the "
                 "largest decode / verify forward on one rank. Current values: "
                 f"largest decode / verify rows on one rank = {decode_tokens}, "
                 f"SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK="
-                f"{max_tokens_per_rank}. Raise the env var to at least "
+                f"{max_tokens_per_rank}{cap_note}. Raise the env var to at least "
                 f"{decode_tokens} or lower --cuda-graph-max-bs / "
                 "--max-running-requests / --speculative-num-draft-tokens."
             )
