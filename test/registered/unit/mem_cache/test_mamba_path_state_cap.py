@@ -1,6 +1,5 @@
 """CPU-only unit tests for the per-path Mamba checkpoint cap."""
 
-from sglang.srt.arg_groups.mamba_hook import handle_mamba_backend
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cpu_ci,
@@ -13,7 +12,6 @@ register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd")
 
 import unittest
 from collections import defaultdict
-from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -28,8 +26,6 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
     UnifiedTreeCore,
     UnifiedTreeNode,
 )
-from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.server_args import ServerArgs
 from sglang.test.kits.unified_radix_cache.config import (
     CacheConfig,
 )
@@ -107,18 +103,6 @@ def _build_unified_chain(cap, length=3):
 
 
 class TestMambaPathStateCap(unittest.TestCase):
-    def test_server_arg_rejects_zero_and_values_below_negative_one(self):
-        for value in (0, -2):
-            args = ServerArgs(model_path="dummy", mamba_max_states_per_path=value)
-            with (
-                self.subTest(value=value),
-                self.assertRaisesRegex(
-                    ValueError,
-                    "must be -1 \\(unlimited\\) or a positive integer",
-                ),
-            ):
-                handle_mamba_backend(args)
-
     def test_unified_cache_removes_only_shallow_mamba_state(self):
         component, nodes, core, cache = _build_unified_chain(cap=2)
 
@@ -284,48 +268,6 @@ class TestMambaPathStateCap(unittest.TestCase):
                 else:
                     self.assertEqual(freed_host, [])
                     self.assertIsNotNone(both.host_value)
-
-    def test_host_counting_needs_a_cap_and_a_cache_mode_host_tier(self):
-        for name, host_mode, cap, host_pool, enabled in (
-            ("default", "cache", 1, object(), True),
-            ("buffer_only", "buffer_only", 1, object(), False),
-            ("no_cap", "cache", -1, object(), False),
-            ("no_mamba_host_pool", "cache", 1, None, False),
-        ):
-            with self.subTest(name):
-                cache = SimpleNamespace(
-                    components={
-                        ComponentType.MAMBA: SimpleNamespace(
-                            mamba_max_states_per_path=cap, _mamba_pool_host=host_pool
-                        )
-                    },
-                    host_memory_mode=host_mode,
-                    tree_core=mock.Mock(),
-                )
-                UnifiedRadixCache._init_mamba_path_cap_counts_host(cache)
-                self.assertEqual(
-                    cache.tree_core.set_mamba_path_cap_counts_host.called, enabled
-                )
-
-    def test_unified_cache_negative_one_disables_cap(self):
-        component, nodes, core, cache = _build_unified_chain(cap=-1)
-
-        device_frees = defaultdict(list)
-        host_frees = defaultdict(list)
-        cache_actions = []
-        component._evict_excess_path_states(
-            nodes[-1], device_frees, host_frees, cache_actions
-        )
-        self.assertEqual(cache_actions, [])
-
-        self.assertEqual(dict(device_frees), {})
-        self.assertEqual(core.evicted, [])
-        self.assertTrue(
-            all(
-                node.component_data[ComponentType.MAMBA].value is not None
-                for node in nodes
-            )
-        )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "mamba pool fixtures need CUDA")

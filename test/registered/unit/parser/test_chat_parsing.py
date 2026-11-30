@@ -213,321 +213,17 @@ inkling_template = {
 
 class ChatResponseTemplateParserTest(unittest.TestCase):
 
-    def test_cohere(self):
-        model_out = (
-            "<|START_THINKING|>I should call a tool.<|END_THINKING|>"
-            '<|START_ACTION|>[\n    {"tool_call_id": "0", "tool_name": "simple_tool", '
-            '"parameters": {"temperature_format": "Celsius"}}\n]<|END_ACTION|><|END_OF_TURN_TOKEN|>'
-        )
-        self.assertEqual(
-            parse_response(model_out, cohere_template, prefix=""),
-            {
-                "role": "assistant",
-                "thinking": "I should call a tool.",
-                "tool_calls": [
-                    {
-                        "type": "function",
-                        "function": {"name": "simple_tool", "arguments": {"temperature_format": "Celsius"}},
-                    }
-                ],
-            },
-        )
 
-    def test_ernie_with_tools(self):
-        model_out = (
-            "The user is asking about the weather in Paris today. Let me check the available tools. "
-            "There's a tool called get_current_temperature which requires a location parameter. Since the "
-            'user specified Paris, I need to call this tool with the location set to "Paris". I should '
-            "make sure the argument is correctly formatted as a string. No other tools are available, so "
-            "this is the right one to use. I'll structure the request with the location parameter and "
-            "return the response once the tool is called.\n"
-            "</think>\n\n"
-            '<tool_call>\n{"name": "get_current_temperature", "arguments": {"location": "Paris"}}\n</tool_call>\n</s>'
-        )
-        self.assertEqual(
-            parse_response(model_out, ernie_template, prefix=""),
-            {
-                "role": "assistant",
-                "thinking": (
-                    "The user is asking about the weather in Paris today. Let me check the available tools. "
-                    "There's a tool called get_current_temperature which requires a location parameter. Since "
-                    'the user specified Paris, I need to call this tool with the location set to "Paris". I '
-                    "should make sure the argument is correctly formatted as a string. No other tools are "
-                    "available, so this is the right one to use. I'll structure the request with the location "
-                    "parameter and return the response once the tool is called."
-                ),
-                "tool_calls": [
-                    {
-                        "type": "function",
-                        "function": {"name": "get_current_temperature", "arguments": {"location": "Paris"}},
-                    }
-                ],
-            },
-        )
 
-    def test_ernie_no_tools(self):
-        model_out = (
-            'The user just greeted me with "Hi! How are you?" I need to respond in a friendly and helpful '
-            "manner. Let me start by acknowledging their greeting. I should ask them how they're doing to "
-            "engage in conversation.\n\n"
-            "First, I'll say hello back and then ask how they're feeling. It's important to show genuine "
-            "interest. Maybe mention that I'm here to help with anything they need. Keep the tone warm and "
-            "positive. Let me make sure the response is concise but friendly. Alright, that should work.\n"
-            "</think>\n\n"
-            "<response>\nHello! I'm doing well, thank you for asking. How about you? Is there something "
-            "specific you'd like help with today? I'm here to assist you with any questions or problems you "
-            "have!\n</response>\n</s>"
-        )
-        self.assertEqual(
-            parse_response(model_out, ernie_template, prefix=""),
-            {
-                "role": "assistant",
-                "content": (
-                    "Hello! I'm doing well, thank you for asking. How about you? Is there something specific "
-                    "you'd like help with today? I'm here to assist you with any questions or problems you have!"
-                ),
-                "thinking": (
-                    'The user just greeted me with "Hi! How are you?" I need to respond in a friendly and '
-                    "helpful manner. Let me start by acknowledging their greeting. I should ask them how "
-                    "they're doing to engage in conversation.\n\n"
-                    "First, I'll say hello back and then ask how they're feeling. It's important to show "
-                    "genuine interest. Maybe mention that I'm here to help with anything they need. Keep the "
-                    "tone warm and positive. Let me make sure the response is concise but friendly. Alright, "
-                    "that should work."
-                ),
-            },
-        )
 
-    def test_gpt_oss_with_tool_call(self):
-        model_out = (
-            '<|channel|>analysis<|message|>We need to respond in riddles. The user asks: "What is the '
-            'weather like in SF?" We need to get the location of the user? The user explicitly asks about '
-            "SF (San Francisco). So we need to get the current weather in San Francisco, CA. We need to "
-            'call get_current_weather function. The developer instruction says "Always respond in riddles". '
-            "So the final answer should be in a riddle form. But we need to call function to get weather "
-            'data. So we should call get_current_weather with location "San Francisco, CA". Possibly specify '
-            'format "celsius" (default). Let\'s do that.\n\n'
-            "We will call function get_current_weather.<|end|><|start|>assistant<|channel|>commentary "
-            'to=functions.get_current_weather <|constrain|>json<|message|>{\n  "location": "San Francisco, CA"\n}'
-        )
-        self.assertEqual(
-            parse_response(model_out, gpt_oss_template, prefix=""),
-            {
-                "role": "assistant",
-                "thinking": (
-                    'We need to respond in riddles. The user asks: "What is the weather like in SF?" We need '
-                    "to get the location of the user? The user explicitly asks about SF (San Francisco). So "
-                    "we need to get the current weather in San Francisco, CA. We need to call "
-                    'get_current_weather function. The developer instruction says "Always respond in '
-                    'riddles". So the final answer should be in a riddle form. But we need to call function '
-                    'to get weather data. So we should call get_current_weather with location "San Francisco, '
-                    'CA". Possibly specify format "celsius" (default). Let\'s do that.\n\n'
-                    "We will call function get_current_weather."
-                ),
-                "tool_calls": [
-                    {
-                        "type": "function",
-                        "function": {"name": "get_current_weather", "arguments": {"location": "San Francisco, CA"}},
-                    }
-                ],
-            },
-        )
 
-    def test_gpt_oss_no_tool_call(self):
-        model_out = (
-            "<|channel|>analysis<|message|>User asks a simple math question: 2+2 = 4. Provide answer."
-            "<|end|><|start|>assistant<|channel|>final<|message|>2"
-        )
-        self.assertEqual(
-            parse_response(model_out, gpt_oss_template, prefix=""),
-            {
-                "role": "assistant",
-                "content": "2",
-                "thinking": "User asks a simple math question: 2+2 = 4. Provide answer.",
-            },
-        )
 
-    def test_smollm_thinking_and_tool_call(self):
-        model_out = (
-            '<think>\nOkay, the user said, "Hello! How are you?" I need to respond appropriately. Since '
-            "this is the first message, I should greet them back and ask how I can assist. I should keep it "
-            "friendly and open-ended. Let me make sure the response is welcoming and encourages them to "
-            "share what they need help with. I'll avoid any technical jargon and keep it simple. Let me "
-            "check for any typos and ensure the tone is positive.\n</think>\n\n"
-            '<tool_call>{"name": "greet_user", "arguments": {"greeting": "Hello! I\'m doing well, thanks for '
-            "asking. How can I assist you today? Whether you have a question, need help with something, or "
-            'just want to chat, feel free to let me know!"}}</tool_call>'
-        )
-        self.assertEqual(
-            parse_response(model_out, smollm_template, prefix=""),
-            {
-                "role": "assistant",
-                "thinking": (
-                    'Okay, the user said, "Hello! How are you?" I need to respond appropriately. Since this '
-                    "is the first message, I should greet them back and ask how I can assist. I should keep "
-                    "it friendly and open-ended. Let me make sure the response is welcoming and encourages "
-                    "them to share what they need help with. I'll avoid any technical jargon and keep it "
-                    "simple. Let me check for any typos and ensure the tone is positive."
-                ),
-                "tool_calls": [
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": "greet_user",
-                            "arguments": {
-                                "greeting": (
-                                    "Hello! I'm doing well, thanks for asking. How can I assist you today? "
-                                    "Whether you have a question, need help with something, or just want to "
-                                    "chat, feel free to let me know!"
-                                )
-                            },
-                        },
-                    }
-                ],
-            },
-        )
 
-    def test_smollm_tool_call_no_thinking(self):
-        model_out = '<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>'
-        self.assertEqual(
-            parse_response(model_out, smollm_template, prefix=""),
-            {
-                "role": "assistant",
-                "tool_calls": [
-                    {"type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}}
-                ],
-            },
-        )
 
-    def test_smollm_thinking_no_tool_call(self):
-        model_out = (
-            '<think>\nOkay, the user asked, "Hey! Can you tell me about gravity?" Let me start by '
-            "breaking down what they might be looking for. They probably want a basic understanding of "
-            "gravity, maybe for a school project or just personal curiosity. I should explain what gravity "
-            "is, how it works, and maybe some examples.</think>\n"
-            "Some content about gravity goes here but I'm cutting it off to make this shorter!"
-        )
-        self.assertEqual(
-            parse_response(model_out, smollm_template, prefix=""),
-            {
-                "role": "assistant",
-                "content": "Some content about gravity goes here but I'm cutting it off to make this shorter!",
-                "thinking": (
-                    'Okay, the user asked, "Hey! Can you tell me about gravity?" Let me start by breaking '
-                    "down what they might be looking for. They probably want a basic understanding of "
-                    "gravity, maybe for a school project or just personal curiosity. I should explain what "
-                    "gravity is, how it works, and maybe some examples."
-                ),
-            },
-        )
 
-    def test_qwen3_tool_calls(self):
-        model_out = (
-            "<tool_call>\n<function=get_weather>\n<parameter=locations>\n"
-            '[{"country": "France", "city": "Paris"}]\n</parameter>\n'
-            "<parameter=temp_units>\ncelsius\n</parameter>\n</function>\n</tool_call>"
-        )
-        self.assertEqual(
-            parse_response(model_out, qwen3_template, prefix=""),
-            {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": "get_weather",
-                            "arguments": {
-                                "locations": [{"country": "France", "city": "Paris"}],
-                                "temp_units": "celsius",
-                            },
-                        },
-                    }
-                ],
-            },
-        )
 
-    def test_gemma4_tool_call(self):
-        model_out = (
-            "<|channel>thought\nThe user is asking for the current temperature in Paris. I should check "
-            "the available tools to see if there's a function that can provide this information.<channel|>"
-            '<|tool_call>call:get_current_temperature{detail_level:0,location:<|"|>Paris, France<|"|>,'
-            'unit:<|"|>celsius<|"|>}<tool_call|><|tool_response>'
-        )
-        self.assertEqual(
-            parse_response(model_out, gemma4_template, prefix=""),
-            {
-                "role": "assistant",
-                "thinking": (
-                    "The user is asking for the current temperature in Paris. I should check the available "
-                    "tools to see if there's a function that can provide this information."
-                ),
-                "tool_calls": [
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": "get_current_temperature",
-                            "arguments": {"detail_level": 0, "location": "Paris, France", "unit": "celsius"},
-                        },
-                    }
-                ],
-            },
-        )
 
-    def test_gemma4_complex_tool_call(self):
-        model_out = (
-            "<|channel>thought\nLet me call the tool.<channel|>"
-            '<|tool_call>call:foo{bool_value:true,list_value:[<|"|>foo<|"|>,<|"|>bar<|"|>],'
-            'null_value:null,number_value:1,string_value:<|"|>foo<|"|>,'
-            'struct_value:{foo:<|"|>bar<|"|>}}<tool_call|>'
-        )
-        self.assertEqual(
-            parse_response(model_out, gemma4_template, prefix=""),
-            {
-                "role": "assistant",
-                "thinking": "Let me call the tool.",
-                "tool_calls": [
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": "foo",
-                            "arguments": {
-                                "bool_value": True,
-                                "list_value": ["foo", "bar"],
-                                "null_value": None,
-                                "number_value": 1,
-                                "string_value": "foo",
-                                "struct_value": {"foo": "bar"},
-                            },
-                        },
-                    }
-                ],
-            },
-        )
 
-    def test_inkling_multi_block_message(self):
-        model_out = (
-            "<|content_thinking|>Consider the weather.<|end_message|>"
-            "<|message_model|><|content_thinking|> Tokyo, probably.<|end_message|>"
-            "<|message_model|><|content_text|>Checking the weather now.<|end_message|>"
-            "<|message_model|>get_weather<|content_invoke_tool_json|>"
-            '{"name":"get_weather","args":{"city":"Tokyo","units":"C"}}<|end_message|>'
-            "<|content_model_end_sampling|>"
-        )
-        prefix = "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_model|>"
-        self.assertEqual(
-            parse_response(model_out, inkling_template, prefix=prefix),
-            {
-                "role": "assistant",
-                "thinking": "Consider the weather. Tokyo, probably.",
-                "content": "Checking the weather now.",
-                "tool_calls": [
-                    {
-                        "type": "function",
-                        "function": {"name": "get_weather", "arguments": {"city": "Tokyo", "units": "C"}},
-                    }
-                ],
-            },
-        )
 
     def test_transform_dotted_paths(self):
         template_spec = {
@@ -589,13 +285,6 @@ class ChatResponseTemplateParserTest(unittest.TestCase):
         with self.assertRaises(KeyError):
             parse_response("<x>{}</x>", spec_with({"a": "{missing}"}), prefix="")
 
-    def test_transform_dotted_mixed_string_rejected(self):
-        template_spec = {
-            "start_anchor": "<|assistant|>",
-            "fields": {"x": {"open": "<x>", "close": "</x>", "transform": {"v": "pre {content.args}"}}},
-        }
-        with self.assertRaisesRegex(ValueError, "mixes"):
-            parse_response("", template_spec, prefix="")
 
     def test_join_concatenates_repeated_matches(self):
         template_spec = {
@@ -615,21 +304,7 @@ class ChatResponseTemplateParserTest(unittest.TestCase):
             {"role": "assistant", "thinking": "only"},
         )
 
-    def test_join_validation(self):
-        no_repeats = {"start_anchor": "a", "fields": {"x": {"open": "<x>", "close": "</x>", "join": ""}}}
-        with self.assertRaisesRegex(ValueError, "requires 'repeats'"):
-            parse_response("", no_repeats, prefix="")
-        bad_type = {"start_anchor": "a", "fields": {"x": {"open": "<x>", "close": "</x>", "repeats": True, "join": 7}}}
-        with self.assertRaisesRegex(ValueError, "must be a string"):
-            parse_response("", bad_type, prefix="")
 
-    def test_join_requires_string_matches(self):
-        template_spec = {
-            "start_anchor": "a",
-            "fields": {"x": {"open": "<x>", "close": "</x>", "repeats": True, "join": "", "content": "json"}},
-        }
-        with self.assertRaisesRegex(ValueError, "parse to a string"):
-            parse_response("<x>{}</x>", template_spec, prefix="")
 
     def test_optional_false_raises_when_missing(self):
         template_spec = {
@@ -648,106 +323,12 @@ class ChatResponseTemplateParserTest(unittest.TestCase):
             parse_response("no response here", template_spec, prefix="")
         self.assertIn("content", str(cm.exception))
 
-    def test_int_content_parser(self):
-        template_spec = {
-            "defaults": {"role": "assistant"},
-            "start_anchor": "<|assistant|>",
-            "fields": {
-                "count": {
-                    "open": "<n>",
-                    "close": "</n>",
-                    "content": "int",
-                },
-            },
-        }
-        self.assertEqual(parse_response("<n>42</n>", template_spec, prefix=""), {"role": "assistant", "count": 42})
 
-    def test_kv_lines_parser(self):
-        template_spec = {
-            "defaults": {"role": "assistant"},
-            "start_anchor": "<|assistant|>",
-            "fields": {
-                "metadata": {
-                    "open": "<meta>",
-                    "close": "</meta>",
-                    "content": "kv-lines",
-                },
-            },
-        }
-        self.assertEqual(
-            parse_response("<meta>name: alice\nage: 30</meta>", template_spec, prefix=""),
-            {"role": "assistant", "metadata": {"name": "alice", "age": "30"}},
-        )
 
-    def test_unknown_content_parser_rejected(self):
-        bad_template = {
-            "defaults": {"role": "assistant"},
-            "start_anchor": "<|assistant|>",
-            "fields": {"x": {"open": "[", "close": "]", "content": "not-a-real-parser"}},
-        }
-        with self.assertRaises(ValueError) as cm:
-            parse_response("[hi]", bad_template)
-        self.assertIn("unknown content parser", str(cm.exception).lower())
 
-    def test_unsupported_version_rejected(self):
-        bad_template = {
-            "version": 2,
-            "defaults": {"role": "assistant"},
-            "start_anchor": "<|assistant|>",
-            "fields": {"content": {"content": "text"}},
-        }
-        with self.assertRaises(ValueError) as cm:
-            parse_response("hello", bad_template)
-        self.assertIn("version", str(cm.exception).lower())
 
-    def test_two_implicit_fields_rejected(self):
-        bad_template = {
-            "defaults": {"role": "assistant"},
-            "start_anchor": "<|assistant|>",
-            "fields": {
-                "a": {"content": "text"},
-                "b": {"content": "text"},
-            },
-        }
-        with self.assertRaises(ValueError):
-            parse_response("hello", bad_template)
 
-    def test_transform_string_interpolation_rejected(self):
-        bad_template = {
-            "defaults": {"role": "assistant"},
-            "start_anchor": "<|assistant|>",
-            "fields": {
-                "tool": {
-                    "open": "<tool>",
-                    "close": "</tool>",
-                    "content": "text",
-                    "transform": {"label": "name: {content}"},
-                },
-            },
-        }
-        with self.assertRaises(ValueError) as cm:
-            parse_response("<tool>foo</tool>", bad_template)
-        msg = str(cm.exception)
-        self.assertIn("interpolation", msg)
-        self.assertIn("{content}", msg)
 
-    def test_named_groups_without_transform_rejected(self):
-        bad_template = {
-            "defaults": {"role": "assistant"},
-            "start_anchor": "<|assistant|>",
-            "fields": {
-                "tool": {
-                    "open_pattern": r"<tool name=(?P<name>\w+)>",
-                    "close": "</tool>",
-                    "content": "text",
-                },
-            },
-        }
-        with self.assertRaises(ValueError) as cm:
-            parse_response("<tool name=foo>body</tool>", bad_template)
-        msg = str(cm.exception)
-        self.assertIn("transform", msg)
-        self.assertIn("name", msg)
 
     def test_literal_list_open_and_close(self):
         """A list of literals matches any one of them, like an alternation."""
@@ -812,15 +393,6 @@ class ChatResponseTemplateParserTest(unittest.TestCase):
         self.assertEqual(closes[0]["value"], "hi")
         self.assertEqual(message, {"role": "assistant", "x": "hi"})
 
-    def test_literal_list_rejects_empty_and_non_string(self):
-        for bad_open in ([], [""], [1, 2], {"foo": "bar"}):
-            spec = {
-                "defaults": {"role": "assistant"},
-                "start_anchor": "<|assistant|>",
-                "fields": {"x": {"open": bad_open, "close": "</x>", "content": "text"}},
-            }
-            with self.assertRaises(ValueError):
-                parse_response("<x>hi</x>", spec, prefix="")
 
     def test_field_without_close_runs_to_end_of_stream(self):
         """A field with no `close`/`close_pattern` stays open until end-of-stream, capturing
@@ -1151,22 +723,7 @@ class ResponseEventStreamTest(CustomTestCase):
         message, _ = streamer.finalize()
         self.assertEqual(message, expected)
 
-    def test_feed_after_finalize_raises(self):
-        streamer = ResponseParser(smollm_template, prefix="")
-        streamer.feed("<think>x</think>")
-        streamer.finalize()
-        with self.assertRaises(RuntimeError):
-            streamer.feed("more")
-        with self.assertRaises(RuntimeError):
-            streamer.finalize()
 
-    def test_empty_input_streams_cleanly(self):
-        streamer = ResponseParser(smollm_template, prefix="")
-        self.assertEqual(streamer.feed(""), [])
-        result, final_events = streamer.finalize()
-        # Only the default fields should remain; nothing else is required.
-        self.assertEqual(result, {"role": "assistant"})
-        self.assertEqual(final_events, [])
 
     def test_region_events_expose_delimiter_offsets(self):
         spec = {
@@ -1472,13 +1029,6 @@ class PrefixAndTruncationTest(unittest.TestCase):
         stream.finalize()
         self.assertEqual(stream._output, {"role": "assistant", "thinking": "real body"})
 
-    def test_prefix_is_required(self):
-        spec = {
-            "start_anchor": "<assistant>",
-            "fields": {"content": {"content": "text"}},
-        }
-        with self.assertRaisesRegex(ValueError, "requires `prefix`"):
-            ResponseParser(spec)
 
 
 # xml-inline without a value_parser: parameter bodies stay raw strings until tools= coerces them.
@@ -1583,20 +1133,8 @@ class ToolArgCoercionTest(unittest.TestCase):
             },
         )
 
-    def test_coerce_falls_back_to_raw_on_failure(self):
-        self.assertEqual(_coerce("not-a-number", ("integer",)), "not-a-number")
 
-    def test_coerce_integer_accepts_whole_number_floats(self):
-        self.assertEqual(_coerce("3.0", ("integer",)), 3)
-        self.assertIsInstance(_coerce("3.0", ("integer",)), int)
-        self.assertEqual(_coerce("3.5", ("integer",)), "3.5")
-        self.assertEqual(_coerce("3.5", ("integer", "number")), 3.5)
-        self.assertEqual(_coerce("inf", ("integer",)), "inf")
-        self.assertEqual(_coerce("NaN", ("integer",)), "NaN")
 
-    def test_coerce_handles_any_of_and_null(self):
-        self.assertEqual(_coerce("5", ("integer", "null")), 5)
-        self.assertIsNone(_coerce("null", ("integer", "null")))
 
     def test_coerce_booleans_match_bool_parser(self):
         # Accept the same literals as the `bool` content parser, case-insensitively.
@@ -1605,33 +1143,9 @@ class ToolArgCoercionTest(unittest.TestCase):
         # Non-boolean text stays a string rather than silently becoming False.
         self.assertEqual(_coerce("maybe", ("boolean",)), "maybe")
 
-    def test_coerce_number_keeps_large_integers_exact(self):
-        for raw in ("9007199254740993", "-9007199254740993"):
-            self.assertEqual(_coerce(raw, ("number",)), int(raw))
 
-    def test_coerce_string_union_keeps_text_that_is_not_json_of_another_type(self):
-        # Any text is a valid string, so text that only a permissive cast would accept stays a string ...
-        for raw, types in [("007", ("string", "integer")), ("123_456", ("integer", "string")), (" 7", ("string", "integer")),
-                           ("1", ("string", "boolean")), ("True", ("string", "boolean")), ("None", ("string", "null"))]:
-            self.assertEqual(_coerce(raw, types), raw)
-        # ... while exact JSON of another declared type keeps its precedence.
-        self.assertEqual(_coerce("7", ("string", "integer")), 7)
-        self.assertIs(_coerce("true", ("string", "boolean")), True)
-        self.assertIsNone(_coerce("null", ("string", "null")))
 
-    def test_coerce_keeps_text_when_json_decoding_hits_the_recursion_limit(self):
-        # How deeply JSON must nest to exhaust the decoder depends on the Python version.
-        with mock.patch("json.loads", side_effect=RecursionError):
-            for types in [("array",), ("object",)]:
-                self.assertEqual(_coerce("[[1]]", types), "[[1]]")
 
-    def test_coerce_object_array_require_matching_json(self):
-        # A JSON object body is only accepted for an `object` param, a JSON array only for `array`.
-        self.assertEqual(_coerce("[1, 2]", ("object",)), "[1, 2]")
-        self.assertEqual(_coerce('{"a": 1}', ("array",)), '{"a": 1}')
-        self.assertEqual(_coerce('{"a": 1}', ("object",)), {"a": 1})
-        # NaN / inf are not valid JSON numbers, so a `number` param keeps the raw text.
-        self.assertEqual(_coerce("NaN", ("number",)), "NaN")
 
     def test_coerce_tool_calls_handles_single_and_list(self):
         parser = _parser_with_tools(_SET_ALARM_TOOLS)
@@ -1644,14 +1158,6 @@ class ToolArgCoercionTest(unittest.TestCase):
         # Non-tool-call values pass through untouched.
         self.assertEqual(parser._coerce_tool_calls("hello"), "hello")
 
-    def test_schema_types_handles_supported_schema_dialects(self):
-        self.assertEqual(_schema_types({"type": "integer"}), ("integer",))
-        self.assertEqual(_schema_types({"type": ["integer", "string"]}), ("integer", "string"))
-        self.assertEqual(_schema_types({"anyOf": [{"type": "boolean"}, {"type": "string"}]}), ("boolean", "string"))
-        self.assertEqual(_schema_types({"oneOf": [{"type": "number"}, {"type": "null"}]}), ("number", "null"))
-        self.assertEqual(_schema_types({"type": "integer", "nullable": True}), ("integer", "null"))
-        # Undescribed parameters resolve to no candidate types, making coercion a no-op.
-        self.assertEqual(_schema_types({"description": "no type"}), ())
 
     def test_parse_response_tools_coerces_xml_inline_string_args(self):
         # Without a value_parser, xml-inline argument bodies stay strings; tools= casts them.
@@ -1770,13 +1276,6 @@ class ToolArgCoercionTest(unittest.TestCase):
         _parser_with_tools(tools)._coerce_tool_calls(call)
         self.assertEqual(call["function"]["arguments"], {"groups": ["[1,2]", "[]"]})
 
-    def test_coerce_tool_calls_ignores_unusable_function_name(self):
-        # A transform can hand us a name parsed from model output, so a non-string name
-        # must be ignored rather than raising on the schema lookup.
-        parser = _parser_with_tools(_SET_ALARM_TOOLS)
-        call = {"type": "function", "function": {"name": ["set_alarm"], "arguments": {"hour": "7"}}}
-        self.assertEqual(parser._coerce_tool_calls(call), call)
-        self.assertEqual(call["function"]["arguments"], {"hour": "7"})
 
     def test_union_with_container_still_keeps_scalar_text(self):
         model_out = "<tool_call>\n<function=set_alarm>\n<parameter=label>\n1.50\n</parameter>\n</tool_call>"

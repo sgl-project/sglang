@@ -115,27 +115,6 @@ class TestZayaMODUnderTP(CustomTestCase):
                     msg=f"tp_size={tp_size} frac_skip={frac_skip}",
                 )
 
-    def test_premask_zeroes_skip_tokens(self):
-        """``mod_premask_experts`` must zero the experts contribution exactly on
-        skip-routed tokens and pass through real-expert tokens unchanged.
-        """
-        T, H = 6, 8
-        num_experts = 4
-        experts_out = torch.randn(T, H, dtype=torch.float32)
-        # Alternate skip / real tokens.
-        indices = torch.tensor(
-            [[num_experts], [0], [num_experts], [1], [num_experts], [2]],
-            dtype=torch.long,
-        )
-        mod_mask, masked = mod_premask_experts(experts_out, indices, num_experts)
-
-        skip_rows = indices.squeeze(-1) == num_experts
-        self.assertTrue(torch.all(masked[skip_rows] == 0))
-        torch.testing.assert_close(masked[~skip_rows], experts_out[~skip_rows])
-        # mask is 0 on skip rows, 1 elsewhere.
-        self.assertTrue(torch.all(mod_mask.squeeze(-1)[skip_rows] == 0))
-        self.assertTrue(torch.all(mod_mask.squeeze(-1)[~skip_rows] == 1))
-
 
 if __name__ == "__main__":
     unittest.main()

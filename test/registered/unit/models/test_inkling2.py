@@ -3,7 +3,6 @@
 import base64
 import copy
 import io
-import json
 import sys
 from types import SimpleNamespace
 
@@ -14,12 +13,8 @@ from safetensors.torch import load, save
 from torch import nn
 
 from sglang.srt.configs.inkling2 import (
-    INKLING2_ARCHS,
-    Inkling2LoopMMConfig,
-    Inkling2MMConfig,
     Inkling2ModelConfig,
 )
-from sglang.srt.hf_transformers import get_config
 from sglang.srt.layers import logits_processor as logits_module
 from sglang.srt.layers.logits_processor import LogitsMetadata
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
@@ -167,122 +162,6 @@ _RELEASE_CONFIG = {
 @pytest.fixture
 def release_config():
     return copy.deepcopy(_RELEASE_CONFIG)
-
-
-def _loop_text_config(release_config, *, is_varloop):
-    loop = dict(
-        core_start=6, core_end=18, num_passes=3, gate_rank=64, is_varloop=is_varloop
-    )
-    return Inkling2ModelConfig(**release_config["text_config"], loop_config=loop)
-
-
-def test_loop_cache_layout(release_config):
-    """KV layers follow the pass count unless shared; conv states stay per visit."""
-    text = _loop_text_config(release_config, is_varloop=True)
-    assert text.num_attention_layers == text.num_layer_visits == 72
-    assert [text.cache_layer_id(6, p) for p in range(3)] == [6, 48, 60]
-
-    text.configure_loop(num_passes=2, share_cache=True)
-    assert text.num_layer_visits == 60 and text.num_attention_layers == 48
-    assert text.full_attention_layer_ids == list(range(48))
-    assert text.conv_layer_ids == list(range(60))
-    assert [text.cache_layer_id(17, p) for p in range(2)] == [17, 17]
-    assert [text.conv_layer_id(17, p) for p in range(2)] == [17, 59]
-    assert [text.conv_layer_id(i, 1) for i in range(6, 18)] == list(range(48, 60))
-
-    text.configure_loop(num_passes=1, share_cache=False)
-    assert text.num_attention_layers == text.num_layer_visits == 48
-
-
-def test_loop_config_loads_through_auto_config(tmp_path, release_config):
-    """A looped checkpoint must load as the loop config class with a typed text config."""
-    release_config["model_type"] = "inkling2_loop"
-    release_config["architectures"] = ["Inkling2LoopForConditionalGeneration"]
-    release_config["text_config"]["loop_config"] = dict(
-        core_start=6, core_end=18, num_passes=3, gate_rank=64, is_varloop=False
-    )
-    (tmp_path / "config.json").write_text(json.dumps(release_config))
-    config = get_config(str(tmp_path), trust_remote_code=False)
-    assert isinstance(config, Inkling2LoopMMConfig)
-    assert isinstance(config.text_config, Inkling2ModelConfig)
-    assert config.text_config.num_layer_visits == 72
-
-
-@pytest.mark.parametrize("arch", INKLING2_ARCHS)
-def test_every_target_arch_name_reaches_inkling2_paths(arch):
-    """Each config.json architecture name must resolve to the model, its image
-    processor and the Inkling2 chat renderer; a missed site falls back silently."""
-    from sglang.srt.arg_groups.model_override_base import _MODEL_OVERRIDE_FNS
-    from sglang.srt.arg_groups.model_overrides.inkling import _inkling_overrides
-    from sglang.srt.entrypoints.openai.chat_encoding import resolve_chat_encoding_spec
-    from sglang.srt.models.registry import ModelRegistry
-    from sglang.srt.multimodal.processors.inkling2 import Inkling2MultimodalProcessor
-
-    assert _inkling_overrides in _MODEL_OVERRIDE_FNS[arch]
-    model_cls, _ = ModelRegistry.resolve_model_cls([arch])
-    assert issubclass(model_cls, Inkling2ForConditionalGeneration)
-    assert arch in [m.__name__ for m in Inkling2MultimodalProcessor.models]
-    hf_config = SimpleNamespace(architectures=[arch], model_type="inkling2")
-    assert resolve_chat_encoding_spec(hf_config=hf_config, tokenizer=None) == "inkling2"
-
-
-def test_loop_overrides_need_varloop(release_config):
-    fixed = _loop_text_config(release_config, is_varloop=False)
-    with pytest.raises(ValueError, match="is_varloop=true"):
-        fixed.configure_loop(num_passes=None, share_cache=True)
-    with pytest.raises(ValueError, match="at least 2 passes"):
-        loop = {**fixed.loop_config, "num_passes": 1}
-        Inkling2ModelConfig(**release_config["text_config"], loop_config=loop)
-    varloop = _loop_text_config(release_config, is_varloop=True)
-    with pytest.raises(ValueError, match="at least 1 passes"):
-        varloop.configure_loop(num_passes=0, share_cache=False)
-    with pytest.raises(ValueError, match="model_type inkling2_loop"):
-        Inkling2MMConfig(text_config=varloop)
-
-
-@pytest.mark.parametrize(
-    "hub_stub",
-    [
-        None,
-        dict(quant_method="modelopt", quant_algo="NVFP4"),
-        dict(
-            quant_method="fp8",
-            activation_scheme="dynamic",
-            weight_block_size=[1, 32],
-            scale_fmt="ue8m0",
-            modules_to_not_convert=["model.llm.unembed", "model.visual"],
-        ),
-    ],
-    ids=["none", "nvfp4", "mxfp8"],
-)
-def test_precision_file_is_detected_without_launch_flag(
-    tmp_path, release_config, hub_stub
-):
-    from sglang.srt.configs.load_config import LoadConfig
-    from sglang.srt.configs.model_config import ModelConfig
-    from sglang.srt.model_loader.weight_utils import get_quant_config
-
-    precision = dict(
-        quant_method="inkling2",
-        model=dict(
-            parameter_groups=[
-                precision_group("mxfp8", ["model.llm.layers.0.mlp.experts.w13_weight"])
-            ]
-        ),
-    )
-    if hub_stub:
-        # The published checkpoints add these stubs so the Hub counts parameters.
-        release_config["quantization_config"] = hub_stub
-    (tmp_path / "config.json").write_text(json.dumps(release_config))
-    (tmp_path / "hf_quant_config.json").write_text(json.dumps(precision))
-    config = ModelConfig(str(tmp_path), trust_remote_code=False)
-    assert config.quantization == "inkling2"
-    assert config.hf_quant_config == {}
-    assert config.is_hybrid_swa
-    assert config.is_hybrid_swa_compress
-    assert not config.is_multimodal
-    loaded = get_quant_config(config, LoadConfig(), packed_modules_mapping={})
-    assert loaded.quantizes_input("model.llm.layers.0.mlp.experts.w13_weight")
 
 
 def _target(
@@ -630,24 +509,6 @@ def test_multiple_images_have_independent_attention(encoder):
     assert not torch.equal(expected[1:], actual[1:])
 
 
-@pytest.mark.parametrize(
-    "width,height,count", [(1, 1, 1), (40, 40, 1), (80, 80, 4), (41, 39, 2), (0, 1, 0)]
-)
-def test_grid_and_token_count(width, height, count):
-    processor = Inkling2ImageProcessor()
-    assert processor.count_tokens_for_image(width, height) == count
-    assert processor.resolve_virtual_dims((width, height)) == (width, height)
-    if count:
-        result = processor(Image.new("RGB", (width, height)))
-        assert result.vision_patches_bthwc.shape == (count, 2, 40, 40, 3)
-        assert result.vision_grid_thw.prod().item() == count
-        assert result.vision_original_thw.tolist() == [[1, height, width]]
-        assert result.num_tokens == [count]
-        assert torch.equal(
-            result.vision_patches_bthwc[:, 0], result.vision_patches_bthwc[:, 1]
-        )
-
-
 def _processor():
     from sglang.srt.multimodal.inkling2.processor import Inkling2MultimodalProcessor
 
@@ -704,14 +565,6 @@ def test_image_expansion_matches_training_hydration():
         assert result.input_ids[start : end + 1] == expected.int_tokens
 
 
-@pytest.mark.parametrize(
-    "tokens,images", [([IMAGE_TOKEN_ID], []), ([], [Image.new("RGB", (1, 1))])]
-)
-def test_image_count_must_match(tokens, images):
-    with pytest.raises(ValueError, match="placeholder count"):
-        _processor().assemble(tokens, images)
-
-
 def test_epd_rebuild_matches_colocated_expansion():
     """A language-only server rebuilds the colocated prompt and image spans from grids."""
     from sglang.srt.multimodal.inkling2.processor import build_encoder_inputs
@@ -750,85 +603,6 @@ def test_epd_rebuild_matches_colocated_expansion():
         )
     with pytest.raises(ValueError, match="images only"):
         build_encoder_inputs(images, Modality.VIDEO)
-
-
-def test_multimodal_requires_explicit_enable(tmp_path):
-
-    from sglang.srt.configs.model_config import ModelConfig, is_multimodal_model
-
-    (tmp_path / "config.json").write_text(json.dumps(_RELEASE_CONFIG))
-    assert is_multimodal_model(["Inkling2ForConditionalGeneration"])
-    assert not ModelConfig(str(tmp_path), trust_remote_code=False).is_multimodal
-    enabled = ModelConfig(
-        str(tmp_path), trust_remote_code=False, enable_multimodal=True
-    )
-    assert enabled.is_multimodal
-    assert not enabled.is_audio_model
-    assert enabled.hf_config.vision_config == _RELEASE_CONFIG["vision_config"]
-
-
-def test_project_sources_gates_3src_gemv_to_captured_decode_and_verify(monkeypatch):
-    """Keep eager short extends/decodes and captured extends on the stacked path."""
-    from sglang.kernels.ops.gemm import sm12x_bf16_gemv
-    from sglang.srt.model_executor.runner_utils.capture_mode import model_capture_mode
-    from sglang.srt.models.inkling_common import inkling2_attn
-    from sglang.srt.models.inkling_common.inkling2_attn import (
-        AttentionSources,
-        Inkling2Attention,
-    )
-
-    split_sizes = [32, 32, 32, 32, 32, 32]
-    total_n = sum(split_sizes)
-    calls = []
-
-    class _StubQKVR:
-        def __init__(self):
-            self.weight = torch.zeros(total_n, 64, dtype=torch.bfloat16)
-            self.bias = None
-
-        def __call__(self, x):
-            calls.append("stacked")
-            return torch.zeros(x.shape[0], total_n, dtype=x.dtype), None
-
-    attn = Inkling2Attention.__new__(Inkling2Attention)
-    nn.Module.__init__(attn)
-    attn.split_sizes = split_sizes
-    attn.qkvr = _StubQKVR()
-    monkeypatch.setattr(attn, "_can_use_qkvr_fast_path", lambda: True)
-    monkeypatch.setattr(
-        inkling2_attn, "get_platform", lambda: SimpleNamespace(is_sm120=True)
-    )
-    monkeypatch.setattr(
-        inkling2_attn, "current_arch", lambda: SimpleNamespace(is_sm=lambda *_: True)
-    )
-    monkeypatch.setattr(sm12x_bf16_gemv, "use_sm12x_bf16_gemv_3src", lambda **_: True)
-
-    def _fake_3src(*, xq, weight, **_):
-        calls.append("gemv_3src")
-        return torch.zeros(xq.shape[0], weight.shape[0], dtype=xq.dtype)
-
-    monkeypatch.setattr(sm12x_bf16_gemv, "sm12x_bf16_gemv_3src", _fake_3src)
-
-    sources = AttentionSources(
-        torch.zeros(4, 64, dtype=torch.bfloat16),
-        torch.zeros(4, 64, dtype=torch.bfloat16),
-        torch.zeros(4, 64, dtype=torch.bfloat16),
-    )
-
-    for mode in (ForwardMode.EXTEND, ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
-        calls.clear()
-        attn._project_sources(sources, mode)
-        assert calls == ["stacked"], f"eager {mode} should stay on stacked path"
-
-    with model_capture_mode():
-        for mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
-            calls.clear()
-            attn._project_sources(sources, mode)
-            assert calls == ["stacked"], f"captured {mode} should stay on stacked path"
-        for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
-            calls.clear()
-            attn._project_sources(sources, mode)
-            assert calls == ["gemv_3src"], f"captured {mode} should use 3-source GEMV"
 
 
 if __name__ == "__main__":

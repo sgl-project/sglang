@@ -782,7 +782,7 @@ class TpModelWorker(BaseTpWorker):
                 self.enable_overlap
                 and not self.enable_spec
                 and (
-                    forward_batch.sampling_info.grammars is not None
+                    forward_batch.sampling_info.facts.grammar
                     or (
                         envs.SGLANG_ENABLE_DELAY_SAMPLE.get()
                         and not forward_batch.is_prefill_only

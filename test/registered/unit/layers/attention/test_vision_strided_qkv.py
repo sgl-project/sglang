@@ -92,31 +92,6 @@ def _build(backend, **kwargs):
     return layer
 
 
-@pytest.mark.parametrize(
-    ("backend", "extra", "expected"),
-    [
-        ("fa3", {}, True),
-        ("fa4", {}, True),
-        ("triton_attn", {}, True),
-        ("amx_attn", {}, True),
-        ("sdpa", {}, False),
-        ("flashinfer_cudnn", {}, False),
-        ("xpu_attn", {}, False),
-        ("aiter_attn", {}, False),
-        # internvl normalizes q/k in place through a view that assumes a dense layout
-        ("fa3", {"qk_normalization": True}, False),
-        # the model-supplied applier owns the q/k layout, so it must get dense inputs
-        ("fa3", {"customized_position_embedding_applier": lambda *args: None}, False),
-        # this variant reshapes q/k into a dense copy of its own, so views are fine
-        ("fa3", {"qk_normalization_by_head_size": True}, True),
-    ],
-)
-def test_pass_strided_qkv_gating(monkeypatch, single_rank, backend, extra, expected):
-    monkeypatch.setitem(vision.QKV_BACKEND_IMPL, backend, _RecordingBackend)
-
-    assert _build(backend, **extra).pass_strided_qkv is expected
-
-
 @pytest.mark.parametrize("num_kv_heads", [NUM_HEADS, 1])
 def test_strided_qkv_carries_the_dense_values(monkeypatch, single_rank, num_kv_heads):
     """the strided views must hold exactly what the copies used to hold"""

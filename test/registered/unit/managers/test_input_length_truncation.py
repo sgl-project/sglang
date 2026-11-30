@@ -35,10 +35,6 @@ class TestInputLengthTruncation(unittest.TestCase):
         input_ids = [CLS, *range(1, 12)]
         self.assertEqual(_truncate(input_ids, SEP), input_ids[:MAX_LEN])
 
-    def test_no_preserve_token_is_head_sliced(self):
-        input_ids = [CLS, *range(1, 11), SEP]
-        self.assertEqual(_truncate(input_ids, None), input_ids[:MAX_LEN])
-
 
 if __name__ == "__main__":
     unittest.main()

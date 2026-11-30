@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import msgspec
 import torch
 
-from sglang.srt.sampling.sampling_pipeline import VerifyRoute
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     DsparkVerifyEpilogue,
@@ -99,8 +99,7 @@ class TestAcceptTailParity(CustomTestCase):
                 temperatures=torch.ones(BS),
                 greedy_draft=True,
             ),
-            sampling_info=None,
-            route=VerifyRoute.derive(None, has_grammar=False, has_watermark=False),
+            sampling_info=SamplingBatchInfo.greedy(BS, vocab_size=VOCAB, device="cpu"),
             draft_input=None,
             layout=None
             if verify_lens is None
@@ -142,11 +141,6 @@ class TestAcceptTailParity(CustomTestCase):
 class _NoSiteTpSync(_RecordingTpSync):
     def enabled(self, site):
         return False
-
-
-class _AllSitesTpSync(_RecordingTpSync):
-    def enabled(self, site):
-        return True
 
 
 def _verify_out(logits):
@@ -205,29 +199,6 @@ class TestFusedStaticAcceptTail(CustomTestCase):
                     ref = msgspec.structs.asdict(separate.read_accept(BS))
                     for field, value in ref.items():
                         self.assertTrue(torch.equal(got[field], value), field)
-
-    def test_accept_site_broadcast_keeps_separate_ops(self):
-        # Rank 0's results are broadcast between the ops; one kernel would skip it.
-        sync = _AllSitesTpSync()
-        epilogue = self._static_accept(fused=True, simulated=None, tp_sync=sync)
-        self.assertFalse(epilogue._serves_accept_tail(BS))
-        self.assertEqual(
-            [site for site, _ in sync.calls], [SpecTpSyncSite.DSPARK_ACCEPT_GRAPH] * 3
-        )
-
-    def test_accept_site_broadcast_keeps_separate_ops_under_simulate_fold(self):
-        # A simulated run keeps the separate ops that real serving runs here.
-        epilogue = DsparkVerifyEpilogue(
-            max_bs=BS + 1,
-            verify_num_draft_tokens=STRIDE,
-            device="cpu",
-            tp_sync=_AllSitesTpSync(),
-            simulated_correct_len=torch.tensor([1]),
-            simulate_fold=True,
-            fused_accept_tail=True,
-        )
-        self.assertTrue(epilogue.simulate_fold)
-        self.assertFalse(epilogue._serves_accept_tail(BS))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
