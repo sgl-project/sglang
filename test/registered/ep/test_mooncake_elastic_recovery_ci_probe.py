@@ -16,6 +16,10 @@ from manual.ep.test_elastic_recover import (  # noqa: E402
 
 register_cuda_ci(est_time=900, stage="extra-b", runner_config="8-gpu-h200")
 
+# The two-node CI image can spend more than the manual test's 90 seconds in
+# initial/recovery collectives while the second process warms its CUDA graphs.
+os.environ.setdefault("SGLANG_ELASTIC_RECOVER_REQUEST_TIMEOUT_S", "300")
+
 # Keep Mooncake as the Elastic EP recovery/control backend while using the
 # previously validated DeepEP A2A path. The validation wheel's Mooncake A2A
 # JIT still depends on the CI image's failing nvcc invocation.
