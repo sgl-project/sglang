@@ -1911,6 +1911,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Sanitize NaN logits before sampling kernels and emit a throttled warning.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_OPT_SPEC_DRAFT_EXTEND_TOP1_IN_GRAPH</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>EAGLE draft extend with topk 1 and no rejection sampling, on CUDA graphs without pipeline parallelism: the draft-extend graph writes the top-1 draft proposal (argmax of the selected rows' logits, probability 1) and, when the DSA indexer seeds the next draft, the seed rows of the selected positions, so no eager argmax, fill or gather runs after each replay. Same values as the eager path. Set to <code>false</code> to run those ops eagerly again.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
+    </tr>
   </tbody>
 </table>
 
