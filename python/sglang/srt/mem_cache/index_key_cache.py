@@ -126,6 +126,8 @@ class IndexKeyCache:
         loc: torch.Tensor,
         index_k: torch.Tensor,
         index_k_scale: torch.Tensor,
+        dcp_size: int = 1,
+        dcp_rank: int = 0,
     ) -> None:
         buf = self._kernel_view(self.buffer[layer_id - self.pool.start_layer])
         dsa_index_k_cache.SetKAndS.execute(
@@ -134,6 +136,8 @@ class IndexKeyCache:
             loc=loc,
             index_k=index_k,
             index_k_scale=index_k_scale,
+            dcp_size=dcp_size,
+            dcp_rank=dcp_rank,
         )
 
     def cpu_copy(self, indices):

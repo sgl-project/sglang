@@ -113,14 +113,19 @@ def fused_store_index_k_mxfp4_cache(
     index_k_with_scale: torch.Tensor,
     out_cache_loc: torch.Tensor,
     page_size: int = 64,
+    dcp_size: int = 1,
+    dcp_rank: int = 0,
 ) -> None:
     """
     Fused: quantize bf16 key (N,128) -> MXFP4 packed bytes + ue8m0 scales and
     write into NSATokenToKVPool.index_k_with_scale_buffer (FP4 layout).
 
     key:                (num_tokens, 128) bf16
-    index_k_with_scale: (num_pages, 68 * page_size) uint8
+    index_k_with_scale: (num_pages, 68 * page_size) uint8, one row per page;
+                        rows may be strided and are written in place
     out_cache_loc:      (num_tokens,) int64 token indices in TokenToKVPool
+    dcp_size, dcp_rank: under DCP, out_cache_loc holds widened slots; only the
+                        rank's own slots are stored, at row slot // dcp_size
     """
     assert key.is_cuda
     assert index_k_with_scale.is_cuda
@@ -138,13 +143,15 @@ def fused_store_index_k_mxfp4_cache(
         key = key.contiguous()
     if not out_cache_loc.is_contiguous():
         out_cache_loc = out_cache_loc.contiguous()
-    if not index_k_with_scale.is_contiguous():
-        index_k_with_scale = index_k_with_scale.contiguous()
+    # The cache is the destination: a contiguous copy would drop the writes.
+    assert index_k_with_scale.stride(-1) == 1, f"{index_k_with_scale.stride()=}"
 
     module = _jit_nsa_fused_store_mxfp4_module(
         key.dtype, out_cache_loc.dtype, page_size
     )
-    module.fused_store_index_k_mxfp4_cache(key, index_k_with_scale, out_cache_loc)
+    module.fused_store_index_k_mxfp4_cache(
+        key, index_k_with_scale, out_cache_loc, dcp_size, dcp_rank
+    )
 
 
 @debug_kernel_api

@@ -279,7 +279,16 @@ class SetKAndS:
         cls.triton(*args, **kwargs, buf=buf)
 
     @classmethod
-    def triton(cls, pool, buf, loc, index_k, index_k_scale):
+    def triton(
+        cls,
+        pool,
+        buf,
+        loc,
+        index_k,
+        index_k_scale,
+        dcp_size: int = 1,
+        dcp_rank: int = 0,
+    ):
         loc = loc.to(torch.int64)
 
         if buf.dtype == torch.uint8:
@@ -289,6 +298,8 @@ class SetKAndS:
                 index_k=index_k,
                 index_k_scale=index_k_scale,
                 page_size=pool.index_page_size,
+                dcp_size=dcp_size,
+                dcp_rank=dcp_rank,
             )
         else:
             _set_k_triton_bf16(
@@ -296,6 +307,8 @@ class SetKAndS:
                 loc=loc,
                 index_k=index_k,
                 page_size=pool.index_page_size,
+                dcp_size=dcp_size,
+                dcp_rank=dcp_rank,
             )
 
 
@@ -305,6 +318,8 @@ def _set_k_and_s_triton(
     index_k: torch.Tensor,
     index_k_scale: torch.Tensor,
     page_size: int,
+    dcp_size: int = 1,
+    dcp_rank: int = 0,
 ):
     """
     :param buf: (num_pages, page_size 64 * (128B data + 4B scale)), uint8, one row
@@ -376,6 +391,8 @@ def _set_k_and_s_triton(
         NUM_K_ELEMS_PER_TOKEN=index_head_dim,
         S_OFFSET_NBYTES_IN_PAGE=page_size * index_head_dim,
         PRESHUFFLE_TILE=INDEXER_K_CACHE_PRESHUFFLE_TILE if _use_aiter_preshuffle else 0,
+        DCP_SIZE=dcp_size,
+        DCP_RANK=dcp_rank,
     )
 
 
@@ -384,6 +401,8 @@ def _set_k_triton_bf16(
     loc: torch.Tensor,
     index_k: torch.Tensor,
     page_size: int,
+    dcp_size: int = 1,
+    dcp_rank: int = 0,
 ):
     """
     :param buf: (num_pages, page_size 64 * (128B data + 4B scale)), uint8
@@ -417,6 +436,8 @@ def _set_k_triton_bf16(
         BUF_NUMEL_PER_PAGE=buf_numel_per_page,
         NUM_K_ELEMS_PER_TOKEN=index_head_dim,
         S_OFFSET_NBYTES_IN_PAGE=page_size * index_head_dim,
+        DCP_SIZE=dcp_size,
+        DCP_RANK=dcp_rank,
     )
 
 
@@ -433,10 +454,18 @@ def _set_k_and_s_triton_kernel(
     NUM_K_ELEMS_PER_TOKEN: tl.constexpr,
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
     PRESHUFFLE_TILE: tl.constexpr,
+    DCP_SIZE: tl.constexpr,
+    DCP_RANK: tl.constexpr,
 ):
     token_id = tl.program_id(0)
 
     loc = tl.load(loc_ptr + token_id)
+    if loc < 0:
+        return
+    if DCP_SIZE > 1:
+        if loc % DCP_SIZE != DCP_RANK:
+            return
+        loc = loc // DCP_SIZE
 
     in_k_offsets = token_id * index_k_ptr_stride_0 + tl.arange(0, NUM_K_ELEMS_PER_TOKEN)
 
@@ -489,10 +518,18 @@ def _set_k_triton_kernel_bf16(
     BUF_NUMEL_PER_PAGE: tl.constexpr,
     NUM_K_ELEMS_PER_TOKEN: tl.constexpr,
     S_OFFSET_NBYTES_IN_PAGE: tl.constexpr,
+    DCP_SIZE: tl.constexpr,
+    DCP_RANK: tl.constexpr,
 ):
     token_id = tl.program_id(0)
 
     loc = tl.load(loc_ptr + token_id)
+    if loc < 0:
+        return
+    if DCP_SIZE > 1:
+        if loc % DCP_SIZE != DCP_RANK:
+            return
+        loc = loc // DCP_SIZE
 
     in_k_offsets = token_id * index_k_ptr_stride_0 + tl.arange(0, NUM_K_ELEMS_PER_TOKEN)
 
@@ -532,6 +569,8 @@ def _get_k_triton(
 
     # Allocate output
     out = torch.empty((seq_len, k_bytes_per_token), dtype=buf.dtype, device=buf.device)
+    if seq_len == 0:
+        return out
 
     # Launch kernel with one thread per token
     grid = (seq_len,)

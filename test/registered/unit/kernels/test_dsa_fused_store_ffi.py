@@ -75,16 +75,14 @@ class TestDsaFusedStoreFfi(CustomTestCase):
         self.assertRegex(body, r"\.dcp_size\s*=\s*dcp_size\b")
         self.assertRegex(body, r"\.dcp_rank\s*=\s*dcp_rank\b")
 
-    def test_mxfp4_keeps_the_three_tensor_interface(self):
-        parameters, _, _ = self._ffi_contract("fused_store_index_k_mxfp4_cache")
+    def test_mxfp4_forwards_dcp_geometry_to_the_kernel(self):
+        parameters, call, body = self._ffi_contract("fused_store_index_k_mxfp4_cache")
+        self.assertEqual(parameters[3:], ["int64_t dcp_size", "int64_t dcp_rank"])
         self.assertEqual(
-            parameters,
-            [
-                "tvm::ffi::TensorView input",
-                "tvm::ffi::TensorView cache",
-                "tvm::ffi::TensorView indices",
-            ],
+            [ast.unparse(arg) for arg in call.args[3:]], ["dcp_size", "dcp_rank"]
         )
+        self.assertRegex(body, r"\.dcp_size\s*=\s*dcp_size\b")
+        self.assertRegex(body, r"\.dcp_rank\s*=\s*dcp_rank\b")
 
 
 class TestTopkCandidateFfi(CustomTestCase):

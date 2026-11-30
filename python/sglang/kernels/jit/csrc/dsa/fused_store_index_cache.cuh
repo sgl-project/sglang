@@ -143,12 +143,8 @@ __global__ void fused_store_indexer_mxfp4_cache(const __grid_constant__ FusedSto
   constexpr int kScaleBytesPerToken = kNumScaleBlocks;         // 4
   constexpr int kElemsPerLane = 4;                             // 4 fp32 per lane
   constexpr int kLanesPerBlock = kMxfp4Block / kElemsPerLane;  // 8
-  constexpr int64_t kPageBytes = static_cast<int64_t>((kPackedBytesPerToken + kScaleBytesPerToken) << kPageBits);
 
-  const auto* input = param.input;
-  auto* cache = param.cache;
-  const auto* indices = param.indices;
-  const auto num_tokens = param.num_tokens;
+  const auto& [input, cache, indices, page_stride, num_tokens, dcp_size, dcp_rank] = param;
   const auto global_tid = blockIdx.x * blockDim.x + threadIdx.x;
   const auto global_wid = global_tid / 32;
   const auto lane_id = threadIdx.x % 32;
@@ -160,7 +156,10 @@ __global__ void fused_store_indexer_mxfp4_cache(const __grid_constant__ FusedSto
 
   PDLWaitPrimary<kUsePDL>();
 
-  const auto index = static_cast<const IndicesT*>(indices)[global_wid];
+  auto index = static_cast<const IndicesT*>(indices)[global_wid];
+  if (dcp_size > 1) {
+    index = (index >= 0 && index % dcp_size == dcp_rank) ? index / dcp_size : IndicesT(-1);
+  }
 
   using KeyT2 = packed_t<KeyT>;
   using InStorage = AlignedVector<KeyT2, 2>;
@@ -207,7 +206,7 @@ __global__ void fused_store_indexer_mxfp4_cache(const __grid_constant__ FusedSto
   if (index >= 0) {
     const int32_t page = index >> kPageBits;
     const int32_t offset = index & ((1 << kPageBits) - 1);
-    const auto page_ptr = pointer::offset(cache, page * kPageBytes);
+    const auto page_ptr = pointer::offset(cache, page * page_stride);
     const auto value_ptr = pointer::offset(page_ptr, offset * kPackedBytesPerToken);
     const auto scale_ptr = pointer::offset(page_ptr, kPackedBytesPerToken << kPageBits, offset * kScaleBytesPerToken);
 
@@ -236,18 +235,25 @@ struct FusedStoreCacheIndexerMXFP4Kernel {
   static_assert(std::has_single_bit(kPageSize), "kPageSize must be a power of 2");
   static_assert(1 << kLogSize == kPageSize);
 
-  static void run(tvm::ffi::TensorView input, tvm::ffi::TensorView cache, tvm::ffi::TensorView indices) {
+  static void
+  run(tvm::ffi::TensorView input,
+      tvm::ffi::TensorView cache,
+      tvm::ffi::TensorView indices,
+      int64_t dcp_size,
+      int64_t dcp_rank) {
     using namespace host;
 
     auto N = SymbolicSize{"num_tokens"};
+    auto page_stride = SymbolicSize{"page_stride"};
     auto device_ = SymbolicDevice{};
-    device_.set_options<kDLCUDA>();
+    device_.set_options<kDLGPU>();
     TensorMatcher({N, 128})  // input
         .with_dtype<KeyT>()
         .with_device(device_)
         .verify(input);
-    TensorMatcher({-1, -1})  // cache
-        .with_strides({kPageBytes, 1})
+    auto num_pages = SymbolicSize{"num_pages"};
+    TensorMatcher({num_pages, kPageBytes})  // cache: one row per page, rows may be strided
+        .with_strides({page_stride, 1})
         .with_dtype<uint8_t>()
         .with_device(device_)
         .verify(cache);
@@ -255,12 +261,24 @@ struct FusedStoreCacheIndexerMXFP4Kernel {
         .with_dtype<IndicesT>()
         .with_device(device_)
         .verify(indices);
+    RuntimeCheck(
+        dcp_size >= 1 && dcp_rank >= 0 && dcp_rank < dcp_size, "invalid dcp_size/dcp_rank: ", dcp_size, ", ", dcp_rank);
+    // A single-page view may report any row stride (DLPack normalizes it).
+    const int64_t cache_page_stride = num_pages.unwrap() > 1 ? page_stride.unwrap() : kPageBytes;
+    // DeepGEMM views each token's 4 ue8m0 scale bytes as an int32.
+    RuntimeCheck(
+        cache_page_stride >= kPageBytes && cache_page_stride % 4 == 0,
+        "invalid index-K page stride: ",
+        cache_page_stride);
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     const auto params = FusedStoreCacheParam{
         .input = input.data_ptr(),
         .cache = cache.data_ptr(),
         .indices = indices.data_ptr(),
+        .page_stride = cache_page_stride,
         .num_tokens = num_tokens,
+        .dcp_size = dcp_size,
+        .dcp_rank = dcp_rank,
     };
     const auto kBlockSize = 128;
     const auto num_blocks = div_ceil(num_tokens * 32, kBlockSize);
