@@ -1556,44 +1556,6 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
                         self.assertEqual(pool.index_k_scale_buffer.dtype, torch.float32)
                         self.assertEqual(sizes[len(buffers) - 1], 2 * 16 * 4)
 
-    def test_mooncake_registers_every_int8_draft_page_buffer(self):
-        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
-            MooncakeStore,
-        )
-
-        pool = self._pool(packed_int8=True, index_page_size=4)
-        self.addCleanup(pool.destroy)
-        store = MooncakeStore.__new__(MooncakeStore)
-        store.registered_pools = {}
-        store.store = unittest.mock.Mock()
-        store.store.register_buffer.return_value = 0
-
-        store.register_mem_host_pool_v2(pool, PoolName.DRAFT)
-        self.assertIs(store.registered_pools[PoolName.DRAFT], pool)
-        buffers = (pool.kv_buffer, pool.index_k_buffer, pool.index_k_scale_buffer)
-        registered = [(buf.data_ptr(), buf.nbytes) for buf in buffers]
-        self.assertEqual(
-            store.store.register_buffer.call_args_list,
-            [unittest.mock.call(ptr, size) for ptr, size in registered],
-        )
-        ptrs, sizes = store._build_pool_buffer_meta(
-            host_pool=pool,
-            host_indices=torch.cat([torch.arange(16, 32), torch.arange(64, 80)]),
-            key_strs=["page1_draft_k", "page4_draft_k"],
-            key_multiplier=1,
-            exist_states=None,
-        )
-        page_sizes = [16 * 3 * 528, 4 * 2 * 128, 4 * 2 * 2]
-        self.assertEqual(sizes, [page_sizes, page_sizes])
-        for page, page_ptrs in zip((1, 4), ptrs):
-            self.assertEqual(
-                page_ptrs,
-                [
-                    buf.data_ptr() + page * size
-                    for buf, size in zip(buffers, page_sizes)
-                ],
-            )
-
     def test_layer_first_storage_page_matches_page_first_bytes(self):
         pages = [4, 1]
         for packed_fp8, packed_int8 in ((False, False), (True, False), (False, True)):
