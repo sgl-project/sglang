@@ -12,8 +12,8 @@ Native HTTP `/generate` and gRPC `Generate` requests can set
 ```
 
 The response keeps `output_ids`, token counts, finish reasons and numeric
-logprobs. Its text is empty, and logprob token text remains absent even with
-`return_text_in_logprobs: true`. Input text is still tokenized normally; other
+logprobs. Its text is empty. Setting `return_text_in_logprobs: true` as well
+is rejected with a 400. Input text is still tokenized normally; other
 requests served by the same process continue to decode their output. The flag
 defaults to false and applies to every prompt in a batch, for both streaming
 and non-streaming responses. This does not change scheduler stop handling.

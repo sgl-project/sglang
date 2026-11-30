@@ -1303,7 +1303,7 @@ pub struct GenerateRequest {
     #[prost(string, optional, tag = "42")]
     pub initial_reasoning_state: ::core::option::Option<::prost::alloc::string::String>,
     /// Return output_ids and metadata without decoding generated text. This is
-    /// request-local and also leaves logprob text unset, even when requested.
+    /// request-local and cannot be combined with return_text_in_logprobs.
     /// Rust server only: the Python server rejects `true` with a 400 instead of
     /// returning decoded text.
     #[prost(bool, optional, tag = "43")]
