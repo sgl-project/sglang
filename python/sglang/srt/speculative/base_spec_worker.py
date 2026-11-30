@@ -331,11 +331,13 @@ class BaseSpecWorker(ABC):
         target_model_runner.mtp_draft_mamba_pools = ()
         spec_algorithm = target_model_runner.spec_algorithm
         memory = get_memory()
-        if not (
-            memory.enable_hierarchical_cache
-            or memory.enable_unified_cache_external_linker
-            or get_disagg().disaggregation_decode_retraction_backup == "host_pool"
-        ):
+        # A linker-only plan has no host pages; retraction host-pool is the
+        # other host-pool mode.
+        uses_host_pool = memory.enable_hierarchical_cache or (
+            not memory.enable_unified_cache_external_linker
+            and get_disagg().disaggregation_decode_retraction_backup == "host_pool"
+        )
+        if not (uses_host_pool or memory.enable_unified_cache_external_linker):
             return HiCacheDraftPlan()
 
         draft_runners = self._draft_model_runners()
@@ -357,25 +359,17 @@ class BaseSpecWorker(ABC):
                 mode=HiCacheDraftMode.FUSED, device_pools=draft_pools
             )
         pack_eligible = _can_pack_hicache_mtp(spec_algorithm, draft_runners)
-        if pack_eligible and not _packed_swa_rows_match_target(
-            target_model_runner.token_to_kv_pool, draft_pools
+        if (
+            pack_eligible
+            and uses_host_pool
+            and not _packed_swa_rows_match_target(
+                target_model_runner.token_to_kv_pool, draft_pools
+            )
         ):
-            # A linker-only plan has no host pages; its device group can hold a
-            # draft whose rows differ, so keep it packed there.
-            host_pools_enabled = memory.enable_hierarchical_cache
-            if (
-                not host_pools_enabled
-                and not memory.enable_unified_cache_external_linker
-            ):
-                host_pools_enabled = (
-                    get_disagg().disaggregation_decode_retraction_backup == "host_pool"
-                )
-            if host_pools_enabled:
-                logger.info(
-                    "HiCache draft SWA rows differ from the target's; using a "
-                    "DRAFT_SWA sidecar instead of the target SWA host pool."
-                )
-                pack_eligible = False
+            logger.info(
+                "HiCache draft SWA page size differs from target; using DRAFT_SWA."
+            )
+            pack_eligible = False
         if pack_eligible:
             _check_hicache_draft_dcp_layout(HiCacheDraftMode.PACKED, draft_pools)
             target_model_runner.mtp_draft_device_pools = draft_pools
