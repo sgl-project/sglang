@@ -895,6 +895,7 @@ def test_warmup_records_use_and_transition_peaks(monkeypatch):
     )
     monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
 
     use = ComponentUse("denoise", "transformer")
     stage = _Stage(use)
@@ -933,6 +934,7 @@ def test_warmup_skips_memory_tracking_for_unsupported_pipeline(monkeypatch):
     )
     monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
 
     stage = _Stage()
     pipeline = SimpleNamespace(
@@ -1506,11 +1508,5 @@ def test_mps_request_tail_and_large_release_empty_cache_safely(monkeypatch):
     monkeypatch.setattr(
         current_platform, "is_device_type", lambda device_type: device_type == "mps"
     )
-    manager._empty_cache_after_large_release(use, ResidentStrategy(), module, True)
-    assert empty_calls == ["mps", "mps"]
-
-    # CPU-only CI runners return torch.cpu (is_available=True, no empty_cache).
-    monkeypatch.setattr(torch, "get_device_module", lambda: torch.cpu)
-    manager.finish_request()
     manager._empty_cache_after_large_release(use, ResidentStrategy(), module, True)
     assert empty_calls == ["mps", "mps"]

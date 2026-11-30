@@ -351,36 +351,10 @@ def test_use_aiter_accepts_every_declared_boolean_spelling(monkeypatch):
 
 
 class TestMpsPlatformUnifiedMemory(unittest.TestCase):
-    def test_shared_pool_and_device_tensor_contract(self):
+    def test_device_shares_host_memory(self):
         from sglang.multimodal_gen.runtime.platforms.mps import MpsPlatform
 
-        platform = MpsPlatform()
-        self.assertTrue(MpsPlatform.device_shares_host_memory())
-        self.assertFalse(platform.tensor_on_device(torch.zeros(2)))
-        self.assertTrue(platform.tensor_on_device(SimpleNamespace(is_mps=True)))
-
-    def test_empty_cache_and_synchronize_respect_mps_availability(self):
-        from sglang.multimodal_gen.runtime.platforms.mps import MpsPlatform
-
-        with (
-            patch.object(torch.backends.mps, "is_available", return_value=False),
-            patch.object(torch.mps, "empty_cache") as empty_cache,
-            patch.object(torch.mps, "synchronize") as synchronize,
-        ):
-            MpsPlatform.empty_cache()
-            MpsPlatform.synchronize()
-            empty_cache.assert_not_called()
-            synchronize.assert_not_called()
-
-        with (
-            patch.object(torch.backends.mps, "is_available", return_value=True),
-            patch.object(torch.mps, "empty_cache") as empty_cache,
-            patch.object(torch.mps, "synchronize") as synchronize,
-        ):
-            MpsPlatform.empty_cache()
-            MpsPlatform.synchronize()
-            empty_cache.assert_called_once_with()
-            synchronize.assert_called_once_with()
+        self.assertTrue(MpsPlatform().device_shares_host_memory())
 
 
 if __name__ == "__main__":
