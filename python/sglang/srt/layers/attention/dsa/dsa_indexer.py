@@ -497,14 +497,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 f"index_head_dim={self.head_dim} must be divisible by MXFP4 block {MXFP_BLOCK_SIZE.value}"
             )
 
-        if dsa_shards_index_k() and (
-            self.use_fp4 or self.bf16_indexer or self.use_int8
-        ):
-            raise NotImplementedError(
-                "SAIL BF16/INT8/MXFP4 index-K needs replicated DCP storage; "
-                "token-sharded index-K requires a matching store/gather implementation."
-            )
-
         self.use_dsa_indexer_fusion = self._can_use_dsa_indexer_fusion(
             config, is_neox_style
         )
@@ -2462,19 +2454,43 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
 
         elif self.bf16_indexer:
-            k_fp8_list = []
-            assert len(indexer_seq_lens_cpu) == batch_size
-            for i in range(batch_size):
-                seq_len = indexer_seq_lens_cpu[i].item()
-                assert isinstance(seq_len, int)
-                # Use fused Triton kernel to get both K and scale in a single call
-                k_fp8 = index_buf_accessor.GetK.execute(
-                    get_token_to_kv_pool(),
-                    self._get_index_k_read_buffer(get_token_to_kv_pool(), layer_id),
-                    seq_len,
-                    block_tables[i],
+            pool = get_token_to_kv_pool()
+            read_buf = self._get_index_k_read_buffer(pool, layer_id)
+            if dsa_shards_index_k():
+                parallel = get_parallel()
+                local_lens_cpu = get_dcp_lens(
+                    indexer_seq_lens_cpu, parallel.attn_dcp_size, parallel.attn_dcp_rank
                 )
-                k_fp8_list.append(k_fp8)
+                assert len(local_lens_cpu) == batch_size
+                local_k_list = [
+                    index_buf_accessor.GetK.execute(
+                        pool, read_buf, int(local_lens_cpu[i].item()), block_tables[i]
+                    )
+                    for i in range(batch_size)
+                ]
+                local_k = (
+                    torch.cat(local_k_list, dim=0)
+                    if local_k_list
+                    else torch.empty(
+                        (0, pool.packed_bytes_per_token),
+                        dtype=read_buf.dtype,
+                        device=read_buf.device,
+                    )
+                )
+                gathered_k = dcp_gather_request_rows(
+                    local_k.view(torch.uint8), indexer_seq_lens_cpu
+                )
+                k_fp8_list = [gathered_k.contiguous().view(read_buf.dtype)]
+            else:
+                k_fp8_list = []
+                assert len(indexer_seq_lens_cpu) == batch_size
+                for i in range(batch_size):
+                    seq_len = indexer_seq_lens_cpu[i].item()
+                    assert isinstance(seq_len, int)
+                    k_fp8 = index_buf_accessor.GetK.execute(
+                        pool, read_buf, seq_len, block_tables[i]
+                    )
+                    k_fp8_list.append(k_fp8)
         elif dsa_shards_index_k():
             k_fp8, k_scale = self._dcp_gather_index_k(
                 layer_id, metadata, block_tables, indexer_seq_lens_cpu
@@ -3256,17 +3272,20 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     ) -> None:
         dcp_size, dcp_rank = _index_k_dcp()
         if self.bf16_indexer or self.use_int8:
-            assert dcp_size == 1
             index_k, index_k_scale = (
                 (key.reshape(-1, key.shape[-1]).contiguous(), None)
                 if self.bf16_indexer
                 else per_token_quant_int8(key)
+            )
+            dcp_kwargs = (
+                {"dcp_size": dcp_size, "dcp_rank": dcp_rank} if dcp_size > 1 else {}
             )
             pool.set_index_k_scale_buffer(
                 layer_id=layer_id,
                 loc=out_cache_loc.contiguous(),
                 index_k=index_k,
                 index_k_scale=index_k_scale,
+                **dcp_kwargs,
             )
             return
         if self.use_fp4:
@@ -3274,14 +3293,26 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             assert can_use_nsa_fused_store_mxfp4(
                 key.dtype, out_cache_loc.dtype, pool.index_page_size
             ), "MXFP4 fused store JIT failed to load"
-            assert dcp_size == 1
-            for buf, loc, rows in _index_k_write_targets(pool, layer_id, out_cache_loc):
+            if dcp_size > 1:
+                buf = pool.get_index_k_with_scale_buffer(layer_id=layer_id)
                 fused_store_index_k_mxfp4_cache(
-                    key if rows is None else key.index_select(0, rows),
+                    key,
                     buf,
-                    loc,
+                    out_cache_loc,
                     pool.index_page_size,
+                    dcp_size=dcp_size,
+                    dcp_rank=dcp_rank,
                 )
+            else:
+                for buf, loc, rows in _index_k_write_targets(
+                    pool, layer_id, out_cache_loc
+                ):
+                    fused_store_index_k_mxfp4_cache(
+                        key if rows is None else key.index_select(0, rows),
+                        buf,
+                        loc,
+                        pool.index_page_size,
+                    )
             return
 
         if (
@@ -3788,11 +3819,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     forward_batch.out_cache_loc = (
                         forward_batch.out_cache_loc.contiguous()
                     )
+                dcp_size, dcp_rank = _index_k_dcp()
+                dcp_kwargs = (
+                    {"dcp_size": dcp_size, "dcp_rank": dcp_rank} if dcp_size > 1 else {}
+                )
                 get_token_to_kv_pool().set_index_k_scale_buffer(
                     layer_id=layer_id,
                     loc=forward_batch.out_cache_loc,
                     index_k=k_fp8,
                     index_k_scale=k_scale,
+                    **dcp_kwargs,
                 )
 
         if _is_cuda or _is_hip or _is_xpu:

@@ -4741,12 +4741,24 @@ class HybridLinearKVPool(KVCache):
         loc: torch.Tensor,
         index_k: torch.Tensor,
         index_k_scale: torch.Tensor,
+        dcp_size: int = 1,
+        dcp_rank: int = 0,
     ) -> None:
         assert self.use_dsa, "set_index_k_scale_buffer called when use_dsa is False"
         layer_id = self._transfer_full_attention_id(layer_id)
-        self.full_kv_pool.set_index_k_scale_buffer(
-            layer_id, loc, index_k, index_k_scale
-        )
+        if dcp_size == 1 and dcp_rank == 0:
+            self.full_kv_pool.set_index_k_scale_buffer(
+                layer_id, loc, index_k, index_k_scale
+            )
+        else:
+            self.full_kv_pool.set_index_k_scale_buffer(
+                layer_id,
+                loc,
+                index_k,
+                index_k_scale,
+                dcp_size=dcp_size,
+                dcp_rank=dcp_rank,
+            )
 
     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
         assert self.use_dsa, (
@@ -5907,13 +5919,25 @@ class DSATokenToKVPool(MLATokenToKVPool):
         loc: torch.Tensor,
         index_k: torch.Tensor,
         index_k_scale: torch.Tensor,
+        dcp_size: int = 1,
+        dcp_rank: int = 0,
     ) -> None:
         assert not self.use_fp4_indexer, (
             "Unfused FP4 cache insert is not supported. The FP4 path requires "
             "the fused store kernel (fused_store_index_k_mxfp4_cache); the "
             "scalar (k_fp8, k_scale) tensors here have no FP4 analog."
         )
-        self.index_key_cache.store_quantized(layer_id, loc, index_k, index_k_scale)
+        if dcp_size == 1 and dcp_rank == 0:
+            self.index_key_cache.store_quantized(layer_id, loc, index_k, index_k_scale)
+        else:
+            self.index_key_cache.store_quantized(
+                layer_id,
+                loc,
+                index_k,
+                index_k_scale,
+                dcp_size=dcp_size,
+                dcp_rank=dcp_rank,
+            )
 
     def _get_compress_tail_cpu_copy(self, req_pool_index):
         if not self.kpool_use_compress or req_pool_index is None:

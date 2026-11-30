@@ -69,6 +69,8 @@ class IndexKeyView:
         loc: torch.Tensor,
         index_k: torch.Tensor,
         index_k_scale: torch.Tensor,
+        dcp_size: int = 1,
+        dcp_rank: int = 0,
     ) -> None:
         from sglang.kernels.ops.kvcache.dsa_index_k_cache import SetKAndS
 
@@ -78,4 +80,6 @@ class IndexKeyView:
             loc=loc,
             index_k=index_k,
             index_k_scale=index_k_scale,
+            dcp_size=dcp_size,
+            dcp_rank=dcp_rank,
         )
