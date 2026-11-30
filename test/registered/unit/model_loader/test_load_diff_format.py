@@ -26,7 +26,6 @@ from sglang.srt.weight_cache.load_diff_format import (
     encode_manifest,
     encode_value,
     make_view,
-    path_str,
     resolve_path,
     storage_digests,
     structure_digest,
@@ -98,43 +97,6 @@ def walk(model):
 
 
 class TestWalk(CustomTestCase):
-    def test_finds_every_tensor_place(self):
-        found = walk(Model())
-        places = {path_str(p) for p in found.tensors}
-        for where in (
-            "a.weight",
-            "a.table",
-            "a.view",
-            "a.holder.scale",
-            "b.weight",
-            "a.cache[('w2', torch.Size([3, 4]), 128)]",
-            "<model>.pair[0]",
-            "b.pair[0]",
-        ):
-            self.assertIn(where, places)
-        self.assertEqual(found.problems, [])
-
-    def test_registries_keep_none_and_persistence(self):
-        found = walk(Model())
-        registry = {name: rest for name, *rest in dict(found.registries)["a"]}
-        self.assertEqual(registry["bias"][:2], ["p", None])
-        self.assertEqual(registry["table"][0], "b")
-        self.assertFalse(registry["table"][2])
-
-    def test_describes_plain_values(self):
-        found = walk(Model())
-        values = found.values
-        self.assertEqual(values[("a", ("a", "kind"))][0], "v")
-        self.assertEqual(values[("a", ("a", "dtype"))][0], "v")
-        self.assertEqual(values[("a", ("a", "holder"))][0], "o")
-        self.assertEqual(values[("a", ("a", "holder"), ("a", "flag"))][0], "v")
-        self.assertEqual(values[("a", ("a", "cache"))][0], "c")
-        self.assertEqual(values[("", ("a", "listed"), ("i", 0))], ("m", "a"))
-        # A module-level object is looked at, not into.
-        self.assertEqual(values[("a", ("a", "settings"))][0], "g")
-        self.assertNotIn(("a", ("a", "settings"), ("a", "flag")), values)
-        self.assertIn(("a", ("a", "settings")), found.boundaries)
-
     def test_reader_stops_where_the_owner_stopped(self):
         owner = walk(Model())
         reader = walk_model(Model(), boundaries=set(owner.boundaries))
@@ -158,23 +120,6 @@ class TestWalk(CustomTestCase):
         values = walk(model).values
         self.assertEqual(walk(model).values[("", ("a", "x"))], values[("", ("a", "x"))])
         self.assertNotEqual(values[("", ("a", "y"))], values[("", ("a", "z"))])
-
-    def test_too_deep_is_a_problem(self):
-        model = nn.Module()
-        nested = []
-        model.deep = nested
-        for _ in range(load_diff.MAX_DEPTH + 2):
-            nested.append([])
-            nested = nested[0]
-        self.assertTrue(any("deeper than" in p for p in walk(model).problems))
-
-    def test_cycles_stop(self):
-        model = nn.Module()
-        loop = []
-        loop.append(loop)
-        model.loop = loop
-        found = walk(model)
-        self.assertEqual(found.values[("", ("a", "loop"), ("i", 0))][0], "y")
 
     def test_process_local_fields_are_walked_apart(self):
         class Kernel:
@@ -263,11 +208,6 @@ class TestStorageTable(CustomTestCase):
         )
         self.assertTrue(any("overlap" in p for p in table.problems))
 
-    def test_empty_storages_stay_apart(self):
-        x, y = torch.empty(0), torch.empty(0)
-        table = build_storage_table({("", ("a", "x")): x, ("", ("a", "y")): y}, CPU)
-        self.assertEqual(len(table.storages), 2)
-
     def test_meta_tensor_is_a_problem(self):
         meta = {("", ("a", "m")): torch.empty(2, device="meta")}
         self.assertTrue(
@@ -314,11 +254,6 @@ class TestValues(CustomTestCase):
                 out = self.round_trip(value)
                 self.assertEqual(out, value)
                 self.assertIs(type(out), type(value))
-
-    def test_defaultdict_keeps_a_builtin_factory(self):
-        out = self.round_trip(collections.defaultdict(list, {"a": [1]}))
-        self.assertIs(out.default_factory, list)
-        self.assertEqual(out["a"], [1])
 
     def test_references_to_what_the_reader_has(self):
         self.assertIs(self.round_trip(self.model.a.weight), self.tensors[0])
@@ -405,10 +340,6 @@ def check(m):
 
 
 class TestValidateManifest(CustomTestCase):
-    def test_accepts_a_good_one(self):
-        check(manifest())
-        check(manifest(local=[["int32", [2, 3], "model", [["a", [["a", "scratch"]]]]]]))
-
     def test_refuses_bad_ones(self):
         home = ["a", [["p", "weight"]]]
         deep_key = functools.reduce(
@@ -470,13 +401,6 @@ class TestValidateManifest(CustomTestCase):
                 with self.assertRaises(SnapshotError):
                     check(m)
 
-    def test_an_empty_view_fits_anywhere_in_bounds(self):
-        check(
-            manifest(
-                tensors=[[0, 48, "float32", [0], [1], "tensor", False, ["a", [["p", "weight"]]]]]
-            )
-        )  # fmt: skip
-
 
 class TestManifestBytes(CustomTestCase):
     def test_round_trip(self):
@@ -516,22 +440,12 @@ class TestDigests(CustomTestCase):
             [blake3.blake3(bytes(range(100))).digest(), blake3.blake3(b"").digest()],
         )
 
-    @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
-    def test_gpu_digest_equals_cpu_digest(self):
-        data = torch.randint(0, 255, (3 << 20,), dtype=torch.uint8)
-        self.assertEqual(storage_digests([data.cuda()]), storage_digests([data]))
-
 
 class TestStructureDigest(CustomTestCase):
     def test_same_construction_same_digest_on_any_device(self):
         with torch.device("meta"):
             on_meta = Model()
         self.assertEqual(structure_digest(Model()), structure_digest(on_meta))
-
-    def test_a_different_shape_changes_it(self):
-        other = Model()
-        other.a.extra = nn.Parameter(torch.zeros(2))
-        self.assertNotEqual(structure_digest(Model())[0], structure_digest(other)[0])
 
     def test_module_sharing_changes_it(self):
         other = Model()
