@@ -492,6 +492,8 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     storage_metrics_collector: Optional[StorageMetricsCollector] = None
     # Set by caches that publish KV placement events; None means they don't.
     kv_events: Optional[KVCacheEventRecorder] = None
+    # Only priority eviction consumes normalized request-priority keys.
+    eviction_policy: str = "lru"
     # Priority scheduling direction: -1 when lower values mean higher
     # priority (--schedule-low-priority-values-first), 1 otherwise. Used by
     # _priority_sort_key to convert business priority into a sort key.

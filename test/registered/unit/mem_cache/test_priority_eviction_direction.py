@@ -42,7 +42,7 @@ class TestPriorityEvictionDirection(CustomTestCase):
     LOW_TOKENS = [5, 6, 7, 8]
 
     @staticmethod
-    def _make_cache(low_first: bool) -> RadixCache:
+    def _make_cache(low_first: bool, eviction_policy="priority") -> RadixCache:
         mock_allocator = unittest.mock.Mock()
         mock_allocator.device = torch.device("cpu")
         mock_allocator.page_size = 1
@@ -55,7 +55,7 @@ class TestPriorityEvictionDirection(CustomTestCase):
                 req_to_token_pool=req_pool,
                 token_to_kv_pool_allocator=mock_allocator,
                 page_size=1,
-                eviction_policy="priority",
+                eviction_policy=eviction_policy,
                 schedule_low_priority_values_first=low_first,
             )
         )
@@ -104,6 +104,25 @@ class TestPriorityEvictionDirection(CustomTestCase):
     def test_default_direction_low_priority_evicted_first(self):
         """By default higher values are higher priority: 0 is evicted before 100."""
         self._assert_low_evicted_high_kept(low_first=False, high_prio=100, low_prio=0)
+
+    def test_non_priority_insert_skips_conversion(self):
+        for policy in ("lru", "lfu"):
+            for low_first in (False, True):
+                for priority in (None, -100, 100):
+                    with self.subTest(
+                        policy=policy, low_first=low_first, priority=priority
+                    ):
+                        cache = self._make_cache(low_first, policy)
+                        with unittest.mock.patch.object(
+                            cache,
+                            "_priority_sort_key",
+                            side_effect=AssertionError(
+                                "non-priority cache called conversion"
+                            ),
+                        ):
+                            self._insert_req(cache, self.HIGH_TOKENS, priority)
+                        node = cache.root_node.children[self.HIGH_TOKENS[0]]
+                        self.assertEqual(node.priority, priority or 0)
 
     def test_low_first_direction_low_priority_evicted_first(self):
         """With --schedule-low-priority-values-first, 100 is the low priority
@@ -209,7 +228,7 @@ class TestPriorityEvictionDirection(CustomTestCase):
 
 class TestHiCacheRestoredPriority(CustomTestCase):
     @staticmethod
-    def _make_cache(low_first):
+    def _make_cache(low_first, eviction_policy="priority"):
         from sglang.test.kits.unified_radix_cache import fixtures
         from sglang.test.kits.unified_radix_cache.config import CacheConfig
 
@@ -220,7 +239,7 @@ class TestHiCacheRestoredPriority(CustomTestCase):
                     kv_size=32,
                     num_layers=1,
                     full_attention_layer_ids=(0,),
-                    eviction_policy="priority",
+                    eviction_policy=eviction_policy,
                 ),
                 tree_core_backend="python",
             )
@@ -230,6 +249,45 @@ class TestHiCacheRestoredPriority(CustomTestCase):
     @staticmethod
     def _key(tokens):
         return RadixKey(array("q", tokens))
+
+    def test_checkpoint_conversion_is_gated_by_eviction_policy(self):
+        from sglang.test.kits.unified_radix_cache.config import CacheConfig
+        from sglang.test.kits.unified_radix_cache.mixins import (
+            UnifiedRadixCacheFixtures,
+        )
+
+        for policy in ("lru", "lfu", "PRIORITY"):
+            for low_first in (False, True):
+                for priority in (None, 100):
+                    with self.subTest(
+                        policy=policy, low_first=low_first, priority=priority
+                    ):
+                        cache, allocator = self._make_cache(low_first, policy)
+                        fixture = UnifiedRadixCacheFixtures()
+                        fixture.cfg = CacheConfig()
+                        req, _ = fixture._make_inflight_req(
+                            cache, allocator, cache.req_to_token_pool, [1, 2, 3, 4]
+                        )
+                        req.priority = priority
+                        with unittest.mock.patch.object(
+                            cache, "_priority_sort_key", wraps=cache._priority_sort_key
+                        ) as convert:
+                            if policy.lower() != "priority":
+                                convert.side_effect = AssertionError(
+                                    "non-priority checkpoint called conversion"
+                                )
+                            cache.checkpoint_into_tree(req, up_to=2)
+                            cache.checkpoint_into_tree(req, up_to=4)
+                            cache.advance_unpublished_req(req)
+                            self.assertEqual(
+                                convert.call_count,
+                                3 if policy.lower() == "priority" else 0,
+                            )
+                        node = cache.tree_core.node_by_id(req.last_node)
+                        expected = priority or 0
+                        if policy.lower() == "priority" and low_first:
+                            expected = ~expected
+                        self.assertEqual(node.priority, expected)
 
     def test_cache_mode_prefetch_checkpoint_and_eviction(self):
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache

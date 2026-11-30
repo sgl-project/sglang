@@ -246,6 +246,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if is_cp_sharded_padded():
             self.logical_page_size *= get_cp_strategy().cp_size
         self.disable = params.disable
+        self.eviction_policy = params.eviction_policy.lower()
         # See BasePrefixCache._priority_sort_key for how the sign is used.
         self.priority_sign = -1 if params.schedule_low_priority_values_first else 1
 
@@ -1713,7 +1714,11 @@ class UnifiedRadixCache(BasePrefixCache):
         insert_params = InsertParams(
             prev_prefix_len=req.kv.cache_protected_len,
             inserted_len=req.kv.cache_inserted_len,
-            priority=self._priority_sort_key(req.priority),
+            priority=(
+                self._priority_sort_key(req.priority)
+                if self.eviction_policy == "priority"
+                else req.priority or 0
+            ),
             session_id=req.session_id,
             rotation_base=req.kv_rotation_base,
         )
@@ -1912,7 +1917,11 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.checkpoint(req, up_to=branch_end)
         insert_params = InsertParams(
             prev_prefix_len=req.kv.cache_protected_len,
-            priority=self._priority_sort_key(req.priority),
+            priority=(
+                self._priority_sort_key(req.priority)
+                if self.eviction_policy == "priority"
+                else req.priority or 0
+            ),
             rotation_base=req.kv_rotation_base,
         )
         effective_cache_len = len(token_ids)
@@ -2953,7 +2962,11 @@ class UnifiedRadixCache(BasePrefixCache):
             operation,
             anchor_lock_params,
             comp_xfers,
-            priority=self._priority_sort_key(priority),
+            priority=(
+                self._priority_sort_key(priority)
+                if self.eviction_policy == "priority"
+                else priority or 0
+            ),
         )
         if buffer_mode:
             # The query reads no tree state; pinning across it would hold the

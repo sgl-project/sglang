@@ -514,7 +514,11 @@ class RadixCache(BasePrefixCache):
         values = kv_indices[:key_len].to(dtype=torch.int64, copy=True)
 
         # Radix Cache takes one ref in memory pool.
-        priority = self._priority_sort_key(req.priority)
+        priority = (
+            self._priority_sort_key(req.priority)
+            if self.eviction_policy == "priority"
+            else req.priority or 0
+        )
         result = self.insert(
             InsertParams(
                 key=radix_key,

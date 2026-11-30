@@ -512,7 +512,11 @@ class UnifiedCacheLinkerWrapper:
             [],
             timeout_s=self.cache.prefetch_timeout_base
             + len(hashes) * self.cache.prefetch_timeout_per_page,
-            priority=self.cache._priority_sort_key(req.priority),
+            priority=(
+                self.cache._priority_sort_key(req.priority)
+                if self.cache.eviction_policy == "priority"
+                else req.priority or 0
+            ),
         )
         self.prefetches[request] = state
         try:
