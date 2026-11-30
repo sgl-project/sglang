@@ -26,7 +26,10 @@ use crate::pb::kv_indexer_client::KvIndexerClient;
 use crate::pb::{
     ApplyExternalKvBatchRequest, ExternalKvAction, ExternalKvActionType, TierType, WorkerCacheSpec,
 };
-use crate::service::{component_bit, COMPONENT_SWA, MAX_ACTIONS_PER_BATCH, MAX_HASHES_PER_REQUEST};
+use crate::service::{
+    component_bit, COMPONENT_FULL, COMPONENT_MAMBA, COMPONENT_SWA, MAX_ACTIONS_PER_BATCH,
+    MAX_HASHES_PER_REQUEST,
+};
 
 /// Backoff bounds for the reconnect supervisor loop.
 const RECONNECT_MIN_DELAY: Duration = Duration::from_millis(500);
@@ -152,6 +155,7 @@ enum Action {
     Report {
         tier: i32,
         parent_block_hash: Option<i64>,
+        placement_only: bool,
         hashes: Vec<i64>,
         masks: Vec<Option<u32>>,
         block_sizes: Vec<Option<u32>>,
@@ -181,6 +185,18 @@ impl EventActions {
         mask: Option<u32>,
         block_size: Option<u32>,
     ) {
+        self.record_report(tier, parent_block_hash, hashes, mask, block_size, false);
+    }
+
+    fn record_report(
+        &mut self,
+        tier: i32,
+        parent_block_hash: Option<i64>,
+        hashes: Vec<i64>,
+        mask: Option<u32>,
+        block_size: Option<u32>,
+        placement_only: bool,
+    ) {
         if hashes.is_empty() {
             return;
         }
@@ -188,12 +204,16 @@ impl EventActions {
         if let Some(Action::Report {
             tier: last_tier,
             parent_block_hash: _,
+            placement_only: last_placement_only,
             hashes: last,
             masks,
             block_sizes,
         }) = self.actions.last_mut()
         {
-            if *last_tier == tier && parent_block_hash == last.last().copied() {
+            if *last_tier == tier
+                && *last_placement_only == placement_only
+                && (placement_only || parent_block_hash == last.last().copied())
+            {
                 last.extend(hashes);
                 masks.extend(std::iter::repeat_n(mask, n));
                 block_sizes.extend(std::iter::repeat_n(block_size, n));
@@ -203,6 +223,7 @@ impl EventActions {
         self.actions.push(Action::Report {
             tier,
             parent_block_hash,
+            placement_only,
             hashes,
             masks: vec![mask; n],
             block_sizes: vec![block_size; n],
@@ -321,8 +342,8 @@ async fn run_session(
     mut subscriber: SubSocket,
     lora: &mut LoraIndex,
 ) -> Result<(), BridgeError> {
-    // Tracked only to log a discontinuity. Nothing acts on it.
     let mut last_seq: Option<u64> = None;
+    let mut store = MooncakeEvents::from_env(config)?;
 
     loop {
         let message = tokio::select! {
@@ -350,9 +371,10 @@ async fn run_session(
                 );
             }
         }
+        let reset = last_seq.is_none_or(|previous| seq != previous.wrapping_add(1));
         last_seq = Some(seq);
 
-        forward_raw_batch(config, &mut client, seq, &payload, lora).await?;
+        forward_raw_batch(config, &mut client, seq, &payload, lora, store.as_mut(), reset).await?;
     }
 }
 fn parse_zmq_frames(frames: &[bytes::Bytes]) -> Result<(u64, &[u8]), BridgeError> {
@@ -380,8 +402,14 @@ async fn forward_raw_batch(
     seq: u64,
     payload: &[u8],
     lora: &mut LoraIndex,
+    store: Option<&mut MooncakeEvents>,
+    reset: bool,
 ) -> Result<(), BridgeError> {
-    let actions = match decode_event_batch_with_lora(payload, true, lora) {
+    let decoded = match store {
+        Some(store) => store.decode(payload, reset),
+        None => decode_event_batch_with_lora(payload, true, lora),
+    };
+    let actions = match decoded {
         Ok(actions) => actions,
         Err(error) => {
             warn!(seq, %error, "skipping undecodable event batch");
@@ -402,6 +430,130 @@ async fn forward_raw_batch(
     Ok(())
 }
 
+/// Project Store objects onto logical pages using the direct linker's exact
+/// object suffixes. The bridge is configured per Store namespace and layout.
+struct MooncakeEvents {
+    namespace: String,
+    tenant: String,
+    block_size: u32,
+    suffixes: std::collections::HashMap<String, u64>,
+    full: u64,
+    mamba: u64,
+    resident: std::collections::HashMap<i64, u64>,
+}
+
+impl MooncakeEvents {
+    fn from_env(config: &BridgeConfig) -> Result<Option<Self>, BridgeError> {
+        let Some(full) = env_nonempty("KV_INDEXER_MOONCAKE_FULL_SUFFIXES") else {
+            return Ok(None);
+        };
+        let invalid = || BridgeError::Config("invalid Mooncake event projection settings".into());
+        let block_size = env_nonempty("KV_INDEXER_MOONCAKE_BLOCK_SIZE")
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|size| *size > 0)
+            .ok_or_else(invalid)?;
+        if config.clear_tiers != [TierType::TierDram as i32] {
+            return Err(invalid());
+        }
+        let mut suffixes = std::collections::HashMap::new();
+        let mamba = env_nonempty("KV_INDEXER_MOONCAKE_MAMBA_SUFFIXES");
+        let mut required = [0u64; 2];
+        for (component, list) in [Some(full.as_str()), mamba.as_deref()].into_iter().enumerate() {
+            for suffix in list.into_iter().flat_map(|list| list.split(',')) {
+                let suffix = suffix.trim();
+                let Some(bit) = 1u64.checked_shl(suffixes.len() as u32) else {
+                    return Err(invalid());
+                };
+                if !suffix.starts_with('_') || suffixes.insert(suffix.to_owned(), bit).is_some() {
+                    return Err(invalid());
+                }
+                required[component] |= bit;
+            }
+        }
+        Ok(Some(Self {
+            namespace: std::env::var("KV_INDEXER_MOONCAKE_NAMESPACE").unwrap_or_default(),
+            tenant: std::env::var("KV_INDEXER_MOONCAKE_TENANT").unwrap_or_else(|_| "default".into()),
+            block_size,
+            suffixes,
+            full: required[0],
+            mamba: required[1],
+            resident: Default::default(),
+        }))
+    }
+
+    fn ready(&self, bits: u64) -> u32 {
+        if bits & self.full != self.full {
+            return 0;
+        }
+        COMPONENT_FULL | if self.mamba != 0 && bits & self.mamba == self.mamba {
+            COMPONENT_MAMBA
+        } else {
+            0
+        }
+    }
+
+    fn decode(&mut self, payload: &[u8], reset: bool) -> Result<EventActions, BridgeError> {
+        let value = read_value(&mut Cursor::new(payload))
+            .map_err(|error| BridgeError::Decode(error.to_string()))?;
+        let batch = expect_array(&value, "Mooncake KVEventBatch")?;
+        let events = batch.get(1).and_then(Value::as_array)
+            .ok_or_else(|| BridgeError::Decode("missing Mooncake KV events".into()))?;
+        let tier = TierType::TierDram as i32;
+        let mut actions = EventActions::default();
+        if reset {
+            self.resident.clear();
+            actions.actions.push(Action::ClearAll);
+        }
+        for event in events {
+            let Value::Map(fields) = event else { continue };
+            let field = |name| map_field(fields, name).and_then(Value::as_str);
+            if field("tenant_id") != Some(self.tenant.as_str()) {
+                continue;
+            }
+            if field("type") == Some("AllBlocksCleared") {
+                self.resident.clear();
+                actions.actions.push(Action::ClearAll);
+                continue;
+            }
+            if field("medium") != Some("cpu") {
+                continue;
+            }
+            let Some(key) = field("object_key").and_then(|key| key.strip_prefix(&self.namespace)) else {
+                continue;
+            };
+            let Some((hash, suffix)) = key.split_at_checked(64) else { continue };
+            let Some(&bit) = self.suffixes.get(suffix) else { continue };
+            if !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                continue;
+            }
+            let Ok(hash) = u64::from_str_radix(&hash[..16], 16) else { continue };
+            let hash = hash as i64;
+            let before = self.resident.get(&hash).copied().unwrap_or(0);
+            let after = match field("type") {
+                Some("BlockStored") => before | bit,
+                Some("BlockRemoved") => before & !bit,
+                _ => continue,
+            };
+            if after == 0 {
+                self.resident.remove(&hash);
+            } else {
+                self.resident.insert(hash, after);
+            }
+            let (old, new) = (self.ready(before), self.ready(after));
+            if old != new {
+                if new == 0 {
+                    actions.revoke(tier, vec![hash]);
+                } else {
+                    actions.record_report(
+                        tier, None, vec![hash], Some(new), Some(self.block_size), true,
+                    );
+                }
+            }
+        }
+        Ok(actions)
+    }
+}
+
 /// Maps a decoded `EventActions` into a single `ApplyExternalKvBatchRequest`,
 /// preserving per-action order. A `ClearAll` is expanded in place into one
 /// `CLEAR_ALL_AT_TIER` action per configured clear tier.
@@ -416,11 +568,16 @@ fn build_apply_request(
             Action::Report {
                 tier,
                 parent_block_hash,
+                placement_only,
                 hashes,
                 masks,
                 block_sizes,
             } => actions.push(ExternalKvAction {
-                r#type: ExternalKvActionType::ActionReport as i32,
+                r#type: if placement_only {
+                    ExternalKvActionType::ActionReportPlacement as i32
+                } else {
+                    ExternalKvActionType::ActionReport as i32
+                },
                 tier,
                 hashes,
                 // Emit the per-hash arrays only when some hash carries
@@ -649,7 +806,7 @@ fn decode_event_map(
     };
 
     match event_type {
-        "BlockStored" => {
+        "BlockStored" | "BlockPlacement" => {
             let tier = medium_to_tier(medium("BlockStored.medium")?)?;
             let mask = match map_field(entries, "component_types") {
                 Some(value) => decode_component_mask(value)?,
@@ -667,6 +824,10 @@ fn decode_event_map(
                 None => None,
             };
             let hashes = decode_hashes(required_map_field(entries, "block_hashes")?)?;
+            if event_type == "BlockPlacement" {
+                actions.record_report(tier, None, hashes, mask, block_size, true);
+                return Ok(());
+            }
             let name = map_field(entries, "lora_name")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
@@ -1030,6 +1191,7 @@ mod tests {
         Action::Report {
             tier,
             parent_block_hash,
+            placement_only: false,
             hashes: hashes.iter().map(|h| h.parse().unwrap()).collect(),
             masks: vec![None; hashes.len()],
             block_sizes: vec![None; hashes.len()],
@@ -1641,6 +1803,7 @@ mod tests {
             vec![Action::Report {
                 tier: hbm(),
                 parent_block_hash: None,
+                placement_only: false,
                 hashes: vec![1],
                 masks: vec![Some(
                     crate::service::COMPONENT_FULL | crate::service::COMPONENT_SWA
