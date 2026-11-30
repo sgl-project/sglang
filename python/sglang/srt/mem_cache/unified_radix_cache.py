@@ -4958,8 +4958,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _eviction_backup_overlap_engaged(self) -> bool:
         """SGLANG_ENABLE_HICACHE_EVICTION_BACKUP_OVERLAP applies: prefill PD with
-        write_back, no overlap scheduling and full-attention KV only, the scope its
-        ordering argument covers."""
+        write_back, no overlap scheduling, no buffer pipeline and full-attention KV
+        only, the scope its ordering argument covers."""
         if not self._eviction_backup_overlap:
             return False
         cc = self.cache_controller
@@ -4968,6 +4968,9 @@ class UnifiedRadixCache(BasePrefixCache):
             and cc.write_policy == "write_back"
             and get_disagg().disaggregation_mode == "prefill"
             and not cc.forward_on_fence_stream
+            # Buffer mode queues storage prefetches from its own thread, outside
+            # _before_storage_writes_host.
+            and self.buffer_pipeline is None
             and all(ct == BASE_COMPONENT_TYPE for ct in self.tree_components)
         )
         if not self._eviction_backup_overlap_logged:
@@ -4982,7 +4985,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 "engaged"
                 if engaged
                 else "set but inactive (needs prefill PD, write_back, no overlap "
-                "scheduling, full-attention KV only)"
+                "scheduling, no buffer pipeline, full-attention KV only)"
             )
             logger.info(
                 "SGLANG_ENABLE_HICACHE_EVICTION_BACKUP_OVERLAP: %s (pp_rank %d; "

@@ -307,6 +307,8 @@ class _WriteBackBatchingSuite:
             cc.load_fence_stream = cc.write_fence_stream
             cache.cache_controller = cc
             self.assertTrue(cache._eviction_backup_overlap_engaged())
+            with mock.patch.object(cache, "buffer_pipeline", object()):
+                self.assertFalse(cache._eviction_backup_overlap_engaged())
             current = SimpleNamespace(
                 wait_event=lambda event: cc.log.append(("wait", "current", event.n))
             )
