@@ -170,6 +170,7 @@ def _make_dp_rank(group, *, min_bs, delayer, waiting=0) -> Scheduler:
     s.invariant_checker = Mock()
     s.spec_algorithm = SimpleNamespace(is_none=lambda: True)
     s.prefill_delayer = delayer
+    s.waiting_queue = []
     s.pool_stats_observer = SimpleNamespace(
         get_pool_stats=lambda: SimpleNamespace(get_max_pool_usage=lambda: 0.5)
     )

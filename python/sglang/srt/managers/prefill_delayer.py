@@ -141,6 +141,34 @@ class PrefillDelayer:
             "To use PrefillDelayer, disable_overlap_schedule must be False."
         )
 
+    def _queue_timeout_expired(self, prev_state, waiting_queue) -> bool:
+        if not self._queue_trigger_enabled:
+            return False
+        if waiting_queue is None:
+            # Compatibility for callers that only provide the legacy delay state.
+            return (
+                prev_state is not None
+                and (time.perf_counter() - prev_state.start_time) * 1000.0
+                >= self._max_delay_ms
+            )
+
+        now = time.perf_counter()
+        oldest_entry_time = None
+        for req in waiting_queue:
+            entry_time = req.time_stats.wait_queue_entry_time
+            if not 0.0 < entry_time <= now:
+                # A missing or invalid timestamp must not hold up prefill.
+                return True
+            if oldest_entry_time is None or entry_time < oldest_entry_time:
+                oldest_entry_time = entry_time
+
+        # Admission state can be cleared while no rank is prefillable. Anchor
+        # the budget to queue arrival so such a pass cannot refresh an old request.
+        return (
+            oldest_entry_time is not None
+            and (now - oldest_entry_time) * 1000.0 >= self._max_delay_ms
+        )
+
     def _negotiate_should_allow_prefill(
         self,
         local_prefillable: bool,
@@ -149,6 +177,7 @@ class PrefillDelayer:
         max_prefill_bs: int = 0,
         max_running_requests: int = 0,
         waiting_queue_len: int = 0,
+        waiting_queue=None,
     ) -> _NegotiateOutput:
         out = self._negotiate_should_allow_prefill_pure(
             prev_state=self._curr_state,
@@ -158,6 +187,7 @@ class PrefillDelayer:
             max_prefill_bs=max_prefill_bs,
             max_running_requests=max_running_requests,
             waiting_queue_len=waiting_queue_len,
+            waiting_queue=waiting_queue,
         )
         self._curr_state = out.next_state
         return out
@@ -172,6 +202,7 @@ class PrefillDelayer:
         max_prefill_bs: int = 0,
         max_running_requests: int = 0,
         waiting_queue_len: int = 0,
+        waiting_queue=None,
     ) -> _NegotiateOutput:
         # Compute local states
         local_token_watermark_force_allow = (
@@ -187,11 +218,8 @@ class PrefillDelayer:
             running_batch=running_batch,
             max_prefill_bs=max_prefill_bs,
             waiting_queue_len=waiting_queue_len,
-            queue_timeout_expired=(
-                self._queue_trigger_enabled
-                and prev_state is not None
-                and (time.perf_counter() - prev_state.start_time) * 1000.0
-                >= self._max_delay_ms
+            queue_timeout_expired=self._queue_timeout_expired(
+                prev_state, waiting_queue
             ),
         )
         global_prefillable = tp0_info[:, 0]
@@ -382,9 +410,12 @@ class PrefillDelayer:
 
 
 class PrefillDelayerSinglePassExecutor:
-    def __init__(self, prefill_delayer: PrefillDelayer, token_usage: float):
+    def __init__(
+        self, prefill_delayer: PrefillDelayer, token_usage: float, waiting_queue=None
+    ):
         self._prefill_delayer = prefill_delayer
         self._token_usage = token_usage
+        self._waiting_queue = waiting_queue
         self._result: Optional[_NegotiateOutput] = None
         self._attempted_prefill_bs = 0
 
@@ -451,6 +482,7 @@ class PrefillDelayerSinglePassExecutor:
                 max_prefill_bs=max_prefill_bs,
                 max_running_requests=max_running_requests,
                 waiting_queue_len=waiting_queue_len,
+                waiting_queue=self._waiting_queue,
             )
         return self._result.output_allow
 

@@ -1,6 +1,7 @@
 import time
 import unittest
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -100,6 +101,123 @@ class TestPrefillDelayerClockSkew(CustomTestCase):
                     self.assertEqual(out.output_allow, gathered_expired)
                     kwargs = delayer._gather_info.call_args.kwargs
                     self.assertEqual(kwargs["queue_timeout_expired"], local_expired)
+
+
+class TestPrefillDelayerQueueArrivalTimeout(CustomTestCase):
+    def setUp(self):
+        self.delayer = PrefillDelayer.__new__(PrefillDelayer)
+        self.delayer.__dict__.update(
+            _max_delay_passes=100,
+            _token_usage_low_watermark=None,
+            _queue_min_ratio=0.5,
+            _max_delay_ms=500,
+            _queue_trigger_enabled=True,
+            _prefill_max_requests=4,
+            attn_dp_enabled=False,
+            num_dp_ranks=1,
+            skip_first_delayer=False,
+            _curr_state=None,
+        )
+        self.now = 100.0
+        clock = patch(
+            "sglang.srt.managers.prefill_delayer.time.perf_counter",
+            side_effect=lambda: self.now,
+        )
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    @staticmethod
+    def _req(entry_time):
+        return SimpleNamespace(
+            time_stats=SimpleNamespace(wait_queue_entry_time=entry_time)
+        )
+
+    def _run_pass(
+        self,
+        queue,
+        *,
+        prefillable=True,
+        gathered_expired=None,
+        running_batch=8,
+        max_running_requests=128,
+    ):
+        def gather(**kwargs):
+            expired = kwargs["queue_timeout_expired"]
+            if gathered_expired is not None:
+                expired = gathered_expired
+            return torch.tensor(
+                [
+                    [
+                        int(prefillable),
+                        0,
+                        running_batch,
+                        4,
+                        len(queue),
+                        int(expired),
+                    ]
+                ]
+            )
+
+        self.delayer._gather_info = MagicMock(side_effect=gather)
+        executor = PrefillDelayerSinglePassExecutor(self.delayer, token_usage=0.8)
+        # Direct assignment keeps this regression executable on the old code,
+        # which ignores the queue and restarts its budget from _State.start_time.
+        executor._waiting_queue = queue
+        executor.negotiate_should_allow_prefill(
+            local_prefillable=prefillable,
+            running_batch=running_batch,
+            max_prefill_bs=4,
+            max_running_requests=max_running_requests,
+            waiting_queue_len=len(queue),
+        )
+        return executor._result
+
+    def test_unprefillable_pass_does_not_refresh_queue_budget(self):
+        request = self._req(entry_time=99.75)
+        self.assertFalse(self._run_pass([request]).output_allow)
+
+        self.now = 100.1
+        self._run_pass([request], prefillable=False)
+        self.assertIsNone(self.delayer._curr_state)
+
+        self.now = 100.7
+        out = self._run_pass([request])
+        self.assertTrue(out.output_allow)
+        self.assertEqual(out.output_reason, "no_wait")
+
+    def test_only_fresh_requests_keep_coalescing(self):
+        fresh = self._req(entry_time=99.9)
+        expired = self._req(entry_time=99.4)
+        self.assertFalse(self._run_pass([fresh]).output_allow)
+
+        self.delayer._curr_state = None
+        out = self._run_pass([fresh, expired])
+        self.assertTrue(out.output_allow)
+        self.assertEqual(out.output_reason, "no_wait")
+
+    def test_invalid_queue_entry_fails_open(self):
+        for entry_time in (0.0, -1.0, float("nan"), float("inf"), 101.0):
+            with self.subTest(entry_time=entry_time):
+                self.delayer._curr_state = None
+                out = self._run_pass([self._req(entry_time)])
+                self.assertTrue(out.output_allow)
+                self.assertEqual(out.output_reason, "no_wait")
+
+    def test_remote_rank_timeout_still_releases_queue_delay(self):
+        out = self._run_pass([self._req(entry_time=99.9)], gathered_expired=True)
+        self.assertTrue(out.output_allow)
+        self.assertEqual(out.output_reason, "no_wait")
+
+    def test_queue_arrival_does_not_change_slot_or_pass_limit(self):
+        self.delayer._queue_trigger_enabled = False
+        self.delayer._max_delay_passes = 2
+        queue = [self._req(entry_time=0.0)]
+
+        first = self._run_pass(queue, running_batch=126, max_running_requests=128)
+        self.assertFalse(first.output_allow)
+        second = self._run_pass(queue, running_batch=126, max_running_requests=128)
+        self.assertTrue(second.output_allow)
+        self.assertEqual(second.output_reason, "wait_timeout")
 
 
 if __name__ == "__main__":
