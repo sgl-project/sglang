@@ -172,6 +172,7 @@ jobs:
           WHEEL_RUN: ${{ inputs.wheel_artifact_run_id || '' }}
           WHEEL_ID: ${{ inputs.wheel_artifact_id || '' }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -183,7 +184,15 @@ jobs:
           fi
           python3 -B scripts/ci/ppu/recipe_image.py validate-inputs \
             --image-tag "$IMAGE_TAG" --image-digest "$IMAGE_DIGEST"
-          models=$(python3 -B scripts/ci/ppu/recipe_select.py "$TIER" --model-filter "$MODEL_FILTER")
+          select_args=("$TIER" --model-filter "$MODEL_FILTER")
+          if [[ "$TIER" == fast_sanity && -z "$MODEL_FILTER" && "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            changed_files_tmp=$(mktemp)
+            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
+              --jq '.[].filename' > "$changed_files_tmp"
+            select_args+=(--changed-files-file "$changed_files_tmp")
+          fi
+          models=$(python3 -B scripts/ci/ppu/recipe_select.py "${select_args[@]}")
+          rm -f "${changed_files_tmp:-}"
           SKIP_WHEEL_INSTALL=false
           if [[ "$SKIP_BUILD" == true ]]; then
             if [[ -n "$WHEEL_ID" ]]; then
@@ -332,6 +341,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.models) }}
     env:
       MODEL_KEY: ${{ matrix.model }}
+      PPU_CI_BOARD: ${{ matrix.board || 'ZW-M890P' }}
       RECIPE_PPU_COUNT: ${{ matrix.ppu_count || 8 }}
       PPU_CI_SOURCE_SHA: ${{ needs.plan.outputs.source-sha }}
       PPU_CI_RUNTIME_IMAGE_TAG: ${{ inputs.image_tag || '' }}

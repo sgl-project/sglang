@@ -3,6 +3,8 @@
 
 import argparse
 import contextlib
+import http.client
+import importlib.util
 import json
 import math
 import os
@@ -15,7 +17,14 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
-from ppu_recipe import REPO_ROOT, _load_yaml, resolve_recipe
+from ppu_recipe import (
+    GSM8K_GOLDEN_BAND_ABS,
+    REPO_ROOT,
+    _load_yaml,
+    golden_path_for,
+    resolve_launched_gpu_ids,
+    resolve_recipe,
+)
 
 HOST = "http://127.0.0.1:9985"
 MODEL = "recipe-model"
@@ -29,7 +38,11 @@ MODEL_SANITY_READY_TIMEOUTS = {
     "MiniMaxAI/MiniMax-M3": 6600,
     # Both real-weight TP8 jobs were still loading MoE weights at 2400 seconds.
     "deepseek-ai/DeepSeek-V4-Pro": 6000,
+    # DeepSeek V4 Flash 810E W8A8 DSPARK TP8 cold load + warmup hit 2396s against the 2400s default.
+    "deepseek-ai/DeepSeek-V4-Flash": 6000,
     "moonshotai/Kimi-K2.6": 6000,
+    # DeepSeek V4.1 Flash 810E W8A8 TP16 cold load + warmup headroom.
+    "deepseek-ai/DeepSeek-V4.1-Flash": 5100,
     # The first Qwen TP4 run loaded 93 of 131 shards in 39 minutes.
     "Qwen/Qwen3.8-Flash-Next": 5100,
 }
@@ -63,6 +76,7 @@ def server(config, label, timings, ready_timeout):
         try:
             while time.monotonic() - start < ready_timeout:
                 if process.poll() is not None:
+                    phase("server_exit")
                     raise StartupError("server_exit")
                 try:
                     with request("/health", timeout=3) as health:
@@ -71,9 +85,10 @@ def server(config, label, timings, ready_timeout):
                     with request("/health_generate", timeout=10) as generated:
                         if generated.status == 200:
                             break
-                except (URLError, TimeoutError):
+                except (URLError, TimeoutError, http.client.HTTPException, OSError):
                     time.sleep(1)
             else:
+                phase("readiness_timeout")
                 raise StartupError("readiness_timeout")
             timings["cold_start_s"] = round(time.monotonic() - start, 3)
             yield
@@ -224,12 +239,16 @@ def evaluate(stage, config):
 
     phase("gsm8k_eval")
     dataset = _load_yaml(REPO_ROOT / "test/ppu/policy/datasets/gsm8k.yaml")
-    golden_path = (
-        REPO_ROOT
-        / "test/ppu/golden"
-        / f"accuracy_{config['golden_model_key']}_890p.json"
-    )
-    golden = json.loads(golden_path.read_text())
+    golden_path, chip = golden_path_for(config)
+    try:
+        golden = json.loads((REPO_ROOT / golden_path).read_text())
+    except FileNotFoundError as exc:
+        if chip != "810e":
+            raise ValueError(f"missing measured GSM8K golden: {golden_path}") from exc
+        golden = None
+    else:
+        if not isinstance(golden, dict):
+            raise ValueError(f"invalid GSM8K golden: {golden_path}")
     expected = dataset["num_expected"]
     dataset_id = f"{dataset['id']}@{dataset['version']}"
     dataset_options = {
@@ -240,16 +259,19 @@ def evaluate(stage, config):
         or expected != 1319
         or stage["dataset"] != dataset_id
         or stage["limit"] is not None
-        or golden["schema_version"] != 2
+    ):
+        raise ValueError("GSM8K evaluation contract mismatch")
+    if golden is not None and (
+        golden["schema_version"] != 2
         or golden["benchmark"] != "gsm8k"
-        or golden["chip"] != "890p"
+        or golden["chip"] != chip
         or golden["model"] != config["golden_model_key"]
         or golden["checkpoint"] != config["hf_model_id"]
         or golden["serving"]["ppu_count"] != config["ppu_count"]
         or golden["generation"] != stage["generation"]
         or golden["dataset"]
         != {**dataset_options, "num_expected": expected, "dataset_id": dataset_id}
-        or golden["tolerance"] != {"mode": "band", "abs": 0.02}
+        or golden["tolerance"] != {"mode": "band", "abs": GSM8K_GOLDEN_BAND_ABS}
     ):
         raise ValueError("golden evaluation contract mismatch")
     directory = RESULTS / "evalscope"
@@ -290,14 +312,29 @@ def evaluate(stage, config):
             stream.write(
                 json.dumps({"question_id": question, "correct": answer}) + "\n"
             )
-    return {
+    result = {
         "gsm8k_score": score,
         "gsm8k_correct": correct,
         "gsm8k_count": count,
-        "golden_score": golden["score"],
-        "accuracy_within_band": abs(score - golden["score"]) <= 0.02,
-        "baseline_established": True,
+        "baseline_established": golden is not None,
     }
+    if golden is not None:
+        result.update(
+            golden_score=golden["score"],
+            accuracy_within_band=abs(score - golden["score"]) <= GSM8K_GOLDEN_BAND_ABS,
+        )
+    return result
+
+
+def bench_module_name():
+    if (REPO_ROOT / "python/sglang/benchmark/serving.py").is_file():
+        return "sglang.benchmark.serving"
+    return (
+        "sglang.benchmark.serving"
+        if importlib.util.find_spec("sglang") is not None
+        and importlib.util.find_spec("sglang.benchmark.serving") is not None
+        else "sglang.bench_serving"
+    )
 
 
 def bench(stage, config, concurrency, requests, label):
@@ -309,7 +346,7 @@ def bench(stage, config, concurrency, requests, label):
         "-I",
         "-B",
         "-m",
-        "sglang.bench_serving",
+        bench_module_name(),
         "--backend",
         "sglang",
         "--host",
@@ -359,7 +396,10 @@ def run_evaluation(stage, config):
         return evaluate(stage, config)
     args = [
         stage,
-        {key: config[key] for key in ("golden_model_key", "hf_model_id", "ppu_count")},
+        {
+            key: config[key]
+            for key in ("golden_model_key", "hf_model_id", "ppu_count", "hardware")
+        },
     ]
     launcher = (
         "import runpy, sys; sys.path[:0] = sys.argv[1:3]; del sys.argv[1:3]; "
@@ -444,6 +484,28 @@ def run(policy_path, tier, queue_s):
     recipe = REPO_ROOT / policy["recipe"]
     assets = RESULTS.parent / "assets.json"
     effective = resolve_recipe(recipe, policy_path=policy_path, tier=tier)
+    expected_width = int(os.environ.get("RECIPE_PPU_COUNT", "8"))
+    eff_topo = effective["topology"]
+    if eff_topo["kind"] != "single_node" or eff_topo["nodes"] != 1:
+        raise ValueError(
+            f"unsupported single-node worker topology for policy {policy_path.stem}"
+        )
+    eff_launched = resolve_launched_gpu_ids(effective, context=policy_path.stem)
+    allowed_widths = (
+        {1, 4, 8, 16} if effective["hardware"] == "zhenwu_810e" else {2, 4, 8}
+    )
+    expected_board = (
+        "OAM-810E" if effective["hardware"] == "zhenwu_810e" else "ZW-M890P"
+    )
+    if os.environ.get("PPU_CI_BOARD", "ZW-M890P") != expected_board:
+        raise ValueError("incorrect recipe board for policy hardware")
+    if (
+        eff_topo["devices_per_node"] != expected_width
+        or int(effective["ppu_count"]) != expected_width
+        or expected_width not in allowed_widths
+        or eff_launched != list(range(expected_width))
+    ):
+        raise ValueError("incorrect recipe identity or device width")
     revision = os.environ.get("PPU_CI_HF_MODEL_REVISION")
     revision_repo = os.environ.get("PPU_CI_HF_MODEL_REVISION_REPO")
     if (
@@ -485,6 +547,8 @@ def run(policy_path, tier, queue_s):
     expected_width = int(os.environ.get("RECIPE_PPU_COUNT", "8"))
     if (
         config["ppu_count"] != expected_width
+        or resolve_launched_gpu_ids(config, context=policy_path.stem)
+        != list(range(expected_width))
         or policy["model_id"] != config["model_id"]
         or config["hf_model_id"] != effective["hf_model_id"]
         or config["resolved_model"] != model_path

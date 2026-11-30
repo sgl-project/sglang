@@ -1,0 +1,144 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: kimi-k3.1-mxfp4, tokenizer: kimi-k3.1-mxfp4}
+  hf_model_id: moonshotai/Kimi-K3.1
+  golden_model_key: kimi_k31_mxfp4
+  topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 8}
+model:
+  model_id: moonshotai/Kimi-K3.1
+  base_args:
+    - --trust-remote-code
+    - --attention-backend
+    - dsa
+    - --dsa-prefill-backend
+    - flashmla_sparse
+    - --dsa-decode-backend
+    - flashmla_kv
+    - --linear-attn-backend
+    - flashkda
+    - --max-total-tokens
+    - "101024"
+    - --max-running-requests
+    - "96"
+    - --mem-fraction-static
+    - "0.98"
+    - --dist-timeout
+    - "3600"
+    - --watchdog-timeout
+    - "3600"
+variants:
+  default:
+    precision: mxfp4
+    hardware: zhenwu_m890
+    extra_args:
+      - --tp-size
+      - "16"
+      - --ep-size
+      - "16"
+      - --moe-a2a-backend
+      - deepep
+      - --moe-runner-backend
+      - deep_gemm
+      - --nnodes
+      - "2"
+      - --node-rank
+      - "{node_rank}"
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"
+  mxfp4_pro:
+    precision: mxfp4
+    hardware: zhenwu_m890
+    topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 8}
+    assets: {model: kimi-k3.1-pro-mxfp4, tokenizer: kimi-k3.1-pro-mxfp4}
+    hf_model_id: moonshotai/Kimi-K3.1-Pro
+    golden_model_key: kimi_k31_pro_mxfp4
+    served_name: kimi-k3.1-pro-mxfp4
+    extra_args:
+      - --tp-size
+      - "8"
+      - --pp-size
+      - "2"
+      - --pp-async-batch-depth
+      - "1"
+      - --ep-size
+      - "8"
+      - --attn-cp-size
+      - "8"
+      - --enable-prefill-cp
+      - --cp-strategy
+      - interleave
+      - --moe-a2a-backend
+      - megamoe
+      - --moe-runner-backend
+      - deep_gemm
+      - --nnodes
+      - "2"
+      - --node-rank
+      - "{node_rank}"
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"
+  w4a8_810e:
+    precision: w4a8_int8
+    hardware: zhenwu_810e
+    topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 16}
+    assets: {model: kimi-k3.1-pro-810e-w4a8, tokenizer: kimi-k3.1-pro-810e-w4a8}
+    hf_model_id: T-HEAD/Kimi-K3.1-Pro-W4A8
+    golden_model_key: kimi_k31_pro_w4a8_810e
+    served_name: kimi-k3.1-pro-810e-w4a8
+    extra_args:
+      - --tp-size
+      - "8"
+      - --pp-size
+      - "4"
+      - --pp-async-batch-depth
+      - "1"
+      - --ep-size
+      - "8"
+      - --attn-cp-size
+      - "8"
+      - --enable-prefill-cp
+      - --cp-strategy
+      - interleave
+      - --mamba-radix-cache-strategy
+      - extra_buffer
+      - --reasoning-parser
+      - kimi_k3
+      - --tool-call-parser
+      - kimi_k3
+      - --nnodes
+      - "2"
+      - --node-rank
+      - "{node_rank}"
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"
+presets:
+  decode_ep:
+    hardware: zhenwu_m890
+    variants: [default]
+    topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
+    args:
+      - --tp-size
+      - "32"
+      - --attn-dp-size
+      - "4"
+      - --enable-dp-lm-head
+      - --ep-size
+      - "32"
+      - --moe-a2a-backend
+      - deepep
+      - --moe-runner-backend
+      - deep_gemm
+      - --max-running-requests
+      - "128"
+      - --mem-fraction-static
+      - "0.88"
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --nnodes
+      - "4"
+      - --node-rank
+      - "{node_rank}"
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"

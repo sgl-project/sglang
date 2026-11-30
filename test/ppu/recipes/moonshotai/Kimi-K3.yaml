@@ -1,0 +1,128 @@
+schema_version: ppu-serving/v1
+ppu:
+  framework: sglang
+  visibility: public
+  assets: {model: kimi-k3-mxfp4, tokenizer: kimi-k3-mxfp4}
+  hf_model_id: moonshotai/Kimi-K3
+  golden_model_key: kimi_k3_mxfp4
+  topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 8}
+model:
+  model_id: moonshotai/Kimi-K3
+  base_args:
+    - --trust-remote-code
+    - --max-total-tokens
+    - "101024"
+    - --mem-fraction-static
+    - "0.98"
+    - --max-running-requests
+    - "96"
+    - --prefill-attention-backend
+    - fa3
+    - --decode-attention-backend
+    - flashmla
+    - --linear-attn-backend
+    - flashkda
+    - --mamba-radix-cache-strategy
+    - extra_buffer
+    - --reasoning-parser
+    - kimi_k3
+    - --tool-call-parser
+    - kimi_k3
+    - --watchdog-timeout
+    - "3600"
+variants:
+  default:
+    precision: mxfp4
+    hardware: zhenwu_m890
+    extra_args:
+      - --tp-size
+      - "16"
+      - --ep-size
+      - "16"
+      - --moe-a2a-backend
+      - deepep
+      - --moe-runner-backend
+      - deep_gemm
+      - --nnodes
+      - "2"
+      - --node-rank
+      - "{node_rank}"
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"
+    extra_env:
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+  mxfp4_fp8:
+    precision: mxfp4_fp8
+    hardware: zhenwu_m890
+    topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 8}
+    assets: {model: kimi-k3-mxfp4-fp8, tokenizer: kimi-k3-mxfp4-fp8}
+    hf_model_id: T-HEAD/Kimi-K3-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
+    golden_model_key: kimi_k3_mxfp4_fp8
+    served_name: kimi-k3-mxfp4-fp8
+    extra_args:
+      - --tp-size
+      - "16"
+      - --ep-size
+      - "16"
+      - --moe-a2a-backend
+      - deepep
+      - --moe-runner-backend
+      - deep_gemm
+      - --nnodes
+      - "2"
+      - --node-rank
+      - "{node_rank}"
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"
+    extra_env:
+      SGLANG_JIT_DEEPGEMM_PRECOMPILE: "0"
+  w4a8_810e:
+    precision: w4a8_int8
+    hardware: zhenwu_810e
+    topology: {kind: multi_node_ep, nodes: 2, devices_per_node: 16}
+    assets: {model: kimi-k3-810e-w4a8, tokenizer: kimi-k3-810e-w4a8}
+    hf_model_id: T-HEAD/Kimi-K3-MoE-Quant-W-INT4-PerChannel-A-INT8-PerToken
+    golden_model_key: kimi_k3_w4a8_810e
+    served_name: kimi-k3-810e-w4a8
+    extra_args:
+      - --tp-size
+      - "16"
+      - --pp-size
+      - "2"
+      - --pp-async-batch-depth
+      - "1"
+      - --ep-size
+      - "16"
+      - --nnodes
+      - "2"
+      - --node-rank
+      - "{node_rank}"
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"
+presets:
+  decode_ep:
+    hardware: zhenwu_m890
+    variants: [default, mxfp4_fp8]
+    topology: {kind: multi_node_ep, nodes: 4, devices_per_node: 8}
+    args:
+      - --tp-size
+      - "32"
+      - --ep-size
+      - "32"
+      - --attn-dp-size
+      - "4"
+      - --enable-dp-lm-head
+      - --moe-a2a-backend
+      - deepep
+      - --mem-fraction-static
+      - "0.88"
+      - --max-running-requests
+      - "128"
+      - --cuda-graph-backend-prefill
+      - disabled
+      - --nnodes
+      - "4"
+      - --node-rank
+      - "{node_rank}"
+      - --dist-init-addr
+      - "{master_addr}:{master_port}"

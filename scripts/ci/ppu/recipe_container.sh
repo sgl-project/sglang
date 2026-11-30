@@ -75,10 +75,10 @@ assert torch.cuda.device_count() == expected_width, "candidate device count must
 
 
 SAFE_VERSION_RE = re.compile(
-    r"\d+(?:\.\d+){1,3}(?:(?:a|b|rc|\.post|\.dev)\d+){0,2}(?:\+[A-Za-z0-9_-]{1,24})?"
+    r"\d+(?:\.\d+){1,2}(?:(?:a|b|rc|\.post|\.dev)\d+){0,2}(?:\+[A-Za-z0-9_-]{1,24})?"
 )
 BASE_VERSION_RE = re.compile(
-    r"\d+(?:\.\d+){1,3}(?:(?:a|b|rc|\.post|\.dev)\d+){0,2}"
+    r"\d+(?:\.\d+){1,2}(?:(?:a|b|rc|\.post|\.dev)\d+){0,2}"
 )
 
 
