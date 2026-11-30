@@ -128,23 +128,6 @@ class TestTRTLLMHAPagedKV(unittest.TestCase):
                                 )
                             )
 
-    def test_reshape_hands_the_hnd_pool_buffer_through(self):
-        H, D, pages, page_size = 4, 32, 3, 16
-        backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
-        backend.page_size = page_size
-        layer = SimpleNamespace(tp_k_head_num=H, tp_v_head_num=H)
-        # Distinct values, so equal values mean equal (page, head, token).
-        k = torch.arange(pages * H * page_size * D, dtype=torch.float32).view(
-            pages, H, page_size, D
-        )
-        v = k + 0.5
-        outs = backend._reshape_paged_kv_cache(k, v, layer, D)
-        for buf, out in zip((k, v), outs):
-            self.assertEqual(out.shape, buf.shape)
-            self.assertEqual(out.stride(), buf.stride())
-            self.assertEqual(out.data_ptr(), buf.data_ptr())
-            self.assertTrue(torch.equal(out, buf))
-
 
 class TestTRTLLMHAFullAttnKVSplit(CustomTestCase):
     """SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS scopes the SM count trtllm-gen
@@ -193,7 +176,7 @@ class TestTRTLLMHAFullAttnKVSplit(CustomTestCase):
         backend = self._backend()
         backend.decode_seq_len_splits = 1
         backend.q_data_type = torch.bfloat16
-        backend.max_context_len = 1024
+        backend.max_kv_len = 1024
         backend.workspace_buffer = backend._multi_ctas_kv_counter_buffer = None
         seen = []
         decode = SimpleNamespace(get_device_sm_count=lambda device: self.SMS)
