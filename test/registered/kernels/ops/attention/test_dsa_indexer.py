@@ -1572,57 +1572,63 @@ class TestDSAIndexer(CustomTestCase):
             (DSATopKBackend.SGL_KERNEL, True),
             (DSATopKBackend.FLASHINFER, False),
         ]:
-            with self.subTest(topk_backend=topk_backend.value):
-                backend = object.__new__(DeepseekSparseAttnBackend)
-                backend.device = self.device
-                backend.physical_page_size = 64
-                backend.real_page_span = 64
-                backend.attn_dcp_size, backend.attn_dcp_rank = 1, 0
-                backend.dsa_shards_index_k = False
-                backend.hisparse_coordinator = None
-                backend.speculative_num_draft_tokens = 0
-                backend.use_fused_topk = True
-                backend.dsa_topk_backend = topk_backend
-                backend.dsa_index_topk = 2048
-                backend.dsa_index_kpool = 1
-                backend.dsa_decode_impl = "fa3"
-                backend._flashmla_kv_pad_q_in_place = False
-                backend._trtllm_fused_q = False
-                backend._memory_saver_adapter = TorchMemorySaverAdapter.create(
-                    enable=False
-                )
-                backend.req_to_token = torch.empty(
-                    2, 4096, dtype=torch.int32, device=self.device
-                )
-                backend.max_kv_len = 4096
-
-                with (
-                    envs.SGLANG_OPT_USE_TOPK_V2.override(True),
-                    patch(
-                        "sglang.kernels.ops.attention.dsv4.topk.plan_topk_v2",
-                        return_value=expected_plan,
-                    ) as mock_plan_topk_v2,
+            for spec_draft_tokens in (0, 4):
+                with self.subTest(
+                    topk_backend=topk_backend.value,
+                    spec_draft_tokens=spec_draft_tokens,
                 ):
-                    self.assertEqual(
-                        topk_backend.should_use_topk_v2(), should_use_topk_v2
+                    backend = object.__new__(DeepseekSparseAttnBackend)
+                    backend.device = self.device
+                    backend.physical_page_size = 64
+                    backend.real_page_span = 64
+                    backend.attn_dcp_size, backend.attn_dcp_rank = 1, 0
+                    backend.dsa_shards_index_k = False
+                    backend.hisparse_coordinator = None
+                    backend.speculative_num_draft_tokens = spec_draft_tokens
+                    backend.use_fused_topk = True
+                    backend.dsa_topk_backend = topk_backend
+                    backend.dsa_index_topk = 2048
+                    backend.dsa_index_kpool = 1
+                    backend.dsa_decode_impl = "fa3"
+                    backend._flashmla_kv_pad_q_in_place = False
+                    backend._trtllm_fused_q = False
+                    backend._memory_saver_adapter = TorchMemorySaverAdapter.create(
+                        enable=False
                     )
-                    actual_plan = backend._build_topk_v2_plan(seq_lens)
-                    backend.init_cuda_graph_state(max_bs=2, max_num_tokens=2)
+                    backend.req_to_token = torch.empty(
+                        2, 4096, dtype=torch.int32, device=self.device
+                    )
+                    backend.max_kv_len = 4096
 
-                if should_use_topk_v2:
-                    self.assertIs(actual_plan, expected_plan)
-                    mock_plan_topk_v2.assert_called_once_with(seq_lens)
-                else:
-                    self.assertIsNone(actual_plan)
-                    mock_plan_topk_v2.assert_not_called()
-                self.assertEqual(
-                    backend.dsa_drop_wide_page_table,
-                    should_use_topk_v2,
-                )
-                self.assertEqual(
-                    backend.decode_cuda_graph_metadata["page_table"] is None,
-                    should_use_topk_v2,
-                )
+                    with (
+                        envs.SGLANG_OPT_USE_TOPK_V2.override(True),
+                        patch(
+                            "sglang.kernels.ops.attention.dsv4.topk.plan_topk_v2",
+                            return_value=expected_plan,
+                        ) as mock_plan_topk_v2,
+                    ):
+                        self.assertEqual(
+                            topk_backend.should_use_topk_v2(), should_use_topk_v2
+                        )
+                        actual_plan = backend._build_topk_v2_plan(seq_lens)
+                        backend.init_cuda_graph_state(
+                            max_bs=2, max_num_tokens=2 * max(1, spec_draft_tokens)
+                        )
+
+                    if should_use_topk_v2:
+                        self.assertIs(actual_plan, expected_plan)
+                        mock_plan_topk_v2.assert_called_once_with(seq_lens)
+                    else:
+                        self.assertIsNone(actual_plan)
+                        mock_plan_topk_v2.assert_not_called()
+                    self.assertEqual(
+                        backend.dsa_drop_wide_page_table,
+                        should_use_topk_v2,
+                    )
+                    self.assertEqual(
+                        backend.decode_cuda_graph_metadata["page_table"] is None,
+                        should_use_topk_v2,
+                    )
 
     # TODO: enable this test after indexer accuracy aligned
     # @patch("sglang.srt.layers.attention.dsa.dsa_indexer.deep_gemm")
