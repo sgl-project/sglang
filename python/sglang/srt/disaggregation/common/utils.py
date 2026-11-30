@@ -678,3 +678,134 @@ def build_dcp_fan_out_plan(
         num_kv_tokens=chunk.num_rows,
         draft_rows_collapsed=draft_rows_collapsed,
     )
+
+
+@dataclasses.dataclass
+class DCPFanOutBatchPlan:
+    """One sender chunk of a DCP-N -> DCP-kN fan-out for every KV peer at once.
+
+    ``src_rows`` lists this prefill rank's local rows of the chunk grouped by
+    peer: peer ``i`` owns ``src_rows[seg_offsets[i]:seg_offsets[i] +
+    seg_lens[i]]``, in the order its decode rows ``dst_rows[i]`` take them. A
+    pack in ``src_rows`` order therefore holds each peer's rows as one
+    contiguous segment per pack entry."""
+
+    src_rows: npt.NDArray[np.int64]
+    seg_offsets: List[int]
+    seg_lens: List[int]
+    dst_rows: List[npt.NDArray[np.int64]]
+
+    @property
+    def num_rows(self) -> int:
+        return int(self.src_rows.size)
+
+
+def build_dcp_fan_out_batch_plan(
+    src_page_indices: npt.NDArray[np.integer],
+    dst_page_indices_by_peer: List[npt.NDArray[np.integer]],
+    dst_dcp_ranks: List[int],
+    decode_prefix_lens: List[int],
+    *,
+    physical_page_size: int,
+    src_dcp_size: int,
+    src_dcp_rank: int,
+    dst_dcp_size: int,
+    src_page_offset: int,
+    num_kv_tokens: int,
+) -> DCPFanOutBatchPlan:
+    """``build_dcp_fan_out_plan`` for every KV peer of one chunk, concatenated:
+    row for row the per-peer plans' target rows (a DCP-collapsed draft takes
+    the same rows). Raises the per-peer plan's errors."""
+    segs, offsets, lens, dst_rows = [], [], [], []
+    off = 0
+    for dst_rank, dst_pages, prefix in zip(
+        dst_dcp_ranks, dst_page_indices_by_peer, decode_prefix_lens
+    ):
+        plan = build_dcp_fan_out_plan(
+            src_page_indices,
+            dst_pages,
+            physical_page_size=physical_page_size,
+            src_dcp_size=src_dcp_size,
+            src_dcp_rank=src_dcp_rank,
+            dst_dcp_size=dst_dcp_size,
+            dst_dcp_rank=dst_rank,
+            src_page_offset=src_page_offset,
+            decode_prefix_len=int(prefix or 0),
+            num_kv_tokens=num_kv_tokens,
+        )
+        m = int(plan.target_src_token_indices.size)
+        segs.append(plan.target_src_token_indices)
+        offsets.append(off)
+        lens.append(m)
+        dst_rows.append(plan.target_dst_token_indices)
+        off += m
+    src_rows = (
+        np.concatenate(segs).astype(np.int64, copy=False)
+        if segs
+        else np.empty((0,), dtype=np.int64)
+    )
+    return DCPFanOutBatchPlan(src_rows, offsets, lens, dst_rows)
+
+
+def dcp_fan_out_peer_blocks(
+    dst_rows: npt.NDArray[np.int64],
+    seg_offset: int,
+    *,
+    page_size: int,
+    kv_pack_ptrs: List[int],
+    kv_dst_ptrs: List[int],
+    kv_widths: List[int],
+    idx_pack_ptrs: List[Tuple[int, int]] = (),
+    idx_dst_ptrs: List[int] = (),
+    idx_value_bytes: int = 0,
+    idx_scale_bytes: int = 0,
+    idx_page_bytes: int = 0,
+) -> Tuple[List[int], List[int], List[int]]:
+    """Transfer blocks ``(src, dst, length)`` (as three lists) for one peer's
+    packed segment.
+
+    KV entries are token-linear on both sides (``row * width``), so a block
+    spans each run of consecutive decode rows. A DSA index-K page holds its
+    tokens' keys and then their scales, so its blocks also end at decode page
+    boundaries; ``idx_pack_ptrs`` gives each index-K entry's (keys, scales)
+    pack regions. The same runs ``group_concurrent_contiguous`` forms on the
+    per-peer path, entry by entry."""
+    m = int(dst_rows.size)
+    if m == 0:
+        return [], [], []
+    dst_rows = np.asarray(dst_rows, dtype=np.int64)
+    step = np.diff(dst_rows) != 1
+    kv_brk = np.flatnonzero(step) + 1
+    starts = np.concatenate(([0], kv_brk)).astype(np.int64)
+    lens = np.diff(np.concatenate((starts, [m])))
+    src_out, dst_out, len_out = [], [], []
+    if kv_pack_ptrs:
+        p = np.asarray(kv_pack_ptrs, dtype=np.int64)[:, None]
+        q = np.asarray(kv_dst_ptrs, dtype=np.int64)[:, None]
+        w = np.asarray(kv_widths, dtype=np.int64)[:, None]
+        src_out.append((p + (seg_offset + starts)[None, :] * w).ravel())
+        dst_out.append((q + dst_rows[starts][None, :] * w).ravel())
+        len_out.append((lens[None, :] * w).ravel())
+    if len(idx_pack_ptrs):
+        page_brk = np.flatnonzero(step | (dst_rows[1:] % page_size == 0)) + 1
+        istarts = np.concatenate(([0], page_brk)).astype(np.int64)
+        ilens = np.diff(np.concatenate((istarts, [m])))
+        rows = dst_rows[istarts]
+        page_base = rows // page_size * idx_page_bytes
+        slot = rows % page_size
+        q = np.asarray(idx_dst_ptrs, dtype=np.int64)[:, None]
+        for which, width, offset in (
+            (0, idx_value_bytes, 0),
+            (1, idx_scale_bytes, page_size * idx_value_bytes),
+        ):
+            p = np.asarray([x[which] for x in idx_pack_ptrs], dtype=np.int64)[:, None]
+            src_out.append((p + (seg_offset + istarts)[None, :] * width).ravel())
+            dst_out.append((q + (page_base + offset + slot * width)[None, :]).ravel())
+            len_out.append(
+                np.broadcast_to(ilens * width, (q.shape[0], ilens.size)).ravel()
+            )
+    return (
+        np.concatenate(src_out).tolist(),
+        np.concatenate(dst_out).tolist(),
+        np.concatenate(len_out).tolist(),
+    )

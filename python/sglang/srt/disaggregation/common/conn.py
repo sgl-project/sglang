@@ -806,7 +806,15 @@ class CommonKVManager(BaseKVManager):
 
         max_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
         max_tokens = ceil_align(max_tokens, self.kv_args.page_size)
-        if fan_out_dst_dcp_size:
+        if fan_out_dst_dcp_size and envs.SGLANG_DISAGGREGATION_DCP_FAN_OUT_BATCHED.get():
+            # The batched DCP fan-out send packs every KV peer's rows of a
+            # segment at once: this rank's ceil(max_tokens / N) rows (plus a
+            # row of rounding per peer).
+            pack_dcp_size = 1
+            pack_tokens = -(-max_tokens // self.dcp_size) + (
+                fan_out_dst_dcp_size // self.dcp_size
+            )
+        elif fan_out_dst_dcp_size:
             # A DCP fan-out send packs one decode rank's rows of a segment of
             # at most max_tokens global tokens: ceil(max_tokens / kN) rows.
             pack_dcp_size, pack_tokens = 1, -(-max_tokens // fan_out_dst_dcp_size) + 1

@@ -857,6 +857,10 @@ class Envs:
     # (supports_deferred_decode_kv_release).
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE = EnvBool(True)
     SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT = EnvFloat(30.0)
+    # PD DCP-N prefill -> DCP-kN decode fan-out: send each segment to all k KV
+    # peers at once (one fused gather of every peer's rows, one event, one
+    # transfer batch per peer, the peers concurrently) instead of peer by peer.
+    SGLANG_DISAGGREGATION_DCP_FAN_OUT_BATCHED = EnvBool(True)
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
