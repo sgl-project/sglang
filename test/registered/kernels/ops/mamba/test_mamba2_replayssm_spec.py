@@ -18,6 +18,7 @@ register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-s
 NUM_LAYERS, NUM_SLOTS = 2, 9
 HV, V, G, K = 8, 64, 2, 128
 MAX_T = 4
+CONV_DIM, CONV_W = 32, 3
 
 
 class _Layer:
@@ -85,7 +86,7 @@ class TestMamba2ReplaySSMSpec(CustomTestCase):
                 self._check(state_dtype)
 
     def _check(self, state_dtype):
-        """Two verify/commit rounds, the second with a window shorter than the ring.
+        """Three verify/commit rounds with shrinking windows, the last without tracking.
 
         A row whose last step is -1 keeps its state, a padded row (slot -1) writes
         nothing, and a track slot gets the state after its step only when that step
@@ -108,6 +109,12 @@ class TestMamba2ReplaySSMSpec(CustomTestCase):
                 torch.tensor([6, 4, -1, 2, 6], device=dev, dtype=torch.int32),
                 torch.tensor([0, 1, 0, 1, 0], device=dev, dtype=torch.int32),
             ),
+            (
+                3,
+                torch.tensor([2, -1, 0, 1, 2], device=dev, dtype=torch.int32),
+                None,
+                None,
+            ),
         ]
         temporal = torch.randn(NUM_LAYERS, NUM_SLOTS, HV, V, K, device=dev)
         actual = temporal.to(state_dtype)
@@ -121,14 +128,34 @@ class TestMamba2ReplaySSMSpec(CustomTestCase):
                 NUM_LAYERS, NUM_SLOTS, G, ring_len, K, device=dev
             ).bfloat16(),
             replayssm_g=torch.zeros(NUM_LAYERS, NUM_SLOTS, HV, ring_len, device=dev),
-            conv=[],
+            conv=[
+                torch.randn(
+                    NUM_LAYERS, NUM_SLOTS, CONV_DIM, CONV_W, device=dev
+                ).bfloat16()
+            ],
             intermediate_conv_window=[],
         )
         cursor = torch.zeros(NUM_SLOTS, device=dev, dtype=torch.int32)
         tol = 1e-2 if state_dtype == torch.float32 else 2e-2
 
         for T, last_step, track_slots, track_steps in rounds:
+            has_track = track_slots is not None
+            if not has_track:
+                track_slots = torch.full_like(slots, -1)
+                track_steps = torch.full_like(slots, -1)
             layers = [_Layer(len(slots), T) for _ in range(NUM_LAYERS)]
+            windows = torch.randn(
+                NUM_LAYERS, len(slots), T, CONV_DIM, CONV_W, device=dev
+            ).bfloat16()
+            spec_state.intermediate_conv_window = [windows]
+            conv = spec_state.conv[0]
+            expected_conv = conv.clone()
+            for i, slot in enumerate(slots.tolist()):
+                step, track = last_step[i].item(), track_steps[i].item()
+                if slot >= 0 and 0 <= track <= step and track_slots[i] >= 0:
+                    expected_conv[:, track_slots[i]] = windows[:, i, track]
+                if slot >= 0 and step >= 0:
+                    expected_conv[:, slot] = windows[:, i, step]
             for l, layer in enumerate(layers):
                 ref_out, intermediate = _snapshot_verify(layer, expected[l], slots)
                 out = torch.empty(layer.shape, device=dev, dtype=torch.bfloat16)
@@ -157,10 +184,11 @@ class TestMamba2ReplaySSMSpec(CustomTestCase):
                 A_by_layer=[layer.A for layer in layers],
                 state_batch_indices=slots,
                 last_correct_step_indices=last_step,
-                mamba_track_indices=track_slots,
-                mamba_steps_to_track=track_steps,
+                mamba_track_indices=track_slots if has_track else None,
+                mamba_steps_to_track=track_steps if has_track else None,
             )
             _assert_rel_close(actual, expected, tol)
+            torch.testing.assert_close(conv, expected_conv, rtol=0, atol=0)
             live = slots >= 0
             written = set(slots[live & (last_step >= 0)].tolist())
             tracked = live & (track_steps >= 0) & (track_steps <= last_step)
