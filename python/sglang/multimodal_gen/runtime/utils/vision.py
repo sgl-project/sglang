@@ -11,7 +11,6 @@ from io import BytesIO
 from typing import BinaryIO
 from urllib.parse import unquote, unquote_to_bytes, urlparse
 
-import imageio
 import numpy as np
 import PIL.Image
 import PIL.ImageOps
@@ -355,6 +354,8 @@ def _read_video_frames(
             pass
 
     else:
+        import imageio
+
         try:
             imageio.plugins.ffmpeg.get_exe()
         except AttributeError:
