@@ -47,7 +47,10 @@ from sglang.multimodal_gen.runtime.loader.nomas_weights import (
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     resolve_transformer_quant_load_spec,
 )
-from sglang.multimodal_gen.runtime.models.dits.nomas import NomasTransformer3DModel
+from sglang.multimodal_gen.runtime.models.dits.nomas import (
+    NomasTransformer3DModel,
+    _add_camera_residual,
+)
 from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
     FlowMatchEulerDiscreteScheduler,
 )
@@ -274,6 +277,51 @@ def condition(device="cpu", dtype=torch.float32, padded=True):
         text_offsets=(2, 4, valid),
         video_windows=((0, 1, 0), (1, 2, 1)),
     )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA graph capture",
+)
+@pytest.mark.parametrize("with_camera", [False, True])
+@torch.inference_mode()
+def test_offline_graph_replays_with_current_action_mask(with_camera):
+    from functools import partial
+
+    from msgspec.structs import replace
+
+    model = tiny_model("cuda", "flex").bfloat16()
+    runner = model.offline_graph(warmup=True)
+    results = []
+    shape = (2, 2, 2)
+    padding = (True, False, True, True, True) if with_camera else (True, False, True)
+    for index, padded in enumerate(padding):
+        event = condition("cuda", torch.bfloat16, padded)
+        if not with_camera:
+            event = replace(event, camera_embedding=None, camera_has_mask=None)
+        elif index == 2:
+            event = replace(event, camera_embedding=-event.camera_embedding)
+        elif index == 3:
+            event = replace(
+                event, camera_has_mask=torch.zeros_like(event.camera_has_mask)
+            )
+
+        def generate(graph_predict=None):
+            session = NomasLatentSession(model, cache_capacity=0, seed=11, steps=2)
+            return session.generate_segment(
+                shape, event, cache_segment=False, graph_predict=graph_predict
+            )
+
+        expected = generate()
+        result = generate(partial(runner.predict, warmup=index == 0))
+        assert len(runner.entries) == 1
+        assert torch.equal(result, expected)
+        results.append(result)
+    assert torch.equal(results[0], results[-1])
+    for changed in results[1:-1]:
+        assert not torch.equal(results[0], changed)
+    model.release_cuda_graphs()
+    assert not runner.entries and model.offline_graph(warmup=False) is None
 
 
 def tiny_decoder():
@@ -695,6 +743,7 @@ def test_segment_context_reuse_matches_rebuilding_every_prediction(monkeypatch, 
 
     def rebuild(*args, **kwargs):
         kwargs.pop("_context", None)
+        kwargs.pop("_camera_residuals", None)
         return predict(*args, **kwargs)
 
     monkeypatch.setattr(model, "predict", rebuild)
@@ -1084,6 +1133,42 @@ def test_camera_chunk_of_one_reads_each_frames_value_without_attention(monkeypat
     )
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_camera_residual_preserves_block_strides_and_dtype(dtype):
+    img = torch.randn(1, 24, 15, dtype=torch.bfloat16).transpose(1, 2)
+    values = torch.randn(1, 3, 24, dtype=dtype)
+    expected = img + values.repeat_interleave(5, dim=1)
+    actual = _add_camera_residual(img, values)
+    assert actual.stride() == img.stride()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_camera_residuals_are_rebuilt_for_each_segment():
+    from msgspec.structs import replace
+
+    model = tiny_model()
+    first = condition()
+    second = replace(
+        first, camera_embedding=-first.camera_embedding, camera_has_mask=None
+    )
+
+    def run():
+        session = NomasLatentSession(model, cache_capacity=32, seed=7, steps=3)
+        cached = session.generate_segment((2, 2, 2), first)
+        final = session.generate_segment((2, 2, 2), second, cache_segment=False)
+        return cached, final
+
+    with patch.object(model, "prepare_camera_residuals", return_value=None):
+        expected = run()
+    projection = model.action_modules[0].proj_keyboard
+    with patch.object(projection, "forward", wraps=projection.forward) as calls:
+        actual = run()
+    assert calls.call_count == 2
+    for result, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
 def test_action_windows_and_camera_gate_follow_upstream():
     """Malformed action timing must degrade to full attention, not reject the
     request, and a camera-on segment must not carry a gate mask."""
@@ -1163,14 +1248,65 @@ def test_latent_preparation_preserves_offline_noise_and_skips_online_draw(online
         assert torch.equal(result.generator.get_state(), expected.generator.get_state())
 
 
-def _fp8_linear(in_features, out_features, device=None):
+def test_offline_request_with_several_outputs_runs_one_sample_per_output():
+    from sglang.multimodal_gen.configs.sample.nomas import NomasSamplingParams
+    from sglang.multimodal_gen.runtime.pipelines_core.executors.sync_executor import (
+        SyncExecutor,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.nomas.stages import (
+        NomasInputValidationStage,
+        NomasLatentPreparationStage,
+    )
+
+    args = SimpleNamespace(
+        pipeline_config=NomasPipelineConfig(), enable_cfg_parallel=False
+    )
+    stages = [
+        object.__new__(NomasInputValidationStage),
+        NomasLatentPreparationStage(FlowMatchEulerDiscreteScheduler(shift=5.0), None),
+    ]
+    executor = object.__new__(SyncExecutor)
+    executor.execute_group = lambda stages, batches, server_args: [
+        stages[0].forward(batch, server_args) for batch in batches
+    ]
+    executor.execute = lambda stages, batch, server_args: stages[0].forward(
+        batch, server_args
+    )
+
+    def run(num_outputs):
+        batch = Req(
+            sampling_params=NomasSamplingParams(
+                request_id="job",
+                prompt="road",
+                num_frames=17,
+                height=64,
+                width=64,
+                seed=42,
+                num_outputs_per_prompt=num_outputs,
+            )
+        )
+        batch.prompt_embeds = [torch.zeros(1, 8, 128)]
+        return list(executor.execute_group_sequentially(stages, [batch], args))
+
+    (single,) = run(1)
+    outputs = run(2)
+    assert [getattr(out, "error", None) for out in outputs] == [None, None]
+    assert [out.seed for out in outputs] == [42, 43]
+    assert [out.latents.shape for out in outputs] == [(1, 32, 5, 2, 2)] * 2
+    torch.testing.assert_close(outputs[0].latents, single.latents, atol=0, rtol=0)
+    assert not torch.equal(outputs[0].latents, outputs[1].latents)
+
+
+def _fp8_linear(in_features, out_features, device=None, quant_config=None):
     with torch.device(device or "cpu"):
         return Fp8Linear(
             in_features,
             out_features,
             bias=False,
             params_dtype=torch.bfloat16,
-            quant_config=Fp8Config(
+            quant_config=quant_config
+            or Fp8Config(
                 is_checkpoint_fp8_serialized=True,
                 weight_block_size=[128, 128],
                 activation_block_size=(128, 128),
@@ -1204,6 +1340,47 @@ def test_pixelumm_fp8_linear_quantized_reference(tokens):
     # FP8 GEMM scales each K block before FP32 accumulation; BF16 rounding
     # can differ from multiplying fully dequantized operands once.
     torch.testing.assert_close(output, reference, rtol=0.008, atol=0.008)
+
+
+@pytest.mark.skipif(
+    not is_nvidia_cuda or torch.cuda.get_device_capability() < (8, 9),
+    reason="requires NVIDIA SM89+ FP8 tensor cores",
+)
+@torch.inference_mode()
+def test_pixelumm_fp8_gate_up_share_only_the_current_input():
+    torch.manual_seed(17)
+    gate = _fp8_linear(256, 256, "cuda").eval()
+    up = _fp8_linear(256, 128, "cuda", gate.quant_method.quant_config).eval()
+    for layer in (gate, up):
+        weight = torch.randn_like(layer.weight, dtype=torch.bfloat16)
+        layer.weight.data, scales = _quantize_block_fp8_activation(weight)
+        layer.weight_scale_inv.data = scales[::128].contiguous()
+
+    x = torch.randn(2, 256, 65, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    quantizer = _quantize_block_fp8_activation
+    with patch(
+        f"{quantizer.__module__}.{quantizer.__name__}", wraps=quantizer
+    ) as quant:
+
+        def check(value, expected_calls):
+            reference = gate(value), up(value)
+            quant.reset_mock()
+            result = gate.project_pair(value, up)
+            assert quant.call_count == expected_calls
+            for actual, expected in zip(result, reference, strict=True):
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        check(x, 1)
+        check(x + 1, 1)
+        check(x, 1)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            check(x.float(), 1)
+            check(x[:, :0].float(), 0)
+        with up.register_forward_pre_hook(lambda _, args: (args[0] + 1,)):
+            check(x, 2)
+        up.train()
+        with pytest.raises(RuntimeError, match="requires eval"):
+            gate.project_pair(x, up)
 
 
 @pytest.mark.skipif(not is_nvidia_cuda, reason="requires CUDA transfers")
@@ -1433,6 +1610,28 @@ def test_activation_scale_is_shared_across_token_blocks(block_m, tail):
         torch.testing.assert_close(q[-1, 0].float(), torch.tensor(448.0))
     else:
         torch.testing.assert_close(scales[:, 0], torch.full((tokens,), 0.5))
+
+
+@pytest.mark.skipif(
+    not is_nvidia_cuda or torch.cuda.get_device_capability() != (10, 3),
+    reason="requires the SM103 block activation quantizer",
+)
+def test_block_fp8_activation_matches_torch_on_partial_strided_blocks():
+    values = torch.linspace(-2, 2, 256 * 129, device="cuda").bfloat16().view(256, 129).T
+    values[0, 0] = (
+        2.03125  # Multiplying by 1/448 and dividing by 448 round differently.
+    )
+    values[:128, 128:] = 0
+    values[-1, 0] = float("nan")
+    values[-1, 128] = float("inf")
+    quant, scales = _quantize_block_fp8_activation(values)
+    # FP32 inputs use the torch path with the same values and scale arithmetic.
+    ref_quant, ref_scales = _quantize_block_fp8_activation(values.float())
+    assert torch.equal(quant[:128].view(torch.uint8), ref_quant[:128].view(torch.uint8))
+    torch.testing.assert_close(
+        quant[-1].float(), ref_quant[-1].float(), rtol=0, atol=0, equal_nan=True
+    )
+    torch.testing.assert_close(scales, ref_scales, rtol=0, atol=0, equal_nan=True)
 
 
 @pytest.fixture
