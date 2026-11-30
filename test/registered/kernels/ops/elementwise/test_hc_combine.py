@@ -661,7 +661,8 @@ def test_gated_residual_prepare_fused_weights_skips_in_deterministic_mode(monkey
     before ModelRunner.maybe_enable_batch_invariant_mode() runs after load_model().
     prepare_fused_weights() must skip packing and down+gate aliasing when
     deterministic mode is configured, avoiding ~600 MiB of dead packed weights
-    and preserving load_format='direct' compatibility."""
+    and preserving load_format='direct' compatibility, while deterministic decode
+    and prefill read live weights instead of stale padded/packed caches."""
     from types import SimpleNamespace
 
     from sglang.srt.layers import hyperconnection as hc_mod
@@ -670,15 +671,16 @@ def test_gated_residual_prepare_fused_weights_skips_in_deterministic_mode(monkey
         _direct_weight_update_error,
     )
 
+    # hidden_size=512 -> hc_count * hidden_size = 2048 so _jit_mix_ok is True on SM100.
     cfg = HyperConnectionConfig(
         hc_count=4,
-        hidden_size=256,
+        hidden_size=512,
         params_dtype=torch.bfloat16,
         hc_lowrank=16,
         hc_per_branch_norm=True,
     )
 
-    # Simulate ModelRunner.load_model() order: RuntimeContext reports
+    # 1) Simulate ModelRunner.load_model() order: RuntimeContext reports
     # enable_deterministic_inference=True before is_batch_invariant_mode_enabled().
     monkeypatch.setattr(hc_mod, "is_batch_invariant_mode_enabled", lambda: False)
     monkeypatch.setattr(
@@ -690,6 +692,10 @@ def test_gated_residual_prepare_fused_weights_skips_in_deterministic_mode(monkey
     )
 
     hc = GatedResidual(cfg).to(device="cuda", dtype=torch.bfloat16).eval()
+    with torch.no_grad():
+        hc.input_mix_weight_down.weight.data.fill_(0.05)
+        hc.input_mix_weight_up.weight.data.fill_(1.0)
+        hc.block_inject_weight.weight.data.fill_(0.2)
     ptr_down = hc.input_mix_weight_down.weight.data_ptr()
     ptr_gate = hc.block_inject_weight.weight.data_ptr()
     hc.prepare_fused_weights()
@@ -700,7 +706,34 @@ def test_gated_residual_prepare_fused_weights_skips_in_deterministic_mode(monkey
     assert hc.input_mix_weight_down.weight.data_ptr() == ptr_down
     assert hc.block_inject_weight.weight.data_ptr() == ptr_gate
 
-    x = torch.randn(64, 4 * 256, device="cuda", dtype=torch.bfloat16) * 0.2
+    # 2) Simulate ModelRunner.maybe_enable_batch_invariant_mode() before forward.
+    monkeypatch.setattr(hc_mod, "is_batch_invariant_mode_enabled", lambda: True)
+
+    # 1-row deterministic decode must use the live up-weight (not _mix_up_weight_padded)
+    # so a subsequent direct up-weight update takes effect immediately.
+    x_dec = torch.randn(1, 4 * 512, device="cuda", dtype=torch.bfloat16) * 0.2
+    with torch.no_grad():
+        out_before, _ = hc.mix(x_dec)
+    assert hc._mix_up_weight_padded is None
+
+    with torch.no_grad():
+        hc.input_mix_weight_up.weight.data.fill_(-2.0)
+        out_after, _ = hc.mix(x_dec)
+        xn_dec = hc.hc_norm(x_dec)
+        ref_t = torch.nn.functional.silu(
+            torch.nn.functional.linear(xn_dec, hc.input_mix_weight_down.weight) / 4.0
+        )
+        ref_g = torch.sigmoid(
+            torch.nn.functional.linear(ref_t, hc.input_mix_weight_up.weight)
+        ).unflatten(-1, (4, 512))
+        ref_after = (ref_g * xn_dec.unflatten(-1, (4, 512))).mean(dim=-2)
+
+    assert hc._mix_up_weight_padded is None
+    assert not torch.allclose(out_before, out_after, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(out_after, ref_after, atol=1e-2, rtol=1e-2)
+
+    # Medium-batch deterministic prefill skips fused/packed paths too.
+    x = torch.randn(64, 4 * 512, device="cuda", dtype=torch.bfloat16) * 0.2
     with torch.no_grad():
         _, res = hc.mix(x)
     assert res[2] is None

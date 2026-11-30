@@ -508,7 +508,8 @@ class GatedResidual(nn.Module):
         None makes ``mix`` compute whichever one its path needs.
         """
         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
-        self._has_run_forward = True
+        if not self._has_run_forward:
+            self._has_run_forward = True
         if hyper_input.shape[0] == 0:
             mixed_input = hyper_input.new_empty(
                 (*hyper_input.shape[:-1], self.hidden_size), dtype=self.params_dtype
@@ -532,6 +533,7 @@ class GatedResidual(nn.Module):
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
         gate_state = None
+        batch_invariant = is_batch_invariant_mode_enabled()
         if _is_npu:
             from sgl_kernel_npu.operators.hyper_conn import hc_mix
 
@@ -544,6 +546,7 @@ class GatedResidual(nn.Module):
             ).to(self.params_dtype)
         elif (
             self._jit_mix_ok
+            and not batch_invariant
             and hyper_input_normed.is_cuda
             and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
             and hyper_input_normed.shape[0] <= 24
@@ -576,7 +579,7 @@ class GatedResidual(nn.Module):
             mixed_input = hc_mix(hyper_input_normed, *self._mix_flydsl_weights).to(
                 self.params_dtype
             )
-        elif fused_hc_mix_supported(
+        elif not batch_invariant and fused_hc_mix_supported(
             hyper_input_normed,
             self.input_mix_weight_down.weight,
             self.input_mix_weight_up.weight,
@@ -590,6 +593,7 @@ class GatedResidual(nn.Module):
             ).to(self.params_dtype)
         elif (
             self._jit_mix_prefill_ok
+            and not batch_invariant
             and hyper_input_normed.is_cuda
             and hyper_input_normed.ndim == 2
             and hyper_input_normed.is_contiguous()
@@ -599,7 +603,6 @@ class GatedResidual(nn.Module):
             and self.input_mix_weight_up.weight.dtype == hyper_input_normed.dtype
             and self.input_mix_weight_up.weight.is_contiguous()
             and not torch.compiler.is_compiling()
-            and not _is_deterministic_inference()
         ):
             from sglang.kernels.ops.elementwise.hc_mix import hc_mix_up_gate
 
@@ -635,6 +638,7 @@ class GatedResidual(nn.Module):
             ).to(self.params_dtype)
         elif (
             self._jit_combine_logits_ok
+            and not batch_invariant
             and hyper_input_normed.is_cuda
             and hyper_input_normed.ndim == 2
             and hyper_input_normed.shape[0] > 256
@@ -642,7 +646,6 @@ class GatedResidual(nn.Module):
             and self.input_mix_weight_down.weight.dtype == hyper_input_normed.dtype
             and self.block_inject_weight.weight.dtype == hyper_input_normed.dtype
             and not torch.compiler.is_compiling()
-            and not _is_deterministic_inference()
         ):
             # Fallback when up-projection cannot use hc_mix_up_gate.
             mixed_input, gate_state = self._mix_and_gate_compute(
@@ -723,7 +726,8 @@ class GatedResidual(nn.Module):
         and None otherwise or when ``next_norm`` is None.
         Pass ``next_norm`` only when no PLE or other update touches the residual first.
         """
-        self._has_run_forward = True
+        if not self._has_run_forward:
+            self._has_run_forward = True
         hyper_input, _, gate_state = residuals
         # Fused mix: gate_state is [M, HC] inject logits; SM100 decode: [M, 8, 4]
         # gate partials; CUDA prefill: [M, HC] inject logits (disabled on ROCm).
@@ -778,7 +782,8 @@ class GatedResidual(nn.Module):
         block_output: torch.Tensor,
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
     ) -> torch.Tensor:
-        self._has_run_forward = True
+        if not self._has_run_forward:
+            self._has_run_forward = True
         hyper_input, hyper_input_normed, gate_state = residuals
         if self._fused_hc_ok and gate_state is not None:
             from sglang.kernels.ops.gemm.hc_fused_flydsl import hc_apply_inject
