@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, List, Optional, Sequence
+from typing import Any, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -83,6 +83,97 @@ def token_shard_bounds(
     return bounds
 
 
+# Separate row splits for the indexer and the 96-head MLA phases,
+# which run between sync points (index-K gather -> indexer -> KV gather /
+# query all-to-all -> MLA -> output all-to-all): a mixed batch otherwise waits
+# for the rank with the most indexer keys and then for the one with the most
+# MLA rows. Indexer cost ~ keys scored per row (+ a small per-row term);
+# 96-head MLA cost ~ _MLA_ROW_KEYS + kept keys per row.
+_IDX_ROW_KEYS = 1024
+# Top-k row move (8 KB a row) in indexer key units: ~8 KB / 600 GB/s vs ~6e-12 s
+# per indexer key.
+_TOPK_MOVE_ROW_KEYS = 2200
+# Take the split only when it is predicted to beat the shared split by this much.
+_SPLIT_MIN_GAIN = 0.01
+
+
+def _row_kv(seq_lens: Sequence[int], extend_lens: Sequence[int]) -> torch.Tensor:
+    seq = torch.as_tensor(list(seq_lens), dtype=torch.int64)
+    ext = torch.as_tensor(list(extend_lens), dtype=torch.int64)
+    total = int(ext.sum())
+    row_req_start = torch.repeat_interleave(torch.cumsum(ext, 0) - ext, ext)
+    row_pos = torch.arange(total, dtype=torch.int64) - row_req_start
+    return torch.repeat_interleave(seq - ext, ext) + row_pos + 1
+
+
+def _balanced_bounds(weight: torch.Tensor, tp: int) -> List[int]:
+    total = weight.shape[0]
+    assert total >= tp, (total, tp)
+    cum = torch.cumsum(weight, 0)
+    targets = cum[-1] * torch.arange(1, tp, dtype=torch.int64) // tp
+    cuts = torch.searchsorted(cum, targets, right=True).tolist()
+    bounds = [0]
+    for r, cut in enumerate(cuts, start=1):
+        bounds.append(min(max(cut, bounds[-1] + 1), total - (tp - r)))
+    bounds.append(total)
+    return bounds
+
+
+def indexer_row_weight(row_kv: torch.Tensor) -> torch.Tensor:
+    return row_kv + _IDX_ROW_KEYS
+
+
+def mla_row_weight(row_kv: torch.Tensor, topk: int) -> torch.Tensor:
+    return _MLA_ROW_KEYS + row_kv.clamp(max=topk)
+
+
+def phase_costs(
+    bounds: Sequence[int], weight: torch.Tensor
+) -> List[int]:
+    cum = torch.cat([torch.zeros(1, dtype=torch.int64), torch.cumsum(weight, 0)])
+    return [int(cum[b] - cum[a]) for a, b in zip(bounds[:-1], bounds[1:])]
+
+
+def split_plan_bounds(
+    seq_lens: Sequence[int],
+    extend_lens: Sequence[int],
+    tp: int,
+    topk: int,
+) -> Tuple[List[int], List[int], dict]:
+    """(indexer bounds, MLA bounds, info). The indexer split balances key
+    counts, the MLA split the 96-head row cost; both fall back to the shared
+    (combined-weight) split when the predicted gain of splitting, net of the
+    top-k row move, is under _SPLIT_MIN_GAIN. Host-only; identical on every
+    rank."""
+    row_kv = _row_kv(seq_lens, extend_lens)
+    w_idx = indexer_row_weight(row_kv)
+    w_mla = mla_row_weight(row_kv, topk)
+    shared = token_shard_bounds(seq_lens, extend_lens, tp, topk)
+    b_idx = _balanced_bounds(w_idx, tp)
+    b_mla = _balanced_bounds(w_mla, tp)
+
+    def predicted(bi, bm):
+        moved = 0
+        if bi != bm:
+            for r in range(tp):
+                lo = max(bi[r], bm[r])
+                hi = min(bi[r + 1], bm[r + 1])
+                moved = max(moved, (bi[r + 1] - bi[r]) - max(0, hi - lo))
+        return (
+            max(phase_costs(bi, w_idx))
+            + _MLA_KEY_WEIGHT * max(phase_costs(bm, w_mla))
+            + _TOPK_MOVE_ROW_KEYS * moved
+        )
+
+    t_shared = predicted(shared, shared)
+    t_split = predicted(b_idx, b_mla)
+    use_split = t_split < (1.0 - _SPLIT_MIN_GAIN) * t_shared
+    info = {"predicted_shared": t_shared, "predicted_split": t_split, "split": use_split}
+    if use_split:
+        return b_idx, b_mla, info
+    return shared, shared, info
+
+
 @dataclass
 class TokenShardPlan:
     """One extend batch's token split over the attention-TP group."""
@@ -91,7 +182,12 @@ class TokenShardPlan:
     tp: int
     rank: int
     num_rows: int
+    # MLA (attention) row split; the indexer split is ``idx_bounds`` when it
+    # differs (stage 2), else the same.
     bounds: List[int]
+    idx_bounds: Optional[List[int]] = None
+    # Symmetric-memory exchanges / gathers for this batch.
+    stage2: bool = False
     # The full top-k tensor the indexer returned and this rank's rows of it,
     # computed but never all-gathered. Layers that reuse a top-k reuse both.
     pending_topk: Optional[torch.Tensor] = field(default=None, repr=False)
@@ -114,10 +210,36 @@ class TokenShardPlan:
     def rows_per_rank(self) -> List[int]:
         return [hi - lo for lo, hi in zip(self.bounds[:-1], self.bounds[1:])]
 
+    @property
+    def split(self) -> bool:
+        return self.idx_bounds is not None and self.idx_bounds != self.bounds
+
+    @property
+    def indexer_bounds(self) -> List[int]:
+        return self.idx_bounds if self.idx_bounds is not None else self.bounds
+
+    @property
+    def idx_row_lo(self) -> int:
+        return self.indexer_bounds[self.rank]
+
+    @property
+    def idx_row_hi(self) -> int:
+        return self.indexer_bounds[self.rank + 1]
+
+    @property
+    def idx_local_rows(self) -> int:
+        return self.idx_row_hi - self.idx_row_lo
+
+    @property
+    def idx_rows_per_rank(self) -> List[int]:
+        b = self.indexer_bounds
+        return [hi - lo for lo, hi in zip(b[:-1], b[1:])]
+
     def stash(
         self, topk_full: torch.Tensor, local: torch.Tensor, layer_id: int = -1
     ) -> None:
-        assert local.shape[0] == self.local_rows, (local.shape, self.local_rows)
+        """``local``: this rank's indexer-split rows of the top-k."""
+        assert local.shape[0] == self.idx_local_rows, (local.shape, self.idx_local_rows)
         self.pending_topk = topk_full
         self.pending_local = local
         self.pending_layer = layer_id
@@ -147,7 +269,7 @@ class TokenShardPlan:
     def restore_full_topk(self, topk_full: torch.Tensor, local: torch.Tensor) -> None:
         """Fallback: the all-gather the indexer skipped (rank order == row order)."""
         self.group.all_gatherv(
-            local, sizes=self.rows_per_rank, output=topk_full[: self.num_rows]
+            local, sizes=self.idx_rows_per_rank, output=topk_full[: self.num_rows]
         )
         self.pending_topk = None
         self.pending_local = None
@@ -172,7 +294,7 @@ def note_layer(layer_id: int, plan: TokenShardPlan, heads: int, capacity: int) -
         _logged_layers.add(layer_id)
         logger.info(
             "%s: layer=%d tp_rank=%d/%d rows=[%d,%d) T=%d heads=%d plan_capacity=%d "
-            "rows_per_rank=%s (no top-k all-gather)",
+            "rows_per_rank=%s (no top-k all-gather)%s",
             ACTIVE_TAG,
             layer_id,
             plan.rank,
@@ -183,6 +305,12 @@ def note_layer(layer_id: int, plan: TokenShardPlan, heads: int, capacity: int) -
             heads,
             capacity,
             plan.rows_per_rank,
+            (
+                f" stage2=1 split={int(plan.split)} idx_rows_per_rank="
+                f"{plan.idx_rows_per_rank}"
+                if plan.stage2
+                else ""
+            ),
         )
 
 
@@ -266,7 +394,15 @@ def build_token_shard_plan(
     ):
         note_inactive("extend lengths do not cover the query rows")
         return None
-    bounds = token_shard_bounds(seq_lens_cpu, extend_lens_cpu, tp, topk)
+    stage2 = stage2_enabled()
+    idx_bounds = None
+    if stage2 and envs.SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_SPLIT.get():
+        idx_bounds, bounds, split_info = split_plan_bounds(
+            seq_lens_cpu, extend_lens_cpu, tp, topk
+        )
+        _note_split(split_info)
+    else:
+        bounds = token_shard_bounds(seq_lens_cpu, extend_lens_cpu, tp, topk)
     rows = [hi - lo for lo, hi in zip(bounds[:-1], bounds[1:])]
     if max(rows) > MAX_ROWS_PER_RANK:
         note_inactive(f"a rank would take {max(rows)} > {MAX_ROWS_PER_RANK} rows")
@@ -277,6 +413,8 @@ def build_token_shard_plan(
         rank=group.rank_in_group,
         num_rows=num_rows,
         bounds=bounds,
+        idx_bounds=idx_bounds,
+        stage2=stage2,
     )
     note_batch(plan)
     return plan
@@ -312,13 +450,89 @@ def _bytes2d(t: torch.Tensor) -> torch.Tensor:
     return t.view(t.shape[0], -1).view(torch.uint8)
 
 
-def heads_to_tokens(plan: TokenShardPlan, q: torch.Tensor) -> torch.Tensor:
+_stage2_state = {"checked": False, "ok": False}
+_split_stats = {"batches": 0, "split": 0}
+
+
+def stage2_enabled() -> bool:
+    """SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2 on a CUDA SM100 attention-TP group of 2-8
+    ranks (power of two) whose symmetric memory the Triton exchanges can
+    use; decided once per process from rank-uniform facts."""
+    if not envs.SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2.get():
+        return False
+    if _stage2_state["checked"]:
+        return _stage2_state["ok"]
+    _stage2_state["checked"] = True
+    from sglang.srt.layers.attention.dsa import dsa_token_shard_symm as symm
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    group = parallel.attn_tp_group
+    tp = group.world_size
+    reason = None
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        reason = "needs SM100"
+    elif tp not in (2, 4, 8):
+        reason = f"attention TP {tp} not in (2, 4, 8)"
+    elif (
+        getattr(parallel, "attn_dcp_size", None) != tp
+        or getattr(parallel, "attn_dcp_rank", None) != group.rank_in_group
+    ):
+        # the gathers address DCP shards by attention-TP rank
+        reason = "DCP ranks are not the attention-TP ranks"
+    else:
+        # find_spec binds no local name (a function-level `import torch.x` would
+        # make `torch` local to this function and break the checks above)
+        import importlib.util
+
+        if importlib.util.find_spec("torch.distributed._symmetric_memory") is None:
+            reason = "no torch symmetric memory"
+    # every rank takes stage 2 or none does
+    flag = torch.tensor([0 if reason is not None else 1], dtype=torch.int32)
+    torch.distributed.all_reduce(
+        flag, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+    )
+    if reason is None and int(flag.item()) == 0:
+        reason = "another attention-TP rank cannot run it"
+    if reason is not None:
+        symm.note_inactive(reason)
+        return False
+    _stage2_state["ok"] = True
+    logger.info(
+        "%s: enabled (tp=%d, split=%d, gather=%d, a2a=%d)",
+        symm.ACTIVE_TAG,
+        tp,
+        int(envs.SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_SPLIT.get()),
+        int(envs.SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_GATHER.get()),
+        int(envs.SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_A2A.get()),
+    )
+    return True
+
+
+def _note_split(info: dict) -> None:
+    _split_stats["batches"] += 1
+    _split_stats["split"] += int(info["split"])
+    if _split_stats["batches"] % _SUMMARY_EVERY == 0:
+        logger.info(
+            "DSA token-shard stage2 split stats: batches=%d split=%d",
+            _split_stats["batches"],
+            _split_stats["split"],
+        )
+
+
+def heads_to_tokens(plan: TokenShardPlan, q: torch.Tensor, layer_id=None) -> torch.Tensor:
     """[T, h, D] (this rank's heads, every row) -> [local rows, tp*h, D]
     (every head, this rank's rows). Head s*h + j is rank s's head j, i.e. the
     global head order of a ColumnParallelLinear."""
     num_rows, h, d = q.shape
     assert num_rows == plan.num_rows, (num_rows, plan.num_rows)
     q = q.contiguous()
+    if plan.stage2 and envs.SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_A2A.get():
+        from sglang.srt.layers.attention.dsa import dsa_token_shard_symm as symm
+
+        out = symm.heads_to_tokens(plan.group, plan.bounds, q, layer_id)
+        if out is not None:
+            return out
     rows = plan.local_rows
     recv = torch.empty((plan.tp * rows, h, d), dtype=q.dtype, device=q.device)
     _all_to_all_rows(
@@ -327,11 +541,17 @@ def heads_to_tokens(plan: TokenShardPlan, q: torch.Tensor) -> torch.Tensor:
     return recv.view(plan.tp, rows, h, d).transpose(0, 1).reshape(rows, plan.tp * h, d)
 
 
-def tokens_to_heads(plan: TokenShardPlan, out: torch.Tensor) -> torch.Tensor:
+def tokens_to_heads(plan: TokenShardPlan, out: torch.Tensor, layer_id=None) -> torch.Tensor:
     """Inverse of ``heads_to_tokens`` for the attention output:
     [local rows, tp*h, Dv] -> [T, h, Dv]."""
     rows, heads, dv = out.shape
     assert rows == plan.local_rows and heads % plan.tp == 0, (out.shape, plan)
+    if plan.stage2 and envs.SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_A2A.get():
+        from sglang.srt.layers.attention.dsa import dsa_token_shard_symm as symm
+
+        res = symm.tokens_to_heads(plan.group, plan.bounds, out.contiguous(), layer_id)
+        if res is not None:
+            return res
     h = heads // plan.tp
     send = out.view(rows, plan.tp, h, dv).transpose(0, 1).contiguous()
     recv = torch.empty((plan.num_rows, h, dv), dtype=out.dtype, device=out.device)
@@ -343,3 +563,30 @@ def tokens_to_heads(plan: TokenShardPlan, out: torch.Tensor) -> torch.Tensor:
         plan.rows_per_rank,
     )
     return recv
+
+
+def move_topk_to_mla_rows(
+    plan: TokenShardPlan, local_topk: torch.Tensor, q_row_bytes: int, layer_id=None
+) -> torch.Tensor:
+    """This rank's indexer-split top-k rows -> its MLA-split rows (stage 2 with
+    differing splits); the symmetric move, else an all-gather and a slice."""
+    if not plan.split:
+        return local_topk
+    from sglang.srt.layers.attention.dsa import dsa_token_shard_symm as symm
+
+    local_topk = local_topk.contiguous()
+    if envs.SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_A2A.get():
+        q_region = max(plan.rows_per_rank) * plan.tp * q_row_bytes
+        moved = symm.move_topk(
+            plan.group,
+            plan.indexer_bounds,
+            plan.bounds,
+            local_topk,
+            q_region,
+            layer_id,
+        )
+        if moved is not None:
+            return moved
+    full = local_topk.new_empty((plan.num_rows, local_topk.shape[1]))
+    plan.group.all_gatherv(local_topk, sizes=plan.idx_rows_per_rank, output=full)
+    return full[plan.row_lo : plan.row_hi]

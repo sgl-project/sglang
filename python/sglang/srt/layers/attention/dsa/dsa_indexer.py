@@ -1973,9 +1973,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 # them local; attention runs every head over exactly these rows.
                 tp_split = _IndexerTpSplit(
                     token_shard.group,
-                    token_shard.row_lo,
-                    token_shard.row_hi,
-                    token_shard.rows_per_rank,
+                    token_shard.idx_row_lo,
+                    token_shard.idx_row_hi,
+                    token_shard.idx_rows_per_rank,
                 )
             else:
                 tp_split = self._indexer_tp_split(
@@ -2349,6 +2349,29 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         rows = k_fp8.shape[0]
         k_bytes = k_fp8.view(torch.uint8).view(rows, -1)
         s_bytes = k_scale.view(torch.uint8).view(rows, -1)
+        plan = getattr(getattr(metadata, "attn_metadata", None), "token_shard_plan", None)
+        if (
+            plan is not None
+            and plan.stage2
+            and envs.SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_GATHER.get()
+            and s_bytes.shape[1] == 4
+            and s_bytes.is_contiguous()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # Multicast the key rows, peer-store the scale words
+            from sglang.srt.layers.attention.dsa import dsa_token_shard_symm
+
+            res = dsa_token_shard_symm.gather_rows(
+                plan.group,
+                k_bytes,
+                None,
+                seq_lens_cpu.tolist(),
+                side=s_bytes.view(torch.int32).view(-1),
+                kind="indexk_gather",
+                layer_id=layer_id,
+            )
+            if res is not None:
+                return res[0], res[1].view(torch.uint8).view(-1, 4)
         gathered = dcp_gather_request_rows(
             torch.cat([k_bytes, s_bytes], dim=-1), seq_lens_cpu
         )

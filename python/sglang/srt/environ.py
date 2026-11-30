@@ -2379,6 +2379,16 @@ class Envs:
     # split can use on the first token-sharded pass (warmup), instead of
     # one ~1 min compile on the first use of each capacity mid-serving.
     SGLANG_OPT_DSA_TOKEN_SHARD_PREPLAN = EnvBool(True)
+    # Token-shard stage 2 (needs the flag above): symmetric-memory
+    # multicast KV / index-K gathers and peer-store query / output / top-k
+    # all-to-alls instead of NCCL (bit-identical byte moves), and separate
+    # indexer (key-weighted) and MLA (96-head-cost) row splits. The sub-gates
+    # default on and only matter with STAGE2=1.
+    SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2 = EnvBool(False)
+    SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_SPLIT = EnvBool(True)
+    SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_GATHER = EnvBool(True)
+    SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_A2A = EnvBool(True)
+    SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_BLOCKS = EnvInt(64)
     # Every N-th prefill lite top-k call (SGLANG_OPT_USE_PREFILL_LITE_TOPK)
     # also scores a block of its rows on the dense path and logs the index-set recall; 0 = off.
     SGLANG_DSA_LITE_TOPK_AUDIT_EVERY = EnvInt(0)

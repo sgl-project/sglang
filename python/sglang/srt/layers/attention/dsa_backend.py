@@ -101,6 +101,7 @@ from sglang.srt.layers.attention.dsa.dsa_token_shard_cuda import (
     TokenShardPlan,
     build_token_shard_plan,
     heads_to_tokens,
+    move_topk_to_mla_rows,
     note_inactive,
     note_layer,
     note_layer_fallback,
@@ -1510,6 +1511,33 @@ class DeepseekSparseAttnBackend(
                 self, kv_cache, forward_batch, metadata
             )
         rows = kv_cache.view(torch.uint8).view(-1, self.kv_cache_dim)
+        ts_plan = metadata.token_shard_plan
+        if (
+            ts_plan is not None
+            and ts_plan.stage2
+            and envs.SGLANG_OPT_DSA_TOKEN_SHARD_STAGE2_GATHER.get()
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and metadata.dcp_local_kv_rows is not None
+            and metadata.indexer_seq_lens_cpu is not None
+            and torch.equal(
+                metadata.indexer_seq_lens_cpu.to(torch.int64),
+                forward_batch.seq_lens_cpu.to(torch.int64),
+            )
+        ):
+            # Multicast gather straight into the ragged layout
+            from sglang.srt.layers.attention.dsa import dsa_token_shard_symm
+
+            res = dsa_token_shard_symm.gather_rows(
+                ts_plan.group,
+                rows,
+                metadata.dcp_local_kv_rows,
+                forward_batch.seq_lens_cpu.tolist(),
+                pad_to=self.physical_page_size,
+                kind="kv_gather",
+                layer_id=getattr(self, "_ts_layer_id", None),
+            )
+            if res is not None:
+                return res[0].view(kv_cache.dtype)
         gathered = dcp_gather_request_rows(
             rows[metadata.dcp_local_kv_rows], forward_batch.seq_lens_cpu
         )
@@ -4850,6 +4878,7 @@ class DeepseekSparseAttnBackend(
 
         k_cache = self.kv_layers.read(layer.layer_id).key()
         if sharded_dcp and not dcp_partial:
+            self._ts_layer_id = layer.layer_id
             k_cache = self.dcp_gather_kv_cache(k_cache, forward_batch, metadata)
         kv_cache = k_cache.view(
             -1, self.physical_page_size, self.kv_cache_dim
@@ -5080,16 +5109,24 @@ class DeepseekSparseAttnBackend(
             reason = f"query has {q_all.shape[1]} heads, layer {layer.tp_q_head_num}"
         elif k_scale != 1.0:
             reason = "checkpoint KV scale"
-        elif local_topk.shape[0] != ts_plan.local_rows:
+        elif local_topk.shape[0] != ts_plan.idx_local_rows:
             reason = "local top-k rows differ from the plan"
         if reason is not None:
             note_layer_fallback(layer.layer_id, reason)
             return None
+        # Indexer-split rows -> MLA-split rows (no-op unless the
+        # splits differ)
+        local_topk = move_topk_to_mla_rows(
+            ts_plan,
+            local_topk,
+            q_all.shape[1] * q_all.shape[2] * q_all.element_size(),
+            layer.layer_id,
+        )
         lo, hi = ts_plan.row_lo, ts_plan.row_hi
         # Fused top-k rows already address the gathered ragged KV.
         page_table, _ = self._pad_trtllm_sparse_page_table(local_topk)
         lengths = torch.clamp(seq_lens[lo:hi], max=page_table.shape[1])
-        q_tok = heads_to_tokens(ts_plan, q_all)
+        q_tok = heads_to_tokens(ts_plan, q_all, layer.layer_id)
         if not getattr(self, "_ts_preplanned", False):
             # First token-sharded pass (warmup): compile every packed capacity
             # now rather than stalling ~1 min on each one's first use later.
@@ -5124,7 +5161,7 @@ class DeepseekSparseAttnBackend(
             q_tok.shape[1],
             _plan_capacity(q_tok.shape[0], _TOKEN_SHARD_MIN_PACKED_CAPACITY),
         )
-        return tokens_to_heads(ts_plan, out_tok)
+        return tokens_to_heads(ts_plan, out_tok, layer.layer_id)
 
     def _forward_prims_ts(
         self,
