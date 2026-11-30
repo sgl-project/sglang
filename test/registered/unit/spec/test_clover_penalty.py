@@ -22,10 +22,11 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def make_step_penalties(reqs, device="cpu", vocab_size=8, pool=None):
+def make_step_penalties(reqs, device="cpu", vocab_size=8, pool=None, *, reset=True):
     pool = pool or PenaltyStatusPool(vocab_size=vocab_size, device=device)
     pool.alloc(reqs)
-    pool.reset_history(reqs)
+    if reset:
+        pool.reset_history(reqs)
     indices_host = np.array(
         [-1 if r.penalty_index is None else r.penalty_index for r in reqs],
         dtype=np.int64,
@@ -37,9 +38,7 @@ def make_step_penalties(reqs, device="cpu", vocab_size=8, pool=None):
 def apply_clover_penalties(logits, reqs, visible_tokens, *, state=None, **kwargs):
     state = state or CloverPenaltyState()
     _, step_penalties = make_step_penalties(reqs, logits.device, logits.shape[-1])
-    penalties = (
-        step_penalties.logit_penalties() if step_penalties is not None else None
-    )
+    penalties = step_penalties.logit_penalties() if step_penalties is not None else None
     _apply_clover_penalties(
         logits, reqs, visible_tokens, state=state, penalties=penalties, **kwargs
     )
@@ -67,6 +66,8 @@ class TestCloverPenalties(CustomTestCase):
     def test_default_bias_resolution_partial_override_and_explicit_disable(self):
         class Tokenizer:
             unk_token_id = None
+            eos_token_id = None
+            additional_stop_token_ids = None
 
             def encode(self, text, add_special_tokens=False):
                 return [6]
@@ -120,9 +121,7 @@ class TestCloverPenalties(CustomTestCase):
         accepted = torch.tensor([[3, 4, 5], [2, 6, 7]], dtype=torch.int64)
         mask = torch.tensor([[True, False, False], [True, True, False]])
         step.commit(accepted, accept_mask=mask)
-        _, next_step = make_step_penalties([a, b], pool=pool)
-        # Re-query without reset_history to verify masked commit counts.
-        pool.pending_init.clear()
+        _, next_step = make_step_penalties([a, b], pool=pool, reset=False)
         additive, scaling = next_step.logit_penalties()
         expected_a_add = torch.tensor([0.0, -0.5, 0.0, -0.5, 0.0, 0.0, 0.0, 0.0])
         expected_b_add = torch.tensor([0.0, 0.0, -0.75, 0.0, 0.0, 0.0, -0.25, 0.0])

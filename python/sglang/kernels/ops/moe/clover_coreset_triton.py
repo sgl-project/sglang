@@ -206,7 +206,6 @@ def _apply_clover_block_coreset_triton(
     top_p: float,
     block_size: int,
 ) -> torch.Tensor:
-    """Apply the fixed Clover block coreset without PyTorch sort/scatter ops."""
     if not supports_clover_block_coreset_triton(
         router_logits, top_k=top_k, block_size=block_size
     ):
@@ -297,7 +296,7 @@ def _apply_clover_block_coreset_triton(
 def clover_block_coreset_triton(
     logits: torch.Tensor, block_size: int, top_k: int, top_p: float
 ) -> torch.Tensor:
-    """Select experts for full Clover preview blocks; every row is eligible."""
+    """Select experts for full Clover preview blocks where every row is eligible."""
     return _apply_clover_block_coreset_triton(
         logits,
         generation_block_ids=torch.zeros(

@@ -8,7 +8,6 @@ from sglang.kernels.ops.attention.clover_gdn_triton import (
     clover_local_memory_triton,
     supports_clover_local_memory_triton,
 )
-from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
 from sglang.kernels.ops.elementwise.elementwise import (
     fused_sigmoid_mul,
 )
@@ -225,12 +224,10 @@ class CloverRadixLinearAttention(RadixLinearAttention):
                 "Clover currently has no compatible local-memory "
                 "kernel for this device, dtype, or checkpoint shape."
             )
-        g, _ = fused_gdn_gating(self.A_log, a, b, self.dt_bias)
         return clover_local_memory_triton(
             query,
             key,
             value,
-            g,
             clean_ssm_states=ssm_states,
             cache_indices=cache_indices,
             active_valid_mask=valid_mask,

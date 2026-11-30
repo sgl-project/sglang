@@ -110,8 +110,11 @@ def _stop_tokens(req, vocab_size):
     tokenizer = req.tokenizer
     stops = set(req.sampling_params.stop_token_ids or ())
     stops.update(req.eos_token_ids or ())
-    stops.update(getattr(tokenizer, "additional_stop_token_ids", None) or ())
-    stops.add(getattr(tokenizer, "eos_token_id", None))
+    if tokenizer is not None:
+        if tokenizer.additional_stop_token_ids is not None:
+            stops.update(tokenizer.additional_stop_token_ids)
+        if tokenizer.eos_token_id is not None:
+            stops.add(tokenizer.eos_token_id)
     return sorted(t for t in stops if t is not None and 0 <= t < vocab_size)
 
 

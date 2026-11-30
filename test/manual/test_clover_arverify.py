@@ -83,14 +83,17 @@ def check_server(base_url):
         "The following is a test of remembering context. " * 80
         + "\nWhat is 2 + 2? Answer:"
     )
-    generate("prefix_cold", long_prompt, dict(greedy, max_new_tokens=48))
+    prefix_sp = dict(greedy, max_new_tokens=48)
+    generate("prefix_cold", long_prompt, prefix_sp)
+    # Level-2 hybrid checkpoints publish the prompt branch on the second pass.
+    generate("prefix_branch", long_prompt, prefix_sp, flush=False)
     hits = []
     for _ in range(2):
         response = requests.post(
             base_url + "/generate",
             json={
                 "text": long_prompt,
-                "sampling_params": dict(greedy, max_new_tokens=48),
+                "sampling_params": prefix_sp,
             },
             timeout=180,
         )

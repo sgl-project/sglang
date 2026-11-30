@@ -13,7 +13,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
 )
 from sglang.srt.layers.attention.linear.clover_backend import CloverGDNAttnBackend
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import DecodeCudaGraphRunner
 from sglang.srt.speculative.clover_info import CloverPreviewInput
 
@@ -139,5 +139,5 @@ class CloverDraftCudaGraphRunner(DecodeCudaGraphRunner):
         self.is_dllm = True
         return super().capture()
 
-    def get_spec_info(self, num_tokens):
+    def get_spec_info(self, num_tokens, ragged_verify_layout=None):
         return CloverPreviewInput(self.captured_req_width)

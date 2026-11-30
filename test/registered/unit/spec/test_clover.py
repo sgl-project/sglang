@@ -7,8 +7,9 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.model_overrides.clover_moe import _clover_overrides
-from sglang.srt.arg_groups.overrides import declare_resolution, resolving_view
+from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.configs.clover_moe import CloverMoeConfig
 from sglang.srt.sampling.sampling_params import SamplingParams

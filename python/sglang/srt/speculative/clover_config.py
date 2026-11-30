@@ -5,8 +5,8 @@ import json
 import logging
 import math
 
-from sglang.srt.arg_groups.model_override_base import model_config_of
-from sglang.srt.arg_groups.overrides import declare_resolution, resolving_view
+from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
+from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.speculative.clover_penalty import validate_clover_penalties
 
 logger = logging.getLogger(__name__)
@@ -61,8 +61,10 @@ def configure_clover(server_args):
         raise ValueError("CLOVER accept ratio must be finite and in [0, 1]")
     if not math.isfinite(delta) or delta < 0:
         raise ValueError("CLOVER accept delta must be finite and non-negative")
-    for name in ("speculative_num_steps", "speculative_eagle_topk"):
-        value = getattr(cfg, name)
+    for name, value in (
+        ("speculative_num_steps", cfg.speculative_num_steps),
+        ("speculative_eagle_topk", cfg.speculative_eagle_topk),
+    ):
         if value is not None and int(value) != 1:
             logger.warning(
                 "CLOVER only supports %s == 1, overriding %s to 1.", name, value
@@ -97,21 +99,29 @@ def configure_clover(server_args):
 def validate_clover_request(req, *, generation_config=None):
     sp = req.sampling_params
     unsupported = []
-    for name, default in (("min_p", 0.0), ("min_new_tokens", 0)):
-        if getattr(sp, name) != default:
-            unsupported.append(name)
-    for name in ("json_schema", "regex", "ebnf", "structural_tag", "logit_bias"):
-        if getattr(sp, name):
-            unsupported.append(name)
-    for name in (
-        "return_logprob",
-        "return_sampling_mask",
-        "custom_logit_processor",
-        "input_embeds",
-        "positional_embed_overrides",
-        "return_hidden_states",
+    for name, value, default in (
+        ("min_p", sp.min_p, 0.0),
+        ("min_new_tokens", sp.min_new_tokens, 0),
     ):
-        value = getattr(req, name)
+        if value != default:
+            unsupported.append(name)
+    for name, value in (
+        ("json_schema", sp.json_schema),
+        ("regex", sp.regex),
+        ("ebnf", sp.ebnf),
+        ("structural_tag", sp.structural_tag),
+        ("logit_bias", sp.logit_bias),
+    ):
+        if value:
+            unsupported.append(name)
+    for name, value in (
+        ("return_logprob", req.return_logprob),
+        ("return_sampling_mask", req.return_sampling_mask),
+        ("custom_logit_processor", req.custom_logit_processor),
+        ("input_embeds", req.input_embeds),
+        ("positional_embed_overrides", req.positional_embed_overrides),
+        ("return_hidden_states", req.return_hidden_states),
+    ):
         if value is not None and value is not False:
             unsupported.append(name)
     if unsupported:

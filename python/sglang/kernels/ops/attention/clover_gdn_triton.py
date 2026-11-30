@@ -250,7 +250,7 @@ def clover_local_memory_triton(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    g: torch.Tensor,
+    g: torch.Tensor | None = None,
     *,
     clean_ssm_states: torch.Tensor,
     cache_indices: torch.Tensor,

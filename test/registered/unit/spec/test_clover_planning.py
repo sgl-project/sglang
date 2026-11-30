@@ -12,7 +12,7 @@ from sglang.srt.layers.attention.flashinfer_backend import (
     fast_prefill_plan,
 )
 from sglang.srt.layers.attention.linear.clover_backend import CloverGDNAttnBackend
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.clover_draft import CloverPreviewFlashInferBackend
 from sglang.srt.speculative.clover_info import CloverPreviewInput
 from sglang.srt.speculative.spec_info import SpecInputType
@@ -398,6 +398,29 @@ def test_flashinfer_context_and_preview_have_distinct_attention_masks(
     assert model_layer.attn.attn_type == AttentionType.DECODER
     assert model_layer.attn_preview.attn_type == AttentionType.ENCODER_ONLY
     assert wrapper.forward.call_args.kwargs["causal"] is causal
+
+
+def test_clover_worker_memory_pool_and_draft_graph_spec_info():
+    from sglang.srt.speculative.clover_draft import CloverDraftCudaGraphRunner
+    from sglang.srt.speculative.clover_worker import CloverWorker
+
+    req_pool, kv_alloc, sampling_pool = object(), object(), object()
+    worker = object.__new__(CloverWorker)
+    worker.block_size = 16
+    worker.device = "cpu"
+    worker._target_worker = SimpleNamespace(
+        get_memory_pool=lambda: (req_pool, kv_alloc, sampling_pool)
+    )
+    worker.alloc_memory_pool()
+    assert worker.req_to_token_pool is req_pool
+    assert worker.token_to_kv_pool_allocator is kv_alloc
+    assert worker.offsets.tolist() == list(range(16))
+
+    runner = object.__new__(CloverDraftCudaGraphRunner)
+    runner.captured_req_width = 16
+    spec_info = runner.get_spec_info(32, ragged_verify_layout=True)
+    assert isinstance(spec_info, CloverPreviewInput)
+    assert spec_info.num_tokens_per_req == 16
 
 
 if __name__ == "__main__":
