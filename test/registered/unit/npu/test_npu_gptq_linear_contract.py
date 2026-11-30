@@ -67,3 +67,7 @@ def test_gptq_linear_loads_offsets_per_group_and_output_column(
     else:
         pack.assert_not_called()
         torch.testing.assert_close(layer.qweight, (weights - midpoint).to(torch.int8))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
