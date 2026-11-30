@@ -50,13 +50,19 @@ async def main(args):
                         if payload == b"[DONE]":
                             continue
                         result = json.loads(payload)
-                        if first is None:
+                        if (
+                            first is None
+                            and result.get("meta_info", {}).get("completion_tokens", 0)
+                            > 0
+                        ):
                             first = time.perf_counter() - start
                 else:
                     result = await response.json()
             elapsed = time.perf_counter() - start
             if result is None or "error" in result:
                 raise RuntimeError(result)
+            if stream and first is None:
+                raise RuntimeError("Generation stream ended before producing a token.")
             return {"ttft_s": first, "elapsed_s": elapsed, "response": result}
 
         # Warm both cold-prefill and cached-prefix/concurrent shapes. Clear both
