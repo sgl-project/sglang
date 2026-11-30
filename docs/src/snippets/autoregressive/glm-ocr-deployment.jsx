@@ -83,7 +83,9 @@ export const GLMOCRDeployment = () => {
 
     let cmd = 'python -m sglang.launch_server \\\n';
     cmd += `  --model ${modelName}`;
-    cmd += ` \\\n  --mm-feature-transport cuda_ipc`;
+    if (!isArcB) {
+      cmd += ` \\\n  --mm-feature-transport cuda_ipc`;
+    }
 
     if (isArcB) {
       cmd += ` \\\n  --device xpu`;
