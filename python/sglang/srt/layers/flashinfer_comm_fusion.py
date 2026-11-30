@@ -1,5 +1,10 @@
+import contextlib
 import inspect
 import logging
+import math
+import os
+import tempfile
+import threading
 from typing import Optional, Tuple
 
 import torch
@@ -242,6 +247,104 @@ if is_flashinfer_available():
 # are rejected. Either mnnvl or trtllm can be requested explicitly on
 # single-node systems, and mnnvl additionally on Blackwell multi-node.
 
+# Inclusive per-rank input payload limit (MiB) for Blackwell MNNVL 2-shot
+# all-reduce workspaces, keyed by (compute_capability_int, world_size, nnodes).
+# On 4xB300 (SM103 TP4), MNNVL 2-shot beats NCCL Ring LL across both decode
+# and 16k prefill (84 MiB covers 16,640 tokens at hidden_dim=2560 bf16 with
+# ~488 MiB per-rank symmetric workspace).
+_MNNVL_ALLREDUCE_MAX_SIZE_MB: dict[tuple[int, int, int], float] = {
+    (100, 4, 1): 84,
+    (100, 8, 1): 128,
+    (100, 8, 2): 128,
+    (103, 4, 1): 84,
+    (103, 8, 1): 128,
+    (103, 8, 2): 128,
+    (103, 16, 4): 8,
+}
+
+# FlashInfer MNNVL oneshot heuristic threshold (bytes) from
+# flashinfer.comm.allreduce.MNNVL_ONE_SHOT_THRESHOLD (2 MiB).
+_MNNVL_ONE_SHOT_THRESHOLD_BYTES = 2 * 1024 * 1024
+_MNNVL_NUM_LAMPORT_BUFFERS = 3
+
+# Linux AF_UNIX sun_path is capped at 107 NUL-terminated bytes. FlashInfer's
+# fd_exchange creates `<tempdir>/cuda_fd_xchg_<pid>_<rank>_XXXXXXXX/fd.sock`.
+_AF_UNIX_SAFE_PATH_LIMIT = 100
+_TEMPDIR_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _short_af_unix_tempdir(world_size: int):
+    """Temporarily point tempfile.tempdir to /tmp when TMPDIR is too deep for AF_UNIX.
+
+    FlashInfer MNNVL workspace creation exchanges CUDA memory file descriptors
+    over local AF_UNIX sockets in ``tempfile.TemporaryDirectory()``. When
+    ``TMPDIR`` is a long directory path (> ~60 chars), ``socket.bind()`` fails
+    with ``AF_UNIX path too long`` and permanently disables MNNVL allreduce.
+    """
+    probe_path = os.path.join(
+        tempfile.gettempdir(),
+        f"cuda_fd_xchg_{os.getpid()}_{world_size}_00000000",
+        "fd.sock",
+    )
+    if (
+        len(probe_path.encode("utf-8")) <= _AF_UNIX_SAFE_PATH_LIMIT
+        or not os.path.isdir("/tmp")
+        or not os.access("/tmp", os.W_OK)
+    ):
+        yield
+        return
+
+    with _TEMPDIR_LOCK:
+        saved_tempdir = tempfile.tempdir
+        tempfile.tempdir = "/tmp"
+        try:
+            yield
+        finally:
+            tempfile.tempdir = saved_tempdir
+
+
+def resolve_flashinfer_allreduce_max_token_num(
+    base_max_token_num: int,
+    hidden_dim: int,
+    dtype: Optional[torch.dtype],
+    *,
+    backend: Optional[str] = None,
+    world_size: Optional[int] = None,
+    nnodes: Optional[int] = None,
+    prefill_token_budget: Optional[int] = None,
+) -> int:
+    """Resolve workspace max_token_num for pre-initialization.
+
+    For Blackwell MNNVL workspaces, size up to the tuned per-rank byte cap
+    (bounded by ``prefill_token_budget`` when provided) so both decode and
+    prefill batches run through MNNVL 2-shot all-reduce instead of falling back
+    to NCCL above ``FUSE_ALLREDUCE_MAX_BATCH_SIZE``.
+    """
+    resolved_backend = (
+        backend if backend is not None else resolve_flashinfer_allreduce_fusion_backend()
+    )
+    if resolved_backend != "mnnvl" or hidden_dim <= 0:
+        return base_max_token_num
+
+    cap = get_platform().device_capability
+    if cap is None or cap[0] is None or cap[1] is None:
+        return base_max_token_num
+    cap_int = int(cap[0]) * 10 + int(cap[1])
+
+    parallel = get_parallel()
+    ws = world_size if world_size is not None else parallel.tp_size
+    nodes = nnodes if nnodes is not None else parallel.nnodes
+    max_size_mb = _MNNVL_ALLREDUCE_MAX_SIZE_MB.get((cap_int, ws, nodes))
+    if max_size_mb is None:
+        return base_max_token_num
+
+    elem_size = 4 if dtype == torch.float32 else 2
+    cap_tokens = int(max_size_mb * (1 << 20)) // (hidden_dim * elem_size)
+    if prefill_token_budget is not None and prefill_token_budget > 0:
+        cap_tokens = min(cap_tokens, prefill_token_budget)
+    return max(base_max_token_num, cap_tokens)
+
 
 def is_flashinfer_allreduce_unavailable() -> bool:
     return _flashinfer_allreduce_unavailable
@@ -264,6 +367,47 @@ def _make_flashinfer_workspace_allocation_prop(cuda_driver):
     prop.location.id = torch.cuda.current_device()
     prop.allocFlags.gpuDirectRDMACapable = 1
     return prop
+
+
+def _align_symm_device_alloc_sizes(
+    cuda_driver,
+    prop,
+    world_size: int,
+    buffer_sizes,
+    signal_pad_size: int = 2048,
+) -> list[int]:
+    err, alloc_granularity = cuda_driver.cuMemGetAllocationGranularity(
+        prop,
+        cuda_driver.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_RECOMMENDED,
+    )
+    if err != cuda_driver.CUresult.CUDA_SUCCESS:
+        raise RuntimeError(
+            "cuMemGetAllocationGranularity failed for FlashInfer "
+            f"workspace preflight: {err}"
+        )
+
+    allocation_sizes = []
+    for buffer_size in buffer_sizes:
+        allocation_size = ceil_align(buffer_size + signal_pad_size, alloc_granularity)
+
+        mc_prop = cuda_driver.CUmulticastObjectProp()
+        mc_prop.numDevices = world_size
+        mc_prop.size = allocation_size
+        mc_prop.handleTypes = prop.requestedHandleTypes
+
+        err, mc_granularity = cuda_driver.cuMulticastGetGranularity(
+            mc_prop,
+            cuda_driver.CUmulticastGranularity_flags.CU_MULTICAST_GRANULARITY_RECOMMENDED,
+        )
+        if err != cuda_driver.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(
+                "cuMulticastGetGranularity failed for FlashInfer "
+                f"workspace preflight: {err}"
+            )
+
+        allocation_size = ceil_align(allocation_size, mc_granularity)
+        allocation_sizes.append(allocation_size)
+    return allocation_sizes
 
 
 def _flashinfer_trtllm_workspace_allocation_sizes(
@@ -294,48 +438,63 @@ def _flashinfer_trtllm_workspace_allocation_sizes(
 
     # trtllm_create_ipc_workspace_for_all_reduce_fusion rounds each logical
     # buffer to 2 MiB before passing it to SymmDeviceMemory.
-    buffer_sizes = (
+    buffer_sizes = [
         ceil_align(size, 1 << 21)
         for size in (buffer_size, flag_size, lamport_buffer_size)
-    )
+    ]
     if not use_symm_device_memory:
         # Symmetric memory adds a signal pad and rounds each buffer up to its
         # allocation granularity; a 2 MiB margin per buffer covers both.
         return [size + (1 << 21) for size in buffer_sizes]
 
-    signal_pad_size = 2048
-    allocation_sizes = []
-    for buffer_size in buffer_sizes:
-        err, alloc_granularity = cuda_driver.cuMemGetAllocationGranularity(
-            prop,
-            cuda_driver.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_RECOMMENDED,
+    return _align_symm_device_alloc_sizes(
+        cuda_driver, prop, world_size, buffer_sizes, signal_pad_size=2048
+    )
+
+
+def _flashinfer_mnnvl_workspace_allocation_sizes(
+    cuda_driver,
+    prop,
+    world_size: int,
+    max_token_num: int,
+    hidden_dim: int,
+    dtype: torch.dtype,
+    use_symm_device_memory: bool = True,
+    use_oneshot: Optional[bool] = None,
+) -> list[int]:
+    """Mirror FlashInfer MNNVL workspace local allocation size.
+
+    MNNVL 2-shot allocates ``NUM_LAMPORT_BUFFERS`` (3) buffers each sized to
+    ``2 * ceil(max_token_num / world_size) * world_size * hidden_dim * elem_size``
+    (or the oneshot buffer size up to the 2 MiB threshold, or full oneshot when
+    ``use_oneshot=True``). Unlike TRTLLM, 2-shot memory does not scale with
+    ``world_size``.
+    """
+    elem_size = 4 if dtype == torch.float32 else 2
+    denom = max(world_size * elem_size * hidden_dim, 1)
+    if use_oneshot:
+        oneshot_tokens = max_token_num
+    else:
+        oneshot_tokens = min(
+            _MNNVL_ONE_SHOT_THRESHOLD_BYTES // denom, max_token_num
         )
-        if err != cuda_driver.CUresult.CUDA_SUCCESS:
-            raise RuntimeError(
-                "cuMemGetAllocationGranularity failed for FlashInfer "
-                f"workspace preflight: {err}"
-            )
+    oneshot_bytes = oneshot_tokens * hidden_dim * world_size * elem_size
+    twoshot_bytes = (
+        2
+        * math.ceil(max_token_num / max(world_size, 1))
+        * world_size
+        * hidden_dim
+        * elem_size
+    )
+    per_lamport_bytes = ceil_align(max(oneshot_bytes, twoshot_bytes), 32)
+    total_bytes = _MNNVL_NUM_LAMPORT_BUFFERS * per_lamport_bytes
 
-        allocation_size = ceil_align(buffer_size + signal_pad_size, alloc_granularity)
+    if not use_symm_device_memory:
+        return [total_bytes + (1 << 21)]
 
-        mc_prop = cuda_driver.CUmulticastObjectProp()
-        mc_prop.numDevices = world_size
-        mc_prop.size = allocation_size
-        mc_prop.handleTypes = prop.requestedHandleTypes
-
-        err, mc_granularity = cuda_driver.cuMulticastGetGranularity(
-            mc_prop,
-            cuda_driver.CUmulticastGranularity_flags.CU_MULTICAST_GRANULARITY_RECOMMENDED,
-        )
-        if err != cuda_driver.CUresult.CUDA_SUCCESS:
-            raise RuntimeError(
-                "cuMulticastGetGranularity failed for FlashInfer "
-                f"workspace preflight: {err}"
-            )
-
-        allocation_size = ceil_align(allocation_size, mc_granularity)
-        allocation_sizes.append(allocation_size)
-    return allocation_sizes
+    return _align_symm_device_alloc_sizes(
+        cuda_driver, prop, world_size, [total_bytes], signal_pad_size=0
+    )
 
 
 def _probe_cumem_create_sequence(cuda_driver, allocation_sizes, prop) -> bool:
@@ -359,14 +518,16 @@ def _preflight_check_workspace_memory(
     dtype: torch.dtype,
     cpu_group: Optional["torch.distributed.ProcessGroup"] = None,
     use_symm_device_memory: bool = True,
+    backend: str = "trtllm",
+    use_oneshot: Optional[bool] = None,
 ) -> bool:
     """Collectively decide whether to enter FlashInfer workspace creation.
 
-    FlashInfer TRTLLM workspaces allocate several SymmDeviceMemory buffers and
-    then exchange handles across ranks. If one rank fails local cuMemCreate and
-    exits while peers enter handle exchange, peers can hang until the watchdog
-    aborts. Probe the same handle type and allocation sequence first, then vote
-    on a CPU group so all ranks proceed or skip together.
+    FlashInfer workspaces allocate SymmDeviceMemory buffers and then exchange
+    handles across ranks. If one rank fails local cuMemCreate and exits while
+    peers enter handle exchange, peers can hang until the watchdog aborts.
+    Probe the same handle type and allocation sequence first, then vote on a
+    CPU group so all ranks proceed or skip together.
 
     Under Confidential Computing FlashInfer allocates torch symmetric memory
     instead and CC blocks the cuMemCreate probe, so the probe checks free device
@@ -387,15 +548,27 @@ def _preflight_check_workspace_memory(
         if use_symm_device_memory:
             cuda_driver = get_cuda_driver_bindings()
             prop = _make_flashinfer_workspace_allocation_prop(cuda_driver)
-        allocation_sizes = _flashinfer_trtllm_workspace_allocation_sizes(
-            cuda_driver,
-            prop,
-            world_size,
-            max_token_num,
-            hidden_dim,
-            dtype,
-            use_symm_device_memory=use_symm_device_memory,
-        )
+        if backend == "mnnvl":
+            allocation_sizes = _flashinfer_mnnvl_workspace_allocation_sizes(
+                cuda_driver,
+                prop,
+                world_size,
+                max_token_num,
+                hidden_dim,
+                dtype,
+                use_symm_device_memory=use_symm_device_memory,
+                use_oneshot=use_oneshot,
+            )
+        else:
+            allocation_sizes = _flashinfer_trtllm_workspace_allocation_sizes(
+                cuda_driver,
+                prop,
+                world_size,
+                max_token_num,
+                hidden_dim,
+                dtype,
+                use_symm_device_memory=use_symm_device_memory,
+            )
         if use_symm_device_memory:
             local_ok = _probe_cumem_create_sequence(cuda_driver, allocation_sizes, prop)
         else:
@@ -552,6 +725,8 @@ class FlashInferWorkspaceManager:
             dtype=dtype,
             cpu_group=cpu_group,
             use_symm_device_memory=not is_confidential_compute(),
+            backend=backend,
+            use_oneshot=use_oneshot,
         ):
             _flashinfer_allreduce_unavailable = True
             self.workspace = None
@@ -597,7 +772,13 @@ class FlashInferWorkspaceManager:
                 create_kw["force_oneshot_support"] = bool(use_oneshot)
             if use_fp32_lamport:
                 create_kw["use_fp32_lamport"] = True
-            self.workspace = _create_allreduce_fusion_workspace(**create_kw)
+            tempdir_ctx = (
+                _short_af_unix_tempdir(world_size)
+                if backend == "mnnvl"
+                else contextlib.nullcontext()
+            )
+            with tempdir_ctx:
+                self.workspace = _create_allreduce_fusion_workspace(**create_kw)
             self._configure_workspace_size_check()
             self.world_size = world_size
             self.rank = rank
@@ -1095,6 +1276,32 @@ def pre_initialize_workspaces(
     deadlock with custom_all_reduce.register_graph_buffers.
     """
     if _flashinfer_allreduce_unavailable or _flashinfer_comm is None:
+        return
+
+    attn_ws, attn_rank, attn_coord = resolve_fusion_group(use_attn_tp_group=True)
+    moe_ws, moe_rank, moe_coord = resolve_fusion_group(use_attn_tp_group=False)
+    same_group = (
+        attn_ws == moe_ws
+        and attn_rank == moe_rank
+        and attn_coord.device_group is moe_coord.device_group
+        and attn_coord.cpu_group is moe_coord.cpu_group
+    )
+
+    if same_group:
+        # When attention-TP and MoE share the exact same communicator group,
+        # allocate one workspace and alias both manager slots to halve MNNVL
+        # symmetric-memory overhead and handle-exchange work.
+        ensure_workspace_initialized(
+            max_token_num=max_token_num,
+            hidden_dim=hidden_dim,
+            dtype=dtype,
+            use_oneshot=use_oneshot,
+            use_attn_tp_group=True,
+        )
+        buffers = get_resources().buffers
+        attn_mgr = buffers.get("flashinfer_fusion_attn_tp_workspace")
+        if attn_mgr is not None:
+            buffers["flashinfer_fusion_moe_tp_workspace"] = attn_mgr
         return
 
     # Initialize MoE workspace

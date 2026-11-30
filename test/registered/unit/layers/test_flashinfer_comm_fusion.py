@@ -695,5 +695,151 @@ class TestMnnvlCliqueGate(CustomTestCase):
         self.assertTrue(manager.initialized)
 
 
+class TestMnnvlPrefillSizingAndHardening(CustomTestCase):
+    """MNNVL workspace sizing for prefill, preflight math, AF_UNIX tempdir, and dedup."""
+
+    def test_resolve_mnnvl_max_token_num_covers_prefill(self):
+        with override_platform(device_capability=(10, 3)):
+            # 84 MiB / (2560 * 2 B) = 17,203 tokens -> covers 16,640 mixed prefill.
+            self.assertEqual(
+                fusion.resolve_flashinfer_allreduce_max_token_num(
+                    base_max_token_num=2048,
+                    hidden_dim=2560,
+                    dtype=torch.bfloat16,
+                    backend="mnnvl",
+                    world_size=4,
+                    nnodes=1,
+                    prefill_token_budget=16640,
+                ),
+                16640,
+            )
+            # Bounded by smaller prefill budget when chunked_prefill_size is small.
+            self.assertEqual(
+                fusion.resolve_flashinfer_allreduce_max_token_num(
+                    base_max_token_num=2048,
+                    hidden_dim=2560,
+                    dtype=torch.bfloat16,
+                    backend="mnnvl",
+                    world_size=4,
+                    nnodes=1,
+                    prefill_token_budget=4352,
+                ),
+                4352,
+            )
+            # Non-MNNVL backends keep the base cap.
+            self.assertEqual(
+                fusion.resolve_flashinfer_allreduce_max_token_num(
+                    base_max_token_num=2048,
+                    hidden_dim=2560,
+                    dtype=torch.bfloat16,
+                    backend="trtllm",
+                    world_size=4,
+                    nnodes=1,
+                    prefill_token_budget=16640,
+                ),
+                2048,
+            )
+
+        # SM90 keeps the base cap.
+        with override_platform(device_capability=(9, 0)):
+            self.assertEqual(
+                fusion.resolve_flashinfer_allreduce_max_token_num(
+                    base_max_token_num=2048,
+                    hidden_dim=2560,
+                    dtype=torch.bfloat16,
+                    backend="mnnvl",
+                    world_size=4,
+                    nnodes=1,
+                    prefill_token_budget=16640,
+                ),
+                2048,
+            )
+
+    def test_mnnvl_preflight_allocation_size_matches_twoshot(self):
+        # 16,640 tokens * 2560 * 2 B = 81.25 MiB -> 2-shot = 162.5 MiB -> 3 lamport = 487.5 MiB.
+        sizes_tp4 = fusion._flashinfer_mnnvl_workspace_allocation_sizes(
+            cuda_driver=None,
+            prop=None,
+            world_size=4,
+            max_token_num=16640,
+            hidden_dim=2560,
+            dtype=torch.bfloat16,
+            use_symm_device_memory=False,
+        )
+        sizes_tp8 = fusion._flashinfer_mnnvl_workspace_allocation_sizes(
+            cuda_driver=None,
+            prop=None,
+            world_size=8,
+            max_token_num=16640,
+            hidden_dim=2560,
+            dtype=torch.bfloat16,
+            use_symm_device_memory=False,
+        )
+        expected = 3 * 2 * 16640 * 2560 * 2 + (1 << 21)
+        self.assertEqual(sizes_tp4, [expected])
+        self.assertEqual(sizes_tp8, [expected])
+
+    def test_short_af_unix_tempdir_switches_only_for_long_paths(self):
+        import tempfile
+
+        saved = tempfile.tempdir
+        try:
+            long_dir = "/a" * 45
+            tempfile.tempdir = long_dir
+            with fusion._short_af_unix_tempdir(world_size=4):
+                self.assertEqual(tempfile.tempdir, "/tmp")
+            self.assertEqual(tempfile.tempdir, long_dir)
+
+            short_dir = "/tmp"
+            tempfile.tempdir = short_dir
+            with fusion._short_af_unix_tempdir(world_size=4):
+                self.assertEqual(tempfile.tempdir, short_dir)
+            self.assertEqual(tempfile.tempdir, short_dir)
+        finally:
+            tempfile.tempdir = saved
+
+    def test_pre_initialize_workspaces_deduplicates_shared_group(self):
+        from sglang.srt.runtime_context import get_resources
+
+        shared_coord = MagicMock()
+        shared_coord.device_group = object()
+        shared_coord.cpu_group = object()
+        buffers = get_resources().buffers
+        saved_attn = buffers.get("flashinfer_fusion_attn_tp_workspace")
+        saved_moe = buffers.get("flashinfer_fusion_moe_tp_workspace")
+        fake_mgr = fusion.FlashInferWorkspaceManager()
+        try:
+            buffers["flashinfer_fusion_attn_tp_workspace"] = fake_mgr
+            buffers.pop("flashinfer_fusion_moe_tp_workspace", None)
+            ensure_mock = MagicMock(return_value=True)
+            with (
+                patch.object(fusion, "_flashinfer_allreduce_unavailable", False),
+                patch.object(fusion, "_flashinfer_comm", object()),
+                patch.object(
+                    fusion,
+                    "resolve_fusion_group",
+                    return_value=(4, 0, shared_coord),
+                ),
+                patch.object(fusion, "ensure_workspace_initialized", ensure_mock),
+            ):
+                fusion.pre_initialize_workspaces(
+                    max_token_num=16640, hidden_dim=2560, dtype=torch.bfloat16
+                )
+            ensure_mock.assert_called_once()
+            self.assertIs(
+                buffers["flashinfer_fusion_moe_tp_workspace"],
+                buffers["flashinfer_fusion_attn_tp_workspace"],
+            )
+        finally:
+            if saved_attn is None:
+                buffers.pop("flashinfer_fusion_attn_tp_workspace", None)
+            else:
+                buffers["flashinfer_fusion_attn_tp_workspace"] = saved_attn
+            if saved_moe is None:
+                buffers.pop("flashinfer_fusion_moe_tp_workspace", None)
+            else:
+                buffers["flashinfer_fusion_moe_tp_workspace"] = saved_moe
+
+
 if __name__ == "__main__":
     unittest.main()

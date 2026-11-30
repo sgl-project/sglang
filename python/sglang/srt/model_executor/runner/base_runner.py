@@ -63,6 +63,7 @@ from sglang.srt.runtime_context import (
     get_flags,
     get_model,
     get_parallel,
+    get_schedule,
     max_speculative_num_draft_tokens,
 )
 from sglang.srt.speculative.spec_info import create_dummy_verify_input
@@ -325,6 +326,7 @@ class BaseRunner(ABC):
         from sglang.srt.layers.flashinfer_comm_fusion import (
             pre_initialize_workspaces,
             resolve_flashinfer_allreduce_fusion_backend,
+            resolve_flashinfer_allreduce_max_token_num,
             uses_cutedsl_ar_fusion,
         )
         from sglang.srt.layers.layer_boundary import FUSE_ALLREDUCE_MAX_BATCH_SIZE
@@ -346,8 +348,30 @@ class BaseRunner(ABC):
                 )
             return
 
+        backend = resolve_flashinfer_allreduce_fusion_backend()
+        if get_disagg().disaggregation_mode == "decode":
+            prefill_token_budget = FUSE_ALLREDUCE_MAX_BATCH_SIZE
+        else:
+            schedule = get_schedule()
+            chunk = (
+                schedule.chunked_prefill_size
+                if schedule.chunked_prefill_size and schedule.chunked_prefill_size > 0
+                else (schedule.max_prefill_tokens or 0)
+            )
+            decode_headroom = (
+                mr.max_running_requests or schedule.max_running_requests or 0
+            ) * max(max_speculative_num_draft_tokens() or 1, 1)
+            prefill_token_budget = (chunk + decode_headroom) if chunk > 0 else None
+
+        max_token_num = resolve_flashinfer_allreduce_max_token_num(
+            base_max_token_num=FUSE_ALLREDUCE_MAX_BATCH_SIZE,
+            hidden_dim=mr.model_config.hidden_size,
+            dtype=mr.dtype,
+            backend=backend,
+            prefill_token_budget=prefill_token_budget,
+        )
         pre_initialize_workspaces(
-            max_token_num=FUSE_ALLREDUCE_MAX_BATCH_SIZE,
+            max_token_num=max_token_num,
             hidden_dim=mr.model_config.hidden_size,
             dtype=mr.dtype,
         )
