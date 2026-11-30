@@ -21,9 +21,10 @@ import torch
 
 if TYPE_CHECKING:
     from sglang.srt.kernel_plugins.nvidia.binding import PreparationView
+    from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 
 # bumped on any breaking change to the contracts in this module
-MEGAKERNEL_API_VERSION = 3
+MEGAKERNEL_API_VERSION = 4
 
 # the sglang.srt.plugins entry point that registers the specs
 ENTRY_POINT = "nvidia_megakernel"
@@ -250,6 +251,12 @@ class VerifyPenaltiesView(Protocol):
         """Apply each verify row's own sampling penalties to ``logits`` in place."""
 
 
+class VerifyLogitBiasView(Protocol):
+    def apply(self, logits: torch.Tensor, rows_per_request: int) -> None:
+        """Add each request's logit_bias to its ``rows_per_request`` consecutive
+        rows of ``logits`` in place."""
+
+
 class VerifySamplingView(msgspec.Struct, frozen=True):
     """Borrowed model-independent sampling tensors and resolved host flags."""
 
@@ -259,7 +266,7 @@ class VerifySamplingView(msgspec.Struct, frozen=True):
     top_ps: torch.Tensor
     min_ps: torch.Tensor
     step_penalties: Optional[VerifyPenaltiesView]
-    logit_bias: Optional[torch.Tensor]
+    logit_bias: Optional[VerifyLogitBiasView]
     sampling_seed: Optional[torch.Tensor]
     is_all_greedy: bool
     need_top_k_sampling: bool
@@ -272,11 +279,24 @@ class VerifySamplingView(msgspec.Struct, frozen=True):
     max_top_k: Optional[int]
     device: torch.device
 
-    # A compatibility name read by the stock verifier, a property so the view's
-    # fields stay exact: the view carries no custom logit processors.
+    # The batch's sampling facts the view's fields carry, read by the stock
+    # verifier; a property so the view's fields stay exact. The view carries no
+    # custom logit processors, and neither the grammar nor the watermark stage.
     @property
-    def has_custom_logit_processor(self) -> bool:
-        return False
+    def facts(self) -> SamplingFacts:
+        # lazy: the provider ABI does not import the runtime at module load.
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+
+        return SamplingFacts(
+            all_greedy=self.is_all_greedy,
+            need_top_k=self.need_top_k_sampling,
+            need_top_p=self.need_top_p_sampling,
+            need_min_p=self.need_min_p_sampling,
+            max_top_k=self.max_top_k,
+            penalties=self.step_penalties is not None,
+            logit_bias=self.logit_bias is not None,
+            seeded=self.sampling_seed is not None,
+        )
 
 
 class WatermarkStateView(Protocol):
