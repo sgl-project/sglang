@@ -32,23 +32,54 @@ class VerifyAccept(msgspec.Struct, frozen=True):
         positions = torch.arange(self.tokens.shape[1], device=self.tokens.device)
         return positions < self.accept_lens[:, None]
 
+    def restrict_to_first_row(self, indices: torch.Tensor) -> None:
+        """Cut the tree accept of each request in ``indices`` to its first token,
+        in place: the first row's own distribution, so sampling stays exact. The
+        verify ran the full width and the cut follows the accept, unlike the
+        cutoff (``ChainAccept.cap_trim_lens``), which verifies fewer rows."""
+        self.accept_lens.index_fill_(0, indices, 1)
+        self.accept_index[:, 1:].index_fill_(0, indices, -1)
+
+    def as_commit(self) -> VerifyAccept:
+        return self
+
 
 class ChainAccept(msgspec.Struct):
     """A chain verify's (DFlash, DSpark) accept, per request: the first
     ``correct_len`` drafts match the target, ``bonus`` follows them, and the
-    first ``commit_lens`` tokens of ``out_tokens`` [bs, width] commit. A
-    request capped by ``VerifyStep.run`` commits one token, not
-    ``correct_len + 1``; ``correct_len`` stays the accept kernel's, for the
-    acceptance estimators."""
+    first ``commit_lens`` tokens of ``out_tokens`` [bs, width] commit:
+    ``correct_len + 1``, or one for a request that ``restrict_to_first_row``
+    cuts."""
 
     correct_len: torch.Tensor
     bonus: torch.Tensor
     commit_lens: torch.Tensor
     out_tokens: torch.Tensor
+    new_seq_lens: torch.Tensor
     # The accepted drafts a planned verify length cut; None without a cutoff.
     cap_trim_lens: Optional[torch.Tensor] = None
-    # prefix_lens + commit_lens; None when the accept did not compute it.
-    new_seq_lens: Optional[torch.Tensor] = None
     # The accept ran in a CUDA graph (DSpark's verify-graph fold or its
     # sampling-accept region): its tensors are views of the graph's buffers.
     in_graph: bool = False
+
+    def restrict_to_first_row(self, indices: torch.Tensor) -> None:
+        """Cut the accept of each request in ``indices`` to its first token,
+        ``out_tokens[:, 0]`` (see ``VerifyAccept.restrict_to_first_row``).
+        ``correct_len`` stays whole: the acceptance estimators read it. Replaces
+        ``commit_lens``, ``bonus``, and ``new_seq_lens`` with new tensors: the
+        accept's may be views of static graph or ring buffers."""
+        first_row_only = torch.zeros_like(self.commit_lens, dtype=torch.bool)
+        first_row_only.index_fill_(0, indices, True)
+        commit_lens = torch.where(first_row_only, 1, self.commit_lens)
+        # new_seq_lens is prefix_lens + commit_lens.
+        self.new_seq_lens = self.new_seq_lens + (commit_lens - self.commit_lens).to(
+            self.new_seq_lens.dtype
+        )
+        self.commit_lens = commit_lens
+        self.bonus = torch.where(
+            first_row_only, self.out_tokens[:, 0].to(self.bonus.dtype), self.bonus
+        )
+
+    def as_commit(self) -> VerifyAccept:
+        """What ``VerifyStep.commit`` takes."""
+        return VerifyAccept(tokens=self.out_tokens, accept_lens=self.commit_lens)

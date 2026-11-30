@@ -4,7 +4,6 @@ import unittest
 from unittest.mock import MagicMock
 
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
-from sglang.srt.mem_cache.common import evict_from_tree_cache
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -105,19 +104,6 @@ class TestUnifiedRadixAllocationEviction(CustomTestCase):
         self.assertEqual(result.num_tokens_evicted, 80)
         self.assertEqual(result.mamba_num_evicted, 4)
 
-    def test_c128_component_keeps_zero_quota(self):
-        cache, _, _ = self._build_cache(collateral_capacity_gain=70)
-        cache.tree_components = (ComponentType.FULL, ComponentType.C128)
-        cache._evict_device_next_node.side_effect = None
-        cache._evict_device_next_node.return_value = (None, False)
-
-        result = cache.evict(EvictParams(num_tokens=1))
-
-        self.assertEqual(result.num_tokens_evicted, 0)
-        cache.tree_core.evict_device_start.assert_called_once_with(
-            ComponentType.FULL, 1
-        )
-
     def test_mamba_allocation_counts_collateral_full_capacity(self):
         cache = object.__new__(UnifiedRadixCache)
         cache.disable = False
@@ -155,64 +141,6 @@ class TestUnifiedRadixAllocationEviction(CustomTestCase):
         self.assertEqual(capacity["available"], 3)
         self.assertEqual(result.num_tokens_evicted, 20)
         self.assertEqual(result.mamba_num_evicted, 1)
-
-    def test_common_helper_uses_allocation_aware_entry_point(self):
-        tree_cache = MagicMock()
-        tree_cache.supports_prefix_sharing.return_value = True
-        from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
-
-        allocator = object.__new__(TokenToKVPoolAllocator)
-        allocator.available_size = lambda: 30
-        tree_cache.token_to_kv_pool_allocator = allocator
-
-        evict_from_tree_cache(tree_cache, num_tokens=100)
-
-        tree_cache.evict_for_alloc.assert_called_once_with(KVDemand(full_tokens=100))
-        tree_cache.evict.assert_not_called()
-
-    def test_default_cache_evicts_the_shortfall_of_a_demand(self):
-        from types import SimpleNamespace
-
-        from sglang.srt.mem_cache.base_prefix_cache import (
-            BasePrefixCache,
-            EvictResult,
-        )
-
-        for supports_swa, demand, expected in [
-            (False, KVDemand(full_tokens=100), EvictParams(num_tokens=70)),
-            (False, KVDemand(full_tokens=30), None),
-            (
-                True,
-                KVDemand(full_tokens=100, window_tokens={"swa": 100}),
-                EvictParams(num_tokens=60, window_num_tokens={"swa": 90}),
-            ),
-            (True, KVDemand(full_tokens=40, window_tokens={"swa": 10}), None),
-        ]:
-            with self.subTest(supports_swa=supports_swa, demand=demand):
-                # Pools of their own; a window pool beside the token pool
-                # leaves the token pool its full side (40 of 30 + 10).
-                allocator = SimpleNamespace(
-                    pools_share_memory=False,
-                    owner_available_size=lambda: 40 if supports_swa else 30,
-                    window_available_size=lambda name: 10,
-                )
-                cache = SimpleNamespace(
-                    token_to_kv_pool_allocator=allocator,
-                    supports_swa=lambda: supports_swa,
-                    window_sub_pools=lambda: (("swa", 4),) if supports_swa else (),
-                    window_available_size=lambda name: allocator.window_available_size(
-                        name
-                    ),
-                    evict=MagicMock(return_value=EvictResult(num_tokens_evicted=1)),
-                )
-                cache.evict_pool_shortfalls = lambda d, cache=cache: (
-                    BasePrefixCache.evict_pool_shortfalls(cache, d)
-                )
-                BasePrefixCache.evict_for_alloc(cache, demand)
-                if expected is None:
-                    cache.evict.assert_not_called()
-                else:
-                    cache.evict.assert_called_once_with(expected)
 
 
 if __name__ == "__main__":

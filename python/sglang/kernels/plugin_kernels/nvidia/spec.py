@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from sglang.srt.kernel_plugins.nvidia.binding import PreparationView
 
 # bumped on any breaking change to the contracts in this module
-MEGAKERNEL_API_VERSION = 4
+MEGAKERNEL_API_VERSION = 5
 
 # the sglang.srt.plugins entry point that registers the specs
 ENTRY_POINT = "nvidia_megakernel"
@@ -232,8 +232,7 @@ class BuiltMegakernel(Protocol):
     when it provides no factory. A target's factory receives SGLang's stock bundle
     and returns a bundle. SGLang selects it only under the independent
     runtime-optimization master switch and otherwise keeps the caller's stock
-    hooks unchanged. A provider replaces only the local key builder; the
-    verify itself stays SGLang's.
+    hooks unchanged.
     """
 
     widths: tuple[int, ...]  # the rows it built, possibly fewer than requested

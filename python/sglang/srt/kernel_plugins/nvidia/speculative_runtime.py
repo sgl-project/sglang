@@ -35,5 +35,4 @@ def default_local_keys(view: ShardedLogitsView) -> torch.Tensor | None:
 
 
 def default_speculative_runtime_hooks() -> SpeculativeRuntimeHooks:
-    """SGLang's stock hooks: the default local key builder."""
     return SpeculativeRuntimeHooks(local_keys=default_local_keys)
