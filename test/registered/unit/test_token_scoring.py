@@ -25,7 +25,7 @@ from sglang.srt.runtime_context import publish, restore_context, snapshot_contex
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.scheduler_test_utils import idle_penalty_status_pool
+from sglang.test.scheduler_test_utils import idle_sampling_params_pool
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -311,7 +311,7 @@ class TestSWAMultiItemScoringIngressGuard(CustomTestCase):
         scheduler.uocr_runtime = None
         scheduler.send_abort_output = MagicMock()
         scheduler.min_positive_swa_window = min_positive_swa_window
-        scheduler.penalty_status_pool = idle_penalty_status_pool()
+        scheduler.sampling_params_pool = idle_sampling_params_pool()
         scheduler.init_request_retirer()
         return scheduler
 
