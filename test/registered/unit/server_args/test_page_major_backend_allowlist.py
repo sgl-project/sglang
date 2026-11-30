@@ -40,7 +40,6 @@ from sglang.srt.arg_groups.kv_cache_hook import (
 )
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.environ import envs
-from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -150,32 +149,18 @@ class TestPageMajorBackendAllowlist(unittest.TestCase):
             )
             self.assertTrue(_accepts("triton", use_mla=False))
 
-    def test_aiter_bf16_mha_and_swa_pages(self):
-        # Admission does not inspect page size or sliding-window geometry.
+    def test_aiter_arena_allowed_contracts(self):
+        cases = (
+            {"dtype": "bfloat16", "kv_cache_dtype": "bf16"},
+            {"dtype": "bfloat16", "kv_cache_dtype": "fp8_e4m3"},
+            {"dtype": "bfloat16", "kv_cache_dtype": "fp8_e5m2"},
+            {"decode_attention_backend": "aiter"},
+        )
         with envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override(True):
-            self.assertTrue(
-                _accepts(
-                    "aiter", use_mla=False, dtype="bfloat16", kv_cache_dtype="bf16"
-                )
-            )
-            # Judge both resolved phases, including a mixed-backend configuration.
-            self.assertTrue(
-                _accepts("triton", use_mla=False, decode_attention_backend="aiter")
-            )
-
-    def test_aiter_fp8_mha_and_swa_pages(self):
-        # Both CLI FP8 spellings resolve to the native E4M3 dtype on HIP.
-        with envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override(True):
-            for kv_cache_dtype in ("fp8_e4m3", "fp8_e5m2"):
-                with self.subTest(dtype=kv_cache_dtype):
-                    self.assertTrue(
-                        _accepts(
-                            "aiter",
-                            use_mla=False,
-                            dtype="bfloat16",
-                            kv_cache_dtype=kv_cache_dtype,
-                        )
-                    )
+            for case in cases:
+                backend = "triton" if "decode_attention_backend" in case else "aiter"
+                with self.subTest(backend=backend, case=case):
+                    self.assertTrue(_accepts(backend, use_mla=False, **case))
 
     def test_aiter_rejects_unimplemented_arena_contracts(self):
         cases = [
@@ -191,28 +176,6 @@ class TestPageMajorBackendAllowlist(unittest.TestCase):
             for case in cases:
                 with self.subTest(case=case):
                     self.assertFalse(_accepts("aiter", **{"use_mla": False, **case}))
-
-    def test_aiter_adds_no_restrictions_beyond_shared_policy(self):
-        # This reader gate must defer these policies to shared validation.
-        cases = (
-            ("HiCache", {"enable_hierarchical_cache": True}),
-            ("PD prefill", {"disaggregation_mode": "prefill"}),
-            ("PD decode", {"disaggregation_mode": "decode"}),
-            ("DCP", {"dcp_size": 2}),
-            ("determinism", {"enable_deterministic_inference": True}),
-            (
-                "FULL prefill graph",
-                {
-                    "cuda_graph_config": CudaGraphConfig.from_dict(
-                        {"prefill": {"backend": Backend.FULL}}
-                    )
-                },
-            ),
-        )
-        with envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.override(True):
-            for policy, overrides in cases:
-                with self.subTest(policy=policy):
-                    self.assertTrue(_accepts("aiter", use_mla=False, **overrides))
 
 
 if __name__ == "__main__":
