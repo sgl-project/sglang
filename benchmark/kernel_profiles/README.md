@@ -252,6 +252,10 @@ time per step:
 - Other jobs on the same GPUs slowed batch-size-1 decode from about 550 to 320 tok/s in
   some windows of the earlier run; `run_container.sh` refuses GPUs another container
   holds and stops its own container if one arrives.
+- A node whose job scheduler keeps every GPU busy and cannot see these containers
+  hands a GPU that looks free to its next job within seconds: there the guard stopped
+  a binaries build 25 s after it started. Reserve the two GPUs with that scheduler
+  first.
 
 ## Prebuilt kernel binaries (branch `kernel-binaries`)
 
