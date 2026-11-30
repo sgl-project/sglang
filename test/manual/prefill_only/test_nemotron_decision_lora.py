@@ -12,7 +12,7 @@ from safetensors.torch import save_file
 from transformers import AutoTokenizer, Ministral3Config, Ministral3ForCausalLM
 
 from sglang.srt.configs.nemotron_decision import load_nemotron_decision_config
-from sglang.srt.entrypoints.systemone.nemotron_decide import NemotronDecideEncoder
+from sglang.srt.entrypoints.systemone.nemotron_decision import NemotronDecisionEncoder
 from sglang.srt.entrypoints.systemone.protocol import SystemOneRequest
 from sglang.srt.utils import kill_process_tree
 from sglang.test.test_utils import (
@@ -122,7 +122,7 @@ def reference_hidden(model, prompt_ids):
 def prepare_cases(model_path, config):
     tokenizer = AutoTokenizer.from_pretrained(model_path, revision=REVISION)
     metadata = load_nemotron_decision_config(model_path, REVISION)
-    encoder = NemotronDecideEncoder(
+    encoder = NemotronDecisionEncoder(
         config=config, metadata=metadata, tokenizer=tokenizer, max_prompt_tokens=4096
     )
     examples = [

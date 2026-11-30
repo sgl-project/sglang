@@ -170,8 +170,6 @@ class SystemOneServing(OpenAIServingDecisions):
             tokenizer_manager.tokenizer,
             request,
             max_prompt_tokens=max_joint_prompt_tokens(
-                context_len=tokenizer_manager.context_len,
-                num_reserved_tokens=tokenizer_manager.num_reserved_tokens,
                 max_req_input_len=tokenizer_manager.max_req_input_len,
                 max_prefill_tokens=get_schedule().max_prefill_tokens,
             ),
@@ -230,8 +228,6 @@ class SystemOneServing(OpenAIServingDecisions):
         max_length = min(
             REFERENCE_MAX_LENGTH,
             max_joint_prompt_tokens(
-                context_len=tokenizer_manager.context_len,
-                num_reserved_tokens=tokenizer_manager.num_reserved_tokens,
                 max_req_input_len=tokenizer_manager.max_req_input_len,
                 max_prefill_tokens=get_schedule().max_prefill_tokens,
             ),
@@ -322,20 +318,26 @@ class SystemOneServing(OpenAIServingDecisions):
         self, request: SystemOneRequest, views: List[QuestionView]
     ) -> Iterator[EncodedQuestion]:
         """Prompt and label ids for each question, in request order."""
+        if self.question_encoder is not None:
+            for question_id, view in zip(request.questions, views):
+                if view.kind == "score":
+                    try:
+                        _check_legend(question_id, view)
+                    except ValueError as error:
+                        raise ValueError(
+                            f"question {question_id!r}: {error}"
+                        ) from error
+            yield from self.question_encoder.encode_questions(
+                request.state,
+                request.questions,
+                self._chat_template_kwargs(request.chat_template_kwargs),
+            )
+            return
         text = render_text(request.state)
         chat_template_kwargs = self._chat_template_kwargs(request.chat_template_kwargs)
         pair_labels = None
         for question_id, view in zip(request.questions, views):
             try:
-                if self.question_encoder is not None:
-                    if view.kind == "score":
-                        _check_legend(question_id, view)
-                    yield self.question_encoder.encode(
-                        request.state,
-                        request.questions[question_id],
-                        chat_template_kwargs,
-                    )
-                    continue
                 labels = default_labels(view)
                 if view.kind == "choice" and len(view.names) > len(labels):
                     if pair_labels is None:
