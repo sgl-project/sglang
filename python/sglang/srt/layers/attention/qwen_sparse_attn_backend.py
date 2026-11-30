@@ -1512,15 +1512,28 @@ class QwenSparseAttnBackend(AttentionBackend):
             request_ids = metadata.row_req_pool_indices.long().index_select(
                 0, sequence_ids
             )
-            safe = logical_indices.clamp(
-                min=0, max=metadata.req_to_token.shape[1] - 1
-            ).long()
-            slots = metadata.req_to_token[request_ids[:, None], safe]
+            table = metadata.req_to_token
+            safe = logical_indices.clamp(min=0, max=table.shape[1] - 1).long()
+            if _is_npu and table.is_contiguous() and table.numel() > 0:
+                # 2D advanced indexing routes to AI CPU (aclnnIndex_IndexAiCpu_Index);
+                # flattened 1D index_select stays on AI Core GatherV2.
+                flat_idx = (request_ids.unsqueeze(1) * table.shape[1] + safe).reshape(
+                    -1
+                )
+                slots = table.view(-1).index_select(0, flat_idx).view(safe.shape)
+            else:
+                slots = table[request_ids[:, None], safe]
         else:
-            safe = logical_indices.clamp(
-                min=0, max=metadata.token_slot_table.shape[1] - 1
-            ).long()
-            slots = metadata.token_slot_table[sequence_ids[:, None], safe]
+            table = metadata.token_slot_table
+            safe = logical_indices.clamp(min=0, max=table.shape[1] - 1).long()
+            if _is_npu and table.numel() > 0:
+                table_c = table if table.is_contiguous() else table.contiguous()
+                flat_idx = (
+                    sequence_ids.unsqueeze(1) * table_c.shape[1] + safe
+                ).reshape(-1)
+                slots = table_c.view(-1).index_select(0, flat_idx).view(safe.shape)
+            else:
+                slots = table[sequence_ids[:, None], safe]
         return torch.where(valid, slots, torch.full_like(slots, -1)).to(torch.int32)
 
     @staticmethod
