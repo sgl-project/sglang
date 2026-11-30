@@ -148,12 +148,12 @@ def make_post_verify_io(
             step_penalties=sampling_info.step_penalties,
             logit_bias=sampling_info.logit_bias,
             sampling_seed=sampling_info.sampling_seed,
-            is_all_greedy=bool(sampling_info.is_all_greedy),
-            need_top_k_sampling=bool(sampling_info.need_top_k_sampling),
-            need_top_p_sampling=bool(sampling_info.need_top_p_sampling),
-            need_min_p_sampling=bool(sampling_info.need_min_p_sampling),
+            is_all_greedy=bool(sampling_info.facts.all_greedy),
+            need_top_k_sampling=bool(sampling_info.facts.need_top_k),
+            need_top_p_sampling=bool(sampling_info.facts.need_top_p),
+            need_min_p_sampling=bool(sampling_info.facts.need_min_p),
             **watermark_view_fields(sampling_info.watermark),
-            max_top_k=sampling_info.max_top_k,
+            max_top_k=sampling_info.facts.max_top_k,
             device=torch.device(device),
         ),
         grammar_mask=grammar_mask,
@@ -188,7 +188,7 @@ def accept_draft_tree(
     # The provider's sampling view carries no custom logit processors.
     if (
         envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-        and not batch.sampling_info.has_custom_logit_processor
+        and not verify.facts.custom_logit_processor
     ):
         # Without its forced length on the device, eagle_sample would leave the fused
         # chain for the tree kernels and draw the length on the host instead.
@@ -797,7 +797,6 @@ def run_eagle_verify(
             req_to_token_pool,
             batch,
             target_worker,
-            route=verify.route,
         )
 
     # Cover post-prepare rebinds: draft_token, plan_stream-allocated out_cache_loc.
@@ -838,7 +837,7 @@ def run_eagle_verify(
             verify_input.retrieve_next_sibling,
             verify_input.draft_token.view(verify_input.retrieve_next_token.shape),
         )
-        if batch.has_grammar
+        if verify.facts.grammar
         else None
     )
 
@@ -867,7 +866,6 @@ def run_eagle_verify(
         if post_verify_graphs is None or clears_c128
         else post_verify_graphs.run(
             batch=batch,
-            route=verify.route,
             verify_input=verify_input,
             logits_output=logits_output,
             can_run_cuda_graph=can_run_cuda_graph,
