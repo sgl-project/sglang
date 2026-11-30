@@ -388,7 +388,7 @@ Ensure sufficient disk space before pulling images. Each Docker image requires a
 1. Download SGLang image
 
 <Tip>
-We publish both **stable releases** and **daily builds**. Choose a stable release tag if you prefer a validated version, or a daily build tag if you need the latest development changes. CANN 9.2.0 has no daily builds published yet, so daily-build tags are currently available only for CANN 9.1.0 (e.g., `main-cann9.1.0-a3`, `main-cann9.1.0-950`).
+We publish both **stable releases** and **daily builds**. Choose a stable release tag if you prefer a validated version, or a daily build tag if you need the latest development changes. Daily builds can be found at [quay.io/ascend/sglang](https://quay.io/ascend/sglang), e.g., `quay.io/ascend/sglang:main-cann9.2.0-a3` (A3 Series) and `quay.io/ascend/sglang:main-cann9.2.0-950` (950PR/DT Series).
 
 CANN 9.2.0 has no stable release yet, so use a validated build for now. The `cann9.2.0-<device>-B<NN>` tags (e.g., `cann9.2.0-a3-B060`, `cann9.2.0-950-B060`) are validated builds rather than stable releases; they stand in until a stable release is published. The exact component versions inside each build are listed in the [image dependency manifest](https://ascend.github.io/sglang/) — see for example the `cann9.2.0-950-B060` entry for the 950PR/DT Series.
 

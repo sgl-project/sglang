@@ -299,9 +299,10 @@ Docker images for Ascend NPU are available in two types:
 
 - **Stable release** — validated version with a specific tag, e.g., `quay.io/ascend/sglang:v0.5.18-cann9.0.0-a3`.
   Recommended for production deployments.
-- **Daily build** — includes the latest development changes, e.g., `quay.io/ascend/sglang:main-cann9.1.0-a3`. Use this
-  if you need the latest features or bug fixes that have not yet been included in a stable release. CANN 9.2.0 has no
-  daily builds published yet, so daily-build tags are currently available only for CANN 9.1.0.
+- **Daily build** — includes the latest development changes. Daily builds can be found at
+  [quay.io/ascend/sglang](https://quay.io/ascend/sglang), e.g., `quay.io/ascend/sglang:main-cann9.2.0-a3` (A3 Series)
+  and `quay.io/ascend/sglang:main-cann9.2.0-950` (950PR/DT Series). Use this if you need the latest features or bug
+  fixes that have not yet been included in a stable release.
 
 {/* TODO: Interim explanation (CANN 9.2.0 has no stable release yet). Remove it and update the example image to the stable release once it is published. */}
 CANN 9.2.0 has no stable release yet, so use the latest validated build instead, e.g.,
