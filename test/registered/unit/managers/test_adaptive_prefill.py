@@ -12,19 +12,19 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers.scheduler_components.adaptive_prefill import (
-    AdaptivePrefillController,
-)
-from sglang.srt.runtime_context import get_schedule
-from sglang.srt.server_args import ServerArgs
-from sglang.test.ci.ci_register import register_cpu_ci
-
 from test.registered.unit.managers.test_scheduler_prefill_decode_interval import (
     _CpuGroup,
     _DecodingBatch,
     _make_dp_rank,
     _make_scheduler,
 )
+
+from sglang.srt.managers.scheduler_components.adaptive_prefill import (
+    AdaptivePrefillController,
+)
+from sglang.srt.runtime_context import get_schedule
+from sglang.srt.server_args import ServerArgs
+from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
