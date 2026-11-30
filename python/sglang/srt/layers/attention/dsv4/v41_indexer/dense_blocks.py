@@ -395,8 +395,16 @@ def _publish_prefill_blocks(
     blocks = torch.full(
         (data.num_rows, width), -1, dtype=torch.int32, device=selected.device
     )
+    use_fast_blocks = bool(
+        fast_block_topk and block_size == CANDIDATE_BLOCK_SIZE and width
+    )
+    zero_offsets = (
+        torch.zeros_like(data.compress_lens)
+        if use_fast_blocks and not selector.backend.is_flashinfer()
+        else None
+    )
     for tile, logits in score_tiles(data, kv):
-        if fast_block_topk and block_size == CANDIDATE_BLOCK_SIZE and width:
+        if use_fast_blocks:
             lens = data.compress_lens[tile]
             nblocks, _ = candidate_row_lens(lens, width)
             select_prefill_block_ids(
@@ -404,6 +412,7 @@ def _publish_prefill_blocks(
                 lens,
                 nblocks,
                 blocks[tile],
+                offsets=None if zero_offsets is None else zero_offsets[tile],
                 selector=selector,
             )
         else:
@@ -424,7 +433,7 @@ def _publish_prefill_blocks(
         )
         # Free this tile's logits before the generator scores the next one.
         del logits
-    if fast_block_topk and block_size == CANDIDATE_BLOCK_SIZE and width:
+    if use_fast_blocks:
         padding = torch.iinfo(torch.int32).max
         blocks = blocks.masked_fill_(blocks < 0, padding).sort(dim=-1).values
         blocks.masked_fill_(blocks == padding, -1)

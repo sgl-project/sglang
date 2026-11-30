@@ -517,14 +517,19 @@ def select_prefill_rows(
     blocks from one pass over this query-row view's dense scores; one row of
     each output per scored row, with ``nblocks`` matching the view."""
     lens_all = data.compress_lens
+    zero_offsets = (
+        None if selector.backend.is_flashinfer() else torch.zeros_like(lens_all)
+    )
     for tile, logits in score_tiles(data, kv):
         lens = lens_all[tile]
-        selector.ragged(logits, lens, out=out_positions[tile])
+        tile_zeros = None if zero_offsets is None else zero_offsets[tile]
+        selector.ragged(logits, lens, out=out_positions[tile], offsets=tile_zeros)
         select_prefill_block_ids(
             logits,
             lens,
             nblocks[tile],
             out_blocks[tile],
+            offsets=tile_zeros,
             selector=selector,
         )
 

@@ -281,5 +281,10 @@ def _through_table(
 ) -> None:
     """Write column ``j`` as ``table[b, j // page_size] * page_size + j % page_size``
     into ``out``; ``-1`` stays ``-1``."""
+    if out.numel() == 0:
+        return
+    if table.shape[1] == 0:
+        out.fill_(-1)
+        return
     torch.gather(table, 1, (columns.clamp_min(0) // page_size).long(), out=out)
     out.mul_(page_size).add_(columns % page_size).masked_fill_(columns < 0, -1)
