@@ -199,11 +199,7 @@ class TestBatchLayout(CustomTestCase):
 class TestSynthIDEngine(CustomTestCase):
     def test_prefill_seeds_completed_rows_and_masks_unfinished_chunks(self):
         def req(output_ids, *, done):
-            return SimpleNamespace(
-                output_ids=output_ids,
-                extend_end=8 if done else 4,
-                full_untruncated_fill_ids=list(range(8)),
-            )
+            return SimpleNamespace(output_ids=output_ids, extend_is_final=done)
 
         # Rows 0-2 prefill (row 2 runs a non-final chunk), rows 3-4 decode.
         reqs = [req([], done=True), req([5], done=True), req([7], done=False)]
@@ -238,14 +234,12 @@ class TestSynthIDEngine(CustomTestCase):
                 watermark, reference = _watermarks()
                 engine = adapter.SynthIDEngine(watermark, allow_fused_sample=False)
                 rows = _rows([True, True])
-                prefilling = SimpleNamespace(
-                    output_ids=output_ids, full_untruncated_fill_ids=list(range(8))
-                )
+                prefilling = SimpleNamespace(output_ids=output_ids)
                 decoding = SimpleNamespace(output_ids=[4])
                 req_pool_indices = torch.tensor([6, 1])
 
-                def step(extend_end, token_ids):
-                    prefilling.extend_end = extend_end
+                def step(extend_is_final, token_ids):
+                    prefilling.extend_is_final = extend_is_final
                     info = _info(2, watermark=rows)
                     info.watermark_prefill = adapter.build_prefill(
                         rows, [prefilling, decoding], 1, features=_features()
@@ -260,11 +254,11 @@ class TestSynthIDEngine(CustomTestCase):
 
                 torch.manual_seed(0)
                 before = synthid_state(watermark.state)
-                step(4, [7, 8])  # a non-final chunk: row 0 drops its token
+                step(False, [7, 8])  # a non-final chunk: row 0 drops its token
                 # Its slot is untouched; the decode row commits.
                 for name, value in synthid_state(watermark.state).items():
                     self.assertTrue(torch.equal(value[6], before[name][6]), name)
-                step(8, [9, 10])
+                step(True, [9, 10])
 
                 reference.state.commit(torch.tensor([1]), torch.tensor([8]))
                 reference.state.seed(torch.tensor([6]), [output_ids])

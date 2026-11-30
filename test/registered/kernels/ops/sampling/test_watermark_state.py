@@ -169,8 +169,7 @@ def test_retracted_request_restores_context_history():
             ),
             top_k=64,
         ),
-        full_untruncated_fill_ids=[10, 11, 10, 11],
-        extend_end=4,
+        extend_is_final=True,
         get_fill_ids=lambda: [10, 11, 10, 11],
     )
     prefill = build_prefill(_server_rows(1, 2), [request], 1, features=_FEATURES)
@@ -237,18 +236,15 @@ def test_chunked_prefill_state_equals_a_single_seed_from_the_prompt():
         watermark=rows,
     )
     prefilling = SimpleNamespace(
-        retracted_stain=False, full_untruncated_fill_ids=[10, 11, 12, 13]
+        retracted_stain=False, get_fill_ids=lambda: [10, 11, 12, 13]
     )
-    prefilling.get_fill_ids = lambda: prefilling.full_untruncated_fill_ids[
-        : prefilling.extend_end
-    ]
     req_pool_indices = torch.tensor([0, 1], device=device, dtype=torch.int32)
     torch.manual_seed(0)
     logits = torch.randn((2, 2, 64), device=device)
     token_ids = torch.tensor([[7, 8], [9, 10]], device=device, dtype=torch.int32)
 
-    def step(i, extend_end):
-        prefilling.extend_end = extend_end
+    def step(i, extend_is_final):
+        prefilling.extend_is_final = extend_is_final
         prefill = build_prefill(
             rows, [prefilling, SimpleNamespace()], 1, features=_FEATURES
         )
@@ -264,9 +260,9 @@ def test_chunked_prefill_state_equals_a_single_seed_from_the_prompt():
         sample.commit(token_ids[i])
 
     before = _gumbel_state(state, 0)
-    step(0, 2)  # a non-final chunk: row 0 drops its token
+    step(0, False)  # a non-final chunk: row 0 drops its token
     assert _gumbel_state(state, 0)[:3] == before[:3]
-    step(1, 4)
+    step(1, True)
 
     # The reference: row 1 decodes alone, then row 0 seeds once from its prompt.
     one_row = {

@@ -1148,6 +1148,12 @@ class Req(ReqDllmMixin):
     def extend_len(self) -> int:
         return self.extend_end - self.prefix_len
 
+    @property
+    def extend_is_final(self) -> bool:
+        """Whether this round's extend reaches the end of the fill ids: the last
+        chunk of a prefill."""
+        return self.extend_end == len(self.full_untruncated_fill_ids)
+
     def get_fill_ids(self) -> array:
         return self.full_untruncated_fill_ids[: self.extend_end]
 

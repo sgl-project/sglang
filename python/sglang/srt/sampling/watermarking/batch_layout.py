@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
 
 
 def num_prefill_rows(batch: ScheduleBatch) -> int:
@@ -16,8 +16,3 @@ def num_prefill_rows(batch: ScheduleBatch) -> int:
     if batch.decoding_reqs is not None:
         return 0
     return len(batch.reqs)
-
-
-def prefill_completes(req: Req) -> bool:
-    """Whether the request's prefill row runs its last chunk in this step."""
-    return req.extend_end == len(req.full_untruncated_fill_ids)

@@ -1018,9 +1018,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if batch.forward_mode.is_extend_without_speculative():
             decoding_req_ids = {id(req) for req in (batch.decoding_reqs or ())}
             extend_is_final_cpu = [
-                id(req) in decoding_req_ids
-                or req.extend_end == len(req.full_untruncated_fill_ids)
-                for req in batch.reqs
+                id(req) in decoding_req_ids or req.extend_is_final for req in batch.reqs
             ]
             contains_last_prefill_chunk = any(
                 final

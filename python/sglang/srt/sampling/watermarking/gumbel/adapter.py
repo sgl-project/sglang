@@ -9,7 +9,6 @@ import torch
 
 from sglang.srt.utils.device import async_h2d
 
-from ..batch_layout import prefill_completes
 from ..config import (
     MAX_WATERMARK_CONTEXT_WINDOW,
     MAX_WATERMARKED_CONTEXTS_PER_REQUEST,
@@ -160,7 +159,7 @@ def build_prefill(
     features: ExecFeatures,
 ) -> GumbelPrefill:
     seeds = [
-        index < num_prefill_rows and prefill_completes(req)
+        index < num_prefill_rows and req.extend_is_final
         for index, req in enumerate(reqs)
     ]
     commits = [index >= num_prefill_rows or seeds[index] for index in range(len(reqs))]
