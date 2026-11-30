@@ -1,5 +1,6 @@
 """Single-test wrapper for the two-node Mooncake Elastic EP recovery test."""
 
+import os
 import sys
 from pathlib import Path
 
@@ -14,6 +15,13 @@ from manual.ep.test_elastic_recover import (  # noqa: E402
 )
 
 register_cuda_ci(est_time=900, stage="extra-b", runner_config="8-gpu-h200")
+
+# Keep Mooncake as the Elastic EP recovery/control backend while using the
+# previously validated DeepEP A2A path. The validation wheel's Mooncake A2A
+# JIT still depends on the CI image's failing nvcc invocation.
+os.environ.setdefault(
+    "SGLANG_ELASTIC_RECOVER_EXTRA_SERVER_ARGS", "--moe-a2a-backend deepep"
+)
 
 
 class TestMooncakeElasticRecovery(_TestElasticRecover4To4):
