@@ -334,7 +334,9 @@ class NGRAMWorker(BaseSpecWorker):
         draft_tokens.copy_(torch.from_numpy(req_drafts), non_blocking=True)
 
         # Staged for the grammar bitmask, derived after the verify launch below.
-        self.grammar_tree_host = (mask, req_drafts) if batch.has_grammar else None
+        self.grammar_tree_host = (
+            (mask, req_drafts) if batch.sampling_info.facts.grammar else None
+        )
 
         # generate positions and some indices using tree_mask
         reconstruct_indices_from_tree_mask_func(
@@ -458,7 +460,7 @@ class NGRAMWorker(BaseSpecWorker):
 
             verify_input: NgramVerifyInput = batch.spec_info
             grammar_tree = None
-            if batch.has_grammar:
+            if verify.facts.grammar:
                 # From the host tree rather than the device output: no readback to
                 # wait on, and deriving here keeps it under the verify forward.
                 mask, req_drafts = self.grammar_tree_host
