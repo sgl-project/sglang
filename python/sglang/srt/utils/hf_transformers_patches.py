@@ -22,6 +22,7 @@ Call ``apply_all_hf_patches()`` before any ``from_pretrained`` call; it is
 idempotent.
 """
 
+import errno
 import importlib.abc
 import importlib.util
 import inspect
@@ -401,6 +402,13 @@ def _ensure_is_torch_fx_available_compat() -> None:
     _import_utils.is_torch_fx_available = lambda: True
 
 
+_FSYNC_UNSUPPORTED_ERRNOS = frozenset(
+    code
+    for name in ("EINVAL", "EROFS", "EOPNOTSUPP", "ENOTSUP", "ENOSYS")
+    if (code := getattr(errno, name, None)) is not None
+)
+
+
 def _atomic_copyfile(src, dst, *, follow_symlinks=True):
     """Copy ``src`` to ``dst`` atomically via a same-directory temp file and ``os.replace``.
 
@@ -442,9 +450,12 @@ def _atomic_copyfile(src, dst, *, follow_symlinks=True):
                 tmp_file.flush()
                 try:
                     os.fsync(tmp_file.fileno())
-                except OSError:
-                    # fsync may not be supported on all filesystems.
-                    pass
+                except OSError as exc:
+                    # Only ignore errors indicating fsync is unsupported on the
+                    # filesystem; let writeback errors (e.g. ENOSPC, EIO) abort
+                    # before os.replace so the previous cache file stays intact.
+                    if exc.errno not in _FSYNC_UNSUPPORTED_ERRNOS:
+                        raise
             os.replace(tmp_name, dst_path)
         except BaseException:
             if fd is not None:
