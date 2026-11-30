@@ -393,7 +393,14 @@ class C_SchedulerHook(BaseHook):
                     next_created_time = (
                         C_SchedulerHook.REQ_DISPATCHER.next_req_from_future_ts()
                     )
-                    StateManager.set_global_clock(next_created_time + 1e-6)
+                    # Host work can consume the idle gap; do not charge it again after the jump.
+                    last_real_time = StateManager.get_last_real_time_ts()
+                    if last_real_time:
+                        StateManager.step_global_clock(max(now - last_real_time, 0.0))
+                    StateManager.set_global_clock(
+                        max(StateManager.get_global_clock(), next_created_time + 1e-6)
+                    )
+                    StateManager.set_last_real_time_ts(now)
             logger.debug(
                 f"Get new batch prefill: global iteration={StateManager.get_iteration()}, "
                 f"new batch={new_batch.batch_size() if new_batch is not None else 0}, "
