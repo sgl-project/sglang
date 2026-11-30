@@ -2,7 +2,18 @@
 """SGLang's post-verify CUDA graphs for the EAGLE verify
 (SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH): sampling and acceptance, the commit
 outputs and, on a side stream, the mamba state commit, for every batch a graph can
-reproduce; any other batch runs SGLang's eager path."""
+reproduce; any other batch runs SGLang's eager path.
+
+The side-stream commit may run after the scheduler reused a finished request's
+row, so it writes the verify forward's slots, staged with the round's inputs.
+
+Every capture shares one graph pool, so a capture's temporaries, freed when it ends,
+may back a later capture's tensors, which every replay of the earlier graph then
+rewrites. A round's outputs must outlive the next round's replay: the host copy
+(copy_stream, or the async D2H worker under Confidential Computing) may read them
+after that replay is enqueued. So each slot keeps its outputs in static buffers
+allocated outside the pool, which its graph fills with one grouped copy; only
+temporaries live in the pool."""
 
 from __future__ import annotations
 
@@ -11,9 +22,13 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import torch
+from torch.utils._pytree import tree_flatten, tree_map_only
 
 from sglang.kernels.ops.memory.small_field_copy import SmallFieldCopyPlan
+from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.eagle_worker_common import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
     make_post_verify_io,
@@ -46,6 +61,8 @@ class EaglePostVerifyGraphs:
     ):
         self._target_worker = target_worker
         self._speculative_runtime_hooks = speculative_runtime_hooks
+        # Whether the commit writes recurrent state slots; resolved at first use.
+        self._stages_state_slots: Optional[bool] = None
         self._graphs = _PostVerifyGraphs(
             body=self._body,
             commit=self._commit,
@@ -73,11 +90,27 @@ class EaglePostVerifyGraphs:
             return None
         return self._graphs.run(
             key=key,
-            inputs=_post_verify_inputs(batch, verify_input),
+            inputs=_post_verify_inputs(
+                batch, verify_input, self._verify_state_slots(batch)
+            ),
             make_slot=lambda staged: self._make_slot(
                 staged, batch, verify_input, logits_output, max_top_k
             ),
             sim_max_len=verify_input.max_tree_depth,
+        )
+
+    def _verify_state_slots(self, batch: ScheduleBatch) -> Optional[ForwardStateSlots]:
+        """The verify forward's state slots, which the mamba commit writes; None
+        for a model without recurrent state."""
+        model_runner = self._target_worker.model_runner
+        if self._stages_state_slots is None:
+            self._stages_state_slots = (
+                mambaish_config(model_runner.model_config) is not None
+            )
+        if not self._stages_state_slots:
+            return None
+        return model_runner.attn_backend.forward_state_slots(
+            len(batch.seq_lens), batch.mamba_track_indices
         )
 
     def eager_simulated_accept_length(
@@ -104,20 +137,16 @@ class EaglePostVerifyGraphs:
         from sglang.srt.speculative.spec_utils import SIMULATE_ACC_LEN
 
         info = batch.sampling_info
-        watermark = self._target_worker.model_runner.watermark_state
         if (
             not can_run_cuda_graph
             or batch.forward_mode.is_idle()
             or verify_input.topk != 1
-            or batch.has_grammar
             or batch.hisparse_coordinator is not None
             or verify_input.draft_probs is not None
-            or info.acc_additive_penalties is not None
-            or info.acc_scaling_penalties is not None
-            or info.logit_bias is not None
-            or info.sampling_seed is not None
-            or info.need_min_p_sampling
-            or (watermark is not None and info.has_watermark_candidates)
+            or info.facts.edits_logits
+            # the replayed sampling view carries no seeds and no min-p
+            or info.facts.seeded
+            or info.facts.need_min_p
             # compute_spec_logprobs reads the gathered logits off logits_output
             or (
                 batch.return_logprob
@@ -127,9 +156,9 @@ class EaglePostVerifyGraphs:
             return None
         return (
             len(batch.seq_lens),
-            bool(info.is_all_greedy),
-            bool(info.need_top_k_sampling),
-            bool(info.need_top_p_sampling),
+            bool(info.facts.all_greedy),
+            bool(info.facts.need_top_k),
+            bool(info.facts.need_top_p),
             max_top_k,
             SIMULATE_ACC_LEN > 0,
             batch.mamba_track_indices is not None,
@@ -156,9 +185,14 @@ class EaglePostVerifyGraphs:
             num_requests=len(batch.seq_lens),
             tokens_per_request=verify_input.draft_token_num,
             max_tree_depth=verify_input.max_tree_depth,
-            is_all_greedy=bool(info.is_all_greedy),
-            need_top_k=bool(info.need_top_k_sampling),
-            need_top_p=bool(info.need_top_p_sampling),
+            # Only the facts the key holds: a replay never reads the capture
+            # round's any_greedy, npu eligibility, or max_top_k (the slot's own
+            # max_top_k below is the compact target support's bound).
+            facts=SamplingFacts(
+                all_greedy=info.facts.all_greedy,
+                need_top_k=info.facts.need_top_k,
+                need_top_p=info.facts.need_top_p,
+            ),
             max_top_k=max_top_k,
             unused_sampling_tensor=torch.empty(0, device=batch.device),
             return_logprob=bool(batch.return_logprob),
@@ -207,13 +241,21 @@ class EaglePostVerifyGraphs:
         from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
 
         # the batch fields the commit reads, on the slot's staged copies
+        staged = slot.staged
         batch_view = SimpleNamespace(
             forward_mode=slot.forward_mode,
-            seq_lens=slot.staged["seq_lens"],
-            req_pool_indices=slot.staged["req_pool_indices"],
-            mamba_track_indices=slot.staged.get("track_indices"),
+            seq_lens=staged["seq_lens"],
+            req_pool_indices=staged["req_pool_indices"],
+            mamba_track_indices=staged.get("track_indices"),
             tree_cache=slot.tree_cache,
         )
+        state_slots = None
+        if "state_slots" in staged:
+            state_slots = ForwardStateSlots(
+                staged["state_slots"],
+                staged.get("track_state_slots"),
+                staged.get("ring_rows"),
+            )
         commit_mamba_states_after_verify(
             self._target_worker,
             batch_view,
@@ -221,6 +263,7 @@ class EaglePostVerifyGraphs:
             outputs[2],
             slot.tokens_per_request,
             prepared_step_indices=outputs[6],
+            state_slots=state_slots,
         )
 
 
@@ -233,25 +276,17 @@ def _sample(slot: SimpleNamespace, speculative_runtime_hooks: Any) -> tuple:
     # watermark and seeded rounds, and greedy keys read no sampling tensor, so the
     # remaining fields are empty or None: a reader fails rather than seeing the
     # capture round's values.
-    assert slot.is_all_greedy or "temperatures" in staged
+    assert slot.facts.all_greedy or "temperatures" in staged
     sampling_info = SimpleNamespace(
-        acc_additive_penalties=None,
-        acc_scaling_penalties=None,
+        step_penalties=None,
         logit_bias=None,
         sampling_seed=None,
-        has_watermark_candidates=False,
-        is_all_greedy=slot.is_all_greedy,
-        need_top_k_sampling=slot.need_top_k,
-        need_top_p_sampling=slot.need_top_p,
-        need_min_p_sampling=False,
+        watermark=None,
+        facts=slot.facts,
         temperatures=staged.get("temperatures", unused),
         top_ks=staged.get("top_ks", unused),
         top_ps=staged.get("top_ps", unused),
         min_ps=unused,
-        max_top_k=None,
-        watermark_keys=None,
-        watermark_context_windows=None,
-        watermark_enabled=None,
     )
     verify_view = SimpleNamespace(
         draft_token=staged["draft_tokens"],
@@ -331,6 +366,7 @@ class _PostVerifyGraphs:
                 )
             slot = state.slots[turn] = make_slot(staged)
             slot.staged, slot.graph, slot.commit_graph = staged, None, None
+            slot.outputs = None
             slot.load_plan = (
                 SmallFieldCopyPlan(allow_pinned_src=True) if _ONE_LAUNCH_LOAD else None
             )
@@ -342,6 +378,17 @@ class _PostVerifyGraphs:
                 state.warmups += 1
                 outputs = self._body(slot)
                 self._commit(slot, outputs)
+                if slot.outputs is None:
+                    # the slot's static outputs, outside the graph pool
+                    slot.outputs = tree_map_only(
+                        torch.Tensor,
+                        lambda t: torch.empty_like(
+                            t, memory_format=torch.contiguous_format
+                        ),
+                        outputs,
+                    )
+                # the copy the graph will run, compiled outside the capture
+                _copy_outputs(slot.outputs, outputs)
                 return outputs[:6]
             self._capture(slot)
         slot.graph.replay()
@@ -429,6 +476,8 @@ class _PostVerifyGraphs:
             self._pool = torch.cuda.graph_pool_handle()
             self._side_stream = torch.cuda.Stream()
             self._main_done, self._commit_done = torch.cuda.Event(), torch.cuda.Event()
+        # the eager warm-ups allocated the slot's static outputs
+        assert slot.outputs is not None, "post-verify capture before a warm-up"
         graph = torch.cuda.CUDAGraph()
         with graph_capture(stream=torch.cuda.current_stream()) as ctx:
             with torch.cuda.graph(
@@ -437,7 +486,7 @@ class _PostVerifyGraphs:
                 stream=ctx.stream,
                 capture_error_mode="thread_local",
             ):
-                outputs = self._body(slot)
+                _copy_outputs(slot.outputs, self._body(slot))
         # Captured after the main graph in the same pool and replayed after it.
         commit_graph = torch.cuda.CUDAGraph()
         self._side_stream.wait_stream(torch.cuda.current_stream())
@@ -447,19 +496,40 @@ class _PostVerifyGraphs:
             stream=self._side_stream,
             capture_error_mode="thread_local",
         ):
-            self._commit(slot, outputs)
+            self._commit(slot, slot.outputs)
         torch.cuda.current_stream().wait_stream(self._side_stream)
-        slot.graph, slot.commit_graph, slot.outputs = graph, commit_graph, outputs
+        slot.graph, slot.commit_graph = graph, commit_graph
         logger.info(
             "Captured the EAGLE post-verify graphs for batch size %d",
             slot.num_requests,
         )
 
 
+def _copy_outputs(dsts: tuple, srcs: tuple) -> None:
+    """Copy a round's outputs into a slot's static ones of the same structure, shapes
+    and dtypes, as the graph runners fill their static buffers: one grouped copy, a
+    single launch while every output has at most 8192 elements."""
+    from sglang.srt.model_executor.runner_utils.buffers import _grouped_foreach_copy_
+
+    dst_leaves, dst_spec = tree_flatten(dsts)
+    src_leaves, src_spec = tree_flatten(srcs)
+    assert dst_spec == src_spec, "post-verify outputs changed structure"
+    pairs = [(d, s) for d, s in zip(dst_leaves, src_leaves) if s is not None]
+    for d, s in pairs:
+        assert d.shape == s.shape and d.dtype == s.dtype, (
+            f"post-verify output changed: {tuple(s.shape)} {s.dtype}, "
+            f"static buffer {tuple(d.shape)} {d.dtype}"
+        )
+    _grouped_foreach_copy_([d for d, _ in pairs], [s for _, s in pairs])
+
+
 def _post_verify_inputs(
-    batch: ScheduleBatch, verify_input: Any
+    batch: ScheduleBatch,
+    verify_input: Any,
+    state_slots: Optional[ForwardStateSlots] = None,
 ) -> dict[str, torch.Tensor]:
-    """The round's inputs the post-verify graphs read, staged into fixed buffers."""
+    """The round's inputs the post-verify graphs read, staged into fixed buffers.
+    ``state_slots``: the verify forward's own, which the mamba commit writes."""
     info = batch.sampling_info
     inputs = {
         "draft_tokens": verify_input.draft_token,
@@ -469,10 +539,16 @@ def _post_verify_inputs(
         "seq_lens": batch.seq_lens,
         "req_pool_indices": batch.req_pool_indices,
     }
-    if not info.is_all_greedy:
+    if not info.facts.all_greedy:
         inputs.update(
             temperatures=info.temperatures, top_ks=info.top_ks, top_ps=info.top_ps
         )
     if batch.mamba_track_indices is not None:
         inputs["track_indices"] = batch.mamba_track_indices
+    if state_slots is not None:
+        inputs["state_slots"] = state_slots.working
+        if state_slots.track is not None:
+            inputs["track_state_slots"] = state_slots.track
+        if state_slots.ring is not None:
+            inputs["ring_rows"] = state_slots.ring
     return inputs
