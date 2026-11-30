@@ -26,6 +26,8 @@ def _scheduler():
     scheduler.spec_algorithm.is_dflash_family.return_value = False
     scheduler.spec_algorithm.is_uno.return_value = False
     scheduler._try_apply_padded_mm_input_ids.return_value = False
+    scheduler._lacks_decode_peer.return_value = False
+    scheduler.uocr_runtime = None
     scheduler.max_req_input_len = 1 << 20
     scheduler._handle_generate_request = functools.partial(
         Scheduler._handle_generate_request, scheduler
@@ -42,6 +44,7 @@ def _request():
         pp_prefetch_ticketed=False,
         return_logprob=False,
         logprob_start_len=-1,
+        token_ids_logprob_rows=None,
         return_routed_experts=True,
         routed_experts_start_len=-1,
     )
