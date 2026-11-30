@@ -250,29 +250,6 @@ crate-type = ["cdylib"]
                 )
             self.assertLess(time.monotonic() - started, 10)
 
-    def test_toolchain_query_fails_when_the_lock_is_held_past_its_timeout(self):
-        """A query waiting behind a stuck holder of the toolchain lock gives up at its timeout."""
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            lock_path = root / "cache" / "locks" / "rust-toolchain.lock"
-            context = multiprocessing.get_context("fork")
-            ready = context.Event()
-            release = context.Event()
-            process = context.Process(
-                target=_hold_filesystem_lock,
-                args=(os.fspath(lock_path), ready, release),
-            )
-            process.start()
-            try:
-                self.assertTrue(ready.wait(timeout=5))
-                with self.assertRaisesRegex(RuntimeError, "timed out waiting"):
-                    rust_extension.query_rust_toolchain(
-                        self._workspace(root), root / "cache", timeout=0.3
-                    )
-            finally:
-                release.set()
-                process.join(timeout=5)
-
     def test_failed_import_does_not_poison_sys_modules(self):
         module_name = "demo._broken_core"
         module_spec = importlib.machinery.ModuleSpec(

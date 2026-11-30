@@ -44,7 +44,6 @@ _RUST_TREE_CORE_MANIFEST = (
     Path(__file__).resolve().parents[5] / "rust" / "sglang-radix-tree" / "Cargo.toml"
 )
 logger = logging.getLogger(__name__)
-# Arbitrary; startup falls back to the Python TreeCore rather than wait on rustup.
 _TOOLCHAIN_PROBE_TIMEOUT_S = 10.0
 
 # The id the native core stores each family's slot by. The native core keeps

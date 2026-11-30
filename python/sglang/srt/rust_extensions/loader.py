@@ -44,7 +44,6 @@ _BUILD_ENVIRONMENT_VARIABLES = (
 )
 
 _RUST_WORKSPACE = Path(__file__).resolve().parents[4] / "rust"
-# Arbitrary; long enough for rustup to install the pinned toolchain on first use.
 _TOOLCHAIN_QUERY_TIMEOUT_S = 300.0
 
 
@@ -337,9 +336,7 @@ def query_rust_toolchain(
     """The cargo and rustc versions that key cached builds of ``workspace``.
 
     Queried under a cache lock: rustup may install the pinned toolchain on first
-    use, and concurrent installs fail. ``timeout`` bounds the lock wait and both
-    queries together, so a stuck rustup fails the query instead of hanging
-    every process that shares the cache.
+    use, and concurrent installs fail. ``timeout`` bounds the lock wait and both queries.
     """
     deadline = time.monotonic() + timeout
     lock_path = _cache_root(cache_dir) / "locks" / "rust-toolchain.lock"
