@@ -324,8 +324,7 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
         return_logprob=slot.return_logprob,
     )
     # Post-verify graph eligibility excludes every stage, seeded, and min-p round,
-    # so the slot's facts hold all that eagle_sample reads, and it accepts the
-    # model's logits as they are.
+    # so the slot's facts hold all that eagle_sample reads.
     verify = VerifyStep(
         batch=batch, facts=slot.facts, watermark=None, watermark_full_mask=True
     )
