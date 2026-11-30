@@ -22,7 +22,6 @@ TEST_MODEL = os.environ.get("NIXL_EP_TEST_MODEL", DEFAULT_MLA_MODEL_NAME_FOR_TES
 os.environ.setdefault("SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK", "1024")
 
 
-@unittest.skip("Draft selector: validate one EP test per CI run")
 class TestNixlEPTP(CustomTestCase):
     @classmethod
     def setUpClass(cls):
