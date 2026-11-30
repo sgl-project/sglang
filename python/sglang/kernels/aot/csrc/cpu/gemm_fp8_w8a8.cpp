@@ -23,12 +23,7 @@ bool cpublas_could_pack() {
   if (cpublas_checked) {
     return cpublas_can_pack;
   }
-#ifdef CPUBLAS_BRGEMM_F8F8BF16
-  std::cout << "Using F8F8 packing..." << std::endl;
   cpublas_can_pack = at::native::cpublas::could_pack(at::kFloat8_e4m3fn);
-#else
-  cpublas_can_pack = at::native::cpublas::could_pack(at::kBFloat16);
-#endif
   cpublas_checked = true;
   return cpublas_can_pack;
 }
@@ -422,8 +417,7 @@ void _float8_linear_impl(
 
 // W8A8 FP8 is only a win with native AMX-FP8; emulated FP8 on other Xeons is slower and less accurate than W8A16.
 bool fp8_w8a8_supported_cpu() {
-#if defined(__x86_64__) && defined(CPU_CAPABILITY_AVX512) && defined(CPUBLAS_BRGEMM_F8F8BF16) && \
-    defined(CPUBLAS_BRGEMM_F8F8F32)
+#if defined(__x86_64__) && defined(CPU_CAPABILITY_AVX512) && defined(CPUBLAS_BRGEMM_F8F8F32)
   static const bool supported = __builtin_cpu_supports("amx-fp8") && cpublas_could_pack();
   return supported;
 #else
