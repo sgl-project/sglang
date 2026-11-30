@@ -166,17 +166,18 @@ def _deterministic_inference() -> bool:
 def fused_hc_mix_supported(
     hyper_input_normed: torch.Tensor, w_down: torch.Tensor, w_up: torch.Tensor
 ) -> bool:
+    is_musa = hyper_input_normed.device.type == "musa"
     # The persistent kernel accumulates the down projection with
     # device-scope atomics, so summation order varies across replays.
-    if _deterministic_inference():
+    if _deterministic_inference() and not is_musa:
         return False
     return (
         not _is_npu
-        and hyper_input_normed.is_cuda
+        and (hyper_input_normed.is_cuda or is_musa)
         and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
         and w_down.dtype == hyper_input_normed.dtype
         and w_up.dtype == hyper_input_normed.dtype
-        and hyper_input_normed.shape[0] <= _FUSED_MIX_MAX_ROWS
+        and (is_musa or hyper_input_normed.shape[0] <= _FUSED_MIX_MAX_ROWS)
         and hyper_input_normed.dim() == 2
         and hyper_input_normed.shape[1] % 2048 == 0
         and hyper_input_normed.is_contiguous()
@@ -193,6 +194,11 @@ def fused_hc_mix(
     hs: int,
 ) -> torch.Tensor:
     rows, k = hyper_input_normed.shape
+    if hyper_input_normed.device.type == "musa":
+        from sglang.kernels.ops.gemm.hc_mix_triton import hc_mix_triton
+
+        return hc_mix_triton(hyper_input_normed, w_down, w_up, hc, hs)
+
     lowrank = w_down.shape[0]
     rows_pad = 16
     device = hyper_input_normed.device

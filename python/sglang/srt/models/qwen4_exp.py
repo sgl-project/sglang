@@ -110,9 +110,10 @@ from sglang.srt.runtime_context import (
     get_parallel,
     linear_attn_parallel_group,
 )
-from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_npu, logger
+from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_musa, is_npu, logger
 
 _is_cuda = is_cuda()
+_is_musa = is_musa()
 _is_npu = is_npu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
 
@@ -606,7 +607,7 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if (
             not _is_npu
-            and x.is_cuda
+            and (x.is_cuda or _is_musa)
             and self._jit_group_size is not None
             and x.dtype in (torch.bfloat16, torch.float16)
         ):

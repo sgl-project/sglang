@@ -9,8 +9,9 @@ import triton
 import triton.language as tl
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.utils import is_hip, is_npu
+from sglang.srt.utils import is_hip, is_musa, is_npu
 
+_is_musa = is_musa()
 _is_npu = is_npu()
 
 
@@ -46,8 +47,8 @@ def qsa_fast_topk(
         # valid interval. Unsupported metadata/errors must not silently fall back.
         return fast_topk(logits, lengths, topk, starts)
 
-    if logits.is_cuda:
-        if is_batch_invariant_mode_enabled() and not is_hip():
+    if logits.is_cuda or _is_musa:
+        if is_batch_invariant_mode_enabled() and not is_hip() and not _is_musa:
             from flashinfer import TopKTieBreak, top_k_ragged_transform
 
             return top_k_ragged_transform(
@@ -60,12 +61,12 @@ def qsa_fast_topk(
                 dsa_graph_safe=True,
                 row_starts=starts,
             )
-        if topk == 512:
+        if topk == 512 or _is_musa:
             # Prefer the JIT kernel: it ships with the sglang python package,
             # so top-k 512 works regardless of the installed sgl_kernel version.
             from sglang.kernels.ops.attention.fast_topk import fast_topk
 
-            return fast_topk(logits, lengths, topk=512, row_starts=starts)
+            return fast_topk(logits, lengths, topk=topk, row_starts=starts)
 
         from sgl_kernel import top_k as top_k_module
 

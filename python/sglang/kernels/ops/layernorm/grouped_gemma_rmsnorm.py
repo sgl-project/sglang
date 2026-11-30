@@ -65,6 +65,13 @@ def grouped_gemma_rmsnorm(
     -------
     Normalized tensor, same shape/dtype as input.
     """
+    if input.device.type == "musa":
+        from sglang.kernels.ops.layernorm.grouped_gemma_rmsnorm_triton import (
+            grouped_gemma_rmsnorm_triton,
+        )
+
+        return grouped_gemma_rmsnorm_triton(input, weight, group_size, eps, out)
+
     hidden_size = input.size(-1)
     x = input.reshape(-1, hidden_size)
     if out is None:

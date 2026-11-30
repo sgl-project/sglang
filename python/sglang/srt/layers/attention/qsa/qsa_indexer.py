@@ -34,9 +34,10 @@ from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_musa, is_npu
 from sglang.srt.utils.device import is_gfx95_supported
 
+_is_musa = is_musa()
 _is_npu = is_npu()
 
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
@@ -540,7 +541,7 @@ class QSAIndexer(MultiPlatformOp):
         # their scores, and never reads past a row's length.
         use_fast_topk = (
             not _is_npu
-            and q.is_cuda
+            and (q.is_cuda or _is_musa)
             and self.block_topk == 512
             and not is_batch_invariant_mode_enabled()
         )
