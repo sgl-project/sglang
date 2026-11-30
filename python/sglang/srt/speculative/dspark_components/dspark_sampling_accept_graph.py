@@ -39,7 +39,7 @@ import torch
 
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import RejectionNoise
 from sglang.srt.distributed.parallel_state import graph_capture
-from sglang.srt.sampling.sampling_pipeline import VerifyRoute
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     AcceptOuts,
@@ -58,11 +58,7 @@ class GraphSamplingInfo(msgspec.Struct, frozen=True):
     batch without top-k / top-p / min-p."""
 
     temperatures: torch.Tensor
-    is_all_greedy: bool = False
-    is_any_greedy: bool = False
-    need_top_k_sampling: bool = False
-    need_top_p_sampling: bool = False
-    need_min_p_sampling: bool = False
+    facts: SamplingFacts = SamplingFacts()
 
 
 def sampling_accept_commit_lens(
@@ -95,10 +91,11 @@ def sampling_accept_commit_lens(
         candidates=io.candidates,
         target_logits=io.logits,
         draft_block=draft_block,
-        # params.temperatures is the batch's, clamped at 1e-5 (resolve_draft_params).
+        # params.temperatures is the batch's, clamped at 1e-5
+        # (resolve_draft_params_by_slot).
+        # Default facts: only steps without logit edits or truncated sampling
+        # reach here.
         sampling_info=GraphSamplingInfo(temperatures=params.temperatures[:bs]),
-        # Only steps without logit adjustments or truncated sampling reach here.
-        route=VerifyRoute(adjusts_logits=False, need_truncated_sampling=False),
         draft_input=None,
         gamma=stride - 1,
         verify_num_draft_tokens=stride,

@@ -21,7 +21,6 @@ import signal
 import threading
 import time
 from array import array
-from itertools import chain
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -64,9 +63,10 @@ from sglang.srt.rust_server.config import (
 )
 from sglang.srt.rust_server.multimodal import (
     MM_TRANSPORT_STATS,
-    RUST_MM_FAMILIES,
+    PythonMmFallback,
     RustMmProcessor,
     RustMmSpec,
+    RustMmVideoSpec,
     settle_shm_buffers,
 )
 from sglang.srt.rust_server.warmups import (
@@ -85,8 +85,8 @@ from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq, BatchTokenIDOutput
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.req_types import MultimodalProcessorOutput
-    from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.rust_extensions._server import MmSpec, Server
     from sglang.srt.server_args import ServerArgs
@@ -217,6 +217,7 @@ class RustServer:
         self.http_port = http_port
         self.mm_spec = mm_spec
         self._multimodal_enabled = mm_spec is not None
+        self._python_mm_fallback = False
         self._mm_cache_namespace: Optional[str] = None
         self._max_per_poll = max_per_poll
         # The engine-level startup timings `/server_info` reports, set once
@@ -306,37 +307,48 @@ class RustServer:
 
     @classmethod
     def _resolve_multimodal(cls, scheduler: Scheduler) -> Optional[RustMmSpec]:
-        """Resolve the built-in Rust MM pipeline for a multimodal model, and
-        refuse a model it cannot serve. ``launch`` calls this before the
-        listener binds, so a refused model never accepts a connection. A
-        model package whose ``_start_multimodal`` starts its own pipeline
-        overrides this to return ``None``; its server admits no generation
-        request until that pipeline starts."""
+        """Resolve the built-in Rust MM pipeline for a multimodal model, or
+        ``None`` to serve it with the Python processor (no pipeline, or
+        ``SGLANG_FORCE_PYTHON_MM_PROCESSOR``). A model package whose
+        ``_start_multimodal`` starts its own pipeline overrides this to return
+        ``None``; its server admits no generation request until that
+        pipeline starts."""
+        if envs.SGLANG_FORCE_PYTHON_MM_PROCESSOR.get():
+            logger.info(
+                "rust server: SGLANG_FORCE_PYTHON_MM_PROCESSOR is set; "
+                "the Rust MM workers run SGLang's Python multimodal processor"
+            )
+            return None
         mm_spec = RustMmProcessor(
             server_args=scheduler.server_args,
             model_config=scheduler.model_config,
             processor=scheduler.processor,
         ).resolve_spec()
         if mm_spec is None:
-            supported = sorted(
-                set(chain.from_iterable(f.model_types for f in RUST_MM_FAMILIES))
-            )
-            raise RuntimeError(
-                "SGLANG_RUST_SERVER=1: no Rust MM pipeline for "
-                f"model_type={scheduler.model_config.hf_config.model_type!r} "
-                f"(supported: {', '.join(supported)}; "
-                "images only). Pass --disable-multimodal to serve it text-only, "
-                "or unset SGLANG_RUST_SERVER."
+            logger.warning(
+                "rust server: no Rust MM pipeline for model_type=%r; "
+                "the Rust MM workers run SGLang's Python multimodal processor",
+                scheduler.model_config.hf_config.model_type,
             )
         return mm_spec
 
     def _start_multimodal(self, scheduler: Scheduler) -> None:
-        """Start the Rust workers for the pipeline ``launch`` resolved."""
-        assert self.mm_spec is not None
-        self.server.start_mm_workers(
-            self._build_mm_spec(self.mm_spec),
-            get_mm().mm_processor_worker_num or RustMmProcessor.AUTO_MM_WORKERS,
-        )
+        """Start the MM workers for the pipeline ``launch`` resolved, or for
+        the Python processor when it resolved none."""
+        workers = get_mm().mm_processor_worker_num or RustMmProcessor.AUTO_MM_WORKERS
+        if self.mm_spec is None:
+            self._python_mm_fallback = True
+            self.server.start_python_mm_workers(
+                PythonMmFallback(
+                    server_args=scheduler.server_args,
+                    model_config=scheduler.model_config,
+                    processor=scheduler.processor,
+                    max_req_input_len=scheduler.max_req_input_len,
+                ),
+                workers,
+            )
+        else:
+            self.server.start_mm_workers(self._build_mm_spec(self.mm_spec), workers)
 
     @staticmethod
     def _server_core_budget(allowed_core_count: int, mm_workers: int) -> int:
@@ -505,10 +517,6 @@ class RustServer:
             cpu_share=frontend_cpu_share,
         )
 
-        # Multimodal models must have a Rust pipeline — there is no Python
-        # fallback. The listener answers as soon as the server is constructed
-        # (a multimodal one admits generation requests once `_start_multimodal`
-        # starts its pool), so refuse a model without one first.
         mm_spec = (
             cls._resolve_multimodal(scheduler)
             if scheduler.model_config.is_multimodal
@@ -773,7 +781,8 @@ class RustServer:
         A wrapper only translates: it may build ``ShmPointerMMData`` stubs from
         a ``ShmBuffer``'s name, and the segment stays valid for every TP rank
         because ``drain`` settles its ownership after the wrapper returns."""
-        assert self.mm_spec is not None
+        if self.mm_spec is None:
+            return PythonMmFallback.unwrap(buffers)
         return RustMmProcessor.wrap_encoded(self.mm_spec, buffers)
 
     def set_startup_time(self, scheduler_startup_time: Dict[str, Any]) -> None:
@@ -858,9 +867,11 @@ class RustServer:
         elapses. Without --sleep-on-idle, return at once, so the idle loop
         polls the ring without blocking as Python's polls its sockets: a parked
         thread starts each request's step on a cold core. A subclass that
-        holds drained requests back still parks on those.
+        holds drained requests back still parks on those. The Python MM
+        fallback always parks: its processor thread needs the GIL a polling
+        loop holds.
         """
-        if get_device().sleep_on_idle:
+        if get_device().sleep_on_idle or self._python_mm_fallback:
             self.server.wait_request(timeout_ms)
 
     def drain(self, max_recv: int) -> List[Any]:
@@ -956,8 +967,8 @@ class RustServer:
             obj.token_ids_logprob = token_ids_logprob.tolist()
         if self._multimodal_enabled and "mm.meta" in buffers:
             # Wrapping the worker's buffers into tensors is the only Python
-            # step of the Rust path; a text-only request on a multimodal
-            # model carries no `mm.*` buffers.
+            # step of the Rust pipeline (the Python fallback unpickles); a
+            # text-only request on a multimodal model carries no `mm.*` buffers.
             obj.mm_inputs = self._wrap_mm_result(buffers)
             if self._mm_cache_namespace is None:
                 raise RuntimeError("Rust multimodal cache namespace is not initialized")
@@ -968,7 +979,9 @@ class RustServer:
                     )
                 # Bind all wrappers, including external packages. Only the
                 # 32-byte worker digest is hashed on the scheduler thread.
-                item.bind_processor_fingerprint(self._mm_cache_namespace)
+                # A Python processor (the fallback) has bound its own items.
+                if item.processor_fingerprint is None:
+                    item.bind_processor_fingerprint(self._mm_cache_namespace)
             if obj.mm_inputs.padded_input_ids is not None:
                 obj.mm_inputs.padded_input_ids = obj.mm_inputs.build_padded_input_ids(
                     obj.mm_inputs.input_ids, obj.mm_inputs.mm_items
@@ -1301,6 +1314,35 @@ class RustServer:
             image_mean=spec.image_mean,
             image_std=spec.image_std,
             resample=resample,
+            video=cls._build_mm_video_spec(ext, spec.video),
+        )
+
+    @staticmethod
+    def _build_mm_video_spec(ext, video: Optional[RustMmVideoSpec]):
+        """The extension's ``MmVideoSpec`` for ``RustMmVideoSpec``, or ``None``."""
+        if video is None:
+            return None
+        sampling = video.sampling
+        return ext.MmVideoSpec(
+            video_token_id=video.video_token_id,
+            vision_start_token_id=video.vision_start_token_id,
+            vision_end_token_id=video.vision_end_token_id,
+            patch_size=video.patch_size,
+            merge_size=video.merge_size,
+            temporal_patch_size=video.temporal_patch_size,
+            min_pixels=video.min_pixels,
+            max_pixels=video.max_pixels,
+            image_mean=video.image_mean,
+            image_std=video.image_std,
+            config=sampling.config,
+            fps=sampling.fps,
+            min_frames=sampling.min_frames,
+            max_frames=sampling.max_frames,
+            frame_factor=sampling.frame_factor,
+            factor=sampling.factor,
+            sampling_min_pixels=sampling.min_pixels,
+            sampling_max_pixels=sampling.max_pixels,
+            sampling_total_pixels=sampling.total_pixels,
         )
 
 
