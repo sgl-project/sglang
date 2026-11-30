@@ -299,13 +299,14 @@ Docker images for Ascend NPU are available in two types:
 
 - **Stable release** — validated version with a specific tag, e.g., `quay.io/ascend/sglang:v0.5.18-cann9.0.0-a3`.
   Recommended for production deployments.
-- **Daily build** — includes the latest development changes, e.g., `quay.io/ascend/sglang:main-cann9.1.0-a3`. Use this
-  if you need the latest features or bug fixes that have not yet been included in a stable release. CANN 9.2.0 has no
-  daily builds published yet, so daily-build tags are currently available only for CANN 9.1.0.
+- **Daily build** — includes the latest development changes. Daily builds can be found at
+  [quay.io/ascend/sglang](https://quay.io/ascend/sglang), e.g., `quay.io/ascend/sglang:main-cann9.2.0-a3` (A3 Series)
+  and `quay.io/ascend/sglang:main-cann9.2.0-950` (950PR/DT Series). Use this if you need the latest features or bug
+  fixes that have not yet been included in a stable release.
 
 {/* TODO: Interim explanation (CANN 9.2.0 has no stable release yet). Remove it and update the example image to the stable release once it is published. */}
 CANN 9.2.0 has no stable release yet, so use the latest validated build instead, e.g.,
-`swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051`. These
+`swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060`. These
 `cann9.2.0-<device>-B<NN>` tags are validated builds, not stable releases.
 
 If you encounter issues with a stable release, try switching to a daily build to see if the issue has been resolved in the latest development version.
@@ -330,7 +331,7 @@ model-weights or cache mounts from the original command, and drop `-e ASCEND_VIS
 # ============================================================
 
 NAME=sglang
-IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051
+IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
 
 # A full A3 Series node exposes /dev/davinci0 through /dev/davinci15 (ids are DIE-level)
 docker run -itd --shm-size=16g --name "$NAME" \
@@ -373,7 +374,7 @@ docker run -itd --shm-size=16g --name "$NAME" \
 # ============================================================
 
 NAME=sglang
-IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B051
+IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060
 
 # A full 950PR/DT Series node exposes /dev/davinci0 through /dev/davinci7
 docker run -itd --shm-size=16g --name "$NAME" \
