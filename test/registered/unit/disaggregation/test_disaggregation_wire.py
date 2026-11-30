@@ -52,11 +52,13 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
 from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.mooncake.wire.v1 import MooncakeExport
+from sglang.srt.disaggregation.nixl.buffers import BufferKeys as NixlBufferKeys
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.nixl.peer_info import (
     KVArgsRegisterInfo as NixlKVArgsRegisterInfo,
 )
 from sglang.srt.disaggregation.nixl.peer_info import TransferInfo as NixlTransferInfo
+from sglang.srt.disaggregation.nixl.transport import NixlTransport
 from sglang.srt.disaggregation.nixl.wire.v1 import (
     NixlExport,
     NixlUnifiedLayout,
@@ -2896,6 +2898,7 @@ class TestNixlWireHv1Tv1(CustomTestCase):
             kv_data_mem_kinds=["VRAM", "DRAM"],
             kv_layer_ids=[0, 1],
             aux_data_ptrs=[0x3000],
+            aux_data_lens=[4096],
             aux_item_lens=[64],
             state_data_ptrs=[[0x4000, 0x5000]],
             state_data_lens=[[256, 512]],
@@ -2922,9 +2925,23 @@ class TestNixlWireHv1Tv1(CustomTestCase):
         manager.exchange_aux_item_lens = True
         manager.local_ip = "10.0.0.2"
         manager.rank_port = 7000
-        manager.transport = SimpleNamespace(
-            agent_name="decode-agent", agent_metadata=b"\x00agent-metadata"
+        # The registration is built from what the transport exports.
+        manager.transport = NixlTransport(
+            agent=SimpleNamespace(
+                name="decode-agent",
+                get_agent_metadata=lambda: b"\x00agent-metadata",
+                register_memory=lambda descs, mem_type: descs,
+            )
         )
+        manager._local_keys = NixlBufferKeys.for_buffers(
+            manager.kv_args.kv_data_ptrs,
+            manager.kv_args.aux_data_ptrs,
+            manager.kv_args.state_data_ptrs,
+        )
+        manager._staging_keys = {}
+        manager.register_buffer_to_engine()
+        if staging:
+            manager._register_staging_memory(0x9000, 4096)
         manager._peer_agents = {}
         manager.wire_codec = WireCodec(
             transport=TransportId.NIXL,

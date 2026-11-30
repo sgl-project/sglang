@@ -70,6 +70,7 @@ from sglang.srt.disaggregation.nixl.peer_info import (
     normalize_kv_mem_kinds,
 )
 from sglang.srt.disaggregation.nixl.transport import (
+    NixlBufferExport,
     NixlHandle,
     NixlRemoteBuffers,
     NixlTransport,
@@ -1981,10 +1982,17 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
         self.transport.register_all(
             [
-                Registration(key=key, ptr=ptr, length=lens[key], device=devices[key])
+                Registration(
+                    key=key,
+                    ptr=ptr,
+                    # A zero-pointer state tensor is recorded empty: NIXL never
+                    # registers it and nothing writes it.
+                    length=(
+                        0 if ptr == 0 and key.kind == BufferKind.STATE else lens[key]
+                    ),
+                    device=devices[key],
+                )
                 for key, ptr in keyed_ptrs
-                # A zero-pointer state tensor stays unregistered; nothing writes it.
-                if ptr != 0 or key.kind != BufferKind.STATE
             ]
         )
 
@@ -2005,12 +2013,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if decode_kv_args.staging_base_ptr:
             bases[PEER_STAGING_KEY] = decode_kv_args.staging_base_ptr
             devices[PEER_STAGING_KEY] = decode_kv_args.gpu_id
-        remote = self.transport.import_registration(
+        # The export the decode's transport made, rebuilt from the registration
+        # frames that carry it.
+        export = NixlBufferExport(
             agent_name=decode_kv_args.agent_name,
             metadata=decode_kv_args.agent_metadata,
-            bases=bases,
-            devices=devices,
+            bases=list(bases.values()),
+            devices=[devices[key] for key in bases],
         )
+        remote = self.transport.import_buffers(desc=export, keys=list(bases))
         return PeerBuffers(remote=remote, keys=keys)
 
     def _add_remote_peer(self, decode_kv_args: KVArgsRegisterInfo):
@@ -3720,12 +3731,21 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     def _registration(self) -> KVArgsRegisterInfo:
         """This decode rank's own REGISTER contents."""
         kv_args = self.kv_args
+        export_keys = self._local_keys.flat()
+        num_keys = len(export_keys)
         if self.enable_staging and self._staging_ctx.allocator is not None:
             allocator = self._staging_ctx.allocator
-            staging_base_ptr = allocator.get_base_ptr()
+            export_keys.append(self._staging_keys[allocator.get_base_ptr()])
             staging_total_size = allocator.get_total_size()
         else:
-            staging_base_ptr = staging_total_size = 0
+            staging_total_size = 0
+        # The agent name and metadata, each buffer's address, the staging
+        # ring's and the KV memory kinds are the transport's export.
+        export = self.transport.export_buffers(export_keys)
+        kv_ptrs, aux_ptrs, state_ptrs = self._local_keys.unflatten(
+            export.bases[:num_keys]
+        )
+        staging_bases = export.bases[num_keys:]
         if kv_args.kv_item_lens:
             dst_kv_item_len = kv_args.kv_item_lens[0]
             dst_num_slots = num_kv_slots(kv_args.kv_data_lens, kv_args.kv_item_lens)
@@ -3735,15 +3755,17 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             room="None",
             endpoint=self.local_ip,
             dst_port=self.rank_port,
-            agent_name=self.transport.agent_name,
-            agent_metadata=self.transport.agent_metadata,
-            dst_kv_ptrs=list(kv_args.kv_data_ptrs),
-            dst_kv_mem_kinds=list(kv_args.kv_data_mem_kinds),
-            dst_aux_ptrs=list(kv_args.aux_data_ptrs),
+            agent_name=export.agent_name,
+            agent_metadata=export.metadata,
+            dst_kv_ptrs=kv_ptrs,
+            dst_kv_mem_kinds=export.mem_kinds[: len(kv_ptrs)],
+            dst_aux_ptrs=aux_ptrs,
             dst_aux_item_lens=(
                 list(kv_args.aux_item_lens) if self.exchange_aux_item_lens else None
             ),
-            dst_state_data_ptrs=[list(ptrs) for ptrs in kv_args.state_data_ptrs or []],
+            dst_state_data_ptrs=state_ptrs,
+            # With the memory kinds, how the peer learns each buffer's device;
+            # from kv_args, as an export of host-only buffers names no GPU.
             gpu_id=kv_args.gpu_id,
             decode_tp_size=self.attn_tp_size,
             decode_tp_rank=kv_args.engine_rank,
@@ -3759,7 +3781,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 list(dims) for dims in kv_args.state_dim_per_tensor or []
             ],
             dst_state_layer_ids=[list(ids) for ids in kv_args.state_layer_ids],
-            staging_base_ptr=staging_base_ptr,
+            staging_base_ptr=staging_bases[0] if staging_bases else 0,
             staging_total_size=staging_total_size,
             dst_state_data_lens=[list(lens) for lens in kv_args.state_data_lens or []],
             dst_unified_layout=self._unified_wire_layout(),
