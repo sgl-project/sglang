@@ -29,16 +29,19 @@ def calculate_goodput(
     for output in outputs:
         if not output.success:
             continue
-        # A single-token response has no inter-token interval; its TPOT counts as 0.
-        tpot = 0.0
-        if output.output_len > 1:
-            tpot = (output.latency - output.ttft) / (output.output_len - 1)
-        observed_ms = {
-            "ttft": output.ttft * 1000,
-            "tpot": tpot * 1000,
-            "e2el": output.latency * 1000,
-        }
-        met = [name for name, slo in goodput_slos.items() if observed_ms[name] <= slo]
+        observed_ms = {"e2el": output.latency * 1000}
+        if output.ttft > 0:
+            observed_ms["ttft"] = output.ttft * 1000
+            # A single-token response has no inter-token interval.
+            tpot = 0.0
+            if output.output_len > 1:
+                tpot = (output.latency - output.ttft) / (output.output_len - 1)
+            observed_ms["tpot"] = tpot * 1000
+        met = [
+            name
+            for name, slo in goodput_slos.items()
+            if name in observed_ms and observed_ms[name] <= slo
+        ]
         for name in met:
             num_met[name] += 1
         if len(met) == len(goodput_slos):
