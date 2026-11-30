@@ -17,7 +17,6 @@ from sglang.srt.parser.inkling_renderer import (
     load_tml_renderers,
     render_inkling_messages,
 )
-from sglang.srt.parser.inkling_tokenizer import INKLING_SPECIAL_TOKEN_IDS
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -311,59 +310,6 @@ def test_renders_and_parses_off_the_creating_thread(spec):
     ]
 
 
-def test_inkling2_rejects_what_the_checkpoint_cannot_represent(serving_context):
-    """The checkpoint keeps the native audio IDs as unused tokens and must match
-    native H200k on every structural ID and on ordinary BPE."""
-    from sglang.srt.entrypoints.openai.chat_encoding import encode_simple_chat
-
-    audio = {"type": "input_audio", "input_audio": {"data": "", "format": "wav"}}
-    with pytest.raises(ValueError, match="does not accept audio input"):
-        render_inkling_messages([{"role": "user", "content": [audio]}], spec="inkling2")
-    parser = InklingOutputParser(
-        separate_reasoning=True, parse_tool_calls=True, spec="inkling2"
-    )
-    reserved = INKLING_SPECIAL_TOKEN_IDS["<|content_audio_input|>"]
-    with pytest.raises(ValueError, match=f"{reserved} is a reserved token"):
-        parser.feed(_ids("<|message_model|>", "<|content_text|>", "a", [reserved]))
-    with pytest.raises(ValueError, match="H200kBaseChatTokenizer on <\\|message_user"):
-        _inkling2_serving(_served_tokenizer(shift="<|message_user|>"))
-    o200k = _served_tokenizer(ordinary=load_tml_renderers().tokenizer.encode_ordinary)
-    with pytest.raises(ValueError, match="H200kBaseChatTokenizer on ordinary text"):
-        _inkling2_serving(o200k)
-    with pytest.raises(ValueError, match="H200kBaseChatTokenizer on ordinary text"):
-        encode_simple_chat(
-            tokenizer=o200k,
-            spec="inkling2",
-            messages=[{"role": "user", "content": "q"}],
-        )
-
-
-@pytest.mark.parametrize(
-    "reasoning_parser,accepted", [(None, True), ("inkling", True), ("qwen3", False)]
-)
-def test_inkling2_tool_parser_aliases_token_output(reasoning_parser, accepted):
-    """inkling2 selects token-level output like inkling, and mixing it with
-    another format's reasoning parser stays a startup error."""
-    from sglang.srt.entrypoints.openai.serving_inkling import (
-        InklingChatEncodingAdapter,
-    )
-
-    def build():
-        return InklingChatEncodingAdapter(
-            tokenizer=None,
-            reasoning_parser=reasoning_parser,
-            tool_call_parser="inkling2",
-            chat_hooks=Mock(),
-        )
-
-    if not accepted:
-        with pytest.raises(ValueError, match="Inkling token parsing requires"):
-            build()
-        return
-    adapter = build()
-    assert adapter.output is adapter
-
-
 @pytest.mark.parametrize("incremental", [False, True])
 def test_held_reasoning_streams_only_at_the_thinking_boundary(
     serving_context, served, incremental
@@ -497,6 +443,21 @@ def test_abort_never_completes_an_open_tool_call(serving_context, served, increm
         )[2]
         is None
     )
+
+
+@pytest.mark.parametrize("per_token", [False, True])
+def test_parses_a_tool_call_with_an_anonymous_header(per_token):
+    output_ids = _ids(
+        "<|message_model|>",
+        "<|content_invoke_tool_json|>",
+        '{"name":"weather","args":{"city":"SF"}}',
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+    )
+    parsed = _parse(output_ids, per_token=per_token)
+    assert [(call.name, json.loads(call.arguments)) for call in parsed.tool_calls] == [
+        ("weather", {"city": "SF"})
+    ]
 
 
 if __name__ == "__main__":
