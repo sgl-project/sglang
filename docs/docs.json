@@ -1012,6 +1012,7 @@
               "docs/advanced_features/llm-d",
               "docs/advanced_features/deterministic_inference",
               "docs/advanced_features/observability",
+              "docs/advanced_features/activation_monitors",
               "docs/advanced_features/model_loading",
               "docs/advanced_features/object_storage",
               "docs/advanced_features/checkpoint_engine",
