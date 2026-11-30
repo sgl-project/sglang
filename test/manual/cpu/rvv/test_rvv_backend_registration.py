@@ -278,11 +278,6 @@ class TestRVVBackendCacheWiring(_RVVBackendTestMixin, unittest.TestCase):
         out = backend.forward_extend(q, k, v, layer, batch, save_kv_cache=False)
 
         backend.token_to_kv_pool.layer_router.layer.return_value.store.assert_not_called()
-        write_loc = backend.token_to_kv_pool.layer_router.layer.return_value.store.call_args.args[
-            1
-        ]
-        self.assertTrue(torch.equal(write_loc.loc, batch.out_cache_loc))
-        self.assertFalse(write_loc.physical)
         backend.extend_fwd_impl.assert_called_once()
         self.assertEqual(tuple(out.shape), (4, 8 * 64))
 
