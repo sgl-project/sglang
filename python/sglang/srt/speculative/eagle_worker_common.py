@@ -31,11 +31,10 @@ from sglang.srt.speculative.eagle_utils import (
     eagle_prepare_for_verify,
     eagle_sample,
 )
+from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.spec_utils import (
-    HostVerifyTree,
     commit_mamba_states_after_verify,
     move_accept_tokens_to_target_kvcache,
-    needs_verify_tree,
     record_stream_each,
     record_stream_for_v2_verify,
 )
@@ -121,7 +120,7 @@ def accept_draft_tree(
     # path: no local keys and no device-drawn forced length.
     if (
         envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-        and not batch.sampling_info.has_custom_logit_processor
+        and not verify.facts.custom_logit_processor
     ):
         local_keys = speculative_runtime_hooks.local_keys
         # Without its forced length on the device, eagle_sample would leave the fused
@@ -140,7 +139,7 @@ def accept_draft_tree(
         sparse_bonus_argmax=sparse_bonus_argmax,
         local_keys=local_keys,
     )
-    verify.cap_tree_accept(accept_lens, accept_index)
+    verify.restrict_tree_accept_to_first_row(accept_lens, accept_index)
     return VerifyAccept(
         tokens=predict, accept_lens=accept_lens, accept_index=accept_index
     )
@@ -532,7 +531,7 @@ def build_eagle_verify_input(
             # Preallocated, or a QLEN_ONLY allocation sized off bs alone.
             seq_lens_sum = 0
         else:
-            seq_lens_sum = bs * target_attn_backend.max_context_len
+            seq_lens_sum = bs * target_worker.model_runner.req_to_token_pool.row_width
 
     prepared_out_cache_loc = None
     prepared_mrope_positions = None
@@ -709,7 +708,6 @@ def run_eagle_verify(
             req_to_token_pool,
             batch,
             target_worker,
-            route=verify.route,
         )
 
     # Cover post-prepare rebinds: draft_token, plan_stream-allocated out_cache_loc.
@@ -750,7 +748,7 @@ def run_eagle_verify(
             verify_input.retrieve_next_sibling,
             verify_input.draft_token.view(verify_input.retrieve_next_token.shape),
         )
-        if needs_verify_tree(batch)
+        if verify.needs_host_tree
         else None
     )
 
@@ -767,7 +765,9 @@ def run_eagle_verify(
     )
     logits_output = forward_batch_output.logits_output
 
-    verify.build_row_inputs(logits_output, tree=host_tree, barrier=grammar_barrier)
+    verify.build_row_inputs(
+        host_tree, logits_output=logits_output, barrier=grammar_barrier
+    )
     kvcache = token_to_kv_pool_allocator.get_kvcache()
     clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
     # SGLang's post-verify graphs when they are on, for a batch they can replay;
@@ -777,7 +777,6 @@ def run_eagle_verify(
         if post_verify_graphs is None or clears_c128
         else post_verify_graphs.run(
             batch=batch,
-            route=verify.route,
             verify_input=verify_input,
             logits_output=logits_output,
             can_run_cuda_graph=can_run_cuda_graph,
