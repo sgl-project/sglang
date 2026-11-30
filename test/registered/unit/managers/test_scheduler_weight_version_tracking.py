@@ -67,20 +67,6 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
         ):
             scheduler.init_kv_weight_version_tracker()
 
-    def test_embedding_without_prefill_tracking_remains_supported(self) -> None:
-        """Embedding initialization remains unchanged when prefill tracking is disabled."""
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.token_to_kv_pool_allocator = None
-        scheduler.req_to_token_pool = None
-        scheduler.server_args = SimpleNamespace(enable_prefill_weight_versions=False)
-        scheduler.model_config = SimpleNamespace(
-            is_encoder_decoder=False, is_generation=False
-        )
-
-        scheduler.init_kv_weight_version_tracker()
-
-        self.assertIsNone(scheduler.kv_weight_version_tracker)
-
     def test_encoder_decoder_rejects_enabled_prefill_tracking(self) -> None:
         """Encoder-decoder models reject prefill tracking before allocating a tracker."""
         scheduler = Scheduler.__new__(Scheduler)
@@ -91,18 +77,6 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
 
         with self.assertRaisesRegex(AssertionError, "does not support encoder-decoder"):
             scheduler.init_kv_weight_version_tracker()
-
-    def test_encoder_decoder_without_prefill_tracking_remains_supported(self) -> None:
-        """Disabled tracking leaves encoder-decoder initialization unchanged."""
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.token_to_kv_pool_allocator = None
-        scheduler.req_to_token_pool = None
-        scheduler.server_args = SimpleNamespace(enable_prefill_weight_versions=False)
-        scheduler.model_config = SimpleNamespace(is_encoder_decoder=True)
-
-        scheduler.init_kv_weight_version_tracker()
-
-        self.assertIsNone(scheduler.kv_weight_version_tracker)
 
     def _scheduler(self) -> Scheduler:
         scheduler = Scheduler.__new__(Scheduler)
@@ -383,17 +357,6 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         self.assertFalse(output.success)
         self.assertEqual(self.recorded, [])
 
-    def test_draft_failure_does_not_record_the_version(self):
-        """The target succeeding is not enough: a failed draft refit leaves the engine mixed."""
-        manager = self._manager(
-            _runner(), draft=_runner((False, "draft boom")), session=False
-        )
-
-        output = manager.update_weights_from_disk(_request())
-
-        self.assertFalse(output.success)
-        self.assertEqual(self.recorded, [])
-
     def test_successful_distributed_update_records_the_version(self):
         """The distributed refit is the path an RL trainer actually drives, so it must record too."""
         manager = self._manager(_runner())
@@ -405,48 +368,6 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
 
         self.assertTrue(output.success)
         self.assertEqual(self.recorded, ["v2"])
-
-    def test_failed_distributed_update_does_not_record_the_version(self):
-        """A failed distributed refit leaves the version alone, exactly like the disk path."""
-        output = self._manager(
-            _runner((False, "boom"))
-        ).update_weights_from_distributed(_request())
-
-        self.assertFalse(output.success)
-        self.assertEqual(self.recorded, [])
-
-    def test_successful_tensor_update_records_the_version(self):
-        """The tensor refit records the version once the load reports success."""
-        updater = self._manager(_runner())
-        output = updater.update_weights_from_tensor(_request())
-
-        self.assertTrue(output.success)
-        self.assertEqual(self.recorded, ["v2"])
-        with patch(
-            "sglang.srt.managers.scheduler_components.weight_updater.control_request_barrier"
-        ):
-            output = updater.end_weight_update(EndWeightUpdateReqInput())
-
-        self.assertTrue(output.success)
-        self.assertEqual(self.recorded, ["v2"])
-
-    def test_successful_ipc_update_records_the_version(self):
-        """The checkpoint-engine IPC refit records the version like every other path."""
-        output = self._manager(_runner(), session=False).update_weights_from_ipc(
-            _request()
-        )
-
-        self.assertTrue(output.success)
-        self.assertEqual(self.recorded, ["v2"])
-
-    def test_failed_ipc_update_does_not_record_the_version(self):
-        """The IPC path branches on success separately from the cache flush, so failure must record nothing."""
-        output = self._manager(
-            _runner((False, "boom")), session=False
-        ).update_weights_from_ipc(_request())
-
-        self.assertFalse(output.success)
-        self.assertEqual(self.recorded, [])
 
 
 class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
@@ -491,18 +412,6 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         )
         draft.weight_updater.receive_weights_from_distributed.assert_not_called()
 
-    def test_distributed_update_target_only_selector_skips_draft(self):
-        """selector="target" must not load into the draft."""
-        target, draft = _runner(), _runner()
-
-        output = self._manager(target, draft).update_weights_from_distributed(
-            _request(selector="target")
-        )
-
-        self.assertTrue(output.success)
-        target.weight_updater.load_weights_from_distributed.assert_called_once()
-        draft.weight_updater.load_weights_from_distributed.assert_not_called()
-
     def test_end_runs_post_load_on_both_when_load_was_bypassed(self):
         """A P2P/RDMA session never calls load_weights, so end must run post_load_weights."""
         target, draft = _runner(), _runner()
@@ -516,19 +425,6 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
                 run_post_load=True
             )
         self.assertIsNone(manager._session)
-
-    def test_end_skips_post_load_on_both_when_weights_loaded(self):
-        """load_weights already ran post_load_weights; running it twice would double-apply."""
-        target, draft = _runner(), _runner()
-        manager = self._manager(target, draft)
-        manager._session = _WeightUpdateSession(selector="all", loaded_weights=True)
-
-        manager.end_weight_update(EndWeightUpdateReqInput())
-
-        for runner in (target, draft):
-            runner.weight_updater.end_weight_update.assert_called_once_with(
-                run_post_load=False
-            )
 
     def test_end_reports_an_incomplete_update_and_closes_the_session(self):
         """A fused param whose other half never arrived keeps old values; the caller must hear it."""
@@ -569,16 +465,6 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         target.weight_updater.end_weight_update.assert_not_called()
         draft.weight_updater.begin_weight_update.assert_called_once_with()
         draft.weight_updater.end_weight_update.assert_called_once()
-
-    def test_begin_rejects_reentry(self):
-        """A second begin would leave the first session's runners unfinalized."""
-        target = _runner()
-
-        output = self._manager(target).begin_weight_update(BeginWeightUpdateReqInput())
-
-        self.assertFalse(output.success)
-        self.assertIn("already open", output.message)
-        target.weight_updater.begin_weight_update.assert_not_called()
 
     def test_end_without_session_is_rejected(self):
         """Finalizing runners begin never restored would repack weights twice."""

@@ -19,6 +19,8 @@ from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
 )
 from sglang.srt.model_executor.runner_utils import pool
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.speculative import dflash_utils, dflash_worker_v2, eagle_utils
 from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -176,11 +178,8 @@ class TestGraphPoolBorrow(CustomTestCase):
         sampling_info = SimpleNamespace(
             step_penalties=None,
             logit_bias=None,
-            is_all_greedy=False,
+            facts=SamplingFacts(),
             temperatures=torch.ones((1, 1)),
-            need_top_k_sampling=False,
-            need_top_p_sampling=False,
-            need_min_p_sampling=False,
             sampling_seed=None,
         )
         batch = SimpleNamespace(
@@ -188,6 +187,12 @@ class TestGraphPoolBorrow(CustomTestCase):
             seq_lens=torch.tensor([4], dtype=torch.int32),
             sampling_info=sampling_info,
             forward_mode=SimpleNamespace(is_idle=lambda: False),
+        )
+        verify = VerifyStep(
+            batch=batch,
+            facts=sampling_info.facts,
+            watermark=None,
+            watermark_full_mask=True,
         )
         logits_output = SimpleNamespace(
             next_token_logits=torch.randn((2, 8)),
@@ -215,7 +220,7 @@ class TestGraphPoolBorrow(CustomTestCase):
             ),
         ):
             predict, accept_lens, accept_index = eagle_utils.eagle_sample(
-                verify_input, batch, logits_output
+                verify_input, verify, logits_output
             )
 
         borrow_graph_pool.assert_not_called()
@@ -789,9 +794,7 @@ class TestGraphPoolBorrow(CustomTestCase):
             temperatures=torch.ones((1, 1)),
             top_ks=torch.ones(1, dtype=torch.int32),
             top_ps=torch.ones(1),
-            need_top_k_sampling=False,
-            need_top_p_sampling=False,
-            need_min_p_sampling=False,
+            facts=SamplingFacts(),
         )
         with (
             patch.object(dflash_utils, "borrow_graph_pool", recording_borrow),
