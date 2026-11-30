@@ -33,11 +33,19 @@ os.environ["SGLANG_DEFAULT_THINKING"] = "false"
 os.environ["SGLANG_DSV4_REASONING_EFFORT"] = ""
 os.environ["SGLANG_DSV41_REASONING_EFFORT"] = ""
 
+# Record this checkout's SGLang, not whichever one is installed.
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "python"))
+
 from sglang.srt.entrypoints.openai import chat_encoding
-from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+from sglang.srt.entrypoints.openai.protocol import (
+    ChatCompletionRequest,
+    TokenizeRequest,
+)
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+from sglang.srt.entrypoints.openai.serving_tokenize import OpenAIServingTokenize
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 from sglang.srt.parser.jinja_template_utils import detect_jinja_template_content_format
+from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.template_manager import TemplateManager
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -65,12 +73,27 @@ class RecordingTokenizer:
             self.texts.append(text)
         return self.tokenizer.apply_chat_template(*args, **kwargs)
 
+    @property
+    def chat_template(self):
+        return self.tokenizer.chat_template
+
+    @chat_template.setter
+    def chat_template(self, value):
+        self.tokenizer.chat_template = value
+
     def __getattr__(self, name):
         return getattr(self.tokenizer, name)
 
 
 def serving_chat(
-    model, path, revision, config, tokenizer, tool_call_parser, is_multimodal
+    model,
+    path,
+    revision,
+    config,
+    tokenizer,
+    tool_call_parser,
+    is_multimodal=False,
+    chat_template_name=None,
 ):
     """The state `OpenAIServingChat.__init__` resolves for this checkpoint, without
     a reasoning parser."""
@@ -83,21 +106,30 @@ def serving_chat(
         tokenizer=tokenizer,
         processor=None,
         model_path=path,
+        served_model_name=model,
         model_config=SimpleNamespace(
             is_multimodal=is_multimodal,
             hf_config=hf_config,
             # `_validate_request` bounds `top_logprobs` by it.
             vocab_size=config.get("vocab_size")
-            or config.get("text_config", {}).get("vocab_size"),
+            or config.get("text_config", {}).get("vocab_size")
+            or tokenizer.vocab_size,
         ),
     )
     server.template_manager = TemplateManager()
-    server.template_manager.load_chat_template(server.tokenizer_manager, None, model)
+    server.template_manager.load_chat_template(
+        server.tokenizer_manager, chat_template_name, model
+    )
     server.tool_call_parser = tool_call_parser
     server.reasoning_parser = None
     server._reasoning_detector = None
-    server.is_gpt_oss = server.is_gemma4 = False
-    server.is_minimax_m3 = config.get("model_type") == "minimax_m3_vl"
+    server.default_chat_template_kwargs = None
+    model_type = config.get("model_type")
+    server.is_gpt_oss = model_type == "gpt_oss"
+    server.is_gemma4 = model_type in ("gemma4", "gemma4_unified")
+    server.is_minimax_m3 = model_type == "minimax_m3_vl"
+    server.is_gigachat4 = model_type == "gigachat4"
+    server._doc_splitter = None
     server.chat_encoding_spec = chat_encoding.resolve_chat_encoding_spec(
         hf_config=hf_config,
         tokenizer=tokenizer,
@@ -117,11 +149,16 @@ def media_urls(items):
 
 def generate(fixture_path):
     fixture = json.loads(fixture_path.read_text())
-    path = snapshot_download(
-        fixture["model"],
-        revision=fixture["revision"],
-        local_files_only=True,
-        allow_patterns=["*.json", "*.jinja", "*.py", "*.model", "*.tiktoken"],
+    source = fixture.get("tokenizer_fixture")
+    path = (
+        str(FIXTURES.parent / source)
+        if source
+        else snapshot_download(
+            fixture["model"],
+            revision=fixture["revision"],
+            local_files_only=True,
+            allow_patterns=["*.json", "*.jinja", "*.py", "*.model", "*.tiktoken"],
+        )
     )
     config = json.loads(Path(path, "config.json").read_text())
     # The server args `_validate_request` reads.
@@ -129,14 +166,18 @@ def generate(fixture_path):
     publish(ServerArgs(model_path=path), role="tokenizer")
     # SGLang's loader, whose fixes for transformers v5 the engine's tokenizer gets.
     tok = RecordingTokenizer(get_tokenizer(path, trust_remote_code=True))
+    # Legacy fixtures use only the tokenizer and the explicit conversation template.
+    if fixture.get("chat_template_name") and isinstance(tok.chat_template, dict):
+        tok.tokenizer.chat_template = next(iter(tok.chat_template.values()))
     server = serving_chat(
         fixture["model"],
         path,
-        fixture["revision"],
+        fixture.get("revision"),
         config,
         tok,
         fixture.get("tool_call_parser"),
-        fixture.get("multimodal", False),
+        is_multimodal=fixture.get("multimodal", False),
+        chat_template_name=fixture.get("chat_template_name"),
     )
     # What the processor reads from config.json.
     fixture["config"] = {
@@ -147,68 +188,118 @@ def generate(fixture_path):
     # with the special tokens the template context carries.
     if server.chat_encoding_spec is None:
         fixture["chat_template"] = tok.chat_template
-        fixture["special_tokens"] = {
+        special_tokens = {
             name: getattr(tok, name)
-            for name in ("bos_token", "eos_token", "unk_token")
-            if getattr(tok, name) is not None
+            for name in (
+                "bos_token",
+                "eos_token",
+                "unk_token",
+                "pad_token",
+                "cls_token",
+                "sep_token",
+                "mask_token",
+            )
+            if getattr(tok, name, None) is not None
         }
+        additional = getattr(tok, "additional_special_tokens", None)
+        if additional:
+            special_tokens["additional_special_tokens"] = list(additional)
+        fixture["special_tokens"] = special_tokens
+    checkpoint_template = tok.chat_template
     inputs = (
         "name",
         "request",
         "default_chat_template_kwargs",
         "known_gap",
         "chat_template",
+        "model_type",
+        "reasoning_parser",
+        "render_fallback",
+        "encode_only",
+        "tokenize",
     )
     fixture["cases"] = [{k: c[k] for k in inputs if k in c} for c in fixture["cases"]]
+    base_model_type = config.get("model_type")
     for case in fixture["cases"]:
         tok.texts.clear()
         # A server-side --chat-template override keeps the checkpoint's model
         # type, but content normalization follows the replacement template.
-        if "chat_template" in case and not server.is_minimax_m3:
+        if "chat_template" in case and not (server.is_minimax_m3 or source):
             raise ValueError(
                 "Per-case chat templates are currently supported for MiniMax-M3"
             )
+        if source:
+            mt = case.get("model_type", base_model_type)
+            server.tokenizer_manager.model_config.hf_config.model_type = mt
+            server.is_gpt_oss = mt == "gpt_oss"
+            server.is_gemma4 = mt in ("gemma4", "gemma4_unified")
+            server.is_minimax_m3 = mt == "minimax_m3_vl"
+            server.is_gigachat4 = mt == "gigachat4"
         if server.is_minimax_m3:
             template = case.get("chat_template", fixture["chat_template"])
             tok.tokenizer.chat_template = template
             server.template_manager._jinja_template_content_format = (
                 detect_jinja_template_content_format(template)
             )
+        if source:
+            template = case.get("chat_template", checkpoint_template)
+            if isinstance(template, list):
+                template = {entry["name"]: entry["template"] for entry in template}
+            tok.tokenizer.chat_template = template
+            server.template_manager = TemplateManager()
+            server.template_manager.load_chat_template(
+                server.tokenizer_manager,
+                fixture.get("chat_template_name"),
+                fixture["model"],
+            )
+        server.reasoning_parser = case.get("reasoning_parser")
+        server._reasoning_detector = (
+            ReasoningParser(server.reasoning_parser, tokenizer=tok).detector
+            if server.reasoning_parser
+            else None
+        )
         server.default_chat_template_kwargs = case.get("default_chat_template_kwargs")
         try:
-            request = ChatCompletionRequest(**copy.deepcopy(case["request"]))
-            # Validation also rewrites tool schemas the prompt shows.
-            invalid = server._validate_request(request)
-            if invalid:
-                raise ValueError(invalid)
-            # _convert_to_internal_request: kwargs effort replaces the request effort.
-            if request.chat_template_kwargs:
-                effort = request.chat_template_kwargs.pop("reasoning_effort", None)
-                if effort is not None:
-                    request.reasoning_effort = effort
-            result = server._process_messages(
-                request,
-                is_multimodal=server.tokenizer_manager.model_config.is_multimodal,
-            )
-            ids = result.prompt_ids
+            if "tokenize" in case:
+                serving = object.__new__(OpenAIServingTokenize)
+                serving.chat_serving = server
+                serving.tokenizer_manager = server.tokenizer_manager
+                result = None
+                ids = serving._tokenize_chat_request(
+                    TokenizeRequest(
+                        **copy.deepcopy(case["request"]),
+                        **copy.deepcopy(case["tokenize"]),
+                    )
+                )
+            else:
+                result = generate_chat_result(server, case["request"])
+                ids = result.prompt_ids
         except AttributeError:
-            raise  # The stub server lacks what this model's path reads; extend it.
+            raise
         except Exception as error:
             case["error"] = f"{type(error).__name__}: {error}"
             continue
+        rendered = "".join(tok.texts)
+        decoded = (
+            tok.decode(ids, skip_special_tokens=False)
+            if server._encoding_adapter is not None
+            else None
+        )
+        decoded_only = decoded is not None and rendered != decoded
         case.update(
-            # An encoding adapter tokenizes with its own library, not `encode`.
-            prompt=(
-                tok.decode(ids, skip_special_tokens=False)
-                if server._encoding_adapter is not None
-                else "".join(tok.texts)
+            prompt=decoded if decoded_only else rendered,
+            **({"prompt_source": "decoded_ids"} if decoded_only else {}),
+            **(
+                {"token_ids": list(ids)}
+                if source or (fixture.get("tokenizer_files") and len(ids) <= 256)
+                else {}
             ),
             token_count=len(ids),
             token_sha256=hashlib.sha256(
                 b"".join(i.to_bytes(4, "little") for i in ids)
             ).hexdigest(),
         )
-        if fixture.get("multimodal"):
+        if fixture.get("multimodal") and result is not None:
             case.update(
                 image_data=media_urls(result.image_data),
                 video_data=media_urls(result.video_data),
@@ -216,6 +307,10 @@ def generate(fixture_path):
     keys = (
         "model",
         "revision",
+        "tokenizer_fixture",
+        "tokenizer_files",
+        "tokenizer_file_sha256",
+        "chat_template_name",
         "tool_call_parser",
         "multimodal",
         "config",
@@ -234,6 +329,31 @@ def generate(fixture_path):
         + "\n]}\n"
     )
     print(f"{fixture_path.name}: {len(fixture['cases'])} cases")
+
+
+def generate_chat_result(server, body):
+    request = ChatCompletionRequest(**copy.deepcopy(body))
+    invalid = server._validate_request(request)
+    if invalid:
+        raise ValueError(invalid)
+    process_messages = server._process_messages
+
+    class PromptReady(Exception):
+        pass
+
+    def capture_prompt(*args, **kwargs):
+        raise PromptReady(process_messages(*args, **kwargs))
+
+    # Run the real chat conversion, including model-specific effort rules.
+    # Stop before sampling or generation, after the prompt is fully prepared.
+    server._process_messages = capture_prompt
+    try:
+        server._convert_to_internal_request(request)
+    except PromptReady as result:
+        return result.args[0]
+    finally:
+        server._process_messages = process_messages
+    raise RuntimeError("Chat conversion did not process messages")
 
 
 if __name__ == "__main__":

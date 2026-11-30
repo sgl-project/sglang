@@ -40,6 +40,8 @@ jobs:
       (github.event.action == 'labeled' && github.event.label.name == 'run-ci')
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      SGLANG_TEST_REQUIRE_TOKENIZERS: "1"
     defaults:
       run:
         working-directory: rust
@@ -76,6 +78,9 @@ jobs:
             echo "::error::Generated bindings are stale: run 'cargo gen-api' in rust/ and commit the result."
             exit 1
           fi
+      - name: Cache pinned chat tokenizers
+        run: sglang-processor/tests/scripts/cache_chat_tokenizers.sh
+
       # openai_parity's DeepSeek cases and sglang-server's DeepSeek chat tests
       # read the pinned checkpoints' tokenizer and config.
       - name: Cache DeepSeek checkpoint files
