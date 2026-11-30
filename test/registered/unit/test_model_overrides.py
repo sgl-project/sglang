@@ -32,6 +32,7 @@ from sglang.srt.runtime_context import (
     override_platform,
     reset_context,
 )
+from sglang.srt.server_args import ServerArgs
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -862,6 +863,49 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 )["mamba_radix_cache_strategy"],
                 "extra_buffer",
             )
+
+    def test_dsa_family_detection_and_backend_guards(self):
+        mistral = SimpleNamespace(
+            architectures=["MistralLarge4ForCausalLM"],
+            index_topk=2048,
+            nope_layer_flags=[True],
+        )
+        configs = (
+            (mistral, "NoPE, SSMax or KV-sharing", {"attention_backend": "fa3"}),
+            (
+                SimpleNamespace(
+                    architectures=["PixtralForConditionalGeneration"],
+                    text_config=mistral,
+                ),
+                "NoPE, SSMax or KV-sharing",
+                {"attention_backend": "fa3"},
+            ),
+            (
+                SimpleNamespace(
+                    architectures=["HYV4FlashForConditionalGeneration"], index_topk=2048
+                ),
+                "Hy4-Flash does not support speculative decoding",
+                {"speculative_algorithm": "DSPARK"},
+            ),
+        )
+        with override_platform(is_npu=False, is_xpu=False, is_hip=False):
+            for config, error, invalid in configs:
+                arch = config.architectures[0]
+                with self.subTest(arch=arch):
+                    declarations = collect_model_override_declarations(
+                        arch, ServerArgs(model_path="dummy"), config
+                    )
+                    self.assertIn(
+                        (
+                            "_deepseek_family_overrides",
+                            {"attention_backend": "dsa", "page_size": 64},
+                        ),
+                        declarations,
+                    )
+                    with self.assertRaisesRegex(ValueError, error):
+                        collect_model_override_declarations(
+                            arch, ServerArgs(model_path="dummy", **invalid), config
+                        )
 
 
 class TestDeclarationValidation(CustomTestCase):

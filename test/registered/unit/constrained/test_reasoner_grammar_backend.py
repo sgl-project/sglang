@@ -38,9 +38,14 @@ from sglang.srt.parser.inkling_tokenizer import (
     INKLING_SPECIAL_TOKEN_IDS,
     MESSAGE_MODEL,
 )
-from sglang.srt.parser.reasoning_parser import InklingDetector
+from sglang.srt.parser.reasoning_parser import (
+    BaseReasoningFormatDetector,
+    InklingDetector,
+)
 from sglang.srt.parser.reasoning_parser import KimiK3Detector as KimiK3ReasoningDetector
-from sglang.srt.parser.reasoning_parser import Qwen3Detector
+from sglang.srt.parser.reasoning_parser import (
+    Qwen3Detector,
+)
 from sglang.srt.parser.response_template import ResponseTemplateReasoningDetector
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -1660,6 +1665,217 @@ class TestReasonerGrammarObjectCurrentToken(CustomTestCase):
 
         # Guard must have fired -> no second accept of 4913 into the inner grammar.
         inner_grammar.accept_token.assert_not_called()
+
+
+class _MaskedRecordingGrammar(_RecordingGrammar):
+    def __init__(self, allowed, rejected_token=None):
+        super().__init__()
+        self.allowed = list(allowed)
+        self.rejected_token = rejected_token
+
+    def fill_vocab_mask(self, mask, idx):
+        super().fill_vocab_mask(mask, idx)
+        set_token_filter_torch(mask, self.allowed, idx, is_allowed=True)
+
+    def copy(self):
+        result = _MaskedRecordingGrammar(self.allowed, self.rejected_token)
+        result.tokens = list(self.tokens)
+        return result
+
+
+class _OptionalThinkDetector(BaseReasoningFormatDetector):
+    def __init__(self, tool_start_token=None):
+        super().__init__("<think>", "</think>")
+        self.tool_start_token = tool_start_token
+
+    def get_optional_think_start_token_id(self, tokenizer):
+        ids = tokenizer.encode(self.think_start_token, add_special_tokens=False)
+        return ids[0] if len(ids) == 1 else None
+
+
+class TestOptionalThinkStart(CustomTestCase):
+    """Optional `think_start_id` lets step 0 either open reasoning or answer."""
+
+    def _make_object(
+        self,
+        allowed=(20,),
+        *,
+        rejected_token=None,
+        tool_ids=None,
+        support_token_filter=True,
+        reasoning=True,
+    ):
+        backend = _DummyGrammarBackend(support_token_filter=support_token_filter)
+        backend._dispatch_result = _MaskedRecordingGrammar(
+            allowed, rejected_token=rejected_token
+        )
+        detector = _OptionalThinkDetector(
+            tool_start_token="<tool_call>" if tool_ids is not None else None
+        )
+        token_map = {"<think>": [1], "</think>": [7, 8]}
+        if tool_ids is not None:
+            token_map["<tool_call>"] = list(tool_ids)
+        reasoner = ReasonerGrammarBackend(
+            backend,
+            SimpleNamespace(detector=detector),
+            _DummyTokenizer(token_map),
+            enable_strict_thinking=False,
+        )
+        return reasoner._init_value_dispatch(
+            ("structural_tag", json.dumps({"type": "test"})), reasoning
+        )
+
+    def _mask(self, obj):
+        mask = torch.full((1, 2), -1, dtype=torch.int32)
+        obj.fill_vocab_mask(mask, 0)
+        return mask
+
+    def test_optional_opener_accepted_defers_grammar_until_think_end(self):
+        obj = self._make_object(allowed=(20,))
+        self.assertEqual(obj.think_start_id, 1)
+        self.assertTrue(obj._awaits_opener)
+        self.assertEqual(_allowed_token_ids(self._mask(obj), [1, 7, 10, 20]), [1, 20])
+
+        obj.accept_token(1)
+        self.assertTrue(obj._is_thinking())
+        self.assertFalse(obj._is_generation())
+        self.assertEqual(obj.grammar.tokens, [])
+
+        mask_calls = obj.grammar.mask_calls
+        obj.accept_token(10)
+        self._mask(obj)
+        self.assertEqual(obj.grammar.mask_calls, mask_calls)
+        self.assertEqual(obj.grammar.tokens, [])
+
+        obj.accept_token(7)
+        obj.accept_token(8)
+        self.assertTrue(obj._is_generation())
+        self.assertEqual(_allowed_token_ids(self._mask(obj), [1, 10, 20]), [20])
+        obj.accept_token(20)
+        self.assertEqual(obj.grammar.tokens, [20])
+
+        no_filter = self._make_object(support_token_filter=False)
+        self.assertIsNone(no_filter.think_start_id)
+        self.assertFalse(no_filter._awaits_opener)
+        self.assertTrue(no_filter._is_thinking())
+
+    def test_optional_opener_skipped_starts_constrained_answer_immediately(self):
+        obj = self._make_object(allowed=(20,))
+        obj.accept_token(20)
+        self.assertTrue(obj._is_generation())
+        self.assertFalse(obj._is_thinking())
+        self.assertEqual(obj.grammar.tokens, [20])
+        self.assertEqual(_allowed_token_ids(self._mask(obj), [1, 10, 20]), [20])
+
+        obj.accept_token(21)
+        self.assertEqual(obj.grammar.tokens, [20, 21])
+
+    def test_optional_opener_with_tool_start_marker(self):
+        with self.subTest(case="skipped_reasoning_emits_tool_start"):
+            obj = self._make_object(allowed=(3,), tool_ids=(3, 4))
+            self.assertEqual(_allowed_token_ids(self._mask(obj), [1, 3, 10]), [1, 3])
+            for token in (3, 4, 20):
+                obj.accept_token(token)
+            self.assertTrue(obj._is_generation())
+            self.assertEqual(obj.grammar.tokens, [3, 4, 20])
+
+        with self.subTest(case="skipped_reasoning_rejects_tool_start"):
+            obj = self._make_object(allowed=(20,), rejected_token=3, tool_ids=(3,))
+            self.assertEqual(_allowed_token_ids(self._mask(obj), [1, 3, 20]), [1, 20])
+            obj.accept_token(20)
+            self.assertTrue(obj._is_generation())
+            self.assertEqual(obj.grammar.tokens, [20])
+
+        with self.subTest(case="opened_reasoning_implicit_tool_end_and_rollback"):
+            obj = self._make_object(allowed=(3,), tool_ids=(3, 4))
+            for token in (1, 10, 3):
+                obj.accept_token(token)
+            self.assertTrue(obj._is_thinking())
+            self.assertEqual(obj.grammar.tokens, [])
+
+            obj.accept_token(4)
+            obj.accept_token(20)
+            self.assertTrue(obj._is_generation())
+            self.assertEqual(obj.grammar.tokens, [3, 4, 20])
+
+            obj.rollback(5)
+            self.assertTrue(obj._awaits_opener)
+            self.assertEqual(obj.grammar.tokens, [])
+            self.assertEqual(_allowed_token_ids(self._mask(obj), [1, 3, 10]), [1, 3])
+
+        with self.subTest(case="opened_reasoning_blocks_rejected_tool_start"):
+            obj = self._make_object(allowed=(20,), rejected_token=4, tool_ids=(3, 4))
+            for token in (1, 3):
+                obj.accept_token(token)
+            self.assertEqual(_allowed_token_ids(self._mask(obj), [4, 7, 10]), [7, 10])
+            obj.accept_token(4)
+            self.assertTrue(obj._is_thinking())
+            self.assertEqual(obj.grammar.tokens, [])
+
+            for token in (7, 8, 20):
+                obj.accept_token(token)
+            self.assertTrue(obj._is_generation())
+            self.assertEqual(obj.grammar.tokens, [20])
+
+        with self.subTest(case="after_explicit_think_end_tool_start_replays_once"):
+            obj = self._make_object(allowed=(3,), tool_ids=(3, 4))
+            for token in (1, 10, 7, 8, 3, 4, 20):
+                obj.accept_token(token)
+            self.assertTrue(obj._is_generation())
+            self.assertEqual(obj.grammar.tokens, [3, 4, 20])
+
+    def test_optional_opener_rollback_and_continue_open_reasoning(self):
+        with self.subTest(case="rollback_to_zero_rearms_from_thinking"):
+            obj = self._make_object(allowed=(20,))
+            cloned = obj.copy()
+            self.assertTrue(cloned._awaits_opener)
+            for token in (1, 10, 7, 8, 20):
+                obj.accept_token(token)
+            obj.rollback(5)
+            self.assertTrue(obj._awaits_opener)
+            self.assertEqual(obj.grammar.tokens, [])
+            self.assertEqual(_allowed_token_ids(self._mask(obj), [1, 10, 20]), [1, 20])
+            obj.accept_token(20)
+            self.assertTrue(obj._is_generation())
+            self.assertEqual(obj.grammar.tokens, [20])
+
+        with self.subTest(case="rollback_to_zero_rearms_from_skipped"):
+            obj = self._make_object(allowed=(20,))
+            obj.accept_token(20)
+            obj.accept_token(21)
+            obj.rollback(1)
+            self.assertFalse(obj._awaits_opener)
+            self.assertTrue(obj._is_generation())
+            self.assertEqual(obj.grammar.tokens, [20])
+
+            obj.rollback(1)
+            self.assertTrue(obj._awaits_opener)
+            self.assertEqual(obj.grammar.tokens, [])
+            self.assertEqual(_allowed_token_ids(self._mask(obj), [1, 10, 20]), [1, 20])
+            obj.accept_token(1)
+            self.assertTrue(obj._is_thinking())
+            self.assertEqual(obj.grammar.tokens, [])
+
+        with self.subTest(case="continue_open_reasoning_stays_in_thinking_on_rollback"):
+            obj = self._make_object(allowed=(20,))
+            obj.continue_open_reasoning()
+            self.assertFalse(obj._awaits_opener)
+            self.assertTrue(obj._is_thinking())
+            self._mask(obj)
+            self.assertEqual(obj.grammar.mask_calls, 0)
+
+            for token in (10, 7, 8, 20):
+                obj.accept_token(token)
+            self.assertEqual(obj.grammar.tokens, [20])
+
+            obj.rollback(4)
+            self.assertFalse(obj._awaits_opener)
+            self.assertTrue(obj._is_thinking())
+            self.assertEqual(obj.grammar.tokens, [])
+
+            obj.accept_token(10)
+            with self.assertRaises(RuntimeError):
+                obj.continue_open_reasoning()
 
 
 if __name__ == "__main__":
