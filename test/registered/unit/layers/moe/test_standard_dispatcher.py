@@ -359,6 +359,44 @@ class TestLayerRunnerDispatch(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "owning experts"):
             topk.forward_cuda(torch.ones((1, 4)), torch.ones((1, 4)))
 
+    def test_megamoe_router_materializes_trtllm_routing(self):
+        for backend, expected in (
+            (MoeA2ABackend.MEGAMOE, TopKOutputFormat.STANDARD),
+            (MoeA2ABackend.NONE, TopKOutputFormat.BYPASSED),
+        ):
+            with (
+                self.subTest(backend=backend),
+                get_flags().moe.override(
+                    a2a_backend=backend,
+                    runner_backend=MoeRunnerBackend.AUTO,
+                ),
+            ):
+                topk = TopK(
+                    top_k=2,
+                    layer_id=0,
+                    use_grouped_topk=True,
+                    num_expert_group=2,
+                    topk_group=1,
+                    renormalize=True,
+                    correction_bias=torch.zeros(8),
+                )
+                topk.bind_runner_backend(
+                    MoeRunnerBackend.FLASHINFER_TRTLLM,
+                    routing_method_type=RoutingMethodType.DeepSeekV3,
+                )
+                self.assertEqual(topk.topk_config.output_format, expected)
+
+    def test_megamoe_router_preserves_explicit_output_format(self):
+        with get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE):
+            for output_format in (
+                TopKOutputFormat.STANDARD,
+                TopKOutputFormat.BYPASSED,
+            ):
+                with self.subTest(output_format=output_format):
+                    topk = TopK(top_k=2, layer_id=0, output_format=output_format)
+                    topk.bind_runner_backend(MoeRunnerBackend.FLASHINFER_TRTLLM)
+                    self.assertEqual(topk.topk_config.output_format, output_format)
+
 
 if __name__ == "__main__":
     import pytest
