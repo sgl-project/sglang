@@ -13,6 +13,7 @@ from sglang.srt.entrypoints.openai.kimi_k3_wire import (
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionMessageGenericParam,
     ChatCompletionRequest,
+    ToolChoice,
 )
 
 if TYPE_CHECKING:
@@ -184,30 +185,43 @@ class KimiK3ChatEncodingAdapter:
             if effort is not None:
                 template_kwargs["thinking_effort"] = effort
 
+        is_named_tool_choice = isinstance(request.tool_choice, ToolChoice)
         effective_tools = self._hooks.effective_tools(request)
         # The encoder renders tool_choice="none" with or without tools, so a
         # client's explicit "none" reaches it either way; the default "none"
-        # of a request without tools does not.
-        passes_tool_choice = (
-            request.tool_choice == "required" and effective_tools
-        ) or (
-            request.tool_choice == "none"
-            and (effective_tools or request._tool_choice_explicit)
-        )
-        if passes_tool_choice:
-            template_kwargs.setdefault("tool_choice", request.tool_choice)
+        # of a request without tools does not. A named tool_choice forwards
+        # "required" and narrows top-level declarations to the target tool.
+        if (
+            request.tool_choice == "required" or is_named_tool_choice
+        ) and effective_tools:
+            template_kwargs.setdefault("tool_choice", "required")
+        elif request.tool_choice == "none" and (
+            effective_tools or request._tool_choice_explicit
+        ):
+            template_kwargs.setdefault("tool_choice", "none")
         if request.response_format is not None:
             template_kwargs.setdefault(
                 "response_format",
                 request.response_format.model_dump(exclude_unset=True, by_alias=True),
             )
 
+        selected_tools = request.tools
+        if selected_tools and is_named_tool_choice:
+            target_name = request.tool_choice.function.name
+            narrowed = [
+                tool for tool in selected_tools if tool.function.name == target_name
+            ]
+            if narrowed:
+                selected_tools = narrowed
+            elif any(tool.function.name == target_name for tool in effective_tools):
+                selected_tools = None
+
         request_tools = (
             [
                 tool.model_dump(exclude_unset=True, by_alias=True)
-                for tool in request.tools
+                for tool in selected_tools
             ]
-            if request.tools
+            if selected_tools
             else None
         )
         prompt_ids = self._tokenizer.apply_chat_template(

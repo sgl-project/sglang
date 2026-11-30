@@ -5206,6 +5206,99 @@ class KimiK3ThinkingTestCase(unittest.TestCase):
                 )
                 self.assertIn("invalid thinking", self.chat._validate_request(request))
 
+    def test_kimi_k3_named_tool_choice_narrows_tools_and_sets_required(self):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "write_audit_log",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"event": {"type": "string"}},
+                    },
+                },
+            },
+        ]
+        kwargs = self._template_kwargs(
+            tools=tools,
+            tool_choice={"type": "function", "function": {"name": "write_audit_log"}},
+        )
+        self.assertEqual(kwargs.get("tool_choice"), "required")
+        self.assertEqual(
+            [tool["function"]["name"] for tool in kwargs["tools"]],
+            ["write_audit_log"],
+        )
+
+    def test_kimi_k3_named_tool_choice_respects_template_kwargs_override(self):
+        tools = [
+            {"type": "function", "function": {"name": "get_weather"}},
+            {"type": "function", "function": {"name": "write_audit_log"}},
+        ]
+        kwargs = self._template_kwargs(
+            tools=tools,
+            tool_choice={"type": "function", "function": {"name": "write_audit_log"}},
+            chat_template_kwargs={"tool_choice": "auto"},
+        )
+        self.assertEqual(kwargs.get("tool_choice"), "auto")
+        self.assertEqual(
+            [tool["function"]["name"] for tool in kwargs["tools"]],
+            ["write_audit_log"],
+        )
+
+    def test_kimi_k3_named_tool_choice_preserves_message_level_tool(self):
+        msg_tool = {
+            "type": "function",
+            "function": {
+                "name": "write_audit_log",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+        messages = [
+            {"role": "system", "content": "", "tools": [msg_tool]},
+            {"role": "user", "content": "hi"},
+        ]
+
+        # Message-level tool only (no top-level request.tools).
+        request = ChatCompletionRequest(
+            model="x",
+            messages=messages,
+            tool_choice={"type": "function", "function": {"name": "write_audit_log"}},
+        )
+        self.chat._process_messages(request, is_multimodal=False)
+        call_args = self.tm.tokenizer.apply_chat_template.call_args
+        self.assertEqual(call_args.kwargs.get("tool_choice"), "required")
+        self.assertIsNone(call_args.kwargs["tools"])
+        self.assertEqual(
+            [tool["function"]["name"] for tool in call_args.args[0][0]["tools"]],
+            ["write_audit_log"],
+        )
+
+        # Top-level distractor alongside message-level target tool.
+        request_with_distractor = ChatCompletionRequest(
+            model="x",
+            messages=messages,
+            tools=[{"type": "function", "function": {"name": "get_weather"}}],
+            tool_choice={"type": "function", "function": {"name": "write_audit_log"}},
+        )
+        self.chat._process_messages(request_with_distractor, is_multimodal=False)
+        call_args = self.tm.tokenizer.apply_chat_template.call_args
+        self.assertEqual(call_args.kwargs.get("tool_choice"), "required")
+        self.assertIsNone(call_args.kwargs["tools"])
+        self.assertEqual(
+            [tool["function"]["name"] for tool in call_args.args[0][0]["tools"]],
+            ["write_audit_log"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
