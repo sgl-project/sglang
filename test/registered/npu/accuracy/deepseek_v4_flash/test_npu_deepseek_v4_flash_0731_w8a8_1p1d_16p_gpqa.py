@@ -154,12 +154,8 @@ DEEPSEEK_V4_FLASH_0731_W8A8_PD_SEP_PREFILL_ARGS = [
     70000,
     "--max-running-requests",
     256,
-    # With the L3 store client the prefill has ~11.7 GiB of dynamic NPU
-    # headroom; the scheduler previously picked a 13696-token chunk, whose
-    # activation (~13 GiB) OOMed NPU 9. Keep chunks at 8192 tokens (~8 GiB),
-    # which is page-size, CP and DeepEP long-seq round aligned.
     "--chunked-prefill-size",
-    8192,
+    131072,
     "--attn-dp-size",
     8,
     "--tokenizer-worker-num",
