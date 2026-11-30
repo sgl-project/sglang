@@ -14,7 +14,7 @@ import msgspec
 import torch
 
 from sglang.kernels.plugin_kernels.nvidia import spec
-from sglang.kernels.plugin_kernels.nvidia.spec import Step
+from sglang.kernels.plugin_kernels.nvidia.spec import Step, VerifySamplingView
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia import binding as runtime
 from sglang.srt.kernel_plugins.nvidia import eagle_binding as eb
@@ -38,7 +38,7 @@ from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_context, publish, reset_context
-from sglang.srt.sampling.sampling_pipeline import VerifyRoute
+from sglang.srt.sampling.logit_bias import LogitBiasRows
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import eagle_megakernel, eagle_worker_v2
 from sglang.srt.speculative.eagle_megakernel import EagleMegakernel
@@ -938,14 +938,30 @@ class TestSpeculativeRuntimeHooks(CustomTestCase):
             torch.tensor([0]),
             torch.tensor([0]),
         )
-        # The route is derived from the view: logit_bias adjusts, top-p truncates.
-        sampling = SimpleNamespace(
+        # The facts come from the view: logit_bias edits the logits, top-p truncates.
+        sampling = VerifySamplingView(
+            sequence_lengths=torch.tensor([3]),
+            temperatures=torch.ones(1, 1),
+            top_ks=torch.ones(1, dtype=torch.int32),
+            top_ps=torch.full((1,), 0.9),
+            min_ps=torch.zeros(1),
             step_penalties=None,
-            logit_bias=torch.zeros(1, 4),
-            has_custom_logit_processor=False,
+            logit_bias=LogitBiasRows(
+                rows=torch.zeros(0, dtype=torch.int64),
+                token_ids=torch.zeros(0, dtype=torch.int64),
+                values=torch.zeros(0),
+            ),
+            sampling_seed=None,
+            is_all_greedy=False,
             need_top_k_sampling=False,
             need_top_p_sampling=True,
             need_min_p_sampling=False,
+            watermark_keys=None,
+            watermark_context_windows=None,
+            watermark_enabled=None,
+            has_watermark_candidates=False,
+            max_top_k=None,
+            device=torch.device("cpu"),
         )
         io = SimpleNamespace(
             device=torch.device("cpu"),
@@ -982,10 +998,8 @@ class TestSpeculativeRuntimeHooks(CustomTestCase):
         )
         self.assertTrue(torch.equal(output.token_ids, expected[0]))
         verify = sample.call_args.args[1]
-        self.assertEqual(
-            verify.route,
-            VerifyRoute(adjusts_logits=True, need_truncated_sampling=True),
-        )
+        self.assertTrue(verify.facts.edits_logits)
+        self.assertTrue(verify.facts.truncates)
         self.assertIsNone(verify.watermark)
         self.assertIsNone(verify.grammar_mask)
         batch = verify.batch
