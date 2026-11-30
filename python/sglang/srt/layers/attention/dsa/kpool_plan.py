@@ -17,7 +17,7 @@ from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
     update_kpool_write_plan_cuda_graph,
 )
 from sglang.srt.model_executor.forward_context import get_req_to_token_pool
-from sglang.srt.utils import is_cuda, is_hip, is_npu
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
@@ -770,7 +770,7 @@ def _alloc_kpool_write_plan_buffers(
             pool_seqlens_per_q=torch.zeros(n_rows, dtype=torch.int32, device=device),
             seqlens_per_q=torch.zeros(n_rows, dtype=torch.int32, device=device),
         )
-        if is_hip():
+        if is_gfx95_supported():
             verify_extras["pool_context_lens_per_req"] = torch.zeros(
                 max_bs, dtype=torch.int32, device=device
             )

@@ -796,7 +796,7 @@ class IndexerKPool(MultiPlatformOp):
         n_real: int,
     ) -> Tuple[torch.Tensor, torch.Tensor, int]:
         """AITER paged-MQA inputs that score each request's draft rows as one
-        ``next_n`` query, so every split of a request runs on one XCD.
+        ``next_n`` query instead of one query per row.
 
         A request's draft rows share one page table, so row ``b * next_n`` read
         ``next_n`` rows wide is that request's table; blocks past its width
