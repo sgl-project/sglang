@@ -44,6 +44,8 @@ _RUST_TREE_CORE_MANIFEST = (
     Path(__file__).resolve().parents[5] / "rust" / "sglang-radix-tree" / "Cargo.toml"
 )
 logger = logging.getLogger(__name__)
+# Arbitrary; startup falls back to the Python TreeCore rather than wait on rustup.
+_TOOLCHAIN_PROBE_TIMEOUT_S = 10.0
 
 # The id the native core stores each family's slot by. The native core keeps
 # one slot per family; the Rust adapter maps the tree's slot ids to these.
@@ -113,7 +115,7 @@ def _rust_fallback_reason(params: CacheInitParams) -> Optional[str]:
         return "this installation contains neither the Rust TreeCore extension nor its sources"
     # Even a cached source build needs these version queries for its fingerprint.
     try:
-        query_rust_toolchain(workspace)
+        query_rust_toolchain(workspace, timeout=_TOOLCHAIN_PROBE_TIMEOUT_S)
     except (OSError, RuntimeError) as exc:
         return f"the Rust TreeCore toolchain is unavailable: {exc}"
     return None
