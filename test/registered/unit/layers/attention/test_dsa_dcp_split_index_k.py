@@ -9,6 +9,7 @@ from transformers import LlamaConfig
 
 from sglang.srt.arg_groups.model_override_base import model_config_of
 from sglang.srt.arg_groups.model_overrides.deepseek_v2 import (
+    _deepseek_family_overrides,
     cap_glm_split_index_k_dcp_context_length,
 )
 from sglang.srt.configs.model_config import (
@@ -16,6 +17,7 @@ from sglang.srt.configs.model_config import (
     dsa_draft_shards_under_dcp,
     glm_dsa_shards_index_k,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -117,6 +119,96 @@ def test_unset_context_length_is_capped_only_under_split_index_k():
         )
         with override_platform(is_sm90=True, is_sm100=False):
             assert ModelConfig.from_server_args(early).context_len == model_context_len
+
+
+_SPLIT_INDEX_K_FIELDS = ("dsa_prefill_backend", "dsa_decode_backend", "kv_cache_dtype")
+
+
+def _glm_overrides(*, is_sm90=True, **fields):
+    args = dict(
+        dcp_size=4,
+        enable_hisparse=False,
+        enable_hierarchical_cache=False,
+        disaggregation_mode="null",
+        speculative_eagle_topk=1,
+        dsa_prefill_backend=None,
+        dsa_decode_backend=None,
+        dcp_replicate_q_proj=None,
+        dcp_comm_backend=None,
+        attention_backend=None,
+        prefill_attention_backend=None,
+        decode_attention_backend=None,
+        enable_prefill_cp=False,
+        kv_cache_dtype="auto",
+        dsa_topk_backend="sgl-kernel",
+        enable_return_indexer_topk=False,
+        speculative_algorithm=None,
+        speculative_dsa_topk_backend="sgl-kernel",
+    )
+    args.update(fields)
+    with override_platform(is_npu=False, is_xpu=False, is_hip=False, is_sm90=is_sm90):
+        overrides = _deepseek_family_overrides(
+            SimpleNamespace(**args), _config("GlmMoeDsaForCausalLM")
+        )
+    return {k: v for k, v in overrides.items() if k in _SPLIT_INDEX_K_FIELDS}
+
+
+def test_unset_fields_get_the_supported_values_only_under_dcp_on_sm90():
+    assert _glm_overrides() == {
+        "dsa_prefill_backend": "flashmla_sparse_q8",
+        "dsa_decode_backend": "flashmla_kv",
+        "kv_cache_dtype": "fp8_e4m3",
+    }
+    assert _glm_overrides(is_sm90=False, kv_cache_dtype="bfloat16") == {
+        "dsa_prefill_backend": "trtllm",
+        "dsa_decode_backend": "trtllm",
+    }
+    assert _glm_overrides(dcp_size=1, dsa_decode_backend="fa3") == {}
+
+
+def test_explicit_supported_prefill_backend_is_kept():
+    assert _glm_overrides(dsa_prefill_backend="flashmla_kv") == {
+        "dsa_prefill_backend": "flashmla_kv",
+        "dsa_decode_backend": "flashmla_kv",
+        "kv_cache_dtype": "fp8_e4m3",
+    }
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("dsa_prefill_backend", "flashmla_sparse"),
+        ("dsa_decode_backend", "trtllm"),
+        ("kv_cache_dtype", "bfloat16"),
+    ],
+)
+def test_unsupported_explicit_values_are_rejected(field, value):
+    with pytest.raises(ValueError, match=field.replace("_", "-")):
+        _glm_overrides(**{field: value})
+
+
+def test_settings_the_sharded_top_k_cannot_serve_are_rejected():
+    """The ranks merge local top-k through the fused sgl-kernel v2 path and
+    keep rank-local slots, so another backend or a rank-0 broadcast would
+    attend the wrong KV rows."""
+    for fields in (
+        {"dsa_topk_backend": "flashinfer"},
+        {"speculative_algorithm": "NEXTN", "speculative_dsa_topk_backend": "torch"},
+    ):
+        with pytest.raises(ValueError, match="fused sgl-kernel v2"):
+            _glm_overrides(**fields)
+    for algorithm in (None, "ngram"):
+        _glm_overrides(
+            speculative_algorithm=algorithm, speculative_dsa_topk_backend="torch"
+        )
+    with envs.SGLANG_DSA_FUSE_TOPK.override(False):
+        with pytest.raises(ValueError, match="SGLANG_DSA_FUSE_TOPK"):
+            _glm_overrides()
+    with envs.SGLANG_DSA_TOPK_BROADCAST.override(True):
+        with pytest.raises(ValueError, match="SGLANG_DSA_TOPK_BROADCAST"):
+            _glm_overrides()
+    with pytest.raises(ValueError, match="--enable-return-indexer-topk"):
+        _glm_overrides(enable_return_indexer_topk=True)
 
 
 @pytest.mark.parametrize("mode", [ForwardMode.EXTEND, ForwardMode.MIXED])
