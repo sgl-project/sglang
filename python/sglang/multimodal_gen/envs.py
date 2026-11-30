@@ -50,15 +50,20 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_TEST_FORCE_HOST_AVAILABLE_GIB: float | None = None
     SGLANG_DIFFUSION_TEST_CAP_DEVICE_MEMORY_GIB: float | None = None
     SGLANG_TEST_NUM_INFERENCE_STEPS: int | None = None
+    SGLANG_DIFFUSION_CI_DIAGNOSTICS: bool = False
     SGLANG_DIFFUSION_STAGE_LOGGING: bool = False
     SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY: bool = False
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS: int = 64
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32: bool = False
+    SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU: bool = True
+    SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS: int = 4
     SGLANG_DIFFUSION_CONVROT_INT8_BACKEND: str = "auto"
     SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS: str | None = None
     SGLANG_DIFFUSION_FLUX3_NATTEN_BACKEND: str | None = None
     SGLANG_DIFFUSION_CFG_GATE_STEP: float = 1.0
     SGLANG_DIFFUSION_WAN_TEXT_PADDING: str = "max"
+    SGLANG_DIFFUSION_BCG_MAX_ENTRIES: int = 32
+    SGLANG_DIFFUSION_BCG_MAX_SEGMENTS: int = 512
     # on by default; engages only on 2 ranks with peer-to-peer access and falls
     # back to NCCL when unavailable. Set 0 to force NCCL. Keep this in step with
     # the resolver below -- that is the value the runtime reads.
@@ -67,6 +72,10 @@ if TYPE_CHECKING:
     # picks it where it measured faster than NCCL (see plain_exchange_ready),
     # 1 forces it for every exchange, 0 keeps NCCL
     SGLANG_DIFFUSION_IPC_A2A_MULTI: bool | None = None
+    # Ordinary unquantized FlashInfer Ulysses; overrides the IPC pipeline.
+    # Set identically on every rank. Uneven sequence shards retain their transport.
+    SGLANG_DIFFUSION_FLASHINFER_ULYSSES: bool = False
+    SGLANG_DIFFUSION_FLASHINFER_ULYSSES_BACKEND: str = "auto"
     # head groups for pipelining the Ulysses exchange against dense attention
     # over the copy-engine transport (MiniMax-H3, and USPAttention's plain path),
     # or over the collective one for MiniMax-H3 on aiter:
@@ -75,9 +84,12 @@ if TYPE_CHECKING:
     # the buffers do not fit; 0 or 1 keeps the sequential exchange; N >= 2 forces
     # N groups
     SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS: int = -1
-    # a deadlock backstop, not a per-step budget: a rank can legitimately stall
-    # for seconds (layerwise offload, wan2.2 expert-tower swaps), and expiry now
-    # retires the transport on every rank and fails the request
+    # every in-kernel peer wait of the copy-engine transports: a deadlock
+    # backstop, not a per-step budget, as a rank can legitimately stall for
+    # seconds (layerwise offload, wan2.2 expert-tower swaps). Expiry retires the
+    # transport on every rank; on the multi-rank transport it fails the request
+    # after its denoising stage and marks the server unusable, on the two-rank
+    # transport it fails the next request
     SGLANG_DIFFUSION_IPC_A2A_TIMEOUT_MS: float = 10000.0
     # distinct (n_local, n_peer, dtype) staging pairs kept; each is two
     # slots and is never freed, so multi-resolution serving needs a cap
@@ -266,6 +278,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_DIFFUSION_MXFP8_FA_HEAD_CHUNK_SIZE": _lazy_int(
         "SGLANG_DIFFUSION_MXFP8_FA_HEAD_CHUNK_SIZE", 4
     ),
+    # Breakable CUDA graph limits per runner; 0 lifts the limit. Past the entry
+    # limit the oldest captured graph is evicted.
+    "SGLANG_DIFFUSION_BCG_MAX_ENTRIES": _lazy_int(
+        "SGLANG_DIFFUSION_BCG_MAX_ENTRIES", 32
+    ),
+    # A capture with more segments disables its runner. LTX-2 captures ~289:
+    # 48 dual-tower blocks with 6 attention break points each.
+    "SGLANG_DIFFUSION_BCG_MAX_SEGMENTS": _lazy_int(
+        "SGLANG_DIFFUSION_BCG_MAX_SEGMENTS", 512
+    ),
     # Drop the SP tail-pad attention mask and run dense (unmasked) attention on
     # the padded layout, instead of the packed-varlen path. Applies only when
     # sequence parallelism is active and the mask is derived purely from the
@@ -328,6 +350,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_TEST_NUM_INFERENCE_STEPS": _lazy_int("SGLANG_TEST_NUM_INFERENCE_STEPS"),
     # If set, sgl_diffusion will enable stage logging, which will print the time
     # taken for each stage
+    "SGLANG_DIFFUSION_CI_DIAGNOSTICS": _lazy_bool("SGLANG_DIFFUSION_CI_DIAGNOSTICS"),
     "SGLANG_DIFFUSION_STAGE_LOGGING": _lazy_bool("SGLANG_DIFFUSION_STAGE_LOGGING"),
     # Kill-switch for the warmup-calibrated auto residency promotion that runs
     # under `--performance-mode auto` with server warmup. Set to disable the
@@ -347,6 +370,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # adaln_proj weights; keep off until an e2e trajectory gate clears it.
     "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32": _lazy_bool(
         "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32"
+    ),
+    # MiniMax-H3 image: quantize and LANCZOS-resize the decoded canvas on the
+    # GPU (byte-identical to Pillow, verified once per geometry at first use,
+    # with a Pillow fallback on any difference). Set 0 to always use Pillow.
+    "SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU": _lazy_bool(
+        "SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU", "true"
+    ),
+    # Threads for the Pillow fallback resize (byte-identical to one call).
+    "SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS": _lazy_int(
+        "SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS", 4
     ),
     # Fraction of denoising steps that run both CFG branches before reusing the
     # last conditional-minus-unconditional residual. Keep 1.0 to disable.
@@ -422,6 +455,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ================== Ulysses / IPC all-to-all ==================
     # CUDA-IPC transport for 2-rank Ulysses all-to-all (NVLink same-node)
     "SGLANG_DIFFUSION_IPC_A2A": _lazy_bool("SGLANG_DIFFUSION_IPC_A2A", "true"),
+    "SGLANG_DIFFUSION_FLASHINFER_ULYSSES": _lazy_bool(
+        "SGLANG_DIFFUSION_FLASHINFER_ULYSSES", "false"
+    ),
+    "SGLANG_DIFFUSION_FLASHINFER_ULYSSES_BACKEND": lambda: os.getenv(
+        "SGLANG_DIFFUSION_FLASHINFER_ULYSSES_BACKEND", "auto"
+    ),
     "SGLANG_DIFFUSION_IPC_A2A_MULTI": _lazy_optional_bool(
         "SGLANG_DIFFUSION_IPC_A2A_MULTI"
     ),
