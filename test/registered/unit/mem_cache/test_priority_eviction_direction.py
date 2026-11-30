@@ -310,6 +310,91 @@ class TestHiCacheRestoredPriority(CustomTestCase):
                 self.assertFalse(TestPriorityEvictionDirection._present(cache, [3, 4]))
                 self.assertTrue(TestPriorityEvictionDirection._present(cache, [1, 2]))
 
+    def test_host_rematch_promotes_priority_before_device_checkpoint(self):
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+
+        for low_first in (False, True):
+            for write_back in (False, True):
+                with self.subTest(low_first=low_first, write_back=write_back):
+                    cache, _ = self._make_cache(low_first)
+                    core = cache.tree_core
+                    core.is_write_back = write_back
+                    root = core.root_node_handle()
+                    low, middle, high = (100, 50, 10) if low_first else (10, 50, 100)
+                    key = self._key([1, 2])
+                    first = core.insert_host(
+                        root,
+                        key,
+                        torch.tensor([10, 11]),
+                        ["a", "b"],
+                        priority=cache._priority_sort_key(low),
+                    )
+                    core.insert_host(
+                        root,
+                        self._key([3, 4]),
+                        torch.tensor([20, 21]),
+                        ["c", "d"],
+                        priority=cache._priority_sort_key(middle),
+                    )
+                    # Two in-flight restores can publish the same path. The
+                    # queued request has not checkpointed any device KV yet.
+                    core.insert_host(
+                        root,
+                        key,
+                        torch.tensor([30, 31]),
+                        ["a", "b"],
+                        priority=cache._priority_sort_key(high),
+                    )
+                    self.assertEqual(
+                        core.node_by_id(first.inserted_host_node).priority,
+                        cache._priority_sort_key(high),
+                    )
+                    eviction = core.drive_host_eviction(ComponentType.FULL, 2)
+                    freed = eviction.host_frees.pop(ComponentType.FULL)
+                    self.assertTrue(
+                        any(
+                            torch.equal(value, torch.tensor([20, 21]))
+                            for value in freed
+                        )
+                    )
+                    self.assertEqual(
+                        core.node_by_id(first.inserted_host_node).priority,
+                        cache._priority_sort_key(high),
+                    )
+
+    def test_host_split_promotes_only_the_matched_prefix(self):
+        cache, _ = self._make_cache(low_first=True)
+        core = cache.tree_core
+        root = core.root_node_handle()
+        first = core.insert_host(
+            root,
+            self._key([1, 2]),
+            torch.tensor([10, 11]),
+            ["a", "b"],
+            priority=~100,
+        )
+        matched = core.insert_host(
+            root,
+            self._key([1]),
+            torch.tensor([12]),
+            ["a"],
+            priority=~10,
+        )
+        self.assertEqual(core.node_by_id(matched.inserted_host_node).priority, ~10)
+        self.assertEqual(core.node_by_id(first.inserted_host_node).priority, ~100)
+        # A restore anchored below the root also protects the consumed prefix,
+        # without promoting its unrelated child.
+        core.insert_host(
+            matched.inserted_host_node,
+            self._key([3]),
+            torch.tensor([13]),
+            ["c"],
+            priority=~0,
+        )
+        self.assertEqual(core.node_by_id(matched.inserted_host_node).priority, ~0)
+        self.assertEqual(core.root_node.priority, ~0)
+        self.assertEqual(core.node_by_id(first.inserted_host_node).priority, ~100)
+
     def test_host_suffix_does_not_inherit_shared_prefix_priority(self):
         for low_first in (False, True):
             with self.subTest(low_first=low_first):

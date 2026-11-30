@@ -2768,6 +2768,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if total_len == 0:
             return InsertResult(prefix_len=0, mamba_exist=True)
 
+        if priority is not None:
+            ancestor = node
+            while ancestor is not None:
+                ancestor.priority = max(ancestor.priority, priority)
+                ancestor = ancestor.parent
+
         child_key = key.child_key(self.page_size)
         matched_length = 0
         host_prefix_len = 0
@@ -2795,6 +2801,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     suffix.last_access_time = suffix_time
                 if action is not None:
                     cache_actions.append(action)
+
+            # Split first: the unvisited suffix keeps its historical priority.
+            if priority is not None:
+                node.priority = max(node.priority, priority)
 
             if not self.is_write_back:
                 full_data = node.component_data[BASE_COMPONENT_TYPE]

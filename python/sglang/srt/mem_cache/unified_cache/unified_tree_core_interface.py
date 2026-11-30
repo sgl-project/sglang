@@ -659,7 +659,8 @@ class UnifiedTreeCoreInterface(ABC):
         """Insert a host-side path, stamping new suffixes with an eviction key.
 
         If priority is omitted, new suffixes inherit the parent's key.
-        Existing nodes retain their priorities.
+        Matched nodes and anchor ancestors take max(existing, priority).
+        Unmatched suffixes retain their priorities.
         """
         ...
 

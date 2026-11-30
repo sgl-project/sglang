@@ -4260,7 +4260,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         )
     }
 
-    /// Stamp only a newly restored suffix with the request's eviction key.
+    /// Apply the request's eviction key to its restored and matched path.
     /// Omission preserves the historical parent-priority inheritance.
     pub fn insert_host_in_namespace(
         &mut self,
@@ -4291,6 +4291,15 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 adopted_ranges: None,
                 cache_actions: Vec::new(),
             });
+        }
+
+        if let Some(priority) = priority {
+            let mut ancestor = Some(node_id);
+            while let Some(id) = ancestor {
+                let node = self.arena.node_mut(id);
+                node.priority = node.priority.max(priority);
+                ancestor = node.try_parent();
+            }
         }
 
         // Walk cursor: atoms of `key` already matched structurally.
@@ -4332,6 +4341,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 if let Some(action) = action {
                     cache_actions.push(Box::new(action));
                 }
+            }
+
+            // Split first so the unvisited suffix retains its priority.
+            if let Some(priority) = priority {
+                let node = self.arena.node_mut(node_id);
+                node.priority = node.priority.max(priority);
             }
 
             if !self.is_write_back {

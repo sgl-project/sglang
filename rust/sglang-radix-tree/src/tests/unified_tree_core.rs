@@ -4676,6 +4676,84 @@ fn prefix_hash_walk_stops_below_an_unhashed_ancestor() {
 }
 
 #[test]
+fn insert_host_rematch_promotes_priority_before_host_eviction() {
+    for low_first in [false, true] {
+        for write_back in [false, true] {
+            let mut tc = UnifiedTreeCore::new(
+                CacheInitParams {
+                    eviction_policy: "priority".to_string(),
+                    ..Default::default()
+                },
+                vec![FULL],
+            );
+            tc.is_write_back = write_back;
+            let root = tc.arena.node(tc.arena.root()).id;
+            let (low, middle, high) = if low_first {
+                (!100, !50, !10)
+            } else {
+                (10, 50, 100)
+            };
+            let restore = |tc: &mut UnifiedTreeCore<Vec<i64>>, tokens, values: &[i64], priority| {
+                tc.insert_host_in_namespace(
+                    root,
+                    KeyNamespaceRef::default(),
+                    tokens,
+                    Tensor::from_slice(values),
+                    vec!["a".to_string(), "b".to_string()],
+                    Some(priority),
+                )
+                .unwrap()
+                .inserted_host_node
+                .unwrap()
+            };
+            let first = restore(&mut tc, vec![1, 2], &[10, 11], low);
+            restore(&mut tc, vec![3, 4], &[20, 21], middle);
+            restore(&mut tc, vec![1, 2], &[30, 31], high);
+            assert_eq!(
+                tc.arena.node(tc.arena.resolve(first).unwrap()).priority,
+                high
+            );
+            let result = tc.drive_host_eviction(FULL, 2);
+            assert!(
+                result.host_frees[&FULL]
+                    .iter()
+                    .any(|value| { value.equal(&Tensor::from_slice(&[20i64, 21])) })
+            );
+            assert!(tc.arena.resolve(first).is_ok());
+            tc.sanity_check(&[], &[]);
+        }
+    }
+}
+
+#[test]
+fn insert_host_split_promotes_only_the_matched_prefix() {
+    let mut tc = core();
+    let root = tc.arena.node(tc.arena.root()).id;
+    let mut restore = |anchor, tokens, values: &[i64], priority| {
+        tc.insert_host_in_namespace(
+            anchor,
+            KeyNamespaceRef::default(),
+            tokens,
+            Tensor::from_slice(values),
+            vec!["h".to_string(); values.len()],
+            Some(priority),
+        )
+        .unwrap()
+        .inserted_host_node
+        .unwrap()
+    };
+    let suffix = restore(root, vec![1, 2], &[10, 11], !100);
+    let prefix = restore(root, vec![1], &[12], !10);
+    restore(prefix, vec![3], &[13], !0);
+    let suffix = tc.arena.resolve(suffix).unwrap();
+    let prefix = tc.arena.resolve(prefix).unwrap();
+    assert_eq!(tc.arena.node(suffix).priority, !100);
+    assert_eq!(tc.arena.node(prefix).priority, !0);
+    assert_eq!(tc.arena.node(tc.arena.root()).priority, !0);
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
 fn insert_host_request_priority_stamps_only_the_new_suffix() {
     for priority in [i64::MIN, -100, 0, i64::MAX] {
         let mut tc = core();
