@@ -15,6 +15,7 @@ import triton
 from sglang.kernels.ops.attention.metadata_hip import (
     get_num_kv_splits_by_length_triton,
 )
+from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.configs.model_config import is_dspark_draft
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, MHATokenToKVPool
@@ -94,7 +95,7 @@ def init_inkling2_state(backend, model_runner, max_bs) -> None:
     )
     arch = model_runner.model_config.hf_config.architectures[0]
     if (
-        arch.startswith("Inkling2ForConditionalGeneration")
+        arch.startswith(INKLING2_ARCHS)
         and not backend.use_mla
         and not backend.enable_deterministic
         and not backend.static_kv_splits

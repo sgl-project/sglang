@@ -41,6 +41,8 @@ _DFLASH_ATTENTION_MODES = frozenset({"gqa", "mha", "mla"})
 logger = logging.getLogger(__name__)
 
 _DFLASH_CHAIN_VERIFY_BUFFERS: dict[tuple[Optional[int], int], dict[str, Any]] = {}
+# Buffers a growth replaced: a CUDA graph captured on them keeps writing there.
+_DFLASH_CHAIN_VERIFY_RETIRED: list[dict[str, Any]] = []
 _DFLASH_VERIFY_SKIP_CUSTOM_MASK_BACKENDS = frozenset(
     {
         "FlashInferAttnBackend",
@@ -234,6 +236,8 @@ def _get_or_create_chain_verify_buffers(
     cached = _DFLASH_CHAIN_VERIFY_BUFFERS.get(key)
     cap_bs = 0 if cached is None else int(cached["cap_bs"])
     if cap_bs < bs:
+        if cached is not None:
+            _DFLASH_CHAIN_VERIFY_RETIRED.append(cached)
         new_cap = max(int(bs), cap_bs * 2 if cap_bs > 0 else int(bs))
         retrieve_index = torch.arange(
             new_cap * draft_token_num, dtype=torch.int64, device=device

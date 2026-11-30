@@ -12,7 +12,6 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed
-import torch.multiprocessing
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler_components import shm_tag_exchange
@@ -23,7 +22,7 @@ from sglang.srt.managers.scheduler_components.shm_tag_exchange import ShmTagExch
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.utils import stale_shm_cleanup
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
 register_cpu_ci(est_time=52, suite="base-a-test-cpu")
 
@@ -151,11 +150,8 @@ class TestShmTagExchange(CustomTestCase):
         of both table halves with one rank late, and the request broadcast hands
         the source's list, empty or not, to every rank."""
         with TemporaryDirectory() as directory:
-            torch.multiprocessing.spawn(
-                _exchange_rounds,
-                args=(str(Path(directory) / "gloo-init"),),
-                nprocs=2,
-                join=True,
+            fork_ranks(
+                _exchange_rounds, args=(str(Path(directory) / "gloo-init"),), nprocs=2
             )
 
 
@@ -165,11 +161,10 @@ class TestHiCacheReadyCountsThroughShm(CustomTestCase):
         wider than the shm table must still reduce to the minimum over ranks of each
         count, not fail the exchange or overwrite the next rank's row."""
         with TemporaryDirectory() as directory:
-            torch.multiprocessing.spawn(
+            fork_ranks(
                 _sync_hicache_ready_counts,
                 args=(str(Path(directory) / "gloo-init"),),
                 nprocs=2,
-                join=True,
             )
 
 
