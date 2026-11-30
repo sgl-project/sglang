@@ -1,3 +1,5 @@
+import functools
+
 import torch
 import torch.nn.functional as F
 import triton
@@ -154,6 +156,47 @@ def _k_group_blocks(m, n):
     )
 
 
+@functools.cache
+def lds_layout(device: int) -> tuple[int, bool]:
+    """(LDS bytes, whether Triton's stream pipeliner stages global loads through
+    registers rather than async copies straight into LDS)."""
+    props = triton.runtime.driver.active.utils.get_device_properties(device)
+    return props["max_shared_mem"], props["arch"].startswith("gfx94")
+
+
+def fit_num_stages(num_stages: int, stage_bytes: int, device: torch.device) -> int:
+    """num_stages, lowered on ROCm until the pipelined operand tiles (stage_bytes per
+    stage) fit in device's LDS. gfx942 keeps num_stages - 1 copies in its 64 KB (at
+    least one: a single stage still holds a tile); gfx950 keeps num_stages copies in
+    its 160 KB. The stage count does not change the accumulation order, so results
+    stay bitwise identical. Raises if even one stage does not fit."""
+    if not _is_hip:
+        return num_stages
+    limit, via_registers = lds_layout(device.index)
+
+    def lds_bytes(stages):
+        return max(1, stages - via_registers) * stage_bytes
+
+    while num_stages > 1 and lds_bytes(num_stages) > limit:
+        num_stages -= 1
+    if lds_bytes(num_stages) > limit:
+        raise ValueError(
+            f"A {stage_bytes}-byte operand stage does not fit the {limit}-byte LDS "
+            f"of {device}; use a smaller tile"
+        )
+    return num_stages
+
+
+def _k_group_partials_stages(
+    block_m, block_n, block_k, element_size, device, num_stages=3
+):
+    return fit_num_stages(
+        min(num_stages, 2) if block_n == 128 else num_stages,
+        (block_m + block_n) * block_k * element_size,
+        device,
+    )
+
+
 def _launch_k_group_partials(
     x, weight, partials, grid_groups, x2=None, weight2=None, block_k=256, num_stages=3
 ):
@@ -177,7 +220,9 @@ def _launch_k_group_partials(
         x2,
         weight2,
         num_warps=8 if wide else 4,
-        num_stages=min(num_stages, 2) if wide else num_stages,
+        num_stages=_k_group_partials_stages(
+            block_m, block_n, block_k, x.element_size(), x.device, num_stages
+        ),
         enable_fp_fusion=False,
         **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
     )

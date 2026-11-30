@@ -1,0 +1,115 @@
+"""Inkling2's split-K linear kernels fit the LDS of every ROCm target they launch on:
+compiled offline for gfx942 (64 KB) and gfx950 (160 KB), no GPU needed."""
+
+import sys
+
+import pytest
+import torch
+import triton
+from triton.backends import backends
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+
+from sglang.kernels.ops.gemm import inkling2_linear as linear
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+
+pytestmark = pytest.mark.skipif(
+    "amd" not in backends, reason="Triton was built without the AMD backend"
+)
+
+LDS_BYTES = {"gfx942": 64 * 1024, "gfx950": 160 * 1024}
+K = 4608
+BF16 = 2
+
+
+@pytest.fixture
+def arch(monkeypatch, request):
+    monkeypatch.setattr(linear, "_is_hip", True)
+    monkeypatch.setattr(
+        linear,
+        "lds_layout",
+        lambda device: (LDS_BYTES[request.param], request.param == "gfx942"),
+    )
+    return request.param
+
+
+DEVICE = torch.device("cuda", 0)
+
+
+def _compile_partials(arch, block_m, block_n, num_stages, n):
+    signature = {"X": "*bf16", "W": "*bf16", "P": "*fp32", "M": "i32"}
+    signature |= dict.fromkeys(
+        ["N", "K", "SX", "SW", "BLOCK_N", "BLOCK_K", "BLOCK_M", "X2", "W2", "USE_PDL"],
+        "constexpr",
+    )
+    constexprs = {
+        "N": n,
+        "K": K,
+        "SX": K,
+        "SW": K,
+        "BLOCK_N": block_n,
+        "BLOCK_K": 256,
+        "BLOCK_M": block_m,
+        "X2": None,
+        "W2": None,
+        "USE_PDL": False,
+    }
+    # The launcher specializes on 16-byte aligned pointers, which is what lets the
+    # pipeliner stage the operand tiles in LDS; without it they stay in registers.
+    attrs = {(i,): [["tt.divisibility", 16]] for i in range(3)}
+    return triton.compile(
+        ASTSource(linear._linear_k_group_partials, signature, constexprs, attrs),
+        target=GPUTarget("hip", arch, 64),
+        options={"num_warps": 8 if block_n == 128 else 4, "num_stages": num_stages},
+    ).metadata.shared
+
+
+# uses_k_groups caps ROCm at 128 rows; n=4 is a 4-output weight (16x16 tiles).
+@pytest.mark.parametrize("arch", list(LDS_BYTES), indirect=True)
+@pytest.mark.parametrize(
+    "rows, n", [(16, 384), (32, 384), (64, 384), (128, 384), (128, 4)]
+)
+def test_k_group_partials_fit_lds(arch, rows, n):
+    block_m, block_n = linear._k_group_blocks(rows, n)
+    num_stages = linear._k_group_partials_stages(block_m, block_n, 256, BF16, DEVICE)
+    if arch == "gfx950":
+        assert num_stages == 3
+    shared = _compile_partials(arch, block_m, block_n, num_stages, n)
+    assert shared <= LDS_BYTES[arch], (block_m, block_n, num_stages, shared)
+
+
+@pytest.mark.parametrize("arch", ["gfx942"], indirect=True)
+def test_router_tile_overflows_gfx942_at_three_stages(arch):
+    block_m, block_n = linear._k_group_blocks(128, 384)
+    assert _compile_partials(arch, block_m, block_n, 3, 384) > LDS_BYTES[arch]
+    assert linear._k_group_partials_stages(block_m, block_n, 256, BF16, DEVICE) == 2
+
+
+def test_fit_num_stages_is_a_noop_off_rocm(monkeypatch):
+    monkeypatch.setattr(linear, "_is_hip", False)
+    assert linear.fit_num_stages(4, 1 << 30, DEVICE) == 4
+
+
+@pytest.mark.parametrize("arch", list(LDS_BYTES), indirect=True)
+def test_one_stage_that_does_not_fit_raises(arch):
+    limit = LDS_BYTES[arch]
+    assert linear.fit_num_stages(3, limit, DEVICE) == (2 if arch == "gfx942" else 1)
+    with pytest.raises(ValueError, match="does not fit"):
+        linear.fit_num_stages(3, limit + 1, DEVICE)
+
+
+def test_lds_is_read_from_the_tensors_device(monkeypatch):
+    monkeypatch.setattr(linear, "_is_hip", True)
+    monkeypatch.setattr(linear.torch.cuda, "current_device", lambda: 0)
+    asked = []
+    monkeypatch.setattr(
+        linear, "lds_layout", lambda device: asked.append(device) or (65536, True)
+    )
+    linear._k_group_partials_stages(64, 32, 256, BF16, torch.device("cuda", 3))
+    assert asked == [3]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
