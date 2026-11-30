@@ -5,6 +5,7 @@ from typing import Dict, List, Optional, Tuple, Type
 from transformers import PreTrainedTokenizerBase
 
 from sglang.srt.entrypoints.openai.protocol import (
+    ChatCompletionMessageContentTextPart,
     ChatCompletionRequest,
     ResponsesRequest,
 )
@@ -543,7 +544,17 @@ class Step5Detector(BaseReasoningFormatDetector):
             previous_content=previous_content,
             force_nonempty_content=force_nonempty_content,
         )
-        if self._find_tool_start(self.previous_content) != -1:
+        previous_content = self.previous_content or ""
+        if isinstance(previous_content, list):
+            previous_content = "".join(
+                part.text
+                for part in previous_content
+                if isinstance(part, ChatCompletionMessageContentTextPart)
+            )
+        if (
+            self.think_end_token in previous_content
+            or self._find_tool_start(previous_content) != -1
+        ):
             self._in_reasoning = False
 
     def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
