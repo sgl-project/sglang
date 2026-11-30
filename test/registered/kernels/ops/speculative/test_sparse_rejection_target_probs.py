@@ -9,6 +9,7 @@ from sglang.kernels.ops.sampling.renorm_triton import (
     top_k_renorm_probs_triton,
     top_p_renorm_probs_triton,
 )
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.eagle_utils import _sparse_rejection_target_probs
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
@@ -23,8 +24,7 @@ def _sampling_info(top_ks, top_ps, temperatures):
         temperatures=torch.tensor(temperatures, device="cuda").view(-1, 1),
         top_ks=torch.tensor(top_ks, device="cuda", dtype=torch.int32),
         top_ps=torch.tensor(top_ps, device="cuda"),
-        need_top_k_sampling=True,
-        need_top_p_sampling=any(p < 1.0 for p in top_ps),
+        facts=SamplingFacts(need_top_k=True, need_top_p=any(p < 1.0 for p in top_ps)),
     )
 
 
@@ -33,7 +33,7 @@ def _dense_target_probs(logits, info):
         logits, temperatures=info.temperatures, rows_per_request=ROWS_PER_REQUEST
     )
     # top-p on the full distribution first, then top-k, as _apply_joint_top_k_top_p
-    if info.need_top_p_sampling:
+    if info.facts.need_top_p:
         probs = top_p_renorm_probs_triton(
             probs, info.top_ps.repeat_interleave(ROWS_PER_REQUEST)
         )
