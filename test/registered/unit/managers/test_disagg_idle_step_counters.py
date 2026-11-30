@@ -217,7 +217,8 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
                             patch(
                                 f"{PP_MODULE}.get_disagg",
                                 return_value=SimpleNamespace(
-                                    disaggregation_decode_enable_offload_kvcache=False
+                                    disaggregation_decode_enable_offload_kvcache=False,
+                                    disaggregation_decode_allocation_policy="early",
                                 ),
                             ),
                             patch(f"{PP_MODULE}.set_time_batch"),
@@ -958,7 +959,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
 
     def prepare_pp_scheduler(self, scheduler):
         enter_scope(self, get_parallel().override(pp_size=2, pp_rank=0))
-        scheduler.pp_group = SimpleNamespace(is_last_rank=True)
+        scheduler.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=True)
         scheduler.token_to_kv_pool_allocator = None
         scheduler.forward_stream_ctx = nullcontext()
         scheduler.forward_stream = Mock()
