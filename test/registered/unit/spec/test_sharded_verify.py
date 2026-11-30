@@ -51,7 +51,6 @@ def _sampling_info(*, greedy: bool):
         logit_bias=None,
         sampling_seed=None,
         facts=SamplingFacts(all_greedy=greedy),
-        watermark=None,
     )
 
 

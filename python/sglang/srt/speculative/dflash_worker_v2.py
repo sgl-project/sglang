@@ -3566,7 +3566,9 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
-            GrammarTree.from_linear_chain(draft_tokens) if batch.has_grammar else None
+            GrammarTree.from_linear_chain(draft_tokens)
+            if batch.sampling_info.facts.grammar
+            else None
         )
 
         # --- 2) Target verify.
