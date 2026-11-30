@@ -74,6 +74,16 @@ def _metadata(prompt_lens, decode_lens, width=2) -> BeamAttentionMetadata:
 
 
 class TestBeamGraphInputs(CustomTestCase):
+    def test_vocab_shard_graph_only_replays_its_own_output_format(self):
+        graph = BeamGraphInputs(
+            trie_levels_input=None, shared_context_input=None, vocab_shards=True
+        )
+        self.assertTrue(graph.prepare_capture_inputs(8).vocab_shards)
+        self.assertTrue(
+            graph.can_replay(BeamForwardInputs(vocab_shards=True), graph_size=8)
+        )
+        self.assertFalse(graph.can_replay(BeamForwardInputs(), graph_size=8))
+
     def test_loading_refreshes_every_tensor_the_graph_reads(self):
         for trie_head in (True, False):
             with self.subTest(trie_head=trie_head):

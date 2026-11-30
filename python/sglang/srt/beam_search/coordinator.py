@@ -103,6 +103,55 @@ def _rows_topk_logprobs(pieces: Sequence[torch.Tensor], num_candidates: int):
     return torch.cat(vals), torch.cat(toks)
 
 
+def _select_vocab_shards(leaders, tails, width, vocab_size, tp_group, workspace=None):
+    """Send each complete group's vocabulary to one rank, then share its candidates."""
+    groups, shard_width = leaders.shape
+    tp = tp_group.world_size
+    shard_bytes = groups * width * shard_width * leaders.element_size()
+    aligned = (shard_bytes + 3) // 4 * 4
+    row_bytes = width * vocab_size * torch.float32.itemsize
+    staging_bytes = max(aligned, row_bytes)
+    # _get_shard_logits may borrow the beginning of the graph's full-vocabulary
+    # buffer. Leave those logits intact. The send region is free for scoring
+    # once the all-to-all on this stream has consumed it.
+    scratch = None
+    if workspace is not None and workspace.is_contiguous():
+        scratch = workspace.view(torch.uint8).view(-1)[aligned:]
+    if scratch is None or scratch.numel() < staging_bytes + shard_bytes:
+        scratch = leaders.new_empty((staging_bytes + shard_bytes,), dtype=torch.uint8)
+    group_rows = (
+        scratch[:shard_bytes].view(leaders.dtype).view(groups, width, shard_width)
+    )
+    received = (
+        scratch[staging_bytes : staging_bytes + shard_bytes]
+        .view(leaders.dtype)
+        .view_as(group_rows)
+    )
+    torch.cat(
+        [leaders[:, None], tails.reshape(groups, width - 1, shard_width)],
+        dim=1,
+        out=group_rows,
+    )
+    tp_group.all_to_all_single(received.view(-1), group_rows.view(-1))
+    local = received.view(tp, groups // tp, width, shard_width).transpose(0, 1)
+    rows = scratch[:row_bytes].view(torch.float32).view(width, vocab_size)
+    # Keep the leader and tail shapes used by non-distributed selection. CUDA
+    # logsumexp and topk tie ordering can depend on their input batch shape.
+    packets = []
+    for shards in local:
+        pieces = [
+            s[:, : max(0, vocab_size - r * shard_width)] for r, s in enumerate(shards)
+        ]
+        torch.cat(pieces, dim=1, out=rows)
+        values, tokens = _rows_topk_logprobs((rows[:1], rows[1:]), 2 * width)
+        # The producer restricts the vocabulary to exact float32 integer IDs.
+        packets.append(torch.stack((values, tokens.float()), dim=-1))
+    packet = torch.stack(packets)
+    all_candidates = packet.new_empty((groups, *packet.shape[1:]))
+    tp_group.all_gather_into_tensor(all_candidates, packet)
+    return all_candidates[..., 0], all_candidates[..., 1].to(torch.int64)
+
+
 class BeamCoordinator(msgspec.Struct, kw_only=True):
     model_config: ModelConfig
     spec_algorithm: SpeculativeAlgorithm
@@ -444,9 +493,28 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         if tail is None:
             return
         capture = logits_output.beam
+        shard = logits_output.next_token_logits_vocab_shard
+        candidates = None
+        if shard is not None:
+            candidates = _select_vocab_shards(
+                capture.leader_logits,
+                capture.tail_logits,
+                tail.entries[0].group.beam_width,
+                shard.vocab_size,
+                get_parallel().tp_group,
+                workspace=logits_output.beam_selection_workspace,
+            )
         for gi, entry in enumerate(tail.entries):
             group = entry.group
             if group.retired or group.state != BeamGroupState.DECODING:
+                continue
+            if candidates is not None:
+                next_tokens, parent_idx = self.select_group(
+                    group, candidates[0][gi], candidates[1][gi], batch.forward_iter
+                )
+                self._apply_survivors(
+                    group, next_tokens, parent_idx, batch.forward_iter
+                )
                 continue
             pieces = [
                 capture.leader_logits[gi : gi + 1],

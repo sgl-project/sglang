@@ -298,6 +298,7 @@ class LogitsProcessorOutput:
     # selection; see beam_search.logits_capture.
     beam: Optional[BeamLogitsCapture] = None
     beam_normalizer: Optional[torch.Tensor] = None
+    beam_selection_workspace: Optional[torch.Tensor] = None
 
     ## Part 5: Customized Info
     customized_info: Optional[Dict[str, List[Any]]] = None
@@ -399,6 +400,7 @@ class LogitsMetadata:
     # Whether this batch is prefill-only (no token generation needed)
     is_prefill_only: bool = False
     beam_trie_levels: Optional[torch.Tensor] = None
+    beam_vocab_shards: bool = False
 
     # Carried from ForwardBatch so logits pruning can reconstruct the SP gather.
     attn_tp_sequence_sharded: bool = False
@@ -469,6 +471,8 @@ class LogitsMetadata:
             beam_trie_levels=(
                 None if forward_batch.beam is None else forward_batch.beam.trie_levels
             ),
+            beam_vocab_shards=forward_batch.beam is not None
+            and forward_batch.beam.vocab_shards,
             global_num_tokens_gpu=forward_batch.global_num_tokens_gpu,
             dp_local_start_pos=forward_batch.dp_local_start_pos,
             dp_local_num_tokens=forward_batch.dp_local_num_tokens,
@@ -779,13 +783,18 @@ class LogitsProcessor(nn.Module):
         del hidden_states
 
         if not logits_metadata.extend_return_logprob:
-            vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
+            vocab_shard = self._output_vocab_shard(lm_head, logits_metadata)
             if vocab_shard is not None:
                 return LogitsProcessorOutput(
                     next_token_logits=self._get_shard_logits(
                         pruned_states, lm_head, logits_metadata
                     ),
                     next_token_logits_vocab_shard=vocab_shard,
+                    beam_selection_workspace=(
+                        logits_metadata.next_token_logits_buffer
+                        if logits_metadata.beam_vocab_shards
+                        else None
+                    ),
                     hidden_states=hidden_states_to_store,
                     last_hidden_states=last_hidden_states_to_store,
                     mm_input_embeds=logits_metadata.mm_input_embeds,
@@ -833,15 +842,27 @@ class LogitsProcessor(nn.Module):
         logprobs_result.write_input_to(logits_output)
         return logits_output
 
-    def _verify_vocab_shard(
+    def _output_vocab_shard(
         self, lm_head: VocabParallelEmbedding, logits_metadata: LogitsMetadata
     ):
-        """The VocabShard a target verify keeps its logits in, or None for the gather."""
-        if not (
+        """The VocabShard an opted-in output consumer reads, or None for the gather."""
+        verify = (
             self.sharded_verify
             and logits_metadata.verify_vocab_shards
             and not self.defer_verify_gather
             and logits_metadata.forward_mode.is_target_verify()
+        )
+        beam = (
+            logits_metadata.beam_vocab_shards
+            and self.do_tensor_parallel_all_gather
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and not self.use_attn_tp_group
+            and not self.use_tp_lm_head_all_to_all
+            and not self.return_full_logits
+            and self.vocab_size <= 2**24
+        )
+        if not (
+            (verify or beam)
             and self.final_logit_softcapping is None
             and isinstance(lm_head, VocabParallelEmbedding)
             and lm_head.shard_indices.num_added_elements_padded == 0

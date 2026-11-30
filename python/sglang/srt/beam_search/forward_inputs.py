@@ -21,7 +21,11 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.srt.beam_search import shared_context_attention
+from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.beam_search.trie_output_head import build_trie_row_levels
+from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils.device import is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.shared_context_attention import BeamAttentionMetadata
@@ -35,6 +39,38 @@ class BeamForwardInputs:
     trie_levels: Optional[torch.Tensor] = None
     # Shared-context attention metadata for all-beam decode batches.
     attention_metadata: Optional[BeamAttentionMetadata] = None
+    # Emit local vocabulary shards for the beam coordinator's group exchange.
+    vocab_shards: bool = False
+
+
+def beam_vocab_shards_enabled(model_runner: ModelRunner) -> bool:
+    return (
+        envs.SGLANG_ENABLE_BEAM_DECODE_GRAPH.get()
+        and get_parallel().tp_size > 1
+        and model_runner.device == "cuda"
+        and is_cuda()
+        and model_runner.lora_manager is None
+        and not shared_context_attention.enabled()
+        and get_beam_trie_config(model_runner.model_config) is None
+    )
+
+
+def _batch_uses_vocab_shards(batch: ScheduleBatch, model_runner: ModelRunner) -> bool:
+    tail = batch.beam_tail
+    if tail is None or not batch.forward_mode.is_decode():
+        return False
+    entries = tail.entries
+    if not entries or len(entries) != tail.num_base_rows:
+        return False
+    if not beam_vocab_shards_enabled(model_runner) or model_runner.forward_observer:
+        return False
+    tp = get_parallel().tp_size
+    width = entries[0].group.beam_width
+    return (
+        len(entries) % tp == 0
+        and all(entry.group.beam_width == width for entry in entries)
+        and 4 * width * tp < model_runner.model_config.vocab_size
+    )
 
 
 def build_beam_forward_inputs(
@@ -42,6 +78,7 @@ def build_beam_forward_inputs(
 ) -> Optional[BeamForwardInputs]:
     trie_levels = build_trie_row_levels(batch, model_runner)
     attention_metadata = shared_context_attention.build_metadata(batch, model_runner)
-    if trie_levels is None and attention_metadata is None:
+    vocab_shards = _batch_uses_vocab_shards(batch, model_runner)
+    if trie_levels is None and attention_metadata is None and not vocab_shards:
         return None
-    return BeamForwardInputs(trie_levels, attention_metadata)
+    return BeamForwardInputs(trie_levels, attention_metadata, vocab_shards)
