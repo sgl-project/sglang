@@ -1,3 +1,7 @@
+# k31pro-agentx: ai-dynamo late-bound decode (DYN_SGLANG_LATE_BIND_DECODE) for
+# dynamo/sglang/register.py of ai-dynamo 17d644fe (https://github.com/ai-dynamo/dynamo,
+# Apache License 2.0, Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES); = ai-dynamo
+# commit da2eed82. Modified by NVIDIA (2026).
 diff --git a/dynamo/sglang/register.py b/dynamo/sglang/register.py
 index 39129f7ff7..a8f7e0f1f9 100644
 --- a/dynamo/sglang/register.py
