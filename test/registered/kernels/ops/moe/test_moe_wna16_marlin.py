@@ -1389,6 +1389,74 @@ def test_muse_marlin_inactive_routes(
     torch.testing.assert_close(weights, input_weights, rtol=0, atol=0, equal_nan=True)
 
 
+@pytest.mark.parametrize("intermediate", [128, 96])
+def test_muse_marlin_separate_gate_up_scales(intermediate):
+    """Marlin applies one global scale to both halves of w13; a Muse checkpoint
+    whose up scale is four times its gate scale still projects at its own
+    scales, aligned or padded."""
+    from sglang.srt.layers.muse_spark.muse_spark_fp4_moe import MuseSpark1xFp4Experts
+    from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
+        MuseSparkNvFp4FusedMoEMethod,
+    )
+
+    torch.manual_seed(71)
+    rows, local_experts, hidden = 4, 2, 256
+    dtype = torch.bfloat16
+    layer = MuseSpark1xFp4Experts.__new__(MuseSpark1xFp4Experts)
+    torch.nn.Module.__init__(layer)
+    layer.quant_config = SimpleNamespace(group_size=16)
+    layer.moe_runner_config = SimpleNamespace(is_gated=True)
+    layer.params_dtype = dtype
+    layer.expert_tp_size = 1
+    layer.intermediate_size_per_partition = intermediate
+    layer.num_local_experts = local_experts
+    layer.global_num_experts = local_experts
+    layer._expert_map = None
+    references = []
+    for native, n, k in (
+        ("gate_up_proj", 2 * intermediate, hidden),
+        ("down_proj", hidden, intermediate),
+    ):
+        packed, scales, global_scales, refs = zip(
+            *[make_nvfp4_weight_and_ref(n, k, dtype) for _ in range(local_experts)]
+        )
+        global_scales = torch.stack(global_scales).float()
+        refs = torch.stack(refs)
+        if native == "gate_up_proj":
+            global_scales = torch.stack([global_scales, 4 * global_scales], dim=1)
+            refs[:, intermediate:] *= 4
+        for name, tensor in (
+            (native, torch.stack(packed)),
+            (f"{native}_weight_scale", torch.stack(scales)),
+            (f"{native}_weight_scale_2", global_scales),
+        ):
+            setattr(layer, name, torch.nn.Parameter(tensor, requires_grad=False))
+        references.append(refs)
+    method = MuseSparkNvFp4FusedMoEMethod.__new__(MuseSparkNvFp4FusedMoEMethod)
+    method._implicit_cutlass = False
+    method._moe_runner_backend = MoeRunnerBackend.MARLIN
+    method._process_weights_for_marlin(layer)
+
+    # Half the inactive-routes input keeps outputs, with up four times larger,
+    # in the range where its tolerances hold (one bf16 ulp is 0.5 above 64).
+    x = torch.randn((rows, hidden), device="cuda", dtype=dtype) / 40
+    ids = torch.tensor([[0, 1], [1, -1], [-1, 0], [0, 1]], device="cuda")
+    weights = torch.full((rows, 2), 0.5, device="cuda")
+    expert_output, _ = layer._marlin_expert_outputs(x, weights, ids)
+    w13_ref, w2_ref = references
+    active = ids >= 0
+    expected = torch.zeros((rows, 2, hidden), device="cuda", dtype=dtype)
+    for row, route in active.nonzero().tolist():
+        gate, up = (x[row] @ w13_ref[ids[row, route]].T).chunk(2)
+        activated = torch.nn.functional.silu(gate) * up
+        expected[row, route] = activated @ w2_ref[ids[row, route]].T
+    actual = expert_output[active]
+    expected = expected[active]
+    norm_ratio = (actual.float().norm() / expected.float().norm()).item()
+    assert 0.9 < norm_ratio < 1.1, norm_ratio
+    torch.testing.assert_close(actual, expected, rtol=0.05, atol=0.25)
+
+
 def _mxfp8_moe_weights(e: int, n: int, k: int):
     """Canonical E4M3/E8M0 weights and an independent float32 dequantization."""
     weight = torch.randn(e, n, k, device="cuda") / 16

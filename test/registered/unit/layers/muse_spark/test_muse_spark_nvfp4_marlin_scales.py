@@ -1,7 +1,7 @@
-"""Muse NVFP4 experts on Marlin hand the base method only the gate's global
-scale: Muse's Marlin forward requires the post-expert norm, which cancels the
-gain of running up on the gate's scale, so a padded shard (96 wide) with
-unequal gate and up scales loads instead of hitting the base refusal."""
+"""Muse NVFP4 experts on Marlin: Marlin applies one global scale to both halves
+of w13, so the base method gets the gate's scale for w13 and up / gate folded
+into w2's scale (a zero gate scale folds nothing), and a padded shard (96 wide)
+with unequal gate and up scales loads instead of hitting the base refusal."""
 
 import unittest
 from types import SimpleNamespace
@@ -21,7 +21,7 @@ register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
 
 
 class TestMuseNvFp4MarlinScales(CustomTestCase):
-    def test_marlin_gets_the_gate_column_of_unequal_scales(self):
+    def test_marlin_folds_the_up_gate_ratio_into_w2(self):
         a2a = SimpleNamespace(
             is_none=lambda: True,
             is_deepep=lambda: False,
@@ -59,12 +59,20 @@ class TestMuseNvFp4MarlinScales(CustomTestCase):
             layer = torch.nn.Module()
             layer.moe_runner_config = SimpleNamespace(is_gated=True)
             method.create_weights(layer, 4, 128, 96, torch.bfloat16)
-            layer.gate_up_proj_weight_scale_2.data[:, 0] = 0.25
-            layer.gate_up_proj_weight_scale_2.data[:, 1] = 1.0
+            layer.gate_up_proj_weight_scale_2.data.copy_(
+                torch.tensor([[0.25, 1.0], [0.25, 0.25], [0.5, 0.25], [0.0, 1.0]])
+            )
+            down = layer.down_proj_weight_scale_2
+            down.data.fill_(2.0)
             method.process_weights_after_loading(layer)
         prep.assert_called_once_with(layer)
-        self.assertEqual(layer.w13_weight_scale_2.shape, (4,))
-        self.assertTrue(torch.all(layer.w13_weight_scale_2 == 0.25))
+        torch.testing.assert_close(
+            layer.w13_weight_scale_2, torch.tensor([0.25, 0.25, 0.5, 0.0])
+        )
+        torch.testing.assert_close(
+            layer.w2_weight_scale_2, torch.tensor([8.0, 2.0, 1.0, 2.0])
+        )
+        torch.testing.assert_close(down, torch.full((4,), 2.0))
 
 
 if __name__ == "__main__":
