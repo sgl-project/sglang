@@ -4,11 +4,13 @@ from unittest.mock import Mock
 
 import torch
 
-from sglang.srt.sampling.penalties import PenaltyStatusPool, StepPenalties
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.penalties import PenaltyStatusPool
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.sampling.verify_accept import VerifyAccept, commit_verify_accept
+from sglang.srt.sampling.sampling_pipeline import VerifyRoute, VerifyStep
+from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.sampling_test_utils import build_step_penalties
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -32,15 +34,11 @@ def _info(reqs, pool):
         top_ps=torch.ones(bs),
         top_ks=torch.ones(bs, dtype=torch.int32),
         min_ps=torch.zeros(bs),
-        is_all_greedy=True,
-        is_any_greedy=True,
-        need_top_p_sampling=False,
-        need_top_k_sampling=False,
-        need_min_p_sampling=False,
+        facts=SamplingFacts(all_greedy=True, any_greedy=True),
         vocab_size=VOCAB_SIZE,
         device="cpu",
     )
-    info.step_penalties = StepPenalties.build(reqs, pool)
+    info.step_penalties = build_step_penalties(reqs, pool)
     return info
 
 
@@ -71,7 +69,15 @@ class TestVerifyPenaltyCommit(CustomTestCase):
 
     def _commit(self, accept):
         watermark = Mock()
-        commit_verify_accept(_info(self.reqs, self.pool), accept, watermark=watermark)
+        batch = SimpleNamespace(
+            sampling_info=_info(self.reqs, self.pool), return_logprob=False
+        )
+        VerifyStep(
+            batch=batch,
+            route=VerifyRoute(adjusts_logits=True, need_truncated_sampling=False),
+            watermark=watermark,
+            watermark_full_mask=False,
+        ).commit(accept, logits_output=None)
         watermark.commit.assert_called_once_with(accept)
         torch.testing.assert_close(self._counts(), self._expected([[4, 4], [], [5]]))
 

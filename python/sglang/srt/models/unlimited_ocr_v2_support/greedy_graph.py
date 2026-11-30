@@ -1,6 +1,6 @@
 """Greedy argmax recorded inside Unlimited-OCR v2 decode CUDA graphs.
 
-The decode graph I/O (``runner/uocr_decode_graph_io.py``) relays these ids to the
+The decode graph I/O (``decode_graph_io.py`` in this package) relays these ids to the
 next step's inputs on device, so all-greedy decode skips the eager sampler.
 """
 
@@ -85,7 +85,7 @@ class UocrGreedyGraph:
             return None
         if (
             not forward_batch.forward_mode.is_decode()
-            or not sampling_info.is_all_greedy
+            or not sampling_info.facts.all_greedy
             or forward_batch.return_logprob
         ):
             return None
