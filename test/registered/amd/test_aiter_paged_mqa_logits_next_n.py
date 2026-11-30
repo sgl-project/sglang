@@ -114,7 +114,7 @@ class TestAiterPagedMqaLogitsNextN(CustomTestCase):
             _alloc_kpool_write_plan_buffers,
             update_kpool_write_plan,
         )
-        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+        from sglang.srt.model_executor.forward_mode import ForwardMode
 
         # tokens before each request's draft rows
         batches = [[1025], [13, 255, 517, 1025], [13 + 67 * i for i in range(16)]]
@@ -177,7 +177,7 @@ class TestAiterPagedMqaLogitsNextN(CustomTestCase):
 
     def test_layout_falls_back_to_one_row_per_query(self):
         from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
-        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+        from sglang.srt.model_executor.forward_mode import ForwardMode
 
         next_n, bs = 6, 2
         rows = bs * next_n
