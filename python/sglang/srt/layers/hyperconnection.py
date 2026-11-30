@@ -1,3 +1,4 @@
+import inspect
 from functools import lru_cache
 from typing import Optional
 
@@ -15,6 +16,16 @@ from sglang.srt.layers.hc_mix_flydsl import (
 from sglang.srt.utils import is_npu
 
 _is_npu = is_npu()
+
+
+@lru_cache(None)
+def _npu_hc_combine_supports_norm() -> bool:
+    try:
+        from sgl_kernel_npu.operators.hyper_conn import hc_combine
+
+        return "norm_weight" in inspect.signature(hc_combine).parameters
+    except Exception:
+        return False
 
 
 @lru_cache(None)
@@ -371,6 +382,39 @@ class GatedResidual(nn.Module):
                 partials,
                 next_norm.weight,
                 next_norm.variance_epsilon,
+            )
+        hyper_input_normed = residuals[1]
+        if (
+            _is_npu
+            and next_norm is not None
+            and hyper_input_normed is not None
+            and self.hc_count == 4
+            and self.hidden_size == 2560
+            and self.params_dtype == torch.bfloat16
+            and next_norm.group_size == self.hidden_size
+            and next_norm.weight.dtype == torch.bfloat16
+            and block_output.dtype == torch.bfloat16
+            and hyper_input.dtype == torch.bfloat16
+            and hyper_input_normed.dtype == torch.bfloat16
+            and self.block_inject_weight.weight.dtype == torch.bfloat16
+            and next_norm.weight.is_contiguous()
+            and block_output.is_contiguous()
+            and hyper_input.is_contiguous()
+            and hyper_input_normed.is_contiguous()
+            and self.block_inject_weight.weight.is_contiguous()
+            and _npu_hc_combine_supports_norm()
+        ):
+            from sgl_kernel_npu.operators.hyper_conn import hc_combine
+
+            return hc_combine(
+                block_output,
+                hyper_input,
+                hyper_input_normed,
+                self.block_inject_weight.weight,
+                self.hc_count,
+                self.hidden_size,
+                norm_weight=next_norm.weight,
+                norm_eps=next_norm.variance_epsilon,
             )
         return self.combine(block_output, residuals), None
 

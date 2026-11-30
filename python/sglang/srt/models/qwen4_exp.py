@@ -609,6 +609,19 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if (
+            _is_npu
+            and x.dtype == torch.bfloat16
+            and self.weight.dtype == torch.bfloat16
+            and x.ndim == 2
+            and x.shape[1] == 10240
+            and self.group_size == 2560
+            and x.is_contiguous()
+            and self.weight.is_contiguous()
+        ):
+            from sgl_kernel_npu.operators.norm import grouped_gemma_rmsnorm
+
+            return grouped_gemma_rmsnorm(x, self.weight, self.group_size, self.eps)
+        if (
             not _is_npu
             and x.is_cuda
             and self._jit_group_size is not None
