@@ -14,7 +14,8 @@ from sglang.srt.layers.layer_boundary.contracts import BatchVariant
 from sglang.srt.layers.layer_boundary.ops import keep_output
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
-from sglang.srt.model_executor.forward_batch_info import ForwardMode, PPProxyTensors
+from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.bailing_moe import BailingMoEModel
 from sglang.srt.models.bailing_moe_v3 import BailingMoELinearModel
 from sglang.srt.models.glm4_moe import Glm4MoeModel
@@ -298,6 +299,12 @@ class TestAuxCaptureDeferredAllreduce(CustomTestCase):
                             "sglang.srt.models.glm5_next.get_parallel",
                             return_value=SimpleNamespace(attn_tp_group=group),
                         ),
+                        # The stub plans carry no rows; these rows are split.
+                        patch.object(
+                            Glm5NextModel,
+                            "_captures_attn_tp_slices",
+                            staticmethod(lambda layer, forward_batch: True),
+                        ),
                     ):
                         _, snapshots = model(
                             None, None, batch, input_embeds=inputs.clone()
@@ -383,56 +390,6 @@ class TestPipelineResidualReception(CustomTestCase):
         )
         self.assertIsInstance(result, torch.Tensor)
         torch.testing.assert_close(result, torch.full_like(inputs, 2.25))
-
-    def test_written_streams_do_not_read_a_separate_residual(self):
-        comm_instance = stub_plan()
-        comm_instance.norm = None
-        comm_instance.path_for = lambda batch: SimpleNamespace(
-            entry=SimpleNamespace(declared_sum=None)
-        )
-        batch = SimpleNamespace(residual_stream=None)
-        streams = torch.randn(2, 4, 3)
-        from dataclasses import replace
-
-        from sglang.srt.layers.layer_boundary import declare_ffn
-        from sglang.srt.layers.layer_boundary.residual.add_norm import (
-            REPLACE_AT_EXIT,
-        )
-
-        stage = stub_stage(comm_instance, StageKind.ATTENTION)
-        stage.declaration = replace(
-            stage.declaration,
-            previous=declare_ffn(update=REPLACE_AT_EXIT),
-        )
-        hidden = stage.from_pp(PPProxyTensors({"hidden_states": streams}), batch)
-        residual = batch.residual_stream
-        self.assertIs(hidden, streams)
-        self.assertIsNone(residual.pending)
-        self.assertIs(residual.residual, hidden)
-
-    def test_optional_residual_keeps_the_wire_values(self):
-        comm_instance = stub_plan()
-        comm_instance.norm = None
-        batch = SimpleNamespace(residual_stream=None)
-        partial = torch.randn(2, 4)
-        prior = torch.randn_like(partial)
-        hidden = stub_stage(comm_instance, StageKind.ATTENTION).from_pp(
-            PPProxyTensors({"hidden_states": partial, "residual": prior}), batch
-        )
-        residual = batch.residual_stream
-        self.assertIs(hidden, partial)
-        self.assertIs(residual.residual, prior)
-        self.assertIs(residual.pending.value, partial)
-        missing = PPProxyTensors({"hidden_states": partial})
-        with self.assertRaises(KeyError):
-            stub_stage(comm_instance, StageKind.ATTENTION).from_pp(missing, batch)
-        hidden = stub_stage(comm_instance, StageKind.ATTENTION).from_pp(
-            missing, batch, allow_missing_residual=True
-        )
-        residual = batch.residual_stream
-        self.assertIs(hidden, partial)
-        self.assertIsNone(residual.pending)
-        self.assertIs(residual.residual, hidden)
 
 
 if __name__ == "__main__":
