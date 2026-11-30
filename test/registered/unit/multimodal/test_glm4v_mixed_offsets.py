@@ -215,7 +215,11 @@ def test_glm5next_epd_preserves_video_timestamps_and_positions():
     torch.testing.assert_close(output.mrope_positions, positions.squeeze(1))
     torch.testing.assert_close(output.mrope_position_delta, delta)
 
-    metadata.pop("glm_video_metadata")
+    video_metadata = metadata.pop("glm_video_metadata")
+    legacy_output = processor.get_validated_mm_data(prompt, embeddings, **metadata)
+    assert all(len(item.offsets) == 1 for item in legacy_output.mm_items)
+
+    metadata["glm_video_metadata"] = video_metadata[:1]
     with pytest.raises(ValueError, match="requires sampling metadata for each video"):
         processor.get_validated_mm_data(prompt, embeddings, **metadata)
 

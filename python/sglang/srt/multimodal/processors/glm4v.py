@@ -599,13 +599,18 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
 
     def get_mm_data(self, prompt, embeddings, **kwargs):
         video_grid = kwargs.get("video_grid_thw")
-        if self.hf_config.model_type != "glm5_next" or video_grid is None:
+        metadata = kwargs.get("glm_video_metadata")
+        if (
+            self.hf_config.model_type != "glm5_next"
+            or video_grid is None
+            or metadata is None
+        ):
+            # Preserve the legacy layout for senders without this metadata.
             return super().get_mm_data(prompt, embeddings, **kwargs)
 
         from transformers.video_utils import VideoMetadata
 
-        metadata = kwargs.get("glm_video_metadata")
-        if metadata is None or len(metadata) != len(video_grid):
+        if len(metadata) != len(video_grid):
             raise ValueError("GLM5Next EPD requires sampling metadata for each video")
         video_inputs = {
             "video_grid_thw": video_grid,
