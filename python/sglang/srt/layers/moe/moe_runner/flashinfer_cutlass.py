@@ -438,15 +438,15 @@ def _run_flashinfer_w4afp8(
         fc2_expert_weights=quant_info.w2_weight,
         quant_scales=quant_info.quant_scales,
         output_dtype=torch.bfloat16,
-        tp_size=quant_info.moe_tp_size,
-        tp_rank=quant_info.moe_tp_rank,
-        ep_size=quant_info.moe_ep_size,
-        ep_rank=quant_info.moe_ep_rank,
+        tp_size=runner_config.moe_tp_size,
+        tp_rank=runner_config.moe_tp_rank,
+        ep_size=runner_config.moe_ep_size,
+        ep_rank=runner_config.moe_ep_rank,
         activation_type=_activation_type(runner_config),
         use_w4_group_scaling=True,
         use_packed_weights=True,
         use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
-        tune_max_num_tokens=next_power_of_2(x.shape[0]),
+        tune_max_num_tokens=_cutlass_moe_tune_max_num_tokens(x.shape[0]),
     )
     if runner_config.routed_scaling_factor is not None:
         output.mul_(runner_config.routed_scaling_factor)
