@@ -12,7 +12,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 from sglang.benchmark.datasets.common import DatasetRow
-from sglang.benchmark.datasets.openai_dataset import sample_openai_requests
 from sglang.benchmark.serving import benchmark, set_global_args
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -118,8 +117,32 @@ class _BenchmarkRunTestCase(CustomTestCase):
         )
 
 
+class TestBenchServingTraceTimestamps(_BenchmarkRunTestCase):
+    def test_requests_are_sent_at_their_trace_timestamps(self):
+        """With use_trace_timestamps, benchmark() must send each request at its trace
+        offset, not all at once at the request rate while reporting a "trace" run."""
+        rows = [
+            DatasetRow(
+                prompt="late", prompt_len=1, output_len=1, timestamp=TRACE_GAP_MS
+            ),
+            DatasetRow(prompt="early", prompt_len=1, output_len=1, timestamp=0.0),
+        ]
+
+        result = self._run(rows, backend="vllm-chat", use_trace_timestamps=True)
+
+        self.assertEqual(result["request_rate"], "trace")
+        self.assertEqual(result["completed"], 2)
+        (first, first_arrival), (second, second_arrival) = self.server.arrivals
+        self.assertEqual([first, second], ["early", "late"])
+        self.assertGreaterEqual(
+            second_arrival - first_arrival, TRACE_GAP_MS / 1000.0 * 0.75
+        )
+
+
 class TestBenchServingOpenAIBudget(_BenchmarkRunTestCase):
     def test_replay_keeps_completion_limits_from_jsonl(self):
+        from sglang.benchmark.datasets.openai_dataset import sample_openai_requests
+
         trace_path = os.path.join(self.output_dir.name, "requests.jsonl")
         fixtures = [
             ("modern", {"max_completion_tokens": 7}),
@@ -149,28 +172,6 @@ class TestBenchServingOpenAIBudget(_BenchmarkRunTestCase):
             trace_path, len(fixtures), ChatTokenizer(), fixed_output_len=19
         )
         self.assertEqual([row.output_len for row in overridden], [19] * len(fixtures))
-
-
-class TestBenchServingTraceTimestamps(_BenchmarkRunTestCase):
-    def test_requests_are_sent_at_their_trace_timestamps(self):
-        """With use_trace_timestamps, benchmark() must send each request at its trace
-        offset, not all at once at the request rate while reporting a "trace" run."""
-        rows = [
-            DatasetRow(
-                prompt="late", prompt_len=1, output_len=1, timestamp=TRACE_GAP_MS
-            ),
-            DatasetRow(prompt="early", prompt_len=1, output_len=1, timestamp=0.0),
-        ]
-
-        result = self._run(rows, backend="vllm-chat", use_trace_timestamps=True)
-
-        self.assertEqual(result["request_rate"], "trace")
-        self.assertEqual(result["completed"], 2)
-        (first, first_arrival), (second, second_arrival) = self.server.arrivals
-        self.assertEqual([first, second], ["early", "late"])
-        self.assertGreaterEqual(
-            second_arrival - first_arrival, TRACE_GAP_MS / 1000.0 * 0.75
-        )
 
 
 class TestBenchServingCiCacheFlush(_BenchmarkRunTestCase):
