@@ -289,59 +289,52 @@ class _WriteBackBatchingSuite:
                 self.assertEqual({e[1] for e in cc.log if e[0] == "wait"}, streams)
                 cache.sanity_check()
 
-    def test_eviction_backup_overlap_skips_the_forward_fence(self):
-        """SGLANG_ENABLE_HICACHE_EVICTION_BACKUP_OVERLAP on a prefill PD cache
-        without overlap scheduling: eviction copies are submitted without waiting
-        on the forward stream, the host never waits on them, and the forward and
-        current streams wait on each copy before its victims' pages are freed.
-        With overlap scheduling the flag does not engage: copies stay behind the
-        forward stream."""
+    def test_eviction_backup_overlap_keeps_copies_behind_the_forward_stream(self):
+        """With SGLANG_ENABLE_HICACHE_EVICTION_BACKUP_OVERLAP an eviction copy still
+        waits on the forward stream: an unlocked node's KV can still be written by an
+        in-flight forward (a chunked request aborted with a chunk in flight). The host
+        never waits on the copy; the forward and current streams wait on it before its
+        victims' pages are freed."""
         setup_allocator_context()
-        for forward_on_fence_stream in (False, True):
-            engaged = not forward_on_fence_stream
+        with (
+            envs.SGLANG_ENABLE_HICACHE_EVICTION_BACKUP_OVERLAP.override(True),
+            get_disagg().override(disaggregation_mode="prefill"),
+        ):
+            cache, allocator, host_pool = self._fill_host_with_one_batch()
+            for seq in batch_seqs(1):
+                insert_seq(cache, allocator, seq)
+            cc = _FencedController(cache.cache_controller, {id(host_pool): "kv"})
+            cc.load_fence_stream = cc.write_fence_stream
+            cache.cache_controller = cc
+            self.assertTrue(cache._eviction_backup_overlap_engaged())
+            current = SimpleNamespace(
+                wait_event=lambda event: cc.log.append(("wait", "current", event.n))
+            )
+
             with (
-                self.subTest(forward_on_fence_stream=forward_on_fence_stream),
-                envs.SGLANG_ENABLE_HICACHE_EVICTION_BACKUP_OVERLAP.override(True),
-                get_disagg().override(disaggregation_mode="prefill"),
+                cc.record_frees("kv", allocator),
+                mock.patch.object(
+                    unified_radix_cache.device_module,
+                    "current_stream",
+                    return_value=current,
+                ),
             ):
-                cache, allocator, host_pool = self._fill_host_with_one_batch()
-                for seq in batch_seqs(1):
-                    insert_seq(cache, allocator, seq)
-                cc = _FencedController(cache.cache_controller, {id(host_pool): "kv"})
-                cc.load_fence_stream = cc.write_fence_stream
-                cc.forward_on_fence_stream = forward_on_fence_stream
-                cache.cache_controller = cc
-                current = SimpleNamespace(
-                    wait_event=lambda event: cc.log.append(("wait", "current", event.n))
-                )
+                result = cache.evict(EvictParams(num_tokens=BATCH_TOKENS))
 
-                with (
-                    cc.record_frees("kv", allocator),
-                    mock.patch.object(
-                        unified_radix_cache.device_module,
-                        "current_stream",
-                        return_value=current,
-                    ),
-                ):
-                    result = cache.evict(EvictParams(num_tokens=BATCH_TOKENS))
-
-                self.assertEqual(result.num_tokens_evicted, BATCH_TOKENS)
-                self.assertEqual(len(cc.submitted), 1)
-                self.assertEqual(any(e[0] == "fence" for e in cc.log), not engaged)
-                self.assertFalse(any(e[0] == "sync" for e in cc.log))
-                streams = {"forward"} | (
-                    set() if forward_on_fence_stream else {"current"}
-                )
-                waited, freed = set(), False
-                for event in cc.log:
-                    if event[0] == "wait":
-                        waited.add((event[1], event[2]))
-                    elif event[0] == "free" and event[2] & cc.submitted[0]["kv"]:
-                        freed = True
-                        self.assertTrue({(s, 0) for s in streams} <= waited)
-                self.assertTrue(freed)
-                self.assertFalse(cc._writes_skip_forward_fence)
-                cache.sanity_check()
+            self.assertEqual(result.num_tokens_evicted, BATCH_TOKENS)
+            self.assertEqual(len(cc.submitted), 1)
+            submit = cc.log.index(("submit", 0))
+            self.assertEqual(cc.log[submit - 1], ("fence",))
+            self.assertFalse(any(e[0] == "sync" for e in cc.log))
+            waited, freed = set(), False
+            for event in cc.log:
+                if event[0] == "wait":
+                    waited.add((event[1], event[2]))
+                elif event[0] == "free" and event[2] & cc.submitted[0]["kv"]:
+                    freed = True
+                    self.assertTrue({("forward", 0), ("current", 0)} <= waited)
+            self.assertTrue(freed)
+            cache.sanity_check()
 
     def test_eviction_backup_overlap_fences_with_storage_only_under_exclusive_l3(self):
         """A storage backend reads host pages on the CPU: with storage on,
@@ -387,6 +380,26 @@ class _WriteBackBatchingSuite:
             ):
                 cache._write_storage_spec(0, spec)
             self.assertEqual(log, ["sync", "build"])
+
+            # A reset hands every host page back to the pool, whose next owner can
+            # be a storage prefetch: the fenced copies complete first.
+            log.clear()
+            cache._fenced_write_acks.append(
+                SimpleNamespace(
+                    finish_event=SimpleNamespace(synchronize=lambda: log.append("sync"))
+                )
+            )
+            with (
+                mock.patch.object(cache, "_log_write_ack_metrics"),
+                mock.patch.object(
+                    cc, "reset", create=True, side_effect=lambda: log.append("reset")
+                ),
+                mock.patch.object(
+                    cc.mem_pool_host, "clear", side_effect=lambda: log.append("clear")
+                ),
+            ):
+                cache._reset_full()
+            self.assertEqual(log, ["sync", "reset", "clear"])
 
     def test_allocation_reclaim_on_a_token_chain_batches_its_copies(self):
         """Regression: on a token-only chain, an allocation reclaim's write-back

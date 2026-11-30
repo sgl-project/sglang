@@ -556,6 +556,10 @@ class UnifiedRadixCache(BasePrefixCache):
         """Full reset: destroy entire tree and all state."""
         # In-flight restores still read their host slots; finish them first.
         self._discard_restore_backups()
+        if self._eviction_backup_overlap:
+            # Stream-fenced copies still write host slots that the cleared pool
+            # can hand to a storage prefetch.
+            self._complete_fenced_write_acks()
         self.tree_core.reset()
         self.session_refs.reset()
 
@@ -1286,30 +1290,25 @@ class UnifiedRadixCache(BasePrefixCache):
         start_time = time.perf_counter()
         tracker = {ct: 0 for ct in self.tree_components}
 
-        with (
-            self.cache_controller.writes_with_final_kv()
-            if self._eviction_backup_overlap_engaged()
-            else nullcontext()
+        if (
+            demand is None
+            and self.evicts_by_joint_lru
+            and self.token_to_kv_pool_allocator.compaction_can_run()
         ):
-            if (
-                demand is None
-                and self.evicts_by_joint_lru
-                and self.token_to_kv_pool_allocator.compaction_can_run()
-            ):
-                self._evict_by_joint_lru(
-                    params, tracker, allocation_reclaim_satisfied=satisfied
-                )
-            else:
-                request_by_type = self._evict_request_by_type(params)
-                self._evict_components(
-                    request_by_type, tracker, demand=demand, satisfied=satisfied
-                )
+            self._evict_by_joint_lru(
+                params, tracker, allocation_reclaim_satisfied=satisfied
+            )
+        else:
+            request_by_type = self._evict_request_by_type(params)
+            self._evict_components(
+                request_by_type, tracker, demand=demand, satisfied=satisfied
+            )
 
-            if (
-                self.cache_controller is not None
-                and self.cache_controller.write_policy == "write_back"
-            ):
-                self._wait_for_eviction_backups()
+        if (
+            self.cache_controller is not None
+            and self.cache_controller.write_policy == "write_back"
+        ):
+            self._wait_for_eviction_backups()
 
         # Report full-layer tokens only
         self.update_eviction_metrics(tracker[BASE_COMPONENT_TYPE], start_time)
@@ -4272,6 +4271,7 @@ class UnifiedRadixCache(BasePrefixCache):
             operation.hash_value = operation.hash_value[: alloc_len // self.page_size]
             operation.host_indices = host_indices
             self.ongoing_prefetch[request] = info._replace(host_indices=host_indices)
+            self._before_storage_writes_host()
             cc.prefetch_buffer.put(operation)
             return True
 
@@ -4958,8 +4958,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _eviction_backup_overlap_engaged(self) -> bool:
         """SGLANG_ENABLE_HICACHE_EVICTION_BACKUP_OVERLAP applies: prefill PD with
-        write_back, no overlap scheduling and full-attention KV only, so no in-flight
-        forward reads or writes an evictable node's KV."""
+        write_back, no overlap scheduling and full-attention KV only, the scope its
+        ordering argument covers."""
         if not self._eviction_backup_overlap:
             return False
         cc = self.cache_controller
@@ -5005,11 +5005,18 @@ class UnifiedRadixCache(BasePrefixCache):
             self.writing_check(write_back=True)
 
     def _complete_fenced_write_acks(self) -> None:
-        """Wait for every stream-fenced backup before the CPU reads host pages."""
+        """Wait for every stream-fenced backup before the CPU reads host pages or a
+        storage prefetch writes them."""
         acks = self._fenced_write_acks
         while acks:
             acks[0].finish_event.synchronize()
             self._log_write_ack_metrics(acks.popleft())
+
+    def _before_storage_writes_host(self) -> None:
+        # The storage thread fills these host pages outside the copy streams, and a
+        # fenced backup's victim is host-evictable before its copy lands.
+        if self._eviction_backup_overlap:
+            self._complete_fenced_write_acks()
 
     def _can_fence_write_back_on_streams(self) -> bool:
         # Freed slots must only be rewritten in current/forward/load stream

@@ -2907,6 +2907,74 @@ class TestUnifiedTreeCoreSWAPrefetchBackends(UnifiedRadixCacheFixtures, CustomTe
 class TestPrefetchCommitOrdering(CustomTestCase):
     """The prefetch commit's action ordering (mock-based)."""
 
+    def test_prefetch_reaches_the_storage_thread_after_fenced_copies(self):
+        """Under SGLANG_ENABLE_HICACHE_EVICTION_BACKUP_OVERLAP a fenced backup's
+        victim is host-evictable before its copy lands, so the host pages a storage
+        prefetch is handed may still receive that copy: every fenced copy completes
+        before the prefetch is queued for the storage thread."""
+        from collections import deque
+
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            HybridCacheController,
+        )
+
+        cache = mock.MagicMock()
+        cache.host_memory_mode = "cache"
+        cache.page_size = 4
+        cache.prefetch_threshold = 4
+        cache._eviction_backup_overlap = True
+        cc = cache.cache_controller
+        cc.page_size = cache.page_size
+        cc.mem_pool_host.anchor_entry.host_pool = object()
+        cc.prefetch_hit_queue = Queue()
+        cc.prefetch_buffer = Queue()
+        cc.allocate_storage_hit = HybridCacheController.allocate_storage_hit.__get__(cc)
+        cc.alloc_prefetch_host_buffers.side_effect = lambda operation, n: list(range(n))
+        log = []
+        cache._fenced_write_acks = deque(
+            [
+                SimpleNamespace(
+                    finish_event=SimpleNamespace(
+                        synchronize=lambda: log.append(cc.prefetch_buffer.qsize())
+                    )
+                )
+            ]
+        )
+        for name in ("_before_storage_writes_host", "_complete_fenced_write_acks"):
+            setattr(cache, name, getattr(UnifiedRadixCache, name).__get__(cache))
+        operation = mock.Mock()
+        operation.handle = CacheRequestHandle("fenced-copies", 0)
+        operation.storage_start = 4
+        operation.storage_hit_count = 8
+        operation.hash_value = ["h1", "h2"]
+        operation.host_indices = None
+        operation.is_terminated.return_value = False
+        cache.ongoing_prefetch = {
+            operation.handle: _OngoingPrefetch(
+                anchor_node_id=0,
+                prefetch_key=RadixKey(array("q", range(8))),
+                host_indices=None,
+                operation=operation,
+                anchor_lock_params=None,
+                comp_xfers={},
+            )
+        }
+        cc.prefetch_hit_queue.put(operation)
+
+        UnifiedRadixCache._drain_storage_control_queues_impl(
+            cache,
+            n_storage_hit=1,
+            n_ack_prefetch=0,
+            n_backup=0,
+            n_release=0,
+            extra_release_counts=None,
+            log_metrics=False,
+        )
+
+        self.assertEqual(log, [0])
+        self.assertEqual(cc.prefetch_buffer.qsize(), 1)
+        self.assertEqual(len(cache._fenced_write_acks), 0)
+
     def test_hybrid_prefetch_rejects_partial_host_allocation(self):
         from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
             HybridCacheController,

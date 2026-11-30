@@ -94,8 +94,6 @@ class InstantWriteBackController:
     _uses_shared_host_domain = HybridCacheController._uses_shared_host_domain
     _resolve_device_transfers = HybridCacheController._resolve_device_transfers
     _num_tokens_by_pool = HybridCacheController._num_tokens_by_pool
-    writes_with_final_kv = HybridCacheController.writes_with_final_kv
-    _writes_skip_forward_fence = False
 
     def __init__(self, host_group: HostPoolGroup, device_allocator):
         self.mem_pool_host = host_group
