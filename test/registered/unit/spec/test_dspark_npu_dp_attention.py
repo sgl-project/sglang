@@ -282,7 +282,7 @@ def test_no_ragged_graph_uses_uniform_verify_inputs(bs):
 
 
 @pytest.mark.parametrize("graph", [False, True])
-@pytest.mark.parametrize("invalid_option", [None, "lm_head", "tp", "pp"])
+@pytest.mark.parametrize("invalid_option", [None, "lm_head", "tp", "pp", "index_kpool"])
 def test_production_glm_dspark_reuses_parallel_and_speculative_validation(
     graph, invalid_option
 ):
@@ -317,6 +317,8 @@ def test_production_glm_dspark_reuses_parallel_and_speculative_validation(
     args._model_config = SimpleNamespace(
         hf_config=SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"])
     )
+    if invalid_option == "index_kpool":
+        args._model_config.hf_config.index_kpool = 2
     with (
         envs.SGLANG_RAGGED_VERIFY_MODE.override("compact"),
         patch(
@@ -330,11 +332,11 @@ def test_production_glm_dspark_reuses_parallel_and_speculative_validation(
             return
         handle_data_parallelism(args)
         if invalid_option is not None:
-            message = (
-                "requires --enable-dp-lm-head"
-                if invalid_option == "lm_head"
-                else "pipeline parallelism requires PD prefill"
-            )
+            message = {
+                "lm_head": "requires --enable-dp-lm-head",
+                "pp": "pipeline parallelism requires PD prefill",
+                "index_kpool": "does not support index_kpool=2",
+            }[invalid_option]
             with pytest.raises(ValueError, match=message):
                 _handle_dspark(args)
         else:
