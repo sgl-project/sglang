@@ -580,6 +580,21 @@ class NativeOutputValidityTest(unittest.TestCase):
             )
             self.assertEqual(bad_task.status_code, 400)
 
+            bad_state = client.post(
+                "/v1/actions/generations",
+                json={
+                    "input": {
+                        "task": "pick",
+                        "observation": {
+                            "images": {"head": [[[0, 0, 0]]]},
+                            "state": [{"bad": 1}],
+                        },
+                    }
+                },
+            )
+            self.assertEqual(bad_state.status_code, 400)
+            self.assertIn("state", bad_state.json()["detail"])
+
             pi_graph_rejected = client.post(
                 "/v1/actions/generations",
                 json={
@@ -662,6 +677,129 @@ class NativeOutputValidityTest(unittest.TestCase):
                     },
                 )
             self.assertEqual(mixed_resp.status_code, 200)
+
+            from sglang.multimodal_gen.runtime.entrypoints.action import (
+                api as action_api,
+            )
+
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp_root = Path(tmp_dir)
+                uploads_dir = tmp_root / "uploads"
+                contained_client = TestClient(
+                    create_app(
+                        SimpleNamespace(
+                            **{**vars(args), "input_save_path": str(uploads_dir)}
+                        )
+                    )
+                )
+                with patch(
+                    "sglang.multimodal_gen.runtime.entrypoints.action.api.save_image_to_path",
+                    wraps=action_api.save_image_to_path,
+                ) as save_spy:
+                    contained_resp = contained_client.post(
+                        "/v1/actions/generations",
+                        data={
+                            "request_id": "../escape_req",
+                            "task": "pick",
+                            "state": json.dumps([0.0, 1.0]),
+                        },
+                        files={
+                            "images.head": (
+                                "../../escape_file.png",
+                                png_buf.getvalue(),
+                                "image/png",
+                            )
+                        },
+                    )
+                self.assertEqual(contained_resp.status_code, 200)
+                self.assertEqual(
+                    save_spy.call_args.kwargs["uploads_root"], str(uploads_dir)
+                )
+                self.assertEqual(
+                    [p.name for p in tmp_root.iterdir()],
+                    ["uploads"],
+                )
+                saved_files = list(uploads_dir.iterdir())
+                self.assertEqual(len(saved_files), 1)
+                self.assertEqual(saved_files[0].resolve().parent, uploads_dir.resolve())
+                self.assertNotIn("escape", saved_files[0].name)
+
+                from fastapi import FastAPI
+
+                shared_app = FastAPI()
+                shared_app.state.server_args = SimpleNamespace(
+                    **{**vars(args), "input_save_path": str(uploads_dir)}
+                )
+                shared_app.include_router(action_api.router)
+                with patch(
+                    "sglang.multimodal_gen.runtime.entrypoints.action.api.infer_action",
+                    AsyncMock(return_value=fake_output),
+                ) as shared_infer:
+                    shared_resp = TestClient(shared_app).post(
+                        "/v1/actions/generations",
+                        data={"request_id": "../escape_shared", "prompt": "pick"},
+                        files={
+                            "image_reference": (
+                                "../../escape_shared.png",
+                                png_buf.getvalue(),
+                                "image/png",
+                            )
+                        },
+                    )
+                self.assertEqual(shared_resp.status_code, 200)
+                shared_path = Path(
+                    shared_infer.await_args.args[0]["input"]["observation"]["image"]
+                )
+                self.assertEqual(shared_path.resolve().parent, uploads_dir.resolve())
+                self.assertNotIn("escape", shared_path.name)
+                self.assertEqual([p.name for p in tmp_root.iterdir()], ["uploads"])
+
+            eye4 = np.eye(4, dtype=np.float32).tolist()
+            ext_cfg = Motubrain2PipelineConfig(
+                image_keys=("head",),
+                state_dim=2,
+                output_action_dim=2,
+                action_horizon=2,
+                default_num_inference_steps=2,
+                require_camera_extrinsic=True,
+            )
+            ext_prep = Motubrain2Preprocessor(ext_cfg)
+
+            async def fake_ext_infer(payload, _server_args):
+                obs_data = dict(payload["input"]["observation"])
+                obs_data.setdefault("task", payload["input"]["task"])
+                prepared = ext_prep(obs_data)
+                self.assertEqual(
+                    tuple(prepared.inputs["camera_extrinsic"].shape), (4, 4)
+                )
+                return {"actions": [[0.0, 0.0], [0.0, 0.0]]}
+
+            ext_client = TestClient(
+                create_app(
+                    SimpleNamespace(**{**vars(args), "pipeline_config": ext_cfg})
+                )
+            )
+            with patch(
+                "sglang.multimodal_gen.runtime.entrypoints.action.motubrain2.infer_action",
+                side_effect=fake_ext_infer,
+            ):
+                for extra_form in (
+                    {"camera_extrinsic": json.dumps(eye4)},
+                    {"observation.camera_extrinsic": json.dumps(eye4)},
+                    {"extra_body": json.dumps({"observation.camera_extrinsic": eye4})},
+                ):
+                    ext_resp = ext_client.post(
+                        "/v1/actions/generations",
+                        data={
+                            "task": "pick",
+                            "state": json.dumps([0.0, 1.0]),
+                            **extra_form,
+                        },
+                        files={
+                            "images.head": ("head.png", png_buf.getvalue(), "image/png")
+                        },
+                    )
+                    self.assertEqual(ext_resp.status_code, 200)
 
     def test_stage_caches_only_identical_native_inputs(self):
         import numpy as np

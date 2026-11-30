@@ -16,6 +16,7 @@ from sglang.multimodal_gen.configs.sample.motubrain2 import (
 
 
 def _as_float_array(value: Any, name: str) -> np.ndarray:
+    shape = None
     if isinstance(value, dict):
         shape = value.get("shape")
         if "values" in value:
@@ -24,11 +25,17 @@ def _as_float_array(value: Any, name: str) -> np.ndarray:
             value = value["data"]
         else:
             raise ValueError(f"{name} dict payload must contain 'values' or 'data'")
+    try:
+        array = (
+            value.detach().cpu().float().numpy()
+            if isinstance(value, torch.Tensor)
+            else np.asarray(value, dtype=np.float32)
+        )
         if shape is not None:
-            value = np.asarray(value).reshape(tuple(shape))
-    if isinstance(value, torch.Tensor):
-        return value.detach().cpu().float().numpy()
-    return np.asarray(value, dtype=np.float32)
+            array = array.reshape(tuple(shape))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid {name}: {exc}") from exc
+    return array
 
 
 def _extract_images(

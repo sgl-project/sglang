@@ -126,6 +126,10 @@ _MULTIPART_OBSERVATION_KEYS = frozenset(
     }
 )
 
+_MULTIPART_OBSERVATION_ALIASES = {
+    "observation.camera_extrinsic": "camera_extrinsic",
+}
+
 _MULTIPART_RESERVED_KEYS = frozenset(
     {
         "camera",
@@ -212,17 +216,14 @@ async def _multipart_motubrain2_payload(
             raise ValueError(f"{section_name} must be a JSON object")
         target.update(parsed_section)
 
-    upload_index = 0
     for key, value in raw_form.multi_items():
         if action_api._is_form_upload(value):
             camera_name = _multipart_camera_name(key, fallback_camera)
             saved_path = await action_api._save_action_upload(
                 value,
-                f"{request_id}_{upload_index}",
                 uploads_dir,
-                fallback_name=f"{camera_name}.bin",
+                fallback_name="upload.bin",
             )
-            upload_index += 1
             uploaded_cameras.setdefault(camera_name, []).append(
                 _decode_uploaded_rgb(saved_path, camera_name)
             )
@@ -237,7 +238,7 @@ async def _multipart_motubrain2_payload(
         elif key in _MULTIPART_OBSERVATION_KEYS or key.startswith(
             "observation.images."
         ):
-            observation[key] = parsed
+            observation[_MULTIPART_OBSERVATION_ALIASES.get(key, key)] = parsed
         else:
             parameters[key] = parsed
 
@@ -257,7 +258,9 @@ async def _multipart_motubrain2_payload(
             if key in _MULTIPART_OBSERVATION_KEYS or key.startswith(
                 ("observation.images.", "images.", "cameras.")
             ):
-                observation[key] = extra.pop(key)
+                observation[_MULTIPART_OBSERVATION_ALIASES.get(key, key)] = extra.pop(
+                    key
+                )
         parameters.update(extra)
 
     if uploaded_cameras:
