@@ -370,8 +370,11 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.transport = MooncakeTransport(engine=Mock())
         manager._peers = {}
 
-        def register(dst_item_len):
+        manager.engine = Mock()
+
+        def register(dst_item_len, refresh=False):
             info = SimpleNamespace(
+                refresh_rkeys=refresh,
                 mooncake_session_id="decode",
                 dst_kv_ptrs=[],
                 staging_base_ptr=0,
@@ -399,6 +402,17 @@ class TestDisaggregationWire(unittest.TestCase):
         self.assertFalse(manager.state_strides_validated)
         self.assertEqual(manager.state_layout_rejections, {"decode": mismatch})
         self.assertIs(manager.decode_kv_args_table["decode"], bad)
+        manager.engine.refresh_peer_registration.assert_not_called()
+        manager.engine.refresh_peer_registration.side_effect = RuntimeError(
+            "unavailable"
+        )
+        _, rejection = register(32, refresh=True)
+        self.assertIn("unavailable", rejection)
+        self.assertEqual(manager.state_layout_rejections["decode"], rejection)
+        manager.engine.refresh_peer_registration.side_effect = None
+        _, rejection = register(32, refresh=True)
+        self.assertIsNone(rejection)
+        self.assertFalse(manager.state_layout_rejections)
 
     def test_mooncake_dflash_tp_mismatch_allows_dcp_collapsed_mla_draft(self):
         for collapsed in (False, True):
@@ -568,6 +582,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 manager.transport = MooncakeTransport(engine=Mock())
                 manager._peers = {}
                 info = SimpleNamespace(
+                    refresh_rkeys=False,
                     mooncake_session_id="decode",
                     dst_kv_ptrs=[0x2000 + i for i in range(len(dst_lens))],
                     dst_state_data_ptrs=[],
@@ -647,6 +662,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 manager.transport = MooncakeTransport(engine=Mock())
                 manager._peers = {}
                 info = SimpleNamespace(
+                    refresh_rkeys=False,
                     mooncake_session_id="decode",
                     dst_kv_ptrs=[0x2000 + i for i in range(len(dst_lens))],
                     dst_state_data_ptrs=[],
@@ -2287,12 +2303,21 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
         return manager
 
     def test_registration_carries_draft_entry_count(self):
-        msg = self._manager(2).build_receiver_registration_message()
+        manager = self._manager(2)
+        msg = manager.build_receiver_registration_message()
 
         info = KVArgsRegisterInfo.from_zmq(msg)
 
         self.assertEqual(info.num_draft_entries, 2)
         self.assertEqual(info.dst_kv_ptrs, [0x1000, 0x2000])
+        self.assertEqual(msg[24], b"0")
+        self.assertFalse(info.refresh_rkeys)
+        self.assertFalse(KVArgsRegisterInfo.from_zmq(msg[:24]).refresh_rkeys)
+        self.assertFalse(KVArgsRegisterInfo.from_zmq(msg + [b"1"]).refresh_rkeys)
+        manager._refresh_rkeys = True
+        rebuilt = manager.build_receiver_registration_message()
+        self.assertEqual(rebuilt[24], b"1")
+        self.assertTrue(KVArgsRegisterInfo.from_zmq(rebuilt).refresh_rkeys)
 
 
 class TestEagleDsaSeedTransfer(CustomTestCase):

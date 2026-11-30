@@ -82,6 +82,9 @@ from sglang.srt.disaggregation.utils import (
     should_send_replicated_state,
     slice_dsa_tail_dst_ptrs_for_pp,
 )
+from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+    MooncakeTransferEngine,
+)
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
 from sglang.srt.observability.mooncake_trace import (
@@ -216,6 +219,7 @@ class KVArgsRegisterInfo:
     # Decode with a radix cache reuses draft KV beyond the sliding window;
     # a decode that does not say otherwise gets every draft page.
     dst_needs_full_draft_kv: bool = True
+    refresh_rkeys: bool = False
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -275,6 +279,7 @@ class KVArgsRegisterInfo:
                 else None
             ),
             dst_needs_full_draft_kv=len(msg) <= 23 or msg[23] != b"0",
+            refresh_rkeys=len(msg) > 24 and msg[24] == b"1",
             # Note: always put the staging field at the final
             staging=StagingRegisterInfo.from_zmq_fields(msg, 15, slot_ids_index=19),
         )
@@ -370,6 +375,7 @@ def _uses_flat_entry_layout(
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
+    _refresh_rkeys = False
 
     AUX_DATA_HEADER = b"AUX_DATA"
     # Implements teardown() below, so runtime PD role switching is supported.
@@ -521,6 +527,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 t.start()
                 self._worker_threads.append(t)
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
+            if (
+                server_args.enable_pd_role_switch
+                and server_args.disaggregation_transfer_backend == "mooncake"
+                and isinstance(self.engine, MooncakeTransferEngine)
+            ):
+                self._refresh_rkeys = self.engine.had_pd_decode_pool
+                self.engine.had_pd_decode_pool = True
             self._staging_ctx = DecodeStagingContext() if self.enable_staging else None
             if self.enable_staging:
                 self._init_staging_allocator()
@@ -1064,6 +1077,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         kv_layout_mismatch = self._kv_layout_mismatch(decode_kv_args)
         fully_checked, state_mismatch = self._validate_peer_state_layout(decode_kv_args)
         mismatch = kv_layout_mismatch or state_mismatch
+        if mismatch is None and decode_kv_args.refresh_rkeys:
+            try:
+                self.engine.refresh_peer_registration(mooncake_session_id)
+            except (AttributeError, RuntimeError) as exc:
+                # Keep this registration rejected until D registers successfully.
+                mismatch = (
+                    f"Cannot refresh rebuilt decode's Mooncake registration: {exc}"
+                )
         self.check_peer_aux_buffer_count(
             mooncake_session_id, len(decode_kv_args.dst_aux_ptrs)
         )
@@ -4205,6 +4226,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             b"1" if self.kv_args.draft_rows_dcp_collapsed else b"0",
             str(self.kv_args.num_draft_entries).encode("ascii"),
             b"1" if self.decode_enable_radix_cache else b"0",
+            b"1" if self._refresh_rkeys else b"0",
         ]
 
     def build_receiver_metadata_message(

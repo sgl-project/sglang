@@ -117,6 +117,9 @@ def get_ib_devices_for_gpu(ib_device_str: Optional[str], gpu_id: int) -> Optiona
 class MooncakeTransferEngine(KVTransferEngine):
     """Shared Mooncake transfer engine for RDMA/transfer operations."""
 
+    # The engine outlives the role-specific KV managers.
+    had_pd_decode_pool = False
+
     def __init__(
         self,
         hostname: str,
@@ -308,6 +311,15 @@ class MooncakeTransferEngine(KVTransferEngine):
 
     def send_probe(self, peer_session_id: str) -> int:
         return self.engine.send_probe(peer_session_id)
+
+    def refresh_peer_registration(self, session_id: str) -> None:
+        # A rebuilt D may register with a P that has never opened its segment.
+        # Open it before strict refresh, which accepts only cached descriptors.
+        if not self.engine.get_first_buffer_address(session_id):
+            raise RuntimeError(f"Cannot open Mooncake peer {session_id}")
+        rc = self.engine.refresh_session(session_id)
+        if rc != 0:
+            raise RuntimeError(f"Mooncake refresh_session({session_id}) failed: {rc}")
 
     def get_engine(self):
         return self.engine.get_engine()
