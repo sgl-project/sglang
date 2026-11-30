@@ -8,7 +8,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
-    Dict,
     List,
     Optional,
     Tuple,
@@ -27,8 +26,9 @@ from sglang.srt.layers.logits_processor import (
     TokenCustomizedInfo,
 )
 from sglang.srt.managers.auxiliary_output import CommittedTokens
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -203,11 +203,14 @@ class SchedulerBatchResultProcessor:
                 req.time_stats.set_quick_finish_time()
                 self.request_retirer.release(req, checkpoint=True)
 
-        # Running requests send the prefill token with their first decode output.
+        # With "first_decode", running requests send the prefill token with their
+        # first decode output instead (--disaggregation-decode-first-token-stream).
         # Note: Logprobs should be handled on the prefill engine.
-        self.output_streamer.stream_output(
-            [req for req in batch.reqs if req.finished()], batch.return_logprob
-        )
+        if get_disagg().disaggregation_decode_first_token_stream == "admission":
+            stream_reqs = batch.reqs
+        else:
+            stream_reqs = [req for req in batch.reqs if req.finished()]
+        self.output_streamer.stream_output(stream_reqs, batch.return_logprob)
         if use_free_group:
             self.token_to_kv_pool_allocator.free_group_end()
 
@@ -1141,51 +1144,6 @@ class SchedulerBatchResultProcessor:
         result.grammar_retained_tokens = retained
         result.grammar_advanced = True
 
-    def pending_output_tokens(
-        self, result: GenerationBatchResult, batch: ScheduleBatch
-    ) -> Dict[Req, List[int]]:
-        """The tokens processing ``result`` will append to req.output_ids, for
-        each request with a custom logit processor: the verify barrier hands
-        them to a verify that runs before the result is processed. Call it after
-        ``advance_grammar_fsm``: a grammar request's tokens are its
-        ``grammar_retained_tokens``.
-        Keep it in step with what ``process_batch_result_prefill`` and
-        ``_resolve_spec_v2_tokens`` commit.
-
-        A request this result finishes is listed too: the next batch's verify
-        still runs it, and discards its output.
-        """
-        rows = [
-            i
-            for i, req in enumerate(batch.reqs)
-            if req.custom_logit_processor is not None and self.still_in_batch(req)
-        ]
-        is_decode = batch.forward_mode.is_decode()
-        if not rows or not (is_decode or batch.forward_mode.is_extend()):
-            return {}
-        if result.copy_done is not None:
-            result.copy_done.synchronize()
-        next_token_ids = result.next_token_ids.tolist()
-
-        if not is_decode:
-            # Extend: the single token each completed prefill emits.
-            return {
-                batch.reqs[i]: [next_token_ids[i]]
-                for i in rows
-                if batch.reqs[i] is not batch.chunked_req
-            }
-
-        accept_lens = result.accept_lens.tolist()
-        stride = _get_speculative_output_stride(result)
-        pending = {}
-        for i in rows:
-            req = batch.reqs[i]
-            if req.grammar is not None:
-                pending[req] = result.grammar_retained_tokens[i]
-            else:
-                pending[req] = next_token_ids[i * stride : i * stride + accept_lens[i]]
-        return pending
-
     def process_batch_result_idle(
         self,
         batch: ScheduleBatch,
@@ -1786,7 +1744,9 @@ class SchedulerBatchResultProcessor:
                 think_end_ids = request_think_end_ids
             if not think_end_ids:
                 return
-        req.update_reasoning_tokens(next_token_id, think_end_ids)
+        req.update_reasoning_tokens(
+            next_token_id, think_end_ids, self.model_config.think_end_lookahead_id
+        )
 
     def _mamba_prefix_cache_update(
         self,

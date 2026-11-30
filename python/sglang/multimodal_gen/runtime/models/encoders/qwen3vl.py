@@ -692,6 +692,7 @@ class Qwen3VLModel(QwenVLModelBase):
         quant_config: QuantizationConfig | None = None,
         use_tensor_parallel: bool = False,
         prefix: str = "",
+        vision_replicated: bool = False,
     ):
         super().__init__()
         vision_quant_config = (
@@ -703,6 +704,7 @@ class Qwen3VLModel(QwenVLModelBase):
             config.vision_config,
             quant_config=vision_quant_config,
             prefix=add_prefix("visual", prefix),
+            replicated=vision_replicated,
         )
         self.language_model = Qwen3VLTextModel(
             config.text_config,
@@ -922,6 +924,7 @@ class Qwen3VLModel(QwenVLModelBase):
         output_hidden_states: Optional[bool] = None,
         return_dict: Optional[bool] = None,
         use_cache: Optional[bool] = None,
+        image_features: tuple[torch.Tensor, list[torch.Tensor]] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> Union[tuple, Qwen3VLModelOutputWithPast]:
         r"""
@@ -956,9 +959,11 @@ class Qwen3VLModel(QwenVLModelBase):
         video_mask = None
 
         if pixel_values is not None:
-            image_embeds, deepstack_image_embeds = self._get_flat_visual_features(
+            image_features = self._get_flat_visual_features(
                 pixel_values, image_grid_thw
             )
+        if image_features is not None:
+            image_embeds, deepstack_image_embeds = image_features
             image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             image_mask, _ = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_embeds

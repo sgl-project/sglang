@@ -91,6 +91,12 @@ class CustomSpecAlgo:
     def is_dflash_family(self) -> bool:
         return False
 
+    def is_dfly(self) -> bool:
+        return False
+
+    def uses_block_verify(self) -> bool:
+        return False
+
     def is_standalone(self) -> bool:
         return False
 
@@ -108,10 +114,8 @@ class CustomSpecAlgo:
         return False
 
     def supports_grammar_overlap(self) -> bool:
-        # Whether the worker calls the scheduler's grammar barrier inside verify(),
-        # for the grammar FSM advance and the custom logit processors' pending
-        # tokens, so spec decode with a grammar or custom logit processors keeps
-        # overlap.
+        # Whether the worker advances the grammar FSM inside verify() (via the
+        # scheduler's grammar barrier), letting spec + grammar decode overlap.
         return False
 
     def has_draft_kv(self) -> bool:
