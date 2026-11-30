@@ -3118,8 +3118,10 @@ class TestEpdDecisionReachesCachedSubRequests(CustomTestCase):
         tm._send_one_request = send
         tm._wait_one_response = wait
 
-    def _drive(self, obj, encoder_failure=False):
+    def _drive(self, obj, encoder_failure=False, configure=None):
         self._configure_manager(encoder_failure=encoder_failure)
+        if configure is not None:
+            configure(self.tm)
 
         async def collect():
             return [r async for r in self.tm.generate_request(obj)]
@@ -3183,6 +3185,120 @@ class TestEpdDecisionReachesCachedSubRequests(CustomTestCase):
         self.assertEqual(list(wire_by_text["describe"].input_ids), self.REMOTE_IDS)
         self.assertEqual(list(wire_by_text["text only"].input_ids), self.TEXT_IDS)
         self.assertFalse(self.tm.rid_to_state)
+
+    @staticmethod
+    def _small_context(tm):
+        tm.allow_auto_truncate = True
+        tm.max_req_input_len = 4
+        tm.max_req_len = tm.context_len = 8
+        tm._embedding_preserve_last_token_id = None
+        tm.tokenizer.encode = lambda text: list(range(10, 10 + len(text.split())))
+
+    def test_text_truncation_is_independent_of_batch_media(self):
+        # A text item must retain its input truncation and output-token budget
+        # when batched with media, including the prefix reused by n>1 samples.
+        for adaptive, n, reverse, text, mixed in itertools.product(
+            (False, True),
+            (1, 2),
+            (False, True),
+            ("hello world", "one two three four five six"),
+            (False, True),
+        ):
+            with self.subTest(
+                adaptive=adaptive, n=n, reverse=reverse, text=text, mixed=mixed
+            ):
+                get_context().override(
+                    "epd-truncation-test", enable_adaptive_dispatch_to_encoder=adaptive
+                )
+                texts = ["describe", text]
+                images = [[self.IMAGE], []] if mixed else [[], []]
+                if reverse:
+                    texts.reverse()
+                    images.reverse()
+                obj = GenerateReqInput(
+                    text=texts,
+                    image_data=images,
+                    sampling_params={"max_new_tokens": 6, "n": n},
+                )
+                results, seen = self._drive(obj, configure=self._small_context)
+                samples = [
+                    w for w in seen["wire"] if w.sampling_params.max_new_tokens != 0
+                ]
+                self.assertEqual(
+                    [w.input_text for w in samples],
+                    [prompt for prompt in texts for _ in range(n)],
+                )
+                self.assertEqual(
+                    [r["meta_info"]["id"] for r in results[0]],
+                    [w.rid for w in samples],
+                )
+                for wire in samples:
+                    if mixed and wire.input_text == "describe":
+                        expected = self.LOCAL_IDS if adaptive else self.REMOTE_IDS
+                    else:
+                        expected = list(
+                            range(10, 10 + min(4, len(wire.input_text.split())))
+                        )
+                    self.assertEqual(list(wire.input_ids), expected)
+                    self.assertEqual(
+                        wire.sampling_params.max_new_tokens, min(6, 8 - len(expected))
+                    )
+                self.assertEqual(len(seen["encode"]), int(mixed and not adaptive))
+                self.assertEqual(len(seen["local"]), int(mixed and adaptive))
+                self.assertFalse(self.tm.rid_to_state)
+
+    def test_media_without_processor_keeps_existing_text_validation(self):
+        # No tokenizer-side media receiver runs without an MM processor.
+        # Merely carrying media must not change the old text-length contract.
+        def configure(tm):
+            self._small_context(tm)
+            tm.mm_processor = None
+
+        for n, reverse in itertools.product((1, 2), (False, True)):
+            with self.subTest(n=n, reverse=reverse):
+                texts = ["one two three four five six", "hello world"]
+                images = [[self.IMAGE], []]
+                if reverse:
+                    texts.reverse()
+                    images.reverse()
+                obj = GenerateReqInput(
+                    text=texts,
+                    image_data=images,
+                    sampling_params={"max_new_tokens": 6, "n": n},
+                )
+                results, seen = self._drive(obj, configure=configure)
+                samples = [
+                    w for w in seen["wire"] if w.sampling_params.max_new_tokens != 0
+                ]
+                self.assertEqual(len(results[0]), 2 * n)
+                for wire in samples:
+                    length = min(4, len(wire.input_text.split()))
+                    self.assertEqual(list(wire.input_ids), list(range(10, 10 + length)))
+                    self.assertEqual(wire.sampling_params.max_new_tokens, 8 - length)
+                self.assertEqual(seen["encode"], [])
+                self.assertEqual(seen["local"], [])
+                self.assertFalse(self.tm.rid_to_state)
+
+    def test_processed_media_is_never_auto_truncated(self):
+        # The text fix must not allow cutting expanded multimodal placeholders.
+        for adaptive, n in itertools.product((False, True), (1, 2)):
+            with self.subTest(adaptive=adaptive, n=n):
+                get_context().override(
+                    "epd-mm-length-test", enable_adaptive_dispatch_to_encoder=adaptive
+                )
+                obj = GenerateReqInput(
+                    text=["describe", "hello"],
+                    image_data=[[self.IMAGE], []],
+                    sampling_params={"max_new_tokens": 1, "n": n},
+                )
+                with (
+                    patch.object(self, "REMOTE_IDS", [101] * 6),
+                    patch.object(self, "LOCAL_IDS", [202] * 6),
+                    self.assertRaisesRegex(ValueError, "multimodal"),
+                ):
+                    self._drive(obj, configure=self._small_context)
+                self.assertEqual(self.seen["wire"], [])
+                self.assertFalse(self.tm.rid_to_state)
 
     def test_missing_embedding_rejected_503_parallel(self):
         obj = GenerateReqInput(
