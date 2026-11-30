@@ -1197,7 +1197,8 @@ class HybridCacheController(BaseHiCacheController):
             if transfer.indices_from_pool is not None or transfer.host_indices is None:
                 continue
             name = str(transfer.name)
-            counts[name] = counts.get(name, 0) + len(transfer.host_indices)
+            slots = len(transfer.host_indices) * (2 if transfer.paired_load else 1)
+            counts[name] = counts.get(name, 0) + slots
         return counts
 
     def _transfer_num_bytes(self, op: CacheOperation) -> int:

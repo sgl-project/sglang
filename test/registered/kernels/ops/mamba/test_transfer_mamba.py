@@ -447,6 +447,7 @@ def test_mixed_paired_load_after_layer_event():
 
     host = make_host_pool(torch.float16, "page_first")
     entry = SimpleNamespace(
+        name=PoolName.MAMBA,
         host_pool=host,
         device_pool=host.device_pool,
         device_translate=None,
@@ -472,13 +473,17 @@ def test_mixed_paired_load_after_layer_event():
     ctrl.io_backend = "direct"
     assert len(pair(ctrl, [node, req])) == 2
     ctrl.io_backend = "kernel"
+    host.layout = "page_first_direct"
+    assert len(pair(ctrl, [node, req])) == 2
+    host.layout = "page_first"
     fused = pair(ctrl, [node, req])
     assert len(fused) == 1 and fused[0].paired_load
     engine = L2TransferEngine("kernel")
     empty = src[:0]
     layers = [host.buffer_info.temporal, *host.buffer_info.conv]
+    rng = torch.Generator().manual_seed(42)
     for buf in [host.temporal_buffer, *host.conv_buffer]:
-        buf.view(torch.uint8).random_(256)
+        buf.view(torch.uint8).random_(256, generator=rng)
 
     def run(first):
         for buf in layers:
