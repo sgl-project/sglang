@@ -1,14 +1,18 @@
-"""Causal flag and sliding window of FlashInfer extend attention per attention type."""
+"""Causal flag and two-sided window plan of FlashInfer extend attention per attention type."""
 
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
+from sglang.srt.layers.attention import flashinfer_backend
 from sglang.srt.layers.attention.flashinfer_backend import (
     FlashInferAttnBackend,
     WrapperDispatch,
 )
 from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.model_executor.cuda_graph_config import Backend, Phase
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -17,16 +21,15 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 _EXTEND = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
 _DLLM_EXTEND = SimpleNamespace(forward_mode=ForwardMode.DLLM_EXTEND)
+_SPECULATIVE = (
+    SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY),
+    SimpleNamespace(forward_mode=ForwardMode.DRAFT_EXTEND_V2),
+)
 
 
-def _backend(*, allow_bidirectional: bool, multi_item_enabled: bool = False):
+def _backend(*, allow_bidirectional: bool):
     backend = FlashInferAttnBackend.__new__(FlashInferAttnBackend)
     backend.allow_bidirectional_attention_in_extend = allow_bidirectional
-    backend.forward_metadata = SimpleNamespace(
-        multi_item_params=(
-            SimpleNamespace(is_enabled=lambda: True) if multi_item_enabled else None
-        )
-    )
     return backend
 
 
@@ -40,22 +43,15 @@ def _gate(
     with mock.patch.multiple(
         "sglang.srt.layers.attention.flashinfer_backend",
         cuda_graph_fully_disabled=lambda: graphs_disabled,
-        check_cuda_graph_backend=lambda phase, backend: breakable_prefill,
+        check_cuda_graph_backend=lambda phase, backend: (
+            breakable_prefill
+            and phase == Phase.PREFILL
+            and backend == Backend.BREAKABLE
+        ),
         get_schedule=lambda: SimpleNamespace(chunked_prefill_size=chunked_prefill_size),
         is_cp_enabled=lambda: cp_enabled,
     ):
         return FlashInferAttnBackend._bidirectional_extend_allowed()
-
-
-def _planned_backend(*, use_ragged: bool, paged_window: int, ragged_window: int):
-    backend = FlashInferAttnBackend.__new__(FlashInferAttnBackend)
-    backend.dispatch_reason = WrapperDispatch.SLIDING_WINDOW
-    backend.prefill_wrappers_ragged = [SimpleNamespace(_window_left=ragged_window)]
-    backend.forward_metadata = SimpleNamespace(
-        use_ragged=use_ragged,
-        prefill_wrappers=[SimpleNamespace(_window_left=paged_window)],
-    )
-    return backend
 
 
 def _layer(attn_type, *, is_cross_attention=False, sliding_window_size=-1):
@@ -66,56 +62,86 @@ def _layer(attn_type, *, is_cross_attention=False, sliding_window_size=-1):
     )
 
 
+def _two_sided_reference(n: int, window: int) -> torch.Tensor:
+    return torch.tensor(
+        [[abs(q - k) <= window for k in range(n)] for q in range(n)]
+    ).flatten()
+
+
 class TestFlashInferExtendCausal(CustomTestCase):
     def test_bidirectional_layer_is_not_causal(self):
         """FlashInfer prefill ran DECODER_BIDIRECTIONAL layers causally, so the
         same checkpoint attended differently than on the Triton and
         FlashAttention backends."""
         backend = _backend(allow_bidirectional=True)
-        layer = _layer(AttentionType.DECODER_BIDIRECTIONAL, sliding_window_size=512)
+        layer = _layer(AttentionType.DECODER_BIDIRECTIONAL)
 
-        self.assertFalse(backend._extend_is_causal(layer, _EXTEND))
-        # FlashInfer has no right window, so the layer attends the whole sequence.
-        self.assertEqual(backend._extend_window_left(layer, causal=False), -1)
+        self.assertFalse(
+            backend._extend_is_causal(layer, _EXTEND, two_sided_window=False)
+        )
 
     def test_bidirectional_layer_stays_causal_when_gate_is_off(self):
         backend = _backend(allow_bidirectional=False)
-        layer = _layer(AttentionType.DECODER_BIDIRECTIONAL, sliding_window_size=512)
+        layer = _layer(AttentionType.DECODER_BIDIRECTIONAL)
 
-        self.assertTrue(backend._extend_is_causal(layer, _EXTEND))
-        self.assertEqual(backend._extend_window_left(layer, causal=True), 512)
+        self.assertTrue(
+            backend._extend_is_causal(layer, _EXTEND, two_sided_window=False)
+        )
         # A DLLM extend is one complete canvas, so it is bidirectional regardless.
-        self.assertFalse(backend._extend_is_causal(layer, _DLLM_EXTEND))
+        self.assertFalse(
+            backend._extend_is_causal(layer, _DLLM_EXTEND, two_sided_window=False)
+        )
 
-    def test_bidirectional_layer_stays_causal_on_a_window_plan(self):
-        """A paged wrapper planned with a window reads only each query's causal
-        window, so running it without the window would skip keys."""
+    def test_window_layer_is_bidirectional_only_on_a_two_sided_plan(self):
+        """A FlashInfer window is left-only, so without the two-sided plan the
+        layer would miss the keys after each query inside its window."""
         backend = _backend(allow_bidirectional=True)
-        layer = _layer(AttentionType.DECODER_BIDIRECTIONAL, sliding_window_size=512)
+        layer = _layer(AttentionType.DECODER_BIDIRECTIONAL, sliding_window_size=511)
 
         for forward_batch in (_EXTEND, _DLLM_EXTEND):
             self.assertTrue(
-                backend._extend_is_causal(layer, forward_batch, window_planned=True)
+                backend._extend_is_causal(layer, forward_batch, two_sided_window=False)
             )
-        self.assertEqual(backend._extend_window_left(layer, causal=True), 512)
+            self.assertFalse(
+                backend._extend_is_causal(layer, forward_batch, two_sided_window=True)
+            )
 
-    def test_ragged_window_plan_counts_as_a_window_plan(self):
-        """Under sliding-window dispatch the ragged wrapper of the window layers
-        is planned with the window too, so a ragged extend on it stays causal."""
-        ragged = _planned_backend(use_ragged=True, paged_window=-1, ragged_window=511)
-        self.assertTrue(ragged._extend_window_planned(0))
-        unplanned = _planned_backend(use_ragged=True, paged_window=-1, ragged_window=-1)
-        self.assertFalse(unplanned._extend_window_planned(0))
-        # A paged extend runs only the paged wrapper.
-        paged = _planned_backend(use_ragged=False, paged_window=511, ragged_window=-1)
-        self.assertTrue(paged._extend_window_planned(0))
-        paged_unplanned = _planned_backend(
-            use_ragged=False, paged_window=-1, ragged_window=511
-        )
-        self.assertFalse(paged_unplanned._extend_window_planned(0))
+    def test_speculative_modes_stay_causal(self):
+        """Verify and draft extend run draft tokens, which attend like decode."""
+        backend = _backend(allow_bidirectional=True)
+        layer = _layer(AttentionType.DECODER_BIDIRECTIONAL)
 
-        ragged.dispatch_reason = None
-        self.assertFalse(ragged._extend_window_planned(0))
+        for forward_batch in _SPECULATIVE:
+            with self.subTest(forward_batch.forward_mode):
+                self.assertTrue(
+                    backend._extend_is_causal(
+                        layer, forward_batch, two_sided_window=False
+                    )
+                )
+
+    def test_other_attention_types_are_unchanged(self):
+        backend = _backend(allow_bidirectional=True)
+
+        for two_sided_window in (False, True):
+            self.assertTrue(
+                backend._extend_is_causal(
+                    _layer(AttentionType.DECODER, sliding_window_size=511),
+                    _EXTEND,
+                    two_sided_window,
+                )
+            )
+            self.assertFalse(
+                backend._extend_is_causal(
+                    _layer(AttentionType.ENCODER_ONLY), _EXTEND, two_sided_window
+                )
+            )
+            self.assertFalse(
+                backend._extend_is_causal(
+                    _layer(AttentionType.DECODER, is_cross_attention=True),
+                    _EXTEND,
+                    two_sided_window,
+                )
+            )
 
     def test_gate_needs_the_whole_prompt_in_one_forward(self):
         self.assertTrue(_gate())
@@ -125,26 +151,149 @@ class TestFlashInferExtendCausal(CustomTestCase):
         # A context-parallel shard reads keys only up to its own end.
         self.assertFalse(_gate(cp_enabled=True))
 
-    def test_other_attention_types_are_unchanged(self):
-        backend = _backend(allow_bidirectional=True)
 
+class TestTwoSidedWindowPlan(CustomTestCase):
+    def test_mask_keeps_the_window_on_both_sides(self):
+        """EmbeddingGemma's local layers see `window` keys before and after each
+        query, as on FlashAttention's (window, window) window."""
+        mask = flashinfer_backend._two_sided_window_mask([3, 6], 2, "cpu")
+
+        self.assertTrue(torch.equal(mask[:9], torch.ones(9, dtype=torch.bool)))
+        self.assertTrue(torch.equal(mask[9:], _two_sided_reference(6, 2)))
+        # Token 0 of the second request sees tokens 0..2 and not 3..5.
+        self.assertEqual(mask[9:15].tolist(), [True] * 3 + [False] * 3)
+
+    def test_no_mask_when_every_request_fits_in_the_window(self):
+        self.assertIsNone(flashinfer_backend._two_sided_window_mask([3, 2], 2, "cpu"))
+        self.assertIsNone(flashinfer_backend._two_sided_window_mask([], 2, "cpu"))
+
+    def _planner(self, *, allow_bidirectional=True, window=2):
+        backend = _backend(allow_bidirectional=allow_bidirectional)
+        backend.bidirectional_window_size = window
+        backend.bidirectional_window_wrapper = None
+        backend.dispatch_reason = WrapperDispatch.SLIDING_WINDOW
+        backend.workspace_buffer = "workspace"
+        backend.prefill_wrappers_ragged = [
+            SimpleNamespace(name="window"),
+            SimpleNamespace(name="full"),
+        ]
+        planned = []
+        backend.indices_updater_prefill = SimpleNamespace(
+            plan_ragged_with_mask=lambda w, lens, mask: planned.append((w, lens, mask))
+        )
+        return backend, planned
+
+    @staticmethod
+    def _batch(extend_lens, mode=ForwardMode.EXTEND):
+        return SimpleNamespace(
+            forward_mode=mode,
+            extend_seq_lens_cpu=extend_lens,
+            seq_lens=torch.tensor(extend_lens),
+        )
+
+    def test_long_requests_plan_the_masked_wrapper(self):
+        backend, planned = self._planner()
+
+        with mock.patch.object(
+            flashinfer_backend,
+            "BatchPrefillWithRaggedKVCacheWrapper",
+            lambda *args, **kwargs: SimpleNamespace(args=args, kwargs=kwargs),
+        ):
+            wrapper = backend._plan_bidirectional_window(self._batch([3, 6]), True)
+            again = backend._plan_bidirectional_window(self._batch([7]), True)
+
+        # Created once on first use, as an fa2 wrapper on the shared workspace.
+        self.assertIs(wrapper, backend.bidirectional_window_wrapper)
+        self.assertIs(again, wrapper)
+        self.assertEqual(wrapper.args, ("workspace", "NHD"))
+        self.assertEqual(wrapper.kwargs, {"backend": "fa2"})
+        # Planned with a mask on every use.
+        [(planned_wrapper, lens, mask), (_, again_lens, _)] = planned
+        self.assertIs(planned_wrapper, wrapper)
+        self.assertEqual(lens, [3, 6])
+        self.assertEqual(again_lens, [7])
         self.assertTrue(
-            backend._extend_is_causal(_layer(AttentionType.DECODER), _EXTEND)
-        )
-        self.assertFalse(
-            backend._extend_is_causal(_layer(AttentionType.ENCODER_ONLY), _EXTEND)
-        )
-        self.assertFalse(
-            backend._extend_is_causal(
-                _layer(AttentionType.DECODER, is_cross_attention=True), _EXTEND
+            torch.equal(
+                mask, flashinfer_backend._two_sided_window_mask([3, 6], 2, "cpu")
             )
         )
 
-    def test_multi_item_scoring_disables_sliding_window(self):
-        backend = _backend(allow_bidirectional=False, multi_item_enabled=True)
-        layer = _layer(AttentionType.DECODER, sliding_window_size=512)
+    def test_short_requests_reuse_the_full_attention_plan(self):
+        """Inside the window both sides are every key, so the full layers'
+        ragged plan serves and no mask is built."""
+        backend, planned = self._planner()
 
-        self.assertEqual(backend._extend_window_left(layer, causal=True), -1)
+        wrapper = backend._plan_bidirectional_window(self._batch([3, 2]), True)
+
+        self.assertIs(wrapper, backend.prefill_wrappers_ragged[1])
+        self.assertEqual(planned, [])
+
+    def test_layers_stay_causal_without_a_plan(self):
+        cases = {
+            "paged extend": (self._planner(), self._batch([3, 6]), False),
+            "gate off": (
+                self._planner(allow_bidirectional=False),
+                self._batch([3, 6]),
+                True,
+            ),
+            "no such layers": (
+                self._planner(window=None),
+                self._batch([3, 6]),
+                True,
+            ),
+        }
+        for name, ((backend, planned), batch, use_ragged) in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(backend._plan_bidirectional_window(batch, use_ragged))
+                self.assertEqual(planned, [])
+                self.assertIsNone(backend.bidirectional_window_wrapper)
+
+        # A DLLM extend plans even with the generic gate off.
+        backend, planned = self._planner(allow_bidirectional=False)
+        batch = self._batch([3, 6], ForwardMode.DLLM_EXTEND)
+        with mock.patch.object(
+            flashinfer_backend,
+            "BatchPrefillWithRaggedKVCacheWrapper",
+            lambda *args, **kwargs: SimpleNamespace(),
+        ):
+            wrapper = backend._plan_bidirectional_window(batch, True)
+        self.assertIs(wrapper, backend.bidirectional_window_wrapper)
+        self.assertEqual(len(planned), 1)
+
+    def test_window_comes_from_the_bidirectional_window_layers(self):
+        def runner(*modules):
+            return SimpleNamespace(model=SimpleNamespace(modules=lambda: modules))
+
+        bidir = AttentionType.DECODER_BIDIRECTIONAL
+        self.assertEqual(
+            flashinfer_backend._bidirectional_window_size(
+                runner(
+                    _layer(bidir, sliding_window_size=511),
+                    _layer(bidir),
+                    _layer(AttentionType.DECODER, sliding_window_size=1023),
+                    SimpleNamespace(),
+                )
+            ),
+            511,
+        )
+        self.assertIsNone(
+            flashinfer_backend._bidirectional_window_size(
+                runner(
+                    _layer(bidir),
+                    _layer(AttentionType.DECODER, sliding_window_size=511),
+                )
+            )
+        )
+        self.assertIsNone(
+            flashinfer_backend._bidirectional_window_size(SimpleNamespace())
+        )
+        with self.assertRaises(ValueError):
+            flashinfer_backend._bidirectional_window_size(
+                runner(
+                    _layer(bidir, sliding_window_size=511),
+                    _layer(bidir, sliding_window_size=255),
+                )
+            )
 
 
 if __name__ == "__main__":

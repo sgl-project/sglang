@@ -156,6 +156,7 @@ def _run_decode_mode_extend(backend, monkeypatch, *, mode, width, decode):
         head_dim=4,
         sliding_window_size=-1,
         attn_type=trtllm_mha_backend.AttentionType.DECODER,
+        is_cross_attention=False,
     )
     fb = SimpleNamespace(out_cache_loc=None, forward_mode=mode, batch_size=bs)
     out = backend.forward_extend(q, None, None, layer, fb, save_kv_cache=False)
@@ -285,6 +286,7 @@ def test_fmha_v2_prefill_workspace_skips_xqa_semaphores(
         scaling=1.0,
         sliding_window_size=-1,
         attn_type=trtllm_mha_backend.AttentionType.DECODER,
+        is_cross_attention=False,
     )
     q = torch.zeros(40, heads * head_dim, dtype=torch.bfloat16)
     extend = SimpleNamespace(
@@ -375,6 +377,7 @@ def test_fmha_v2_prefill_copies_only_the_batch_pages(
         scaling=1.0,
         sliding_window_size=-1,
         attn_type=trtllm_mha_backend.AttentionType.DECODER,
+        is_cross_attention=False,
     )
     backend.init_forward_metadata(fb)
     q = torch.zeros(int(seq_lens.sum()), heads * head_dim, dtype=torch.bfloat16)

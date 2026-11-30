@@ -1944,13 +1944,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             forward_batch.forward_mode.is_target_verify()
             or forward_batch.forward_mode.is_draft_extend_v2()
         )
-        causal = self._extend_is_causal(layer, forward_batch)
-        # These kernels have no right window either, so a bidirectional
-        # sliding-window layer attends over the whole sequence.
-        prefill_window_left = (
-            -1
-            if not causal and layer.attn_type == AttentionType.DECODER_BIDIRECTIONAL
-            else layer.sliding_window_size
+        # Verify runs the decode kernels, which take no causal flag. The
+        # prefill kernels take a left window only, so a bidirectional window
+        # layer stays causal.
+        causal = uses_decode_kernel or self._extend_is_causal(
+            layer, forward_batch, two_sided_window=False
         )
 
         q_scale = 1.0
@@ -2110,7 +2108,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 out=None if out is None else out.view_as(q),
                 out_dtype=self.q_data_type,
                 mask_mode="causal" if causal else "padding",
-                window_left=prefill_window_left,
+                window_left=layer.sliding_window_size,
                 sinks=attention_sink,
                 skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get()
                 or 0.0,
@@ -2150,7 +2148,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     batch_size=cu_seqlens_q.shape[0] - 1,
                     cum_seq_lens_q=cu_seqlens_q,
                     cum_seq_lens_kv=cu_seqlens_kv,
-                    window_left=prefill_window_left,
+                    window_left=layer.sliding_window_size,
                     sinks=attention_sink,
                     skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get(),
                     out=out,
