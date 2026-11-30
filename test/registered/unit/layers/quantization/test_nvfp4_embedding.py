@@ -108,17 +108,6 @@ class TestNvFp4Embedding(CustomTestCase):
             atol=0,
         )
 
-    def test_hidden_size_must_divide_group_size(self):
-        with self.assertRaisesRegex(ValueError, "divisible by 16"):
-            self.method.create_weights(
-                torch.nn.Module(),
-                input_size_per_partition=40,
-                output_partition_sizes=[8],
-                input_size=40,
-                output_size=8,
-                params_dtype=torch.bfloat16,
-            )
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

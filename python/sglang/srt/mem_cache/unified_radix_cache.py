@@ -109,6 +109,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
     SWAComponent,
     TreeComponent,
 )
+from sglang.srt.mem_cache.unified_cache.linker_attachment import LinkerAttachment
 from sglang.srt.mem_cache.unified_cache.session_ref_tracker import (
     UnifiedSessionRefTracker,
 )
@@ -143,7 +144,7 @@ from sglang.srt.utils.poll_timer import PollTimer
 if TYPE_CHECKING:
     from sglang.srt.managers.kv_hints import KvHintsEnvelope
     from sglang.srt.managers.cache_controller import HiCacheAck
-    from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+    from sglang.srt.managers.req import Req, ReqKvInfo
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
         BaseEvictionResult,
@@ -387,6 +388,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # Owns the storage backend lifecycle; built by init_hicache.
         self._storage_attachment: Optional[StorageAttachment] = None
         self.linker: Optional[UnifiedCacheLinkerWrapper] = None
+        # Owns the external linker lifecycle; built by the registry.
+        self.linker_attachment: Optional[LinkerAttachment] = None
         self.prefetch_stop_policy = "best_effort"
         self.prefetch_threshold = 256
         self.prefetch_timeout_base = 1.0
@@ -628,6 +631,16 @@ class UnifiedRadixCache(BasePrefixCache):
                 further_window_components=further_windows,
                 storage_prefetch_threshold=storage_prefetch_threshold,
             )
+            staging_tokens = self.host_pool_group.anchor_entry.host_pool.logical_size
+            context_len = get_model().context_length or 0
+            if staging_tokens < context_len:
+                logger.warning(
+                    "HiCache buffer_only staging buffer holds %d tokens, fewer "
+                    "than the %d-token context: storage hits longer than the "
+                    "buffer are recomputed. Raise --hicache-size to load them.",
+                    staging_tokens,
+                    context_len,
+                )
             self.buffer_pipeline = self.component_of(TREE_TOKEN).create_buffer_pipeline(
                 context_length=get_model().context_length or 0,
                 swa_component=swa,
@@ -656,6 +669,7 @@ class UnifiedRadixCache(BasePrefixCache):
             self.cache_controller is not None
             and self.cache_controller.write_policy == "write_back"
         )
+        self._init_mamba_path_cap_counts_host()
         # Pre-seed the logical dropped-tokens series.
         if self.metrics_collector is not None and self.cache_controller is not None:
             reasons = ["host_pressure"]
@@ -695,6 +709,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self.sidecar_pool_specs.append(spec)
 
     def release_host_resources(self) -> None:
+        # Storage workers can still read host buffers after requests finish.
+        # If a worker cannot stop, retain the buffers instead of freeing them.
+        if self.cache_controller is not None:
+            self.cache_controller._stop_storage_threads()
         if self.linker is not None:
             self.linker.close()
         if self.host_pool_group is not None:
@@ -4483,6 +4501,15 @@ class UnifiedRadixCache(BasePrefixCache):
         while acks and acks[0].finish_event.query():
             self._log_write_ack_metrics(acks.popleft())
 
+    def wait_fenced_writes(self) -> None:
+        """Wait for the stream-fenced write-back copies, which
+        ongoing_write_through no longer tracks."""
+        acks = self._fenced_write_acks
+        while acks:
+            ack = acks.popleft()
+            ack.finish_event.synchronize()
+            self._log_write_ack_metrics(ack)
+
     def writing_check(
         self, write_back: bool = False, finish_count: Optional[int] = None
     ) -> None:
@@ -4609,6 +4636,20 @@ class UnifiedRadixCache(BasePrefixCache):
         if comp is None:
             return False
         return comp._mamba_host_only_checkpoint()
+
+    def _init_mamba_path_cap_counts_host(self) -> None:
+        """Let the per-path Mamba state cap count and free host copies; a no-op
+        without a cap (checkpoints level 3) or a Mamba host pool in cache mode."""
+        comp = self.components.get(ComponentType.MAMBA)
+        cap = comp.mamba_max_states_per_path if comp is not None else -1
+        if (
+            cap < 0
+            or comp._mamba_pool_host is None
+            or self.host_memory_mode == "buffer_only"
+        ):
+            return
+        self.tree_core.set_mamba_path_cap_counts_host(True)
+        logger.info("Mamba path cap counts host copies (cap %d)", cap)
 
     # ---- HiCache: Scheduler Entry Points ----
 
