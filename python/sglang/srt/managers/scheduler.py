@@ -5528,6 +5528,7 @@ class Scheduler(
                 batch.req_pool_indices[:num_reqs],
                 batch.req_pool_indices_cpu[:num_reqs],
             ),
+            num_prefill_rows=batch.num_prefill_rows(),
         )
 
     @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
