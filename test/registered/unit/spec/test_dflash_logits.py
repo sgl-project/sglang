@@ -12,7 +12,11 @@ from sglang.srt.models.dflash import (
     candidate_topk,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
-from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
+from sglang.srt.sampling.verify_accept import ChainAccept
+from sglang.srt.speculative.dflash_utils import (
+    commit_accept,
+    parse_dflash_draft_config,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=42, suite="base-a-test-cpu")
@@ -461,7 +465,7 @@ def test_selector_accept_uses_greedy_fallback_without_staged_sample(monkeypatch)
         block_size=2,
     )
 
-    result = worker_mod.DFlashWorkerV2._accept_block(
+    accept = worker_mod.DFlashWorkerV2._accept_block(
         worker,
         candidates=torch.tensor([[9, 1]]),
         next_token_logits=torch.tensor([[[0.0, 1.0], [1.0, 0.0]]]),
@@ -471,14 +475,44 @@ def test_selector_accept_uses_greedy_fallback_without_staged_sample(monkeypatch)
         bs=1,
     )
 
-    accept_len, commit_lens, bonus, out_tokens, _, cap_trim_lens = result
-    assert accept_len.tolist() == [0]
-    assert commit_lens.tolist() == [1]
-    assert bonus.tolist() == [7]
-    assert out_tokens.tolist() == [[7, 0]]
-    assert cap_trim_lens is None
+    assert accept.correct_len.tolist() == [0]
+    assert accept.commit_lens.tolist() == [1]
+    assert accept.bonus.tolist() == [7]
+    assert accept.out_tokens.tolist() == [[7, 0]]
+    assert accept.cap_trim_lens is None
     assert observed["target_predict"].tolist() == [[1, 0]]
     assert sync_sites == [worker_mod.SpecTpSyncSite.DFLASH_ACCEPT_GREEDY]
+
+
+def test_tree_accept_returns_chain_accept():
+    from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
+
+    tokens = torch.tensor([[7, 0], [3, 9]])
+    commit_lens = torch.tensor([1, 2], dtype=torch.int32)
+    bonus = torch.tensor([7, 9])
+    worker = SimpleNamespace(
+        _tree=object(),
+        _kv_move=object(),
+        _accept_tree=lambda **kwargs: (tokens, commit_lens, bonus),
+    )
+    accept = DFlashWorkerV2._accept_block(
+        worker,
+        candidates=torch.tensor([[1, 4], [2, 3]]),
+        next_token_logits=None,
+        sampling_info=SamplingBatchInfo.greedy(2, vocab_size=10, device="cpu"),
+        draft_input=None,
+        prefix_lens=torch.tensor([10, 20], dtype=torch.int64),
+        bs=2,
+        target_predict=tokens.flatten(),
+        tree_loc=torch.arange(4).reshape(2, 2),
+    )
+    assert isinstance(accept, ChainAccept)
+    torch.testing.assert_close(accept.correct_len, commit_lens - 1)
+    torch.testing.assert_close(accept.new_seq_lens, torch.tensor([11, 22]))
+    assert accept.commit_lens is commit_lens
+    assert accept.out_tokens is tokens
+    assert accept.bonus is bonus
+    assert accept.cap_trim_lens is None
 
 
 def test_mixed_verify_result_carries_the_kv_weight_version_record(monkeypatch):
@@ -501,9 +535,10 @@ def test_mixed_verify_result_carries_the_kv_weight_version_record(monkeypatch):
         hicache_consumer_index=0,
         sampling_info=SamplingBatchInfo.greedy(1, vocab_size=4, device="cpu"),
     )
+    logits = torch.zeros(2, 4)
     target_out = SimpleNamespace(
         logits_output=SimpleNamespace(
-            next_token_logits=torch.zeros(2, 4), hidden_states=torch.zeros(2, 3)
+            next_token_logits=logits, hidden_states=torch.zeros(2, 3)
         ),
         can_run_cuda_graph=False,
         kv_weight_version_record=record,
@@ -526,15 +561,14 @@ def test_mixed_verify_result_carries_the_kv_weight_version_record(monkeypatch):
             iteration_ids=None,
             positions=None,
         ),
-        _target_logits_processor=SimpleNamespace(is_deferred_shard=lambda l: False),
+        _target_logits_processor=SimpleNamespace(is_deferred_shard=lambda _: False),
         _tp_sync=SimpleNamespace(sync=lambda *a: None),
-        _accept_block=lambda **k: (
-            None,
-            torch.tensor([1]),
-            torch.tensor([5]),
-            torch.zeros(1, 2, dtype=torch.long),
-            None,
-            None,
+        _accept_block=lambda **k: ChainAccept(
+            correct_len=torch.tensor([0]),
+            bonus=torch.tensor([5]),
+            commit_lens=torch.tensor([1]),
+            out_tokens=torch.tensor([[5, 0]]),
+            new_seq_lens=torch.tensor([5]),
         ),
         _draft_write_ids=lambda *a: rows,
         _append_target_hidden_to_draft_kv_by_loc=lambda **k: None,
@@ -543,7 +577,9 @@ def test_mixed_verify_result_carries_the_kv_weight_version_record(monkeypatch):
     monkeypatch.setattr(
         w.ForwardBatch, "init_new", lambda *a, **k: SimpleNamespace(iteration_ids=None)
     )
-    result = worker._forward_mixed_verify(batch)
+    with patch.object(w, "maybe_detect_nan") as detect_nan:
+        result = worker._forward_mixed_verify(batch)
+    detect_nan.assert_called_once_with(logits, "verify: model logits")
     assert result.mixed_verify
     assert result.kv_weight_version_record is record
 
@@ -594,7 +630,7 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
 
     def commit_block(**kwargs):
         launches.append(kwargs)
-        tokens, num_accept = worker_mod._commit_accept(
+        tokens, num_accept = commit_accept(
             kwargs["candidates"], kwargs["num_correct_drafts"], kwargs["bonus_tokens"]
         )
         kwargs["out_tokens"].copy_(tokens)
@@ -654,17 +690,24 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
 
     rounds = [worker_mod.DFlashWorkerV2._accept_block(worker, **inputs) for _ in "ab"]
 
-    for slot, (_, commit_lens, _, out_tokens, new_seq_lens, _) in enumerate(rounds):
-        assert out_tokens.tolist() == [[11, 2, 3, 0], [4, 5, 6, 12], [7, 13, 0, 0]]
-        assert commit_lens.dtype == torch.int32
-        assert commit_lens.tolist() == [1, 4, 2]
+    for slot, accept in enumerate(rounds):
+        assert accept.out_tokens.tolist() == [
+            [11, 2, 3, 0],
+            [4, 5, 6, 12],
+            [7, 13, 0, 0],
+        ]
+        assert accept.commit_lens.dtype == torch.int32
+        assert accept.commit_lens.tolist() == [1, 4, 2]
+        assert accept.new_seq_lens.tolist() == [101, 204, 302]
         if branch == "triton_failed":
-            assert new_seq_lens is None
             continue
-        assert new_seq_lens.tolist() == [101, 204, 302]
-        assert out_tokens.data_ptr() == worker._out_tokens_bufs[slot].data_ptr()
-        assert commit_lens.data_ptr() == worker._commit_lens_bufs[slot].data_ptr()
-        assert new_seq_lens.data_ptr() == worker._new_seq_lens_bufs[slot].data_ptr()
+        assert accept.out_tokens.data_ptr() == worker._out_tokens_bufs[slot].data_ptr()
+        assert (
+            accept.commit_lens.data_ptr() == worker._commit_lens_bufs[slot].data_ptr()
+        )
+        assert (
+            accept.new_seq_lens.data_ptr() == worker._new_seq_lens_bufs[slot].data_ptr()
+        )
     assert len(launches) == (0 if branch == "triton_failed" else 2)
 
 

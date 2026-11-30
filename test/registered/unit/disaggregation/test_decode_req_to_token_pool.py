@@ -17,7 +17,7 @@ from sglang.srt.disaggregation.decode import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import max_verify_batch_size
 from sglang.srt.layers.dp_attention import get_eager_max_batch_size
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
