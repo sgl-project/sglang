@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from math import sqrt
 
 import torch
 import torch.distributed as dist
@@ -56,12 +57,21 @@ class IntervalScore:
     peak: float = 0
     worst_share: float = 0
     max_rank_load: int = 0
+    forward_load_squares: float = 0
     checks: int = 0
     changed_slots: int = 0
     incoming_slots: int = 0
     sampled_forwards: int = 0
     represented_forwards: int = 0
     active_samples: int = 0
+
+    @property
+    def forward_load_rms(self):
+        return (
+            sqrt(self.forward_load_squares / self.represented_forwards)
+            if self.represented_forwards
+            else 0
+        )
 
 
 def _measure_loads(loads, steps):
@@ -74,15 +84,31 @@ def _measure_loads(loads, steps):
     # The slowest rank may change on every layer and forward. Weight each
     # sample by how many forwards it represents after taking those maxima.
     n = loads.shape[1]
+    forward_loads = peaks.sum(dim=-1)
+    # Put more weight on expensive forwards without letting a single
+    # layer's largest sampled count decide the trial by itself.
+    squared = forward_loads.double().square()
     if steps % n == 0:
-        peak_loads = [peak * (steps // n) for peak in peaks.sum(dim=(1, 2)).tolist()]
+        width = steps // n
+        peak_loads = (forward_loads.sum(dim=-1) * width).tolist()
+        squared_loads = (squared.sum(dim=-1) * width).tolist()
     else:
         widths = _stratum_widths(steps, n)
         peak_loads = [
             sum(peak * width for peak, width in zip(sample_peaks, widths))
-            for sample_peaks in peaks.sum(dim=-1).tolist()
+            for sample_peaks in forward_loads.tolist()
         ]
-    return peak_loads, shares.tolist(), peaks.amax(dim=(1, 2)).tolist(), active
+        squared_loads = [
+            sum(value * width for value, width in zip(sample_squares, widths))
+            for sample_squares in squared.tolist()
+        ]
+    return (
+        peak_loads,
+        squared_loads,
+        shares.tolist(),
+        peaks.amax(dim=(1, 2)).tolist(),
+        active,
+    )
 
 
 class IntervalReplay:
@@ -158,10 +184,11 @@ class IntervalReplay:
         if group is not None:
             dist.reduce(loads, dst=0, group=group)
         if self.coordinator:
-            peaks, shares, max_loads, active = _measure_loads(loads, steps)
+            peaks, squares, shares, max_loads, active = _measure_loads(loads, steps)
             for period, score in self.scores.items():
                 index = indices[self.installed_at[period]]
                 score.peak += peaks[index]
+                score.forward_load_squares += squares[index]
                 score.worst_share = max(score.worst_share, shares[index])
                 score.max_rank_load = max(score.max_rank_load, max_loads[index])
                 score.active_samples += active
@@ -242,7 +269,13 @@ class IntervalReplay:
             spans, allow_trial=allow_trial, excluded=excluded
         )
         evidence = {
-            str(interval): [asdict(span[interval]) for span in spans]
+            str(interval): [
+                dict(
+                    asdict(span[interval]),
+                    forward_load_rms=span[interval].forward_load_rms,
+                )
+                for span in spans
+            ]
             for interval in self.layouts
         }
         return target, reason, evidence
@@ -259,14 +292,12 @@ class IntervalReplay:
         shorter = min(self.layouts)
         pairs = [(s[self.current], s[longer]) for s in spans]
         load_limit = 1 + _ROUTING_LOAD_MARGIN if allow_trial else 1
-        # A tiny batch can concentrate all its routes on one rank. Compare
-        # absolute peak demand here and report the maximum share for diagnosis.
         can_extend = longer not in excluded and all(
             candidate.checks < current.checks
             and candidate.changed_slots <= current.changed_slots
             and candidate.incoming_slots <= current.incoming_slots
             and candidate.peak <= current.peak * load_limit
-            and candidate.max_rank_load <= current.max_rank_load * load_limit
+            and candidate.forward_load_rms <= current.forward_load_rms * load_limit
             for current, candidate in pairs
         )
         can_shorten = (
@@ -274,7 +305,7 @@ class IntervalReplay:
             and shorter not in excluded
             and all(
                 s[shorter].peak < s[self.current].peak * (1 - _ROUTING_LOAD_MARGIN)
-                and s[shorter].max_rank_load <= s[self.current].max_rank_load
+                and s[shorter].forward_load_rms <= s[self.current].forward_load_rms
                 for s in spans
             )
         )
@@ -283,8 +314,8 @@ class IntervalReplay:
         if can_shorten and (
             not can_extend
             or all(
-                s[shorter].max_rank_load
-                < s[self.current].max_rank_load * (1 - _ROUTING_LOAD_MARGIN)
+                s[shorter].forward_load_rms
+                < s[self.current].forward_load_rms * (1 - _ROUTING_LOAD_MARGIN)
                 for s in spans
             )
         ):
@@ -298,7 +329,7 @@ class IntervalReplay:
             )
         if can_extend and all(
             candidate.peak <= current.peak
-            and candidate.max_rank_load <= current.max_rank_load
+            and candidate.forward_load_rms <= current.forward_load_rms
             for current, candidate in pairs
         ):
             return longer, "fewer checks with no higher sampled rank load or slot churn"
