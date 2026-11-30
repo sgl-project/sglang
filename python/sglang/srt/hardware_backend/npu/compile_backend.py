@@ -84,7 +84,7 @@ def _register_npu_mxfp8_fusion_patterns() -> None:
 
     try:
         with FakeTensorMode():
-            for dtype in (torch.bfloat16, torch.float16):
+            for dtype in (torch.bfloat16,):
                 x2d = torch.empty((2, 64), dtype=dtype, device="npu")
                 r2d = torch.empty((2, 64), dtype=dtype, device="npu")
                 w1d = torch.empty((64,), dtype=dtype, device="npu")
@@ -154,10 +154,13 @@ def get_npugraph_ex_backend():
 
     _register_npu_mxfp8_fusion_patterns()
 
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    arch35 = is_npu_arch35()
     enable_static_kernel = envs.SGLANG_NPU_ENABLE_STATIC_KERNEL.get()
     enable_super_kernel = envs.SGLANG_NPU_ENABLE_SUPER_KERNEL.get()
 
-    if enable_static_kernel:
+    if enable_static_kernel and arch35:
         if "LOCAL_WORLD_SIZE" not in os.environ:
             os.environ["LOCAL_WORLD_SIZE"] = "1"
         try:
@@ -182,12 +185,17 @@ def get_npugraph_ex_backend():
         "inplace_pass": False,
         "clone_input": False,
         "clone_output": False,
-        "frozen_parameter": True,
-        "remove_noop_ops": True,
-        "remove_cat_ops": True,
-        "pattern_fusion_pass": True,
         "static_kernel_compile": enable_static_kernel,
     }
+    if arch35:
+        options.update(
+            {
+                "frozen_parameter": True,
+                "remove_noop_ops": True,
+                "remove_cat_ops": True,
+                "pattern_fusion_pass": True,
+            }
+        )
     if enable_super_kernel:
         options["super_kernel_optimize"] = True
         options["super_kernel_optimize_options"] = {
