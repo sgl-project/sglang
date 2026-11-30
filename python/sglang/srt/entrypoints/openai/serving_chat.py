@@ -2297,12 +2297,13 @@ class OpenAIServingChat(OpenAIServingBase):
         if request.input_ids is not None:
             image_data = request._input_image_data
             video_data, audio_data, modalities = None, None, []
-            # A partially expanded request still sends every media item of the
-            # conversation, for the token-space processor to match to its IDs.
-            if request.mm_token_expansion_start_len:
-                image_data, video_data, audio_data, modalities = _collect_message_media(
+            # input_ids skip template tokenization. A multimodal model still takes the
+            # messages' media: input_ids carry one placeholder per media item.
+            if is_multimodal or request.mm_token_expansion_start_len:
+                msg_images, video_data, audio_data, modalities = _collect_message_media(
                     request.messages
                 )
+                image_data = msg_images or image_data
             result = MessageProcessingResult(
                 prompt="",
                 prompt_ids=request.input_ids,
