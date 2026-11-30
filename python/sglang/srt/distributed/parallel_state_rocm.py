@@ -19,8 +19,8 @@ def dcp_can_reuse_tp(
 ) -> bool:
     if dcp_size != tp_size:
         return False
-    # An enabled TP QR must not serve DCP, which is why the separate DCP group has
-    # use_quick_allreduce=False. A disabled QR never dispatches.
+    # An enabled TP QR must not serve DCP (see use_quick_allreduce=False on its group).
+    # A disabled QR never dispatches.
     qr_runs = tp_group.qr_comm is not None and not tp_group.qr_comm.disabled
     return not _any_rank(flag=qr_runs, world_group=world_group)
 
