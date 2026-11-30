@@ -664,24 +664,61 @@ class TestPrepareServerArgs(CustomTestCase):
 
     def test_mlu_disables_custom_all_reduce_by_default(self):
         """MLU must not enable unsupported Custom AllReduce by default."""
+        from sglang.srt.environ import envs
+        from sglang.srt.platforms.cuda import CudaSRTPlatform
+        from sglang.srt.platforms.mlu import MluSRTPlatform
         from sglang.srt.runtime_context import get_exec, publish, reset_context
 
         self.addCleanup(reset_context)
         with (
             tempfile.TemporaryDirectory() as model_path,
             patch.dict(os.environ),
+            envs.SGLANG_USE_HND_KVCACHE.override(None),
             patch(
                 "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
                 return_value=None,
             ),
         ):
+            envs.SGLANG_USE_HND_KVCACHE.clear()
             Path(model_path, "config.json").write_text(
                 json.dumps(
                     {"model_type": "llama", "architectures": ["LlamaForCausalLM"]}
                 )
             )
-            for device, disabled in (("mlu", True), ("cuda", False)):
-                with self.subTest(device=device):
+            cases = (
+                (
+                    "mlu",
+                    True,
+                    {
+                        "is_mlu": True,
+                        "is_cuda": False,
+                        "is_hip": False,
+                        "is_sail": False,
+                    },
+                    MluSRTPlatform(),
+                ),
+                (
+                    "cuda",
+                    False,
+                    {
+                        "is_mlu": False,
+                        "is_cuda": True,
+                        "is_hip": False,
+                        "is_sail": False,
+                    },
+                    CudaSRTPlatform(),
+                ),
+            )
+            for device, disabled, platform_facts, platform_obj in cases:
+                with (
+                    self.subTest(device=device),
+                    override_platform(**platform_facts),
+                    patch(
+                        "sglang.srt.arg_groups.model_override_base.current_platform",
+                        platform_obj,
+                    ),
+                    patch("sglang.srt.platforms.current_platform", platform_obj),
+                ):
                     args = ServerArgs(
                         model_path=model_path, device=device, random_seed=42
                     )
