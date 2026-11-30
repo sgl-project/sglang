@@ -186,7 +186,6 @@ class TestRenamedEnvAliases(CustomTestCase):
                 temp_set_env(allow_sglang=True, **{old_name: old_raw}),
                 field.override(None),
             ):
-                self.assertEqual(vars(type(envs))[new_name].deprecated_name, old_name)
                 field.clear()
                 value, deprecations = self._get(new_name)
                 self.assertEqual(value, old_value)

@@ -2,7 +2,7 @@
 
 fused_qkvg_proj reserves rows after ``[q,k,v,g]`` that the post-load merge fills
 with the ``[f_a | b | pad]`` rows and channel scales, so one FP8 GEMM computes
-``[q,k,v,g,f_a,b]`` at every batch size; f_b stays a separate GEMM.
+``[q,k,v,g,f_a,b]`` at every batch size; f_b stays outside the merged GEMM.
 A KDA layer has a ``KimiK3KdaInprojFp8Hip`` only when that tail is reserved.
 """
 
@@ -256,7 +256,7 @@ def k3_merge_kda_inproj_fp8(
     b_proj: nn.Module,
     f_b_proj: nn.Module,
 ) -> Optional[tuple[list[int], torch.Tensor]]:
-    # Returns (merged split sizes, BF16 f_b), or None when no tail was reserved.
+    # (merged split sizes, BF16 f_b), or None when the loaded weight has no extra rows.
     mods = (qkvg_proj, f_a_proj, b_proj, f_b_proj)
     wide = sum(qkvg_sizes)
     # A processed restore (ShardedStateLoader, RemoteModelLoader) already holds the tail.
@@ -373,7 +373,9 @@ def _kda_inproj_fp8_processed(
 def _is_processed_layout(linear: nn.Module) -> bool:
     # What QuarkW8A8Fp8 leaves on ROCm, as an [in, out] weight:
     # scale-less out_dtype when N % 16 != 0, else FP8 with one scale per output channel.
-    if not _is_processed_quark_channel_fp8(linear):
+    if not (
+        _is_quark_channel_fp8_scheme(linear) and _is_processed_quark_channel_fp8(linear)
+    ):
         return False
     weight, scale = linear.weight, linear.weight_scale
     out_features = weight.shape[1]
@@ -390,7 +392,7 @@ def _tail_holds(
     *, tail_weight: torch.Tensor, tail_scale: torch.Tensor, linear: nn.Module
 ) -> bool:
     # tail_weight is [out, in] in the processed FP8 format.
-    # A scale-less linear is QuarkW8A8Fp8's BF16 dequant (N % 16 != 0); compare after that dequant.
+    # A scale-less linear is QuarkW8A8Fp8's out_dtype dequant (N % 16 != 0); compare after it.
     if linear.weight_scale is None:
         dequant = tail_weight.to(torch.float32) * tail_scale.view(-1, 1)
         return torch.equal(dequant.to(linear.weight.dtype), linear.weight.t())

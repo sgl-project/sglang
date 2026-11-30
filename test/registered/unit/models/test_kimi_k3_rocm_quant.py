@@ -181,6 +181,28 @@ class TestKvBForAbsorb(CustomTestCase):
                 )
                 torch.testing.assert_close(got_scale, want_scale, rtol=0, atol=0)
 
+    def test_restored_static_activation_kv_b_dequantizes_in_the_checkpoint_layout(self):
+        """Static-activation Quark kv_b is never requantized, but processing transposes it too,
+        so its restored BF16 dequant must undo that, not scale the wrong axis."""
+        for preshuffle in (False, True):
+            module = _quark_fp8_linear(64, in_features=32)
+            module.scheme = QuarkW8A8Fp8(
+                {"qscheme": "per_channel"},
+                {"qscheme": "per_tensor", "is_dynamic": False},
+            )
+            module.scheme.out_dtype = torch.bfloat16
+            module.input_scale = torch.tensor([0.5])
+            want = _k3_channel_fp8_to_bf16(module, module.weight)
+            with (
+                self.subTest(preshuffle=preshuffle),
+                _quark_processing(fnuz=False, preshuffle=preshuffle),
+            ):
+                module.scheme.process_weights_after_loading(module)
+                got, tensor_scale = k3_kv_b_for_absorb(module=module, w_scale=1.0)
+
+                self.assertIsNone(tensor_scale)
+                self.assertTrue(torch.equal(got, want))
+
 
 _QUARK_FP8 = "sglang.srt.layers.quantization.quark.schemes.quark_w8a8_fp8"
 
@@ -454,6 +476,7 @@ class TestMergeKdaInprojFp8(CustomTestCase):
         return _quark_restore(mods)
 
     def test_processed_state_keeps_the_restored_tail(self):
+        """A restored merged state must load as is; re-merging would read the processed weights."""
         mods = self._restored()
         weight = mods["qkvg_proj"].weight
         before = weight.view(torch.uint8).clone()
@@ -482,6 +505,7 @@ class TestMergeKdaInprojFp8(CustomTestCase):
             k3_merge_kda_inproj_fp8(**mods)
 
     def test_processed_narrow_b_proj_dequantized_to_bf16(self):
+        """The same holds when ROCm Quark served the narrow b_proj dequantized to BF16."""
         mods = self._restored(_BF16_B)
         self.assertIsNone(mods["b_proj"].weight_scale)
 
@@ -545,6 +569,9 @@ class TestMergeKdaInprojFp8(CustomTestCase):
         def scale_less_wide(mods):
             _bf16_dequant(mods["qkvg_proj"])
 
+        def static_activation_f_a(mods):
+            mods["f_a_proj"].scheme.is_static_input_scheme = True
+
         def fp8_f_b_without_scales(mods):
             mods["f_b_proj"].weight_scale = None
 
@@ -579,6 +606,7 @@ class TestMergeKdaInprojFp8(CustomTestCase):
             (f_b_in_another_fp8_format, _FP8_TAIL),
             (other_f_b_width, _FP8_TAIL),
             (scale_less_wide, _FP8_TAIL),
+            (static_activation_f_a, _FP8_TAIL),
             (fp8_f_b_without_scales, _FP8_TAIL),
             (bf16_f_b_quark_keeps_in_fp8, _FP8_TAIL),
             (bf16_with_scales_everywhere, _FP8_TAIL),

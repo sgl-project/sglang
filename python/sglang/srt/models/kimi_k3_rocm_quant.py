@@ -121,8 +121,9 @@ def _k3_channel_fp8_checkpoint_weight(module: nn.Module) -> torch.Tensor:
     return weight
 
 
-def _is_quark_channel_fp8_scheme(module: nn.Module) -> bool:
-    # Quark per-channel FP8 with dynamic activations, in any weight layout.
+def _is_quark_per_channel_fp8(module: nn.Module) -> bool:
+    # Quark per-channel FP8 weights with static or dynamic activations: the weights
+    # QuarkW8A8Fp8.process_weights_after_loading transposes and may preshuffle.
     from sglang.srt.layers.quantization.quark.quark import QuarkLinearMethod
     from sglang.srt.layers.quantization.quark.schemes import QuarkW8A8Fp8
 
@@ -130,7 +131,13 @@ def _is_quark_channel_fp8_scheme(module: nn.Module) -> bool:
         isinstance(module.quant_method, QuarkLinearMethod)
         and isinstance(module.scheme, QuarkW8A8Fp8)
         and module.scheme.weight_qscheme == "per_channel"
-        and not module.scheme.is_static_input_scheme
+    )
+
+
+def _is_quark_channel_fp8_scheme(module: nn.Module) -> bool:
+    # Quark per-channel FP8 with dynamic activations, in any weight layout.
+    return (
+        _is_quark_per_channel_fp8(module) and not module.scheme.is_static_input_scheme
     )
 
 
@@ -152,7 +159,7 @@ def _is_processed_quark_channel_fp8(module: nn.Module) -> bool:
     # unit-strided along in even for a one-row partition ([in, 1]).
     weight = module.weight
     return (
-        _is_quark_channel_fp8_scheme(module)
+        _is_quark_per_channel_fp8(module)
         and weight.dim() == 2
         and weight.shape[0] > 1
         and weight.stride(0) == 1

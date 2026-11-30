@@ -2671,7 +2671,7 @@ class KimiK3DeltaAttention(nn.Module):
                     and self._qkvgbfa_sizes is not None
                     and 0 < hidden_states.shape[0] <= self._qkvgbfa_bs_limit
                 ):
-                    # ROCm only: one GEMM for [q,k,v,g | f_a | b]; f_b stays separate.
+                    # ROCm only: one GEMM for [q,k,v,g | f_a | b]; f_b stays outside it.
                     # A separate [f_a|b] GEMV is ~30% of the decode in-proj on gfx950.
                     fused_states = self.fused_qkvg_proj.quant_method.apply(
                         self._qkvgbfa_layer, hidden_states, None
