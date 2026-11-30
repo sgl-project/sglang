@@ -172,7 +172,7 @@ class TestDominoCorrector(unittest.TestCase):
             sampling=CorrectorSampling(
                 temperatures=temperatures,
                 greedy_mask=torch.tensor([False, True, False]),
-                noise=torch.empty(3, 5),
+                noise=torch.empty(3, 3, 5).exponential_(),
             ),
         )
         # q is conditioned on the tokens the walk drew, not on the greedy ones.
@@ -209,7 +209,7 @@ class TestDominoCorrector(unittest.TestCase):
             sampling=CorrectorSampling(
                 temperatures=torch.full((rows,), 2.0),
                 greedy_mask=torch.zeros(rows, dtype=torch.bool),
-                noise=torch.empty(rows, 4),
+                noise=torch.empty(1, rows, 4).exponential_(),
             ),
         )
         drawn = (pool == picks).float().mean(0)

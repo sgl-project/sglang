@@ -106,16 +106,17 @@ def test_draw_matches_reference(bs, pool):
     # A greedy row may carry a temperature of 0, clamped just above it.
     temperatures[greedy_mask] = 1e-5
     torch.manual_seed(bs + pool)
+    # The block's Exp(1) draws ([corrected slots, batch, K]), drawn by the caller; slot 0 here.
     sampling = CorrectorSampling(
         temperatures=temperatures.cpu(),
         greedy_mask=greedy_mask.cpu(),
-        noise=torch.empty(bs, pool),
+        noise=torch.empty(1, bs, pool).exponential_(),
     )
-    ref_tokens, ref_q = _draw(scores.cpu(), candidate_ids.cpu(), sampling)
-    # The reference drew the noise into its scratch; the kernel takes the same draws.
+    ref_tokens, ref_q = _draw(scores.cpu(), candidate_ids.cpu(), sampling, 0)
+    # The kernel takes the same draws.
     tokens, q = corrector_draw(
         scores,
-        sampling.noise.cuda(),
+        sampling.noise[0].cuda(),
         temperatures,
         greedy_mask.view(torch.uint8),
         candidate_ids,
