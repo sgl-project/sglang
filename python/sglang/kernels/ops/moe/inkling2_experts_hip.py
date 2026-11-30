@@ -21,6 +21,7 @@ from sglang.kernels.ops.moe.inkling_moe import (
     compute_grouped_gemm_metadata,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
 
 
@@ -36,8 +37,11 @@ def _nvfp4_weight_tile(
     K: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    FP16: tl.constexpr,
 ):
-    """(BN, BK) BF16 tile of e2m1 values times their e4m3 block-16 scales."""
+    """(BN, BK) BF16 tile of e2m1 values times their e4m3 block-16 scales. FP16: the
+    tile times 2^-14 in FP16 (exact: the smallest product is 2^-24), which the
+    caller's FP32 result is scaled back from."""
     rows = expert * N + cols
     packed_cols = k0 // 2 + tl.arange(0, BK // 2)
     p = tl.load(
@@ -48,7 +52,9 @@ def _nvfp4_weight_tile(
     nibbles = tl.reshape(tl.join(p & 0xF, (p >> 4) & 0xF), (BN, BK))
     # e2m1 bits placed in an fp16 so that value * 2^14 is the e2m1 value.
     bits = ((nibbles & 8) << 12) | ((nibbles & 7) << 9)
-    values = bits.to(tl.float16, bitcast=True) * 16384.0
+    values = bits.to(tl.float16, bitcast=True)
+    if not FP16:
+        values = values * 16384.0
     scale_cols = k0 // 16 + tl.arange(0, BK // 16)
     scales = tl.load(
         WS + rows[:, None] * (K // 16) + scale_cols[None, :], col_mask[:, None]
@@ -57,7 +63,10 @@ def _nvfp4_weight_tile(
     # v_pk_mul_f32 reading the scale pair through op_sel, which on gfx950 sometimes
     # zeroes the low result in lanes 48-63 (seen at BN = BK = 128).
     w = tl.reshape(values, (BN, BK // 16, 16)) * scales[:, :, None]
-    return tl.reshape(w, (BN, BK)).to(tl.bfloat16)
+    w = tl.reshape(w, (BN, BK))
+    if not FP16:
+        w = w.to(tl.bfloat16)
+    return w
 
 
 @triton.jit
@@ -102,6 +111,8 @@ else:
     experts_gluon = None
 # Whether experts can take the MFMA order of experts_gluon (mfma_order_*).
 MFMA_ORDER = experts_gluon is not None
+# Read once: off gfx950 the NVFP4 experts take FP16 activations and an FP16 MMA.
+FP16_EXPERTS = not NATIVE_CVT and envs.SGLANG_OPT_INKLING2_ROCM_FP16_EXPERTS.get()
 
 
 @triton.jit
@@ -296,6 +307,7 @@ def _grouped_dequant_gemm(
     BN: tl.constexpr,
     BK: tl.constexpr,
     K_SPLIT: tl.constexpr,
+    FP16_EXPERTS: tl.constexpr,
 ):
     entry = tl.load(Schedule + tl.program_id(0))
     if entry == -1:
@@ -322,13 +334,17 @@ def _grouped_dequant_gemm(
         elif NVFP4 and NATIVE_CVT:
             w = _nvfp4_native_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
         elif NVFP4:
-            w = _nvfp4_weight_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
+            w = _nvfp4_weight_tile(
+                W, WS, expert, cols, col_mask, k0, N, K, BN, BK, FP16_EXPERTS
+            )
         elif NATIVE_CVT:
             w = _mxfp8_native_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
         else:
             w = _mxfp8_weight_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
         w = w.to(x.dtype)
         acc = tl.dot(x, tl.trans(w), acc)
+    if NVFP4 and FP16_EXPERTS and not MFMA_ORDER and not NATIVE_CVT:
+        acc = acc * 16384.0  # exact: the FP16 tile is 2^-14 times the weights
     # With a split K the partials go to slab `split` of Y, reduced in split order.
     tl.store(
         Y + (split * rows + src[:, None]) * N + cols[None, :],
@@ -382,7 +398,9 @@ def default_config(rows, num_experts, nvfp4=False, mfma_order=False):
 def activation_dtype(weight_dtype):
     """The dtype expert_gemm takes the fake-quantized activations in."""
     return (
-        torch.float16 if weight_dtype == torch.uint8 and NATIVE_CVT else torch.bfloat16
+        torch.float16
+        if weight_dtype == torch.uint8 and (NATIVE_CVT or FP16_EXPERTS)
+        else torch.bfloat16
     )
 
 
@@ -441,6 +459,9 @@ def expert_gemm(
     run the Gluon kernel, which is bitwise the Triton one."""
     dst2src, counts, offsets = route_info.dst2src, route_info.counts, route_info.offsets
     nvfp4 = weight.dtype == torch.uint8
+    # From the caller's mfma_order: reordered (MFMA-order / re-encoded) NVFP4 weights
+    # take their own tiles and scaling, never the FP16 plain tile's 2^14 rescale.
+    fp16_tile = FP16_EXPERTS and nvfp4 and not mfma_order
     assert x.dtype == activation_dtype(weight.dtype), x.dtype
     assert not mfma_order or MFMA_ORDER
     num_local = weight.shape[0]
@@ -504,6 +525,7 @@ def expert_gemm(
             cfg.bn,
             cfg.bk,
             k_split,
+            fp16_tile,
             num_warps=cfg.warps,
             num_stages=cfg.stages,
         )
