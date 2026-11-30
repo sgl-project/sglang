@@ -613,6 +613,7 @@ class WeightCacheModelLoader(BaseModelLoader):
                 attn_cp_size=parallel.attn_cp_size,
                 moe_dense_tp_size=parallel.moe_dense_tp_size,
                 moe_a2a_backend=get_exec().moe.moe_a2a_backend,
+                moe_runner_backend=get_exec().moe.moe_runner_backend,
                 quant_method=quant_method,
                 quant_config_hash=hash_quant_config(quant_config),
                 dtype=str(model_config.dtype),

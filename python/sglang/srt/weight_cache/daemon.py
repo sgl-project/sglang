@@ -367,6 +367,7 @@ class WeightCacheDaemon:
             attn_cp_size=self.attn_cp_size,
             moe_dense_tp_size=self.moe_dense_tp_size,
             moe_a2a_backend=self.moe_a2a_backend,
+            moe_runner_backend=get_exec().moe.moe_runner_backend,
             quant_method=quant_method,
             quant_config_hash=hash_quant_config(quant_config),
             dtype=str(model_config.dtype),
@@ -951,14 +952,15 @@ def launch_weight_cache_daemons(
         )
 
 
-if __name__ == "__main__":
+def main(argv=None):
     worker_parser = argparse.ArgumentParser(add_help=False)
     WeightCacheDaemonArgs.add_cli_args(worker_parser)
-    worker_ns, server_argv = worker_parser.parse_known_args()
+    worker_ns, server_argv = worker_parser.parse_known_args(argv)
 
     from sglang.srt.server_args import prepare_server_args
 
     server_args = prepare_server_args(server_argv)
+    server_args.resolve_once()
     daemon_args = WeightCacheDaemonArgs.from_cli_args(worker_ns)
     if daemon_args.gpu_id is not None or daemon_args.tp_rank is not None:
         gpu_id = (
@@ -989,3 +991,7 @@ if __name__ == "__main__":
             timeout=daemon_args.timeout,
             force=daemon_args.force,
         )
+
+
+if __name__ == "__main__":
+    main()
