@@ -885,6 +885,7 @@ mod tests {
                 block_size: 64,
                 dp_size,
                 is_bigram: false,
+                publishes_kv_events: true,
             }
         }
 

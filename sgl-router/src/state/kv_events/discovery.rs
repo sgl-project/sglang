@@ -69,6 +69,13 @@ pub struct EventConfig {
     /// match the worker's stored hashes — otherwise cache-aware routing
     /// silently never matches and degrades to min-load.
     pub is_bigram: bool,
+    /// Whether this worker actually publishes KV prefix events (`BlockStored`
+    /// / `BlockRemoved`). `false` when the engine reports
+    /// `disable_radix_cache = true` (e.g. default PD decode workers that only
+    /// publish the dedicated load stream): the router skips KV event
+    /// subscription and bigram oracle seeding while keeping the load stream
+    /// intact.
+    pub publishes_kv_events: bool,
 }
 
 /// Default timeout for the `/server_info` introspection request. The
@@ -112,6 +119,7 @@ pub async fn fetch_event_config(
     // token bigrams, except on hybrid (Mamba/linear-attention) models.
     let is_bigram = classify_bigram(body.speculative_algorithm.as_deref(), worker_url)
         && !body.uses_mamba_radix_cache;
+    let publishes_kv_events = !body.disable_radix_cache;
 
     let block = match body.kv_events {
         Some(b) => b,
@@ -124,7 +132,12 @@ pub async fn fetch_event_config(
         }
     };
 
-    Ok(Some(resolve_event_config(block, worker_url, is_bigram)))
+    Ok(Some(resolve_event_config(
+        block,
+        worker_url,
+        is_bigram,
+        publishes_kv_events,
+    )))
 }
 
 /// Issue the `/server_info` request with bounded retry on transient errors
@@ -201,6 +214,11 @@ struct ServerInfoResponse {
     /// under EAGLE.
     #[serde(default)]
     uses_mamba_radix_cache: bool,
+    /// `ServerArgs.disable_radix_cache`. Workers without a radix cache (such
+    /// as default PD decode engines) only publish load snapshots, not KV
+    /// prefix blocks.
+    #[serde(default)]
+    disable_radix_cache: bool,
 }
 
 /// Whether a worker's `/server_info` `speculative_algorithm` means it hashes KV
@@ -305,8 +323,31 @@ mod tests {
                 block_size: 64,
                 dp_size: 2,
                 is_bigram: false,
+                publishes_kv_events: true,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_marks_publishes_kv_events_false_when_radix_cache_disabled() {
+        let body = Arc::new(json!({
+            "disable_radix_cache": true,
+            "kv_events": {
+                "publisher": "zmq",
+                "endpoint_host": "*",
+                "endpoint_port_base": 5557,
+                "topic": "kv",
+                "load_endpoint_port_base": 5559,
+                "load_topic": "load",
+                "block_size": 64,
+                "dp_size": 1,
+            }
+        }));
+        let (url, _shutdown) = spawn_fake_worker(body).await;
+        let got = fetch_event_config(&url, &client()).await.unwrap().unwrap();
+        assert_eq!(got.port_base, 5557);
+        assert!(!got.publishes_kv_events);
+        assert_eq!(got.load_port_base, Some(5559));
     }
 
     /// EAGLE-family `speculative_algorithm` (and only those) must set

@@ -744,6 +744,7 @@ async fn add_worker_rejects_block_size_mismatch() {
         block_size: 128,
         dp_size: 1,
         is_bigram: false,
+        publishes_kv_events: true,
     };
     index
         .add_worker("http://127.0.0.1:30100", Some(bad_cfg))
@@ -776,6 +777,7 @@ async fn add_worker_seeds_oracle_with_first_block_size() {
         block_size: 64,
         dp_size: 0,
         is_bigram: false,
+        publishes_kv_events: true,
     };
     index.add_worker("http://127.0.0.1:30200", Some(cfg)).await;
     assert_eq!(index.block_size_oracle().get(), Some(64));
@@ -800,6 +802,7 @@ async fn add_worker_seeds_bigram_flag_from_event_config() {
         block_size: 64,
         dp_size: 0,
         is_bigram: true,
+        publishes_kv_events: true,
     };
     index.add_worker("http://127.0.0.1:30300", Some(cfg)).await;
     assert!(
@@ -826,6 +829,7 @@ async fn metadata_only_mode_keeps_the_load_subscriber() {
         block_size: 64,
         dp_size: 2,
         is_bigram: true,
+        publishes_kv_events: true,
     };
 
     index.add_worker("http://127.0.0.1:30400", Some(cfg)).await;
@@ -834,6 +838,102 @@ async fn metadata_only_mode_keeps_the_load_subscriber() {
     assert!(oracle.is_bigram());
     assert_eq!(index.known_worker_count(), 1);
     assert_eq!(index.engine_reported_load().expected_count(), 1);
+    index.shutdown().await;
+}
+
+#[tokio::test]
+async fn load_only_worker_does_not_poison_bigram_oracle() {
+    let oracle = BlockSizeOracle::new();
+    let index = KvEventIndex::new_metadata_only_with_http_and_oracle(
+        reqwest::Client::new(),
+        Arc::clone(&oracle),
+    );
+    // PD decode worker: `publishes_kv_events = false` even though `port_base`
+    // is non-zero; reports `is_bigram = true` because `disable_radix_cache`
+    // forces `uses_mamba_radix_cache = false`.
+    let decode_cfg = EventConfig {
+        host: "127.0.0.1".into(),
+        port_base: 31504,
+        topic: "kv-events".into(),
+        load_port_base: Some(31604),
+        load_topic: Some("load".into()),
+        replay_port_base: None,
+        block_size: 256,
+        dp_size: 1,
+        is_bigram: true,
+        publishes_kv_events: false,
+    };
+    let prefill_cfg = EventConfig {
+        host: "127.0.0.1".into(),
+        port_base: 31500,
+        topic: "kv-events".into(),
+        load_port_base: Some(31600),
+        load_topic: Some("load".into()),
+        replay_port_base: None,
+        block_size: 256,
+        dp_size: 1,
+        is_bigram: false,
+        publishes_kv_events: true,
+    };
+
+    index
+        .add_worker("http://127.0.0.1:31204", Some(decode_cfg))
+        .await;
+    index
+        .add_worker("http://127.0.0.1:31200", Some(prefill_cfg))
+        .await;
+
+    assert_eq!(oracle.get(), Some(256));
+    assert!(
+        !oracle.is_bigram(),
+        "load-only decode worker must not lock bigram before prefill worker registers"
+    );
+    assert_eq!(index.engine_reported_load().expected_count(), 2);
+    index.shutdown().await;
+}
+
+#[tokio::test]
+async fn non_publishing_worker_skips_kv_subscription_in_tree_mode() {
+    let index = KvEventIndex::new();
+    // Non-zero `port_base` with `publishes_kv_events = false` and no load
+    // stream must neither poison bigram nor register any KV ranks.
+    let no_stream_cfg = EventConfig {
+        host: "127.0.0.1".into(),
+        port_base: 31504,
+        topic: "kv-events".into(),
+        load_port_base: None,
+        load_topic: None,
+        replay_port_base: None,
+        block_size: 256,
+        dp_size: 1,
+        is_bigram: true,
+        publishes_kv_events: false,
+    };
+    index
+        .add_worker("http://127.0.0.1:31204", Some(no_stream_cfg))
+        .await;
+    assert_eq!(index.known_worker_count(), 0);
+    assert!(!index.block_size_oracle().is_bigram());
+
+    // When a load stream IS advertised, only the load stream is registered.
+    let load_only_cfg = EventConfig {
+        host: "127.0.0.1".into(),
+        port_base: 31505,
+        topic: "kv-events".into(),
+        load_port_base: Some(31605),
+        load_topic: Some("load".into()),
+        replay_port_base: None,
+        block_size: 256,
+        dp_size: 1,
+        is_bigram: true,
+        publishes_kv_events: false,
+    };
+    index
+        .add_worker("http://127.0.0.1:31205", Some(load_only_cfg))
+        .await;
+    assert_eq!(index.known_worker_count(), 1);
+    assert_eq!(index.engine_reported_load().expected_count(), 1);
+    assert!(!index.block_size_oracle().is_bigram());
     index.shutdown().await;
 }
 
@@ -855,6 +955,7 @@ async fn remove_worker_clears_engine_load() {
         block_size: 64,
         dp_size: 1,
         is_bigram: false,
+        publishes_kv_events: true,
     };
     index.add_worker(url, Some(cfg)).await;
     assert_eq!(index.engine_reported_load().expected_count(), 1);
@@ -907,6 +1008,7 @@ async fn remove_worker_clears_every_rank_before_returning() {
         block_size: 64,
         dp_size: 2,
         is_bigram: false,
+        publishes_kv_events: true,
     };
     index.add_worker(url, Some(cfg)).await;
 
