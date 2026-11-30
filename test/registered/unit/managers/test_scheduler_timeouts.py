@@ -24,7 +24,7 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers.io_struct import AbortReq
+from sglang.srt.managers.io_struct import AbortReq, msgpack_decode, msgpack_encode
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import Scheduler
@@ -257,6 +257,68 @@ class TestQueuedAbort(CustomTestCase):
         s.abort_request(AbortReq(rid="staged"))
 
         self.assertIsInstance(req.to_finish, FINISH_ABORT)
+
+
+class TestTimeoutAbortMatching(CustomTestCase):
+    def setUp(self):
+        enter_scope(self, published_topology())
+        patcher = patch(
+            "sglang.srt.managers.utils.get_serving",
+            return_value=SimpleNamespace(weight_version="v0"),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_timeout_spares_prefix_related_waiting_and_running_requests(self):
+        """Timing out job_1 must leave fresh batch siblings job_10 and job_11 alive."""
+        for phase in ("waiting", "running"):
+            with self.subTest(phase=phase):
+                now = time.perf_counter()
+                stale = _req("job_1", wait_entry=now - 10, forward_entry=now - 10)
+                queued = _req("job_10", wait_entry=now)
+                running = _req("job_11", forward_entry=now)
+                s = _scheduler(
+                    [queued, stale] if phase == "waiting" else [queued],
+                    running_reqs=[running, stale] if phase == "running" else [running],
+                )
+                s.disaggregation_mode = DisaggregationMode.NULL
+                s.penalty_status_pool = idle_penalty_status_pool()
+                s.init_request_retirer()
+
+                with (
+                    envs.SGLANG_REQ_WAITING_TIMEOUT.override(1.0),
+                    envs.SGLANG_REQ_RUNNING_TIMEOUT.override(1.0),
+                ):
+                    aborts = s._poll_timeout_aborts()
+                self.assertEqual([abort.rid for abort in aborts], ["job_1"])
+                # Timeout messages cross IPC before every rank applies them.
+                s.abort_request(msgpack_decode(msgpack_encode(aborts[0])))
+
+                if phase == "waiting":
+                    self.assertIsInstance(stale.finished_reason, FINISH_ABORT)
+                else:
+                    self.assertIsInstance(stale.to_finish, FINISH_ABORT)
+                    self.assertEqual(stale.to_finish.status_code, 503)
+                self.assertEqual(list(s.waiting_queue), [queued])
+                self.assertFalse(queued.finished())
+                self.assertIsNone(queued.to_finish)
+                self.assertFalse(running.finished())
+                self.assertIsNone(running.to_finish)
+
+    def test_explicit_prefix_and_abort_all_still_cancel_groups(self):
+        """Exact timeout targeting must preserve explicit group cancellation."""
+        for abort in (AbortReq(rid="job_1"), AbortReq(abort_all=True)):
+            with self.subTest(abort_all=abort.abort_all):
+                reqs = [_req(rid) for rid in ("job_1", "job_10", "other")]
+                s = _scheduler([], running_reqs=reqs)
+                s.disaggregation_mode = DisaggregationMode.NULL
+                s.abort_request(msgpack_decode(msgpack_encode(abort)))
+                self.assertIsInstance(reqs[0].to_finish, FINISH_ABORT)
+                self.assertIsInstance(reqs[1].to_finish, FINISH_ABORT)
+                if abort.abort_all:
+                    self.assertIsInstance(reqs[2].to_finish, FINISH_ABORT)
+                else:
+                    self.assertIsNone(reqs[2].to_finish)
 
 
 class TestRunningTimeout(CustomTestCase):

@@ -285,6 +285,23 @@ class TestMsgpackIpcRoundtrip(CustomTestCase):
         self.assertEqual(_round_trip(output), output)
 
 
+class TestAbortReqRoundTrip(CustomTestCase):
+    def test_legacy_abort_frame_keeps_prefix_matching(self):
+        """Adding exact targeting must preserve the fields of older abort frames."""
+        reason = {"type": "abort", "message": "cancelled", "status_code": 503}
+        legacy = msgspec.msgpack.encode(
+            ["AbortReq", "job_1", None, False, reason, "cancelled", None, None]
+        )
+
+        decoded = msgpack_decode(legacy)
+
+        self.assertEqual(decoded.finished_reason, reason)
+        self.assertEqual(decoded.abort_message, "cancelled")
+        self.assertTrue(decoded.matches("job_1"))
+        self.assertTrue(decoded.matches("job_10"))
+        self.assertFalse(decoded.matches("other"))
+
+
 class TestWeightVersionSpansRoundTrip(CustomTestCase):
     """The per-request weight-version spans ride the same msgpack IPC path."""
 

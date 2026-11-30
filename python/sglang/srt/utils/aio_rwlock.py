@@ -66,8 +66,10 @@ class RWLock:
                     await self._cond.wait()
                 self._writer_active = True
             finally:
-                # Decrement waiting writers only after we've acquired the writer lock
                 self._waiting_writers -= 1
+                # Cancellation can remove the last writer blocking sleeping readers.
+                if self._waiting_writers == 0 and not self._writer_active:
+                    self._cond.notify_all()
 
     async def release_writer(self):
         async with self._lock:

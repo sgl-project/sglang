@@ -2552,6 +2552,8 @@ class AbortReq(BaseReq, kw_only=True):
     abort_message: Optional[str] = None
     weight_versions: Optional[WeightVersionSpans] = None
     prefill_weight_versions: Optional[WeightVersionSpans] = None
+    # Append to preserve positional IPC fields; timeouts must not abort siblings.
+    exact_match: bool = False
 
     def __post_init__(self):
         # FIXME: This is a hack to keep the same with the old code
@@ -2560,7 +2562,9 @@ class AbortReq(BaseReq, kw_only=True):
 
     def matches(self, rid: str) -> bool:
         """Whether this abort targets the request `rid`."""
-        return self.abort_all or rid.startswith(self.rid)
+        return self.abort_all or (
+            rid == self.rid if self.exact_match else rid.startswith(self.rid)
+        )
 
 
 class EncoderDispatchErrorReq(BaseReq, kw_only=True):
