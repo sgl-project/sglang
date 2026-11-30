@@ -74,6 +74,22 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
 
     _apply_muse_spark_launch_defaults(server_args)
 
+    # Runs before handle_deterministic_inference, which turns it on for RL targets.
+    deterministic = (
+        cfg.enable_deterministic_inference or cfg.rl_on_policy_target is not None
+    )
+    if (
+        get_platform().is_sm90
+        and deterministic
+        and envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.get()
+    ):
+        # The Hopper path picks kernels, KV splits, tree vs chain and mixed verify
+        # by batch shape, so a request's output would depend on its batch.
+        envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.set(False)
+        logger.warning(
+            "Set SGLANG_MUSE_SPARK_HOPPER_KERNELS=0 because deterministic inference "
+            "is enabled: the Muse Spark Hopper kernels are not batch-invariant."
+        )
     sm90 = get_platform().is_sm90 and envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.get()
     applied = []
     for field, value in MUSE_SPARK_ENV_DEFAULTS + (

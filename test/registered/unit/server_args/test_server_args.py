@@ -203,6 +203,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
         checkpoint="modelopt_fp4",
         arch="MuseSparkForConditionalGeneration",
         draft_arch="DFlash2DraftModel",
+        env_out=None,
         **options,
     ):
         from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -240,6 +241,8 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
             ),
         ):
             apply_muse_spark_env_defaults(args)
+            if env_out is not None:
+                env_out.update(os.environ)
         return resolving_view(args)
 
     def test_nvfp4_hardware_defaults_and_explicit_overrides(self):
@@ -362,6 +365,27 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                     cfg.input_logprob_max_chunk_tokens, 16384 if expected else 0
                 )
                 self.assertIs(cfg.speculative_dflash_tree_verify, expected)
+
+    def test_deterministic_inference_keeps_the_stock_hopper_path(self):
+        """The Hopper kernels choose kernels and KV splits by batch shape, so
+        deterministic inference (also implied by an RL on-policy target) turns
+        the whole Hopper path off, the kernels' environment switch included."""
+        switches = (
+            "speculative_dflash_mixed_verify",
+            "speculative_dflash_draft_fast_path",
+            "hopper_bf16_small_m_gemv",
+            "speculative_dflash_tree_verify",
+        )
+        for options in (
+            {"enable_deterministic_inference": True},
+            {"rl_on_policy_target": "fsdp"},
+        ):
+            env = {}
+            with self.subTest(options=options):
+                cfg = self.resolve(platform="hopper", env_out=env, **options)
+                self.assertEqual([getattr(cfg, n) for n in switches], [False] * 4)
+                self.assertEqual(cfg.input_logprob_max_chunk_tokens, 0)
+                self.assertEqual(env["SGLANG_MUSE_SPARK_HOPPER_KERNELS"], "False")
 
     def test_tree_verify_has_its_own_switch(self):
         """SGLANG_ENABLE_MUSE_SPARK_TREE_VERIFY=0 turns token-tree verify off alone;
