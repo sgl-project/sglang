@@ -1781,7 +1781,9 @@ class Scheduler(
 
     @property
     def forward_on_own_stream(self) -> bool:
-        """Whether forwards run on forward_stream rather than schedule_stream."""
+        """Whether forwards run on forward_stream (run_batch's overlap branch,
+        _pp_launch_batch), so later schedule_stream work must be ordered after
+        them. Torch streams only: MLX has no schedule_stream."""
         return self.enable_overlap or get_parallel().pp_size > 1
 
     def _gpu_work_on_forward_stream(self) -> bool:
