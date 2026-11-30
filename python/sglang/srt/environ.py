@@ -2465,6 +2465,9 @@ class Envs:
     # DSA decode / draft-extend replay metadata: at most ~8192 page-table programs in all, each
     # walking its row's live blocks, instead of one per column block of the whole table width.
     SGLANG_OPT_DSA_METADATA_BOUNDED_GRID = EnvBool(False)
+    # DSA draft decode outside a chain draft: the draft steps' attention backends hold one graph
+    # metadata object per batch size, so replay fills it once instead of copying it per step.
+    SGLANG_OPT_DSA_DRAFT_SHARED_STEP_METADATA = EnvBool(False)
     # DCP8 decode: the indexer's local top-k, candidate exchange, merge and
     # localization in one kernel (DcpFusedTopK, SM100, multicast).
     SGLANG_ENABLE_DSA_DCP_FUSED_TOPK = EnvBool(False)
