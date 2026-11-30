@@ -14,13 +14,17 @@ from __future__ import annotations
 import base64
 import json
 import math
+import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any, Iterable
+
+from sglang.multimodal_gen.runtime.utils.process import local_media_subprocess_env
+from sglang.srt.multimodal.media_io import media_url_timeout, open_remote_media
 
 MINIMAX_H3_MATERIAL_CACHE_EXTRA_KEY = "minimax_h3_material_localization"
 MINIMAX_H3_MATERIAL_PROBE_EXTRA_KEY = "minimax_h3_material_probe_facts"
@@ -33,6 +37,12 @@ MINIMAX_H3_TAR_HEADER_MAX_ENCODED_CHARS = 64 * 1024
 _BASE64_ALPHABET = frozenset(
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-"
 )
+# The alphabet, then at most two padding characters. Payloads with percent escapes
+# or whitespace, which material URIs may also carry, take the per-character path.
+_PLAIN_BASE64_PAYLOAD = re.compile(r"[A-Za-z0-9+/_-]*={0,2}")
+# pre-queue probes localize one request's materials on threads; they must
+# create and share a single material workdir
+_MATERIAL_WORKDIR_LOCK = threading.Lock()
 
 _DEFAULT_SUFFIX_BY_TYPE = {
     "image": ".png",
@@ -332,6 +342,7 @@ def _ffprobe_media(path: str) -> dict[str, Any]:
                     "-i",
                     path,
                 ],
+                env=local_media_subprocess_env(),
                 check=True,
                 capture_output=True,
                 text=True,
@@ -568,15 +579,16 @@ def _material_output_paths(
 
 
 def _material_workdir(batch: Any) -> str:
-    registry = batch.extra.setdefault(MINIMAX_H3_TEMP_DIRS_EXTRA_KEY, {})
-    material_dirs = registry.get("material")
-    if isinstance(material_dirs, list) and material_dirs:
-        return str(material_dirs[0])
-    return minimax_h3_register_temp_dir(
-        batch,
-        tempfile.mkdtemp(prefix="minimax_h3_material_"),
-        owner="material",
-    )
+    with _MATERIAL_WORKDIR_LOCK:
+        registry = batch.extra.setdefault(MINIMAX_H3_TEMP_DIRS_EXTRA_KEY, {})
+        material_dirs = registry.get("material")
+        if isinstance(material_dirs, list) and material_dirs:
+            return str(material_dirs[0])
+        return minimax_h3_register_temp_dir(
+            batch,
+            tempfile.mkdtemp(prefix="minimax_h3_material_"),
+            owner="material",
+        )
 
 
 def _decode_base64_chunk(encoded: bytes | bytearray) -> bytes:
@@ -584,6 +596,67 @@ def _decode_base64_chunk(encoded: bytes | bytearray) -> bytes:
         return base64.b64decode(encoded, altchars=b"-_", validate=True)
     except Exception as exc:
         raise ValueError("material URI has an invalid base64 payload") from exc
+
+
+def _check_base64_size(encoded_size: int, padding: int) -> None:
+    if encoded_size == 0:
+        raise ValueError("material URI base64 payload is empty")
+    if encoded_size % 4 == 1 or (padding and encoded_size % 4):
+        raise ValueError("material URI has an invalid base64 payload length")
+
+
+def _write_plain_base64(
+    uri: str, payload_start: int, output: Any
+) -> tuple[int, int, int]:
+    """Decode a ``_PLAIN_BASE64_PAYLOAD`` payload in the per-character path's windows.
+
+    One interpreter step per window instead of per character: the per-character
+    loop spent 3.5 s of the HTTP path on a 14.5 MB PNG reference (B300 host).
+    """
+    encoded_size = len(uri) - payload_start
+    padding = 2 if uri.endswith("==") else int(uri.endswith("="))
+    _check_base64_size(encoded_size, padding)
+    total = 0
+    for start in range(payload_start, len(uri), MINIMAX_H3_BASE64_DECODE_CHUNK_CHARS):
+        chunk = uri[start : start + MINIMAX_H3_BASE64_DECODE_CHUNK_CHARS].encode(
+            "ascii"
+        )
+        decoded_chunk = _decode_base64_chunk(chunk + b"=" * (-len(chunk) % 4))
+        total += len(decoded_chunk)
+        output.write(decoded_chunk)
+    return total, encoded_size, padding
+
+
+def _write_escaped_base64(
+    uri: str, payload_start: int, output: Any
+) -> tuple[int, int, int]:
+    total = 0
+    encoded_size = 0
+    padding = 0
+    saw_padding = False
+    encoded_chunk = bytearray()
+    for value in _iter_base64_payload_bytes(uri, payload_start):
+        encoded_size += 1
+        if value == ord("="):
+            saw_padding = True
+            padding += 1
+            if padding > 2:
+                raise ValueError("material URI has invalid base64 padding")
+        elif saw_padding:
+            raise ValueError("material URI has data after base64 padding")
+        encoded_chunk.append(value)
+        if len(encoded_chunk) == MINIMAX_H3_BASE64_DECODE_CHUNK_CHARS:
+            decoded_chunk = _decode_base64_chunk(encoded_chunk)
+            total += len(decoded_chunk)
+            output.write(decoded_chunk)
+            encoded_chunk.clear()
+    _check_base64_size(encoded_size, padding)
+    if encoded_chunk:
+        encoded_chunk.extend(b"=" * (-len(encoded_chunk) % 4))
+        decoded_chunk = _decode_base64_chunk(encoded_chunk)
+        total += len(decoded_chunk)
+        output.write(decoded_chunk)
+    return total, encoded_size, padding
 
 
 def _stream_base64_material(
@@ -601,37 +674,14 @@ def _stream_base64_material(
         condition_index=condition_index,
         media_type=media_type,
     )
-    total = 0
-    encoded_size = 0
-    padding = 0
-    saw_padding = False
-    encoded_chunk = bytearray()
+    write_payload = (
+        _write_plain_base64
+        if _PLAIN_BASE64_PAYLOAD.fullmatch(uri, payload_start)
+        else _write_escaped_base64
+    )
     try:
         with partial_path.open("wb") as output:
-            for value in _iter_base64_payload_bytes(uri, payload_start):
-                encoded_size += 1
-                if value == ord("="):
-                    saw_padding = True
-                    padding += 1
-                    if padding > 2:
-                        raise ValueError("material URI has invalid base64 padding")
-                elif saw_padding:
-                    raise ValueError("material URI has data after base64 padding")
-                encoded_chunk.append(value)
-                if len(encoded_chunk) == MINIMAX_H3_BASE64_DECODE_CHUNK_CHARS:
-                    decoded_chunk = _decode_base64_chunk(encoded_chunk)
-                    total += len(decoded_chunk)
-                    output.write(decoded_chunk)
-                    encoded_chunk.clear()
-            if encoded_size == 0:
-                raise ValueError("material URI base64 payload is empty")
-            if encoded_size % 4 == 1 or (padding and encoded_size % 4):
-                raise ValueError("material URI has an invalid base64 payload length")
-            if encoded_chunk:
-                encoded_chunk.extend(b"=" * (-len(encoded_chunk) % 4))
-                decoded_chunk = _decode_base64_chunk(encoded_chunk)
-                total += len(decoded_chunk)
-                output.write(decoded_chunk)
+            total, encoded_size, padding = write_payload(uri, payload_start, output)
         decoded_size = (encoded_size * 3) // 4 - padding
         if decoded_size <= 0:
             raise ValueError("material URI decoded payload is empty")
@@ -697,20 +747,6 @@ def _stream_tar_member_material(
     return str(output_path)
 
 
-def _http_media_type(response: Any) -> str | None:
-    headers = getattr(response, "headers", None)
-    if headers is None:
-        return None
-    get_content_type = getattr(headers, "get_content_type", None)
-    if callable(get_content_type):
-        value = get_content_type()
-    else:
-        value = headers.get("Content-Type") or headers.get("content-type")
-        if isinstance(value, str):
-            value = value.split(";", 1)[0].strip()
-    return str(value).lower() if value else None
-
-
 def _stream_http_material(
     batch: Any,
     uri: str,
@@ -719,33 +755,16 @@ def _stream_http_material(
     condition_index: int,
     timeout_s: float,
 ) -> str:
-    # Use the repository's legacy urllib behavior.  Model-specific material
-    # localization intentionally does not perform the shared public SSRF
-    # policy or a cumulative request deadline.
-    with urllib.request.urlopen(uri, timeout=timeout_s) as response:
-        media_type = _http_media_type(response)
-        suffix = (
-            _safe_suffix(uri)
-            or _SUFFIX_BY_MEDIA_TYPE.get(str(media_type or "").lower())
-            or _DEFAULT_SUFFIX_BY_TYPE.get(condition_type, ".bin")
+    with open_remote_media(uri, media_url_timeout(timeout_s)) as (_, chunks):
+        # The suffix follows the condition type, never the URL or Content-Type:
+        # a ".m3u8" name would steer FFmpeg's probe toward the HLS demuxer.
+        output_path, partial_path = _material_output_paths(
+            batch, condition_type=condition_type, condition_index=condition_index
         )
-        output_path = (
-            Path(_material_workdir(batch))
-            / f"condition_{int(condition_index):04d}{suffix}"
-        )
-        partial_path = output_path.with_name(output_path.name + ".partial")
         total = 0
         try:
             with partial_path.open("wb") as output:
-                while True:
-                    chunk = response.read(MINIMAX_H3_HTTP_READ_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    if not isinstance(chunk, bytes):
-                        raise TypeError(
-                            "HTTP material response.read() must return bytes, got "
-                            f"{type(chunk).__name__}"
-                        )
+                for chunk in chunks:
                     total += len(chunk)
                     output.write(chunk)
             if total == 0:

@@ -28,7 +28,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=265, stage="base-b", runner_config="2-gpu-large")
+register_cuda_ci(est_time=186, stage="extra-a", runner_config="2-gpu-large")
 
 PREFILL_GRAPH_REPLAY_PATTERN = re.compile(r"Prefill batch.*cuda graph: True")
 CACHED_PREFIX_GRAPH_REPLAY_PATTERN = re.compile(
@@ -119,7 +119,7 @@ def _hit_info(result, is_hicache):
 # ---------------------------------------------------------------------------
 
 
-def test_prefill_cache_hit(base_url, input_ids, max_new_tokens, is_hicache=False):
+def _check_prefill_cache_hit(base_url, input_ids, max_new_tokens, is_hicache=False):
     label = "device (L1) " if is_hicache else ""
     print(f"--- Prefill {label}cache hit KL test ---")
     _flush_cache(base_url)
@@ -146,7 +146,7 @@ def test_prefill_cache_hit(base_url, input_ids, max_new_tokens, is_hicache=False
     return _compute_kl(input_logprobs, output_logprobs)
 
 
-def test_decode_cache_hit(base_url, input_ids, max_new_tokens, is_hicache=False):
+def _check_decode_cache_hit(base_url, input_ids, max_new_tokens, is_hicache=False):
     label = "device (L1) " if is_hicache else ""
     print(f"--- Decode {label}cache hit KL test ---")
     suffix_token = [1]
@@ -220,9 +220,8 @@ class _DPAttentionPrefillCudaGraphKLMixin:
                 "--trust-remote-code",
                 "--tp",
                 "2",
-                "--dp",
+                "--attn-dp-size",
                 "2",
-                "--enable-dp-attention",
                 "--enable-deterministic-inference",
                 "--attention-backend",
                 cls.attention_backend,
@@ -287,7 +286,7 @@ class _DPAttentionPrefillCudaGraphKLMixin:
     def test_prefill_and_decode_cache_hit_kl_is_zero(self):
         server_info = requests.get(self.base_url + "/server_info", timeout=30).json()
         self.assertFalse(server_info["disable_radix_cache"])
-        self.assertTrue(server_info["enable_dp_attention"])
+        self.assertEqual(server_info["attn_dp_size"], 2)
         self.assertTrue(server_info["enable_deterministic_inference"])
         self.assertEqual(server_info["attention_backend"], self.attention_backend)
         self.assertEqual(
@@ -301,7 +300,7 @@ class _DPAttentionPrefillCudaGraphKLMixin:
         offsets = [
             os.path.getsize(path) for path in (self.stdout_path, self.stderr_path)
         ]
-        prefill_kl = test_prefill_cache_hit(
+        prefill_kl = _check_prefill_cache_hit(
             self.base_url, self.input_ids, self.max_new_tokens
         )
         self._wait_for_prefill_graph_replay(
@@ -309,7 +308,7 @@ class _DPAttentionPrefillCudaGraphKLMixin:
             CACHED_PREFIX_GRAPH_REPLAY_PATTERN,
             "a cached-prefix request",
         )
-        decode_kl = test_decode_cache_hit(
+        decode_kl = _check_decode_cache_hit(
             self.base_url, self.input_ids, self.max_new_tokens
         )
 

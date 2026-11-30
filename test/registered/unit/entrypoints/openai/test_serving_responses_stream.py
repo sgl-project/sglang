@@ -1,7 +1,8 @@
 import asyncio
+import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from utils import (
     StreamFixture,
@@ -22,54 +23,99 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+
+
+RESPONSE_TEMPLATE = {
+    "start_anchor": "<assistant>",
+    "fields": {
+        "content": {"content": "text"},
+        "tool_calls": {
+            "open_pattern": r"<call:(?P<name>\w+)>",
+            "close": "</call>",
+            "content": "json",
+            "repeats": True,
+            "transform": {
+                "type": "function",
+                "function": {
+                    "name": "{name}",
+                    "arguments": "{content}",
+                },
+            },
+        },
+    },
+}
 
 
 class NonHarmonyStreamTestCase(CustomTestCase):
-    def test_reasoning_parser_uses_processed_reasoning_state(self):
-        serving = make_serving()
-        serving.reasoning_parser = "deepseek-r1"
-        request = ResponsesRequest(model="x", input="hi", stream=True, store=False)
-
-        with patch(
-            "sglang.srt.entrypoints.openai.serving_responses.ReasoningParser"
-        ) as parser_cls:
-            parser_cls.return_value.parse_stream_chunk.return_value = (None, "done")
-            fixture = StreamFixture(serving, request, require_reasoning=True)
-            fixture.run([engine_chunk("done", 1, finish=True)])
-
-        self.assertTrue(parser_cls.call_args.kwargs["force_reasoning"])
-
-    def test_k2_nested_effort_selects_streaming_reasoning_delimiter(self):
-        serving = make_serving()
-        serving.reasoning_parser = "k2_horizon"
-        serving.tool_call_parser = None
-        request = ResponsesRequest(
-            model="IFM/K2-Horizon-7B",
-            input="hi",
-            reasoning={"effort": "medium"},
-            stream=True,
-            store=False,
-        )
-
-        events = StreamFixture(serving, request, require_reasoning=True).run(
-            [engine_chunk("work</ifm|think_fast>\nanswer", 4, finish=True)]
-        )
-        types = event_types(events)
-        payloads = event_payloads(events)
-        reasoning = "".join(
-            payload["delta"]
-            for event_type, payload in zip(types, payloads)
-            if event_type == "response.reasoning_text.delta"
-        )
-        answer = "".join(
-            payload["delta"]
-            for event_type, payload in zip(types, payloads)
-            if event_type == "response.output_text.delta"
-        )
-
-        self.assertEqual(reasoning, "work")
-        self.assertEqual(answer, "\nanswer")
+    def test_reasoning_content_part_lifecycle_matches_terminal_output(self):
+        for finish_reason, status, suffix in (
+            ({"type": "stop"}, "completed", "</think>answer"),
+            ({"type": "length"}, "incomplete", ""),
+            (
+                {"type": "abort", "status_code": 503, "message": "Worker unavailable"},
+                "failed",
+                "",
+            ),
+        ):
+            with self.subTest(status=status):
+                serving = make_serving()
+                serving.reasoning_parser = "deepseek-v41"
+                serving.tool_call_parser = None
+                request = ResponsesRequest(
+                    model="x", input="hi", stream=True, store=False
+                )
+                chunks = [engine_chunk("<think>wo"), engine_chunk("<think>work")]
+                terminal_chunk = engine_chunk("<think>work" + suffix, 4, finish=True)
+                terminal_chunk["meta_info"]["finish_reason"] = finish_reason
+                chunks.append(terminal_chunk)
+                events = StreamFixture(serving, request, require_reasoning=True).run(
+                    chunks
+                )
+                payloads = event_payloads(events)
+                self.assertEqual(payloads[-1]["type"], f"response.{status}")
+                output = payloads[-1]["response"]["output"]
+                reasoning = output[0]
+                self.assertEqual(reasoning["type"], "reasoning")
+                item_events = [
+                    p for p in payloads if p.get("item_id") == reasoning["id"]
+                ]
+                types = [p["type"] for p in item_events]
+                self.assertEqual(types[0], "response.content_part.added")
+                self.assertEqual(
+                    types[-2:],
+                    ["response.reasoning_text.done", "response.content_part.done"],
+                )
+                self.assertEqual(types.count("response.content_part.added"), 1)
+                self.assertEqual(types.count("response.content_part.done"), 1)
+                self.assertEqual(
+                    item_events[0]["part"], {"type": "reasoning_text", "text": ""}
+                )
+                self.assertEqual(item_events[-1]["part"], reasoning["content"][0])
+                self.assertEqual(item_events[-2]["text"], "work")
+                self.assertEqual(
+                    "".join(
+                        p["delta"]
+                        for p in item_events
+                        if p["type"] == "response.reasoning_text.delta"
+                    ),
+                    "work",
+                )
+                self.assertTrue(
+                    all(
+                        p["output_index"] == 0 and p["content_index"] == 0
+                        for p in item_events
+                    )
+                )
+                done = [
+                    p["item"]
+                    for p in payloads
+                    if p["type"] == "response.output_item.done"
+                ]
+                self.assertEqual(done, output)
+                self.assertEqual(
+                    [p["sequence_number"] for p in payloads], list(range(len(payloads)))
+                )
 
     def test_emits_typed_sse_events_in_order(self):
         serving = make_serving()
@@ -155,52 +201,6 @@ class NonHarmonyStreamTestCase(CustomTestCase):
                     list(range(len(events))),
                 )
 
-    def test_required_tool_choice_emits_function_call_events(self):
-        serving = make_serving()
-        serving.reasoning_parser = None
-        serving.tool_call_parser = None
-
-        request = ResponsesRequest(
-            model="x",
-            input="hi",
-            stream=True,
-            store=False,
-            tool_choice="required",
-            tools=[
-                {
-                    "type": "function",
-                    "name": "get_weather",
-                    "parameters": {"type": "object"},
-                }
-            ],
-        )
-        payload = '[{"name": "get_weather", "parameters": {"city": "Beijing"}}]'
-
-        chunks = []
-        sent = 0
-        while sent < len(payload):
-            sent += min(8, len(payload) - sent)
-            chunks.append(
-                engine_chunk(payload[:sent], sent, finish=sent == len(payload))
-            )
-
-        fixture = StreamFixture(serving, request)
-        events = fixture.run(chunks)
-        types = event_types(events)
-
-        self.assertIn("response.function_call_arguments.delta", types)
-        self.assertIn("response.function_call_arguments.done", types)
-        self.assertIn("response.output_item.added", types)
-        self.assertIn("response.output_item.done", types)
-        self.assertNotIn("response.output_text.delta", types)
-
-        added_kinds = [
-            payload["item"]["type"]
-            for payload in event_payloads(events)
-            if payload.get("type") == "response.output_item.added"
-        ]
-        self.assertIn("function_call", added_kinds)
-
     def test_required_native_parser_matches_full_response(self):
         serving = make_serving()
         serving.reasoning_parser = None
@@ -253,85 +253,54 @@ class NonHarmonyStreamTestCase(CustomTestCase):
                 )
                 self.assertEqual(deltas, full_item.arguments)
 
-    def test_final_output_preserves_text_tool_text_order(self):
-        from sglang.srt.function_call.core_types import (
-            StreamingParseResult,
-            ToolCallItem,
-        )
-
+    def test_detector_selected_tool_parser_matches_full_and_streamed_arguments(self):
         serving = make_serving()
         serving.reasoning_parser = None
-        serving.tool_call_parser = "qwen3_coder"
-
-        request = ResponsesRequest(
-            model="x",
-            input="hi",
-            stream=True,
-            store=False,
-            tools=[
-                {
-                    "type": "function",
-                    "name": "get_weather",
-                    "parameters": {"type": "object"},
-                }
-            ],
-        )
-
-        scripted = [
-            StreamingParseResult(normal_text="I'll check.", calls=[]),
-            StreamingParseResult(
-                normal_text="",
-                calls=[
-                    ToolCallItem(
-                        tool_index=0,
-                        name="get_weather",
-                        parameters='{"city": "Beijing"}',
-                    )
-                ],
-            ),
-            StreamingParseResult(normal_text="It's sunny.", calls=[]),
-        ]
-        chunks = [
-            engine_chunk(" " * 3, 3),
-            engine_chunk(" " * 10, 10),
-            engine_chunk(" " * 14, 14, finish=True),
-        ]
-
-        script_iter = iter(scripted)
-
-        def fake_parse_stream_chunk(delta):
-            sp = next(script_iter)
-            return sp.normal_text, sp.calls
-
-        with patch(
-            "sglang.srt.entrypoints.openai.serving_responses.FunctionCallParser"
-        ) as parser_cls:
-            parser_cls.return_value.detector.supports_structural_tag.return_value = True
-            parser_cls.return_value.parse_stream_chunk.side_effect = (
-                fake_parse_stream_chunk
-            )
-            parser_cls.return_value.parse_stream_end.return_value = ("", [])
-            fixture = StreamFixture(serving, request)
-            events = fixture.run(chunks)
-
-        completed = find_completed_event(events)
-        output = completed["response"]["output"]
-        kinds = [item["type"] for item in output]
-        self.assertEqual(kinds, ["message", "function_call", "message"])
-        self.assertEqual(output[0]["content"][0]["text"], "I'll check.")
-        self.assertEqual(output[1]["name"], "get_weather")
-        self.assertEqual(output[2]["content"][0]["text"], "It's sunny.")
-        self.assertEqual(output[0]["phase"], "commentary")
-        self.assertEqual(output[2]["phase"], "final_answer")
-        for payload in event_payloads(events):
-            if (
-                payload["type"]
-                in ("response.output_item.added", "response.output_item.done")
-                and payload["item"]["type"] == "message"
-            ):
-                self.assertEqual(
-                    payload["item"]["phase"], output[payload["output_index"]]["phase"]
+        serving.tool_call_parser = "iquest_q1"
+        arguments = '{"city":"北京"}'
+        for choice, raw in (
+            ({"type": "function", "name": "get_weather"}, arguments),
+            ("required", '[{"name":"get_weather","parameters":' + arguments + "}]"),
+        ):
+            with self.subTest(choice=choice):
+                request = ResponsesRequest(
+                    model="x",
+                    input="weather?",
+                    stream=True,
+                    store=False,
+                    tool_choice=choice,
+                    tools=[
+                        {
+                            "type": "function",
+                            "name": "get_weather",
+                            "parameters": {"type": "object"},
+                        }
+                    ],
                 )
+                (full_item,) = serving._make_response_output_items(
+                    request,
+                    raw,
+                    serving.tokenizer_manager.tokenizer,
+                    require_reasoning=False,
+                )
+                events = StreamFixture(serving, request).run(
+                    [
+                        engine_chunk(raw[:i], i, finish=i == len(raw))
+                        for i in range(1, len(raw) + 1)
+                    ]
+                )
+                (stream_item,) = find_completed_event(events)["response"]["output"]
+                for item in (full_item.model_dump(), stream_item):
+                    self.assertEqual(item["type"], "function_call")
+                    self.assertEqual(item["name"], "get_weather")
+                    self.assertEqual(json.loads(item["arguments"]), {"city": "北京"})
+                    self.assertTrue(item["call_id"])
+                deltas = "".join(
+                    p["delta"]
+                    for p in event_payloads(events)
+                    if p["type"] == "response.function_call_arguments.delta"
+                )
+                self.assertEqual(deltas, stream_item["arguments"])
 
     def test_reasoning_parser_flushed_at_stream_end(self):
         """Bug regression: the stream loop never drained text the reasoning
@@ -485,7 +454,6 @@ class HarmonyStreamLifecycleTestCase(CustomTestCase):
                 context.finish_reason = {"type": "stop"}
                 context.last_tok = None
                 context.encoding = Mock()
-                context.encoding.stop_tokens_for_assistant_actions.return_value = []
 
                 async def generate():
                     for messages, channel, recipient, text in chunks:

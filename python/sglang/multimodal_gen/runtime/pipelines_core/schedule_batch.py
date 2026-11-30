@@ -14,18 +14,18 @@ from __future__ import annotations
 import logging
 import math
 import os
-import pprint
 from collections import Counter
 from copy import deepcopy
-from dataclasses import MISSING, asdict, dataclass, field, fields
+from dataclasses import MISSING, dataclass, field, fields
 from typing import Any, Optional, Sequence, Union
 
 import PIL.Image
 import torch
 
-from sglang.multimodal_gen.configs.sample.sampling_params import (
-    DataType,
-    SamplingParams,
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.post_training.flow_rollout_controller import (
+    FlowRolloutController,
 )
 from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutTrajectoryData,
@@ -34,10 +34,7 @@ from sglang.multimodal_gen.runtime.realtime.session import (
     RealtimeSession,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    _sanitize_for_logging,
-    init_logger,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.perf_logger import RequestMetrics
 from sglang.srt.observability.trace import TraceNullContext, TraceReqContext
 
@@ -68,7 +65,7 @@ class BatchMetricsWindow:
     reject_reasons: Counter[str] = field(default_factory=Counter)
 
 
-@dataclass(init=False)
+@dataclass(init=False, repr=False)
 class Req:
     """
     Complete state passed through the pipeline execution.
@@ -82,6 +79,7 @@ class Req:
     """
 
     sampling_params: SamplingParams | None = None
+    runtime_lora_scale: float = 1.0
 
     generator: torch.Generator | list[torch.Generator] | None = None
 
@@ -95,7 +93,6 @@ class Req:
     preprocessed_image: torch.Tensor | None = None
     preprocessed_video: torch.Tensor | None = None
 
-    output_file_ext: str | None = None
     # Primary encoder embeddings
     prompt_embeds: list[torch.Tensor] | torch.Tensor = field(default_factory=list)
     negative_prompt_embeds: list[torch.Tensor] | None = None
@@ -134,17 +131,18 @@ class Req:
 
     # Latent tensors
     latents: torch.Tensor | None = None
+    source_latents: list[torch.Tensor] | None = None
     y: torch.Tensor | None = None
     # Flux-2
     latent_ids: torch.Tensor | None = None
 
     # Audio Latents
     audio_latents: torch.Tensor | None = None
-    audio_noise: torch.Tensor | None = None
     raw_audio_latent_shape: tuple[int, ...] | None = None
     did_sp_shard_audio_latents: bool = False
     sp_audio_start_frame: int = 0
     sp_audio_orig_num_frames: int = 0
+    sp_audio_has_padding: bool = False
 
     # Audio Parameters
     generate_audio: bool = True
@@ -155,16 +153,13 @@ class Req:
     raw_latent_shape: torch.Tensor | None = None
     did_sp_shard_latents: bool = False
     sp_video_start_frame: int = 0
-    noise_pred: torch.Tensor | None = None
+    sp_video_has_padding: bool = False
+    noise_pred: torch.Tensor | list | tuple | None = None
     # vae-encoded condition image
     image_latent: torch.Tensor | list[torch.Tensor] | None = None
     condition_image_latent_ids: torch.Tensor | list[torch.Tensor] | None = None
     vae_image_sizes: list[tuple[int, int]] | None = None
     c2ws_plucker_emb: torch.Tensor | None = None
-
-    # Latent dimensions
-    height_latents: list[int] | int | None = None
-    width_latents: list[int] | int | None = None
 
     # Timesteps
     timesteps: torch.Tensor | None = None
@@ -194,6 +189,8 @@ class Req:
     trajectory_timesteps: torch.Tensor | None = None
     trajectory_latents: torch.Tensor | None = None
     rollout_trajectory_data: RolloutTrajectoryData | None = None
+    # Rollout controllers of this request, keyed by latent stream.
+    rollout_controllers: dict[str, FlowRolloutController] = field(default_factory=dict)
     trajectory_audio_latents: torch.Tensor | None = None
 
     # Extra parameters that might be needed by specific pipeline implementations (e.g., LTX2.3 DenoisingAVStage)
@@ -202,6 +199,12 @@ class Req:
     condition_inputs: dict[str, Any] = field(default_factory=dict)
 
     is_warmup: bool = False
+    report_progress: bool = False
+    # the client can cancel it by request id, see managers/request_cancel.py
+    cancellable: bool = False
+
+    # request ids merged into this dynamic batch
+    merged_request_ids: list[str] | None = None
 
     # STA parameters
     STA_param: list | None = None
@@ -306,6 +309,12 @@ class Req:
 
         object.__setattr__(self, name, value)
 
+    def allows_dynamic_batching(self, mode: str) -> bool:
+        if self.sampling_params is None:
+            return False
+        preference = self.sampling_params.allow_dynamic_batching
+        return mode == "dynamic" if preference is None else preference
+
     @property
     def batch_size(self):
         # Determine batch size
@@ -339,47 +348,24 @@ class Req:
             return None
         return f"{int(width)}x{int(height)}"
 
+    def client_request_ids(self) -> list[str]:
+        if self.merged_request_ids:
+            return self.merged_request_ids
+        return [self.request_id] if self.request_id else []
+
     def set_as_warmup(self, warmup_steps: int = 1):
         self.is_warmup = True
         self.save_output = False
         self.suppress_logs = True
         self.metrics.suppress_stage_breakdown = True
         self.extra["cache_dit_num_inference_steps"] = self.num_inference_steps
-        self.extra["warmup_target_num_inference_steps"] = self.num_inference_steps
-        self.num_inference_steps = warmup_steps
+        floor = getattr(type(self.sampling_params), "min_num_inference_steps", 1)
+        self.num_inference_steps = max(warmup_steps, floor)
 
     def copy_as_warmup(self, warmup_steps: int = 1) -> Req:
         req = deepcopy(self)
         req.set_as_warmup(warmup_steps)
         return req
-
-    def record_stage_iterations(
-        self,
-        measured_iterations: int,
-        target_iterations: int | None = None,
-    ) -> None:
-        """Record a stage loop against its full default-request work.
-
-        Most stages declare the count as a formula of the step count
-        (``PipelineStage.default_workload_iterations``) and never call this.
-        It is for loops whose length is only known inside them (chunked or
-        block-wise schedules); ``target_iterations`` defaults to scaling the
-        measured count from the probe's steps to the default workload's.
-        """
-        if not self.is_warmup or self.metrics is None:
-            return
-        measured = max(1, int(measured_iterations))
-        if target_iterations is None:
-            measured_request_steps = max(1, int(self.num_inference_steps))
-            target_request_steps = int(
-                self.extra.get(
-                    "warmup_target_num_inference_steps", measured_request_steps
-                )
-            )
-            target_iterations = (
-                measured * max(1, target_request_steps) + measured_request_steps - 1
-            ) // measured_request_steps
-        self.metrics.record_stage_iterations(measured, target_iterations)
 
     def validate(self):
         """Initialize dependent fields after dataclass initialization."""
@@ -390,13 +376,7 @@ class Req:
             self.metrics = RequestMetrics(request_id=self.request_id)
             return
 
-        # Prefer true_cfg_scale when it is explicitly provided.
-        cfg_scale = (
-            self.true_cfg_scale
-            if self.true_cfg_scale is not None
-            else self.guidance_scale
-        )
-        if cfg_scale > 1.0 and self.negative_prompt is not None:
+        if self.sampling_params.should_use_classifier_free_guidance():
             self.do_classifier_free_guidance = True
         if self.negative_prompt_embeds is None:
             self.negative_prompt_embeds = []
@@ -405,8 +385,8 @@ class Req:
 
         self.metrics = RequestMetrics(request_id=self.request_id)
 
-    def __str__(self):
-        return pprint.pformat(asdict(self), indent=2, width=120)
+    def __repr__(self):
+        return f"Req(is_warmup={self.is_warmup})"
 
     def log(self, server_args: ServerArgs):
         if self.is_warmup or self.suppress_logs:
@@ -415,10 +395,7 @@ class Req:
             if not logger.isEnabledFor(logging.DEBUG):
                 return
             logger.debug(
-                "VLA request: prompt=%s seed=%s steps=%s outputs=%s action=%sx%s "
-                "save_output=%s",
-                _sanitize_for_logging(self.prompt, key_hint="prompt"),
-                self.seed,
+                "VLA request: steps=%s outputs=%s action=%sx%s save_output=%s",
                 self.num_inference_steps,
                 self.num_outputs_per_prompt,
                 getattr(self, "action_horizon", None),
@@ -437,15 +414,6 @@ class Req:
         else:
             target_width = -1
 
-        if logger.isEnabledFor(logging.DEBUG):
-            display_prompt = self.prompt
-            display_neg_prompt = self.negative_prompt
-        else:
-            display_prompt = _sanitize_for_logging(self.prompt, key_hint="prompt")
-            display_neg_prompt = _sanitize_for_logging(
-                self.negative_prompt, key_hint="negative_prompt"
-            )
-
         effective_flow_shift = (
             self.flow_shift
             if self.flow_shift is not None
@@ -457,18 +425,13 @@ class Req:
                       height: {target_height}
                   num_frames: {self.num_frames}
                          fps: {self.fps}
-                      prompt: {display_prompt}
-                  neg_prompt: {display_neg_prompt}
-                        seed: {self.seed}
                  infer_steps: {self.num_inference_steps}
       num_outputs_per_prompt: {self.num_outputs_per_prompt}
               guidance_scale: {self.guidance_scale}
      embedded_guidance_scale: {server_args.pipeline_config.embedded_cfg_scale}
                     n_tokens: {self.n_tokens}
                   flow_shift: {effective_flow_shift}
-                  image_path: {self.image_path}
                  save_output: {self.save_output}
-            output_file_path: {self.output_file_path()}
         """  # type: ignore[attr-defined]
         logger.info(debug_str)
 
@@ -486,6 +449,12 @@ class OutputBatch:
     raw_frame_metadata: dict[str, Any] | None = None
     audio: torch.Tensor | None = None
     audio_sample_rate: int | None = None
+    # The effective fps the worker actually produced ``output`` at (e.g. a model whose input
+    # stage resamples / resolves the request's nominal fps to a source-derived one, such as
+    # Kandinsky6 SR). ``None`` means the worker did not resolve its own fps; callers that save
+    # ``output`` client-side (return_file_paths_only=False) then fall back to the originating
+    # request's own fps field, as before this field existed.
+    fps: int | None = None
     action_pred: torch.Tensor | None = None
     action_mode: str | None = None
     action_domain_id: int | None = None
@@ -495,14 +464,24 @@ class OutputBatch:
     rollout_trajectory_data: RolloutTrajectoryData | None = None
     trajectory_decoded: list[torch.Tensor] | None = None
     error: str | None = None
+    # the client cancelled the request; error tells which one
+    cancelled: bool = False
+    # the workers cannot serve another request after this error: the HTTP
+    # server turns unhealthy with it until the server is restarted
+    fatal_error: str | None = None
     output_file_paths: list[str] | None = None
+    # encoded image per output when the request sets return_image_bytes
+    output_image_bytes: list[bytes | None] | None = None
+    # Decoded LiDAR of a joint camera/LiDAR request: file paths and metadata,
+    # plus range_m/intensity/validity arrays when the client asked for frames.
+    lidar: dict[str, Any] | None = None
 
     # logged metrics info, directly from Req.timings
     metrics: Optional[RequestMetrics] = None
     metrics_list: Optional[list[Optional[RequestMetrics]]] = None
 
     # For ComfyUI integration: noise prediction from denoising stage
-    noise_pred: torch.Tensor | None = None
+    noise_pred: torch.Tensor | list | tuple | None = None
     peak_memory_mb: float = 0.0
     usage: dict[str, Any] | None = None
 
@@ -514,5 +493,7 @@ class OutputBatch:
         self.rollout_trajectory_data = None
         self.trajectory_decoded = None
         self.output_file_paths = None
+        self.output_image_bytes = None
+        self.lidar = None
         self.raw_frame_batches = None
         self.noise_pred = None

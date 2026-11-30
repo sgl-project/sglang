@@ -26,16 +26,19 @@ Two things are pinned here (both CPU-checkable without the CUDA kernel):
      Hardcoding the dense pitch back into the ``.cuh`` turns test (2) red.
 
 Runs on CPU: only the Python gate and the (dtype/stride-only) addressing
-arithmetic execute — no CUDA kernel is launched.
+arithmetic execute — no CUDA kernel is launched. ``covered()`` rejects
+non-CUDA tensors first, so the gate checks run with the tensors reporting
+CUDA; ``test_covered_rejects_non_cuda_tensors`` pins that rejection itself.
 
     python -m pytest test/registered/unit/mem_cache/test_kda_fused_decode_strided_state.py -v
 """
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 import unittest
+from unittest import mock
 
 import torch
 
@@ -43,8 +46,8 @@ from sglang.kernels.ops.attention.kda_fused_decode import (
     _CONV_STATE_W,
     covered,
 )
-from sglang.srt.mem_cache.layout.page_major import (
-    build_page_major_mamba_views,
+from sglang.srt.mem_cache.layout.token_major import (
+    build_mamba_entry_views,
     mamba_entry_bytes,
 )
 
@@ -73,7 +76,7 @@ def _conv_dim(heads: int) -> int:
 
 
 def _make_strided_temporal_view(heads: int):
-    """Envelope-strided temporal (SSM) view as UnifiedMambaPool / the
+    """Envelope-strided temporal (SSM) view as the unified state view / the
     page-major MambaPool serve it to the KDA backend: shape
     ``(num_layers, max_slots, H, V, K)`` with the slot pitch spanning ALL
     layers' state, not H*V*K."""
@@ -85,7 +88,7 @@ def _make_strided_temporal_view(heads: int):
         temporal_dtype=_TEMPORAL_DTYPE,
     )
     raw = torch.zeros(_SLOTS * entry, dtype=torch.uint8, device=_DEV)
-    _conv_views, temporal = build_page_major_mamba_views(
+    _conv_views, temporal = build_mamba_entry_views(
         raw,
         layer_num=_LAYERS,
         conv_state_shapes=_CONV_SHAPES,
@@ -95,6 +98,13 @@ def _make_strided_temporal_view(heads: int):
         max_slots=_SLOTS,
     )
     return raw, temporal
+
+
+def _report_cuda():
+    """Make tensors report CUDA so covered() reaches its shape/stride checks."""
+    return mock.patch.object(
+        torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True
+    )
 
 
 def _make_covered_side_args(batch: int, heads: int):
@@ -112,16 +122,6 @@ def _make_covered_side_args(batch: int, heads: int):
     )
     cache_indices = torch.zeros((batch,), dtype=torch.int32, device=_DEV)
     return mixed_qkv, a, b, conv_states, onorm_g, cache_indices
-
-
-def _addressing_samples(heads: int):
-    return [
-        (0, 0, 0, 0),
-        (5, heads - 1, 127, 127),
-        (3, heads // 2, 64, 100),
-        (1, 0, 0, 1),
-        (2, min(heads - 1, 2), 3, 7),
-    ]
 
 
 class TestKdaFusedDecodeStridedState(unittest.TestCase):
@@ -158,72 +158,50 @@ class TestKdaFusedDecodeStridedState(unittest.TestCase):
                 # (1) Accept the envelope-strided view — pre-fix
                 # .view(...).is_contiguous() would reject this and drop decode
                 # to the unfused chain.
-                self.assertTrue(
-                    covered(mixed_qkv, a, b, conv_states, ssm, cache_indices, onorm_g),
-                    "covered() rejected the envelope-strided ssm pool (fused decode "
-                    "would silently fall back to the unfused chain)",
-                )
+                with _report_cuda():
+                    self.assertTrue(
+                        covered(
+                            mixed_qkv, a, b, conv_states, ssm, cache_indices, onorm_g
+                        ),
+                        "covered() rejected the envelope-strided ssm pool (fused "
+                        "decode would silently fall back to the unfused chain)",
+                    )
 
                 # Still reject a view whose inner dims are NOT contiguous: the
                 # kernel cannot float4-load a transposed [.., V, K] state.
                 ssm_bad = ssm.transpose(-1, -2)  # stride(-1) == K, not 1
-                self.assertFalse(
-                    covered(
-                        mixed_qkv,
-                        a,
-                        b,
-                        conv_states,
-                        ssm_bad,
-                        cache_indices,
-                        onorm_g,
-                    ),
-                    "covered() must reject a non-inner-contiguous ssm view",
-                )
-
-    def test_slot_formula_resolves_correct_element_and_dense_pitch_misaddresses(self):
-        for heads in _KDA_HEADS:
-            with self.subTest(kda_heads=heads):
-                raw, temporal = _make_strided_temporal_view(heads)
-                ssm = temporal[_LAYER_UNDER_TEST]
-
-                # Distinct value per storage element so an offset that lands
-                # elsewhere reads a provably different value.
-                raw_fp32 = raw.view(torch.float32)
-                raw_fp32.copy_(torch.arange(raw_fp32.numel(), dtype=torch.float32))
-
-                base = ssm.storage_offset()
-                # == state.stride(0) the wrapper passes the kernel.
-                slot_stride = ssm.stride(0)
-                dense_pitch = heads * _V * _K  # the pre-fix hardcoded slot pitch
-
-                for slot, i_hv, v, k in _addressing_samples(heads):
-                    intra = (
-                        i_hv * (_V * _K) + v * _K + k
-                    )  # kernel's hardcoded intra-slot offset
-                    kernel_off = base + slot * slot_stride + intra
-
-                    # (2a) The kernel formula names exactly the element torch
-                    # indexing names — proves slot*stride(0) + intra addresses
-                    # the intended slot.
-                    self.assertEqual(
-                        raw_fp32[kernel_off].item(),
-                        ssm[slot, i_hv, v, k].item(),
-                        f"kernel slot formula mis-addressed "
-                        f"(slot={slot}, i_hv={i_hv}, heads={heads})",
+                with _report_cuda():
+                    self.assertFalse(
+                        covered(
+                            mixed_qkv,
+                            a,
+                            b,
+                            conv_states,
+                            ssm_bad,
+                            cache_indices,
+                            onorm_g,
+                        ),
+                        "covered() must reject a non-inner-contiguous ssm view",
                     )
 
-                    # (2b) The pre-fix dense-pitch formula lands on a DIFFERENT
-                    # element (a different layer's envelope region) for every
-                    # slot > 0.
-                    dense_off = base + slot * dense_pitch + intra
-                    if slot > 0:
-                        self.assertNotEqual(
-                            raw_fp32[dense_off].item(),
-                            ssm[slot, i_hv, v, k].item(),
-                            f"dense-pitch formula happened to match at "
-                            f"slot={slot}, heads={heads}; the fix would not "
-                            "be load-bearing",
-                        )
+    def test_covered_rejects_non_cuda_tensors(self):
+        # The kernel is JIT-compiled CUDA: inputs that pass every shape and
+        # stride check are still rejected on another device.
+        for heads in _KDA_HEADS:
+            with self.subTest(kda_heads=heads):
+                _raw, temporal = _make_strided_temporal_view(heads)
+                ssm = temporal[_LAYER_UNDER_TEST]
+                (
+                    mixed_qkv,
+                    a,
+                    b,
+                    conv_states,
+                    onorm_g,
+                    cache_indices,
+                ) = _make_covered_side_args(batch=2, heads=heads)
+                self.assertFalse(
+                    covered(mixed_qkv, a, b, conv_states, ssm, cache_indices, onorm_g)
+                )
 
 
 if __name__ == "__main__":

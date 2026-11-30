@@ -26,8 +26,15 @@ from torch.distributed.fsdp import (
 from torch.nn.modules.module import _IncompatibleKeys
 
 from sglang.multimodal_gen.configs.models.fsdp import is_module_list_entry_in
+from sglang.multimodal_gen.runtime.distributed.pipeline_parallel import (
+    owned_by_other_stage,
+    prune_pipeline_stage,
+)
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
+    MergedColumnParallelLinear,
+    MergedReplicatedLinear,
+    QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
     UnquantizedLinearMethod,
@@ -110,6 +117,16 @@ def _can_assign_tensor_without_copy(
     """Return whether a TP=1 linear loader would only copy this tensor."""
     weight_loader = actual_param.__dict__.get("weight_loader")
     if not isinstance(weight_loader, MethodType):
+        return False
+    # subclasses may transform weights even when shapes and dtypes match
+    if weight_loader.__func__ not in (
+        ReplicatedLinear.weight_loader,
+        MergedReplicatedLinear.weight_loader,
+        ColumnParallelLinear.weight_loader,
+        MergedColumnParallelLinear.weight_loader,
+        QKVParallelLinear.weight_loader,
+        RowParallelLinear.weight_loader,
+    ):
         return False
 
     owner = weight_loader.__self__
@@ -313,6 +330,8 @@ def maybe_load_fsdp_model(
     model = initialize_model(
         model_cls, init_params, default_torch_dtype, torch.device("meta")
     )
+    if getattr(model, "_pp_layers", None) is not None:
+        prune_pipeline_stage(model)
 
     # Check if we should use FSDP
     use_fsdp = fsdp_inference
@@ -361,11 +380,6 @@ def maybe_load_fsdp_model(
             for n, p in model.named_parameters()
             if getattr(p, "weight_loader", None)
         }
-        world_size = hsdp_replicate_dim * hsdp_shard_dim
-        if not fsdp_inference:
-            hsdp_replicate_dim = world_size
-            hsdp_shard_dim = 1
-
         device_mesh = init_device_mesh(
             current_platform.device_type,
             # (Replicate(), Shard(dim=0))
@@ -482,7 +496,10 @@ def maybe_load_fsdp_model(
         # move to device to perform postprocessing
         _move_to_device_preserving_meta(model, weight_postprocess_device)
 
-    process_model_weights_after_loading(model)
+    process_model_weights_after_loading(
+        model,
+        None if use_fsdp else weight_load_plan.layerwise_postprocess_device,
+    )
     model.post_load_weights()
 
     finalize_loaded_model(model)
@@ -661,6 +678,8 @@ def load_model_from_full_model_state_dict(
         meta_sharded_param = meta_sd.get(target_param_name)
 
         if meta_sharded_param is None:
+            if owned_by_other_stage(model, target_param_name):
+                continue
             # For FSDP models, ensure all ranks process parameters consistently
             if strict or is_fsdp_model:
                 raise ValueError(
