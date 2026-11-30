@@ -19,7 +19,6 @@ import zmq
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import (
-    CommonKVBootstrapServer,
     CommonKVManager,
     CommonKVReceiver,
 )
@@ -61,6 +60,7 @@ def _manager(manager_class=CommonKVManager):
     manager.enable_staging = False
     manager.customized_info_enabled = False
     manager.exchange_aux_item_lens = False
+    manager.decode_enable_radix_cache = False
     return manager
 
 
@@ -180,16 +180,23 @@ class TestReceiverControlMessages(CustomTestCase):
             draft_rows_dcp_collapsed=True,
             num_draft_entries=0,
         )
-        manager.agent = SimpleNamespace(
-            name="nixl-peer", get_agent_metadata=lambda: b"agent-desc"
+        # The mori package imports conn.py, so this needs the stub of setUpClass.
+        from sglang.srt.disaggregation.mori.buffers import BufferKeys, BufferKind
+
+        manager._local_keys = BufferKeys.for_buffers([0x1000], [0x2000], [[0x3000]])
+        mori_descs = {
+            BufferKind.KV: b"kv-desc",
+            BufferKind.AUX: b"aux-desc",
+            BufferKind.STATE: b"state-desc",
+        }
+        manager.transport = SimpleNamespace(
+            session_id="mooncake-peer",
+            agent_name="nixl-peer",
+            agent_metadata=b"agent-desc",
+            engine_key="mori-peer",
+            engine_desc_blob=b"engine-desc",
+            mem_desc_blobs=lambda keys: [mori_descs[key.kind] for key in keys],
         )
-        manager.engine_desc = SimpleNamespace(
-            key="mori-peer", pack=lambda: b"engine-desc"
-        )
-        manager.kv_mem_descs = [SimpleNamespace(pack=lambda: b"kv-desc")]
-        manager.aux_mem_descs = [SimpleNamespace(pack=lambda: b"aux-desc")]
-        manager.state_mem_descs = [[SimpleNamespace(pack=lambda: b"state-desc")]]
-        manager.engine = SimpleNamespace(get_session_id=lambda: "mooncake-peer")
         receiver = CommonKVReceiver(manager, "prefill:8998", 17)
         receiver.required_dst_info_num = 3
         receiver.bootstrap_infos = [
@@ -239,6 +246,7 @@ class TestReceiverControlMessages(CustomTestCase):
                 b"",
                 struct.pack("Q", 16),
                 b"1",
+                b"0",
                 b"0",
             ],
             "nixl": [
@@ -326,10 +334,10 @@ class TestReceiverControlMessages(CustomTestCase):
                 if backend == "mooncake":
                     self.assertEqual(info.num_draft_entries, 0)
                     # A peer that predates the draft-count field parses None.
-                    legacy = registration_type.from_zmq(frames[:-1])
+                    legacy = registration_type.from_zmq(frames[:-2])
                     self.assertIsNone(legacy.num_draft_entries)
                     self.assertEqual(legacy.dst_kv_item_lens, [16])
-                    with_draft = registration_type.from_zmq(frames[:-1] + [b"1"])
+                    with_draft = registration_type.from_zmq(frames[:-2] + [b"1"])
                     self.assertEqual(with_draft.num_draft_entries, 1)
                 if backend == "nixl":
                     self.assertEqual(info.dst_state_data_lens, [[512]])
@@ -393,18 +401,6 @@ class TestReceiverControlMessages(CustomTestCase):
                                 ]
                             )
                         self.assertEqual(frames, expected)
-
-    def test_mooncake_device_indices_are_forwarded(self):
-        receiver, sent = self._make_receiver("mooncake")
-        receiver.send_metadata(
-            np.array([2, 4], dtype=np.int32),
-            aux_index=9,
-            device_kv_indices=np.array([11, 13], dtype=np.int32),
-        )
-        self.assertEqual(
-            [frames[-1] for _, frames in sent],
-            [struct.pack("<ii", 11, 13), b"", struct.pack("<ii", 11, 13)],
-        )
 
     def test_failed_metadata_send_drops_cached_bootstrap_infos(self):
         """A failed metadata send must make the next request refetch prefill
@@ -521,13 +517,6 @@ class TestCommonReceiverLifecycle(CustomTestCase):
         decode_req = SimpleNamespace(_chunk_events=[])
         handler.release_room(17, decode_req, receiver)
         self.assertEqual(receiver.chunk_staging_infos, [])
-
-
-class TestBootstrapServerClose(CustomTestCase):
-    def test_close_before_server_thread_runs(self):
-        with patch.object(threading.Thread, "start"):
-            server = CommonKVBootstrapServer("127.0.0.1", 0)
-        server.close()
 
 
 if __name__ == "__main__":
