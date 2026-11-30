@@ -3,23 +3,32 @@
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=14, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=25, suite="stage-b-test-1-gpu-small-amd")
+register_amd_ci(est_time=25, suite="base-b-test-1-gpu-small-amd")
 
 # Adapted from https://github.com/vllm-project/vllm/blob/main/tests/kernels/mamba/test_causal_conv1d.py
 
 
 from typing import Optional
+from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.nn.functional as F
 from einops import rearrange
 
+from sglang.kernels.fused_op import BaseFusedOp
+from sglang.kernels.ops.mamba import causal_conv1d_triton
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
+    _CAUSAL_CONV1D_OP,
     PAD_SLOT_ID,
+    CausalConv1dOp,
+    _causal_conv1d_fn_triton,
+    _causal_conv1d_fwd_kernel,
+    _flydsl_causal_conv1d,
     causal_conv1d_fn,
     causal_conv1d_update,
 )
+from sglang.kernels.spec import KernelBackend, PlatformInfo
 from sglang.srt.utils import get_device
 from sglang.test.test_utils import empty_gpu_cache
 
@@ -491,6 +500,51 @@ def test_causal_conv1d_varlen_mixed_input_and_state_dtype():
     torch.testing.assert_close(conv_states, conv_states_ref, rtol=1e-2, atol=5e-2)
 
 
+def test_causal_conv1d_varlen_compiles_once_across_state_row_counts():
+    """A conv-state tensor staged per batch has a different row count on every
+    call; prefill must reuse one compiled kernel rather than compile per count."""
+    device = get_device()
+    torch.manual_seed(0)
+    dim, width, seqlen = 64, 4, 2
+    # Token-major activations seen transposed, as the GDN prefill passes them.
+    x = torch.randn(seqlen, dim, device=device, dtype=torch.bfloat16).T
+    weight = torch.randn(dim, width, device=device, dtype=torch.bfloat16)
+    query_start_loc = torch.tensor([0, seqlen], dtype=torch.int32, device=device)
+    has_initial_state = torch.ones(1, dtype=torch.bool, device=device)
+
+    def run(num_rows):
+        conv_states = torch.randn(
+            num_rows, width - 1, dim, device=device, dtype=torch.bfloat16
+        ).transpose(1, 2)
+        causal_conv1d_fn(
+            x,
+            weight,
+            bias=None,
+            conv_states=conv_states,
+            query_start_loc=query_start_loc,
+            seq_lens_cpu=[seqlen],
+            cache_indices=torch.tensor(
+                [num_rows - 1], dtype=torch.int32, device=device
+            ),
+            has_initial_state=has_initial_state,
+            activation="silu",
+        )
+
+    def num_compiled():
+        # Each per-device entry of Triton's JIT cache starts with its kernel cache.
+        return sum(
+            len(caches[0])
+            for caches in _causal_conv1d_fwd_kernel.device_caches.values()
+        )
+
+    run(1)
+    compiled = num_compiled()
+    # 1 and 16 cross Triton's default ==1 and divisible-by-16 int specializations.
+    for num_rows in range(2, 18):
+        run(num_rows)
+    assert num_compiled() == compiled
+
+
 @pytest.mark.parametrize("itype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize(
     "seqlen, case",
@@ -594,6 +648,106 @@ def test_causal_conv1d_update_dedup_window_matches_per_token(
     assert torch.equal(state_tile, state_ref)
     rtol, atol = (3e-4, 1e-3) if itype == torch.float32 else (1e-2, 5e-2)
     torch.testing.assert_close(out_tile[real], out_ref[real], rtol=rtol, atol=atol)
+
+
+def test_causal_conv1d_oot_dispatch(monkeypatch):
+    from sglang.kernels import fused_op
+
+    expected = torch.empty(0)
+
+    def forward(_self, *args, **kwargs):
+        return expected
+
+    monkeypatch.setattr(fused_op, "_oot_dispatch_key", lambda: "test")
+    monkeypatch.setitem(BaseFusedOp._oot_forward_registry, "test", {})
+    BaseFusedOp.register_oot_forward(CausalConv1dOp, forward, "test")
+    monkeypatch.setattr(_CAUSAL_CONV1D_OP, "_forward_method", None)
+
+    actual = causal_conv1d_fn(expected, expected, None, expected, expected, [])
+    assert actual is expected
+
+
+def test_causal_conv1d_flydsl_dispatch(monkeypatch):
+    """FlyDSL serves only the calls it covers and wins: a forced backend, a block
+    table, a declined batch and a short prefill reach Triton, and without FlyDSL
+    Triton is picked once."""
+    from sglang.kernels import fused_op
+
+    flydsl_out, triton_out = torch.empty(1), torch.empty(2)
+    flydsl = Mock(return_value=flydsl_out)
+    monkeypatch.setattr(fused_op, "_oot_dispatch_key", lambda: None)
+    monkeypatch.setattr(fused_op, "_platform", lambda: PlatformInfo(device_type="hip"))
+    monkeypatch.setattr(fused_op, "_forced_backend", None)
+    monkeypatch.setattr(causal_conv1d_triton, "_flydsl_causal_conv1d", lambda: flydsl)
+    monkeypatch.setattr(
+        causal_conv1d_triton, "_causal_conv1d_fn_triton", Mock(return_value=triton_out)
+    )
+    monkeypatch.setattr(_CAUSAL_CONV1D_OP, "_forward_method", None)
+    state = torch.zeros(1, 4, 3)
+    # 1024 tokens x 4096 channels, [tokens, dim].T as GDN passes it.
+    x = torch.empty(1024, 4096, dtype=torch.bfloat16).T
+
+    def conv(x=x, **kwargs):
+        return causal_conv1d_fn(x, state, None, state, state, [1], **kwargs)
+
+    assert conv() is flydsl_out
+    assert conv(block_table=torch.zeros(1, 2, dtype=torch.int32)) is triton_out
+    monkeypatch.setattr(fused_op, "_forced_backend", KernelBackend.TRITON)
+    assert conv() is triton_out
+    monkeypatch.setattr(fused_op, "_forced_backend", None)
+
+    # The short-prefill cutoff depends on the layout: a contiguous [dim, tokens]
+    # input switches to FlyDSL 8x earlier than a channel-contiguous one.
+    assert conv(x[:, :-1]) is triton_out
+    assert conv(torch.empty(512, 1024, dtype=torch.bfloat16)) is flydsl_out
+    assert conv(torch.empty(1024, 512, dtype=torch.bfloat16).T) is triton_out
+
+    flydsl.side_effect = ValueError("unsupported shape")
+    assert conv() is triton_out
+
+    monkeypatch.setattr(causal_conv1d_triton, "_flydsl_causal_conv1d", lambda: None)
+    monkeypatch.setattr(_CAUSAL_CONV1D_OP, "_forward_method", None)
+    assert conv() is triton_out
+    assert _CAUSAL_CONV1D_OP._forward_method == _CAUSAL_CONV1D_OP.forward_triton
+
+
+@pytest.mark.parametrize("seq_lens", [[1024], [5, 300, 1, 64, 2048]])
+def test_causal_conv1d_flydsl_matches_triton(seq_lens, monkeypatch):
+    """FlyDSL keeps the Triton contract on the GDN prefill layout:
+    a channel-strided input, a scattered state pool and mixed initial states."""
+    if _flydsl_causal_conv1d() is None:
+        pytest.skip("needs AITER FlyDSL on gfx950 with SGLANG_USE_AITER")
+    torch.manual_seed(0)
+    device, dtype, dim, width = get_device(), torch.bfloat16, 10240, 4
+    batch = len(seq_lens)
+    # [tokens, dim] transposed, as GDN passes mixed_qkv.
+    x = torch.randn(sum(seq_lens), dim, device=device, dtype=dtype).T
+    weight = torch.randn(dim, width, device=device, dtype=dtype)
+    bias = torch.randn(dim, device=device, dtype=dtype)
+    states = torch.randn(2 * batch, dim, width - 1, device=device, dtype=dtype)
+    starts = torch.tensor(
+        [0, *torch.tensor(seq_lens).cumsum(0).tolist()],
+        dtype=torch.int32,
+        device=device,
+    )
+    args = dict(
+        cache_indices=torch.arange(batch, dtype=torch.int32, device=device) * 2,
+        has_initial_state=torch.arange(batch, device=device) % 2 == 0,
+        activation="silu",
+    )
+    expected_states = states.clone()
+    expected = _causal_conv1d_fn_triton(
+        x, weight, bias, expected_states, starts, seq_lens, **args
+    )
+    # Fail rather than pass on a silent fallback to Triton.
+    monkeypatch.setattr(
+        _CAUSAL_CONV1D_OP, "forward_triton", Mock(side_effect=AssertionError)
+    )
+    actual = _CAUSAL_CONV1D_OP.forward_flydsl(
+        x, weight, bias, states, starts, seq_lens, **args
+    )
+    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=5e-2)
+    assert torch.equal(states, expected_states)
 
 
 if __name__ == "__main__":
