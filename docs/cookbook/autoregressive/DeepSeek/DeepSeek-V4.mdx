@@ -535,8 +535,8 @@ All fused and split kernel variants are JIT-compiled at startup, sharded across 
 
 With a cold DeepGEMM JIT cache, the first launch can fail with a CUDA launch error: rank 0
 pre-compiles DeepGEMM kernels inside the first forward for longer than the 30 s MegaMoE
-barrier timeout. Launch again (the cache is then warm), or set
-`SGLANG_JIT_DEEPGEMM_FAST_WARMUP=1`.
+barrier timeout. Set `SGLANG_JIT_DEEPGEMM_FAST_WARMUP=1`; on 8x H200 launching again
+with the then-warm cache also works.
 
 **GB300 PD-Disagg cross-pod MNNVL**
 
