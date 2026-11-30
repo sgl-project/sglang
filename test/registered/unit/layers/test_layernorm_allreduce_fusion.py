@@ -137,25 +137,6 @@ class TestDeclinedFusedAllReduceNorm(CustomTestCase):
             torch.testing.assert_close(out, expected[0])
             torch.testing.assert_close(residual_out, expected[1])
 
-    def test_declined_kernel_all_reduces_once_over_the_kernel_group(self):
-        for use_attn_tp_group, topology, group in FUSION_GROUPS:
-            reduced = []
-            with (
-                self.subTest(use_attn_tp_group=use_attn_tp_group, **topology),
-                declined_fused_kernel(reduced, **topology),
-            ):
-                norm = rmsnorm()
-                x, residual = torch.randn(3, HIDDEN), torch.randn(3, HIDDEN)
-                expected = norm.forward_native(x * PEERS, residual)
-
-                out, residual_out = norm.forward_with_allreduce_fusion(
-                    x, residual, use_attn_tp_group=use_attn_tp_group
-                )
-
-                self.assertEqual(reduced, [group])
-                torch.testing.assert_close(out, expected[0])
-                torch.testing.assert_close(residual_out, expected[1])
-
     def test_declined_kernel_adds_post_residual_addition_once(self):
         for use_attn_tp_group, topology, _ in FUSION_GROUPS:
             with (

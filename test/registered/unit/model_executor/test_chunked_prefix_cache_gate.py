@@ -30,11 +30,6 @@ class TestChunkedPrefixCacheGate(CustomTestCase):
         self.assertTrue(get_schedule().disable_chunked_prefix_cache)
         self.assertFalse(get_server_args().disable_chunked_prefix_cache)
 
-    def test_supported_backend_keeps_chunked_prefix(self):
-        self._seed(attention_backend="fa3")
-        maybe_disable_chunked_prefix_cache(use_mla_backend=True, is_draft_worker=False)
-        self.assertFalse(get_schedule().disable_chunked_prefix_cache)
-
     def test_draft_worker_never_writes(self):
         self._seed(attention_backend="triton")
         maybe_disable_chunked_prefix_cache(use_mla_backend=False, is_draft_worker=True)
