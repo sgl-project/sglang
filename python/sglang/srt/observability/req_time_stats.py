@@ -899,7 +899,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
         self.trace_slice(stage, last_time, ts)
 
     def set_decode_first_token_time(self, ts=None):
-        if self.decode_first_token_time == 0.0:
+        if self.enable_metrics and self.decode_first_token_time == 0.0:
             self.decode_first_token_time = ts or time.perf_counter()
 
     def set_prefill_finished_time(self, ts=None):
