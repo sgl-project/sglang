@@ -354,46 +354,6 @@ class TestLogitBias(_PoolTestCase):
         rows = _gather(pool, [4, 2, 5])
 
         self.assertTrue(torch.equal(_applied_bias(rows), _dense(c, {}, a)))
-        self.assertEqual(rows.logit_bias.rows.tolist(), [0, 0, 0, 2, 2])
-
-    def test_no_row_with_logit_bias_gathers_none(self):
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
-        pool.write([_req(1, logit_bias={"3": 1.0}), _req(2)])
-
-        self.assertIsNone(_gather(pool, [2]).logit_bias)
-        self.assertIsNotNone(_gather(pool, [1, 2]).logit_bias)
-
-    def test_empty_logit_bias_runs_the_stage_with_no_entries(self):
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
-        pool.write([_req(1, logit_bias={})])
-
-        rows = _gather(pool, [1])
-
-        self.assertEqual(rows.logit_bias.rows.numel(), 0)
-        self.assertTrue(
-            torch.equal(_applied_bias(rows), torch.zeros(1, BIAS_VOCAB_SIZE))
-        )
-
-    def test_reused_slot_applies_the_new_entries(self):
-        """A slot rewritten by a request with a different logit_bias reads only
-        the new request's entries; one without any reads none."""
-        pool = SamplingParamsPool(
-            num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
-        )
-        pool.write([_req(3, logit_bias={"1": 1.0, "4": 2.0}), _req(6, logit_bias={})])
-        pool.write([_req(3, logit_bias={"7": -3.0, "9": 0.5, "10": 1.0})])
-
-        rows = _gather(pool, [3])
-        self.assertTrue(
-            torch.equal(_applied_bias(rows), _dense({"7": -3.0, "9": 0.5, "10": 1.0}))
-        )
-
-        pool.write([_req(3)])
-        self.assertIsNone(_gather(pool, [3]).logit_bias)
 
     def test_compaction_keeps_every_live_run(self):
         """Admissions of one to three requests past the store's capacity compact

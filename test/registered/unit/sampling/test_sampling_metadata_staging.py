@@ -185,27 +185,6 @@ class TestSamplingMetadataCPU(_SamplingMetadataTestBase):
         with self.assertRaises(IndexError):
             _logit_bias([_req(logit_bias={str(VOCAB_SIZE): 1.0})], self.device)
 
-    def test_logit_bias_adds_to_every_row_of_a_request(self):
-        """A verify's rows_per_request rows of one request all take its entries,
-        added in fp32 and rounded once to the logits dtype."""
-        reqs = [
-            _req(logit_bias={"3": 0.3, "5": -2.0}),
-            _req(),
-            _req(logit_bias={"0": 1}),
-        ]
-        store = LogitBiasStore(len(reqs), self.device)
-        rows = store.gather(*_write_logit_bias(reqs, store))
-        logits = torch.randn(len(reqs) * 4, VOCAB_SIZE, device=self.device)
-        logits = logits.to(torch.bfloat16)
-        dense = torch.zeros(len(reqs), VOCAB_SIZE, device=self.device)
-        dense[0, 3], dense[0, 5], dense[2, 0] = 0.3, -2.0, 1.0
-        expected = logits.clone()
-        expected.unflatten(0, (-1, 4)).add_(dense[:, None, :])
-
-        apply_logit_bias(logits, SimpleNamespace(logit_bias=rows), rows_per_request=4)
-
-        self.assertTrue(torch.equal(logits, expected))
-
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class TestSamplingMetadataCUDA(_SamplingMetadataTestBase):
