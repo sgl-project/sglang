@@ -40,6 +40,11 @@ def idle_penalty_status_pool() -> PenaltyStatusPool:
     return PenaltyStatusPool(vocab_size=1, device="cpu")
 
 
+def idle_sampling_params_pool() -> SimpleNamespace:
+    """The release a scheduler's retirer calls, without a sampling table."""
+    return SimpleNamespace(release=idle_penalty_status_pool().free)
+
+
 def release_only_retirer(
     tree_cache=None, hisparse_coordinator=None, beam_coordinator=None
 ) -> RequestRetirer:
@@ -51,7 +56,7 @@ def release_only_retirer(
         or SimpleNamespace(retire_group=lambda req: None),
         hisparse_coordinator=hisparse_coordinator,
         uocr_runtime=None,
-        penalty_status_pool=idle_penalty_status_pool(),
+        sampling_params_pool=idle_sampling_params_pool(),
         send_abort_output=None,
         stream_output=None,
     )
