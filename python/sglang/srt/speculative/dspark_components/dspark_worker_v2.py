@@ -1192,7 +1192,9 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         # Must stay ahead of the target verify launch below.
         grammar_tree = (
-            GrammarTree.from_linear_chain(verify_ids_2d) if batch.has_grammar else None
+            GrammarTree.from_linear_chain(verify_ids_2d)
+            if verify.facts.grammar
+            else None
         )
 
         fold_eligible = (

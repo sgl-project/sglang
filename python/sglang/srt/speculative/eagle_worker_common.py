@@ -837,7 +837,7 @@ def run_eagle_verify(
             verify_input.retrieve_next_sibling,
             verify_input.draft_token.view(verify_input.retrieve_next_token.shape),
         )
-        if batch.has_grammar
+        if verify.facts.grammar
         else None
     )
 
