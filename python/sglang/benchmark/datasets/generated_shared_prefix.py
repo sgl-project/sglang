@@ -238,13 +238,16 @@ def sample_generated_shared_prefix_requests(
         range_ratio=range_ratio,
         num=num_groups,
     )
-    question_lens = np.array(
-        compute_random_lens(
-            full_len=question_len,
-            range_ratio=range_ratio,
-            num=num_groups * prompts_per_group * num_turns,
-        )
-    ).reshape(num_groups, prompts_per_group, num_turns)
+    prefix_only_ids = input_ids and question_len <= 0 and num_turns == 1
+    question_lens = None
+    if not prefix_only_ids:
+        question_lens = np.array(
+            compute_random_lens(
+                full_len=question_len,
+                range_ratio=range_ratio,
+                num=num_groups * prompts_per_group * num_turns,
+            )
+        ).reshape(num_groups, prompts_per_group, num_turns)
     output_lens = np.array(
         compute_random_lens(
             full_len=output_len,
@@ -260,17 +263,20 @@ def sample_generated_shared_prefix_requests(
         for i in range(num_groups)
     ]
 
-    # shape: (num_groups, prompts_per_group, num_turns)
-    questions = [
-        [
+    # Prefix-only ID requests have no question tokens to sample or store.
+    questions = None
+    if question_lens is not None:
+        # shape: (num_groups, prompts_per_group, num_turns)
+        questions = [
             [
-                generate_prompt(tokenizer, int(question_lens[g, p, t]))
-                for t in range(num_turns)
+                [
+                    generate_prompt(tokenizer, int(question_lens[g, p, t]))
+                    for t in range(num_turns)
+                ]
+                for p in range(prompts_per_group)
             ]
-            for p in range(prompts_per_group)
+            for g in range(num_groups)
         ]
-        for g in range(num_groups)
-    ]
 
     # Per-slot group assignment. Uniform mode is the identity assignment
     # [0,0,...,1,1,...,N-1,N-1]; zipf mode samples from the rank distribution
@@ -303,17 +309,16 @@ def sample_generated_shared_prefix_requests(
             if send_routing_key
             else None
         )
-        turn_questions = questions[src_g][src_p]
-        first_question = turn_questions[0]
         if input_ids:
-            if first_question:
-                full_prompt = system_prompt + first_question
-            else:
-                # The client only reads these IDs, so rows can share the group's list.
-                full_prompt = system_prompt
+            question_ids = questions[src_g][src_p][0] if questions is not None else None
+            # The client only reads IDs, so prefix-only rows share their group's list.
+            full_prompt = (
+                system_prompt + question_ids if question_ids else system_prompt
+            )
             prompt_len = len(full_prompt)
         else:
-            first_turn = f"{system_prompt}\n\n{first_question}"
+            turn_questions = questions[src_g][src_p]
+            first_turn = f"{system_prompt}\n\n{turn_questions[0]}"
             full_prompt = (
                 first_turn if num_turns == 1 else [first_turn, *turn_questions[1:]]
             )
@@ -346,18 +351,21 @@ def sample_generated_shared_prefix_requests(
         system_token_lens = [
             len(sp) if input_ids else len(tokenizer.encode(sp)) for sp in system_prompts
         ]
-        all_questions = [q for group in questions for conv in group for q in conv]
-        question_token_lens = [
-            len(q) if input_ids else len(tokenizer.encode(q)) for q in all_questions
-        ]
+        avg_question_len = 0.0
+        if questions is not None:
+            question_token_lens = [
+                len(q) if input_ids else len(tokenizer.encode(q))
+                for group in questions
+                for conv in group
+                for q in conv
+            ]
+            avg_question_len = sum(question_token_lens) / len(question_token_lens)
         print(f"Total input tokens: {total_input_tokens}")
         print(f"Total output tokens: {total_output_tokens}")
         print(
             f"Average system prompt length: {sum(system_token_lens) / len(system_prompts):.1f} tokens"
         )
-        print(
-            f"Average question length: {sum(question_token_lens) / len(all_questions):.1f} tokens\n"
-        )
+        print(f"Average question length: {avg_question_len:.1f} tokens\n")
 
     if should_cache:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
