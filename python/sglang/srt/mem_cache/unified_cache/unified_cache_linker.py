@@ -422,11 +422,20 @@ class UnifiedCacheLinkerWrapper:
         by_pool = {transfer.name: transfer for transfer in lookup_transfers}
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
+        restorable = self.cache_linker.lookup(req.rid, lookup_transfers)
         hit_pages = self._sync_restorable_prefix(
-            self.cache_linker.lookup(req.rid, lookup_transfers),
-            num_pages=len(tail_hashes),
-            device_hit_pages=0,
+            restorable, num_pages=len(tail_hashes), device_hit_pages=0
         )
+        if hit_pages:
+            # A failed layer-wise load aborts its batch, so every rank must hold
+            # the agreed prefix before it is committed.
+            leased = torch.tensor(
+                self._lease_agreed_prefix(req.rid, tail_hashes, restorable, hit_pages),
+                dtype=torch.int,
+            )
+            self.cache._all_reduce_attn_groups(leased, torch.distributed.ReduceOp.MIN)
+            if not leased.item():
+                hit_pages = 0
         self._record_lookup(len(tail_hashes) * page, hit_pages * page)
         if hit_pages == 0:
             return result
@@ -512,17 +521,18 @@ class UnifiedCacheLinkerWrapper:
         )
         self.prefetches[request] = state
         try:
-            for component in self._components:
-                transfer = component.build_external_linker_transfer(
-                    LinkerTransferPhase.LOAD, None, hashes[:pages]
-                )
-                if transfer is None:
-                    break
-                state.component_transfers.append((component, transfer))
-            if len(state.component_transfers) == len(self._components):
-                state.future = self.cache_linker.prefetch(
-                    [t for _, t in state.component_transfers]
-                )
+            if self._lease_agreed_prefix(req.rid, hashes, restorable, pages):
+                for component in self._components:
+                    transfer = component.build_external_linker_transfer(
+                        LinkerTransferPhase.LOAD, None, hashes[:pages]
+                    )
+                    if transfer is None:
+                        break
+                    state.component_transfers.append((component, transfer))
+                if len(state.component_transfers) == len(self._components):
+                    state.future = self.cache_linker.prefetch(
+                        [t for _, t in state.component_transfers]
+                    )
         except Exception:
             logger.warning("External linker prefetch submission failed", exc_info=True)
         accepted = torch.tensor([state.future is not None], dtype=torch.int)
@@ -693,6 +703,27 @@ class UnifiedCacheLinkerWrapper:
         if common.numel() == 0:
             return 0
         return int(common[-1].item())
+
+    def _lease_agreed_prefix(
+        self, rid: str, hashes: list[str], restorable: list[int], pages: int
+    ) -> bool:
+        """Whether this rank can still restore the agreed ``pages``.
+
+        A lookup leases only the windows ending at this rank's longest
+        restorable prefix. When the ranks agree on a shorter one, look it up
+        again so the windows the load reads are leased too.
+        """
+        if pages >= max(restorable, default=0):
+            return True
+        lookups = [
+            component.build_external_linker_transfer(
+                LinkerTransferPhase.LOOKUP, None, hashes[:pages]
+            )
+            for component in self._components
+        ]
+        if any(transfer is None for transfer in lookups):
+            return False
+        return pages in self.cache_linker.lookup(rid, lookups)
 
     def _tail_hashes(
         self, key: RadixKey, result: MatchResult, device_hit_len: int

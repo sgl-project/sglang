@@ -1700,12 +1700,7 @@ class HybridCacheController(BaseHiCacheController):
             operation.query_pool_hit_pages = {}
             return hash_value, kv_hit_pages * self.page_size
 
-        # Carry caller_id/caller_role + the exported span ids (when present)
-        # plus request_id to the storage backend.
-        extra_info = HiCacheStorageExtraInfo(
-            prefix_keys=operation.prefix_keys.copy() if operation.prefix_keys else None,
-            extra_info=_storage_read_extra(operation),
-        )
+        extra_info = self._storage_read_extra_info(operation)
         if operation.pool_transfers:
             hit_result = self.storage_backend.batch_exists_v2(
                 hash_value, operation.pool_transfers, extra_info
@@ -1735,6 +1730,15 @@ class HybridCacheController(BaseHiCacheController):
         return (
             hash_value[:kv_hit_pages],
             kv_hit_pages * self.page_size,
+        )
+
+    @staticmethod
+    def _storage_read_extra_info(operation) -> HiCacheStorageExtraInfo:
+        # Carry caller_id/caller_role + the exported span ids (when present)
+        # plus request_id to the storage backend.
+        return HiCacheStorageExtraInfo(
+            prefix_keys=operation.prefix_keys.copy() if operation.prefix_keys else None,
+            extra_info=_storage_read_extra(operation),
         )
 
     def _sync_prefetch_hit_query(self, operation, storage_hit_count: int) -> int:
@@ -1790,7 +1794,26 @@ class HybridCacheController(BaseHiCacheController):
         if len(hits) == 1:
             return storage_hit_count
         restorable = reduced[: len(hits)]
-        return max(i for i, ok in enumerate(restorable) if ok) * self.page_size
+        agreed_pages = max(i for i, ok in enumerate(restorable) if ok)
+        self._lease_agreed_prefix(operation, agreed_pages)
+        return agreed_pages * self.page_size
+
+    def _lease_agreed_prefix(self, operation, pages: int) -> None:
+        """A query leases only the windows ending at this rank's longest
+        restorable prefix. When the ranks agree on a shorter one, query it
+        again so the windows the prefetch reads are leased too."""
+        local = operation.pool_storage_result.restorable_prefix_pages
+        if pages == 0 or not local or pages >= max(local):
+            return
+        try:
+            self.storage_backend.batch_exists_v2(
+                operation.all_hash_values[:pages],
+                operation.pool_transfers,
+                self._storage_read_extra_info(operation),
+            )
+        except Exception:
+            # Unleased windows only risk a failed read, which drops the hit.
+            logger.warning("HiCache storage lease query failed", exc_info=True)
 
     def _move_pool_indices(
         self, host_pool, host_indices, device_indices, *, write_back_jit: bool

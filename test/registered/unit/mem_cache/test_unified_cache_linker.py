@@ -364,6 +364,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         policy="wait_complete",
         session=False,
         metrics=None,
+        load_mode="prefetch",
     ):
         cfg = CacheConfig(
             page_size=1 if mamba else 2,
@@ -383,7 +384,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         backend = _FakeLinker()
         if swa:
             backend.pools[PoolName.SWA] = object()
-        backend.load_mode = "prefetch"
+        backend.load_mode = load_mode
         backend.prefetch_policy = policy
         backend.prefetch_futures = []
 
@@ -456,6 +457,57 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             tree_cache=cache,
         )
         Scheduler._prefetch_kvcache(scheduler, req)
+
+    @staticmethod
+    def _lease_longest_hit(backend, *lookups):
+        backend.leased = set()
+        results = iter(lookups)
+
+        def lookup(rid, transfers):
+            pages = len(next(t for t in transfers if t.name == PoolName.KV).keys)
+            hits = [p for p in next(results) if p <= pages]
+            backend.leased.update(hits[-1:])
+            return hits
+
+        backend.lookup = MagicMock(side_effect=lookup)
+
+    @staticmethod
+    def _peer_restores(cache, pages, leased=True):
+        def reduce(value, op):
+            if value.dim() == 1 and value.numel() > 1:
+                value[pages + 1 :] = 0
+            elif value.dim() == 0 and not leased:
+                value.zero_()
+
+        cache._all_reduce_attn_groups = reduce
+
+    def test_prefetch_reads_a_prefix_this_rank_holds_leased(self):
+        """A prefix shorter than this rank's longest hit, agreed with a peer, is leased before it is read."""
+        cache, backend, req, _ = self._fixture(swa=True)
+        self._lease_longest_hit(backend, [2, 3], [2, 3])
+        self._peer_restores(cache, 2)
+        self._enqueue(cache, req)
+        (submitted,) = backend.prefetch.call_args_list
+        kv = next(t for t in submitted.args[0] if t.name == PoolName.KV)
+        assert len(kv.keys) == 2
+        assert 2 in backend.leased
+
+    def test_layer_wise_hit_needs_every_rank_to_hold_the_agreed_prefix(self):
+        """A layer-wise hit agreed below this rank's longest hit is kept only when every rank holds it."""
+        for lookups, peer_leased, hit_tokens in (
+            (([2, 3], [2, 3]), True, 4),
+            (([2, 3], []), True, 0),
+            (([2, 3], [2, 3]), False, 0),
+        ):
+            with self.subTest(lookups=lookups, peer_leased=peer_leased):
+                cache, backend, req, _ = self._fixture(swa=True, load_mode="layer_wise")
+                self._lease_longest_hit(backend, *lookups)
+                self._peer_restores(cache, 2, leased=peer_leased)
+                match = cache.match_prefix(
+                    MatchPrefixParams(key=RadixKey(req.origin_input_ids[:-1]), req=req)
+                )
+                assert match.host_hit_length == hit_tokens
+                assert not hit_tokens or 2 in backend.leased
 
     def test_publication_owns_swa_and_mamba_slots_and_frees_racing_duplicates(self):
         for mamba in (False, True):
