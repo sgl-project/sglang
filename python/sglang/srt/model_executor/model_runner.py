@@ -462,6 +462,15 @@ class ModelRunner:
         self.use_mla_backend = self.model_config.attention_arch == AttentionArch.MLA
         self.attention_chunk_size = model_config.attention_chunk_size
         self.enable_elastic_ep = get_exec().moe.elastic_ep_backend is not None
+        # Idle MoE participation does not compile the local attention/routing path.
+        # Track real local modes so a new rank's first request can compile safely.
+        self._elastic_warmed_forward_modes = (
+            set()
+            if self.enable_elastic_ep
+            and get_exec().moe.moe_a2a_backend == "nixl"
+            and not self.is_draft_worker
+            else None
+        )
         self.forward_pass_id = 0
         self._pending_elastic_scale_update = None
         self._elastic_pending_graph_recapture = False
@@ -2076,6 +2085,12 @@ class ModelRunner:
                 output = self._maybe_rebalance_after_rank_fault(
                     output, forward_batch, pp_proxy_tensors
                 )
+        if (
+            self._elastic_warmed_forward_modes is not None
+            and forward_batch.input_ids.numel() > 0
+            and not forward_batch.forward_mode.is_idle()
+        ):
+            self._elastic_warmed_forward_modes.add(forward_batch.forward_mode.value)
         output.expert_distribution_metrics = recorder_outputs.get("metrics")
         if isinstance(output.logits_output, LogitsProcessorOutput):
             output.logits_output.own_customized_info()
@@ -2715,6 +2730,9 @@ class ModelRunner:
 
         if pending_size is None:
             if state is not None and state.has_scaled:
+                # Healthy post-grow warmup also keeps is_scaling() true.
+                if not ElasticEPStateManager.get_inactive_ranks():
+                    return
                 error = (
                     "Elastic EP rank recovery is unsupported after runtime scale-up. "
                     "Restart the expanded deployment."
@@ -2803,7 +2821,7 @@ class ModelRunner:
                 except ValueError as exc:
                     self._fail_scale(str(exc), effective_size)
                     return
-                if self.tp_rank == 0 and not get_exec().moe.is_ep_scale_joiner:
+                if self._elastic_global_rank() == 0:
                     from sglang.srt.managers.io_struct import ElasticScaleUpdateReq
 
                     self._pending_elastic_scale_update = ElasticScaleUpdateReq(
