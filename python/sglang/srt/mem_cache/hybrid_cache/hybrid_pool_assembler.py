@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Optional
@@ -623,7 +624,7 @@ def _dsv4_full_page_bytes(buffers: list[torch.Tensor]) -> int:
 
 
 def _check_dsv4_draft_swa_row_bytes(
-    draft_buffers: list[torch.Tensor], target_page_bytes: int
+    draft_buffers: Sequence[torch.Tensor], target_page_bytes: int
 ) -> None:
     """Packed draft rows share the target pool's host item_bytes."""
     for buffer in draft_buffers:
