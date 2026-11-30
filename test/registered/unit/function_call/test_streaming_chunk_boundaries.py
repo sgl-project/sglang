@@ -635,6 +635,40 @@ class TestStreamingChunkBoundaries(CustomTestCase):
         self.assertEqual(received, [([name], args) for name, args in EXPECTED_CALLS])
 
 
+class TestLeadingTextSharedChunk(CustomTestCase):
+    """Content arriving in the same chunk as the first tool call must stream.
+
+    Batched detokenization (stream_interval > 1, speculative decoding, final
+    flush) can deliver normal text and the opening tool-call marker in one
+    chunk; that text belongs to the client exactly as if it had arrived in an
+    earlier chunk.
+    """
+
+    LEADING = "Let me look that up. "
+
+    def _check(self, chunks):
+        content, names, arguments = _stream("qwen", chunks)
+        self.assertEqual(content, self.LEADING)
+        received = [
+            (names.get(i), json.loads(arguments[i] or "{}")) for i in sorted(arguments)
+        ]
+        self.assertEqual(received, [([name], args) for name, args in EXPECTED_CALLS])
+
+    def test_leading_text_in_the_same_chunk(self):
+        self._check([self.LEADING + SAMPLES["qwen"].text()])
+
+    def test_leading_text_chunked_per_token(self):
+        sample = SAMPLES["qwen"]
+        self._check(list(self.LEADING) + sample.one_token_per_chunk())
+
+    def test_leading_text_split_inside_marker(self):
+        sample = SAMPLES["qwen"]
+        text = sample.text()
+        marker = "<tool_call>"
+        cut = text.index(marker) + 3
+        self._check([self.LEADING + text[:cut], text[cut:]])
+
+
 def _make_test(parser_name: str, mode: str):
     def test(self):
         self._check_stream(parser_name, getattr(SAMPLES[parser_name], mode)())
