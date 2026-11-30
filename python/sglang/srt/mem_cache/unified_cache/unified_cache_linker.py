@@ -422,18 +422,13 @@ class UnifiedCacheLinkerWrapper:
         by_pool = {transfer.name: transfer for transfer in lookup_transfers}
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
-        restorable = self.cache_linker.lookup(req.rid, lookup_transfers)
+        restorable = self.cache_linker.lookup(rid=req.rid, transfers=lookup_transfers)
         hit_pages = self._sync_restorable_prefix(
             restorable, num_pages=len(tail_hashes), device_hit_pages=0
         )
-        if hit_pages:
-            leased = torch.tensor(
-                self._lease_agreed_prefix(req.rid, tail_hashes, restorable, hit_pages),
-                dtype=torch.int,
-            )
-            self.cache._all_reduce_attn_groups(leased, torch.distributed.ReduceOp.MIN)
-            if not leased.item():
-                hit_pages = 0
+        hit_pages = self._sync_leased_prefix(
+            rid=req.rid, hashes=tail_hashes, restorable=restorable, pages=hit_pages
+        )
         self._record_lookup(len(tail_hashes) * page, hit_pages * page)
         if hit_pages == 0:
             return result
@@ -519,7 +514,9 @@ class UnifiedCacheLinkerWrapper:
         )
         self.prefetches[request] = state
         try:
-            if self._lease_agreed_prefix(req.rid, hashes, restorable, pages):
+            if self._lease_agreed_prefix(
+                rid=req.rid, hashes=hashes, restorable=restorable, pages=pages
+            ):
                 for component in self._components:
                     transfer = component.build_external_linker_transfer(
                         LinkerTransferPhase.LOAD, None, hashes[:pages]
@@ -702,21 +699,36 @@ class UnifiedCacheLinkerWrapper:
             return 0
         return int(common[-1].item())
 
+    def _sync_leased_prefix(
+        self, *, rid: str, hashes: list[str], restorable: list[int], pages: int
+    ) -> int:
+        """The agreed ``pages`` if every rank holds it leased, else 0."""
+        if pages == 0:
+            return 0
+        leased = torch.tensor(
+            self._lease_agreed_prefix(
+                rid=rid, hashes=hashes, restorable=restorable, pages=pages
+            ),
+            dtype=torch.int,
+        )
+        self.cache._all_reduce_attn_groups(leased, torch.distributed.ReduceOp.MIN)
+        return pages if leased.item() else 0
+
     def _lease_agreed_prefix(
-        self, rid: str, hashes: list[str], restorable: list[int], pages: int
+        self, *, rid: str, hashes: list[str], restorable: list[int], pages: int
     ) -> bool:
         """Re-look up an agreed prefix shorter than this rank's longest hit, which its lookup did not lease."""
         if pages >= max(restorable, default=0):
             return True
         lookups = [
             component.build_external_linker_transfer(
-                LinkerTransferPhase.LOOKUP, None, hashes[:pages]
+                phase=LinkerTransferPhase.LOOKUP, node=None, keys=hashes[:pages]
             )
             for component in self._components
         ]
         if any(transfer is None for transfer in lookups):
             return False
-        return pages in self.cache_linker.lookup(rid, lookups)
+        return pages in self.cache_linker.lookup(rid=rid, transfers=lookups)
 
     def _tail_hashes(
         self, key: RadixKey, result: MatchResult, device_hit_len: int
