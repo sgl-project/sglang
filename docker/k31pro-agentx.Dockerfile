@@ -2,12 +2,13 @@
 # Kimi-K3.1-Pro GB300 AgentX image: consolidated (high-tput + mid-curve + min-latency lines; UNMEASURED until the jhb curve).
 # How to build: docker/k31pro-agentx.README.md. Python only; nothing is compiled.
 #
-# Base image digest pin: lmsysorg/sglang:nightly-dev-20261122-e96e9675, OCI index
-# sha256:2207e32ab09acb8ee120abd9a6ef0dba17c1570d19117f306b08b9e3faf42cc6
-# (linux/arm64 manifest sha256:e5f39e93375cda37592c093fff705dc689b55845578aab4a1664f02b79d97c97).
-# It ships SGLang e96e96757018 at /sgl-workspace/sglang and sgl-nvidia-mega
-# e9e01fe05670 at /sgl-workspace/sgl-nvidia-mega, both editable installs.
-ARG BASE_IMAGE=lmsysorg/sglang:nightly-dev-20261122-e96e9675@sha256:2207e32ab09acb8ee120abd9a6ef0dba17c1570d19117f306b08b9e3faf42cc6
+# Base image digest pin: lmsysorg/sglang:nightly-dev-20261130-f28309ee, OCI index
+# sha256:2153d0a7d7984af622186b07fdf686b9176f02381332fcb2772602c66812c94c
+# (linux/arm64 manifest sha256:6faa8bd89fcd0e634a0c18db023b720dbcac47e0c70e9f2e5113df26d487fe16).
+# Its SGLang (f28309ee) is one commit past this branch's main 972a1ae0e8 with the same Rust sources and
+# pyproject, so the compiled extensions (e.g. the Rust radix tree core) match this branch's Python.
+# SGLang and sgl-nvidia-mega are editable installs at /sgl-workspace/{sglang,sgl-nvidia-mega}.
+ARG BASE_IMAGE=lmsysorg/sglang:nightly-dev-20261130-f28309ee@sha256:2153d0a7d7984af622186b07fdf686b9176f02381332fcb2772602c66812c94c
 FROM ${BASE_IMAGE}
 
 ARG K31PRO_RUN=consolidated
@@ -39,7 +40,12 @@ RUN set -eux; \
     test "$(git rev-parse HEAD)" = "${MEGA_COMMIT}"; \
     git rev-parse HEAD > /sgl-workspace/sgl-nvidia-mega.commit
 
-# 3) ai-dynamo: the late-bind patch (DYN_SGLANG_LATE_BIND_DECODE) on the installed package.
+# 3) ai-dynamo: pinned to 1.8.0.dev20261121 (as docker/Dockerfile) and given the late-bind patch
+#    (DYN_SGLANG_LATE_BIND_DECODE) on the installed package.
+ARG AI_DYNAMO_VERSION=1.8.0.dev20261121
+RUN set -eux; \
+    python3 -m pip install --no-deps --force-reinstall --pre --extra-index-url https://pypi.nvidia.com/ \
+        "ai-dynamo==${AI_DYNAMO_VERSION}" "ai-dynamo-runtime==${AI_DYNAMO_VERSION}"
 RUN set -eux; \
     REG="$(python3 -c 'import importlib.util, pathlib; s = importlib.util.find_spec("dynamo"); print(pathlib.Path(list(s.submodule_search_locations)[0]) / "sglang" / "register.py")')"; \
     echo "${DYNAMO_REGISTER_SHA256_BEFORE}  ${REG}" | sha256sum -c -; \

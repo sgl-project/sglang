@@ -36,7 +36,10 @@ docker buildx build --platform linux/arm64 -f docker/Dockerfile \
 ## Overlay build (what the jhb test runs used)
 
 `docker/k31pro-agentx.Dockerfile` checks the two commits out in place in
-`lmsysorg/sglang:nightly-dev-20261122-e96e9675` and patches ai-dynamo. Python only; nothing is compiled.
+`lmsysorg/sglang:nightly-dev-20261130-f28309ee`, pins ai-dynamo to `1.8.0.dev20261121` and patches it.
+Python only; nothing is compiled. The base must carry this branch's Rust sources (SGLang `main`
+972a1ae0e8 or the next commits without Rust changes): an older nightly's compiled Rust radix tree core
+rejects this branch's Python (`TreeCoreInitParamsBinding ... empty_device_indices`).
 
 ```bash
 docker buildx build --platform linux/arm64 -f docker/k31pro-agentx.Dockerfile -t k31pro-agentx:consolidated .
