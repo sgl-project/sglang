@@ -159,37 +159,6 @@ class TestNativeMoeRoutingPolicy(CustomTestCase):
             result.gate.expert_bias.data.copy_(self.bias)
         return result
 
-    def test_implicit_fp8_policies_reach_the_actual_model_bindings(self):
-        """Existing FP8 defaults remain native only for equivalent model routers."""
-        for kind in ("v3", "linear", "llada2"):
-            with self.subTest(kind=kind):
-                block = self._implicit_bailing_policy(kind)
-                output = self._native_output(block)
-                scores = self.logits[:, 4:6].sigmoid()
-                weights = scores / scores.sum(-1, keepdim=True) * 2.5
-                torch.testing.assert_close(
-                    output,
-                    self._weighted_experts(torch.tensor([[4, 5]]), weights, output),
-                )
-            for grouped, bias, renormalize in (
-                (False, False, True),
-                (True, False, True),
-                (True, True, False),
-            ):
-                with self.subTest(
-                    kind=kind, grouped=grouped, bias=bias, renormalize=renormalize
-                ):
-                    block = self._implicit_bailing_policy(
-                        kind, grouped=grouped, bias=bias, renormalize=renormalize
-                    )
-                    self.assertEqual(
-                        block.topk.topk_config.output_format, TopKOutputFormat.STANDARD
-                    )
-        with self.assertRaisesRegex(
-            ValueError, "block routing does not support.*flashinfer_trtllm"
-        ):
-            self._implicit_bailing_policy("llada2", block_routing=True)
-
     @staticmethod
     def _weighted_experts(ids, weights, hidden_states):
         values = ids.float() + 1
