@@ -253,6 +253,11 @@ class TestNPUGLM5_3_W8A8_1P1D_DCP_HICACHE_HIT_RATE(
 
     # L2 host and L3 storage traffic must both be non-zero.
     min_hit_rate_pcts = {"host": 0, "storage": 0}
+    # 3 groups x 32 prompts; every request must succeed because a dropped one
+    # would make the hit-rate accounting meaningless.
+    gsp_num_groups = 3
+    gsp_prompts_per_group = 32
+    expected_successful_requests = gsp_num_groups * gsp_prompts_per_group
 
     @classmethod
     def setUpClass(cls):
@@ -323,8 +328,8 @@ class TestNPUGLM5_3_W8A8_1P1D_DCP_HICACHE_HIT_RATE(
             input_len=32000,
             output_len=1024,
             max_concurrency=32,
-            gsp_num_groups=3,
-            gsp_prompts_per_group=32,
+            gsp_num_groups=self.gsp_num_groups,
+            gsp_prompts_per_group=self.gsp_prompts_per_group,
             seed=100,
             warmup_requests=16,
             cache_report=True,

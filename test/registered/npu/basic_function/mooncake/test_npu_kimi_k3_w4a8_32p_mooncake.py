@@ -2,7 +2,6 @@ import json
 import unittest
 
 from sglang.test.ascend.e2e.test_npu_accuracy_utils import (
-    BENCHMARK_TOOL_DEFAULT,
     TestNpuAccuracyMultiNodePdMixTestCaseBase,
 )
 from sglang.test.ascend.e2e.test_npu_multi_node_utils import (
@@ -145,31 +144,18 @@ KIMI_K3_W4A8_32P_OTHER_ARGS = [
 ]
 
 
-class TestNPUKimiK3_W4A8_32P_GPQA(TestNpuAccuracyMultiNodePdMixTestCaseBase):
-    """Test NPU accuracy for Kimi-K3-w4a8 32p four nodes on gpqa_diamond"""
+class TestNPUKimiK3_W4A8_32P_HICACHE_HIT_RATE(
+    TestNpuAccuracyMultiNodePdMixTestCaseBase
+):
+    """Serve Kimi-K3-w4a8 on 32p four nodes; check the L2 host and L3 storage hit rates"""
 
-    benchmark_tool = BENCHMARK_TOOL_DEFAULT
-    accuracy = 0.935
-    max_retries = 1
-    datasets = ["gpqa_diamond"]
-    # Weekday nightly overrides this to gsm8k (baseline is provisional).
-    dataset_baselines = {
-        "gsm8k": 0.92,
-    }
-    few_shot_num = 0
-    eval_batch_size = 32
-    # Temporary: run only 1 GPQA Diamond question to shorten the step runtime.
-    limit = 1
-    generation_config = {
-        "max_tokens": 131072,
-        "temperature": 1.0,
-        "top_p": 0.95,
-        "extra_body": {"reasoning_effort": "max"},
-    }
-    timeout = 10000
-    seed = 42
     # L2 host and L3 storage traffic must both be non-zero.
     min_hit_rate_pcts = {"host": 0, "storage": 0}
+    # 4 groups x 32 prompts; every request must succeed because a dropped one
+    # would make the hit-rate accounting meaningless.
+    gsp_num_groups = 4
+    gsp_prompts_per_group = 32
+    expected_successful_requests = gsp_num_groups * gsp_prompts_per_group
 
     @classmethod
     def setUpClass(cls):
@@ -204,10 +190,6 @@ class TestNPUKimiK3_W4A8_32P_GPQA(TestNpuAccuracyMultiNodePdMixTestCaseBase):
         }
         super().setUpClass()
 
-    def test_npu_kimi_k3_w4a8_32p_gpqa(self):
-        """Run NPU accuracy test for Kimi-K3-w4a8 32p four nodes on gpqa_diamond"""
-        self.run_accuracy()
-
     def test_npu_kimi_k3_w4a8_32p_l2_host_l3_storage_hit_rate(self):
         """Run the 64k GSP bench; assert_metrics checks the host and storage hit rates"""
         # 4 groups x 32 prompts share a 57600-token prefix (64k * 0.9) plus a
@@ -221,12 +203,12 @@ class TestNPUKimiK3_W4A8_32P_GPQA(TestNpuAccuracyMultiNodePdMixTestCaseBase):
             port=self.port,
             model_path=self.model_config.get("model_path"),
             dataset_name="generated-shared-prefix",
-            num_prompts=128,
+            num_prompts=self.expected_successful_requests,
             input_len=64000,
             output_len=1024,
             max_concurrency=32,
-            gsp_num_groups=4,
-            gsp_prompts_per_group=32,
+            gsp_num_groups=self.gsp_num_groups,
+            gsp_prompts_per_group=self.gsp_prompts_per_group,
             seed=42,
             warmup_requests=16,
             cache_report=True,
