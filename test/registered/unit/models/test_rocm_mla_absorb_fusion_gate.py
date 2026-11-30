@@ -346,5 +346,37 @@ class TestMonoPreQReplicateShape(CustomTestCase):
             _prepare(attn, rows=8)
 
 
+class TestMonoPreIndexerGuard(CustomTestCase):
+    def test_mono_pre_runs_indexer_only_for_dsa(self):
+        """A non-DSA handoff without q_lora returns no top-k indices.
+
+        A DSA handoff runs the indexer, or reuses the previous layer's top-k without it.
+        """
+        pre = _mono_pre(rows=2, q_heads=2, include_q_lora=False)
+        result = _prepare(_MonoPreAttn(pre=pre, use_dsa=False), rows=2)
+        self.assertIs(result[2], pre["q_nope_out"])
+        self.assertIsNone(result[7])
+
+        sentinel = torch.tensor([[0, 1], [1, 0]])
+        calls = []
+
+        def fake_indexer(**kwargs):
+            calls.append(kwargs)
+            return sentinel
+
+        attn = _MonoPreAttn(pre=_mono_pre(rows=2, q_heads=2), indexer=fake_indexer)
+        self.assertIs(_prepare(attn, rows=2)[7], sentinel)
+        self.assertEqual(len(calls), 1)
+
+        prev = torch.tensor([[1, 0], [0, 1]])
+        attn = _MonoPreAttn(
+            pre=_mono_pre(rows=2, q_heads=2),
+            indexer=fake_indexer,
+            run_indexer=False,
+        )
+        self.assertIs(_prepare(attn, rows=2, prev_topk_indices=prev)[7], prev)
+        self.assertEqual(len(calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
