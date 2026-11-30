@@ -11,7 +11,6 @@ from typing import BinaryIO
 from urllib.parse import unquote, urlparse
 from urllib.request import DataHandler, Request
 
-import imageio
 import numpy as np
 import PIL.Image
 import PIL.ImageOps
@@ -352,6 +351,8 @@ def _read_video_frames(
 
 
 def _iter_ffmpeg_frames(video: str, max_frames: int | None) -> Iterator[np.ndarray]:
+    import imageio
+
     try:
         imageio.plugins.ffmpeg.get_exe()
     except AttributeError:
