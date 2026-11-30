@@ -331,6 +331,7 @@ class Req(ReqDllmMixin):
         session: Optional[Session] = None,
         custom_logit_processor: Optional[str] = None,
         require_reasoning: bool = False,
+        track_reasoning: bool = False,
         return_hidden_states: ReturnHiddenStatesMode = False,
         return_routed_experts: bool = False,
         routed_experts_start_len: int = 0,
@@ -415,8 +416,14 @@ class Req(ReqDllmMixin):
 
         # Require reasoning for the request
         self.require_reasoning = require_reasoning
+        # Whether the scheduler tracks the reasoning phase for this request at
+        # all: the model has a think_end token, so `_is_reasoning_over` below is
+        # maintained (for required reasoning, or for reasoning the model opens
+        # itself). False for non-reasoning models, where it would never flip.
+        self.track_reasoning = track_reasoning
 
-        # State indicating whether the reasoning phase has finished (only meaningful when require_reasoning is True)
+        # State indicating whether the reasoning phase has finished (only
+        # meaningful when track_reasoning is True)
         self._is_reasoning_over = False
         self.reasoning_tokens = 0
         self._think_end_matcher: Optional[TokenSequenceMatcher] = None
@@ -1262,7 +1269,9 @@ class Req(ReqDllmMixin):
 
         return False
 
-    def _check_token_based_finish(self, new_accepted_tokens: List[int]) -> bool:
+    def _check_token_based_finish(
+        self, new_accepted_tokens: List[int], skip_user_stop: bool = False
+    ) -> bool:
         if self.sampling_params.ignore_eos and self.ignored_stop_token_len is not None:
             return False
 
@@ -1270,7 +1279,12 @@ class Req(ReqDllmMixin):
         matched_eos = False
 
         for i, token_id in enumerate(new_accepted_tokens):
-            if self.sampling_params.stop_token_ids:
+            # User-specified stop_token_ids are skipped during the reasoning
+            # phase — they are an explicit stop intent meant for the final
+            # answer, not the thinking content. System eos / think_end /
+            # chat-stop tokens below are always checked so reasoning can end
+            # normally.
+            if not skip_user_stop and self.sampling_params.stop_token_ids:
                 matched_eos |= token_id in self.sampling_params.stop_token_ids
             if self.eos_token_ids:
                 matched_eos |= token_id in self.eos_token_ids
@@ -1452,10 +1466,19 @@ class Req(ReqDllmMixin):
             self._cap_finished_len_at_max_new_tokens()
             return
 
+        # While the model is still inside its reasoning block, user-provided
+        # stop strings/regex and stop_token_ids do not apply: they delimit the
+        # final answer, not the thinking content, and the model often quotes a
+        # stop string verbatim while planning. System eos / think_end detection
+        # below still runs, so reasoning can end normally. `track_reasoning`
+        # is False for non-reasoning models, where `_is_reasoning_over` never
+        # flips and the guard must not disable user stops.
+        in_reasoning = self.track_reasoning and not self._is_reasoning_over
+
         # Stop string beats EOS/stop-token matched in the same step (speculative
         # decoding can accept >1 token): token-based would trim only the last
         # token and leak the stop string.
-        if self._check_str_based_finish(new_accepted_len):
+        if not in_reasoning and self._check_str_based_finish(new_accepted_len):
             self._cap_finished_len_at_max_new_tokens()
             return
 
@@ -1463,7 +1486,9 @@ class Req(ReqDllmMixin):
         # run can cross max_new_tokens in the very step the EOS lands, and a
         # length-first finish would keep the over-accepted tokens after the EOS
         # (up to the cap) in the emitted output.
-        if self._check_token_based_finish(new_accepted_tokens):
+        if self._check_token_based_finish(
+            new_accepted_tokens, skip_user_stop=in_reasoning
+        ):
             self._cap_finished_len_at_max_new_tokens()
             return
 
