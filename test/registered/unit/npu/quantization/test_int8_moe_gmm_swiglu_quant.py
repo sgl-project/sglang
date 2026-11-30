@@ -102,11 +102,13 @@ class TestInt8MoEFusion(unittest.TestCase):
         )
 
     def test_fused_runner_passes_compensation_and_preserves_gmm2_metadata(self):
-        for kind, groups, x, scale in (
-            (1, [2, 0, 1], self.x, self.scale.reshape(3, 1)),
-            (0, [2, 2, 3], self.x.to(torch.bfloat16), None),
+        scale_bias = self.info.w13_scale_bias
+        for kind, groups, x, scale, compensation in (
+            (1, [2, 0, 1], self.x, self.scale.reshape(3, 1), scale_bias),
+            (0, [2, 2, 3], self.x.to(torch.bfloat16), None, self.info.w13_weight_bias),
         ):
             with self.subTest(group_list_type=kind):
+                self.info.w13_scale_bias = scale_bias if kind == 1 else None
                 self.w13.hidden_states_quantizer.reset_mock()
                 group_list = torch.tensor(groups, dtype=torch.int64)
                 runner_input = ascend.AscendRunnerInput(x, scale, group_list, kind)
@@ -118,7 +120,7 @@ class TestInt8MoEFusion(unittest.TestCase):
                 torch.testing.assert_close(args[3], self.scale)
                 torch.testing.assert_close(args[4], torch.tensor([2, 2, 3]))
                 self.assertEqual(args[5], 10.0)
-                self.assertIs(kwargs["weight_assist_matrix"], self.info.w13_scale_bias)
+                self.assertIs(kwargs["weight_assist_matrix"], compensation)
                 if scale is None:
                     self.w13.hidden_states_quantizer.assert_called_once_with(x)
                 else:

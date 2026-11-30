@@ -672,13 +672,14 @@ class _NPUInt8MoEMethod(_NPUMoEMethodBase):
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         w4a8 = isinstance(self, NPUW4A8Int8MoEMethod)
         fused = get_grouped_matmul_swiglu_quant(require_w4a8=w4a8)
+        device = hidden_states.device
         if (
             fused is None
             or hidden_states.ndim != 2
             or hidden_states.shape[0] == 0
             or expert_tokens is None
             or expert_tokens.ndim != 1
-            or expert_tokens.device != hidden_states.device
+            or expert_tokens.device != device
             or expert_tokens.dtype != torch.int64
             or group_list_type not in (0, 1)
         ):
@@ -689,11 +690,11 @@ class _NPUInt8MoEMethod(_NPUMoEMethodBase):
         if (
             weight.dtype != (torch.int32 if w4a8 else torch.int8)
             or weight.ndim != 3
-            or weight.device != hidden_states.device
+            or weight.device != device
             or weight.storage_offset() != 0
             or not weight.is_contiguous()
             or weight_scale is None
-            or weight_scale.device != hidden_states.device
+            or weight_scale.device != device
         ):
             return None
 
@@ -710,36 +711,37 @@ class _NPUInt8MoEMethod(_NPUMoEMethodBase):
         ):
             return None
 
-        bias_args = self._get_bias_args(quant_info, "w13")
+        if torch.ops.npu.get_npu_format(weight) != NPUACLFormat.ACL_FORMAT_FRACTAL_NZ:
+            return None
+
+        bias = quant_info.w13_scale_bias
+        if bias is None:
+            bias = quant_info.w13_weight_bias
         fused_kwargs = {}
         if w4a8:
             if (
-                not bias_args
+                bias is None
                 or weight_scale.dtype != torch.int64
                 or weight_scale.ndim not in (2, 3)
                 or weight_scale.shape[0] != experts
                 or weight_scale.shape[-1] != n
             ):
                 return None
-            bias = bias_args["bias"][0]
             num_scale_groups = weight_scale.shape[1] if weight_scale.ndim == 3 else 1
             if (
                 num_scale_groups == 0
                 or k % (16 * num_scale_groups) != 0
                 or bias.shape != (experts, n)
                 or bias.dtype != torch.float32
-                or bias.device != hidden_states.device
+                or bias.device != device
             ):
                 return None
             fused_kwargs["weight_assist_matrix"] = bias
         elif (
-            bias_args
+            bias is not None
             or weight_scale.shape != (experts, n)
             or weight_scale.dtype not in (torch.bfloat16, torch.float16, torch.float32)
         ):
-            return None
-
-        if torch.ops.npu.get_npu_format(weight) != NPUACLFormat.ACL_FORMAT_FRACTAL_NZ:
             return None
 
         if pertoken_scale is None:
@@ -751,7 +753,7 @@ class _NPUInt8MoEMethod(_NPUMoEMethodBase):
             if (
                 hidden_states.dtype != torch.int8
                 or pertoken_scale.dtype != torch.float32
-                or pertoken_scale.device != hidden_states.device
+                or pertoken_scale.device != device
                 or pertoken_scale.shape not in ((rows,), (rows, 1))
             ):
                 return None
