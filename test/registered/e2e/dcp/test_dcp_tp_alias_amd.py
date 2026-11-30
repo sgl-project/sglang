@@ -1,13 +1,6 @@
-"""ROCm TP8/DCP8: the collectives DCP issues, eager and replayed from a CUDA graph.
+"""ROCm TP8/DCP8: DCP reuses TP unless TP's QuickAllReduce is enabled.
 
-On ROCm, full-width DCP reuses the TP coordinator unless TP's QuickAllReduce is enabled.
-Each torchrun worker builds TP8/DCP8 through ``initialize_model_parallel``, checks
-which coordinator DCP got, and compares the DCP collectives (all-gather,
-all-gather-into-tensor, reduce-scatter along a dim, all-to-all, FP32 and BF16
-all-reduce) with exact references, eagerly and from two CUDA graph replays.
-
-This file doubles as the torchrun worker script.
-"""
+Every DCP collective matches exact references, eagerly and from CUDA graph replays."""
 
 from __future__ import annotations
 
@@ -194,8 +187,10 @@ class TestDcpTpAliasAmd(CustomTestCase):
             stdout, _ = proc.communicate(timeout=600)
         except BaseException:
             # On a timeout or interrupt, a hung collective keeps the workers alive.
-            terminate_and_kill_process_tree(proc)
-            proc.stdout.close()
+            try:
+                terminate_and_kill_process_tree(proc)
+            finally:
+                proc.stdout.close()
             raise
         self.assertEqual(proc.returncode, 0, stdout)
         self.assertIn("ALL PASSED", stdout)
@@ -211,6 +206,7 @@ class TestDcpTpAliasAmd(CustomTestCase):
 
 
 if __name__ == "__main__":
+    # This file is also the torchrun worker script.
     if "LOCAL_RANK" in os.environ:
         _worker(
             mode=next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--mode="))
