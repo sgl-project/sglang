@@ -32,6 +32,8 @@ IB_DEVICES = get_rdma_devices_args()
 
 
 class TestNixlMooncakeElasticFault(CustomTestCase):
+    # The scheduler title is embedded in the full command line on rerun-test
+    # workers, so avoid anchoring the pkill pattern to the whole argv string.
     pkill_process = "sglang::scheduler_DP1_TP1_EP1"
 
     @classmethod
@@ -74,7 +76,7 @@ class TestNixlMooncakeElasticFault(CustomTestCase):
         time.sleep(2)
 
     def test_gsm8k_fault_1(self):
-        subprocess.run(["pkill", "-f", f"^{self.pkill_process}$"], check=True)
+        subprocess.run(["pkill", "-f", self.pkill_process], check=True)
         response = requests.post(
             f"{self.base_url}/generate",
             json={
