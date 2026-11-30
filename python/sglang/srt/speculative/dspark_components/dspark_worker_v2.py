@@ -26,6 +26,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     mamba_track_grid,
 )
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -83,6 +84,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     draft_folds_static_commit,
     target_model_type,
 )
+from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.online_acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
@@ -96,7 +98,6 @@ from sglang.srt.speculative.spec_sampling_mask import (
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
-    GrammarTree,
     draft_pp_context,
     draft_tp_context,
 )
@@ -1117,11 +1118,10 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         # Simulated acceptance overrides correct_len; the bonus is drawn at that row
         # with the request's sampling params. SGLANG_SIMULATE_ACC_GREEDY also runs the
-        # draft and accept greedy.
+        # draft and accept greedy, on a greedy stand-in for the batch's info.
         simulate_bonus_sampling_info = None
         if (
             self._simulated_correct_len is not None
-            and sampling_info is not None
             and not sampling_info.facts.all_greedy
         ):
             simulate_bonus_sampling_info = sampling_info
@@ -1130,7 +1130,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 and not verify.facts.edits_logits
                 and not verify.facts.truncates
             ):
-                sampling_info = None
+                sampling_info = SamplingBatchInfo.greedy(
+                    bs, vocab_size=sampling_info.vocab_size, device=device
+                )
         if self._sim_draw_ahead:
             self._begin_simulated_step_ahead(
                 bs=bs, simulate_bonus_sampling_info=simulate_bonus_sampling_info
@@ -1189,9 +1191,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 logger.info("Verify ids read from the draft graph output (first step).")
 
         # Must stay ahead of the target verify launch below.
-        grammar_tree = (
-            GrammarTree.from_linear_chain(verify_ids_2d)
-            if verify.facts.grammar
+        host_tree = (
+            HostVerifyTree.from_linear_chain(verify_ids_2d)
+            if verify.needs_host_tree
             else None
         )
 
@@ -1201,7 +1203,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             # The epilogue's in-graph accept is greedy (AcceptGreedy);
             # sampling batches must take the eager accept path even when the
             # draft proposal itself folded.
-            and (sampling_info is None or sampling_info.facts.all_greedy)
+            and sampling_info.facts.all_greedy
             # A live grammar forces the eager path: the folded epilogue accepts inside
             # the cuda graph off its own buffers, where the mask below never lands.
             and not verify.facts.edits_logits
@@ -1250,13 +1252,13 @@ class DSparkWorkerV2(BaseSpecWorker):
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
-        verify.build_grammar_mask(
-            grammar_tree, logits_output=logits_output, barrier=grammar_barrier
+        verify.build_row_inputs(
+            host_tree, logits_output=logits_output, barrier=grammar_barrier
         )
         target_logits = logits_output.next_token_logits
-        # A simulated greedy accept drops the sampling info only when no stage
-        # edits the logits, so skipping the stages then loses nothing.
-        if sampling_info is not None:
+        # Without a stage the adjust only returns the batch's info, which would
+        # replace a simulated greedy accept's stand-in (taken only without a stage).
+        if verify.facts.edits_logits:
             # run_compact scatters its rows back to (bs * chain_len), so the rows
             # line up with the verify ids on both verify paths.
             target_logits, sampling_info = verify.adjust(
@@ -1304,6 +1306,17 @@ class DSparkWorkerV2(BaseSpecWorker):
                 prefix_lens=prefix_lens,
                 draft_tokens=draft_tokens,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+            )
+            # The graph accepts never run with a custom logit processor: it
+            # adjusts the logits.
+            accept.commit_lens, accept.bonus, accept.new_seq_lens = (
+                verify.restrict_chain_accept_to_first_row(
+                    out_tokens=accept.out_tokens,
+                    commit_lens=accept.commit_lens,
+                    bonus=accept.bonus,
+                    prefix_lens=prefix_lens,
+                    new_seq_lens=accept.new_seq_lens,
+                )
             )
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.commit_spec_accept_lens(
@@ -1442,7 +1455,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._sampling_accept_graph is not None
             and proposal_folded
             and self._verify_planner.mode_value == "static"
-            and sampling_info is not None
             and not sampling_info.facts.any_greedy
             and not sampling_info.facts.truncates
             and not sampling_info.facts.edits_logits
@@ -1496,7 +1508,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         if in_graph is not None:
             return in_graph
-        return accept.commit_lens + accept.cap_trim_lens
+        # Both truncations added back: the cutoff's cap_trim_lens, and the
+        # first-row-only cut, which shortens commit_lens but not correct_len.
+        return accept.correct_len + 1 + accept.cap_trim_lens
 
     def _commit_target_mamba_states_after_verify(
         self,
