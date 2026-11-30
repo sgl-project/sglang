@@ -5375,6 +5375,7 @@ class Scheduler(
                 self.prefill_delayer,
                 token_usage=max_pool_usage,
                 **coalesce_inputs,
+                waiting_queue=self.waiting_queue,
             )
 
         ret, running_batch = self._get_new_batch_prefill_raw(
