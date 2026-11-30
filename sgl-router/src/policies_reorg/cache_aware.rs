@@ -69,7 +69,7 @@ impl CacheSource {
             }
             Self::Remote { index, block_size } => (index, block_size),
         };
-        let Some(hashes) = oracle.block_hashes(tokens, namespace) else {
+        let Some(hashes) = oracle.indexer_block_hashes(tokens, namespace) else {
             return Ok(None);
         };
         let query_blocks = hashes.len();

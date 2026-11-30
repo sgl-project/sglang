@@ -699,7 +699,9 @@ async fn lookup_prefix_matches(
         .as_ref()
         .zip(tokens)
         .and_then(|(index, tokens)| {
-            let hashes = ctx.block_size_oracle.block_hashes(&tokens.ids, namespace)?;
+            let hashes = ctx
+                .block_size_oracle
+                .indexer_block_hashes(&tokens.ids, namespace)?;
             Some((index, hashes))
         });
     let signal = match remote {

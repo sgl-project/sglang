@@ -22,9 +22,17 @@
 //! without changing the oracle's public surface.
 
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::CacheNamespace;
+
+fn use_legacy_indexer_salt() -> bool {
+    static LEGACY: OnceLock<bool> = OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        std::env::var("SGL_ROUTER_INDEXER_LEGACY_SALT")
+            .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
+    })
+}
 
 /// Tri-state for the bigram flag: distinguishes "not yet reported" from an
 /// established `false`, so [`BlockSizeOracle::set_bigram`] can be first-wins
@@ -120,6 +128,22 @@ impl BlockSizeOracle {
     pub fn block_hashes(&self, token_ids: &[u32], namespace: &CacheNamespace) -> Option<Vec<i64>> {
         let block_size = self.get()? as usize;
         Some(namespace.block_hashes(token_ids, block_size, self.is_bigram()))
+    }
+
+    /// External KV Indexer block hashes (`storage_namespace_seed` by default to
+    /// match `UnifiedRadixCache` / Supernode `ReadyEvents`; set
+    /// `SGL_ROUTER_INDEXER_LEGACY_SALT=1` for legacy KV-event salt hashing).
+    pub fn indexer_block_hashes(
+        &self,
+        token_ids: &[u32],
+        namespace: &CacheNamespace,
+    ) -> Option<Vec<i64>> {
+        if use_legacy_indexer_salt() {
+            self.block_hashes(token_ids, namespace)
+        } else {
+            let block_size = self.get()? as usize;
+            Some(namespace.storage_block_hashes(token_ids, block_size, self.is_bigram()))
+        }
     }
 
     /// The block size and hashing mode together. `None` until both the size
