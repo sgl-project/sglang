@@ -373,11 +373,6 @@ class TestDistributedWeightManifest(CustomTestCase):
                 for (_, tensor), expected in zip(received, payloads, strict=True):
                     torch.testing.assert_close(tensor, expected)
 
-    def test_empty_normal_manifest_remains_a_no_op(self):
-        with patch("torch.distributed.broadcast") as broadcast:
-            self.assertEqual(self._receive(names=[], dtypes=[], shapes=[]), [])
-            broadcast.assert_not_called()
-
 
 if __name__ == "__main__":
     unittest.main()

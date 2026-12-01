@@ -22,6 +22,8 @@ class TestUnifiedQwen3HiCacheCP(UnifiedRadixTreeTestMixin, CustomTestCase):
     hicache_io_backend = "kernel"
     hicache_mem_layout = "page_first"
     max_running_requests = 32
+    # Leave room for the few-shot prompt in the deliberately small KV pool.
+    gsm8k_max_new_tokens = 9000
     kl_threshold = 0.005
     gsm8k_threshold = 0.7
 
