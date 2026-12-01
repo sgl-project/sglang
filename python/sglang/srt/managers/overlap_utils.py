@@ -149,10 +149,7 @@ def resolve_forward_inputs(
                 batch.mix_running_indices.record_stream(
                     torch.get_device_module(batch.device).current_stream()
                 )
-            if (
-                not batch.spec_algorithm.is_none()
-                and get_schedule().next_step_launches_before_result
-            ):
+            if not batch.spec_algorithm.is_none() and get_schedule().decode_result_lags:
                 future_map.resolve_mixed_spec_tails(batch)
             decode_gpu = future_map.output_tokens_buf[batch.mix_running_indices]
             if _DEBUG_ASSERT:
@@ -175,10 +172,7 @@ def resolve_forward_inputs(
 
     # Only the overlap path relays spec extras through the future_map; the
     # synchronous (non-overlap) V2 path installs next_draft_input directly.
-    if (
-        not batch.spec_algorithm.is_none()
-        and get_schedule().next_step_launches_before_result
-    ):
+    if not batch.spec_algorithm.is_none() and get_schedule().decode_result_lags:
         future_map._resolve_spec_extras(batch)
     return False
 

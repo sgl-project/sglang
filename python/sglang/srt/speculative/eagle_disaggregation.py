@@ -148,7 +148,7 @@ def build_eagle_disagg_draft_input(
     )
     spec_info.capture_hidden_mode = CaptureHiddenMode.LAST
 
-    if get_schedule().next_step_launches_before_result:
+    if get_schedule().decode_result_lags:
         spec_info.future_dsa_topk_indices_available = dsa_topk_indices is not None
         spec_info.future_indices = batch.req_pool_indices
         # Seed the relay buf with the known seq_lens; publish's chained record

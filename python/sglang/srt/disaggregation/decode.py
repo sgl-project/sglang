@@ -1430,7 +1430,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     extra_reserved_reqs=len(resumed_reqs),
                 )
 
-            if get_schedule().next_step_launches_before_result:
+            if get_schedule().decode_result_lags:
                 # A request that finished last step can still have its forward in
                 # flight, writing slots this request was just given.
                 self.scheduler.schedule_stream.wait_stream(
@@ -2422,7 +2422,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 [to_host(indices) for indices in payload] for payload in state_indices
             ]
             # Fence both the D2H and the prior forward before exposing reused pages.
-            if get_schedule().next_step_launches_before_result:
+            if get_schedule().decode_result_lags:
                 forward_done = self.scheduler.device_module.Event()
                 forward_done.record(stream=self.scheduler.forward_stream)
                 torch.cuda.current_stream().wait_event(forward_done)
@@ -2436,7 +2436,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         to_device = metadata_kwargs.get("destination") != KVTransferDestination.HOST
         held = (
             readback_ready is None
-            and get_schedule().next_step_launches_before_result
+            and get_schedule().decode_result_lags
             and not self._defer_publish
             and to_device
         )
@@ -4265,7 +4265,7 @@ class SchedulerDisaggregationDecodeMixin:
         if batch is None:
             return None
         nonblocking = self._nonblocking_admit_in_scope(batch)
-        if get_schedule().next_step_launches_before_result and not nonblocking:
+        if get_schedule().decode_result_lags and not nonblocking:
             # A finished request can still have a redundant forward writing a
             # row the admitted request will seed.
             self.schedule_stream.wait_stream(self.forward_stream)
@@ -4299,7 +4299,7 @@ class SchedulerDisaggregationDecodeMixin:
             and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
             # The fence it avoids exists only when a finished request may
             # still have its next forward in flight.
-            and get_schedule().next_step_launches_before_result
+            and get_schedule().decode_result_lags
             and self.spec_algorithm.is_eagle()
             and not self.enable_hisparse
             # Cache checkpointing may free/rebind allocator pages on this stream;
@@ -4506,7 +4506,7 @@ class SchedulerDisaggregationDecodeMixin:
         # copy is recorded by are built on the schedule stream, where page moves
         # read them: on the forward stream they would not exist yet.
         on_forward = get_memory().hicache_io_backend == "kernel"
-        if not on_forward and get_schedule().next_step_launches_before_result:
+        if not on_forward and get_schedule().decode_result_lags:
             # A finished request can still have one redundant forward in flight,
             # and a copy may write a reused row: order the copies after it. Fence
             # only the copy stream, as HiCache loads do: index preparation must

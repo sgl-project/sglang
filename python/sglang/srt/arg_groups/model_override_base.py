@@ -274,8 +274,8 @@ def startup_weight_load_overlap_of(cfg: Any) -> bool:
     return cfg.startup_weight_load_mode == "overlap"
 
 
-def next_step_launches_before_result_of(cfg: Any) -> bool:
-    """`next_step_launches_before_result`: the overlap loop only, which the
+def decode_result_lags_of(cfg: Any) -> bool:
+    """`decode_result_lags`: the overlap loop only, which the
     scheduler selects after the PP loop. MLX runs its own overlap loop on
     mx.async_eval, which none of the readers cover."""
     from sglang.srt.hardware_backend.mlx.runtime import use_mlx
@@ -290,7 +290,7 @@ def max_forwards_in_flight_of(cfg: Any) -> int:
     right before it relaunches it."""
     if cfg.pp_size > 1:
         return cfg.pp_size + cfg.pp_async_batch_depth - 1
-    return int(next_step_launches_before_result_of(cfg))
+    return int(decode_result_lags_of(cfg))
 
 
 def decode_state_free_radix_of(cfg: Any) -> bool:

@@ -61,7 +61,7 @@ def worker(rank, path):
             page_size=4,
             max_running_requests=128,
             mamba_full_memory_ratio=1 / 9,
-            next_step_launches_before_result=True,
+            decode_result_lags=True,
         ),
         get_exec().mamba.override(enable_mamba_extra_buffer=True),
     ):
@@ -239,7 +239,7 @@ def admission_worker(rank, path):
                 max_running_requests=8,
                 max_total_tokens=None,
                 mamba_full_memory_ratio=1 / 9,
-                next_step_launches_before_result=False,
+                decode_result_lags=False,
             ),
             get_exec().mamba.override(enable_mamba_extra_buffer=False),
         ):
@@ -303,7 +303,7 @@ class TestPipelineAdmission(CustomTestCase):
                     max_running_requests=8,
                     max_total_tokens=user_cap,
                     mamba_full_memory_ratio=1 / 9,
-                    next_step_launches_before_result=False,
+                    decode_result_lags=False,
                 ),
                 get_exec().mamba.override(enable_mamba_extra_buffer=False),
             ):

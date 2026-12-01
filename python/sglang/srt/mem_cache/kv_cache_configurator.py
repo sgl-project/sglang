@@ -1312,7 +1312,7 @@ class KVCacheConfigurator:
                     if _pd_prefill_skips_mamba_spec_state()
                     else max_speculative_num_draft_tokens()
                 ),
-                next_step_launches_before_result=get_schedule().next_step_launches_before_result,
+                decode_result_lags=get_schedule().decode_result_lags,
                 decode_pre_alloc_size=decode_pre_alloc_size,
                 mamba_full_memory_ratio=get_schedule().mamba_full_memory_ratio,
             ),
@@ -1727,7 +1727,7 @@ class KVCacheConfigurator:
             speculative_eagle_topk=get_spec().speculative_eagle_topk,
             enable_mamba_extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
             pre_alloc_size=pre_alloc_size,
-            enable_overlap_schedule=get_schedule().next_step_launches_before_result,
+            enable_overlap_schedule=get_schedule().decode_result_lags,
             mamba_size=get_schedule().max_mamba_cache_size,
             start_layer=self.layer_info.start_layer,
             **self._get_ple_req_pool_kwargs(),
@@ -1800,7 +1800,7 @@ class KVCacheConfigurator:
                 else max_speculative_num_draft_tokens()
             ),
             speculative_eagle_topk=get_spec().speculative_eagle_topk,
-            enable_overlap_schedule=get_schedule().next_step_launches_before_result,
+            enable_overlap_schedule=get_schedule().decode_result_lags,
             start_layer=self.layer_info.start_layer,
             enable_linear_replayssm=get_exec().mamba.enable_linear_replayssm,
             linear_replayssm_cache_len=get_exec().mamba.linear_replayssm_cache_len,
@@ -3462,7 +3462,7 @@ class KVCacheConfigurator:
                 return 1
             return 1 + get_mamba_tracking_slots(
                 extra_buffer=True,
-                overlap=get_schedule().next_step_launches_before_result,
+                overlap=get_schedule().decode_result_lags,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
             )
 
@@ -3473,13 +3473,13 @@ class KVCacheConfigurator:
 
         additional_ratio = 0
         if get_exec().mamba.enable_mamba_extra_buffer:
-            if not get_schedule().next_step_launches_before_result:
+            if not get_schedule().decode_result_lags:
                 assert not get_exec().mamba.enable_mamba_extra_buffer_lazy, (
                     "Lazy extra buffer requires overlap schedule (--disable-overlap-schedule is incompatible)"
                 )
             additional_ratio = get_mamba_tracking_slots(
                 extra_buffer=True,
-                overlap=get_schedule().next_step_launches_before_result,
+                overlap=get_schedule().decode_result_lags,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
             )
         elif skip_decode_lock:
@@ -3751,7 +3751,7 @@ class KVCacheConfigurator:
                 radix_cache=not get_memory().disable_radix_cache,
                 decode_only=get_disagg().disaggregation_mode == "decode",
                 extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
-                overlap=schedule.next_step_launches_before_result,
+                overlap=schedule.decode_result_lags,
                 lazy=get_exec().mamba.enable_mamba_extra_buffer_lazy,
                 skip_decode_lock=envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get(),
             ),

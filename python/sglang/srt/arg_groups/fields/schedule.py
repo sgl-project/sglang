@@ -24,8 +24,8 @@ class Schedule(msgspec.Struct):
     _NS_PATH = "schedule"
 
     # ---- derived: computed at publish from the leaves below.
-    next_step_launches_before_result = Derived(
-        fn="sglang.srt.arg_groups.model_override_base.next_step_launches_before_result_of",
+    decode_result_lags = Derived(
+        fn="sglang.srt.arg_groups.model_override_base.decode_result_lags_of",
         doc="Whether a request's next decode step is built and launched before "
         "its previous step's sampled result is processed: its inputs come from "
         "the device relay, and a request seen as finished may still have one "

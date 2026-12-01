@@ -95,7 +95,7 @@ class SchedulerDllmMixin:
     ):
         # Commits every row without a membership check, so no step may be in
         # flight when a request leaves; server args turn overlap off for dLLM.
-        assert not get_schedule().next_step_launches_before_result, (
+        assert not get_schedule().decode_result_lags, (
             "dLLM requires overlap scheduling off"
         )
         if result.copy_done is not None:

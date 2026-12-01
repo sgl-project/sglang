@@ -5182,7 +5182,7 @@ class Scheduler(
                 new_batch.mix_with_running(running_batch)
                 new_batch.decoding_reqs = running_batch.reqs
                 if (
-                    not get_schedule().next_step_launches_before_result
+                    not get_schedule().decode_result_lags
                     and not self.spec_algorithm.is_none()
                 ):
                     # Non-overlap spec never writes the relay; stash the
@@ -7444,7 +7444,7 @@ def _dispatch_event_loop_once(scheduler: Scheduler):
     scheduler.enable_skip_finishing_decode = False
     scheduler.loop_steps = scheduler._normal_loop_steps()
     # The overlap loops are the ones that launch a step before the last result.
-    overlap = get_schedule().next_step_launches_before_result
+    overlap = get_schedule().decode_result_lags
     disaggregation_mode: DisaggregationMode = scheduler.disaggregation_mode
     if disaggregation_mode == DisaggregationMode.NULL:
         if get_parallel().pp_size > 1:

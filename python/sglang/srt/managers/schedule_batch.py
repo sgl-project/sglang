@@ -1761,7 +1761,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.mamba_track_mask_cpu = track_mask_cpu.tolist()
             self.mamba_track_mask_next_cpu = (
                 (track_remainders_cpu == mamba_track_interval - 1).tolist()
-                if get_schedule().next_step_launches_before_result
+                if get_schedule().decode_result_lags
                 else None
             )
             # ScheduleBatch.copy() snapshots the list of requests, but the Req

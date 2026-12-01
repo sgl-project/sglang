@@ -81,7 +81,7 @@ class UnifiedBuildContext(msgspec.Struct, frozen=True, kw_only=True):
     enable_mamba_extra_buffer: bool = False
     enable_mamba_extra_buffer_lazy: bool = False
     speculative_num_draft_tokens: Optional[int] = None
-    next_step_launches_before_result: bool = False
+    decode_result_lags: bool = False
     decode_pre_alloc_size: int = 0
     # Logged only: the state share governs the total budget, not the split.
     mamba_full_memory_ratio: Optional[float] = None
@@ -454,7 +454,7 @@ def build_unified_pools(
         or StateSlotStrategy(
             radix_cache=sizing.radix_cache,
             extra_buffer=ctx.enable_mamba_extra_buffer,
-            overlap=ctx.next_step_launches_before_result,
+            overlap=ctx.decode_result_lags,
             lazy=ctx.enable_mamba_extra_buffer_lazy,
         ),
         pre_alloc_rows=ctx.decode_pre_alloc_size,

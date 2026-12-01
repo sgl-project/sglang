@@ -646,7 +646,7 @@ class TpModelWorker(BaseTpWorker):
 
     def _delays_sample(self, forward_batch: ForwardBatch) -> bool:
         """Whether sampling waits until the last batch's result is processed."""
-        if not get_schedule().next_step_launches_before_result or self.enable_spec:
+        if not get_schedule().decode_result_lags or self.enable_spec:
             return False
         facts = forward_batch.sampling_info.facts
         if facts.grammar:
