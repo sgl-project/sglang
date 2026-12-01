@@ -34,7 +34,7 @@ enum class DwdpGatherMode {
 
 using enum DwdpGatherMode;
 
-inline constexpr int kDwdpMaxOps = 64;
+inline constexpr int kDwdpMaxOps = 128;
 inline constexpr uint32_t kDwdpTmaTileBytes = 49152;  // 48 KB per TMA stage
 inline constexpr int kDwdpTmaStages = 4;              // 4 x 48 KB = 192 KB smem
 inline constexpr int kDwdpTmaLoadAhead = 2;           // 2 loads (96 KB) + 2 stores (96 KB) in flight

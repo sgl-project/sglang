@@ -46,6 +46,12 @@ class ShardStore:
         self.shard: Optional[torch.Tensor] = None
         self.peers: List[torch.Tensor] = []
         self.dummy_load = dummy_load
+        self._gather_mode = None
+        self._gather_ctas = 32
+        self._all_1d = True
+        self._gather_tensors: List[
+            Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+        ] = []
         # Per unit: piece index -> disjoint row ranges [x, y) loaded so far.
         self._loaded: List[Dict[int, List[Tuple[int, int]]]] = [
             {} for _ in self.unit_layers
@@ -127,7 +133,25 @@ class ShardStore:
             "FABRIC" if use_fabric else "POSIX fd",
             time.perf_counter() - t0,
         )
-        self._ops = [self._build_ops(u) for u in range(len(self.layouts))]
+        self._all_1d = True
+        self._ops = []
+        self._gather_tensors = []
+        for u in range(len(self.layouts)):
+            peer_groups, gather_t = self._build_ops(u)
+            self._ops.append(peer_groups)
+            self._gather_tensors.append(gather_t)
+            if gather_t is None:
+                self._all_1d = False
+
+    def enable_sm_gather(self, mode, num_ctas: int) -> bool:
+        """Use SM fabric gather (TMA/vector) for 1D-only stores on a shared DWDP stream."""
+        if mode is None or not self._all_1d:
+            return False
+        if any(gt is None or gt[0].numel() > 128 for gt in self._gather_tensors):
+            return False
+        self._gather_mode = mode
+        self._gather_ctas = num_ctas
+        return True
 
     def _piece(self, u: int, i: int) -> torch.Tensor:
         pc = self.layouts[u].pieces[i]
@@ -206,7 +230,7 @@ class ShardStore:
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
 
-    def _build_ops(self, u: int) -> list:
+    def _build_ops(self, u: int):
         from cuda.bindings import driver as drv
 
         slot = self.slots[u % self.slots.shape[0]]
@@ -216,6 +240,10 @@ class ShardStore:
         # round-robin peer transfers across a shared multi-stream CE pool with direct
         # CUDA driver calls (no PyTorch dispatch overhead on the eager hot path).
         peer_groups: List[List[tuple]] = []
+        dst_list: List[int] = []
+        src_list: List[int] = []
+        len_list: List[int] = []
+        all_1d_aligned = True
         last_src_rank = None
         for op in self.layouts[u].copy_ops(self.group_rank):
             if op.src_rank != last_src_rank:
@@ -226,7 +254,13 @@ class ShardStore:
             if not op.dst_pitch:
                 nbytes = op.rows * op.cols * es
                 peer_groups[-1].append((dst_ptr, src_ptr, nbytes))
+                if (dst_ptr | src_ptr | nbytes) & 15:
+                    all_1d_aligned = False
+                dst_list.append(dst_ptr)
+                src_list.append(src_ptr)
+                len_list.append(nbytes)
                 continue
+            all_1d_aligned = False
             # Copy-engine strided copy; a torch copy into the strided view would launch a kernel.
             args = drv.CUDA_MEMCPY2D()
             args.srcMemoryType = drv.CUmemorytype.CU_MEMORYTYPE_DEVICE
@@ -238,11 +272,38 @@ class ShardStore:
             args.WidthInBytes = op.cols * es
             args.Height = op.rows
             peer_groups[-1].append((None, args, 0))
-        return peer_groups
+        gather_t = (
+            (
+                torch.tensor(dst_list, dtype=torch.int64),
+                torch.tensor(src_list, dtype=torch.int64),
+                torch.tensor(len_list, dtype=torch.int64),
+            )
+            if all_1d_aligned and dst_list
+            else None
+        )
+        return peer_groups, gather_t
 
     def copy_unit(
         self, u: int, streams: Sequence[torch.cuda.Stream] | torch.cuda.Stream
     ) -> None:
+        if self._gather_mode is not None:
+            from sglang.kernels.ops.communication.dwdp_fabric_gather import (
+                dwdp_fabric_gather,
+            )
+
+            s = streams if isinstance(streams, torch.cuda.Stream) else streams[0]
+            dst_ptrs, src_ptrs, nbytes = self._gather_tensors[u]
+            dwdp_fabric_gather(
+                dst_ptrs,
+                src_ptrs,
+                nbytes,
+                num_ctas=self._gather_ctas,
+                device_id=self.device.index,
+                stream=s,
+                mode=self._gather_mode,
+            )
+            return
+
         from cuda.bindings import driver as drv
 
         if isinstance(streams, torch.cuda.Stream):

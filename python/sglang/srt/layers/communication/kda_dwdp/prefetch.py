@@ -37,6 +37,16 @@ class SlotPrefetcher:
         self._pending: Dict[int, Tuple[torch.cuda.Event, ...]] = {}
         self._issued: List[int] = []
 
+    def set_streams(self, streams: Sequence[torch.cuda.Stream]) -> None:
+        """Rebind this prefetcher to a shared copy stream pool (before first forward)."""
+        if self._pending:
+            raise RuntimeError("SlotPrefetcher.set_streams called with pending copies")
+        self._streams = tuple(streams)
+        self._ready = [
+            tuple(torch.cuda.Event() for _ in self._streams)
+            for _ in range(self.num_slots)
+        ]
+
     def issue(self, unit: int) -> None:
         if unit not in self._pending:
             self._issue(unit)

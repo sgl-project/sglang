@@ -15,7 +15,7 @@ from sglang.srt.layers.moe.dwdp.weight_buffer import WeightBuffer
 
 logger = logging.getLogger(__name__)
 
-_MAX_GATHER_OPS = 64
+_MAX_GATHER_OPS = 128
 
 
 def _resolve_gather_config(num_ops: int, all_16b_aligned: bool):
@@ -109,11 +109,10 @@ class DWDPWeightManager:
                     if (dp | sp | nbytes) & 15:
                         all_16b = False
                 per_peer.append(ops)
-            # Order gather ops by (weight, rotated_peer) so adjacent CTAs pull the
-            # same weight from disjoint peers simultaneously.
-            for w_idx in range(len(self._weight_names)):
-                for peer_ops in per_peer:
-                    dp, sp, nb = peer_ops[w_idx]
+            # Order gather ops by (rotated_peer, weight) so each peer is an exact
+            # 1/(N-1) contiguous slice of total_tiles across the CTA grid.
+            for peer_ops in per_peer:
+                for dp, sp, nb in peer_ops:
                     dst_list.append(dp)
                     src_list.append(sp)
                     len_list.append(nb)
@@ -142,6 +141,18 @@ class DWDPWeightManager:
     @property
     def weight_buffer(self) -> WeightBuffer:
         return self._weight_buffer
+
+    @property
+    def copy_stream(self) -> torch.cuda.Stream:
+        return self._copy_streams[0]
+
+    @property
+    def gather_mode(self):
+        return self._gather_mode
+
+    @property
+    def gather_ctas(self) -> int:
+        return self._gather_ctas
 
     def is_moe_layer(self, layer_idx: int) -> bool:
         return layer_idx in self._moe_layer_set

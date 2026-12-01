@@ -115,7 +115,10 @@ class DwdpWeights:
         in_blocks = len(in_proj.output_sizes) if hasattr(in_proj, "output_sizes") else 1
         if in_proj.weight.shape[0] % (in_blocks * self._group_size) != 0:
             return False
-        if out_proj.weight.shape[1] % self._group_size != 0:
+        if (
+            out_proj.weight.shape[0] % self._group_size != 0
+            and out_proj.weight.shape[1] % self._group_size != 0
+        ):
             return False
         return True
 
@@ -130,8 +133,11 @@ class DwdpWeights:
         in_w, out_w = in_proj.weight, out_proj.weight
         is_merged = hasattr(in_proj, "output_sizes")
         in_blocks = len(in_proj.output_sizes) if is_merged else 1
+        # Row-shard out_proj when rows divide group_size so every gather op is 1D
+        # contiguous (zero cuMemcpy2DAsync, and compatible with 1D SM TMA gather).
+        out_row_blocks = 1 if out_w.shape[0] % self._group_size == 0 else 0
         layout = UnitLayout(
-            [(tuple(in_w.shape), in_blocks), (tuple(out_w.shape), 0)],
+            [(tuple(in_w.shape), in_blocks), (tuple(out_w.shape), out_row_blocks)],
             self._group_size,
         )
         if self._store is None:
@@ -258,6 +264,20 @@ class DwdpWeights:
             replicated_b / 1e9,
         )
 
+    def attach_to_expert_dwdp(
+        self,
+        stream: torch.cuda.Stream,
+        gather_mode=None,
+        gather_ctas: int = 32,
+    ) -> bool:
+        """Share Expert DWDP's single FIFO copy stream (and SM TMA gather when 1D)."""
+        self._streams = (stream,)
+        if self._prefetch is not None:
+            self._prefetch.set_streams(self._streams)
+        if self._store is not None and gather_mode is not None:
+            return self._store.enable_sm_gather(gather_mode, gather_ctas)
+        return False
+
     def finish_load(self) -> None:
         self._store.finish_load()
 
@@ -382,6 +402,25 @@ class KdaDwdp:
             self.latent = None
         if self.mla is not None and not self.mla.is_bound:
             self.mla = None
+
+    def attach_to_expert_dwdp(
+        self,
+        stream: torch.cuda.Stream,
+        gather_mode=None,
+        gather_ctas: int = 32,
+    ) -> None:
+        """Route all dense DWDP families onto Expert DWDP's FIFO stream in deadline order."""
+        self._streams = [stream]
+        tma_families = []
+        for w in self._families:
+            if w.attach_to_expert_dwdp(stream, gather_mode, gather_ctas):
+                tma_families.append(w.name)
+        logger.info(
+            "KDA DWDP attached to Expert DWDP FIFO copy stream (SM %s on %s, ctas=%d)",
+            gather_mode.name if gather_mode is not None else "CE",
+            tma_families if tma_families else "none (CE fallback)",
+            gather_ctas,
+        )
 
     def finish_load(self) -> None:
         for w in self._families:

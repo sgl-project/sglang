@@ -144,6 +144,24 @@ class DwdpManager:
             )
         self._allgather_small_params(moe_layers, group, exclude=prefetched_names)
 
+        # In attached Full DWDP mode (both --dwdp-size and --kda-dwdp-size active),
+        # share the expert prefetch FIFO copy stream & SM TMA gather with KdaDwdp
+        # so dense gathers execute in deadline order without competing asynchronously
+        # on NVLink against expert prefetches.
+        inner = (
+            model.language_model
+            if hasattr(model, "language_model") and model.language_model is not None
+            else model
+        )
+        decoder = inner.model if hasattr(inner, "model") else inner
+        kda_dwdp = getattr(decoder, "kda_dwdp", None)
+        if kda_dwdp is not None and hasattr(kda_dwdp, "attach_to_expert_dwdp"):
+            kda_dwdp.attach_to_expert_dwdp(
+                self._weight_manager.copy_stream,
+                self._weight_manager.gather_mode,
+                self._weight_manager.gather_ctas,
+            )
+
         logger.info("DWDP setup complete.")
 
     def prefetch_first_layers(self) -> None:
