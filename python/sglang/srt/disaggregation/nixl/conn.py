@@ -2085,8 +2085,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     )
                 ):
                     self._pop_staging_outstanding(room)
-                    self.transfer_infos.pop(room, None)
-                    self.req_to_decode_prefix_len.pop(room, None)
+                    self._purge_room_state(
+                        room,
+                        terminal_status=self.request_status.get(room),
+                        purge_request_status=False,
+                        purge_deferred_ack_targets=False,
+                    )
                     if self.enable_staging and self._staging_ctx is not None:
                         self._staging_ctx.prefetched_rooms.discard(room)
                         # Snapshot first: the scheduler thread adds concurrently.
@@ -3731,6 +3735,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
 
         self._handle_deferred_abort_ack(notification)
+        if self._staging_outstanding.get(room_to_be_aborted, 0) <= 0:
+            self._purge_room_state(
+                room_to_be_aborted,
+                terminal_status=KVPoll.Failed,
+                purge_request_status=False,
+                purge_deferred_ack_targets=False,
+            )
         return True
 
     def _handle_deferred_abort_ack(self, notification: AbortNotification) -> None:

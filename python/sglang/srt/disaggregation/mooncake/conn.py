@@ -3770,8 +3770,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     or status == KVPoll.Success
                     or (kv_chunk.is_last_chunk and status == KVPoll.Failed)
                 ):
-                    self.transfer_infos.pop(kv_chunk.room, None)
-                    self.req_to_decode_prefix_len.pop(kv_chunk.room, None)
+                    self._purge_room_state(
+                        kv_chunk.room,
+                        terminal_status=status,
+                        purge_request_status=False,
+                        purge_deferred_ack_targets=False,
+                    )
                     if self.enable_staging:
                         # Purge prefetch bookkeeping for the finished room.
                         # Snapshot first: the scheduler thread adds concurrently.
@@ -3811,6 +3815,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._handle_deferred_abort_notification(notification, room_active)
         else:
             self._handle_legacy_abort_notification(notification, room_active)
+        if self._staging_outstanding.get(room, 0) <= 0:
+            self._purge_room_state(
+                room,
+                terminal_status=KVPoll.Failed,
+                purge_request_status=False,
+                purge_deferred_ack_targets=False,
+            )
         return True
 
     def _handle_deferred_abort_notification(
