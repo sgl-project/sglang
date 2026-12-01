@@ -1475,10 +1475,11 @@ def test_fused_marlin_moe_mxfp8_router_weight_placement(
     )
     route_weights = weights.float()[..., None]
     expert_inputs = x.float()[:, None].expand(m, topk, k)
+    gate_up = torch.einsum("mrk,mrnk->mrn", expert_inputs, ref13[ids]).bfloat16()
     if apply_router_weight_on_input:
-        expert_inputs = expert_inputs * route_weights
-    gate_up = torch.einsum("mrk,mrnk->mrn", expert_inputs, ref13[ids])
-    gate, up = gate_up.bfloat16().float().chunk(2, dim=-1)
+        # The kernel scales GEMM1's BF16 output rows by the weight in BF16.
+        gate_up = gate_up * route_weights.bfloat16()
+    gate, up = gate_up.float().chunk(2, dim=-1)
     act = (torch.nn.functional.silu(gate) * up).bfloat16().float()
     routes = torch.einsum("mrn,mrkn->mrk", act, ref2[ids])
     if not apply_router_weight_on_input and combine != "unweighted_rows":
