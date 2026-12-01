@@ -62,6 +62,90 @@ def _quantize_npu_indexer_activation(x, hadamard, dst_type, scale_type):
     return quantized.reshape(x.shape), scale.to(scale_type).reshape(x.shape[:-1])
 
 
+@lru_cache(maxsize=1)
+def load_npu_mxfp4_indexer_ops():
+    try:
+        from sgl_kernel_npu.operators.indexer import (
+            quant_lightning_indexer_dsl,
+            quant_lightning_indexer_metadata_dsl,
+        )
+
+        fp4_dtype = torch_npu.float4_e2m1fn_x2
+    except (ImportError, AttributeError) as exc:
+        raise RuntimeError(
+            "MXFP4 indexer requires the Ascend 950 QLI DSL bindings in "
+            "sgl-kernel-npu and FP4 dynamic quantization in torch-npu."
+        ) from exc
+    return fp4_dtype, quant_lightning_indexer_dsl, quant_lightning_indexer_metadata_dsl
+
+
+def _quantize_npu_mxfp4_indexer(x, hadamard):
+    fp4_dtype, _, _ = load_npu_mxfp4_indexer_ops()
+    if x.numel() == 0:
+        return (
+            x.new_empty((*x.shape[:-1], 64), dtype=torch.uint8),
+            x.new_empty((*x.shape[:-1], 4), dtype=torch.uint8),
+        )
+    packed, scale = torch_npu.npu_dynamic_mx_quant(x @ hadamard, dst_type=fp4_dtype)
+    return (
+        packed.view(torch.uint8).reshape(*x.shape[:-1], 64),
+        scale.view(torch.uint8).reshape(*x.shape[:-1], 4),
+    )
+
+
+def _score_npu_mxfp4_indexer(
+    query, key, weights, key_scale, seq_lens_q, seq_lens_k, block_table, topk, hadamard
+):
+    _, score, make_metadata = load_npu_mxfp4_indexer_ops()
+    query, query_scale = _quantize_npu_mxfp4_indexer(query, hadamard)
+    # DSA v1 stores the cumulative ends; the DSL consumes a leading zero too.
+    ends_q = seq_lens_q.to(device=query.device, dtype=torch.int32)
+    cu_q = torch.cat((ends_q.new_zeros(1), ends_q))
+    used_k = seq_lens_k.to(device=query.device, dtype=torch.int32)
+    metadata = make_metadata(
+        cu_seqlens_q=cu_q,
+        seqused_q=None,
+        seqused_k=used_k,
+        cmp_residual_k=None,
+        batch_size=used_k.numel(),
+        num_heads_q=query.shape[1],
+        num_heads_k=1,
+        head_dim=128,
+        topk=topk,
+        mask_mode=3,
+        cmp_ratio=1,
+        layout_q="TND",
+        layout_k="PA_BBND",
+    )
+    # This DSL uses mode 1 for packed FP4, as in the V4.1 A5 path.
+    indices, *_ = score(
+        q=query,
+        k=key,
+        w=weights.reshape(-1, query.shape[1]).float(),
+        descale_q=query_scale.reshape(*query.shape[:-1], 2, 2),
+        descale_k=key_scale.view(*key.shape[:-1], 2, 2),
+        cu_seqlens_q=cu_q,
+        cu_seqlens_k=None,
+        seqused_q=None,
+        seqused_k=used_k,
+        cmp_residual_k=None,
+        block_table=block_table.to(torch.int32),
+        output_idx_offset=None,
+        metadata=metadata,
+        topk=topk,
+        quant_mode=1,
+        max_seqlen_q=-1,
+        mask_mode=3,
+        cmp_ratio=1,
+        layout_q="TND",
+        layout_k="PA_BBND",
+        return_value=False,
+        candidate_topk_blocks=-1,
+        candidate_block_size=-1,
+    )
+    return indices.view(query.shape[0], topk).to(torch.int32)
+
+
 def plan_indexer_query_shard(
     prefix_lens: List[int], extend_lens: List[int], tp_size: int, tp_rank: int
 ):
@@ -555,12 +639,15 @@ class DSANPUIndexerMixin:
                 "Use --kv-cache-dtype bfloat16; INT8 model weights remain supported."
             )
         if use_quant_indexer:
-            k, k_scale = _quantize_npu_indexer_activation(
-                k,
-                pool.indexer_hadamard_128,
-                pool.index_k_store_dtype,
-                pool.index_k_scale_dtype,
-            )
+            if getattr(pool, "indexer_kv_store_mxfp4", False):
+                k, k_scale = _quantize_npu_mxfp4_indexer(k, pool.indexer_hadamard_128)
+            else:
+                k, k_scale = _quantize_npu_indexer_activation(
+                    k,
+                    pool.indexer_hadamard_128,
+                    pool.index_k_store_dtype,
+                    pool.index_k_scale_dtype,
+                )
             pool.set_index_k_scale_buffer(layer_id, indexer_cache_loc, k_scale)
         if getattr(pool, "layer_shard_enabled", False):
             # The split pool caches the CP-gathered full-sequence index rows
@@ -716,7 +803,19 @@ class DSANPUIndexerMixin:
                 actual_seq_lengths_q = shard.actual_seq_lengths_q
                 actual_seq_lengths_kv = shard.actual_seq_lengths_kv
 
-            if use_quant_indexer:
+            if getattr(pool, "indexer_kv_store_mxfp4", False):
+                topk_indices = _score_npu_mxfp4_indexer(
+                    query,
+                    past_key_states,
+                    weights,
+                    pool.get_index_k_scale_buffer(layer_id),
+                    actual_seq_lengths_q,
+                    actual_seq_lengths_kv,
+                    block_table,
+                    self.index_topk,
+                    pool.indexer_hadamard_128,
+                )
+            elif use_quant_indexer:
                 query, query_scale = _quantize_npu_indexer_activation(
                     query,
                     pool.indexer_hadamard_128,

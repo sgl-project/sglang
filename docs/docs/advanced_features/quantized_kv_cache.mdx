@@ -35,6 +35,26 @@ FP4 quantization is currently experimental.
 - **`nvfp4`**: NVIDIA FP4 with 16-value blocks, E4M3 block scales, and a per-tensor global scale.
 - **`fp4_mx_block16`**: An E2M1 block-size-16 compatibility recipe. It is distinct from the standard OCP MXFP4 block-size-32 format.
 
+### MXFP4 DSA indexer (Ascend 950)
+
+On Ascend 950PR/950DT, a DSA model such as GLM-5.2 can opt into the
+experimental MXFP4 indexer with:
+
+```bash
+--kv-cache-dtype bf16 --indexer-kv-cache-dtype mxfp4 \
+  --cuda-graph-backend-prefill disabled --cuda-graph-backend-decode disabled
+```
+
+The indexer stores each 128-element key as 64 bytes of packed E2M1 plus
+four E8M0 scale bytes. It quantizes queries to the same format and uses the
+Ascend QLI DSL operator to select Top-K positions directly from the paged
+index cache. The main attention KV cache retains its configured dtype.
+
+This path requires compatible `torch-npu` and `sgl-kernel-npu` builds with
+the Ascend 950 FP4 dynamic quantization and QLI DSL operators. It requires
+head dimension 128 and a non-FP8 main KV cache. Use colocated eager serving
+with HiCache, KPool, context parallelism and speculative decoding disabled.
+
 ### INT8 Format (Ascend NPU)
 
 `int8` is an Ascend recipe for DSA (sparse MLA) models such as GLM-5.2 on

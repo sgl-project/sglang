@@ -12,7 +12,10 @@ from sglang.srt.hardware_backend.npu.kv_capability import (
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.dcp.layout import localize_dcp_indices
-from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_TOKEN_INT8
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    QUANT_MODE_MXFP4,
+    QUANT_MODE_TOKEN_INT8,
+)
 from sglang.srt.mem_cache.memory_pool import (
     MHATokenToKOnlyPool,
     MHATokenToKVPool,
@@ -768,6 +771,21 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             raise ValueError("FP4 indexer KV cache is not supported on NPU.")
         if index_kpool > 1 and indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
             raise ValueError("INT8 indexer KV cache is not supported with NPU KPool.")
+        self.indexer_kv_store_mxfp4 = indexer_quant_mode == QUANT_MODE_MXFP4
+        if self.indexer_kv_store_mxfp4:
+            if index_head_dim != 128 or index_kpool != 1:
+                raise ValueError(
+                    "MXFP4 indexer cache requires head dim 128 and no KPool."
+                )
+            from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
+                load_npu_mxfp4_indexer_ops,
+            )
+
+            load_npu_mxfp4_indexer_ops()
+        self.index_k_storage_dim = (
+            index_head_dim // 2 if self.indexer_kv_store_mxfp4 else index_head_dim
+        )
+        self.index_k_scale_width = 4 if self.indexer_kv_store_mxfp4 else 1
         self.kv_scale_ue8m0 = kv_scale_ue8m0
         self.kpool_use_compress = index_kpool > 1 and index_kpool_compress
         assert index_kpool <= 1 or self.kpool_use_compress, (
@@ -869,10 +887,15 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             and index_head_dim is not None
             and not (kv_capability is not None and kv_capability.indexer_quant)
         )
-        self.indexer_quant = self.indexer_kv_store_int8 or (
-            kv_capability is not None and kv_capability.indexer_quant
+        self.indexer_quant = (
+            self.indexer_kv_store_mxfp4
+            or self.indexer_kv_store_int8
+            or (kv_capability is not None and kv_capability.indexer_quant)
         )
-        if self.indexer_kv_store_int8:
+        if self.indexer_kv_store_mxfp4:
+            self.index_k_store_dtype = torch.uint8
+            self.index_k_scale_dtype = torch.uint8
+        elif self.indexer_kv_store_int8:
             self.index_k_store_dtype = torch.int8
             self.index_k_scale_dtype = torch.float16
         else:
@@ -1031,7 +1054,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                         + self.index_page_padding,
                         self.index_page_size,
                         1,
-                        self.index_head_dim,
+                        self.index_k_storage_dim,
                     ),
                     dtype=self.index_k_store_dtype,
                     device=self.device,
@@ -1042,7 +1065,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                     )
 
                     self.index_k_scale_buffer = torch.zeros(
-                        (*self.index_k_buffer.shape[:-2], 1),
+                        (*self.index_k_buffer.shape[:-2], self.index_k_scale_width),
                         dtype=self.index_k_scale_dtype,
                         device=self.device,
                     )
@@ -1112,7 +1135,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             ),
             k_width=self.kv_cache_dim,
             v_width=self.kr_cache_dim,
-            index_width=self.index_head_dim or 0,
+            index_width=self.index_k_storage_dim or 0,
         )
 
     def _copy_indices_for_buffer(self, indices, uses_global_slots):
@@ -1272,7 +1295,10 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
 
         # Only an indexer that follows the main KV's byte store is viewed back
         # to the KV dtype; one with its own dtype is returned as stored.
-        if self.index_k_store_dtype == self.store_dtype != self.dtype:
+        if (
+            not self.indexer_kv_store_mxfp4
+            and self.index_k_store_dtype == self.store_dtype != self.dtype
+        ):
             return self.index_k_buffer[self._get_indexer_slot(layer_id)].view(
                 self.dtype
             )
@@ -1316,9 +1342,11 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             f"input scale has to be {scale.dtype=} but it is {self.index_k_scale_dtype=}"
         )
         self._scatter_cache(
-            self.index_k_scale_buffer[self._get_indexer_slot(layer_id)].view(-1, 1),
+            self.index_k_scale_buffer[self._get_indexer_slot(layer_id)].view(
+                -1, self.index_k_scale_width
+            ),
             loc.view(-1, 1),
-            scale.view(-1, 1),
+            scale.view(-1, self.index_k_scale_width),
         )
 
     def _get_disagg_buffer_entries(self):
@@ -1554,7 +1582,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             "set_index_k_buffer (NPU MLA, raw virtual loc)",
         )
 
-        if self.indexer_kv_store_int8:
+        if self.indexer_kv_store_int8 or self.indexer_kv_store_mxfp4:
             assert index_k.dtype == self.index_k_store_dtype, (
                 f"index_k.dtype has to be {self.index_k_store_dtype=} but it is {index_k.dtype=}"
             )
@@ -1571,10 +1599,10 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
 
         self._scatter_cache(
             self.index_k_buffer[self._get_indexer_slot(layer_id)].view(
-                -1, 1, self.index_head_dim
+                -1, 1, self.index_k_storage_dim
             ),
             loc.view(-1, 1),
-            index_k.view(-1, 1, self.index_head_dim),
+            index_k.view(-1, 1, self.index_k_storage_dim),
         )
 
     def _chunk_copy_npu_to_cpu(

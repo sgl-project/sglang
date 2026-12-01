@@ -756,6 +756,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 resolve_npu_kv_capability,
             )
             from sglang.srt.mem_cache.kv_cache_dtype import (
+                QUANT_MODE_MXFP4,
                 QUANT_MODE_TOKEN_INT8,
                 resolve_indexer_quant_mode,
             )
@@ -766,7 +767,11 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 indexer_quant_mode = resolve_indexer_quant_mode(
                     kvc.server_args.indexer_kv_cache_dtype, dtype
                 )
-                if indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
+                if indexer_quant_mode == QUANT_MODE_MXFP4:
+                    # Packed E2M1 plus one E8M0 byte per 32 values.
+                    indexer_size_per_token = index_head_dim // 2 + index_head_dim // 32
+                    element_size = 1
+                elif indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
                     if get_dsa_index_kpool(kvc.model_config.hf_config) > 1:
                         raise ValueError(
                             "INT8 indexer KV cache is not supported with NPU KPool."
