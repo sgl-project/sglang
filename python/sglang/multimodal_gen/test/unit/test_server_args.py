@@ -1149,6 +1149,27 @@ class TestServerArgsPathExpansion(_CudaPlatformTestCase):
         self.assertEqual(server_args.warmup_mode, "request")
 
 
+class TestRocmDefaultAttentionBackend(unittest.TestCase):
+    def _default_backend(self, *, gfx1151: bool) -> str | None:
+        platform = "sglang.multimodal_gen.runtime.platforms.current_platform"
+        with (
+            patch.object(PipelineConfig, "from_kwargs", return_value=PipelineConfig()),
+            mock_cuda_platform(),
+            patch(f"{platform}.is_cuda", return_value=False),
+            patch(f"{platform}.is_rocm", return_value=True),
+            patch(f"{platform}.is_gfx1151", return_value=gfx1151),
+        ):
+            return ServerArgs.from_dict(
+                {"model_path": "/data/my-model"}
+            ).attention_backend
+
+    def test_gfx1151_sets_no_global_default(self):
+        self.assertIsNone(self._default_backend(gfx1151=True))
+
+    def test_other_rocm_archs_keep_aiter(self):
+        self.assertEqual(self._default_backend(gfx1151=False), "aiter")
+
+
 class TestWarmupModeNormalization(unittest.TestCase):
     """`_adjust_warmup` resolves the canonical warmup mode."""
 
