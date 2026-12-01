@@ -60,7 +60,7 @@ def config_compute_dtype(config: GemmaConfig) -> torch.dtype | None:
 
 @dataclass
 class PiGemmaModelOutput:
-    last_hidden_state: torch.Tensor
+    last_hidden_state: torch.Tensor | None
     past_key_values: object | None = None
     hidden_states: tuple[torch.Tensor, ...] | None = None
     attentions: tuple[torch.Tensor, ...] | None = None
@@ -365,6 +365,34 @@ class PiGemmaAttention(nn.Module):
             value_states.view(kv_shape).transpose(1, 2),
         )
 
+    def _rotated_qkv(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        query_states, key_states, value_states = self.project_qkv(hidden_states)
+        cos, sin = position_embeddings
+        query_states, key_states = native_apply_rotary_pos_emb(
+            query_states,
+            key_states,
+            cos,
+            sin,
+            unsqueeze_dim=1,
+        )
+        return query_states, key_states, value_states
+
+    def cache_kv(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        past_key_values: VLADensePrefixCache,
+    ) -> None:
+        """Write this layer's K/V without computing its attention output."""
+        _, key_states, value_states = self._rotated_qkv(
+            hidden_states, position_embeddings
+        )
+        past_key_values.update(key_states, value_states, self.layer_idx)
+
     def _repeat_kv_for_sequence_parallel(
         self,
         states: torch.Tensor,
@@ -382,15 +410,8 @@ class PiGemmaAttention(nn.Module):
         **kwargs,
     ) -> tuple[torch.Tensor, None]:
         input_shape = hidden_states.shape[:-1]
-        query_states, key_states, value_states = self.project_qkv(hidden_states)
-
-        cos, sin = position_embeddings
-        query_states, key_states = native_apply_rotary_pos_emb(
-            query_states,
-            key_states,
-            cos,
-            sin,
-            unsqueeze_dim=1,
+        query_states, key_states, value_states = self._rotated_qkv(
+            hidden_states, position_embeddings
         )
 
         if past_key_values is not None:
@@ -487,6 +508,16 @@ class PiGemmaDecoderLayer(nn.Module):
         hidden_states = self.mlp(hidden_states)
         hidden_states = gated_residual(residual, hidden_states, gate)
         return hidden_states
+
+    def cache_kv(
+        self,
+        hidden_states: torch.Tensor,
+        past_key_values: VLADensePrefixCache,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        adarms_cond: torch.Tensor | None = None,
+    ) -> None:
+        hidden_states, _ = self.input_layernorm(hidden_states, cond=adarms_cond)
+        self.self_attn.cache_kv(hidden_states, position_embeddings, past_key_values)
 
 
 class PiGemmaModel(nn.Module):
@@ -606,6 +637,7 @@ class PiGemmaModel(nn.Module):
         output_hidden_states: bool | None = None,
         cache_position: torch.LongTensor | None = None,
         adarms_cond: torch.Tensor | None = None,
+        kv_cache_only: bool = False,
         **kwargs,
     ) -> PiGemmaModelOutput:
         output_attentions = (
@@ -639,6 +671,8 @@ class PiGemmaModel(nn.Module):
             adarms_cond,
         )
 
+        if kv_cache_only and not use_cache:
+            raise ValueError("kv_cache_only requires use_cache")
         if use_cache and past_key_values is None:
             past_key_values = VLADensePrefixCache()
 
@@ -668,10 +702,23 @@ class PiGemmaModel(nn.Module):
         all_hidden_states = () if output_hidden_states else None
         all_self_attns = () if output_attentions else None
 
-        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+        layers = self.layers[: self.config.num_hidden_layers]
+        for layer_index, decoder_layer in enumerate(layers):
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
             self._layer_to_compute_device(decoder_layer)
+            # Only the K/V cache is consumed, so the last layer's output is dead.
+            if kv_cache_only and layer_index == len(layers) - 1:
+                decoder_layer.cache_kv(
+                    hidden_states, past_key_values, position_embeddings, adarms_cond
+                )
+                self._layer_to_cpu_after_compute(decoder_layer)
+                return PiGemmaModelOutput(
+                    last_hidden_state=None,
+                    past_key_values=past_key_values,
+                    hidden_states=all_hidden_states,
+                    attentions=all_self_attns,
+                )
             layer_outputs = decoder_layer(
                 hidden_states,
                 attention_mask=causal_mask,
@@ -1034,6 +1081,7 @@ class PaliGemmaWithExpertModel(nn.Module):
         inputs_embeds: list[torch.FloatTensor | None],
         use_cache: bool | None,
         adarms_cond: list[torch.Tensor | None] | None = None,
+        prefix_kv_cache_only: bool = False,
     ):
         if adarms_cond is None:
             adarms_cond = [None, None]
@@ -1045,6 +1093,7 @@ class PaliGemmaWithExpertModel(nn.Module):
                 past_key_values=past_key_values,
                 use_cache=use_cache,
                 adarms_cond=adarms_cond[0],
+                kv_cache_only=prefix_kv_cache_only,
             )
             return [
                 prefix_output.last_hidden_state,
@@ -1316,7 +1365,9 @@ class Pi05CoreModel(nn.Module):
             images, image_masks, tokens, token_masks
         )
         self._offload_prefix_image_encoder_after_embed()
-        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+        # Masked tokens never reach a valid query; clamping keeps a missing first
+        # camera from indexing the rotary table at -1.
+        prefix_position_ids = (torch.cumsum(prefix_pad_masks, dim=1) - 1).clamp_(min=0)
         if prefix_full_attention_hint is True:
             prefix_full_attention = True
             attention_mask = None
@@ -1339,6 +1390,7 @@ class Pi05CoreModel(nn.Module):
                 past_key_values=None,
                 inputs_embeds=[prefix_embs, None],
                 use_cache=True,
+                prefix_kv_cache_only=True,
             )
         self._offload_prefix_language_layers_after_prefix()
         return (

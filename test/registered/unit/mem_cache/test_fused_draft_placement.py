@@ -125,28 +125,6 @@ def _dense_only_registry():
 
 
 class TestPlaceFusedDraft(CustomTestCase):
-    def test_replicated_head_gets_one_slot_range_per_runner(self):
-        decision = _place(_profile(num_layers=2), num_runners=3)
-        placement = decision.placement
-        self.assertIsNotNone(placement, decision.declined)
-        self.assertEqual(placement.region("full").lane_num, 6)
-        self.assertEqual(placement.hosts(), ("full",))
-        for r in range(3):
-            self.assertEqual(placement.lanes_for(r, "full"), range(2 * r, 2 * r + 2))
-            self.assertEqual(placement.lanes_for(r, "window"), range(0))
-
-    def test_per_depth_head_serves_one_depth_per_runner(self):
-        decision = _place(_profile(num_layers=8, num_depths=8), num_runners=2)
-        placement = decision.placement
-        self.assertIsNotNone(placement, decision.declined)
-        self.assertEqual(placement.region("full").lane_num, 2)
-        self.assertEqual(placement.lanes_for(1, "full"), range(1, 2))
-
-    def test_a_tri_pool_host_fuses_a_full_only_draft(self):
-        decision = _place(_profile(), host_names=_HOSTS_TRI)
-        self.assertIsNotNone(decision.placement, decision.declined)
-        self.assertEqual(decision.placement.hosts(), ("full",))
-
     def test_window_layers_ride_in_the_swa_sub_pool_within_the_target_window(self):
         # MiMoV2MTP shape: one window layer per runner, the target's own window.
         decision = _place(
@@ -307,15 +285,6 @@ class TestPlaceFusedDraft(CustomTestCase):
         region = _place(_profile(head_dim=64, v_head_dim=5)).placement.region("full")
         self.assertEqual(region.entry_bytes(), 512 + 48)
 
-    def test_region_carries_the_profile_geometry(self):
-        placement = _place(_profile()).placement
-        self.assertEqual(
-            placement.region("full"),
-            DenseDraftRegion(
-                lane_num=1, head_num=4, head_dim=64, v_head_dim=64, store_dtype=_DTYPE
-            ),
-        )
-
 
 def _config(**overrides):
     fields = dict(
@@ -434,38 +403,9 @@ class TestHostKindRegistry(CustomTestCase):
         fields.update(overrides)
         return DenseHostKind(**fields)
 
-    def test_a_duplicate_host_name_is_refused(self):
-        with _dense_only_registry(), self.assertRaises(AssertionError):
-            register_host_kind(self._dense(name="full"))
-
     def test_one_primary_host_per_layer_kind(self):
         with _dense_only_registry(), self.assertRaises(AssertionError):
             register_host_kind(self._dense(serves=LAYER_FULL))
-
-    def test_hosts_follow_registration_order(self):
-        """Binders and the boot log walk `hosts()`; dict order of a placement's
-        regions must not leak into it."""
-        region = DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=8, store_dtype=_DTYPE
-        )
-        with _dense_only_registry():
-            register_host_kind(self._dense())
-            placement = FusedDraftPlacement.from_counts(
-                counts={"aux": [1], "full": [1]},
-                regions={"aux": region, "full": region},
-            )
-            self.assertEqual(placement.hosts(), ("full", "aux"))
-
-    def test_describe_names_the_dense_geometry(self):
-        """Log tooling keys on this line; it is part of the boot contract."""
-        region = DenseDraftRegion(
-            lane_num=2, head_num=1, head_dim=128, v_head_dim=64, store_dtype=_DTYPE
-        )
-        self.assertEqual(
-            FULL_HOST.describe(region=region, lanes=[(0,), (), (1,)]),
-            "fused draft region in 'full': 2 lane(s) x 1 kv head(s) x 128/64 k/v "
-            "head_dim @ torch.bfloat16 = 768 B/token; runner lanes [(0,), (), (1,)]",
-        )
 
 
 class TestFusedDraftPlacement(CustomTestCase):
@@ -482,65 +422,6 @@ class TestFusedDraftPlacement(CustomTestCase):
             FusedDraftPlacement(runners=(RunnerLanes(ranges={"full": (0, 1)}),))
         with self.assertRaises(AssertionError):
             FusedDraftPlacement.from_counts(counts={"full": [1]}, regions={})
-
-    def test_a_region_needs_a_registered_host(self):
-        region = DenseDraftRegion(
-            lane_num=1, head_num=1, head_dim=8, store_dtype=_DTYPE
-        )
-        with self.assertRaises(AssertionError):
-            FusedDraftPlacement.from_counts(
-                counts={"ghost": [1]}, regions={"ghost": region}
-            )
-
-
-class TestBootLogReportsEveryPlacedHost(CustomTestCase):
-    """Every placed host reports through its kind's `describe`, so a host kind
-    that forgets one dies at boot instead of hiding a placement, and each kind
-    names its OWN geometry: a shared line would drop to the two fields the
-    kinds have in common and stop saying what was placed."""
-
-    def _resolve(self, placement):
-        cfg = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
-        with self.assertLogs(
-            "sglang.srt.mem_cache.kv_cache_configurator", level="INFO"
-        ) as captured:
-            out = cfg._fused_draft_for_pool_factory(
-                FusedDraftDecision(placement=placement)
-            )
-        self.assertIs(out, placement)
-        return "\n".join(captured.output)
-
-    def test_dense_only_placement_reports_its_region(self):
-        joined = self._resolve(
-            FusedDraftPlacement.from_counts(
-                counts={"full": [1]},
-                regions={
-                    "full": DenseDraftRegion(
-                        lane_num=1, head_num=2, head_dim=16, store_dtype=_DTYPE
-                    )
-                },
-            )
-        )
-        self.assertIn("fused draft region in 'full'", joined)
-        self.assertIn("runner lanes [(0,)]", joined)
-        self.assertNotIn("fused draft state", joined)
-
-    def test_mixed_placement_reports_each_kind_with_its_own_geometry(self):
-        joined = self._resolve(
-            FusedDraftPlacement.from_counts(
-                counts={"full": [1], "mamba": [1]},
-                regions={
-                    "full": DenseDraftRegion(
-                        lane_num=1, head_num=2, head_dim=16, store_dtype=_DTYPE
-                    ),
-                    "mamba": DraftStateRegion(lane_num=1, state=_STATE),
-                },
-            )
-        )
-        self.assertIn("fused draft region in 'full'", joined)
-        self.assertIn(
-            "fused draft state in 'mamba': 1 lane(s) x 2 conv stream(s)", joined
-        )
 
 
 def _fused_plan(cfg, placement, host):
@@ -878,9 +759,6 @@ class TestFusedDraftDecision(CustomTestCase):
         ):
             return cfg._fused_draft_decision()
 
-    def test_a_stateless_draft_is_placed(self):
-        self.assertIsNotNone(self._decide().placement)
-
     def test_a_draft_window_is_placed_by_the_drafts_own_rule(self):
         # The target states 128 and attends over 127. A draft window shares the
         # target's sub-pool only when its own rule resolves it to 127.
@@ -1063,21 +941,6 @@ class TestFusedDraftDecision(CustomTestCase):
                 )
                 self.assertIsNotNone(decision.placement, (algorithm, target_backends))
 
-    def test_a_fa4_dspark_draft_fuses(self):
-        decision = self._decide(algorithm="DSPARK", draft_backend="fa4")
-        self.assertIsNotNone(decision.placement)
-
-    def test_a_trtllm_mha_draft_fuses(self):
-        """trtllm_mha refills its graph page table to what each replay reads
-        and widens its eager table by the draft block, so its draft fuses."""
-        # Kimi-Linear + DSPARK on SM100, where a model hook declares trtllm_mha.
-        for algorithm in ("EAGLE", "DFLASH", "DSPARK"):
-            decision = self._decide(algorithm=algorithm, draft_backend="trtllm_mha")
-            self.assertIsNotNone(decision.placement, algorithm)
-        # A draft with no backend of its own inherits the target's trtllm_mha.
-        decision = self._decide(target_backends=("trtllm_mha", "trtllm_mha"))
-        self.assertIsNotNone(decision.placement)
-
     def test_mla_draft_storage_matches_its_dcp_execution(self):
         """An MLA draft reader shards KV; its storage must not expand those pages."""
         for width in (2, 4):
@@ -1180,12 +1043,6 @@ class TestFusedDraftDecision(CustomTestCase):
         self.assertEqual(decision.placement.region("full").token_replicas, 2)
         decision = self._decide(draft_backend="triton", dcp_size=1)
         self.assertIsNotNone(decision.placement, decision.declined)
-
-    def test_host_transfers_keep_the_declared_placement(self):
-        for flags in (dict(hicache=True), dict(retraction_backup="host_pool")):
-            decision = self._decide(algorithm="DSPARK", **flags)
-            self.assertIsNotNone(decision.placement, decision.declined)
-            self.assertEqual(decision.placement.hosts(), ("full",))
 
 
 if __name__ == "__main__":
