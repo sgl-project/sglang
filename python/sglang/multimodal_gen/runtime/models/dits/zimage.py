@@ -722,9 +722,14 @@ class ZImageTransformerBlock(nn.Module):
         *,
         rope_freqs_complex: Optional[torch.Tensor] = None,
         modulation: Optional[torch.Tensor] = None,
+        attention_input: Optional[torch.Tensor] = None,
+        next_attention_norm: Optional[tuple[torch.Tensor, nn.Module]] = None,
     ):
         """``modulation`` is this block's ``adaLN_modulation(adaln_input)`` when
-        the model computed every block's in one GEMM."""
+        the model computed every block's in one GEMM. ``attention_input`` is
+        ``attention_norm1(x) * scale_msa`` when the previous block computed it;
+        with ``next_attention_norm`` (the next block's ``scale_msa`` and
+        ``attention_norm1``), returns ``(x, next block's attention_input)``."""
         if self.modulation:
             assert adaln_input is not None
             if modulation is not None:
@@ -738,12 +743,10 @@ class ZImageTransformerBlock(nn.Module):
 
             # Attention block
             peer_partials = self.enable_zimage_native_norm_fusion
+            if attention_input is None:
+                attention_input = self._norm_scale(x, scale_msa, self.attention_norm1)
             attn_hidden = self.attention(
-                self._norm_scale(
-                    x,
-                    scale_msa,
-                    self.attention_norm1,
-                ),
+                attention_input,
                 freqs_cis=freqs_cis,
                 rope_cos_sin_cache=rope_cos_sin_cache,
                 rope_positions=rope_positions,
@@ -793,6 +796,15 @@ class ZImageTransformerBlock(nn.Module):
                 ffn_out = self.feed_forward(ffn_in)
             if fused is not None:
                 x = fused
+            elif next_attention_norm is not None:
+                return zimage_rmsnorm_tanh_mul_add_scale(
+                    ffn_out,
+                    gate_mlp,
+                    x,
+                    self.ffn_norm2,
+                    *next_attention_norm,
+                    self.enable_zimage_native_norm_fusion,
+                )
             else:
                 x = self._norm_tanh_mul_add(
                     ffn_out,
@@ -800,6 +812,8 @@ class ZImageTransformerBlock(nn.Module):
                     x,
                     self.ffn_norm2,
                 )
+            if next_attention_norm is not None:
+                return x, self._norm_scale(x, *next_attention_norm)
         else:
             # Attention block
             attn_input = self.attention_norm1(x)
@@ -1990,7 +2004,17 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             num_replicated_suffix = 0
 
         modulations = self._layer_modulations(adaln_input)
+        attention_input = None
         for index, layer in enumerate(self.layers):
+            # With every block's modulation known up front, a block's closing
+            # gated residual also computes the next block's attention input.
+            next_attention_norm = None
+            if modulations is not None and index + 1 < len(self.layers):
+                next_scale = modulations[index + 1].unsqueeze(1).chunk(4, dim=2)[0]
+                next_attention_norm = (
+                    1.0 + next_scale,
+                    self.layers[index + 1].attention_norm1,
+                )
             unified = layer(
                 unified,
                 unified_freqs_cis,
@@ -2002,7 +2026,11 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 num_replicated_suffix=num_replicated_suffix,
                 rope_freqs_complex=unified_rope_freqs_complex,
                 modulation=None if modulations is None else modulations[index],
+                attention_input=attention_input,
+                next_attention_norm=next_attention_norm,
             )
+            if next_attention_norm is not None:
+                unified, attention_input = unified
 
         if shard_unified:
             unified = self._take_image_shard(
