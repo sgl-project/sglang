@@ -14,6 +14,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_hip, is_npu, is_sm100_supported
 
@@ -38,6 +39,23 @@ _DECODE_CONFIG_TABLE: tuple[tuple[int, int, int, int], ...] = (
 _DECODE_DEFAULT_CONFIG = (64, 1, 5)
 
 
+def _supports_triton_pdl() -> bool:
+    """Return whether the current GPU and Triton runtime support CUDA PDL."""
+    cuda_extra = getattr(getattr(tl, "extra", None), "cuda", None)
+    if cuda_extra is None or not (
+        hasattr(cuda_extra, "gdc_wait") and hasattr(cuda_extra, "gdc_launch_dependents")
+    ):
+        return False
+    return bool(current_arch().supports_pdl)
+
+
+def _normalize_device(device: torch.device) -> torch.device:
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return dev
+
+
 def is_qsa_fp8_decode_supported(
     q: torch.Tensor,
     k_buffer: torch.Tensor,
@@ -53,19 +71,22 @@ def is_qsa_fp8_decode_supported(
         return False
     if not (q.is_cuda and k_buffer.is_cuda and v_buffer.is_cuda):
         return False
+    if not (q.device == k_buffer.device == v_buffer.device):
+        return False
+    if q.ndim != 3 or k_buffer.ndim != 3 or v_buffer.ndim != 3:
+        return False
     if q.shape[0] < _MIN_FP8_DECODE_ROWS:
         return False
     if q.dtype != torch.bfloat16:
         return False
-    if (
-        k_buffer.dtype != torch.float8_e4m3fn
-        or v_buffer.dtype != torch.float8_e4m3fn
-    ):
+    if k_buffer.dtype != torch.float8_e4m3fn or v_buffer.dtype != torch.float8_e4m3fn:
         return False
-    if k_buffer.ndim != 3 or v_buffer.ndim != 3:
+    if v_buffer.shape != k_buffer.shape or q.shape[2] != k_buffer.shape[2]:
+        return False
+    if k_buffer.shape[1] <= 0 or q.shape[1] <= 0 or q.shape[1] % k_buffer.shape[1] != 0:
         return False
     head_dim = k_buffer.shape[2]
-    if head_dim < 32 or head_dim % 16 != 0:
+    if head_dim < 32 or head_dim % 16 != 0 or (head_dim & (head_dim - 1)) != 0:
         return False
     # int16 pair view requires contiguous head_dim and 16-byte aligned rows.
     if (
@@ -75,6 +96,8 @@ def is_qsa_fp8_decode_supported(
         or v_buffer.stride(1) % 16 != 0
         or k_buffer.stride(0) % 16 != 0
         or v_buffer.stride(0) % 16 != 0
+        or (k_buffer.data_ptr() & 15) != 0
+        or (v_buffer.data_ptr() & 15) != 0
     ):
         return False
     return True
@@ -91,7 +114,9 @@ def _select_decode_config(
             break
     num_tiles = triton.cdiv(selection_width, block_n)
     num_splits = min(target_splits, num_tiles)
-    use_pdl = num_splits > 1
+    # Enable PDL for both 2-kernel (slots -> decode, num_splits == 1) and
+    # 3-kernel (slots -> decode -> merge, num_splits > 1) chains.
+    use_pdl = _supports_triton_pdl()
     return (
         block_n,
         num_tiles,
@@ -102,13 +127,13 @@ def _select_decode_config(
     )
 
 
-def _max_partials_for_rows(max_rows: int, num_kv_heads: int, selection_width: int) -> int:
-    """Upper bound on ``rows * num_splits`` over ``1..max_rows`` for static CG scratch."""
+def _max_partials_for_rows(
+    max_rows: int, num_kv_heads: int, selection_width: int
+) -> int:
+    """Upper bound on ``rows * num_splits`` over ``1..max_rows`` for CG scratch."""
     best = 1
     for r in range(1, max(1, max_rows) + 1):
-        _, _, splits, _, _, _ = _select_decode_config(
-            r * num_kv_heads, selection_width
-        )
+        _, _, splits, _, _, _ = _select_decode_config(r * num_kv_heads, selection_width)
         best = max(best, r * splits)
     return best
 
@@ -128,6 +153,7 @@ class QSAFP8DecodeWorkspace:
         self.max_rows = max(1, max_rows)
         self.max_slot_cols = max_slot_cols
         self.num_q_heads = num_q_heads
+        self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
         max_partials = _max_partials_for_rows(
             self.max_rows, num_kv_heads, max_slot_cols
@@ -145,7 +171,22 @@ class QSAFP8DecodeWorkspace:
             (max_partials, num_q_heads), dtype=torch.float32, device=device
         )
 
-    def fits(self, num_rows: int, slot_cols: int, num_splits: int) -> bool:
+    def fits(
+        self,
+        num_rows: int,
+        slot_cols: int,
+        num_splits: int,
+        *,
+        num_q_heads: Optional[int] = None,
+        head_dim: Optional[int] = None,
+        device: Optional[torch.device] = None,
+    ) -> bool:
+        if num_q_heads is not None and num_q_heads != self.num_q_heads:
+            return False
+        if head_dim is not None and head_dim != self.head_dim:
+            return False
+        if device is not None and _normalize_device(device) != self.slots.device:
+            return False
         return (
             num_rows <= self.max_rows
             and slot_cols <= self.max_slot_cols
@@ -155,7 +196,7 @@ class QSAFP8DecodeWorkspace:
 
 @triton.jit
 def _e4m3_pairs_to_fp16(pairs, HIGH: tl.constexpr):
-    """Unpack even (HIGH=False) or odd (HIGH=True) FP8-E4M3 bytes from int16 pairs to fp16."""
+    """Unpack even (HIGH=False) or odd (HIGH=True) FP8-E4M3 bytes to fp16."""
     if HIGH:
         return tl.inline_asm_elementwise(
             asm="""
@@ -212,11 +253,11 @@ def _qsa_blocks_to_physical_slots_kernel(
     TOKEN_TOPK: tl.constexpr,
     SLOT_COLS: tl.constexpr,
     CHUNK: tl.constexpr,
-    launch_pdl: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ) -> None:
-    """Expand compact block indices + causal tail directly to physical KV-pool slots."""
+    """Expand compact block indices + causal tail directly to physical KV slots."""
     row = tl.program_id(0)
-    if launch_pdl:
+    if USE_PDL:
         tl.extra.cuda.gdc_wait()
 
     req = tl.load(req_indices_ptr + row).to(tl.int64)
@@ -224,16 +265,19 @@ def _qsa_blocks_to_physical_slots_kernel(
     query_pos = tl.load(query_positions_ptr + row)
 
     # Count valid compressed blocks in [0, BLOCK_TOPK).
-    blk_offs = tl.arange(0, BLOCK_TOPK_PAD)
-    blk_vals = tl.load(
-        block_indices_ptr + row * stride_blk_row + blk_offs,
-        mask=blk_offs < BLOCK_TOPK,
-        other=-1,
-    )
-    valid_block_count = tl.sum((blk_vals >= 0).to(tl.int32), axis=0)
-    valid_token_count = tl.minimum(valid_block_count * COMPRESS_RATIO, TOKEN_TOPK)
+    if BLOCK_TOPK > 0:
+        blk_offs = tl.arange(0, BLOCK_TOPK_PAD)
+        blk_vals = tl.load(
+            block_indices_ptr + row * stride_blk_row + blk_offs,
+            mask=blk_offs < BLOCK_TOPK,
+            other=-1,
+        )
+        valid_block_count = tl.sum((blk_vals >= 0).to(tl.int32), axis=0)
+        valid_token_count = tl.minimum(valid_block_count * COMPRESS_RATIO, TOKEN_TOPK)
+    else:
+        valid_token_count = 0
 
-    visible_tokens = query_pos + 1
+    visible_tokens = tl.maximum(query_pos + 1, 0)
     tail_start = (visible_tokens // COMPRESS_RATIO) * COMPRESS_RATIO
     raw_tail_count = tl.minimum(visible_tokens - tail_start, COMPRESS_RATIO - 1)
     # Clamp tail tokens to seq_len.
@@ -249,13 +293,16 @@ def _qsa_blocks_to_physical_slots_kernel(
         cols = start + offs
         in_bounds = cols < SLOT_COLS
         is_expanded = cols < valid_token_count
-        blk_idx = tl.minimum(cols // COMPRESS_RATIO, BLOCK_TOPK - 1)
+        if BLOCK_TOPK > 0:
+            blk_idx = tl.minimum(cols // COMPRESS_RATIO, BLOCK_TOPK - 1)
+            blk = tl.load(
+                block_indices_ptr + row * stride_blk_row + blk_idx,
+                mask=is_expanded,
+                other=-1,
+            )
+        else:
+            blk = tl.full((CHUNK,), -1, dtype=tl.int32)
         blk_off = cols % COMPRESS_RATIO
-        blk = tl.load(
-            block_indices_ptr + row * stride_blk_row + blk_idx,
-            mask=is_expanded,
-            other=-1,
-        )
         expanded_tok = blk * COMPRESS_RATIO + blk_off
         tail_off = cols - valid_token_count
         is_tail = (tail_off >= 0) & (tail_off < tail_count)
@@ -276,7 +323,7 @@ def _qsa_blocks_to_physical_slots_kernel(
             mask=in_bounds,
         )
 
-    if launch_pdl:
+    if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -296,11 +343,11 @@ def _qsa_tokens_to_physical_slots_kernel(
     TOPK: tl.constexpr,
     SLOT_COLS: tl.constexpr,
     CHUNK: tl.constexpr,
-    launch_pdl: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ) -> None:
-    """Translate expanded logical token indices [M, TOPK] to physical KV-pool slots."""
+    """Translate expanded logical token indices [M, TOPK] to physical KV slots."""
     row = tl.program_id(0)
-    if launch_pdl:
+    if USE_PDL:
         tl.extra.cuda.gdc_wait()
 
     req = tl.load(req_indices_ptr + row).to(tl.int64)
@@ -334,7 +381,7 @@ def _qsa_tokens_to_physical_slots_kernel(
         max_valid_plus_one = tl.maximum(max_valid_plus_one, chunk_max)
 
     tl.store(valid_counts_out_ptr + row, max_valid_plus_one)
-    if launch_pdl:
+    if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
 
@@ -368,7 +415,7 @@ def _qsa_sparse_fp8_decode_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     NUM_STAGES: tl.constexpr,
-    launch_pdl: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ) -> None:
     """Blackwell FP8 int16-pair single-pass / Split-K sparse decode kernel."""
     HALF: tl.constexpr = HEAD_DIM // 2
@@ -391,7 +438,7 @@ def _qsa_sparse_fp8_decode_kernel(
     )
     # Issue Q load BEFORE gdc_wait so Q fetch overlaps the tail of the slot pass.
     q_pairs = tl.load(q_pair_ptrs, mask=head_mask, other=0)
-    if launch_pdl:
+    if USE_PDL:
         tl.extra.cuda.gdc_wait()
     valid_count = tl.load(valid_counts_ptr + row)
 
@@ -493,8 +540,8 @@ def _qsa_sparse_fp8_decode_kernel(
             partial_lse,
             mask=head_offsets < GROUP_SIZE,
         )
-        if launch_pdl:
-            tl.extra.cuda.gdc_launch_dependents()
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit(do_not_specialize=["num_rows"])
@@ -509,7 +556,7 @@ def _qsa_merge_splitk_kernel(
     NUM_QUERY_HEADS: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
     BLOCK_SPLITS: tl.constexpr,
-    launch_pdl: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ) -> None:
     """LogSumExp reduction across Split-K partials."""
     row = tl.program_id(0)
@@ -517,7 +564,7 @@ def _qsa_merge_splitk_kernel(
     split_offsets = tl.arange(0, BLOCK_SPLITS)
     dim_offsets = tl.arange(0, HEAD_DIM)
     split_mask = split_offsets < NUM_SPLITS
-    if launch_pdl:
+    if USE_PDL:
         tl.extra.cuda.gdc_wait()
     split_rows = split_offsets.to(tl.int64) * num_rows + row
     lse = tl.load(
@@ -540,12 +587,11 @@ def _qsa_merge_splitk_kernel(
     merged = tl.sum(partial_output * weights[:, None], axis=0)
     merged = tl.where(denominator > 0, merged / denominator, 0.0)
     tl.store(
-        output_ptr
-        + row * stride_output_row
-        + head * stride_output_head
-        + dim_offsets,
+        output_ptr + row * stride_output_row + head * stride_output_head + dim_offsets,
         merged.to(output_ptr.dtype.element_ty),
     )
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def qsa_sparse_fp8_decode_sm100(
@@ -566,28 +612,34 @@ def qsa_sparse_fp8_decode_sm100(
     v_scale: float = 1.0,
     workspace: Optional[QSAFP8DecodeWorkspace] = None,
 ) -> torch.Tensor:
-    """Run Blackwell FP8 int16-pair Split-K + PDL QSA sparse decode directly from KV pool."""
+    """Run Blackwell FP8 int16-pair Split-K + PDL QSA sparse decode from KV pool."""
     num_rows, num_q_heads, head_dim = q.shape
-    out = torch.empty_like(q)
-    if num_rows == 0:
-        return out
+    selection_width = (
+        token_topk + compress_ratio - 1 if is_block_indices else int(indices.shape[1])
+    )
+    if num_rows == 0 or selection_width <= 0:
+        return torch.zeros(q.shape, dtype=q.dtype, device=q.device)
+
+    out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
 
     num_kv_heads = k_buffer.shape[1]
     group_size = num_q_heads // num_kv_heads
     block_m = max(16, triton.next_power_of_2(group_size))
 
-    selection_width = (
-        token_topk + compress_ratio - 1
-        if is_block_indices
-        else int(indices.shape[1])
-    )
     block_n, num_tiles, num_splits, num_warps, num_stages, use_pdl = (
         _select_decode_config(num_rows * num_kv_heads, selection_width)
     )
     slot_cols = num_tiles * block_n
     device = q.device
 
-    if workspace is not None and workspace.fits(num_rows, slot_cols, num_splits):
+    if workspace is not None and workspace.fits(
+        num_rows,
+        slot_cols,
+        num_splits,
+        num_q_heads=num_q_heads,
+        head_dim=head_dim,
+        device=device,
+    ):
         slots_buf = workspace.slots[:num_rows, :slot_cols]
         valid_counts = workspace.valid_counts[:num_rows]
         partial_output = (
@@ -620,11 +672,14 @@ def qsa_sparse_fp8_decode_sm100(
             else None
         )
 
+    r2t = req_to_token
+    if r2t.device != device or r2t.stride(1) != 1:
+        r2t = r2t.to(device=device).contiguous()
     total_slots = int(k_buffer.shape[0])
-    max_seq_len = int(req_to_token.shape[1])
-    req_idx = row_req_pool_indices.to(device=device, dtype=torch.int32)
-    seq_lens = sequence_lengths.to(device=device, dtype=torch.int32)
-    indices_i32 = indices.to(device=device, dtype=torch.int32)
+    max_seq_len = int(r2t.shape[1])
+    req_idx = row_req_pool_indices.to(device=device, dtype=torch.int32).contiguous()
+    seq_lens = sequence_lengths.to(device=device, dtype=torch.int32).contiguous()
+    indices_i32 = indices.to(device=device, dtype=torch.int32).contiguous()
 
     # Quantize Q before the slot pass so the slots -> decode -> merge PDL chain
     # stays contiguous and decode can prefetch Q before gdc_wait().
@@ -633,22 +688,23 @@ def qsa_sparse_fp8_decode_sm100(
     k_pairs = k_buffer.view(torch.int16)
     v_pairs = v_buffer.view(torch.int16)
 
+    pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
     chunk = 1024 if slot_cols >= 1024 else triton.next_power_of_2(max(slot_cols, 64))
     if is_block_indices:
         if query_positions is None:
             raise ValueError("query_positions is required when is_block_indices=True")
-        pos_i32 = query_positions.to(device=device, dtype=torch.int32)
+        pos_i32 = query_positions.to(device=device, dtype=torch.int32).contiguous()
         block_topk = int(indices_i32.shape[1])
         _qsa_blocks_to_physical_slots_kernel[(num_rows,)](
             indices_i32,
             pos_i32,
             seq_lens,
-            req_to_token,
+            r2t,
             req_idx,
             slots_buf,
             valid_counts,
             indices_i32.stride(0),
-            req_to_token.stride(0),
+            r2t.stride(0),
             slots_buf.stride(0),
             total_slots,
             max_seq_len,
@@ -658,27 +714,29 @@ def qsa_sparse_fp8_decode_sm100(
             TOKEN_TOPK=token_topk,
             SLOT_COLS=slot_cols,
             CHUNK=chunk,
-            launch_pdl=use_pdl,
+            USE_PDL=use_pdl,
             num_warps=4,
+            **pdl_kwargs,
         )
     else:
         _qsa_tokens_to_physical_slots_kernel[(num_rows,)](
             indices_i32,
             seq_lens,
-            req_to_token,
+            r2t,
             req_idx,
             slots_buf,
             valid_counts,
             indices_i32.stride(0),
-            req_to_token.stride(0),
+            r2t.stride(0),
             slots_buf.stride(0),
             total_slots,
             max_seq_len,
             TOPK=int(indices_i32.shape[1]),
             SLOT_COLS=slot_cols,
             CHUNK=chunk,
-            launch_pdl=use_pdl,
+            USE_PDL=use_pdl,
             num_warps=4,
+            **pdl_kwargs,
         )
 
     _qsa_sparse_fp8_decode_kernel[(num_rows, num_kv_heads, num_splits)](
@@ -710,9 +768,10 @@ def qsa_sparse_fp8_decode_sm100(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         NUM_STAGES=num_stages,
-        launch_pdl=use_pdl,
+        USE_PDL=use_pdl,
         num_warps=num_warps,
         num_stages=num_stages,
+        **pdl_kwargs,
     )
 
     if num_splits > 1:
@@ -727,9 +786,10 @@ def qsa_sparse_fp8_decode_sm100(
             NUM_QUERY_HEADS=num_q_heads,
             NUM_SPLITS=num_splits,
             BLOCK_SPLITS=triton.next_power_of_2(num_splits),
-            launch_pdl=use_pdl,
+            USE_PDL=use_pdl,
             num_warps=2,
             num_stages=1,
+            **pdl_kwargs,
         )
 
     return out

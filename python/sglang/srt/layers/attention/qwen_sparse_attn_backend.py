@@ -404,7 +404,12 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._trtllm_workspace = None
         self._trtllm_counters = {}
         self._flydsl_decode_workspace = None
-        self._fp8_decode_workspace: Optional[QSAFP8DecodeWorkspace] = None
+        self._fp8_decode_workspaces: Dict[
+            Tuple[int, int, int, torch.device], QSAFP8DecodeWorkspace
+        ] = {}
+        # Workspaces handed to CUDA graph capture, by id: graphs keep raw
+        # pointers to them after a larger eager batch grows the entry above.
+        self._fp8_graph_workspaces: Dict[int, QSAFP8DecodeWorkspace] = {}
         self._graph_extend_lens = None
         self._graph_extend_lens_pin = None
         self._verify_mask = None
@@ -1618,15 +1623,17 @@ class QwenSparseAttnBackend(AttentionBackend):
         else:
             return None
         pool = self.token_to_kv_pool
-        if pool is not None:
-            k_buf = pool.layer_router.read(layer.layer_id).key()
-            v_buf = pool.layer_router.read(layer.layer_id).value()
-            if is_qsa_fp8_decode_supported(
-                q.reshape(-1, layer.tp_q_head_num, layer.head_dim), k_buf, v_buf
-            ):
-                # Blackwell FP8 int16-pair decode reads straight from the KV
-                # pool without packing scratch; let caller store new KV only.
-                return None
+        if pool is None:
+            return None
+        layer_kv = pool.layer_router.read(layer.layer_id)
+        kc = layer_kv.key()
+        vc = layer_kv.value()
+        if is_qsa_fp8_decode_supported(
+            q.reshape(-1, layer.tp_q_head_num, layer.head_dim), kc, vc
+        ):
+            # Blackwell FP8 int16-pair decode reads straight from the KV
+            # pool without packing scratch; let caller store new KV only.
+            return None
         trtllm_decode = _resolve_trtllm_sparse_decode()
         if trtllm_decode is None:
             return None
@@ -1647,8 +1654,6 @@ class QwenSparseAttnBackend(AttentionBackend):
             or q.shape[0] != rows
         ):
             return None
-        kc = pool.layer_router.read(layer.layer_id).key()
-        vc = pool.layer_router.read(layer.layer_id).value()
         if (
             kc.ndim != 3
             or vc.shape != kc.shape
@@ -2276,19 +2281,35 @@ class QwenSparseAttnBackend(AttentionBackend):
         selection_width: int,
         device: torch.device,
     ) -> Optional[QSAFP8DecodeWorkspace]:
+        if selection_width <= 0:
+            return None
         max_slot_cols = ((selection_width + 63) // 64) * 64
-        ws = self._fp8_decode_workspace
-        if ws is None:
-            capacity = max(num_rows, self._cuda_graph_max_tokens)
+        key = (num_q_heads, num_kv_heads, head_dim, device)
+        capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        ws = self._fp8_decode_workspaces.get(key)
+        needs_alloc = (
+            ws is None or num_rows > ws.max_rows or max_slot_cols > ws.max_slot_cols
+        )
+        if needs_alloc:
+            if capturing:
+                return None
+            capacity = max(
+                num_rows,
+                self._cuda_graph_max_tokens,
+                ws.max_rows if ws is not None else 0,
+            )
+            slot_cols = max(max_slot_cols, ws.max_slot_cols if ws is not None else 0)
             ws = QSAFP8DecodeWorkspace(
                 max_rows=capacity,
                 num_q_heads=num_q_heads,
                 num_kv_heads=num_kv_heads,
                 head_dim=head_dim,
-                max_slot_cols=max_slot_cols,
+                max_slot_cols=slot_cols,
                 device=device,
             )
-            self._fp8_decode_workspace = ws
+            self._fp8_decode_workspaces[key] = ws
+        if capturing:
+            self._fp8_graph_workspaces[id(ws)] = ws
         return ws
 
     def _forward_paged_attention(
@@ -2299,8 +2320,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         topk_indices: torch.Tensor,
     ) -> torch.Tensor:
         pool = self.token_to_kv_pool
-        k_buffer = pool.layer_router.read(layer.layer_id).key()
-        v_buffer = pool.layer_router.read(layer.layer_id).value()
+        layer_kv = pool.layer_router.read(layer.layer_id)
+        k_buffer = layer_kv.key()
+        v_buffer = layer_kv.value()
         metadata = self._resolve_metadata(forward_batch)
         if is_qsa_fp8_decode_supported(q, k_buffer, v_buffer):
             is_blk = self._uses_block_indices(topk_indices)
@@ -2327,8 +2349,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 if metadata.row_req_pool_indices is not None
                 else forward_batch.req_pool_indices
             )
-            k_scale = float(getattr(layer, "k_scale_float", None) or 1.0)
-            v_scale = float(getattr(layer, "v_scale_float", None) or 1.0)
             output = qsa_sparse_fp8_decode_sm100(
                 q,
                 k_buffer,
@@ -2346,8 +2366,9 @@ class QwenSparseAttnBackend(AttentionBackend):
                     if is_blk
                     else None
                 ),
-                k_scale=k_scale,
-                v_scale=v_scale,
+                # QSA stores K/V unscaled across all paths.
+                k_scale=1.0,
+                v_scale=1.0,
                 workspace=workspace,
             )
             return output.reshape(q.shape[0], -1)

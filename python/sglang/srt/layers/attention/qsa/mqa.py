@@ -900,7 +900,6 @@ def _qsa_mqa_paged_uniform_kernel(
     HEAD_DIM: tl.constexpr,
     BLOCK_D: tl.constexpr,
     DECODE_QUERY_LEN: tl.constexpr,
-    DECODE_QUERY_LEN_PADDED: tl.constexpr,
     N_DOT: tl.constexpr,
     BLOCK_N: tl.constexpr,
     TILES_PER_PROG: tl.constexpr,
@@ -935,19 +934,22 @@ def _qsa_mqa_paged_uniform_kernel(
     query_offset = n // NUM_HEADS_PADDED
     head = n % NUM_HEADS_PADDED
     valid_query = (query_offset < DECODE_QUERY_LEN) & (head < NUM_HEADS)
+    q_rows = (request * DECODE_QUERY_LEN + query_offset).to(tl.int64)
     query = tl.load(
         q_ptr
-        + (request * DECODE_QUERY_LEN + query_offset)[None, :] * stride_q_row
+        + q_rows[None, :] * stride_q_row
         + head[None, :] * stride_q_head
         + dims[:, None],
         mask=valid_query[None, :] & (dims[:, None] < HEAD_DIM),
         other=0.0,
     )
-    table_row = request * DECODE_QUERY_LEN
+    # Verify rows share page prefixes with increasing lengths; the last row holds
+    # all pages visible to the request (matching TileLang's grouped contract).
+    table_row = (request * DECODE_QUERY_LEN + (DECODE_QUERY_LEN - 1)).to(tl.int64)
     column_offsets = tl.arange(0, BLOCK_N)
     for tile in tl.range(tile_start, tile_end, num_stages=STAGES):
         columns = tile * BLOCK_N + column_offsets
-        live = columns < max_visible
+        live = (columns < max_visible) & (columns < num_columns)
         logical_page = tl.minimum(columns // PAGE_SIZE, PAGE_TABLE_WIDTH - 1)
         page_offset = columns % PAGE_SIZE
         physical_page = tl.load(
@@ -955,6 +957,7 @@ def _qsa_mqa_paged_uniform_kernel(
             mask=live,
             other=0,
         )
+        physical_page = tl.maximum(physical_page, 0)
         keys = tl.load(
             k_cache_ptr
             + physical_page[:, None].to(tl.int64) * stride_cache_page
@@ -969,9 +972,12 @@ def _qsa_mqa_paged_uniform_kernel(
         scores = tl.reshape(scores, (BLOCK_N, N_ROWS, NUM_HEADS_PADDED))
         summed = tl.sum(scores, axis=2) * inv_scale
         tl.store(
-            logits_ptr + rows[None, :] * stride_logits_row + columns[:, None],
+            logits_ptr
+            + rows[None, :].to(tl.int64) * stride_logits_row
+            + columns[:, None],
             summed,
             mask=valid_query_offsets[None, :]
+            & (visible[None, :] > MIN_SCORED_LEN)
             & (columns[:, None] < num_columns)
             & (columns[:, None] < visible[None, :]),
         )
@@ -993,6 +999,16 @@ def triton_qsa_mqa_decode_uniform(
     _validate_decode_inputs(q, k_cache, page_table, context_lens)
     num_rows, padded_heads, head_dim = q.shape
     num_heads = padded_heads if num_query_heads is None else num_query_heads
+    if rows_per_request <= 0:
+        raise ValueError(
+            "Uniform QSA MQA decode requires rows_per_request > 0, "
+            f"got {rows_per_request}"
+        )
+    if num_heads <= 0 or num_heads > padded_heads:
+        raise ValueError(
+            f"Uniform QSA MQA decode requires 0 < num_query_heads <= {padded_heads}, "
+            f"got {num_heads}"
+        )
     if num_rows % rows_per_request != 0:
         raise ValueError(
             f"Uniform QSA MQA decode requires rows ({num_rows}) divisible by "
@@ -1013,10 +1029,10 @@ def triton_qsa_mqa_decode_uniform(
         return logits
 
     scoring_dtype = _scoring_dtype(q, k_cache)
-    q_in = q[:, :num_heads, :].to(scoring_dtype)
-    k_in = k_cache.to(scoring_dtype)
-    pt_in = page_table.to(device=q.device, dtype=torch.int32)
-    lens_in = context_lens.to(device=q.device, dtype=torch.int32)
+    q_in = q[:, :num_heads, :].to(scoring_dtype).contiguous()
+    k_in = k_cache.to(scoring_dtype).contiguous()
+    pt_in = page_table.to(device=q.device, dtype=torch.int32).contiguous()
+    lens_in = context_lens.to(device=q.device, dtype=torch.int32).contiguous()
 
     page_size = int(k_in.shape[1])
     page_table_width = int(pt_in.shape[1])
@@ -1031,7 +1047,8 @@ def triton_qsa_mqa_decode_uniform(
     dql_pad = triton.next_power_of_2(rows_per_request)
     nh_pad = triton.next_power_of_2(num_heads)
     n_dot = max(16, dql_pad * nh_pad)
-    block_d = max(16, triton.next_power_of_2(head_dim))
+    # FP8 tl.dot requires K >= 32.
+    block_d = max(32, triton.next_power_of_2(head_dim))
     _qsa_mqa_paged_uniform_kernel[grid](
         q_in,
         k_in,
@@ -1053,7 +1070,6 @@ def triton_qsa_mqa_decode_uniform(
         HEAD_DIM=head_dim,
         BLOCK_D=block_d,
         DECODE_QUERY_LEN=rows_per_request,
-        DECODE_QUERY_LEN_PADDED=dql_pad,
         N_DOT=n_dot,
         BLOCK_N=_DECODE_UNIFORM_BLOCK_N,
         TILES_PER_PROG=tiles_per_prog,
