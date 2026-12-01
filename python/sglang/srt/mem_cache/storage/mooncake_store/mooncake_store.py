@@ -563,8 +563,6 @@ class MooncakeBaseStore:
 
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
-    _pool_bundles = ()
-
     @staticmethod
     def _standalone_required_bytes(mem_pool: Any) -> int:
         """Compute total bytes of host buffers that must be visible to the real client.
@@ -877,6 +875,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 )
 
             self.registered_pools = {}
+            self.pool_suffixes = {}
 
             self.prefetch_pgs = []
             self.backup_pgs = []
@@ -1208,10 +1207,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if isinstance(host_pool, DevicePoolEntry):
             # A direct-linker entry packs every buffer of a page into one object.
             object_name = "k" if transfer.name == PoolName.KV else transfer.name
-            pool_suffix = getattr(self, "pool_suffixes", {}).get(
-                transfer.name, self.mla_suffix
+            suffix = getattr(self, "pool_suffixes", {}).get(
+                transfer.name, f"_{self.mla_suffix}_{object_name}"
             )
-            suffix = f"_{pool_suffix}_{object_name}"
             return [f"{page_key}{suffix}" for page_key in page_keys], 1
 
         # Suffix order must match get_page_buffer_meta() for one page, because
@@ -1314,7 +1312,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         if self.pack_component_pools:
             for spec in specs:
                 groups.setdefault(spec.indices_from_pool, []).append(spec)
-        bundles = []
+        suffix_by_pool = {}
         for source, sidecars in groups.items():
             policies = {spec.hit_policy for spec in sidecars}
             if len(policies) != 1 or PoolHitPolicy.BLOCK_GROUPS in policies:
@@ -1356,14 +1354,21 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     digest = hashlib.sha256(
                         json.dumps([source, layout]).encode()
                     ).hexdigest()
-                    bundles.append((f"_pool_bundle_v1_{digest}", names))
-        self._pool_bundles = tuple(bundles)
+                    suffix_by_pool.update(
+                        dict.fromkeys(names, f"_pool_bundle_v1_{digest}")
+                    )
+        self.pool_suffixes = suffix_by_pool
 
     def _object_groups(self, transfers, query_keys=None):
         bundled = set()
-        if self._pool_bundles:
+        if getattr(self, "pack_component_pools", False) and self.pool_suffixes:
+            pools_by_suffix = {}
+            for name, suffix in self.pool_suffixes.items():
+                pools_by_suffix.setdefault(suffix, []).append(name)
             by_name = {transfer.name: transfer for transfer in transfers}
-            for suffix, names in self._pool_bundles:
+            for suffix, names in pools_by_suffix.items():
+                if len(names) == 1:
+                    continue
                 present = [name for name in names if name in by_name]
                 if not present:
                     continue
@@ -1446,16 +1451,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             component_keys = self._tag_keys(component_keys)
             start = len(all_component_keys)
             all_component_keys.extend(component_keys)
-            prepared.extend(
-                (member, key_multiplier, start, len(all_component_keys))
-                for member in members
-            )
+            prepared.append((members, key_multiplier, start, len(all_component_keys)))
 
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
             all_exists = self._batch_exist_pool_pages(
                 all_component_keys, prepared, kv_pages, probe
             )
-        for transfer, key_multiplier, start, end in prepared:
+        for members, key_multiplier, start, end in prepared:
             if not restorable:
                 break
             ex = all_exists[start:end]
@@ -1469,51 +1471,55 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 ]
             else:
                 page_exists = [False] * kv_pages
-            boundary = 0
-            pool_restorable = []
-            if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-                try:
-                    boundary = page_exists.index(False)
-                except ValueError:
-                    boundary = kv_pages
-                pool_restorable = list(range(1, boundary + 1))
-            elif transfer.hit_policy == PoolHitPolicy.BLOCK_GROUPS:
-                # Compressed-block pools (DeepSeek-V4 C128) keep one key per
-                # block. Only endpoints of leading complete blocks are valid
-                # restore boundaries; the query span starts on a block boundary.
-                block = max(1, int(transfer.block_pages))
-                complete = 0
-                for idx in range(block - 1, kv_pages, block):
-                    if not page_exists[idx]:
-                        break
-                    complete += 1
-                boundary = complete * block
-                pool_restorable = list(range(block, boundary + 1, block))
-            elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
-                # A stop point works when the window ending there is complete,
-                # so scan every one instead of stopping at the longest.
-                trailing = max(1, len(transfer.keys) if transfer.keys else 1)
-                for prefix_len in range(kv_pages, 0, -1):
-                    if all(
-                        page_exists[i]
-                        for i in range(max(0, prefix_len - trailing), prefix_len)
-                    ):
-                        pool_restorable.append(prefix_len)
-                        if boundary == 0:
-                            boundary = prefix_len
-            else:
-                raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
-            if boundary:
-                hit_count[transfer.name] = boundary
-            pool_restorable_set = set(pool_restorable)
-            restorable = [p for p in restorable if p in pool_restorable_set]
+            for transfer in members:
+                boundary = 0
+                pool_restorable = []
+                if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
+                    try:
+                        boundary = page_exists.index(False)
+                    except ValueError:
+                        boundary = kv_pages
+                    pool_restorable = list(range(1, boundary + 1))
+                elif transfer.hit_policy == PoolHitPolicy.BLOCK_GROUPS:
+                    # Compressed-block pools (DeepSeek-V4 C128) keep one key per
+                    # block. Only endpoints of leading complete blocks are valid
+                    # restore boundaries; the query span starts on a block boundary.
+                    block = max(1, int(transfer.block_pages))
+                    complete = 0
+                    for idx in range(block - 1, kv_pages, block):
+                        if not page_exists[idx]:
+                            break
+                        complete += 1
+                    boundary = complete * block
+                    pool_restorable = list(range(block, boundary + 1, block))
+                elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+                    # A stop point works when the window ending there is complete,
+                    # so scan every one instead of stopping at the longest.
+                    trailing = max(1, len(transfer.keys) if transfer.keys else 1)
+                    for prefix_len in range(kv_pages, 0, -1):
+                        if all(
+                            page_exists[i]
+                            for i in range(max(0, prefix_len - trailing), prefix_len)
+                        ):
+                            pool_restorable.append(prefix_len)
+                            if boundary == 0:
+                                boundary = prefix_len
+                else:
+                    raise ValueError(
+                        f"Unsupported pool hit policy: {transfer.hit_policy}"
+                    )
+                if boundary:
+                    hit_count[transfer.name] = boundary
+                pool_restorable_set = set(pool_restorable)
+                restorable = [p for p in restorable if p in pool_restorable_set]
 
         final_pages = restorable[-1] if restorable else 0
         if final_pages and probe:
             window = []
-            for transfer, key_multiplier, start, _ in prepared:
-                if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
-                    first = max(0, final_pages - len(transfer.keys or ()))
+            for members, key_multiplier, start, _ in prepared:
+                if all(t.hit_policy == PoolHitPolicy.TRAILING_PAGES for t in members):
+                    trailing = max(len(member.keys or ()) or 1 for member in members)
+                    first = max(0, final_pages - trailing)
                     stop = start + final_pages * key_multiplier
                     window += all_component_keys[start + first * key_multiplier : stop]
             if window:
@@ -2169,8 +2175,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             return self._batch_exist(keys) if keys else []
         exists = [0] * len(keys)
         leased = []
-        for transfer, key_multiplier, start, end in prepared:
-            if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+        for members, key_multiplier, start, end in prepared:
+            if all(t.hit_policy == PoolHitPolicy.TRAILING_PAGES for t in members):
                 # Only the window at the restore point is read; it is leased later.
                 stop = start + kv_pages * key_multiplier
                 exists[start:stop] = self.store.batch_probe_key(keys[start:stop])

@@ -191,7 +191,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         self.storage.mla_suffix = storage_suffix
         self.storage.mha_suffix = storage_suffix
-        self.storage.pool_suffixes, self.offload_pools, tp_shared = _storage_sharing(
+        rank_suffixes, self.offload_pools, tp_shared = _storage_sharing(
             self.pools,
             rank_replicated=rank_replicated,
             tp_rank=tp_rank,
@@ -202,6 +202,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             dcp_size=get_parallel().attn_dcp_size,
             dcp_rank=get_parallel().attn_dcp_rank,
         )
+        self.storage.pool_suffixes = {
+            name: f"_{suffix}_{'k' if name == PoolName.KV else name}"
+            for name, suffix in rank_suffixes.items()
+        }
         logger.info(
             "Mooncake direct linker storage topology: "
             "rank_replicated=%s, tp_rank=%d/%d, offload_owner=%s, suffix=%s, "

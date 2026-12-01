@@ -347,6 +347,11 @@ class TestMooncakeGroupSemantics(CustomTestCase):
                         [swa_key if pool["pool"] == PoolName.SWA else bundle_key],
                     )
                 bundle_keys.add(bundle_key)
+                with patch.object(fake, "batch_probe_key", create=True) as probe:
+                    result = store.batch_exists_v2(["page"], transfers)
+                self.assertEqual(result.restorable_prefix_pages, [1])
+                self.assertEqual(fake.batch_exist_calls[-1], [bundle_key, swa_key])
+                probe.assert_not_called()
                 fake.existing_keys.remove(swa_key)
                 self.assertEqual(
                     store.batch_exists_v2(["page"], transfers).restorable_prefix_pages,
@@ -416,10 +421,19 @@ class TestMooncakeGroupSemantics(CustomTestCase):
         store.batch_set_v2(transfers)
         call = fake.batch_put_calls[-1]
         self.assertEqual(call["sizes"], [[8, 8, 16, 8, 16]])
-        self.assertEqual(
-            store.batch_exists_v2(["a", "b", "c"], transfers).restorable_prefix_pages,
-            [2],
-        )
+        bundle_key = call["keys"][0]
+        suffix = bundle_key.removeprefix("b")
+        fake.batch_exist_calls.clear()
+        with patch.object(
+            fake,
+            "batch_probe_key",
+            create=True,
+            side_effect=lambda keys: [int(k in fake.existing_keys) for k in keys],
+        ) as probe:
+            result = store.batch_exists_v2(["a", "b", "c"], transfers)
+        self.assertEqual(result.restorable_prefix_pages, [2])
+        probe.assert_called_once_with([f"a{suffix}", bundle_key, f"c{suffix}"])
+        self.assertEqual(fake.batch_exist_calls, [[bundle_key]])
         with patch.object(
             fake, "batch_get_into_multi_buffers", create=True, return_value=[55]
         ):
