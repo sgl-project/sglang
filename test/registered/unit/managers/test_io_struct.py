@@ -115,6 +115,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
             set(names),
             {
                 "AbortReq",
+                "CancellationRetirementReq",
                 "GetInternalStateReq",
                 "FlushCacheReqInput",
                 "CheckWeightsReqInput",
