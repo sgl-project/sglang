@@ -168,6 +168,8 @@ class MuseSpark1xFp4Experts(nn.Module):
             self.fused_w4a16_blocker = "the experts are not expert-parallel"
         elif expert_tp_size != 1:
             self.fused_w4a16_blocker = "the experts are tensor-parallel"
+        elif not hopper_kernels_enabled():
+            self.fused_w4a16_blocker = "SGLANG_MUSE_SPARK_HOPPER_KERNELS is off"
         elif not fused_w4a16_supported(
             hidden_size, intermediate_size, num_local_experts, top_k
         ):
@@ -176,8 +178,6 @@ class MuseSpark1xFp4Experts(nn.Module):
                 f"{num_local_experts} local experts and top-k {top_k} on this device "
                 "are not the tuned SM90 shape (4096, 4096, 32 experts, top-k 8)"
             )
-        elif not hopper_kernels_enabled():
-            self.fused_w4a16_blocker = "SGLANG_MUSE_SPARK_HOPPER_KERNELS is off"
         self.use_fused_w4a16 = self.fused_w4a16_blocker is None
         self.dynamic_guest_setup = self.dynamic_guests = None
 
@@ -280,9 +280,11 @@ class MuseSpark1xFp4Experts(nn.Module):
                 eps=eps,
                 weight_first=weight_first,
             )
-        self._post_expert_norm_weight_f32 = refill_cached(
-            self._post_expert_norm_weight_f32, self._post_expert_norm_weight.float()
-        )
+        if self.use_fused_w4a16:
+            self._post_expert_norm_weight_f32 = refill_cached(
+                self._post_expert_norm_weight_f32,
+                self._post_expert_norm_weight.float(),
+            )
 
     def _pre_norm_weight(self, pre_expert_norm: nn.Module) -> Optional[torch.Tensor]:
         weight = pre_expert_norm._get_effective_weight()

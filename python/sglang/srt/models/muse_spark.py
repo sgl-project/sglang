@@ -454,56 +454,28 @@ class MuseSpark1xRouter(nn.Module):
         self.register_buffer(
             "e_score_correction_bias", torch.zeros(num_experts, dtype=torch.float32)
         )
-        self._split2_hilo = None
+        self._split2_hi = None
+        self._split2_lo = None
+        self._split2_key = None
 
     @torch.no_grad()
     def _build_split2(self) -> None:
-        # Rebuilt on every post_load_weights: a loader's in-place write bumps no
-        # version counter this module can see.
         w = self.weight.data
-        e, k = w.shape
+        key = (w.data_ptr(), w.shape, w._version)
+        if self._split2_key == key:
+            return
         hi = w.to(torch.bfloat16)
         lo = (w - hi.to(torch.float32)).to(torch.bfloat16)
-        # [hidden, 2E]: per 16 columns 8 experts' hi then their lo; one GEMM, logits = hi + lo (fp32)
-        g = self._split2_g = 8 if e % 8 == 0 else e
-        self._split2_hilo = refill_cached(
-            self._split2_hilo,
-            torch.stack([hi.view(e // g, g, k), lo.view(e // g, g, k)], 1)
-            .reshape(2 * e, k)
-            .t()
-            .contiguous(),
-        )
-        if _hopper_kernels_enabled() and w.is_cuda:
-            # The router GEMV's kernels build here, at load, not in a forward.
-            from sglang.kernels.ops.gemm.hopper_bf16_small_m_gemv import prepare
+        self._split2_hi = hi.t().contiguous()
+        self._split2_lo = lo.t().contiguous()
+        self._split2_key = key
 
-            prepare(w.device)
-
-    def forward_split2(
-        self, hidden_states: torch.Tensor, sp: bool = False
-    ) -> torch.Tensor:
-        if self._split2_hilo is None:
-            self._build_split2()
-        x, w = hidden_states.to(torch.bfloat16), self._split2_hilo
-        if _hopper_kernels_enabled():
-            from sglang.kernels.ops.gemm.hopper_bf16_small_m_gemv import (
-                _GWR,
-                _GWS,
-                gemv,
-                use,
-            )
-
-            tab = _GWS if sp else _GWR
-            if use(x.shape[0], *w.shape[::-1], tab):
-                return gemv(
-                    x,
-                    w,
-                    x.new_empty((x.shape[0], w.shape[1] // 2), dtype=torch.float32),
-                    tab,
-                )
-        both = torch.mm(x, w, out_dtype=torch.float32)
-        both = both.view(x.shape[0], -1, 2, self._split2_g)
-        return (both[:, :, 0] + both[:, :, 1]).flatten(1)
+    def forward_split2(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        self._build_split2()
+        x = hidden_states.to(torch.bfloat16)
+        acc = torch.mm(x, self._split2_hi, out_dtype=torch.float32)
+        acc += torch.mm(x, self._split2_lo, out_dtype=torch.float32)
+        return acc
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Decode-sized FP32 logits: one CuTe GEMV instead of cuBLAS split-K + reduce.
@@ -1117,7 +1089,7 @@ class MuseSpark1xMoE(nn.Module):
             layernorm_sp.sp_num_tokens() if sp_gather else hidden_states.shape[0]
         )
         router_logits = (
-            self.gate.forward_split2(hidden_states, sp=True)
+            self.gate.forward_split2(hidden_states)
             if sp_gather and use_split2 and hidden_states.shape[0] <= 256
             else None
         )
@@ -1864,6 +1836,7 @@ class MuseSparkTextForCausalLM(nn.Module):
             config, logit_scale=config.output_multiplier
         )
         self.capture_aux_hidden_states = False
+        bind_hopper_post_load_hook(self)
 
     def forward(
         self,
@@ -2247,7 +2220,8 @@ class MuseSparkTextForCausalLM(nn.Module):
         for module in self.modules():
             if isinstance(module, MuseSpark1xRMSNorm):
                 module.precompute_effective_weight()
-        refresh_post_expert_norms(self.modules())
+        if _hopper_kernels_enabled():
+            refresh_post_expert_norms(self.modules())
         # Must follow precompute_effective_weight: the finalize op binds the weight.
         for module in self.modules():
             if (
@@ -2256,16 +2230,6 @@ class MuseSparkTextForCausalLM(nn.Module):
                 and not self.int4_checkpoint
             ):
                 module.experts.prepare_trtllm_weights(module.experts.post_expert_norm)
-        # lazily built, they would fragment the prefill graph pool
-        if _split_bf16_router_supported():
-            for module in self.modules():
-                if (
-                    isinstance(module, MuseSpark1xMoE)
-                    and module.router_in_fp32
-                    and module.gate.weight.dtype == torch.float32
-                ):
-                    with torch.cuda.device(module.gate.weight.device):
-                        module.gate._build_split2()
         experts = [
             m.mlp.experts for m in self.model.language_model.layers if m.is_moe_layer
         ]
@@ -2273,9 +2237,15 @@ class MuseSparkTextForCausalLM(nn.Module):
             [e for e in experts if isinstance(e, MuseSpark1xFp4Experts)]
         )
 
-    def precompile_kernels_after_loading(self) -> None:
-        # After the quant hooks: their staging contexts have freed the native experts.
-        init_fused_w4a16_runtime(self)
+
+def bind_hopper_post_load_hook(model: nn.Module) -> None:
+    """On the Hopper path, the runner's post-load kernel hook sizes the fused W4A16
+    runtime; it runs after the quant hooks, whose staging contexts free the native
+    experts. Without the hook, other GPUs load as on main."""
+    if _hopper_kernels_enabled():
+        model.precompile_kernels_after_loading = functools.partial(
+            init_fused_w4a16_runtime, model
+        )
 
 
 # Preserve the CUDA implementation and its FlashInfer/JIT optimizations.

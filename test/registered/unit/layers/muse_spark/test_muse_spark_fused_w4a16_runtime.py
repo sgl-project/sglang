@@ -20,6 +20,7 @@ from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     maybe_precompile_model_kernels_after_loading,
 )
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
+from sglang.srt.models import muse_spark
 from sglang.srt.models.muse_spark import MuseSparkTextForCausalLM
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -128,6 +129,8 @@ class TestFusedW4A16Runtime(CustomTestCase):
         # the model the runner hands to its post-load kernel hook
         self.model = object.__new__(MuseSparkTextForCausalLM)
         nn.Module.__init__(self.model)
+        with patch.object(muse_spark, "_hopper_kernels_enabled", return_value=True):
+            muse_spark.bind_hopper_post_load_hook(self.model)
 
     def _load(self, num_layers: int) -> None:
         for i in range(num_layers):

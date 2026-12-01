@@ -34,15 +34,14 @@ class _TwoRankGroup:
 class TestMuseSparkWeightReload(CustomTestCase):
     def test_reload_refills_derived_weights_in_place(self):
         """A captured graph keeps reading the tensors post_load_weights first built
-        (SP o_proj replica, split router, norm and residual coefficients); a later
-        default-format weight update must write its values there."""
+        (SP o_proj replica, norm and residual coefficients); a later default-format
+        weight update must write its values there."""
         torch.manual_seed(0)
         o_proj = SimpleNamespace(weight=nn.Parameter(torch.randn(4, 3)))
         layers = [SimpleNamespace(self_attn=SimpleNamespace(o_proj=o_proj))]
-        router = muse_spark.MuseSpark1xRouter(16, 8, dtype=torch.float32)
         norm = MuseSpark1xRMSNorm(16, eps=1e-6, zero_centered_gamma=True)
         residual = MuseSpark1xNormPreservingResidualConnection(16)
-        weights = (o_proj.weight, router.weight, norm.weight, residual.gate)
+        weights = (o_proj.weight, norm.weight, residual.gate)
         with torch.no_grad():
             for w in weights:
                 w.normal_()
@@ -51,12 +50,10 @@ class TestMuseSparkWeightReload(CustomTestCase):
             group = SimpleNamespace(tp_group=_TwoRankGroup())
             with patch.object(muse_spark, "get_parallel", return_value=group):
                 muse_spark._replicate_sp_o_proj(layers)
-            router._build_split2()
             norm.precompute_effective_weight()
             residual.precompute_coefficients()
             return (
                 o_proj._sp_full_weight,
-                router._split2_hilo,
                 norm._frozen_weight,
                 residual._alpha,
                 residual._beta,
@@ -72,10 +69,6 @@ class TestMuseSparkWeightReload(CustomTestCase):
         torch.testing.assert_close(o_proj._sp_full_weight, torch.cat([w, w + 1], 1))
         torch.testing.assert_close(
             norm._frozen_weight, norm.weight.detach() + norm.gain_center
-        )
-        hilo = router._split2_hilo.t().float().view(1, 2, 8, 16)
-        torch.testing.assert_close(
-            hilo.sum(1).view(8, 16), router.weight.detach(), rtol=1e-3, atol=1e-3
         )
 
     def test_reload_refills_the_fp4_experts_post_norm_copies(self):
@@ -95,6 +88,7 @@ class TestMuseSparkWeightReload(CustomTestCase):
         experts = object.__new__(MuseSpark1xFp4Experts)
         nn.Module.__init__(experts)
         experts.top_k, experts._fused_finalize_op = 2, None
+        experts.use_fused_w4a16 = True
         object.__setattr__(experts, "_post_expert_norm", None)
         experts.register_buffer("_post_expert_norm_weight", None, persistent=False)
         experts._post_expert_norm_weight_f32 = None
