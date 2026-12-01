@@ -498,7 +498,7 @@ async def async_request_openai_chat_completions(
                 url=api_url, json=payload, headers=headers
             ) as response:
                 if response.status == 200:
-                    if args.disable_stream:
+                    if not payload["stream"]:
                         # Non-streaming response
                         response_json = await response.json()
                         message = response_json["choices"][0]["message"]
@@ -1364,8 +1364,8 @@ def wrap_multi_turn_request_func(request_func: Callable, backend: str) -> Callab
             # which a streamed response only carries when asked for. Default the
             # key rather than the object, so a user's stream_options still gets
             # it, while an explicit include_usage=false is kept.
-            if not args.disable_stream:
-                body = inner_input.extra_request_body
+            body = inner_input.extra_request_body
+            if body.get("stream", not args.disable_stream):
                 options = body.get("stream_options") or {}
                 options.setdefault("include_usage", True)
                 body["stream_options"] = options
@@ -1414,6 +1414,26 @@ async def benchmark(
         raise ValueError(f"Unknown backend: {backend}")
 
     is_mooncake = args.dataset_name == "mooncake"
+    if (
+        args.goodput
+        and backend not in _EMBEDDING_BACKENDS
+        and {"ttft", "tpot"}.intersection(dict(args.goodput))
+    ):
+        stream = extra_request_body.get(
+            "stream", backend == "trt" or not args.disable_stream
+        )
+        # Trace rows use the global body; OpenAI dataset rows can override it.
+        all_streaming = stream
+        if not is_mooncake:
+            all_streaming = all(
+                row.extra_request_body.get("stream", stream) for row in input_requests
+            )
+        if not all_streaming:
+            raise ValueError(
+                "TTFT and TPOT goodput require streaming responses. "
+                "Enable streaming for every request or use --goodput e2el:<ms>."
+            )
+
     # Multi-turn iff prompt[0] is a valid per-round payload. Single-shot
     # OpenAI messages (List[Dict]) is excluded since its first element is a dict.
     if is_mooncake:
@@ -2529,7 +2549,7 @@ def cli_main():
     parser.add_argument(
         "--disable-stream",
         action="store_true",
-        help="Disable streaming mode.",
+        help="Disable streaming mode. Non-streaming requests support only e2el goodput.",
     )
     parser.add_argument(
         "--return-logprob",
