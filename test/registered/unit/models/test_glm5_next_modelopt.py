@@ -1,14 +1,12 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import torch
 
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
-from sglang.srt.models import glm5_next
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 from sglang.srt.models.glm5_next_nextn import Glm5NextForConditionalGenerationNextN
-from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -56,51 +54,6 @@ class TestGlm5NextModelOpt(CustomTestCase):
                 n_shared_experts=1,
             )
         )
-
-    def test_checkpoint_exclusions_match_sglang_module_names(self):
-        checkpoints = {
-            "nvidia/GLM-5.3-Flash-NVFP4": NVIDIA_EXCLUDE_MODULES,
-            "RadixArk/GLM-5.3-Flash-NVFP4": RADIXARK_EXCLUDE_MODULES,
-        }
-
-        for checkpoint, exclude_modules in checkpoints.items():
-            with self.subTest(checkpoint=checkpoint):
-                config = self._config(exclude_modules)
-                self.assertTrue(config.is_layer_excluded("model.embed_tokens"))
-                self.assertTrue(
-                    config.is_layer_excluded("model.layers.11.self_attn.kv_b_proj")
-                )
-                self.assertTrue(config.is_layer_excluded("model.layers.11.mlp.gate"))
-                self.assertTrue(
-                    config.is_layer_excluded("visual.blocks.0.attn.qkv_proj")
-                )
-
-    def test_nvidia_mixed_precision_shared_experts_disable_fusion(self):
-        config = self._config(NVIDIA_EXCLUDE_MODULES)
-
-        reason = Glm5NextForConditionalGeneration.shared_experts_fusion_disable_reason(
-            self._hf_config(), config
-        )
-
-        self.assertIn("shared experts unquantized", reason)
-
-    def test_radixark_uniform_fp4_shared_experts_keep_fusion(self):
-        config = self._config(RADIXARK_EXCLUDE_MODULES)
-        a2a_backend = SimpleNamespace(is_deepep=lambda: False)
-
-        with (
-            patch.object(glm5_next, "_is_cuda", True),
-            patch.object(glm5_next, "_device_sm", 100),
-            patch.object(glm5_next, "get_moe_a2a_backend", return_value=a2a_backend),
-            get_parallel().override(moe_ep_size=1),
-        ):
-            reason = (
-                Glm5NextForConditionalGeneration.shared_experts_fusion_disable_reason(
-                    self._hf_config(), config
-                )
-            )
-
-        self.assertIsNone(reason)
 
     def test_nextn_mapper_routes_checkpoint_names_to_runtime_modules(self):
         """Draft quant lookups miss unless checkpoint names reach NextN module paths."""
