@@ -61,8 +61,8 @@ To load from an S3-compatible object store, point the S3 clients at its endpoint
 ```bash
 export AWS_ENDPOINT_URL=https://s3.example-region.example.com
 export AWS_DEFAULT_REGION=example-region
-export AWS_ACCESS_KEY_ID=<access-key-id>
-export AWS_SECRET_ACCESS_KEY=<secret-access-key>
+export AWS_ACCESS_KEY_ID="<access-key-id>"
+export AWS_SECRET_ACCESS_KEY="<secret-access-key>"
 
 python -m sglang.launch_server \
   --model-path s3://my-bucket/models/llama-3-8b/
