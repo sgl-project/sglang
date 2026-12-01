@@ -78,6 +78,12 @@ _QR_QUANT_ENVS = (
 
 MODES = ("eager", "graph")
 
+# Where the timed all-reduces come from. "tuner" opens every communicator the
+# scan finds. "server" times the server's own ``GroupCoordinator.all_reduce``
+# as a reference. A run uses one of them: they are separate torchrun sessions.
+SOURCES = ("tuner", "server")
+SERVER_BACKEND = "sglang.GroupCoordinator"
+
 DEFAULT_NUM_WARMUP = 20
 
 # The kernels spin-wait on their peers, so a call only completes once every
@@ -132,6 +138,7 @@ class AllreduceTuneResult(TypedDict, total=False):
     """The document ``run_allreduce_tuning`` writes. Empty when nothing won."""
 
     mode: str
+    source: str
     env: str
     tp_size: int
     qr_quant: str
@@ -1101,6 +1108,65 @@ def _cpu_group(process_group: "ProcessGroup") -> "ProcessGroup":
 _OPENERS = {"scanned": _open_scanned}
 
 
+def _open_server_backend(tp_size: int) -> Dict[str, _Backend]:
+    """The all-reduce the server runs: ``GroupCoordinator.all_reduce``.
+
+    Dormant reference, reached only with ``source="server"``. It builds the
+    server's own tensor-parallel ``GroupCoordinator`` and times the call every
+    model layer makes, ``tensor_model_parallel_all_reduce``. The coordinator
+    picks the kernel itself (mscclpp, custom all-reduce, FlashInfer, NCCL) from
+    the size, so this row is what the server does today, not one forced kernel.
+
+    It is a separate run from the tuner's: the coordinator builds its own
+    communicators and IPC buffers, and two sets in one process are not needed.
+    The imports are lazy so the tuner does not depend on the server's
+    distributed setup. Every rank calls this once, with the same ``tp_size``.
+    """
+    import torch.distributed as dist
+
+    from sglang.srt.distributed.parallel_state import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        get_tp_group,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from sglang.test.test_utils import publish_build_topology
+
+    rank = dist.get_rank()
+    # The process group already exists, so this only builds the WORLD
+    # coordinator. The order is the one benchmark/kernels/all_reduce uses.
+    init_distributed_environment(world_size=tp_size, rank=rank)
+    publish_build_topology(world_rank=rank, tp_size=tp_size)
+    initialize_model_parallel()
+    group = get_tp_group()
+
+    def check(tensor: "torch.Tensor") -> Optional[str]:
+        # The coordinator falls back to NCCL, so it takes every tensor.
+        return None
+
+    def call(tensor: "torch.Tensor") -> Optional["torch.Tensor"]:
+        # Some paths reduce in place, so the input grows by the world size per
+        # call. The kernels that do this (NCCL) do not depend on the values.
+        return group.all_reduce(tensor)
+
+    def close() -> None:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+    return {
+        SERVER_BACKEND: _Backend(
+            check=check,
+            call=call,
+            close=close,
+            capture=group.graph_capture,
+            impl=SERVER_BACKEND,
+            note="the kernel is the one GroupCoordinator picks for each size",
+            method="server",
+        )
+    }
+
+
 def _open_backends(
     bound: Dict[str, ReadySpec],
     verbose: bool,
@@ -1151,65 +1217,22 @@ def _open_backends(
 # ---------------------------------------------------------------------------
 
 
-def tune_allreduce(
-    sizes: List[int],
-    tp_size: int,
-    mode: str = "eager",
-    process_group: Optional["ProcessGroup"] = None,
-    num_iters: int = 100,
-    ingraph_calls: int = 10,
-    verbose: bool = True,
-    qr_quant: str = "INT4",
-    ignore_acr_max_size: bool = False,
-    ignore_scr_max_size: bool = False,
-    qr_cast_bf16_to_fp16: bool = True,
-    fly_algorithm: str = "mesh",
-    use_median: bool = True,
-    sync_every: int = _SYNC_EVERY,
-    device_time: bool = True,
-    aiter_dir: str = DEFAULT_AITER_DIR,
-    sglang_dir: str = DEFAULT_SGLANG_DIR,
-    num_warmups: int = DEFAULT_NUM_WARMUP,
-    skip: Sequence[str] = (),
-    scandirs: Sequence[str] = (),
-) -> Tuple[List[AllreduceConfig], List[_Measurement]]:
-    """Time each backend at each size in ``mode`` and return the fastest per size.
-
-    The AITER tree at ``aiter_dir`` and the SGLang tree at ``sglang_dir`` are
-    parsed for their communicator classes, in ``scandirs`` or, when that is
-    empty, in ``DEFAULT_SCAN_DIRS``. A class is timed when this tuner
-    can construct it. HIP QuickReduce and FlyDSL are timed only when
-    ``qr_quant`` is declared in AITER.
-    """
-    import torch
-    import torch.distributed as dist
-
-    if mode not in MODES:
-        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
-    if fly_algorithm not in ("mesh", "ring"):
-        raise ValueError(
-            f"fly_algorithm must be 'mesh' or 'ring', got {fly_algorithm!r}"
-        )
-    if num_warmups < 0:
-        raise ValueError(f"num_warmups must be 0 or more, got {num_warmups}")
-    if not dist.is_initialized():
-        logger.warning(
-            "torch.distributed is not initialized, so all-reduce tuning was "
-            "skipped. Launch one process per GPU with torchrun."
-        )
-        return [], []
-
-    if process_group is None:
-        process_group = dist.group.WORLD
-    assert process_group is not None
-    world_size = dist.get_world_size(process_group)
-    if world_size != tp_size:
-        logger.warning("World size %d != TP size %d; using %d", world_size, tp_size, world_size)
-        tp_size = world_size
-
-    cpu_group = _cpu_group(process_group)
-    device = torch.device("cuda", torch.cuda.current_device())
-    sizes = _normalize_sizes(sizes)
+def _open_scanned_backends(
+    *,
+    aiter_dir: str,
+    sglang_dir: str,
+    scandirs: Sequence[str],
+    qr_quant: str,
+    ignore_acr_max_size: bool,
+    ignore_scr_max_size: bool,
+    qr_cast_bf16_to_fp16: bool,
+    fly_algorithm: str,
+    skip: Sequence[str],
+    cpu_group: "ProcessGroup",
+    device: "torch.device",
+    verbose: bool,
+) -> Dict[str, _Backend]:
+    """Scan the AITER and SGLang trees and open every communicator the tuner can build."""
     scan = scan_aiter(aiter_dir, scandirs)
     sglang_scan = scan_sglang(sglang_dir, scandirs)
     plan, skipped, quant_left_out = backend_plan(
@@ -1267,6 +1290,99 @@ def tune_allreduce(
             },
         }
     backends = _open_backends(ready, verbose)
+    return backends
+
+
+def tune_allreduce(
+    sizes: List[int],
+    tp_size: int,
+    mode: str = "eager",
+    process_group: Optional["ProcessGroup"] = None,
+    num_iters: int = 100,
+    ingraph_calls: int = 10,
+    verbose: bool = True,
+    qr_quant: str = "INT4",
+    ignore_acr_max_size: bool = False,
+    ignore_scr_max_size: bool = False,
+    qr_cast_bf16_to_fp16: bool = True,
+    fly_algorithm: str = "mesh",
+    use_median: bool = True,
+    sync_every: int = _SYNC_EVERY,
+    device_time: bool = True,
+    aiter_dir: str = DEFAULT_AITER_DIR,
+    sglang_dir: str = DEFAULT_SGLANG_DIR,
+    num_warmups: int = DEFAULT_NUM_WARMUP,
+    skip: Sequence[str] = (),
+    scandirs: Sequence[str] = (),
+    source: str = "tuner",
+) -> Tuple[List[AllreduceConfig], List[_Measurement]]:
+    """Time each backend at each size in ``mode`` and return the fastest per size.
+
+    The AITER tree at ``aiter_dir`` and the SGLang tree at ``sglang_dir`` are
+    parsed for their communicator classes, in ``scandirs`` or, when that is
+    empty, in ``DEFAULT_SCAN_DIRS``. A class is timed when this tuner
+    can construct it. HIP QuickReduce and FlyDSL are timed only when
+    ``qr_quant`` is declared in AITER.
+
+    ``source="server"`` times only the server's ``GroupCoordinator.all_reduce``
+    instead, as a reference. It needs its own torchrun session, not one that
+    also timed the tuner's communicators.
+    """
+    import torch
+    import torch.distributed as dist
+
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+    if source not in SOURCES:
+        raise ValueError(f"source must be one of {SOURCES}, got {source!r}")
+    if fly_algorithm not in ("mesh", "ring"):
+        raise ValueError(
+            f"fly_algorithm must be 'mesh' or 'ring', got {fly_algorithm!r}"
+        )
+    if num_warmups < 0:
+        raise ValueError(f"num_warmups must be 0 or more, got {num_warmups}")
+    if not dist.is_initialized():
+        logger.warning(
+            "torch.distributed is not initialized, so all-reduce tuning was "
+            "skipped. Launch one process per GPU with torchrun."
+        )
+        return [], []
+
+    if process_group is None:
+        process_group = dist.group.WORLD
+    assert process_group is not None
+    world_size = dist.get_world_size(process_group)
+    if world_size != tp_size:
+        logger.warning("World size %d != TP size %d; using %d", world_size, tp_size, world_size)
+        tp_size = world_size
+
+    cpu_group = _cpu_group(process_group)
+    device = torch.device("cuda", torch.cuda.current_device())
+    sizes = _normalize_sizes(sizes)
+    if source == "server":
+        backends = _open_server_backend(tp_size)
+        if verbose:
+            print(
+                "Source: server. Timing GroupCoordinator.all_reduce, which "
+                "picks its own kernel. The scan and the tuner's communicators "
+                "are not used.",
+                flush=True,
+            )
+    else:
+        backends = _open_scanned_backends(
+            aiter_dir=aiter_dir,
+            sglang_dir=sglang_dir,
+            scandirs=scandirs,
+            qr_quant=qr_quant,
+            ignore_acr_max_size=ignore_acr_max_size,
+            ignore_scr_max_size=ignore_scr_max_size,
+            qr_cast_bf16_to_fp16=qr_cast_bf16_to_fp16,
+            fly_algorithm=fly_algorithm,
+            skip=skip,
+            cpu_group=cpu_group,
+            device=device,
+            verbose=verbose,
+        )
     for backend in backends.values():
         if backend.prepare is not None:
             backend.prepare(sizes)
@@ -1477,6 +1593,7 @@ def run_allreduce_tuning(
     num_warmups: int = DEFAULT_NUM_WARMUP,
     skip: Sequence[str] = (),
     scandirs: Sequence[str] = (),
+    source: str = "tuner",
 ) -> AllreduceTuneResult:
     """Tune, then write ``allreduce_configs_<mode>.json`` into ``output_dir``."""
     if verbose:
@@ -1504,15 +1621,23 @@ def run_allreduce_tuning(
         num_warmups=num_warmups,
         skip=skip,
         scandirs=scandirs,
+        source=source,
     )
     if not results:
         if verbose:
             print("  No results.")
         return {}
 
+    # A server run is a reference, not a table the server can load, so it names
+    # no environment variable and writes to a different file.
     output: AllreduceTuneResult = {
         "mode": mode,
-        "env": "SGLANG_TUNED_GRAPH_CONFIG" if mode == "graph" else "SGLANG_TUNED_EAGER_CONFIG",
+        "source": source,
+        "env": (
+            ""
+            if source == "server"
+            else "SGLANG_TUNED_GRAPH_CONFIG" if mode == "graph" else "SGLANG_TUNED_EAGER_CONFIG"
+        ),
         "tp_size": tp_size,
         "qr_quant": qr_quant,
         "qr_cast_bf16_to_fp16": int(qr_cast_bf16_to_fp16),
@@ -1530,7 +1655,8 @@ def run_allreduce_tuning(
     }
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
-        path = os.path.join(output_dir, f"allreduce_configs_{mode}.json")
+        stem = "allreduce_server" if source == "server" else "allreduce_configs"
+        path = os.path.join(output_dir, f"{stem}_{mode}.json")
         with open(path, "w") as f:
             json.dump(output, f, indent=2)
         output["path"] = path
@@ -1587,4 +1713,7 @@ def print_allreduce_summary(results: AllreduceTuneResult) -> None:
         )
     print("=" * 60)
     if results.get("path"):
-        print(f"  Use it with {results['env']}={results['path']}")
+        if results.get("env"):
+            print(f"  Use it with {results['env']}={results['path']}")
+        else:
+            print(f"  Saved to {results['path']}")
