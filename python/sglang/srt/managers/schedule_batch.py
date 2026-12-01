@@ -10,7 +10,7 @@ from sglang.srt.runtime_context import (
     mamba_checkpoint_grid,
     mamba_track_grid,
 )
-from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
+from sglang.srt.utils.common import flatten_arrays_to_pinned_cpu
 from sglang.srt.utils.device import async_h2d, is_pin_memory_available
 
 # Copyright 2023-2024 SGLang Team
@@ -57,7 +57,6 @@ from sglang.srt.beam_search.batch_tail import (
     append_beam_tail,
     beam_launch_complete,
     beam_retraction_order,
-    num_beam_member_rows,
     strip_beam_tail,
 )
 from sglang.srt.beam_search.fork import free_member_rows
@@ -77,7 +76,7 @@ from sglang.srt.mem_cache.allocation import (
     alloc_tracking_slots,
     retire_window,
 )
-from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
+from sglang.srt.mem_cache.allocation_sizing import decode_step_new_tokens
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.capacity import capacity_decision
@@ -1388,14 +1387,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             if selected_indices is None
             else [self.reqs[i] for i in selected_indices]
         )
-
-        allocated_lens, target_lens, _ = decode_alloc_targets(
-            requests, page_size=page_size
-        )
-        return sum(
-            ceil_align(target, page_size) - ceil_align(allocated, page_size)
-            for allocated, target in zip(allocated_lens, target_lens)
-        ) + num_beam_member_rows(requests)
+        return decode_step_new_tokens(requests, page_size=page_size)
 
     @capacity_decision
     def check_decode_mem(self, selected_indices: Optional[List[int]] = None):
@@ -2099,6 +2091,21 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         retire_window(
             req, pre_len, self.tree_cache, eviction_interval=eviction_interval
         )
+
+    def reclaim_swa_for_decode(self) -> bool:
+        """Retire all out-of-window SWA rows from running requests past their
+        first decode step, bypassing the amortization interval so decode checks
+        see reclaimable window space before retracting or aborting."""
+        if not self.tree_cache.supports_swa():
+            return False
+        reclaimed = False
+        self.token_to_kv_pool_allocator.free_group_begin()
+        for req in self.reqs:
+            if req.decode_batch_idx >= 1 and req.kv.holds_kv:
+                self._evict_swa(req, req.seqlen - 1, eviction_interval=1)
+                reclaimed = True
+        self.token_to_kv_pool_allocator.free_group_end()
+        return reclaimed
 
     def __str__(self):
         return (

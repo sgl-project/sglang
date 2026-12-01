@@ -5352,6 +5352,8 @@ class Scheduler(
             # Retained document windows yield to running requests before retraction.
             self.uocr_runtime.free_for_decode(batch)
         kv_full_retract_flag = not batch.check_decode_mem()
+        if kv_full_retract_flag and batch.reclaim_swa_for_decode():
+            kv_full_retract_flag = not batch.check_decode_mem()
         if kv_full_retract_flag and finishing_reqs:
             # The queued result frees the finishing requests' KV at the end of
             # this step; decode the rest next step instead of retracting them.

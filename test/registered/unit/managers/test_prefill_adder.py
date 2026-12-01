@@ -1249,6 +1249,97 @@ class TestPrefillAdder(CustomTestCase):
         self.assertIsNone(req.extend_end)
         self.assertEqual(len(adder.can_run_list), 0)
 
+    def test_add_chunked_req_hybrid_swa_reserves_running_decode_step(self):
+        # Prefill admission must hold back the SWA tokens running_batch needs
+        # for its next decode step so a chunked prefill cannot drain SWA down
+        # to page_size and starve running requests into decode OOM.
+        PAGE_SIZE = 16
+        self.mock_token_allocator.has_window_pool = True
+        self.mock_token_allocator.full_available_size.return_value = 100_000
+        self.mock_token_allocator.available_size.return_value = 100_000
+        self.mock_token_allocator.create_prefill_budget.side_effect = (
+            lambda tree_cache, **kwargs: SWAPrefillBudget(
+                self.mock_token_allocator, tree_cache, **kwargs
+            )
+        )
+        self.mock_tree_cache.sliding_window_size = 128
+
+        r1 = self.create_mock_req("r1", priority=0, max_new_tokens=64)
+        r1.kv.kv_committed_len = 128
+        r1.kv.kv_allocated_len = 128  # page boundary -> needs 16 SWA tokens
+        r2 = self.create_mock_req("r2", priority=0, max_new_tokens=64)
+        r2.kv.kv_committed_len = 128
+        r2.kv.kv_allocated_len = 128  # page boundary -> needs 16 SWA tokens
+        r3 = self.create_mock_req("r3", priority=0, max_new_tokens=64)
+        r3.kv.kv_committed_len = 130
+        r3.kv.kv_allocated_len = 144  # mid-page headroom -> needs 0 SWA tokens
+        running_batch = self.create_running_batch([r1, r2, r3])
+
+        # 32 for running decode + 16 for alloc_extend extra page + 48 for chunk.
+        self.mock_token_allocator.swa_available_size.return_value = 96
+        adder = self.create_adder(
+            running_batch, page_size=PAGE_SIZE, rem_chunk_tokens=2048
+        )
+        self.assertEqual(adder.memory_budget.swa_offset, 32)
+
+        req = self.create_mock_req("chunked", priority=0, max_new_tokens=128)
+        req.full_untruncated_fill_ids = list(range(500))
+        result = adder.add_chunked_req(req)
+        self.assertIs(result, req)
+        self.assertEqual(req.extend_end, 48)
+
+        # When free SWA only covers running decode (32) + extra page (16), defer.
+        self.mock_token_allocator.swa_available_size.return_value = 48
+        adder_tight = self.create_adder(
+            running_batch, page_size=PAGE_SIZE, rem_chunk_tokens=2048
+        )
+        req_tight = self.create_mock_req("chunked2", priority=0, max_new_tokens=128)
+        req_tight.full_untruncated_fill_ids = list(range(500))
+        self.assertIs(adder_tight.add_chunked_req(req_tight), req_tight)
+        self.assertIsNone(req_tight.extend_end)
+        self.assertEqual(adder_tight.can_run_list, [])
+
+    def test_preempt_to_schedule_updates_swa_running_decode_reserve(self):
+        PAGE_SIZE = 16
+        self.scheduling_order(schedule_low_priority_values_first=True)
+        self.mock_token_allocator.has_window_pool = True
+        self.mock_token_allocator.full_available_size.return_value = 100
+        self.mock_token_allocator.available_size.return_value = 100
+        self.mock_token_allocator.swa_available_size.return_value = 1000
+        self.mock_token_allocator.create_prefill_budget.side_effect = (
+            lambda tree_cache, **kwargs: SWAPrefillBudget(
+                self.mock_token_allocator, tree_cache, **kwargs
+            )
+        )
+        self.mock_tree_cache.sliding_window_size = 128
+
+        low1 = self.create_mock_req("low1", priority=10, max_new_tokens=50)
+        low1.kv.kv_committed_len = 128
+        low1.kv.kv_allocated_len = 128
+        low2 = self.create_mock_req("low2", priority=10, max_new_tokens=50)
+        low2.kv.kv_committed_len = 128
+        low2.kv.kv_allocated_len = 128
+        running_batch = self.create_running_batch([low1, low2])
+        running_batch.filter_batch.side_effect = lambda keep_indices: setattr(
+            running_batch,
+            "reqs",
+            [running_batch.reqs[i] for i in keep_indices],
+        )
+
+        adder = self.create_adder(
+            running_batch,
+            page_size=PAGE_SIZE,
+            priority_scheduling_preemption_threshold=0,
+        )
+        self.assertEqual(adder.memory_budget.swa_offset, 32)
+
+        high = self.create_mock_req("high", priority=1, max_new_tokens=49)
+        self.assertTrue(adder.preempt_to_schedule(high))
+
+        # One running request was preempted, releasing its 16-token SWA reserve.
+        self.assertEqual(len(running_batch.reqs), 1)
+        self.assertEqual(adder.memory_budget.swa_offset, 16)
+
     def test_a_continuation_below_the_checkpoint_grid_waits(self):
         """REGRESSION: a continuation whose memory fits less than one
         checkpoint grid unit waits instead of running an empty chunk."""
