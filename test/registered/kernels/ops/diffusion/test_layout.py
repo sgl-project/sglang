@@ -771,6 +771,21 @@ def test_wan_cached_conv_chunk_loop_bitwise(pads_temporal_only):
         assert torch.equal(got_payload, ref_cache[:, :, -CACHE_T:])
 
 
+@pytest.mark.skipif(
+    not torch.version.hip, reason="the Triton merge-heads path serves ROCm"
+)
+def test_usp_merge_heads_triton_drops_padding_heads():
+    from sglang.kernels.ops.diffusion.layout.usp_relayout_triton import (
+        usp_merge_heads_triton,
+    )
+
+    x = torch.randn(8, 5, 2, 4, 128, device="cuda", dtype=torch.bfloat16)
+    out = usp_merge_heads_triton(x, heads_out=30)
+    reference = x.permute(2, 1, 0, 3, 4).reshape(2, 5, 32, 128)[:, :, :30]
+    assert out.shape == (2, 5, 30, 128)
+    assert torch.equal(out, reference)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
 

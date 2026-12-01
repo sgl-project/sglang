@@ -145,6 +145,8 @@ def pack_qkv_destination_major(
 
 _NORM_ROPE_HEAD_SIZE = 128
 _NORM_ROPE_VECTORS_PER_PROGRAM = 4
+# The V-only pack has no per-vector math, so wider programs keep it at bandwidth.
+_V_PACK_VECTORS_PER_PROGRAM = 16
 
 
 @triton.jit(do_not_specialize=["num_vectors", "total_rows", "row_offset"])
@@ -170,6 +172,9 @@ def _pack_qkv_norm_rope_kernel(
     BLOCK_VECTORS: tl.constexpr,
     ROPE_HALVES: tl.constexpr,
     ROUND_NORM: tl.constexpr,
+    FOLD_BATCH: tl.constexpr,
+    batch,
+    WITH_V: tl.constexpr,
 ):
     vector = tl.program_id(0).to(tl.int64) * BLOCK_VECTORS + tl.arange(
         0, BLOCK_VECTORS
@@ -194,11 +199,12 @@ def _pack_qkv_norm_rope_kernel(
         mask=load_mask,
         other=0.0,
     ).to(tl.float32)
-    v = tl.load(
-        v_ptr + segment_row[:, None] * stride_v_row + head_offset,
-        mask=load_mask,
-        other=0.0,
-    )
+    if WITH_V:
+        v = tl.load(
+            v_ptr + segment_row[:, None] * stride_v_row + head_offset,
+            mask=load_mask,
+            other=0.0,
+        )
 
     q_weight = tl.load(q_weight_ptr + cols).to(tl.float32)[None, :]
     k_weight = tl.load(k_weight_ptr + cols).to(tl.float32)[None, :]
@@ -244,18 +250,29 @@ def _pack_qkv_norm_rope_kernel(
 
     destination = head // local_heads
     local_head = head % local_heads
-    base = ((destination * total_rows + row) * local_heads + local_head) * (
-        3 * HEAD_SIZE
+    out_row = row
+    if FOLD_BATCH:
+        # rows are batch-major on input; each destination's chunk is token-major
+        # with the batch inner, so the received buffer reads as [S, B * heads].
+        seq_local = total_rows // batch
+        out_row = (row % seq_local) * batch + row // seq_local
+    parts = 3 if WITH_V else 2
+    base = ((destination * total_rows + out_row) * local_heads + local_head) * (
+        parts * HEAD_SIZE
     )
     out = output_ptr + base[:, None] + cols[None, :]
     tl.store(out, q.to(dtype), mask=mask)
     tl.store(out + HEAD_SIZE, k.to(dtype), mask=mask)
-    tl.store(out + 2 * HEAD_SIZE, v, mask=mask)
+    if WITH_V:
+        tl.store(out + 2 * HEAD_SIZE, v, mask=mask)
 
 
 def _norm_rope_segment_ok(segment, num_heads, dtype, device) -> bool:
     q, k, v, q_weight, k_weight = segment
-    if not all(t.dim() == 3 for t in (q, k, v)) or not (q.shape == k.shape == v.shape):
+    tensors = (q, k) if v is None else (q, k, v)
+    if not all(t.dim() == 3 for t in tensors) or any(
+        t.shape != q.shape for t in tensors
+    ):
         return False
     rows, heads, head_size = q.shape
     return (
@@ -266,7 +283,7 @@ def _norm_rope_segment_ok(segment, num_heads, dtype, device) -> bool:
             and t.device == device
             and t.stride(-1) == 1
             and t.stride(-2) == _NORM_ROPE_HEAD_SIZE
-            for t in (q, k, v)
+            for t in tensors
         )
         and all(
             w.shape == (_NORM_ROPE_HEAD_SIZE,)
@@ -322,6 +339,8 @@ def pack_qkv_norm_rope_destination_major(
     out: torch.Tensor | None = None,
     padded_heads: int | None = None,
     round_norm_before_rope: bool = True,
+    fold_batch: int = 1,
+    with_v: bool = True,
 ) -> torch.Tensor:
     """RMSNorm + interleaved RoPE on Q/K, packed with V for the Ulysses exchange.
 
@@ -337,7 +356,11 @@ def pack_qkv_norm_rope_destination_major(
     ``round_norm_before_rope``, Q/K stay in fp32 from the norm to the rotated
     output, as in ``fused_inplace_qknorm_rope``. With
     ``padded_heads``, the output holds that many heads and the heads past the
-    input's are zero, as if Q/K/V were zero-padded before the pack.
+    input's are zero, as if Q/K/V were zero-padded before the pack. With
+    ``fold_batch`` > 1, the rows hold that many batch-major sequences and each
+    destination's chunk is written token-major with the batch inner,
+    ``[rows / b, b, local_heads, 3 * 128]``. Without ``with_v``, segments carry
+    ``None`` for V and the output holds Q and K only (``2 * 128`` per head).
     """
     if not can_use_pack_qkv_norm_rope(segments, rope, world_size, padded_heads):
         raise ValueError("invalid input for pack_qkv_norm_rope_destination_major")
@@ -346,7 +369,15 @@ def pack_qkv_norm_rope_destination_major(
     global_heads = num_heads if padded_heads is None else padded_heads
     local_heads = global_heads // world_size
     total_rows = rope.shape[0]
-    expected_shape = (world_size, total_rows, local_heads, 3 * _NORM_ROPE_HEAD_SIZE)
+    if fold_batch < 1 or total_rows % fold_batch:
+        raise ValueError("fold_batch must divide the rows")
+    parts = 3 if with_v else 2
+    expected_shape = (
+        world_size,
+        total_rows,
+        local_heads,
+        parts * _NORM_ROPE_HEAD_SIZE,
+    )
     if out is None:
         out = torch.empty(expected_shape, dtype=first.dtype, device=first.device)
     elif not (
@@ -370,7 +401,7 @@ def pack_qkv_norm_rope_destination_major(
                     out,
                     q,
                     k,
-                    v,
+                    q if v is None else v,
                     q_weight,
                     k_weight,
                     rope,
@@ -382,19 +413,113 @@ def pack_qkv_norm_rope_destination_major(
                     row_offset,
                     q.stride(0),
                     k.stride(0),
-                    v.stride(0),
+                    q.stride(0) if v is None else v.stride(0),
                     eps,
                     HEAD_SIZE=_NORM_ROPE_HEAD_SIZE,
                     BLOCK_VECTORS=_NORM_ROPE_VECTORS_PER_PROGRAM,
                     ROPE_HALVES=rope.dim() == 2,
                     ROUND_NORM=round_norm_before_rope,
+                    FOLD_BATCH=fold_batch > 1,
+                    batch=fold_batch,
+                    WITH_V=with_v,
                     num_warps=4,
                 )
             row_offset += q.shape[0]
     return out
 
 
+@triton.jit(do_not_specialize=["num_vectors", "total_rows"])
+def _pack_v_kernel(
+    output_ptr,
+    v_ptr,
+    num_vectors,
+    num_heads,
+    global_heads,
+    local_heads,
+    total_rows,
+    stride_v_row,
+    batch,
+    HEAD_SIZE: tl.constexpr,
+    BLOCK_VECTORS: tl.constexpr,
+    FOLD_BATCH: tl.constexpr,
+):
+    vector = tl.program_id(0).to(tl.int64) * BLOCK_VECTORS + tl.arange(
+        0, BLOCK_VECTORS
+    ).to(tl.int64)
+    cols = tl.arange(0, HEAD_SIZE)
+    mask = (vector < num_vectors)[:, None]
+    row = vector // global_heads
+    head = vector % global_heads
+    v = tl.load(
+        v_ptr + row[:, None] * stride_v_row + head[:, None] * HEAD_SIZE + cols[None, :],
+        mask=mask & (head < num_heads)[:, None],
+        other=0.0,
+    )
+    out_row = row
+    if FOLD_BATCH:
+        seq_local = total_rows // batch
+        out_row = (row % seq_local) * batch + row // seq_local
+    destination = head // local_heads
+    local_head = head % local_heads
+    base = ((destination * total_rows + out_row) * local_heads + local_head) * HEAD_SIZE
+    tl.store(output_ptr + base[:, None] + cols[None, :], v, mask=mask)
+
+
+def pack_v_destination_major(
+    v: torch.Tensor,
+    world_size: int,
+    *,
+    padded_heads: int | None = None,
+    fold_batch: int = 1,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """V alone in the layout ``pack_qkv_norm_rope_destination_major`` uses.
+
+    ``v`` is a ``[rows, heads, 128]`` view with unit head-dim stride and heads
+    128 apart; ``padded_heads`` and ``fold_batch`` are as there. Returns
+    ``[world_size, rows, local_heads, 128]``.
+    """
+    rows, num_heads, head_size = v.shape
+    global_heads = num_heads if padded_heads is None else padded_heads
+    if (
+        head_size != _NORM_ROPE_HEAD_SIZE
+        or v.stride(-1) != 1
+        or v.stride(-2) != head_size
+        or global_heads < num_heads
+        or global_heads % world_size
+        or fold_batch < 1
+        or rows % fold_batch
+    ):
+        raise ValueError("invalid input for pack_v_destination_major")
+    local_heads = global_heads // world_size
+    expected_shape = (world_size, rows, local_heads, head_size)
+    if out is None:
+        out = torch.empty(expected_shape, dtype=v.dtype, device=v.device)
+    elif not (out.shape == expected_shape and out.is_contiguous()):
+        raise ValueError("out must be a contiguous tensor with the expected shape")
+    num_vectors = rows * global_heads
+    if num_vectors:
+        with torch.get_device_module().device(v.device):
+            _pack_v_kernel[(triton.cdiv(num_vectors, _V_PACK_VECTORS_PER_PROGRAM),)](
+                out,
+                v,
+                num_vectors,
+                num_heads,
+                global_heads,
+                local_heads,
+                rows,
+                v.stride(0),
+                fold_batch,
+                HEAD_SIZE=head_size,
+                BLOCK_VECTORS=_V_PACK_VECTORS_PER_PROGRAM,
+                FOLD_BATCH=fold_batch > 1,
+                num_warps=4,
+            )
+    return out
+
+
 __all__ = [
+    "pack_v_destination_major",
     "can_use_pack_qkv_norm_rope",
     "pack_qkv_destination_major",
     "pack_qkv_norm_rope_destination_major",

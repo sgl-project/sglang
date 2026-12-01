@@ -8,6 +8,7 @@ from sglang.kernels.ops.diffusion.layout.ulysses_qkv_triton import (
     can_use_pack_qkv_norm_rope,
     pack_qkv_destination_major,
     pack_qkv_norm_rope_destination_major,
+    pack_v_destination_major,
 )
 from sglang.multimodal_gen.test.quality_tier_admission import (
     assert_error_no_worse_than_reference,
@@ -241,6 +242,43 @@ def test_pack_rejects_unsupported_inputs():
     )
     # padding cannot drop heads
     assert not can_use_pack_qkv_norm_rope([(q, k, v, q_weight, k_weight)], rope, 2, 6)
+
+
+@pytest.mark.parametrize("seq,heads,world,batch", [(1032, 30, 8, 2), (6, 3, 2, 3)])
+def test_pack_folds_batch_into_the_head_axis(seq, heads, world, batch):
+    torch.manual_seed(0)
+    segment = _projection_segment(batch * seq, heads, "randn")
+    padded = heads + (-heads % world)
+    angle = torch.rand(batch * seq, 64, device="cuda") * 6.28
+    halves = torch.cat([angle.cos(), angle.sin()], dim=-1)
+    kwargs = dict(padded_heads=padded, round_norm_before_rope=False)
+    plain = pack_qkv_norm_rope_destination_major(
+        [segment], halves, 1e-6, world, **kwargs
+    )
+    folded = pack_qkv_norm_rope_destination_major(
+        [segment], halves, 1e-6, world, fold_batch=batch, **kwargs
+    )
+    local = padded // world
+    # [world, batch, seq, local, 3d] -> [world, seq, batch, local, 3d]
+    expected = plain.view(world, batch, seq, local, -1).transpose(1, 2)
+    assert torch.equal(folded.view(world, seq, batch, local, -1), expected)
+
+
+def test_qk_only_pack_and_v_pack_split_the_full_pack():
+    torch.manual_seed(0)
+    q, k, v, q_weight, k_weight = _projection_segment(2 * 516, 30, "randn")
+    angle = torch.rand(2 * 516, 64, device="cuda") * 6.28
+    halves = torch.cat([angle.cos(), angle.sin()], dim=-1)
+    kwargs = dict(padded_heads=32, round_norm_before_rope=False, fold_batch=2)
+    full = pack_qkv_norm_rope_destination_major(
+        [(q, k, v, q_weight, k_weight)], halves, 1e-6, 8, **kwargs
+    )
+    qk = pack_qkv_norm_rope_destination_major(
+        [(q, k, None, q_weight, k_weight)], halves, 1e-6, 8, with_v=False, **kwargs
+    )
+    packed_v = pack_v_destination_major(v, 8, padded_heads=32, fold_batch=2)
+    assert torch.equal(qk, full[..., :256])
+    assert torch.equal(packed_v, full[..., 256:])
 
 
 if __name__ == "__main__":

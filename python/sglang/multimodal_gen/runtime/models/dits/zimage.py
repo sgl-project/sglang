@@ -4,6 +4,9 @@ from typing import Any, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from sglang.kernels.ops.diffusion.layout.ulysses_qkv_triton import (
+    pack_v_destination_major,
+)
 from sglang.multimodal_gen.configs.models.dits.zimage import ZImageDitConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_zimage_layer
 from sglang.multimodal_gen.runtime.distributed import (
@@ -43,8 +46,16 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config i
     is_nunchaku_available,
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
-from sglang.multimodal_gen.runtime.layers.usp import ulysses_exchange_qkv_norm_rope
+from sglang.multimodal_gen.runtime.layers.usp import (
+    ulysses_exchange_qk_folded,
+    ulysses_exchange_qkv_norm_rope,
+    ulysses_exchange_v_folded,
+    ulysses_output_exchange_merge,
+    ulysses_pack_qk_norm_rope_folded,
+    ulysses_v_send_buffer,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context,
     request_allows_lossless,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
@@ -295,6 +306,17 @@ class FeedForward(nn.Module):
         return out
 
 
+_SIDE_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
+
+
+def _side_stream(device: torch.device) -> torch.cuda.Stream:
+    """One side stream per device for the overlapped V projection."""
+    stream = _SIDE_STREAMS.get(device)
+    if stream is None:
+        stream = _SIDE_STREAMS[device] = torch.cuda.Stream(device=device)
+    return stream
+
+
 class ZImageHeadPaddingWorkspace:
     """Zero-padded Q/K/V buffers shared by attention layers that run in sequence.
 
@@ -516,6 +538,86 @@ class ZImageAttention(nn.Module):
             round_norm_before_rope=False,
         )
 
+    def _attend_with_overlapped_v(
+        self,
+        hidden_states: torch.Tensor,
+        rope_cos_sin_cache: torch.Tensor,
+        *,
+        project_out: bool,
+    ) -> Optional[torch.Tensor]:
+        """Self-attention whose V projection overlaps the Q/K exchange; None if it cannot.
+
+        The fused QKV weight is split into its Q/K and V rows. V is projected and
+        packed on a side stream while Q/K are projected, normalized, rotated and
+        exchanged; every collective stays on the current stream.
+        """
+        weight = self.to_qkv.weight
+        q_dim = self.local_num_heads * self.head_dim
+        batch, tokens, _ = hidden_states.shape
+        world = get_ulysses_parallel_world_size()
+        padded = self.local_num_heads + (-self.local_num_heads % world)
+        heads_shape = (-1, self.local_num_heads, self.head_dim)
+        if (
+            self.to_qkv.bias is not None
+            or weight.dtype != hidden_states.dtype
+            or weight.shape != (3 * q_dim, hidden_states.shape[-1])
+            or self.local_num_kv_heads != self.local_num_heads
+        ):
+            return None
+        q, k = torch.nn.functional.linear(hidden_states, weight[: 2 * q_dim]).split(
+            q_dim, dim=-1
+        )
+        packed_qk = ulysses_pack_qk_norm_rope_folded(
+            [
+                (
+                    q.view(heads_shape),
+                    k.view(heads_shape),
+                    None,
+                    self.norm_q.weight,
+                    self.norm_k.weight,
+                )
+            ],
+            rope_cos_sin_cache,
+            self.norm_q.variance_epsilon,
+            padded_heads=padded,
+            batch_size=batch,
+            # Matches the rounding of the fused QK-norm RoPE kernel it replaces.
+            round_norm_before_rope=False,
+        )
+        if packed_qk is None:
+            return None
+        # V is projected while Q/K are exchanged, which leaves the CUs free.
+        main = torch.cuda.current_stream()
+        side = _side_stream(hidden_states.device)
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            v = torch.nn.functional.linear(hidden_states, weight[2 * q_dim :])
+            packed_v = pack_v_destination_major(
+                v.view(heads_shape),
+                world,
+                padded_heads=padded,
+                fold_batch=batch,
+                out=ulysses_v_send_buffer(
+                    batch * tokens, padded // world, self.head_dim, v.dtype, v.device
+                ),
+            )
+            v_ready = torch.cuda.Event()
+            v_ready.record(side)
+        exchanged = ulysses_exchange_qk_folded(packed_qk, batch_size=batch)
+        main.wait_event(v_ready)
+        v_received = ulysses_exchange_v_folded(packed_v, batch_size=batch)
+        # [1, S, b * heads, d]: the batch is folded into the heads, which
+        # attention treats independently.
+        output = self.attn.attn_impl.forward(
+            *exchanged, v_received, get_forward_context().attn_metadata
+        )
+        output = ulysses_output_exchange_merge(
+            output, batch_size=batch, num_heads=self.local_num_heads
+        )
+        return self._project_attention_output(
+            output, pad_heads=0, project_out=project_out
+        )
+
     def _project_attention_output(
         self, hidden_states: torch.Tensor, *, pad_heads: int, project_out: bool
     ) -> torch.Tensor:
@@ -551,6 +653,21 @@ class ZImageAttention(nn.Module):
             and self.enable_zimage_qk_fusion
             and not torch.compiler.is_compiling()
         )
+        if self.enable_zimage_qk_fusion and self._can_exchange_qkv_with_norm_rope(
+            num_tokens=hidden_states.shape[0] * hidden_states.shape[1],
+            rope_cos_sin_cache=rope_cos_sin_cache,
+            rope_positions=rope_positions,
+            attn_mask=attn_mask,
+            attn_mask_meta=attn_mask_meta,
+            num_replicated_prefix=num_replicated_prefix,
+            num_replicated_suffix=num_replicated_suffix,
+            skip_sequence_parallel_override=skip_sequence_parallel_override,
+        ):
+            output = self._attend_with_overlapped_v(
+                hidden_states, rope_cos_sin_cache, project_out=project_out
+            )
+            if output is not None:
+                return output
         if self.use_fused_qkv:
             qkv, _ = self.to_qkv(hidden_states)
             q, k, v = qkv.split(

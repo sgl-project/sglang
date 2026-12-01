@@ -15,6 +15,10 @@ from sglang.kernels.ops.diffusion import (
     pack_qkv_norm_rope_destination_major,
     usp_merge_heads,
 )
+from sglang.kernels.ops.diffusion.layout.usp_relayout_triton import (
+    can_use_usp_merge_heads_triton,
+    usp_merge_heads_triton,
+)
 from sglang.multimodal_gen.runtime.distributed.device_communicators import (
     flashinfer_ulysses,
 )
@@ -694,6 +698,113 @@ def ulysses_exchange_qkv_norm_rope(
     q, k, v = packed.split(head_size, dim=-1)
     # Copy out before the staging buffer is recycled by the next collective.
     return q.contiguous(), k.contiguous(), v.contiguous()
+
+
+def ulysses_pack_qk_norm_rope_folded(
+    segments,
+    rope: torch.Tensor,
+    eps: float,
+    *,
+    padded_heads: int | None,
+    batch_size: int,
+    round_norm_before_rope: bool,
+) -> torch.Tensor | None:
+    """Q/K RMSNorm + RoPE packed for the Ulysses exchange, batch folded into heads.
+
+    ``segments`` carry ``None`` for V, which ``pack_v_destination_major`` packs
+    separately so its projection can overlap the Q/K exchange. Returns the send
+    buffer for ``ulysses_exchange_qk_folded``, or None when the fused pack
+    cannot serve the call.
+    """
+    world_size = get_ulysses_parallel_world_size()
+    if world_size <= 1 or not can_use_pack_qkv_norm_rope(
+        segments, rope, world_size, padded_heads
+    ):
+        return None
+    first = segments[0][0]
+    rows, head_size = rope.shape[0], first.shape[-1]
+    if rows % batch_size != 0:
+        return None
+    global_heads = first.shape[1] if padded_heads is None else padded_heads
+    return pack_qkv_norm_rope_destination_major(
+        segments,
+        rope,
+        eps,
+        world_size,
+        padded_heads=padded_heads,
+        round_norm_before_rope=round_norm_before_rope,
+        fold_batch=batch_size,
+        with_v=False,
+        out=_a2a_staging_buffer(
+            "usp_packed_qk_src",
+            (world_size, rows, global_heads // world_size, 2 * head_size),
+            first.dtype,
+            first.device,
+        ),
+    )
+
+
+def ulysses_exchange_qk_folded(
+    packed: torch.Tensor, *, batch_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """All-to-all of ``ulysses_pack_qk_norm_rope_folded``'s buffer.
+
+    Returns Q/K as ``[1, s_global, b * h_local, 128]`` views of the received buffer.
+    """
+    world_size, rows, _, packed_width = packed.shape
+    packed = _usp_all_to_all_single(packed, role="usp_packed_qk_recv")
+    packed = packed.view(1, rows * world_size // batch_size, -1, packed_width)
+    q, k = packed.split(packed_width // 2, dim=-1)
+    return q, k
+
+
+def ulysses_v_send_buffer(
+    rows: int, local_heads: int, head_size: int, dtype, device
+) -> torch.Tensor:
+    """Staging buffer ``pack_v_destination_major`` fills for ``ulysses_exchange_v_folded``."""
+    return _a2a_staging_buffer(
+        "usp_packed_v_src",
+        (get_ulysses_parallel_world_size(), rows, local_heads, head_size),
+        dtype,
+        device,
+    )
+
+
+def ulysses_exchange_v_folded(
+    packed_v: torch.Tensor, *, batch_size: int
+) -> torch.Tensor:
+    """All-to-all of a V pack from ``pack_v_destination_major`` with ``fold_batch``.
+
+    Returns ``[1, s_global, b * h_local, d]``, matching the Q/K of
+    ``ulysses_exchange_qk_folded``.
+    """
+    world_size, rows, _, head_size = packed_v.shape
+    received = _usp_all_to_all_single(packed_v, role="usp_packed_v_recv")
+    return received.view(1, rows * world_size // batch_size, -1, head_size)
+
+
+def ulysses_output_exchange_merge(
+    x: torch.Tensor, *, batch_size: int, num_heads: int
+) -> torch.Tensor:
+    """Output exchange for the batch-folded layout of ``ulysses_exchange_qkv_norm_rope``.
+
+    ``x`` is attention's ``[1, s_global, b * h_local, d]`` output; returns
+    ``[b, s_local, num_heads, d]`` with this rank's tokens and the first
+    ``num_heads`` heads, dropping heads padded for the exchange.
+    """
+    world_size = get_ulysses_parallel_world_size()
+    _, s_global, folded_heads, d = x.shape
+    s_local, h_local = s_global // world_size, folded_heads // batch_size
+    # Destination-major already: rank j receives the tokens it owns.
+    received = _usp_all_to_all_single(
+        x.reshape(world_size, s_local, batch_size, h_local, d),
+        role="usp_folded_out_recv",
+    )
+    if can_use_usp_merge_heads_triton(received, heads_out=num_heads):
+        return usp_merge_heads_triton(received, heads_out=num_heads)
+    return received.permute(2, 1, 0, 3, 4).reshape(
+        batch_size, s_local, world_size * h_local, d
+    )[:, :, :num_heads]
 
 
 def _usp_input_all_to_all_varlen(
