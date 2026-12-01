@@ -555,8 +555,15 @@ impl RuntimeCall {
     /// finish reason Python's scheduler writes and what the request last
     /// reported, adds no tokens, and is marked as ended outside the output
     /// stream, as the scheduler marks an abort it answers from its queue.
-    fn cancelled_item(&self, cancellation: Cancellation) -> ResponseItem {
+    fn cancelled_item(&mut self, cancellation: Cancellation) -> ResponseItem {
         if cancellation == Cancellation::Error {
+            // A retirement receipt can race with an already buffered natural
+            // finish. Deliver queued output before synthesizing its 499.
+            if self.admission.retirement_requested()
+                && let Ok(item) = self.response_rx.try_recv()
+            {
+                return item;
+            }
             return ResponseItem::Error(Error::Disconnected);
         }
         let last = &self.last_output;

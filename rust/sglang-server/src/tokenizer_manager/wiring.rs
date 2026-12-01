@@ -4,7 +4,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 use crate::message::detok::DetokMsg;
@@ -63,19 +63,40 @@ const ADMISSION_COMPLETED: u8 = 3;
 /// the request, or the core observes prior admission and emits an abort.
 #[derive(Clone)]
 pub struct RequestAdmission {
-    state: Arc<AtomicU8>,
+    inner: Arc<AdmissionState>,
+}
+
+struct AdmissionState {
+    state: AtomicU8,
+    retirement_requested: AtomicBool,
 }
 
 impl RequestAdmission {
     pub fn pending() -> Self {
         Self {
-            state: Arc::new(AtomicU8::new(ADMISSION_PENDING)),
+            inner: Arc::new(AdmissionState {
+                state: AtomicU8::new(ADMISSION_PENDING),
+                retirement_requested: AtomicBool::new(false),
+            }),
         }
+    }
+
+    /// Marks the exact generation selected by a native wait-mode Abort before
+    /// the scheduler can produce an abort terminal for it.
+    pub(crate) fn request_retirement(&self) {
+        self.inner
+            .retirement_requested
+            .store(true, Ordering::Release);
+    }
+
+    pub(crate) fn retirement_requested(&self) -> bool {
+        self.inner.retirement_requested.load(Ordering::Acquire)
     }
 
     /// Claim the request for Intake. `false` means cancellation won the race.
     pub fn try_accept(&self) -> bool {
-        self.state
+        self.inner
+            .state
             .compare_exchange(
                 ADMISSION_PENDING,
                 ADMISSION_ACCEPTED,
@@ -87,13 +108,14 @@ impl RequestAdmission {
 
     /// Cancel the request. `true` means Intake already owns it and needs an abort.
     pub fn cancel_requires_abort(&self) -> bool {
-        self.state.swap(ADMISSION_CANCELLED, Ordering::AcqRel) == ADMISSION_ACCEPTED
+        self.inner.state.swap(ADMISSION_CANCELLED, Ordering::AcqRel) == ADMISSION_ACCEPTED
     }
 
     /// Cancel the request only if Intake has not claimed it. `true` means it
     /// will never start.
     pub fn cancel_if_pending(&self) -> bool {
-        self.state
+        self.inner
+            .state
             .compare_exchange(
                 ADMISSION_PENDING,
                 ADMISSION_CANCELLED,
@@ -106,13 +128,13 @@ impl RequestAdmission {
     /// Whether Intake owns the request and no terminal response or
     /// cancellation has ended it.
     pub fn is_accepted(&self) -> bool {
-        self.state.load(Ordering::Acquire) == ADMISSION_ACCEPTED
+        self.inner.state.load(Ordering::Acquire) == ADMISSION_ACCEPTED
     }
 
     /// Prevent an explicit abort racing with an observed terminal response
     /// from sending a redundant scheduler abort.
     pub fn complete(&self) {
-        let _ = self.state.compare_exchange(
+        let _ = self.inner.state.compare_exchange(
             ADMISSION_ACCEPTED,
             ADMISSION_COMPLETED,
             Ordering::AcqRel,

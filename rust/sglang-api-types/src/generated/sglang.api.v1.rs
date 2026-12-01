@@ -3852,7 +3852,10 @@ pub struct AbortRequest {
     /// serving when SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS=1; MM, PD, and
     /// distributed modes return UNIMPLEMENTED. A wait timeout returns
     /// success=true with retirement_confirmed=false; retry the same
-    /// cancellation_id within the bounded five-minute retention window.
+    /// cancellation_id within the bounded five-minute retention window. At
+    /// frontend receipt capacity, a new cancellation_id returns RESOURCE_EXHAUSTED
+    /// before binding or cancelling. Existing IDs still replay. A bound operation
+    /// retries scheduler receipt backpressure using its original instance and ID.
     #[prost(uint32, optional, tag = "3")]
     pub wait_for_retirement_ms: ::core::option::Option<u32>,
     /// Required only with wait_for_retirement_ms; max 128 UTF-8 bytes; scoped to
@@ -3866,6 +3869,9 @@ pub struct AbortRequest {
 pub struct AbortResponse {
     /// True if at least one active generation matched and cancellation was
     /// requested. Not an acknowledgement that the scheduler has stopped yet.
+    /// An established native Generate stream ends an explicitly cancelled item
+    /// with GenerateStreamItem.error.error.code = 499, regardless of receipt order.
+    /// Other batch items and naturally finished generations retain their outcomes.
     /// False for an unknown/already-finished ID on the legacy path; repeated
     /// legacy aborts are harmless. Opt-in wait mode returns FailedPrecondition
     /// or Unavailable for unknown/lost receipts instead of inventing success.

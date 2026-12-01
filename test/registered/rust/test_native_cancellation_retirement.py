@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 
 import grpc
@@ -17,6 +18,7 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     find_available_port,
+    is_in_ci,
     is_rust_server_built,
     popen_launch_server,
     terminate_and_kill_process_tree,
@@ -60,14 +62,14 @@ def _native_messages():
 
 
 @unittest.skipUnless(is_rust_server_built(), "embedded Rust server extension not built")
-@unittest.skipUnless(shutil.which("protoc"), "protoc not installed")
+@unittest.skipUnless(is_in_ci() or shutil.which("protoc"), "protoc not installed")
 class TestNativeCancellationRetirement(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
         cls.messages = _native_messages()
         cls.grpc_port = find_available_port(30001)
-        engine = popen_launch_server(
+        cls.process = popen_launch_server(
             DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
             DEFAULT_URL_FOR_TEST,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -83,7 +85,7 @@ class TestNativeCancellationRetirement(CustomTestCase):
                 "SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS": "1",
             },
         )
-        cls.addClassCleanup(terminate_and_kill_process_tree, engine)
+        cls.addClassCleanup(terminate_and_kill_process_tree, cls.process)
 
     def test_wait_for_retirement_crosses_the_scheduler_ipc(self):
         messages = self.messages
@@ -100,7 +102,8 @@ class TestNativeCancellationRetirement(CustomTestCase):
                 response_deserializer=messages["AbortResponse"].FromString,
             )
             request = messages["GenerateRequest"](stream=True)
-            request.rid.one = "retirement-roundtrip"
+            attempt = uuid.uuid4().hex
+            request.rid.one = f"retirement-roundtrip-{attempt}"
             request.text.one = "Continue this numbered list of scientific discoveries:"
             request.sampling_params.one.max_new_tokens = 2048
             request.sampling_params.one.ignore_eos = True
@@ -109,7 +112,7 @@ class TestNativeCancellationRetirement(CustomTestCase):
             self.assertTrue(next(stream).HasField("frame"))
             cancel = messages["AbortRequest"](
                 rid=request.rid.one,
-                cancellation_id="retirement-roundtrip-operation",
+                cancellation_id=f"retirement-roundtrip-operation-{attempt}",
                 wait_for_retirement_ms=30_000,
             )
             # A real generation frame proves the request passed Intake. This
@@ -118,6 +121,15 @@ class TestNativeCancellationRetirement(CustomTestCase):
             response = abort(cancel, timeout=40)
             self.assertTrue(response.success)
             self.assertTrue(response.retirement_confirmed)
+            terminal = [
+                item
+                for item in stream
+                if item.HasField("error")
+                or item.frame.meta_info.HasField("finish_reason")
+            ]
+            self.assertEqual(len(terminal), 1)
+            self.assertTrue(terminal[0].HasField("error"))
+            self.assertEqual(terminal[0].error.error.code, 499)
             cancel.wait_for_retirement_ms = 0
             self.assertTrue(abort(cancel, timeout=5).retirement_confirmed)
 

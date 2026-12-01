@@ -16,7 +16,9 @@ Opt-in `wait_for_retirement_ms` (0..30000) with a nonempty `cancellation_id` (â‰
 
 **Supported scope.** Single-rank text serving when `SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS=1`. Multimodal, PD disaggregation, and distributed DP/peer fan-out return `UNIMPLEMENTED` without claiming retirement. Scheduler receipts still apply the parent retirement predicates (cache ownership, speculative, inflight, resources). Feature-disabled paths do not provide scheduler receipts.
 
-**Semantics.** Capture exactly one original internal rid under the public ID before cancel; retries reuse that capture and must not recapture by public RID. Ambiguous duplicate public IDs and `abort_all` are refused for the wait mode. A wait timeout returns `success=true`, `retirement_confirmed=false`; retry the same `cancellation_id` within a bounded five-minute retention window (capacity 256). After retention expiry the server does not claim idempotency or old-target safety. Unknown or lost receipts return `FailedPrecondition` / `Unavailable`. A Generate `CANCELLED` outcome, channel closure, or load counter is not retirement. Positive confirmation covers scheduler ownership (or Intake-local proof the request was never admitted), not native/MM worker completion, PD drain, or CUDA-wide idle.
+**Semantics.** Capture one internal generation for the public RID. Ambiguous RIDs and `abort_all` are refused in wait mode. The frontend retains each `cancellation_id` for five minutes. With all 256 bindings occupied, a new ID gets `RESOURCE_EXHAUSTED` before capture or cancellation. Existing operations still replay and ordinary Abort stays available. If the scheduler's receipt table fills after capture, the accepted operation retries using its original internal RID and scheduler ID until the original deadline. A bounded wait with no proof returns `success=true, retirement_confirmed=false`. The client can poll with the same ID within retention. After expiry a retry has no old-target guarantee.
+
+An established native Generate stream reports explicit cancellation as a per-item error with code 499, including when the scheduler's abort terminal arrives before the retirement receipt. A generation that finishes normally keeps its terminal. Only `retirement_confirmed=true` proves release from scheduler ownership or that Intake never admitted the captured generation. Unknown or lost receipts return `FailedPrecondition` or `Unavailable`.
 
 The scheduler validates the captured request's cache and resource ownership.
 Set the opt-in flag before launch. Rust HTTP supports accepted-only cancellation.
@@ -30,7 +32,7 @@ Retirement waiting on the Rust server uses native gRPC.
 
 **Distributed scope.** Scope is the embedded Rust runtime that serves this listener and owns the scheduler process. Multiple protocol listeners sharing one `CoreHandle` share the id. Independent DP/node owning runtimes each have their own id. This is not a cluster-wide epoch and does not prove that every TP follower restarted. Server info still uses its normal scheduler round-trip; this field alone is not a health check or request-cleanup proof. An empty field from an older peer means identity is unsupported/unknown; clients must not replace it with static model metadata.
 
-**Compatibility.** Older peers omit field 16; current decoders treat that as an empty id. Legacy readers ignore the new field and keep their `version`. `sglang-api-types` is bumped to 0.2.0 for the schema change.
+**Compatibility.** Older peers omit field 16; current decoders treat that as an empty id. Legacy readers ignore the new field and keep their `version`. The published crate version follows the API types [release policy](../sglang-api-types/README.md#releases-and-versions).
 
 **Validation.** Deterministic fake-transport coverage lives in the existing Rust unit tests (no GPU/model required):
 

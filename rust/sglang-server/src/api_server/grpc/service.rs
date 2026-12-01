@@ -2792,6 +2792,45 @@ mod tests {
                 crate::utils::error::QueueStage::Scheduler,
             )))
             .unwrap();
+        let control = tokio::time::timeout(Duration::from_secs(1), harness.next_control())
+            .await
+            .expect("retry after transient scheduler ring backpressure");
+        let RequestKind::Control(boxed) = control.kind else {
+            panic!("expected control");
+        };
+        let crate::message::io_struct::ControlRequest::CancellationRetirementReq(ring_retry) =
+            *boxed
+        else {
+            panic!("expected CancellationRetirementReq");
+        };
+        assert_eq!(ring_retry.target_rid(), req.target_rid());
+        assert_eq!(ring_retry.cancellation_id(), req.cancellation_id());
+        assert_ne!(ring_retry.get_rid(), req.get_rid());
+        let req = ring_retry;
+
+        // A scheduler at capacity has not cancelled the target. Its reply
+        // must retry the original binding even if the public RID is reused.
+        let payload = crate::message::io_struct::CancellationRetirementOutput {
+            rid: req.get_rid().to_owned(),
+            cancellation_id: req.cancellation_id().to_owned(),
+            request_instance_id: req.request_instance_id().to_owned(),
+            status: crate::message::io_struct::CancellationRetirementStatus::Unknown,
+            reason: "receipt_capacity".into(),
+        }
+        .encode()
+        .unwrap();
+        let reused = harness
+            .service
+            .generate(Request::new(ids_request(&[1], Some("retire-me"))))
+            .await
+            .unwrap()
+            .into_inner();
+        let reuse = harness.next_generation().await;
+        assert!(reuse.admission.try_accept());
+        control
+            .sink
+            .try_send(ResponseItem::Control(payload))
+            .unwrap();
         let retry = tokio::time::timeout(Duration::from_secs(1), harness.next_control())
             .await
             .expect("retry after transient scheduler backpressure");
@@ -2844,18 +2883,99 @@ mod tests {
         ));
         assert!(harness.abort_rx.try_recv().is_err());
 
-        // Public RID reuse must not receive the prior Local abort.
-        let reused = harness
-            .service
-            .generate(Request::new(ids_request(&[1], Some("retire-me"))))
-            .await
-            .unwrap()
-            .into_inner();
-        let reuse_intake = harness.next_generation().await;
-        assert_ne!(reuse_intake.rid, intake.rid);
-        assert!(reuse_intake.admission.try_accept());
-        assert!(harness.abort_rx.try_recv().is_err());
-        let _ = (stream, reused);
+        assert_ne!(reuse.rid, intake.rid);
+        assert!(reuse.admission.is_accepted());
+        drop(reused);
+    }
+
+    /// A scheduler terminal can be observed before the independent retirement RPC answers.
+    #[tokio::test]
+    async fn abort_wait_preserves_natural_finish_and_normalizes_scheduler_abort() {
+        for (natural_finish, receipt_first) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let harness = Harness::new(4, false, Duration::from_secs(2));
+            harness
+                .service
+                .core()
+                .set_cancel_retirement_receipts_enabled(true);
+            let rid = format!("race-{natural_finish}-{receipt_first}");
+            let mut stream = harness
+                .service
+                .generate(Request::new(ids_request(&[1], Some(&rid))))
+                .await
+                .unwrap()
+                .into_inner();
+            let intake = harness.next_generation().await;
+            assert!(intake.admission.try_accept());
+            let request = api::AbortRequest {
+                rid: rid.clone(),
+                cancellation_id: format!("op-{rid}"),
+                wait_for_retirement_ms: Some(0),
+                ..Default::default()
+            };
+            let reply = harness
+                .service
+                .abort(Request::new(request.clone()))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(reply.success && !reply.retirement_confirmed);
+            let control = harness.next_control().await;
+            let mut terminal = chunk(&intake.rid, "done", 1, true);
+            if !natural_finish {
+                terminal.finish_reason =
+                    Some(serde_json::from_value(serde_json::json!({"type":"abort"})).unwrap());
+            }
+            intake.sink.try_send(ResponseItem::Done(terminal)).unwrap();
+            if receipt_first {
+                let RequestKind::Control(boxed) = &control.kind else {
+                    panic!("expected control");
+                };
+                let crate::message::io_struct::ControlRequest::CancellationRetirementReq(req) =
+                    &**boxed
+                else {
+                    panic!("expected retirement");
+                };
+                let receipt = crate::message::io_struct::CancellationRetirementOutput {
+                    rid: req.get_rid().to_owned(),
+                    cancellation_id: req.cancellation_id().to_owned(),
+                    request_instance_id: req.request_instance_id().to_owned(),
+                    status: crate::message::io_struct::CancellationRetirementStatus::Retired,
+                    reason: String::new(),
+                };
+                control
+                    .sink
+                    .try_send(ResponseItem::Control(receipt.encode().unwrap()))
+                    .unwrap();
+                let wait = harness
+                    .service
+                    .abort(Request::new(api::AbortRequest {
+                        wait_for_retirement_ms: Some(1_000),
+                        ..request.clone()
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert!(wait.retirement_confirmed);
+            }
+            let item = stream.next().await.unwrap().unwrap();
+            if natural_finish {
+                assert!(frame(item).meta_info.unwrap().finish_reason.is_some());
+            } else {
+                assert_eq!(stream_error(item).error.unwrap().code, 499);
+            }
+            assert!(stream.next().await.is_none());
+            // Neither stream terminal is independent retirement proof.
+            let poll = harness
+                .service
+                .abort(Request::new(request))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(poll.success);
+            assert_eq!(poll.retirement_confirmed, receipt_first);
+        }
     }
 
     /// Zero-poll waiter fully gone, then reply with no receivers; replay still

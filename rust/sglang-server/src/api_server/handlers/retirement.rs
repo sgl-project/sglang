@@ -136,7 +136,7 @@ impl CoreHandle {
                         "cancellation receipt capacity reached; retry later".into(),
                     ));
                 }
-                match self.inner.generations.capture_one(public_rid) {
+                match self.inner.generations.capture_for_retirement(public_rid) {
                     Ok(captured) => {
                         let (tx, rx) = watch::channel(None);
                         let outcome = Arc::new(tx);
@@ -311,14 +311,14 @@ impl CoreHandle {
         request_instance_id: String,
         deadline: Instant,
     ) -> RetirementResult {
-        if Instant::now() >= deadline {
-            return Err(retirement_expired());
-        }
         // Already accepted: do not send legacy Abort first — its priority lane
         // can remove the request before the independent receipt observer runs.
         let mut jitter = None;
         let mut retry_ms = INITIAL_RETRY_DELAY_MS;
-        let (correlation, bytes) = loop {
+        let output = loop {
+            if Instant::now() >= deadline {
+                return Err(retirement_expired());
+            }
             let correlation = Rid::new();
             let control =
                 ControlRequest::CancellationRetirementReq(CancellationRetirementReq::new(
@@ -328,37 +328,41 @@ impl CoreHandle {
                     Some(captured.as_str().to_owned()),
                 ));
             match self.submit_retirement_control(control).await {
-                Ok(Some(bytes)) => break (correlation, bytes),
-                // Retry a full ring or lost response. A closed Intake inbox
-                // is terminal. Retain the captured RID and scheduler key.
-                Err(CoreError::Overloaded(_)) | Ok(None) => {
-                    let jitter = *jitter.get_or_insert_with(|| {
-                        let mut hash = DefaultHasher::new();
-                        scheduler_cancellation_id.hash(&mut hash);
-                        hash.finish()
-                    });
-                    let half = retry_ms / 2;
-                    tokio::time::sleep(Duration::from_millis(half + jitter % (half + 1))).await;
-                    retry_ms = (retry_ms * 2).min(MAX_RETRY_DELAY_MS);
+                Ok(Some(bytes)) => {
+                    // A reply already ready at the deadline must not prove retirement.
+                    if Instant::now() >= deadline {
+                        return Err(retirement_expired());
+                    }
+                    let output = CancellationRetirementOutput::decode(&bytes)
+                        .map_err(|e| CoreError::InvalidResponse(e.to_string()))?;
+                    if output.rid != correlation.as_str()
+                        || output.cancellation_id != scheduler_cancellation_id
+                        || output.request_instance_id != request_instance_id
+                    {
+                        return Err(CoreError::FailedPrecondition(
+                            "cancellation retirement receipt identity mismatch".into(),
+                        ));
+                    }
+                    if output.status != CancellationRetirementStatus::Unknown
+                        || output.reason != "receipt_capacity"
+                    {
+                        break output;
+                    }
                 }
+                Err(CoreError::Overloaded(_)) | Ok(None) => {}
                 Err(error) => return Err(error),
             }
+            // Keep the original generation and operation binding across ring
+            // backpressure, lost replies and a full scheduler receipt table.
+            let jitter = *jitter.get_or_insert_with(|| {
+                let mut hash = DefaultHasher::new();
+                scheduler_cancellation_id.hash(&mut hash);
+                hash.finish()
+            });
+            let half = retry_ms / 2;
+            tokio::time::sleep(Duration::from_millis(half + jitter % (half + 1))).await;
+            retry_ms = (retry_ms * 2).min(MAX_RETRY_DELAY_MS);
         };
-        // timeout_at may poll an already-ready response before its timer.
-        // Check explicitly before trusting or acting on a late positive.
-        if Instant::now() >= deadline {
-            return Err(retirement_expired());
-        }
-        let output = CancellationRetirementOutput::decode(&bytes)
-            .map_err(|e| CoreError::InvalidResponse(e.to_string()))?;
-        if output.rid != correlation.as_str()
-            || output.cancellation_id != scheduler_cancellation_id
-            || output.request_instance_id != request_instance_id
-        {
-            return Err(CoreError::FailedPrecondition(
-                "cancellation retirement receipt identity mismatch".into(),
-            ));
-        }
         match output.status {
             CancellationRetirementStatus::Retired => {
                 let _ = self
@@ -453,7 +457,6 @@ fn scheduler_retirement_reason(reason: &str) -> Option<&'static str> {
         "request_instance_not_found" => {
             "the scheduler could not find the captured request instance"
         }
-        "receipt_capacity" => "the scheduler's cancellation receipt registry is full",
         "too_many_waiters" => "too many callers are already waiting on this cancellation",
         "operation_conflict" => "the cancellation is already bound to a different request instance",
         "receipt_expired" => "the scheduler's cancellation receipt expired",
@@ -634,22 +637,35 @@ mod tests {
 
     #[tokio::test]
     async fn capacity_retains_unexpired_finals_and_rejects_new() {
-        let (core, _, _) = handle(false);
-        for i in 0..CAPACITY {
+        let (core, intake_rx, abort_rx) = handle(false);
+        let _first = core.hold_generation("retired");
+        assert!(core.abort_and_wait("retired", "bound", 0).await.unwrap());
+        assert!(matches!(abort_rx.try_recv(), Ok(AbortSource::Local(_))));
+        for i in 1..CAPACITY {
             let err = core
                 .abort_and_wait(&format!("gone-{i}"), &format!("cap-{i}"), 0)
                 .await
                 .unwrap_err();
             assert!(matches!(err, CoreError::FailedPrecondition(_)));
         }
+        let mut untouched = core.hold_generation("active");
         let err = core
-            .abort_and_wait("gone-extra", "cap-extra", 0)
+            .abort_and_wait("active", "cap-extra", 0)
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::Overloaded(_)));
         // An existing key still replays; it was not evicted for capacity.
-        let replay = core.abort_and_wait("gone-0", "cap-0", 0).await.unwrap_err();
-        assert!(matches!(replay, CoreError::FailedPrecondition(_)));
+        assert!(core.abort_and_wait("retired", "bound", 0).await.unwrap());
+        assert!(futures::FutureExt::now_or_never(untouched.cancelled()).is_none());
+        assert!(intake_rx.try_recv().is_err() && abort_rx.try_recv().is_err());
+        assert!(core.abort(
+            Some("active"),
+            super::super::generate::AbortEnding::CancelledError
+        ));
+        assert_eq!(
+            untouched.cancelled().await.ending,
+            super::super::generate::AbortEnding::CancelledError
+        );
     }
 
     #[tokio::test]

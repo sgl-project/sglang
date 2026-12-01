@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use tokio::sync::{mpsc, oneshot};
 
+use crate::message::finish_reason::{FinishKind, FinishReason};
 use crate::message::ids::Rid;
 use crate::message::request::{GenerateRequest, PromptTokenIdsSlot, RequestKind};
 use crate::message::response::ResponseItem;
@@ -588,6 +589,16 @@ impl CoreCall {
     }
 
     fn generation_event(&self, item: ResponseItem) -> CoreEvent {
+        // The scheduler's plain FINISH_ABORT may reach the stream before
+        // its separate retirement receipt. Both orders use the established
+        // native cancellation error. Preserve natural finishes and failures.
+        if let ResponseItem::Done(output) = &item
+            && let Some(reason) = &output.finish_reason
+            && matches!(reason, FinishReason::Known(FinishKind::Abort(abort)) if abort.status_code.is_none())
+            && self.runtime.admission.retirement_requested()
+        {
+            return CoreEvent::Failed(translate_runtime_error(Error::Disconnected));
+        }
         let mut event = generation_event(item);
         let output = match &mut event {
             CoreEvent::Delta(output) | CoreEvent::Finished(output) => Some(output),
@@ -744,16 +755,19 @@ impl Generations {
         }
     }
 
-    /// Snapshot exactly one live generation for `public_rid` without removing
-    /// it. Opt-in retirement refuses ambiguous duplicates.
-    pub(super) fn capture_one(&self, public_rid: &str) -> Result<Rid, CaptureError> {
+    /// Bind the wait-mode terminal convention to one exact live generation.
+    /// Nothing changes on an unknown or ambiguous public ID.
+    pub(super) fn capture_for_retirement(&self, public_rid: &str) -> Result<Rid, CaptureError> {
         let entries = self.0.lock().unwrap();
         let Some(group) = entries.get(public_rid) else {
             return Err(CaptureError::NotFound);
         };
-        let mut requests = group.keys();
+        let mut requests = group.iter();
         match (requests.next(), requests.next()) {
-            (Some(rid), None) => Ok(rid.clone()),
+            (Some((rid, entry)), None) => {
+                entry.admission.request_retirement();
+                Ok(rid.clone())
+            }
             (Some(_), Some(_)) => Err(CaptureError::Ambiguous),
             _ => Err(CaptureError::NotFound),
         }
