@@ -1821,10 +1821,11 @@ class TestTritonAttention(CustomTestCase):
                     kv=lambda: (k_buf, v_buf), key=lambda: k_buf, value=lambda: v_buf
                 )
                 backend.token_to_kv_pool = SimpleNamespace(
+                    dtype=kv_dtype,
                     layer_router=SimpleNamespace(
                         read=lambda _lid: layer_kv,
                         route=lambda _lid: SimpleNamespace(sub_pool="full"),
-                    )
+                    ),
                 )
                 backend.forward_metadata = ForwardMetadata(
                     attn_logits=None,

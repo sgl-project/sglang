@@ -286,7 +286,6 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_int8_mamba_checkpoint, server_args)
     run_hook(handle_linear_attn_backend, server_args)
     run_hook(handle_kv4_compatibility, server_args)
-    run_hook(handle_mxfp8_kv_cache_compatibility, server_args)
     run_hook(handle_int8_kv_cache_compatibility, server_args)
     run_hook(handle_indexer_kv_cache_compatibility, server_args)
     run_hook(handle_platform_kv_cache_dtype_compatibility, server_args)
@@ -405,8 +404,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
     finalize_cuda_graph_prefill_max_context(server_args)
 
     # Capability adjustments and speculative resolution can late-force a
-    # different attention backend or disable chunked prefill. Re-run the
-    # idempotent sharding and MXFP8 gates over the final resolving view.
+    # different attention backend or disable chunked prefill. Validate MXFP8
+    # after speculative resolution also identifies frozen-KV Gemma drafts.
     run_hook(handle_kv_cache_sharding, server_args)
     run_hook(handle_mxfp8_kv_cache_compatibility, server_args)
 

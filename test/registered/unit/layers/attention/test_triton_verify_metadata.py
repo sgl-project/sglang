@@ -186,10 +186,11 @@ def _make_extend_backend(
     layer_kv = SimpleNamespace(kv=lambda: (kb, vb), key=lambda: kb, value=lambda: vb)
     # The window layer's KV lives in the full sub-pool; its one rail reads it.
     backend.token_to_kv_pool = SimpleNamespace(
+        dtype=kb.dtype,
         layer_router=SimpleNamespace(
             read=lambda _layer_id: layer_kv,
             route=lambda _layer_id: SimpleNamespace(sub_pool="full"),
-        )
+        ),
     )
     backend.forward_metadata = ForwardMetadata(
         attn_logits=None,
@@ -394,6 +395,57 @@ def test_shared_kv_matching_dtype_skips_scale_reapplication():
     torch.testing.assert_close(rec["v_extend"], v_buf[cache_loc])
 
 
+def test_block16_fp4_shared_extend_uses_dequantized_rows_once():
+    """Block-16 FP4 returns BF16 rows with block scales restored. A shared layer
+    with FP16 queries must use them directly for both prefix and current tokens."""
+    from unittest.mock import Mock
+
+    # One prefix and one new token. At q=0 both receive weight 1/2.
+    k = torch.ones((2, 1, 4), dtype=torch.bfloat16)
+    v = torch.tensor([2, 6], dtype=torch.bfloat16).view(2, 1, 1).expand_as(k)
+    layer_kv = SimpleNamespace(
+        kv=Mock(return_value=(k, v)),
+        key=Mock(return_value=k),
+        value=Mock(return_value=v),
+    )
+    backend = _make_extend_backend(1, deterministic=False)
+    backend.token_to_kv_pool.dtype = torch.float4_e2m1fn_x2
+    backend.token_to_kv_pool.layer_router.read = lambda _: layer_kv
+    backend.forward_metadata.max_extend_len = 1
+    backend.forward_metadata.qo_indptr = torch.tensor([0, 1], dtype=torch.int32)
+    backend.forward_metadata.kv_indptr = torch.tensor([0, 1], dtype=torch.int32)
+    backend.forward_metadata.kv_indices = torch.tensor([0], dtype=torch.int64)
+
+    def one_token_attention(
+        q, k_extend, v_extend, out, k_cache, v_cache, *args, **kwargs
+    ):
+        k_descale, v_descale = args[7:9]
+        assert k_descale == 1.0
+        torch.testing.assert_close(k_extend, k[1:].to(q.dtype))
+        assert v_extend.dtype == q.dtype
+        out.copy_((v_cache[:1].to(q.dtype) * v_descale + v_extend) / 2)
+
+    backend.extend_attention_fwd = one_token_attention
+    layer = _make_layer(sliding_window_size=-1)
+    layer.k_scale = torch.tensor(2.5)
+    layer.v_scale = torch.tensor(0.5)
+    layer.k_scale_float, layer.v_scale_float = 2.5, 0.5
+    q = torch.zeros((1, 4), dtype=torch.float16)
+    batch = SimpleNamespace(
+        batch_size=1,
+        forward_mode=ForwardMode.EXTEND,
+        mha_one_shot=False,
+        out_cache_loc=torch.tensor([1], dtype=torch.int64),
+        extend_seq_lens_cpu=[1],
+    )
+    output = backend.forward_extend(q, None, None, layer, batch, save_kv_cache=False)
+
+    torch.testing.assert_close(output, torch.full_like(q, 4))
+    layer_kv.kv.assert_called_once_with()
+    layer_kv.key.assert_called_once_with()
+    layer_kv.value.assert_called_once_with()
+
+
 @pytest.mark.parametrize("owner_first", (True, False))
 def test_gemma_shared_kv_binds_donor_scales_for_one_token_extend(owner_first):
     """A KV-shared Gemma layer must read its donor's cache with the donor's KV scales,
@@ -595,11 +647,13 @@ def test_mxfp8_kv_cache_rejects_triton_backend(tmp_path):
             dict(
                 kv_cache_dtype="mxfp8",
                 attention_backend="fa4",
+                speculative_algorithm="EAGLE",
                 speculative_draft_attention_backend="triton",
             ),
             dict(
                 kv_cache_dtype="mxfp8",
                 attention_backend="fa4",
+                speculative_algorithm="EAGLE",
                 speculative_draft_attention_backend="triton",
                 speculative_draft_kv_cache_dtype="mxfp8",
             ),
@@ -608,18 +662,42 @@ def test_mxfp8_kv_cache_rejects_triton_backend(tmp_path):
             dict(
                 kv_cache_dtype="bf16",
                 attention_backend="fa4",
+                speculative_algorithm="EAGLE",
                 speculative_draft_attention_backend="triton",
                 speculative_draft_kv_cache_dtype="mxfp8",
             ),
             dict(
                 kv_cache_dtype="bf16",
                 attention_backend="triton",
+                speculative_algorithm="EAGLE",
                 speculative_draft_kv_cache_dtype="mxfp8",
+            ),
+            # Both the frozen runner (top-k 1) and tree backend read target KV.
+            *(
+                dict(
+                    kv_cache_dtype="mxfp8",
+                    attention_backend="fa4",
+                    speculative_algorithm="FROZEN_KV_MTP",
+                    speculative_eagle_topk=topk,
+                    speculative_draft_attention_backend="triton",
+                    speculative_draft_kv_cache_dtype="bf16",
+                )
+                for topk in (1, 2)
+            ),
+            # Without a draft backend, these drafts run on the target's
+            # prefill/decode pair, so Triton decode reads the MXFP8 draft pool.
+            *(
+                dict(
+                    kv_cache_dtype="bf16",
+                    prefill_attention_backend="fa4",
+                    decode_attention_backend="triton",
+                    speculative_algorithm=algo,
+                    speculative_draft_kv_cache_dtype="mxfp8",
+                )
+                for algo in ("EAGLE", "STANDALONE")
             ),
         ):
             args = ServerArgs(model_path="dummy", **kwargs)
-            # Every case whose draft flag is set is rejected for the draft pool,
-            # so the error must name that flag rather than --kv-cache-dtype.
             flag = (
                 "--speculative-draft-kv-cache-dtype mxfp8"
                 if kwargs.get("speculative_draft_kv_cache_dtype") == "mxfp8"
@@ -630,16 +708,54 @@ def test_mxfp8_kv_cache_rejects_triton_backend(tmp_path):
 
         for kwargs in (
             dict(kv_cache_dtype="mxfp8", attention_backend="fa4"),
+            # Unused draft settings when no draft worker runs must not block startup.
             dict(
                 kv_cache_dtype="mxfp8",
                 attention_backend="fa4",
+                speculative_draft_attention_backend="triton",
+            ),
+            dict(
+                kv_cache_dtype="mxfp8",
+                attention_backend="fa4",
+                speculative_algorithm="NGRAM",
+                speculative_draft_attention_backend="triton",
+            ),
+            dict(
+                kv_cache_dtype="mxfp8",
+                attention_backend="fa4",
+                speculative_algorithm="EAGLE",
                 speculative_draft_attention_backend="triton",
                 speculative_draft_kv_cache_dtype="bf16",
             ),
             dict(
                 kv_cache_dtype="bf16",
                 attention_backend="triton",
+                speculative_algorithm="EAGLE",
                 speculative_draft_attention_backend="fa4",
+                speculative_draft_kv_cache_dtype="mxfp8",
+            ),
+            # A frozen draft reads the BF16 target even with an MXFP8 override.
+            dict(
+                kv_cache_dtype="bf16",
+                prefill_attention_backend="fa4",
+                decode_attention_backend="triton",
+                speculative_algorithm="FROZEN_KV_MTP",
+                speculative_eagle_topk=2,
+                speculative_draft_kv_cache_dtype="mxfp8",
+            ),
+            # A frozen draft without an override uses the FA4 target backend.
+            dict(
+                kv_cache_dtype="mxfp8",
+                attention_backend="fa4",
+                speculative_algorithm="FROZEN_KV_MTP",
+                speculative_eagle_topk=1,
+            ),
+            # DFLASH inherits prefill FA4 (not decode Triton) and stores BF16.
+            dict(
+                kv_cache_dtype="bf16",
+                prefill_attention_backend="fa4",
+                decode_attention_backend="triton",
+                speculative_algorithm="DFLASH",
                 speculative_draft_kv_cache_dtype="mxfp8",
             ),
         ):
@@ -681,7 +797,12 @@ def test_mxfp8_kv_cache_rejects_triton_backend(tmp_path):
                 hrm_args.resolve_once()
 
     with override_platform(
-        is_cuda=True, is_hip=False, is_blackwell=False, is_sm100=False, is_sm120=False
+        is_cuda=True,
+        is_hip=False,
+        is_sm90=True,
+        is_blackwell=False,
+        is_sm100=False,
+        is_sm120=False,
     ):
         with pytest.raises(
             ValueError, match="^--speculative-draft-kv-cache-dtype mxfp8.*Blackwell"
@@ -691,9 +812,31 @@ def test_mxfp8_kv_cache_rejects_triton_backend(tmp_path):
                     model_path="dummy",
                     kv_cache_dtype="bf16",
                     attention_backend="fa4",
+                    speculative_algorithm="EAGLE",
                     speculative_draft_attention_backend="fa4",
                     speculative_draft_kv_cache_dtype="mxfp8",
                 )
+            )
+        # DFLASH + FA4 draft overrides quantized KV back to BF16 at runtime, so
+        # Hopper must not reject it for requesting mxfp8 on the draft.
+        for kwargs in (
+            dict(
+                kv_cache_dtype="bf16",
+                attention_backend="fa3",
+                speculative_algorithm="DFLASH",
+                speculative_draft_attention_backend="fa4",
+                speculative_draft_kv_cache_dtype="mxfp8",
+            ),
+            dict(
+                kv_cache_dtype="bf16",
+                prefill_attention_backend="fa4",
+                decode_attention_backend="triton",
+                speculative_algorithm="DFLASH",
+                speculative_draft_kv_cache_dtype="mxfp8",
+            ),
+        ):
+            handle_mxfp8_kv_cache_compatibility(
+                ServerArgs(model_path="dummy", **kwargs)
             )
 
 

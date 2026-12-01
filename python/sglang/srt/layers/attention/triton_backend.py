@@ -1870,14 +1870,13 @@ class TritonAttnBackend(AttentionBackend):
     ) -> tuple[float, float]:
         if layer.k_scale is None or layer.v_scale is None:
             return 1.0, 1.0
-        # Non-MLA pools only divide by k_scale/v_scale when cache dtype != pool
-        # dtype; matching-dtype pools store K/V unchanged and need unit descales.
-        if not self.use_mla:
-            kv = self.kv_layers.read(layer.layer_id)
-            return (
-                layer.k_scale_float if kv.key().dtype != q_dtype else 1.0,
-                layer.v_scale_float if kv.value().dtype != q_dtype else 1.0,
-            )
+        # Matching-dtype MHA stores K/V unchanged. Block-16 FP4 quantizes raw
+        # K/V with block scales and restores them on read, even for FP16 queries.
+        if not self.use_mla and self.token_to_kv_pool.dtype in (
+            q_dtype,
+            torch.float4_e2m1fn_x2,
+        ):
+            return 1.0, 1.0
         return layer.k_scale_float, layer.v_scale_float
 
     def forward_extend(
@@ -1927,6 +1926,7 @@ class TritonAttnBackend(AttentionBackend):
             else None
         )
 
+        k_descale, v_descale = self._kv_descales(layer=layer, q_dtype=q.dtype)
         if k is None and v is None:
             cache_loc = forward_batch.out_cache_loc
             sub_pool = self.kv_layers.route(layer.layer_id).sub_pool
@@ -1934,18 +1934,14 @@ class TritonAttnBackend(AttentionBackend):
             if window_locs is not None and sub_pool in window_locs:
                 cache_loc = window_locs[sub_pool]
             k_buffer, v_buffer = self.kv_layers.read(layer.layer_id).kv()
-            k = k_buffer[cache_loc]
-            v = v_buffer[cache_loc]
-            # Stage 2 of extend_attention_fwd expects unscaled K/V in q.dtype
-            # (unlike stage 1, which loads FP8 prefix K/V and applies descales).
-            if k.dtype != q.dtype:
-                k = k.to(q.dtype)
-                if layer.k_scale is not None and layer.k_scale_float != 1.0:
-                    k.mul_(layer.k_scale_float)
-            if v.dtype != q.dtype:
-                v = v.to(q.dtype)
-                if layer.v_scale is not None and layer.v_scale_float != 1.0:
-                    v.mul_(layer.v_scale_float)
+            # Stage 2 consumes unscaled K/V in q.dtype. Advanced indexing
+            # gives the shared reader its own rows before any in-place descale.
+            k = k_buffer[cache_loc].to(q.dtype)
+            v = v_buffer[cache_loc].to(q.dtype)
+            if k_descale != 1.0:
+                k.mul_(k_descale)
+            if v_descale != 1.0:
+                v.mul_(v_descale)
         elif k is None or v is None:
             raise ValueError("Both k and v should be None or not None")
         else:
@@ -2079,8 +2075,6 @@ class TritonAttnBackend(AttentionBackend):
         if _is_hip and layer.window_anchor_at_start:
             kv_indptr, kv_indices = _hip.anchored_window_kv(self, layer, forward_batch)
             sliding_window_size, window_kv_offsets = -1, None
-
-        k_descale, v_descale = self._kv_descales(layer=layer, q_dtype=q.dtype)
 
         if (
             self.use_verify_gfx115
