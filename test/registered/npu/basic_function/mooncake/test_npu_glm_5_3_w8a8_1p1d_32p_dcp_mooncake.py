@@ -22,7 +22,7 @@ from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.kits.basic_decode_correctness_kit import BasicDecodeCorrectnessMixin
 
 register_npu_ci(
-    est_time=4800,
+    est_time=1200,
     suite="",
     nightly=True,
     disabled="performance testcase",

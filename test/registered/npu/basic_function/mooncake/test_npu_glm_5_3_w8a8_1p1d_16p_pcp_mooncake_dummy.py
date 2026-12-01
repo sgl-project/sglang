@@ -22,11 +22,14 @@ L2 host / L3 Mooncake HiCache tiers through the same GSP workload and pool
 geometry as the real-weight case (3 groups x 32 prompts x 32k input at
 concurrency 32, ``--hicache-ratio 1.2``, 65536 device tokens).
 
-The parallel strategy is copied from the production case instead of being
-simplified for the dummy run: prefill keeps prefill-CP (``--enable-prefill-cp``,
-``--cp-strategy interleave``) and the PP prefill event loop, decode keeps the
-attention-DP layout. Only the topology shrinks to the 16 cards of one node per
-pool (prefill TP8 x PP2, decode TP16).
+The parallel strategy follows the production case except for prefill CP, which
+is commented out for now: with dummy bf16 weights the CP interleave path traps
+in an NPU AIV host->device copy during model init (EE1011 unregistered host
+pointer -> MTE invalid GM address -> aicore exception / ACL 507015) and kills
+the prefill scheduler. Prefill keeps TP8 x PP2 and the PP prefill event loop,
+decode keeps the attention-DP layout. Restore the CP flags once that bug is
+fixed; only the topology shrinks to the 16 cards of one node per pool
+(prefill TP8 x PP2, decode TP16).
 
 Resource assumption: ``prefill_size=1``, ``decode_size=1``, ``router_size=1``
 (16 cards per A3 node). Tune the ``DUMMY_*`` knobs below if the dummy model
@@ -180,16 +183,20 @@ GLM_5_3_PCP_PD_SEP_PREFILL_ARGS = [
     "--disaggregation-mode",
     "prefill",
     # Production runs TP8 x PP4 across two nodes. One node keeps the same TP8
-    # and prefill-CP shape with PP2 (8 x 2 = 16 cards).
+    # shape with PP2 (8 x 2 = 16 cards).
     "--tp-size",
     8,
     "--pp-size",
     2,
-    "--attn-cp-size",
-    8,
-    "--enable-prefill-cp",
-    "--cp-strategy",
-    "interleave",
+    # Prefill CP is temporarily disabled: the dummy bf16 weights make the CP
+    # interleave path trap in an AIV host->device copy at model init (EE1011
+    # unregistered host pointer -> aicore exception / ACL 507015), which kills
+    # the prefill scheduler. Re-enable once that NPU bug is fixed.
+    # "--attn-cp-size",
+    # 8,
+    # "--enable-prefill-cp",
+    # "--cp-strategy",
+    # "interleave",
     "--mem-fraction-static",
     0.88,
     "--max-running-requests",

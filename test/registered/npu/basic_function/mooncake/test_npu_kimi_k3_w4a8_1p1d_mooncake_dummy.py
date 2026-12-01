@@ -143,7 +143,7 @@ HICACHE_ARGS = [
     "--hicache-write-policy",
     "write_through",
     "--hicache-mem-layout",
-    "page_first",
+    "layer_first",
     "--hicache-storage-prefetch-policy",
     "wait_complete",
     "--hicache-storage-backend",
