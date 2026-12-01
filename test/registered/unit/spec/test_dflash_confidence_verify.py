@@ -57,8 +57,8 @@ def test_greedy_accept_stops_at_planned_verify_len():
     assert accept.correct_len.tolist() == [2, 2]
     assert accept.cap_trim_lens.tolist() == [2, 0]
     assert accept.bonus.tolist() == [3, 12]
-    assert accept.commit_lens.tolist() == [3, 3]
-    assert accept.out_tokens[:, :3].tolist() == [[1, 2, 3], [7, 8, 12]]
+    assert accept.accept_lens.tolist() == [3, 3]
+    assert accept.tokens[:, :3].tolist() == [[1, 2, 3], [7, 8, 12]]
 
 
 class _RecordingEstimator:

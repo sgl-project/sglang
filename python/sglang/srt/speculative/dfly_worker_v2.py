@@ -238,8 +238,8 @@ class DFlyWorkerV2(BaseSpecWorker):
             BlockAccept(
                 correct_len=num_correct_drafts,
                 bonus=bonus,
-                commit_lens=commit_lens,
-                out_tokens=out_tokens,
+                accept_lens=commit_lens,
+                tokens=out_tokens,
                 new_seq_lens=prefix_lens + commit_lens.to(prefix_lens.dtype),
             ),
             logits_output=logits_output,
@@ -252,8 +252,8 @@ class DFlyWorkerV2(BaseSpecWorker):
         logits_output.hidden_states = None
         return GenerationBatchResult(
             logits_output=logits_output,
-            next_token_ids=accept.out_tokens.reshape(-1),
-            accept_lens=accept.commit_lens,
+            next_token_ids=accept.tokens.reshape(-1),
+            accept_lens=accept.accept_lens,
             can_run_cuda_graph=target_out.can_run_cuda_graph,
             next_draft_input=make_draft_input_v2(
                 bonus_tokens=accept.bonus, new_seq_lens=new_seq_lens

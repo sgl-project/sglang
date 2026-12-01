@@ -949,13 +949,13 @@ class DsparkVerifyEpilogue:
             correct_len=self.correct_len_buf[:bs],
             bonus=self.bonus_buf[:bs],
             cap_trim_lens=self.cap_trim_lens_buf[:bs],
-            commit_lens=self.commit_lens_buf[:bs],
+            accept_lens=self.commit_lens_buf[:bs],
             new_seq_lens=self.new_seq_lens_buf[:bs],
-            out_tokens=self.out_tokens_buf[:bs],
+            tokens=self.out_tokens_buf[:bs],
         )
 
     def read_block_accept_lens(self, bs: int) -> Optional[torch.Tensor]:
-        """commit_lens + cap_trim_lens from the in-graph accept, or None."""
+        """accept_lens + cap_trim_lens from the in-graph accept, or None."""
         if self.block_accept_lens_buf is None:
             return None
         return self.block_accept_lens_buf[:bs]
@@ -1090,7 +1090,7 @@ class DsparkVerifyEpilogue:
             out=self.read_accept(bs),
             block_accept_lens_out=self.read_block_accept_lens(bs),
         )
-        return accept.commit_lens
+        return accept.accept_lens
 
     def _commit_inject(
         self, commit_lens, verify_lens, seq_lens, req_pool_indices, bs: int
@@ -1148,7 +1148,7 @@ def build_chain_accept(
     block_accept_lens_out: Optional[torch.Tensor] = None,
 ) -> BlockAccept:
     """``out``: static buffers (the in-graph accept's) to copy the results into;
-    ``block_accept_lens_out`` (with ``out``) gets commit_lens + cap_trim_lens.
+    ``block_accept_lens_out`` (with ``out``) gets accept_lens + cap_trim_lens.
     ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus."""
     bs = correct_len.shape[0]
     if simulated_correct_len is not None:
@@ -1195,20 +1195,20 @@ def build_chain_accept(
         correct_len=correct_len,
         bonus=bonus,
         cap_trim_lens=finalized.cap_trim_lens,
-        commit_lens=finalized.commit_lens,
+        accept_lens=finalized.commit_lens,
         new_seq_lens=finalized.new_seq_lens,
-        out_tokens=out_tokens,
+        tokens=out_tokens,
     )
     if out is not None:
         out.correct_len.copy_(accept.correct_len)
         out.bonus.copy_(accept.bonus)
         out.cap_trim_lens.copy_(accept.cap_trim_lens)
-        out.commit_lens.copy_(accept.commit_lens)
+        out.accept_lens.copy_(accept.accept_lens)
         out.new_seq_lens.copy_(accept.new_seq_lens)
-        out.out_tokens.copy_(accept.out_tokens)
+        out.tokens.copy_(accept.tokens)
         if block_accept_lens_out is not None:
             torch.add(
-                accept.commit_lens, accept.cap_trim_lens, out=block_accept_lens_out
+                accept.accept_lens, accept.cap_trim_lens, out=block_accept_lens_out
             )
         return out
     return accept

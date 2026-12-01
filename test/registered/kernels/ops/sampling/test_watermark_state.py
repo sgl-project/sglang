@@ -544,8 +544,8 @@ def test_dspark_chain_commits_non_speculative_contexts(block_verification):
         BlockAccept(
             correct_len=correct_len,
             bonus=bonus,
-            commit_lens=accept_lens,
-            out_tokens=torch.tensor(
+            accept_lens=accept_lens,
+            tokens=torch.tensor(
                 [[forced[0], forced[1], 0, 0]], dtype=torch.int64, device="cuda"
             ),
             new_seq_lens=2 + accept_lens,
@@ -608,8 +608,8 @@ def test_chain_commit_matches_explicit_accept_index():
             accept = BlockAccept(
                 correct_len=accept_lens - 1,
                 bonus=torch.tensor([32, 41], device="cuda"),
-                commit_lens=accept_lens,
-                out_tokens=draft_tokens,
+                accept_lens=accept_lens,
+                tokens=draft_tokens,
                 new_seq_lens=2 + accept_lens,
             )
         else:

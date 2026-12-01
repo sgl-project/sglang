@@ -1328,7 +1328,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.model_runner.ngram_embedding_manager.update_after_verify(
                 verify_ids_2d=verify_ids_2d,
                 req_pool_indices=batch.req_pool_indices,
-                commit_lens=accept.commit_lens,
+                commit_lens=accept.accept_lens,
             )
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
@@ -1340,8 +1340,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         if sampling_mask_capture is not None:
             logits_output.sampling_mask_output = sampling_mask_capture.build_output(
-                out_tokens=accept.out_tokens,
-                commit_lens=accept.commit_lens,
+                out_tokens=accept.tokens,
+                commit_lens=accept.accept_lens,
             )
         relay = self._future_relay_in_graph(
             run_compact=run_compact, folded_accept=graph_accept
@@ -1358,7 +1358,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             batch=batch,
             seq_lens_pre_verify=prefix_lens,
             seq_lens_post_verify=accept.new_seq_lens,
-            commit_lens=accept.commit_lens,
+            commit_lens=accept.accept_lens,
         )
 
         folded_commit = graph_accept and (
@@ -1374,7 +1374,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     hidden_strided=hidden_strided,
                     verify_window=verify_window,
                     logits_output=logits_output,
-                    commit_lens=accept.commit_lens,
+                    commit_lens=accept.accept_lens,
                     bs=bs,
                     run_compact=run_compact,
                 )
@@ -1398,7 +1398,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             correct_len=accept.correct_len,
             cap_trim_lens=accept.cap_trim_lens,
             bonus=accept.bonus,
-            commit_lens=accept.commit_lens,
+            commit_lens=accept.accept_lens,
             verify_token_budget=verify_token_budget,
             req_pool_indices=batch.req_pool_indices,
             verify_tier_num_tokens=int(batch.spec_verify_tier_num_tokens),
@@ -1413,8 +1413,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             relay.published_bonus = next_draft_input.bonus_tokens
         return GenerationBatchResult(
             logits_output=logits_output,
-            next_token_ids=accept.out_tokens.reshape(-1),
-            accept_lens=accept.commit_lens,
+            next_token_ids=accept.tokens.reshape(-1),
+            accept_lens=accept.accept_lens,
             block_accept_lens=self._block_accept_lens(
                 accept=accept, folded_accept=graph_accept, bs=bs
             ),
@@ -1493,7 +1493,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         if in_graph is not None:
             return in_graph
         # Both truncations added back: the cutoff's cap_trim_lens, and the
-        # first-row-only cut, which shortens commit_lens but not correct_len.
+        # first-row-only cut, which shortens accept_lens but not correct_len.
         return accept.correct_len + 1 + accept.cap_trim_lens
 
     def _commit_target_mamba_states_after_verify(

@@ -82,8 +82,8 @@ class TestDFlashRaggedVerify(CustomTestCase):
         self.assertEqual(accept.correct_len.tolist(), [2, 1, 0])
         self.assertEqual(accept.bonus.tolist(), [3, 21, 10])
         self.assertEqual(accept.cap_trim_lens.tolist(), [2, 0, 4])
-        self.assertEqual(accept.commit_lens.tolist(), [3, 2, 1])
-        self.assertEqual(accept.out_tokens[0, :3].tolist(), [1, 2, 3])
+        self.assertEqual(accept.accept_lens.tolist(), [3, 2, 1])
+        self.assertEqual(accept.tokens[0, :3].tolist(), [1, 2, 3])
 
     def test_relay_resolves_the_lagged_copy_while_it_is_in_flight(self):
         lag = overlap_utils.CONFIDENCE_RELAY_RING_LAG

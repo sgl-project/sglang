@@ -2957,8 +2957,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         return BlockAccept(
             correct_len=accept_len,
             bonus=bonus,
-            commit_lens=commit_lens,
-            out_tokens=out_tokens,
+            accept_lens=commit_lens,
+            tokens=out_tokens,
             cap_trim_lens=cap_trim_lens,
             new_seq_lens=new_seq_lens,
         )
@@ -3695,7 +3695,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             batch.hisparse_coordinator.commit_spec_accept_tokens(
                 batch=batch,
                 accept_indices=dflash_chain_accept_indices(
-                    num_accept_tokens=accept.commit_lens, block_size=block_size
+                    num_accept_tokens=accept.accept_lens, block_size=block_size
                 ),
             )
 
@@ -3708,8 +3708,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         if sampling_mask_capture is not None:
             logits_output.sampling_mask_output = sampling_mask_capture.build_output(
-                out_tokens=accept.out_tokens,
-                commit_lens=accept.commit_lens,
+                out_tokens=accept.tokens,
+                commit_lens=accept.accept_lens,
             )
 
         if self._need_mamba_verify_commit:
@@ -3718,7 +3718,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 batch=batch,
                 seq_lens_pre_verify=seq_lens_pre_verify,
                 seq_lens_post_verify=accept.new_seq_lens,
-                commit_lens=accept.commit_lens,
+                commit_lens=accept.accept_lens,
             )
 
         if on_publish is not None:
@@ -3737,7 +3737,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 accept_len=accept.correct_len,
                 cap_trim_lens=accept.cap_trim_lens,
                 bonus=accept.bonus,
-                commit_lens=accept.commit_lens,
+                commit_lens=accept.accept_lens,
             )
 
         # --- 3) Materialize committed verify-input tokens into draft KV cache.
@@ -3760,7 +3760,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             cache_loc=cache_loc,
             cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
             positions=positions,
-            commit_lens=accept.commit_lens,
+            commit_lens=accept.accept_lens,
             swa_cache_loc=(
                 None
                 if ring_block_locs is not None
@@ -3778,8 +3778,8 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         return GenerationBatchResult(
             logits_output=logits_output,
-            next_token_ids=accept.out_tokens.reshape(-1),
-            accept_lens=accept.commit_lens,
+            next_token_ids=accept.tokens.reshape(-1),
+            accept_lens=accept.accept_lens,
             can_run_cuda_graph=can_run_cuda_graph,
             next_draft_input=next_draft_input,
             side_stream_done=self._aux_done if self._aux_pending else None,
@@ -3788,7 +3788,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             # from the result; overlap carries it via next_draft_input instead.
             new_seq_lens=accept.new_seq_lens,
             # Both truncations added back: the cutoff's cap_trim_lens, and the
-            # first-row-only cut, which shortens commit_lens but not correct_len.
+            # first-row-only cut, which shortens accept_lens but not correct_len.
             block_accept_lens=(
                 None
                 if accept.cap_trim_lens is None

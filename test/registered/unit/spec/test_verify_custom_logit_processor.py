@@ -131,13 +131,13 @@ class TestFirstRowOnlyAccept(CustomTestCase):
             correct_len=torch.tensor([2, 0, 2]),
             bonus=torch.tensor([23, 31, 43]),
             cap_trim_lens=torch.tensor([1, 0, 0], dtype=torch.int32),
-            commit_lens=torch.tensor([3, 1, 3], dtype=torch.int32),
+            accept_lens=torch.tensor([3, 1, 3], dtype=torch.int32),
             new_seq_lens=torch.tensor([13, 21, 33]),
-            out_tokens=torch.tensor([[21, 22, 23], [31, 0, 0], [41, 42, 43]]),
+            tokens=torch.tensor([[21, 22, 23], [31, 0, 0], [41, 42, 43]]),
         )
         accept.restrict_to_first_row(torch.tensor([0, 1]))
-        self.assertEqual(accept.commit_lens.tolist(), [1, 1, 3])
-        self.assertEqual(accept.commit_lens.dtype, torch.int32)
+        self.assertEqual(accept.accept_lens.tolist(), [1, 1, 3])
+        self.assertEqual(accept.accept_lens.dtype, torch.int32)
         self.assertEqual(accept.bonus.tolist(), [21, 31, 43])
         self.assertEqual(accept.new_seq_lens.tolist(), [11, 21, 33])
         block_accept_lens = DSparkWorkerV2._block_accept_lens(

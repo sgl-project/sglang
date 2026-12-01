@@ -186,13 +186,13 @@ class TestInGraphBlockAcceptLens(unittest.TestCase):
             correct_len=torch.zeros(bs, dtype=torch.int64),
             bonus=torch.zeros(bs, dtype=torch.int64),
             cap_trim_lens=torch.zeros(bs, dtype=torch.int32),
-            commit_lens=torch.zeros(bs, dtype=torch.int32),
+            accept_lens=torch.zeros(bs, dtype=torch.int32),
             new_seq_lens=torch.zeros(bs, dtype=torch.int64),
-            out_tokens=torch.zeros(bs, gamma + 1, dtype=torch.int64),
+            tokens=torch.zeros(bs, gamma + 1, dtype=torch.int64),
         )
         block = torch.full((bs,), -1, dtype=torch.int32)
         build_chain_accept(**kw, out=out, block_accept_lens_out=block)
-        expected = eager.commit_lens + eager.cap_trim_lens
+        expected = eager.accept_lens + eager.cap_trim_lens
         self.assertTrue(torch.equal(block, expected.to(torch.int32)))
 
 

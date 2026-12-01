@@ -120,7 +120,7 @@ def sampling_accept_commit_lens(
         target_logits=bonus_logits,
         out=epilogue.read_accept(bs),
         block_accept_lens_out=epilogue.read_block_accept_lens(bs),
-    ).commit_lens
+    ).accept_lens
     if not gated:
         return None
     return torch.minimum(commit_lens, verify_lens.to(torch.int32)) * gate

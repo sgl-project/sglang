@@ -123,7 +123,7 @@ def _graph(epi, sampler, monkeypatch, rejection_noise=None):
     )
 
 
-_FIELDS = ("correct_len", "bonus", "commit_lens", "new_seq_lens", "out_tokens")
+_FIELDS = ("correct_len", "bonus", "accept_lens", "new_seq_lens", "tokens")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
