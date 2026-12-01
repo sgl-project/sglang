@@ -84,6 +84,9 @@ tokio-stream = { workspace = true }
 # (`SGLANG_ENABLE_REQUEST_DECOMPRESSION`).
 zstd = { version = "0.13", default-features = false }
 sglang_api_types = { package = "sglang-api-types", path = "../sglang-api-types" }
+# The KV event relay's SUB socket to the scheduler's publisher, which binds it
+# on a private ipc:// address.
+zeromq = { version = "0.7", default-features = false, features = ["tokio-runtime", "ipc-transport"] }
 
 # Hardware SHA-256 extensions; identical digests. sha2 0.10 compiles its
 # aarch64 backend only with `asm` (x86 already uses SHA-NI without it).

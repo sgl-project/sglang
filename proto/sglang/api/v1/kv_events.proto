@@ -1,0 +1,54 @@
+syntax = "proto3";
+package sglang.api.v1;
+
+// The scheduler's KV cache events, as its ZMQ publisher emits them
+// (`python/sglang/srt/disaggregation/kv_events.py`): the messages of the
+// `KvEvents` service in service.proto. gRPC only: this file imports no
+// `sglang.json.v1` options, so it gets no HTTP JSON or Python types.
+
+message SubscribeKvEventsRequest {}
+
+// Mirrors the engine's EventBatch: [ts, events, attn_dp_rank], plus the ZMQ sequence frame.
+message KvEventBatch {
+  uint64 sequence_number = 1;              // the engine publisher's own number, same as on ZMQ
+  double ts = 2;
+  optional uint32 attn_dp_rank = 3;
+  repeated KvCacheEvent events = 4;
+}
+
+message KvCacheEvent {
+  oneof event {
+    BlockStored block_stored = 1;
+    BlockRemoved block_removed = 2;
+    AllBlocksCleared all_blocks_cleared = 3;
+  }
+}
+
+message BlockStored {
+  repeated int64 block_hashes = 1;
+  optional int64 parent_block_hash = 2;    // unset for a root block
+  oneof token_ids {                        // flat across all blocks in the event
+    TokenIdList single = 3;
+    TokenIdPairList pairs = 4;             // EAGLE pages: [token, next token]
+  }
+  uint32 block_size = 5;
+  optional int64 lora_id = 6;              // deprecated
+  optional string medium = 7;
+  optional string cache_salt = 8;
+  optional string session_id = 9;
+  optional string lora_name = 10;
+  repeated BlockMmRoutingSpans mm_routing_spans = 11;  // one per block
+}
+message TokenIdList { repeated uint64 token_ids = 1; }
+message TokenIdPairList { repeated TokenIdPair pairs = 1; }
+message TokenIdPair { uint64 first = 1; uint64 second = 2; }
+
+message BlockRemoved {
+  repeated int64 block_hashes = 1;
+  optional string medium = 2;
+}
+
+message AllBlocksCleared {}
+
+message BlockMmRoutingSpans { repeated MmRoutingSpan spans = 1; }
+message MmRoutingSpan { uint64 start = 1; uint64 length = 2; string label = 3; }
