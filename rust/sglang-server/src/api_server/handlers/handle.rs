@@ -392,7 +392,7 @@ impl CoreHandle {
                     None => std::future::pending().await,
                 }
             } => match cancellation {
-                Cancellation::Error | Cancellation::Retired => {
+                Cancellation::Error => {
                     return Err(CoreError::Cancelled("request aborted".into()));
                 }
                 // The request never starts; the call yields its abort output.
@@ -402,7 +402,7 @@ impl CoreHandle {
                 }
                 // Intake took the event before the abort ran: the request is
                 // sent, and the call ends on the scheduler's answer.
-                Cancellation::Scheduler => Ok(()),
+                Cancellation::Retired | Cancellation::Scheduler => Ok(()),
             },
             result = self.inner.intake_tx.send_async(TmEvent::Intake { request, admission }) => result,
         };

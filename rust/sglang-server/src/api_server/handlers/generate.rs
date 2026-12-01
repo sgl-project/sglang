@@ -1649,6 +1649,30 @@ mod tests {
         }
     }
 
+    /// Intake can consume a blocked submission and the scheduler can confirm
+    /// retirement before the submitter wakes. Its already queued output survives.
+    #[tokio::test]
+    async fn explicit_abort_retirement_preserves_output_before_submitter_resumes() {
+        let (intake_tx, intake_rx) = flume::bounded(0);
+        let (abort_tx, _abort_rx) = flume::unbounded();
+        let handle = test_handle(intake_tx, abort_tx, 8);
+        let mut submit =
+            Box::pin(handle.generate(public_request("blocked"), ReceivedAs::without_headers()));
+        assert!(futures::poll!(submit.as_mut()).is_pending());
+        let request = accept_intake(intake_rx.recv().unwrap());
+        assert!(handle.inner.generations.notify_retired(
+            &request.rid,
+            None,
+            &handle.inner.abort_tx
+        ));
+        request
+            .sink
+            .try_send(ResponseItem::Done(ChunkEvent::default()))
+            .unwrap();
+        let mut call = submit.await.unwrap();
+        assert!(matches!(call.recv().await, Some(CoreEvent::Finished(_))));
+    }
+
     /// An explicit cancellation is published before its backend abort, which
     /// lets Intake tear down the response sink. A call that then finds its
     /// sink closed ends on the cancellation, not as a truncated response.

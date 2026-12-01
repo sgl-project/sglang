@@ -69,11 +69,9 @@ impl Operations {
             let expired = self.entries.remove(key);
             self.expirations.pop_front();
             if let Some(op) = expired {
-                publish_outcome(
-                    &op.outcome,
-                    op.admission.as_ref(),
-                    Err(retirement_expired()),
-                );
+                publish_outcome(&op.outcome, op.admission.as_ref(), || {
+                    Some(Err(retirement_expired()))
+                });
             }
         }
     }
@@ -84,12 +82,13 @@ impl Operations {
 fn publish_outcome(
     outcome: &SharedOutcome,
     admission: Option<&RequestAdmission>,
-    result: RetirementResult,
+    result: impl FnOnce() -> Option<RetirementResult>,
 ) {
     outcome.send_if_modified(|value| {
         if value.is_some() {
             return false;
         }
+        let Some(result) = result() else { return false };
         if result.is_err()
             && let Some(admission) = admission
         {
@@ -173,13 +172,16 @@ impl CoreHandle {
                         self.notify_named_abort(public_rid);
                         // The ingress gate can prove non-admission synchronously.
                         // Publish it before answering even a zero-duration poll.
-                        if self.inner.generations.notify_retired(
-                            &captured,
-                            Some(&admission),
-                            &self.inner.abort_tx,
-                        ) {
-                            publish_outcome(&outcome, Some(&admission), Ok(true));
-                        } else {
+                        publish_outcome(&outcome, Some(&admission), || {
+                            if Instant::now() >= created + RETENTION {
+                                return Some(Err(retirement_expired()));
+                            }
+                            self.inner
+                                .generations
+                                .notify_retired(&captured, Some(&admission), &self.inner.abort_tx)
+                                .then_some(Ok(true))
+                        });
+                        if outcome.borrow().is_none() {
                             // Keep the scheduler's key distinct from both the
                             // client key and Python HTTP receipt operations.
                             let scheduler_cancellation_id =
@@ -294,22 +296,33 @@ impl CoreHandle {
         let handle = self.clone();
         tokio::spawn(async move {
             let deadline = created + RETENTION;
-            let result = match tokio::time::timeout_at(
+            let result = tokio::time::timeout_at(
                 deadline,
-                handle.run_retirement(captured, scheduler_cancellation_id, deadline),
+                handle.run_retirement(&captured, scheduler_cancellation_id, deadline),
             )
             .await
-            {
-                Ok(result) if Instant::now() < deadline => result,
-                _ => Err(retirement_expired()),
-            };
-            publish_outcome(&outcome, Some(&admission), result);
+            .unwrap_or_else(|_| Err(retirement_expired()));
+            publish_outcome(&outcome, Some(&admission), || {
+                // Pruning and a ready receipt compete for one final outcome.
+                // Only a winning, timely proof may detach the generation.
+                if Instant::now() >= deadline {
+                    return Some(Err(retirement_expired()));
+                }
+                if matches!(result, Ok(true)) {
+                    handle.inner.generations.notify_retired(
+                        &captured,
+                        None,
+                        &handle.inner.abort_tx,
+                    );
+                }
+                Some(result)
+            });
         });
     }
 
     async fn run_retirement(
         &self,
-        captured: Rid,
+        captured: &Rid,
         scheduler_cancellation_id: String,
         deadline: Instant,
     ) -> RetirementResult {
@@ -370,13 +383,7 @@ impl CoreHandle {
             retry_ms = (retry_ms * 2).min(MAX_RETRY_DELAY_MS);
         };
         match output.status {
-            CancellationRetirementStatus::Retired => {
-                let _ =
-                    self.inner
-                        .generations
-                        .notify_retired(&captured, None, &self.inner.abort_tx);
-                Ok(true)
-            }
+            CancellationRetirementStatus::Retired => Ok(true),
             CancellationRetirementStatus::Unsupported => {
                 Err(CoreError::Unimplemented(if output.reason.is_empty() {
                     "cancellation retirement is unsupported for this configuration".into()
@@ -536,7 +543,7 @@ mod tests {
         drop(intake_rx);
         let result = tokio::time::timeout(
             Duration::from_millis(1),
-            core.run_retirement(Rid::new(), "op-closed".into(), Instant::now() + RETENTION),
+            core.run_retirement(&Rid::new(), "op-closed".into(), Instant::now() + RETENTION),
         )
         .await;
         assert!(matches!(result, Ok(Err(CoreError::Unavailable))));
@@ -563,6 +570,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn pruning_expires_existing_waiters_before_background_timer_runs() {
         let (outcome, rx) = watch::channel(None);
+        let admission = RequestAdmission::pending();
+        admission.request_retirement();
         let created = Instant::now();
         let mut ops = Operations::default();
         ops.insert(
@@ -571,11 +580,15 @@ mod tests {
                 public_rid: "request".into(),
                 created,
                 outcome: outcome.clone(),
-                admission: None,
+                admission: Some(admission.clone()),
             },
         );
         ops.expire(created + RETENTION);
         assert!(ops.entries.is_empty());
+        assert!(!admission.retirement_requested());
+        publish_outcome(&outcome, Some(&admission), || {
+            panic!("a late positive must not detach the generation")
+        });
         assert!(matches!(
             rx.borrow().as_ref(),
             Some(Err(CoreError::FailedPrecondition(_)))
