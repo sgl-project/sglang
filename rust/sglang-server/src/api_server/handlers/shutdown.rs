@@ -3,7 +3,6 @@
 //! chain owns the rest; this operation never claims that teardown completed.
 
 use std::io;
-use std::sync::Mutex;
 
 use super::CoreHandle;
 use crate::api_server::core::DrainEnd;
@@ -11,7 +10,6 @@ use crate::api_server::core::DrainEnd;
 pub(super) struct ShutdownOwner {
     force: bool,
     notify_start: Box<dyn Fn() -> io::Result<()> + Send + Sync>,
-    accepted: Mutex<bool>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -32,18 +30,17 @@ impl CoreHandle {
         let _ = self.inner.shutdown_owner.set(ShutdownOwner {
             force,
             notify_start: Box::new(notify_start),
-            accepted: Mutex::new(false),
         });
     }
 
     /// Legacy SIGTERM notifications keep their original wire payload. Only
     /// an accepted RPC reports its drain result to the owning launcher.
     pub(crate) fn shutdown_notification(&self) -> &'static [u8] {
-        if self
+        if *self
             .inner
-            .shutdown_owner
-            .get()
-            .is_some_and(|owner| *owner.accepted.lock().expect("native shutdown lock"))
+            .rpc_shutdown_accepted
+            .lock()
+            .expect("native shutdown lock")
         {
             if self.inner.drain.terminal_outcome() == Some(DrainEnd::Drained) {
                 b"rpc-drained"
@@ -73,7 +70,11 @@ impl CoreHandle {
             .shutdown_owner
             .get()
             .ok_or(ShutdownError::NoOwner)?;
-        let mut accepted = owner.accepted.lock().expect("native shutdown lock");
+        let mut accepted = self
+            .inner
+            .rpc_shutdown_accepted
+            .lock()
+            .expect("native shutdown lock");
         if *accepted {
             return Ok(false);
         }
@@ -156,6 +157,42 @@ mod tests {
             Err(ShutdownError::AlreadyDraining)
         );
         assert_eq!(legacy.shutdown_notification(), b"drained");
+    }
+
+    #[test]
+    fn signal_racing_rpc_notification_waits_then_can_force_the_drain() {
+        use std::sync::{Arc, Barrier, mpsc};
+        use std::time::Duration;
+
+        let core = Harness::unbounded(4).handle;
+        let entered = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        core.install_shutdown_owner(false, {
+            let entered = entered.clone();
+            let resume = resume.clone();
+            move || {
+                entered.wait();
+                resume.wait();
+                Ok(())
+            }
+        });
+        std::thread::scope(|scope| {
+            let rpc = scope.spawn(|| core.request_shutdown(core.owning_instance_id()));
+            entered.wait();
+            let (done, done_rx) = mpsc::channel();
+            let signal_core = &core;
+            let signal = scope.spawn(move || {
+                signal_core.begin_drain(true);
+                done.send(()).unwrap();
+            });
+            let blocked = done_rx.recv_timeout(Duration::from_millis(100));
+            resume.wait();
+            assert_eq!(rpc.join().unwrap(), Ok(true));
+            signal.join().unwrap();
+            assert_eq!(blocked, Err(mpsc::RecvTimeoutError::Timeout));
+        });
+        assert!(core.is_drain_forced());
+        assert_eq!(core.shutdown_notification(), b"rpc-unconfirmed");
     }
 
     #[test]

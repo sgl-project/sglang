@@ -2,7 +2,7 @@
 //! cancellation ownership, and the runtime-call guard behind every operation.
 
 use std::sync::{
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
@@ -175,6 +175,8 @@ pub(super) struct CoreInner {
     /// Configured SIGTERM policy, installed only by a launcher with a parent
     /// drain-notification channel. Absence means remote shutdown has no owner.
     pub(super) shutdown_owner: OnceLock<ShutdownOwner>,
+    /// Serialize the first RPC or signal drain, including owner notification.
+    pub(super) rpc_shutdown_accepted: Mutex<bool>,
     pub(super) generations: Generations,
     pub(super) metrics: Option<Arc<FrontendMetrics>>,
     pub(super) request_log: Option<Arc<RequestLog>>,
@@ -219,6 +221,7 @@ impl CoreHandle {
                 mm_processor: SetOnce::new(),
                 instance_id: uuid::Uuid::new_v4().to_string(),
                 shutdown_owner: OnceLock::new(),
+                rpc_shutdown_accepted: Mutex::new(false),
                 generations: Generations::default(),
                 metrics: config.metrics,
                 request_log: config.request_log,
@@ -296,6 +299,11 @@ impl CoreHandle {
     /// on, requests are still admitted, and [`CoreHandle::drain_ended`]
     /// resolves once none is left in flight. `force` skips that wait.
     pub(crate) fn begin_drain(&self, force: bool) {
+        let _guard = self
+            .inner
+            .rpc_shutdown_accepted
+            .lock()
+            .expect("native shutdown lock");
         self.inner.drain.begin(force);
     }
 
