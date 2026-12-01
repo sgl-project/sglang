@@ -282,12 +282,7 @@ impl CoreHandle {
         Ok(calls)
     }
 
-    /// Cancel active generations by public ID, or all active generations,
-    /// ending each call as `ending` says. The admission gate and internal IDs
-    /// keep cancellation safe across preprocessing, queueing, duplicate public
-    /// IDs, and ID reuse. Every entry's abort comes here, and one by a
-    /// non-empty `rid` tells the package's [`crate::AbortHook`] before anything
-    /// ends.
+    /// Notify the model package of a named abort.
     pub(super) fn notify_named_abort(&self, rid: &str) {
         if let Some(hook) = &self.inner.abort_hook
             && !rid.is_empty()
@@ -296,6 +291,11 @@ impl CoreHandle {
         }
     }
 
+    /// Cancel active generations by public ID, or all active generations,
+    /// ending each call as `ending` says. The admission gate and internal IDs
+    /// keep cancellation safe across preprocessing, queueing, duplicate public
+    /// IDs, and ID reuse. The package hook hears a named abort before it ends
+    /// any call. Wait-mode gRPC aborts use the retirement handler.
     pub(crate) fn abort(&self, rid: Option<&str>, ending: AbortEnding) -> bool {
         if let Some(rid) = rid {
             self.notify_named_abort(rid);

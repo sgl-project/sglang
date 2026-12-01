@@ -2305,12 +2305,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Every abort by rid reaches the package's abort hook, from each entry:
-    /// `/abort_request`, an abort another DP rank's listener relays
-    /// (`/internal/peer`), and the gRPC `Abort`. An `abort_all` or an empty
-    /// rid names no request, and does not.
+    /// Named HTTP, peer, and gRPC aborts reach the package hook. A repeated
+    /// wait-mode operation does not notify the package again.
     #[test]
-    fn every_named_abort_including_retirement_reaches_the_abort_hook() {
+    fn retirement_capture_and_legacy_abort_notify_package_hook() {
         use crate::message::ids::Rid;
         use crate::message::io_struct::{AbortReq, ControlRequest};
         use std::io::Write;
