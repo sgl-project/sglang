@@ -66,7 +66,7 @@ class C_PrefillBootstrapQueueHook(BaseHook):
         original_create_sender = target.create_sender
 
         def wrapped_create_sender(self, req, *args, **kwargs):
-            from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
+            from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 
             # Scoped to sender selection: the request keeps being scheduled.
             original_host = req.bootstrap_host
@@ -95,7 +95,7 @@ class C_DecodeReceiverHook(BaseHook):
         original_add = target.add
 
         def wrapped_add(self, req, *args, **kwargs):
-            from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
+            from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 
             # A router hands decode the prefill's real host; nothing is sent here.
             req.bootstrap_host = FAKE_BOOTSTRAP_HOST

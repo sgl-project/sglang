@@ -123,7 +123,7 @@ def test_transfer_gate_handles_req_list_without_extend(monkeypatch, method):
 
 @pytest.mark.parametrize("raises", [False, True])
 def test_sender_hook_restores_request_host(monkeypatch, raises):
-    module(monkeypatch, "sglang.srt.disaggregation.utils", FAKE_BOOTSTRAP_HOST="fake")
+    module(monkeypatch, "sglang.srt.disaggregation.mode", FAKE_BOOTSTRAP_HOST="fake")
 
     class Queue:
         def create_sender(self, req):

@@ -73,7 +73,7 @@ class C_SglangPrefillAdderHook(BaseHook):
 
         def wrapped_add_one_req(self, *args, **kwargs):
             req = get_obj_from_args(
-                "sglang.srt.managers.schedule_batch.Req",
+                "sglang.srt.managers.req.Req",
                 *args,
                 **kwargs,
             )
@@ -437,7 +437,14 @@ class C_SchedulerHook(BaseHook):
                     next_created_time = (
                         C_SchedulerHook.REQ_DISPATCHER.next_req_from_future_ts()
                     )
-                    StateManager.set_global_clock(next_created_time + 1e-6)
+                    # Host work can consume the idle gap; do not charge it again after the jump.
+                    last_real_time = StateManager.get_last_real_time_ts()
+                    if last_real_time:
+                        StateManager.step_global_clock(max(now - last_real_time, 0.0))
+                    StateManager.set_global_clock(
+                        max(StateManager.get_global_clock(), next_created_time + 1e-6)
+                    )
+                    StateManager.set_last_real_time_ts(now)
 
         def wrapped_get_new_batch_prefill(self, *args, **kwargs):
             start = time.perf_counter()
@@ -493,7 +500,7 @@ class C_SchedulerHook(BaseHook):
             original_prefetch_kvcache(self, *args, **kwargs)
 
             req = get_obj_from_args(
-                "sglang.srt.managers.schedule_batch.Req",
+                "sglang.srt.managers.req.Req",
                 *args,
                 **kwargs,
             )
