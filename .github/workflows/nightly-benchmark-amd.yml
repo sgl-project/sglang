@@ -68,9 +68,9 @@ on:
         required: false
         default: 'none'
         type: choice
-        options: [none, all, qwen35-mxfp4, qwen35-fp8]
+        options: [none, all, qwen35-mxfp4, qwen35-fp8, minimax-m3-mxfp8, minimax-m3-mxfp4, dsv4-pro]
       fixed_seq_cell:
-        description: 'One server cell of that recipe, e.g. tp2-c16 (empty: every cell)'
+        description: 'One server cell of that recipe, e.g. tp2-c16 or 1k1k-tp4 (empty: every cell)'
         required: false
         default: ''
         type: string
@@ -695,9 +695,9 @@ jobs:
   # sglang.test.amd.fixed_seq_common) with its own suite, split into server cells,
   # one job each; the cell list below must match the test's CELLS (a cell the
   # test does not know fails the job). Every cell gates on GSM8K
-  # before it measures. 13 node-jobs of 8-55 min (about 4.5 node-hours on
-  # 11-27); the schedule runs it every third day (UTC day number divisible by
-  # 3), dispatch any day. The servers run the owners' recipes as given, so unlike the curves
+  # before it measures. 27 node-jobs of 8-80 min (11 node-hours on 11-27); the
+  # schedule runs it every third day (UTC day number divisible by 3), dispatch
+  # any day. The servers run the owners' recipes as given, so unlike the curves
   # above no loading env is added.
   # ============================================================================
   fixed-seq-plan:
@@ -722,7 +722,13 @@ jobs:
             {"recipe": "qwen35-mxfp4", "suite": "nightly-perf-test-8-gpu-amd-mi35x-qwen35-mxfp4-fixed-seq",
              "cells": ["tp2-c4", "tp2-c8", "tp2-c16", "tp2-c32", "tp2-c64", "tp2-c128"]},
             {"recipe": "qwen35-fp8", "suite": "nightly-perf-test-8-gpu-amd-mi35x-qwen35-fp8-fixed-seq",
-             "cells": ["tp4-c4", "tp4-c8", "tp4-c16", "tp4-c32", "tp4-c64", "tp4-c128", "tp4-c256"]}
+             "cells": ["tp4-c4", "tp4-c8", "tp4-c16", "tp4-c32", "tp4-c64", "tp4-c128", "tp4-c256"]},
+            {"recipe": "minimax-m3-mxfp8", "suite": "nightly-perf-test-8-gpu-amd-mi35x-minimax-m3-mxfp8-fixed-seq",
+             "cells": ["tp4-1k1k", "tp4-8k1k", "tp4-70k300"]},
+            {"recipe": "minimax-m3-mxfp4", "suite": "nightly-perf-test-8-gpu-amd-mi35x-minimax-m3-mxfp4-fixed-seq",
+             "cells": ["tp4-1k1k", "tp4-8k1k", "tp4-70k300"]},
+            {"recipe": "dsv4-pro", "suite": "nightly-perf-test-8-gpu-amd-mi35x-dsv4-pro-fixed-seq",
+             "cells": ["1k1k-tp4", "1k1k-tp4-dp4", "1k1k-tp8-dp8", "8k1k-tp4", "8k1k-tp4-dp4", "8k1k-tp8-dp8", "70k300-tp8", "70k300-tp8-dp8"]}
           ]
           EOF
           )
