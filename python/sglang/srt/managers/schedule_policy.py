@@ -410,6 +410,9 @@ class SchedulePolicy:
             elif policy == CacheAgnosticPolicy.ROUTING_KEY:
                 if running_batch is not None:
                     SchedulePolicy._sort_by_routing_key(waiting_queue, running_batch)
+                if self.enable_priority_scheduling:
+                    # Stable: the routing-key order survives inside each priority.
+                    waiting_queue.sort(key=lambda r: r.priority * self.priority_sign)
             else:
                 raise ValueError(f"Unknown CacheAgnostic Policy: {policy=}")
 

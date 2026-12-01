@@ -3,6 +3,7 @@ from array import array
 from unittest.mock import patch
 
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policy import (
     CacheAgnosticPolicy,
     SchedulePolicy,
@@ -513,6 +514,49 @@ class TestShortestPrefillLoadScaling(CustomTestCase):
                     scaling.token_budget(backlog, page_size=page_size, align=align),
                     budget,
                 )
+
+
+class TestRoutingKeyWithPriority(CustomTestCase):
+    def setUp(self):
+        # calc_priority reads the disaggregation mode.
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
+
+    def sort(self, running_keys, *, low_values_first=False):
+        policy = SchedulePolicy(
+            policy="routing-key",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=True,
+            schedule_low_priority_values_first=low_values_first,
+        )
+        running_batch = ScheduleBatch(
+            reqs=[
+                _make_req(f"run{i}", "", [i], routing_key=key)
+                for i, key in enumerate(running_keys)
+            ]
+        )
+        queue = [
+            _make_req("low_a", "", [10], routing_key="a", priority=0),
+            _make_req("high_c", "", [11], routing_key="c", priority=10),
+            _make_req("low_b", "", [12], routing_key="b", priority=0),
+            _make_req("high_b", "", [13], routing_key="b", priority=10),
+        ]
+        return [r.rid for r in policy.calc_priority(queue, running_batch)]
+
+    def test_priority_outranks_running_key_count(self):
+        # Inside a priority, keys with more running requests still go first.
+        self.assertEqual(
+            self.sort(["a", "a", "b"]), ["high_b", "high_c", "low_a", "low_b"]
+        )
+        self.assertEqual(
+            self.sort(["a", "a", "b"], low_values_first=True),
+            ["low_a", "low_b", "high_b", "high_c"],
+        )
+
+    def test_priority_holds_without_running_keys(self):
+        self.assertEqual(self.sort([None]), ["high_c", "high_b", "low_a", "low_b"])
 
 
 def resolve(**kwargs):
