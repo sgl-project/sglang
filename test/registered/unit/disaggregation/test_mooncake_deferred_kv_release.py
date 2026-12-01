@@ -18,7 +18,11 @@ from test_deferred_decode_kv_release import (
 )
 
 from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.common.conn import AckTarget, CommonKVManager
+from sglang.srt.disaggregation.common.conn import (
+    AbortNotification,
+    AckTarget,
+    CommonKVManager,
+)
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, TransferInfo
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -44,6 +48,8 @@ def _manager(
     manager._staging_outstanding = {}
     manager.failure_records = {}
     manager.failure_lock = threading.Lock()
+    manager.transfer_infos = {}
+    manager.req_to_decode_prefix_len = {}
     manager.check_status = lambda room: manager.request_status[room]
     manager.update_status = lambda room, value: manager.request_status.__setitem__(
         room, value
@@ -74,6 +80,24 @@ def _last_chunk() -> TransferKVChunk:
         prefill_aux_index=0,
         state_indices=[[1]],
     )
+
+
+class TestAbortReapsRoomMetadata(CustomTestCase):
+    def test_abort_drops_transfer_infos_without_a_sender(self):
+        for enabled in (True, False):
+            with self.subTest(deferred_release=enabled):
+                manager = _manager(enabled=enabled)
+                manager.transfer_infos[ROOM] = {"sess:1": object()}
+                manager.req_to_decode_prefix_len[ROOM] = 0
+                msg = AbortNotification(
+                    ROOM, DECODE_IP, DECODE_PORT, ABORT_GENERATION
+                ).to_zmq()
+
+                self.assertTrue(manager._handle_abort_notification(msg))
+
+                self.assertEqual(manager.request_status[ROOM], KVPoll.Failed)
+                self.assertNotIn(ROOM, manager.transfer_infos)
+                self.assertNotIn(ROOM, manager.req_to_decode_prefix_len)
 
 
 class TestMooncakeAbortNotification(

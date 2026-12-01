@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from sglang.srt import runtime_context as rc  # noqa: E402
 from sglang.srt.disaggregation import role_switch  # noqa: E402
+from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.environ import envs  # noqa: E402
@@ -503,6 +504,23 @@ class TestMooncakeBootstrapThreadRobustness(unittest.TestCase):
             self._send_abort(i)
         # Two-step poll+recv must consume every queued message exactly once.
         self._wait_acks(n)
+
+    def test_metadata_for_a_failed_room_is_ignored(self):
+        m = self.m
+        m.request_status = {5: KVPoll.Failed}
+        m.transfer_infos = {}
+        m.req_to_decode_prefix_len = {}
+        m.kv_shard_state_peer_only = False
+        m._status_lock = threading.Lock()
+        m.deferred_bootstrap = None
+        self._start()
+        self._push.send_multipart(
+            [b"5", b"127.0.0.1", b"9999", b"sess:1", b"", b"", b"", b"2"]
+        )
+        # Same PUSH socket: once this ABORT is acked the metadata was handled.
+        self._send_abort(5)
+        self._wait_acks(1)
+        self.assertNotIn(5, m.transfer_infos)
 
     def test_recv_error_kills_thread(self):
         # No try/except guards recv() in the mooncake loop (unlike mori): a

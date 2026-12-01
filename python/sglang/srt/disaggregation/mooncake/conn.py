@@ -3811,6 +3811,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._handle_deferred_abort_notification(notification, room_active)
         else:
             self._handle_legacy_abort_notification(notification, room_active)
+        if room_active:
+            self.transfer_infos.pop(room, None)
+            self.req_to_decode_prefix_len.pop(room, None)
         return True
 
     def _handle_deferred_abort_notification(
@@ -3930,6 +3933,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             mooncake_session_id, required_dst_info_num
                         )
                     room = int(room)
+                    if self.request_status.get(room) == KVPoll.Failed:
+                        continue
                     if room not in self.transfer_infos:
                         self.transfer_infos[room] = {}
 
@@ -4020,7 +4025,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
             return
 
-        if bootstrap_room not in self.transfer_infos:
+        dst_infos = self.transfer_infos.get(bootstrap_room)
+        if dst_infos is None:
             # This means that the current rank is a dummy rank for this request,
             # and it has already been marked as success, so there is no need to
             # add further chunks into the transfer queue.
@@ -4029,7 +4035,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         # NOTE(shangming): sharding according to the dst_infos to make sure
         # requests with the same dst_sessions will be added into the same
         # queue, which enables early abort with failed sessions.
-        dst_infos = self.transfer_infos[bootstrap_room].keys()
         session_port_sum = sum(int(session.rsplit(":", 1)[1]) for session in dst_infos)
         shard_idx = session_port_sum % len(self.transfer_queues)
 
