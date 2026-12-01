@@ -559,6 +559,277 @@ def test_dspark_chain_commits_non_speculative_contexts(block_verification):
     )
 
 
+@pytest.mark.parametrize(
+    ("max_top_k", "top_p", "min_p", "keep_logits", "strided"),
+    [
+        (64, 1.0, 0.0, True, False),
+        (8, 0.9, 0.05, False, True),
+    ],
+)
+def test_dflash_sampling_verify_commits_non_speculative_contexts(
+    max_top_k, top_p, min_p, keep_logits, strided
+):
+    from sglang.srt.runtime_context import publish, reset_context
+    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.speculative.dflash_utils import (
+        commit_accept,
+        compute_dflash_sampling_correct_drafts_and_bonus,
+        is_dflash_sampling_verify_available,
+    )
+
+    if not is_dflash_sampling_verify_available():
+        pytest.skip("DFLASH sampling verification kernel is unavailable")
+
+    publish(ServerArgs(model_path="dummy"), role="test")
+    try:
+        vocab_size = 64
+        padded_vocab = 80 if strided else vocab_size
+        req_pool_indices = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+        sampling_info = SimpleNamespace(
+            temperatures=torch.ones((2, 1), device="cuda"),
+            top_ks=torch.tensor(
+                [max_top_k, max_top_k], dtype=torch.int32, device="cuda"
+            ),
+            top_ps=torch.tensor([top_p, top_p], device="cuda"),
+            min_ps=torch.tensor([min_p, min_p], device="cuda"),
+            facts=SamplingFacts(
+                need_top_k=max_top_k < vocab_size,
+                need_top_p=top_p < 1.0,
+                need_min_p=min_p > 0.0,
+                max_top_k=max_top_k,
+            ),
+        )
+        ref_sampling_info = SimpleNamespace(
+            temperatures=sampling_info.temperatures[:1],
+            top_ks=sampling_info.top_ks[:1],
+            top_ps=sampling_info.top_ps[:1],
+            min_ps=sampling_info.min_ps[:1],
+            facts=sampling_info.facts,
+        )
+        states = [
+            WatermarkState(
+                max_num_reqs=2,
+                context_window=2,
+                max_contexts_per_req=8,
+                device="cuda",
+            )
+            for _ in range(2)
+        ]
+        reference, state = states
+        for each in states:
+            each.init_from_prompt(req_pool_indices, [[10, 11], [20, 21]])
+
+        gen = torch.Generator("cuda").manual_seed(11)
+        round_storages = [
+            torch.randn((8, padded_vocab), generator=gen, device="cuda")
+            for _ in range(2)
+        ]
+        rows = GumbelRows(
+            keys=torch.tensor(
+                [parse_watermark_key("0123456789abcdef")] * 2,
+                dtype=torch.int64,
+                device="cuda",
+            ),
+            context_windows=torch.tensor([2, 2], dtype=torch.int32, device="cuda"),
+            enabled=torch.tensor([True, False], dtype=torch.bool, device="cuda"),
+            candidates_host=[True, False],
+        )
+        ref_rows = _server_rows(1, 2)
+        prev_bonus = 11
+        expected_contexts = 0
+
+        for storage in round_storages:
+            logits = storage[:, :vocab_size]
+            original_storage = storage.clone()
+            forced = []
+            for row in range(2):
+                row_logits = logits[row : row + 1].clone()
+                _force(
+                    reference,
+                    row_logits,
+                    req_pool_indices[:1],
+                    ref_sampling_info,
+                    ref_rows,
+                )
+                forced.append(int(torch.isfinite(row_logits[0]).nonzero().item()))
+                reference.append(
+                    req_pool_indices[:1],
+                    torch.tensor([forced[-1]], dtype=torch.int32, device="cuda"),
+                )
+            expected_contexts += 2
+
+            chain_tokens = torch.tensor(
+                [
+                    [prev_bonus, forced[0], (forced[1] + 1) % vocab_size, 7],
+                    [21, 1, 2, 3],
+                ],
+                dtype=torch.int64,
+                device="cuda",
+            )
+            verify = GumbelEngine(state).bind_verify(rows, full_mask=False)
+            target_logits = verify.apply(
+                logits,
+                sampling_info=sampling_info,
+                req_pool_indices=req_pool_indices,
+                draft_tokens=chain_tokens,
+                positions=torch.arange(4, device="cuda").view(1, 4).expand(2, 4),
+                draft_token_num=4,
+                custom_mask=None,
+                keep_logits=keep_logits,
+            )
+            if keep_logits:
+                assert torch.equal(logits, original_storage[:, :vocab_size])
+            # Disabled neighbor request (rows 4..7) and padded columns stay untouched.
+            assert torch.equal(target_logits[4:], original_storage[4:, :vocab_size])
+            if strided:
+                assert torch.equal(
+                    storage[:, vocab_size:], original_storage[:, vocab_size:]
+                )
+
+            correct_len, bonus = compute_dflash_sampling_correct_drafts_and_bonus(
+                candidates=chain_tokens,
+                next_token_logits=target_logits,
+                sampling_info=sampling_info,
+                max_top_k=max_top_k if max_top_k < vocab_size else None,
+                threshold_single=1.0,
+                threshold_acc=1.0,
+            )
+            assert correct_len[0].item() == 1
+            assert bonus[0].item() == forced[1]
+
+            out_tokens, commit_lens = commit_accept(chain_tokens, correct_len, bonus)
+            verify.commit(VerifyAccept(tokens=out_tokens, accept_lens=commit_lens))
+            assert torch.equal(
+                state.contexts_tail(req_pool_indices[:1])[0],
+                reference.contexts_tail(req_pool_indices[:1])[0],
+            )
+            assert state.num_watermarked_contexts.tolist() == [expected_contexts, 0]
+            assert torch.equal(
+                state.watermarked_context_hashes[0, :expected_contexts],
+                reference.watermarked_context_hashes[0, :expected_contexts],
+            )
+            prev_bonus = int(bonus[0].item())
+    finally:
+        reset_context()
+
+
+@pytest.mark.parametrize("max_top_k", [8, 64])
+def test_speculative_budget_and_entropy_gate_match_non_speculative(max_top_k):
+    vocab_size = 64
+    req_pool_indices = torch.tensor([0], dtype=torch.int32, device="cuda")
+    sampling_info = SimpleNamespace(
+        temperatures=torch.ones((1, 1), device="cuda"),
+        top_ks=torch.tensor([max_top_k], dtype=torch.int32, device="cuda"),
+        top_ps=torch.ones(1, device="cuda"),
+        min_ps=torch.zeros(1, device="cuda"),
+        facts=SamplingFacts(
+            need_top_k=max_top_k < vocab_size,
+            max_top_k=max_top_k,
+        ),
+    )
+    rows = _server_rows(1, context_window=1)
+
+    # Case 1: only one context slot remains before a 4-row chain.
+    ref_budget = WatermarkState(
+        max_num_reqs=1, context_window=1, max_contexts_per_req=2, device="cuda"
+    )
+    spec_budget = WatermarkState(
+        max_num_reqs=1, context_window=1, max_contexts_per_req=2, device="cuda"
+    )
+    for st in (ref_budget, spec_budget):
+        st.init_from_prompt(req_pool_indices, [[10]])
+        st.watermarked_context_hashes[0, 0] = 999
+        st.num_watermarked_contexts[0] = 1
+
+    logits = torch.randn(
+        (4, vocab_size),
+        generator=torch.Generator("cuda").manual_seed(31),
+        device="cuda",
+    )
+    draft_tokens = torch.tensor([[10, 11, 12, 13]], dtype=torch.int64, device="cuda")
+    verify_budget = GumbelEngine(spec_budget).bind_verify(rows, full_mask=False)
+    spec_logits = verify_budget.apply(
+        logits.clone(),
+        sampling_info=sampling_info,
+        req_pool_indices=req_pool_indices,
+        draft_tokens=draft_tokens,
+        positions=torch.arange(4, device="cuda").view(1, 4),
+        draft_token_num=4,
+        custom_mask=None,
+        keep_logits=False,
+    )
+    # Row 0 consumes the final slot; rows 1..3 remain unforced.
+    assert int(torch.isfinite(spec_logits[0]).sum().item()) == 1
+    for row in range(1, 4):
+        assert torch.equal(spec_logits[row], logits[row])
+
+    # Case 2: row 0 is skipped by max_probability=0.8; row 1 repeats the same
+    # 1-token context with uniform logits and must still be forced.
+    spec_gate = WatermarkState(
+        max_num_reqs=1,
+        context_window=1,
+        max_contexts_per_req=8,
+        max_probability=0.8,
+        device="cuda",
+    )
+    spec_gate.init_from_prompt(req_pool_indices, [[10]])
+    gate_logits = torch.zeros((4, vocab_size), dtype=torch.float32, device="cuda")
+    gate_logits[0, 5] = 20.0  # concentrated (> 0.8), skipped by probability gate
+    gate_draft = torch.tensor([[10, 10, 12, 13]], dtype=torch.int64, device="cuda")
+    verify_gate = GumbelEngine(spec_gate).bind_verify(rows, full_mask=False)
+    gated_logits = verify_gate.apply(
+        gate_logits.clone(),
+        sampling_info=sampling_info,
+        req_pool_indices=req_pool_indices,
+        draft_tokens=gate_draft,
+        positions=torch.arange(4, device="cuda").view(1, 4),
+        draft_token_num=4,
+        custom_mask=None,
+        keep_logits=False,
+    )
+    assert torch.equal(gated_logits[0], gate_logits[0])
+    assert int(torch.isfinite(gated_logits[1]).sum().item()) == 1
+
+    # Case 3: EAGLE tree with 2 remaining slots and two distinct sibling children
+    # off root 0; sibling 1 must not consume sibling 2's per-path budget.
+    tree_state = WatermarkState(
+        max_num_reqs=1, context_window=1, max_contexts_per_req=2, device="cuda"
+    )
+    tree_state.init_from_prompt(req_pool_indices, [[10]])
+    tree_mask = torch.tensor(
+        [
+            [True, False, False],
+            [True, True, False],
+            [True, False, True],
+        ],
+        dtype=torch.bool,
+        device="cuda",
+    ).flatten()
+    tree_draft = torch.tensor([10, 11, 12], dtype=torch.int32, device="cuda")
+    tree_pos = torch.tensor([1, 2, 2], dtype=torch.int64, device="cuda")
+    tree_logits = torch.randn(
+        (3, vocab_size),
+        generator=torch.Generator("cuda").manual_seed(37),
+        device="cuda",
+    )
+    verify_tree = GumbelEngine(tree_state).bind_verify(rows, full_mask=False)
+    tree_out = verify_tree.apply(
+        tree_logits.clone(),
+        sampling_info=sampling_info,
+        req_pool_indices=req_pool_indices,
+        draft_tokens=tree_draft,
+        positions=tree_pos,
+        draft_token_num=3,
+        custom_mask=tree_mask,
+        keep_logits=False,
+    )
+    assert [int(torch.isfinite(tree_out[i]).sum().item()) for i in range(3)] == [
+        1,
+        1,
+        1,
+    ]
+
+
 def test_chain_commit_matches_explicit_accept_index():
     draft_token_num = 4
     req_pool_indices = torch.tensor([2, 0], dtype=torch.int32, device="cuda")

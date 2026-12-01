@@ -199,9 +199,14 @@ class SchedulerInternalStateController:
 
     def _validate_accept_threshold(self, key: str, value: Any) -> None:
         # A relaxed threshold stops acceptance from sampling exactly from the
-        # target policy, which is what a captured sampling mask describes.
+        # target policy, which watermarking and sampling-mask capture rely on.
         if not self.scheduler.spec_algorithm.is_dflash() or float(value) == 1.0:
             return
+        if get_exec().features.enable_watermark:
+            raise UpdateRejected(
+                f"Updating {key} is rejected while --enable-watermark is enabled "
+                "with DFlash."
+            )
         if self._has_active_sampling_mask_request():
             raise UpdateRejected(
                 f"Updating {key} is rejected while DFlash sampling-mask "

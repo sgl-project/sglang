@@ -338,7 +338,9 @@ class GumbelVerify(VerifyWatermark):
     ) -> torch.Tensor:
         if keep_logits:
             logits = logits.clone()
-        if custom_mask is None:
+        is_chain = custom_mask is None
+        full_mask = False if is_chain else self.full_mask
+        if is_chain:
             self._chain_width = draft_token_num
             batch_size = draft_tokens.shape[0]
             custom_mask = self.state.chain_mask(draft_token_num)[:batch_size].reshape(
@@ -355,10 +357,11 @@ class GumbelVerify(VerifyWatermark):
                 positions=positions,
                 sampling_info=sampling_info,
                 draft_token_num=draft_token_num,
-                full_mask=self.full_mask,
+                full_mask=full_mask,
                 keys=self.rows.keys,
                 context_windows=self.rows.context_windows,
                 watermark_enabled=self.rows.enabled,
+                is_chain=is_chain,
             )
         else:
             contexts, context_lengths = self.state.speculative_contexts(
@@ -367,8 +370,19 @@ class GumbelVerify(VerifyWatermark):
                 custom_mask=custom_mask,
                 positions=positions,
                 draft_token_num=draft_token_num,
-                full_mask=self.full_mask,
+                full_mask=full_mask,
                 context_windows=self.rows.context_windows,
+            )
+            tree_mask = (
+                None
+                if is_chain
+                else self.state.extract_tree_mask(
+                    custom_mask,
+                    positions,
+                    req_pool_indices.shape[0],
+                    draft_token_num,
+                    full_mask,
+                )
             )
             context_hashes, selected = self.state.force_speculative(
                 logits=logits,
@@ -379,6 +393,7 @@ class GumbelVerify(VerifyWatermark):
                 draft_token_num=draft_token_num,
                 keys=self.rows.keys,
                 watermark_enabled=self.rows.enabled,
+                tree_mask=tree_mask,
             )
         self._forced = (req_pool_indices, context_hashes, selected)
         return logits
@@ -432,4 +447,13 @@ def check_server_args(cfg: ResolvingConfig) -> None:
         raise ValueError(
             "--enable-watermark is incompatible with "
             "--speculative-use-rejection-sampling"
+        )
+    if cfg.speculative_algorithm == "DFLASH" and (
+        cfg.speculative_accept_threshold_single != 1.0
+        or cfg.speculative_accept_threshold_acc != 1.0
+    ):
+        raise ValueError(
+            "--enable-watermark with DFLASH requires "
+            "--speculative-accept-threshold-single=1.0 and "
+            "--speculative-accept-threshold-acc=1.0"
         )

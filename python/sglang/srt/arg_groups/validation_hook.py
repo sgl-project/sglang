@@ -83,15 +83,26 @@ def check_watermark_server_args(server_args: Any) -> None:
         raise ValueError("--enable-watermark is not supported with diffusion LLM")
     if cfg.disaggregation_mode != "null":
         raise ValueError("--enable-watermark is not supported with PD disaggregation")
-    if cfg.speculative_algorithm not in {None, "NGRAM", "EAGLE", "EAGLE3", "DSPARK"}:
+    if cfg.speculative_algorithm not in {
+        None,
+        "NGRAM",
+        "EAGLE",
+        "EAGLE3",
+        "DSPARK",
+        "DFLASH",
+    }:
         raise ValueError(
             "--enable-watermark supports speculative algorithms NGRAM, EAGLE, "
-            f"EAGLE3, and DSPARK, got {cfg.speculative_algorithm!r}"
+            f"EAGLE3, DSPARK, and DFLASH, got {cfg.speculative_algorithm!r}"
         )
     if cfg.pp_size > 1 and cfg.speculative_algorithm is not None:
         raise ValueError(
             "--enable-watermark is not supported with pipeline-parallel "
             "speculative decoding"
+        )
+    if cfg.speculative_algorithm is not None and envs.SGLANG_SIMULATE_ACC_LEN.get() > 0:
+        raise ValueError(
+            "--enable-watermark is incompatible with SGLANG_SIMULATE_ACC_LEN > 0"
         )
     if envs.SGLANG_RUST_SERVER.get():
         raise ValueError("--enable-watermark is not supported with SGLANG_RUST_SERVER")
