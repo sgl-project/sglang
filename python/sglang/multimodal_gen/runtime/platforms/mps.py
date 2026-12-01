@@ -127,3 +127,6 @@ class MpsPlatform(Platform):
     @classmethod
     def device_shares_host_memory(cls) -> bool:
         return True
+
+    def tensor_on_device(self, t: torch.Tensor) -> bool:
+        return t.is_mps

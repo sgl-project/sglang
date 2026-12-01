@@ -4732,32 +4732,42 @@ def test_mps_shared_pool_auto_tune_disables_pin_without_linux_cuda_side_effects(
 ):
     from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_mod
 
-    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
-    monkeypatch.delenv("MIMALLOC_PURGE_DELAY", raising=False)
-    monkeypatch.delenv("MIMALLOC_ALLOW_LARGE_OS_PAGES", raising=False)
     monkeypatch.setattr(auto_tune_mod.sys, "platform", "darwin")
 
-    with (
-        patch.object(PipelineConfig, "from_kwargs", return_value=PipelineConfig()),
-        patch.object(current_platform, "is_cpu", return_value=False),
-        patch.object(current_platform, "is_mps", return_value=True),
-        patch.object(current_platform, "is_cuda", return_value=False),
-        patch.object(current_platform, "device_shares_host_memory", return_value=True),
-        patch.object(
-            current_platform, "get_device_total_memory", return_value=36 * 1024**3
-        ),
-        patch.object(current_platform, "get_available_gpu_memory", return_value=30.0),
-    ):
-        args = ServerArgs.from_dict({"model_path": "/fake"})
-        explicit_pin = ServerArgs.from_dict(
-            {"model_path": "/fake", "pin_cpu_memory": True}
-        )
+    with patch.dict(os.environ, {}, clear=False):
+        for key in (
+            "PYTORCH_CUDA_ALLOC_CONF",
+            "MIMALLOC_PURGE_DELAY",
+            "MIMALLOC_ALLOW_LARGE_OS_PAGES",
+        ):
+            os.environ.pop(key, None)
+
+        with (
+            patch.object(PipelineConfig, "from_kwargs", return_value=PipelineConfig()),
+            patch.object(current_platform, "is_cpu", return_value=False),
+            patch.object(current_platform, "is_mps", return_value=True),
+            patch.object(current_platform, "is_cuda", return_value=False),
+            patch.object(
+                current_platform, "device_shares_host_memory", return_value=True
+            ),
+            patch.object(
+                current_platform, "get_device_total_memory", return_value=36 * 1024**3
+            ),
+            patch.object(
+                current_platform, "get_available_gpu_memory", return_value=30.0
+            ),
+        ):
+            args = ServerArgs.from_dict({"model_path": "/fake"})
+            explicit_pin = ServerArgs.from_dict(
+                {"model_path": "/fake", "pin_cpu_memory": True}
+            )
+
+        assert "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
+        assert "MIMALLOC_PURGE_DELAY" not in os.environ
 
     output = capsys.readouterr().out
     assert args.pin_cpu_memory is False
     assert explicit_pin.pin_cpu_memory is True
-    assert "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
-    assert "MIMALLOC_PURGE_DELAY" not in os.environ
     assert "pinned host weight copies are disabled" in output
     assert "no cgroup memory limit" not in output
     assert "vm.swappiness=0" not in output
@@ -4769,30 +4779,44 @@ def test_linux_cuda_shared_pool_auto_tune_keeps_alloc_conf_and_warnings(
 ):
     from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_mod
 
-    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
-    monkeypatch.delenv("MIMALLOC_PURGE_DELAY", raising=False)
-    monkeypatch.delenv("MIMALLOC_ALLOW_LARGE_OS_PAGES", raising=False)
     monkeypatch.setattr(auto_tune_mod.sys, "platform", "linux")
 
-    with (
-        patch.object(PipelineConfig, "from_kwargs", return_value=PipelineConfig()),
-        patch.object(current_platform, "is_cpu", return_value=False),
-        patch.object(current_platform, "is_mps", return_value=False),
-        patch.object(current_platform, "is_cuda", return_value=True),
-        patch.object(current_platform, "device_shares_host_memory", return_value=True),
-        patch.object(
-            current_platform, "get_device_total_memory", return_value=120 * 1024**3
-        ),
-        patch.object(current_platform, "get_available_gpu_memory", return_value=100.0),
-        patch("psutil.swap_memory", return_value=SimpleNamespace(total=8 * 1024**3)),
-        patch("builtins.open", side_effect=OSError("no cgroup")),
-    ):
-        args = ServerArgs.from_dict({"model_path": "/fake", "dit_cpu_offload": True})
+    with patch.dict(os.environ, {}, clear=False):
+        for key in (
+            "PYTORCH_CUDA_ALLOC_CONF",
+            "MIMALLOC_PURGE_DELAY",
+            "MIMALLOC_ALLOW_LARGE_OS_PAGES",
+        ):
+            os.environ.pop(key, None)
+
+        with (
+            patch.object(PipelineConfig, "from_kwargs", return_value=PipelineConfig()),
+            patch.object(current_platform, "is_cpu", return_value=False),
+            patch.object(current_platform, "is_mps", return_value=False),
+            patch.object(current_platform, "is_cuda", return_value=True),
+            patch.object(
+                current_platform, "device_shares_host_memory", return_value=True
+            ),
+            patch.object(
+                current_platform, "get_device_total_memory", return_value=120 * 1024**3
+            ),
+            patch.object(
+                current_platform, "get_available_gpu_memory", return_value=100.0
+            ),
+            patch(
+                "psutil.swap_memory", return_value=SimpleNamespace(total=8 * 1024**3)
+            ),
+            patch("builtins.open", side_effect=OSError("no cgroup")),
+        ):
+            args = ServerArgs.from_dict(
+                {"model_path": "/fake", "dit_cpu_offload": True}
+            )
+
+        assert os.environ.get("PYTORCH_CUDA_ALLOC_CONF") == "expandable_segments:True"
+        assert os.environ.get("MIMALLOC_PURGE_DELAY") == "0"
 
     output = capsys.readouterr().out
     assert args.pin_cpu_memory is False
-    assert os.environ.get("PYTORCH_CUDA_ALLOC_CONF") == "expandable_segments:True"
-    assert os.environ.get("MIMALLOC_PURGE_DELAY") == "0"
     assert "no cgroup memory limit" in output
     assert "vm.swappiness=0" in output
     assert "whole-component CPU offload is enabled" in output

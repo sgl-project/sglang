@@ -719,9 +719,7 @@ class ServerArgsAutoTuner:
                     "vm.swappiness=0).",
                     swap_total / 1024**3,
                 )
-            if not current_platform.is_mps() and (
-                args.dit_cpu_offload or args.text_encoder_cpu_offload
-            ):
+            if args.dit_cpu_offload or args.text_encoder_cpu_offload:
                 # Whole-component offload holds a component twice while it
                 # moves: the device copy plus a host copy the size of the
                 # component. On a shared pool both come out of the same

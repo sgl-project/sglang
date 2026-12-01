@@ -1510,3 +1510,9 @@ def test_mps_request_tail_and_large_release_empty_cache_safely(monkeypatch):
     )
     manager._empty_cache_after_large_release(use, ResidentStrategy(), module, True)
     assert empty_calls == ["mps", "mps"]
+
+    # CPU-only hosts return torch.cpu (is_available() is True, no empty_cache).
+    monkeypatch.setattr(torch, "get_device_module", lambda: torch.cpu)
+    manager.finish_request()
+    manager._empty_cache_after_large_release(use, ResidentStrategy(), module, True)
+    assert empty_calls == ["mps", "mps"]

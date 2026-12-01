@@ -351,10 +351,13 @@ def test_use_aiter_accepts_every_declared_boolean_spelling(monkeypatch):
 
 
 class TestMpsPlatformUnifiedMemory(unittest.TestCase):
-    def test_device_shares_host_memory(self):
+    def test_device_shares_host_memory_and_tensor_on_device(self):
         from sglang.multimodal_gen.runtime.platforms.mps import MpsPlatform
 
-        self.assertTrue(MpsPlatform().device_shares_host_memory())
+        platform = MpsPlatform()
+        self.assertTrue(platform.device_shares_host_memory())
+        self.assertFalse(platform.tensor_on_device(torch.zeros(2)))
+        self.assertTrue(platform.tensor_on_device(SimpleNamespace(is_mps=True)))
 
 
 if __name__ == "__main__":
