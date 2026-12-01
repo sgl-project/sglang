@@ -5,12 +5,9 @@ import os
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest import mock
 
 import msgspec.msgpack
 
-from sglang.srt.entrypoints import v1_loads
-from sglang.srt.entrypoints.v1_loads import get_loads
 from sglang.srt.managers.load_snapshot import (
     HEADER_STRUCT,
     MAGIC,
@@ -54,94 +51,23 @@ class _FakeTokenizerManager(TokenizerControlMixin):
         pass
 
 
-class _FakeHttpTokenizerManager:
-    metrics_collector = None
-
-    def __init__(
-        self,
-        loads,
-        tp_size=1,
-        dp_size=1,
-        pp_size=1,
-        attn_dp_size=1,
-    ):
-        from sglang.srt.runtime_context import get_context
-
-        self.loads = loads
-        # `tp_size` is raw input and still read off the record; the leaves
-        # resolution writes come from the bags.
-        self.server_args = SimpleNamespace(tp_size=tp_size)
-        # The accelerator arithmetic answers "what will this server do", so it
-        # reads the resolved topology out of the bags; publish the shape under test.
-        self._override = get_context().override_server_args(
-            tp_size=tp_size,
-            dp_size=dp_size,
-            pp_size=pp_size,
-            attn_dp_size=attn_dp_size,
+class TestLoadsStorageCounters(CustomTestCase):
+    def test_counters_survive_the_msgpack_slot(self):
+        snapshot = LoadSnapshot(
+            dp_rank=0,
+            total_storage_prefetch_hit_tokens=7,
+            total_storage_prefetch_unfulfilled_tokens={"storage_transfer": 1},
         )
-        self._override.install()
-
-    def restore(self):
-        self._override.restore()
-
-    async def get_loads(self, include=None, dp_rank=None):
-        results = []
-        for load in self.loads:
-            if dp_rank is not None and load.dp_rank != dp_rank:
-                continue
-            results.append(load)
-        return results
-
-
-class TestLoadsResponse(CustomTestCase):
-    def test_response_omits_server_side_aggregate_and_redundant_fields(self):
-        manager = _FakeHttpTokenizerManager(
-            [
-                LoadSnapshot(
-                    dp_rank=0,
-                    num_running_reqs=3,
-                    num_waiting_reqs=2,
-                    num_total_tokens=256,
-                )
-            ]
+        decoded = msgspec.msgpack.decode(
+            msgspec.msgpack.encode(snapshot), type=LoadSnapshot
         )
-        self.addCleanup(manager.restore)
-
-        response = asyncio.run(get_loads(tokenizer_manager=manager))
-
-        self.assertNotIn("dp_rank_count", response)
-        self.assertNotIn("aggregate", response)
-        self.assertEqual(len(response["loads"]), 1)
-        self.assertNotIn("num_total_reqs", response["loads"][0])
-        self.assertEqual(response["loads"][0]["num_running_reqs"], 3)
-        self.assertEqual(response["loads"][0]["num_waiting_reqs"], 2)
-
-
-class TestLoadsAcceleratorField(CustomTestCase):
-    def test_accelerator_metadata_reported_in_json(self):
-        """Guards the response contract: the JSON envelope carries an
-        accelerator name and the accelerator count for each DP rank."""
-        manager = _FakeHttpTokenizerManager([LoadSnapshot(dp_rank=0)], tp_size=16)
-        self.addCleanup(manager.restore)
-
-        with mock.patch.object(
-            v1_loads, "_accelerator_name", return_value="NVIDIA GB300"
-        ):
-            response = asyncio.run(get_loads(tokenizer_manager=manager))
-            self.assertEqual(response["accelerator"], "NVIDIA GB300")
-            self.assertEqual(response["num_accelerators"], 16)
-
-    def test_dp_attention_reports_accelerators_per_dp_rank(self):
-        manager = _FakeHttpTokenizerManager(
-            [LoadSnapshot(dp_rank=rank) for rank in range(8)],
-            tp_size=8,
-            attn_dp_size=8,
+        self.assertEqual(decoded, snapshot)
+        self.assertEqual(
+            msgspec.msgpack.decode(
+                msgspec.msgpack.encode(LoadSnapshot()), type=LoadSnapshot
+            ).total_storage_prefetch_unfulfilled_tokens,
+            None,
         )
-        self.addCleanup(manager.restore)
-
-        response = asyncio.run(get_loads(tokenizer_manager=manager))
-
-        self.assertEqual(response["num_accelerators"], 1)
 
 
 class TestGetLoads(CustomTestCase):

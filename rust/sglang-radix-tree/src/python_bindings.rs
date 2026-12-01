@@ -1673,6 +1673,7 @@ macro_rules! tree_core_methods {
                 host_value: PyTensor,
                 hash_value: Vec<String>,
                 cache_salt: Option<String>,
+                rotation_base: Option<i64>,
             ) -> PyResult<InsertResultBinding> {
                 let key = K::key_from(Cow::Owned(py_array_to_vec_i64(py, key)?)).into_owned();
                 let host_value = host_value.0;
@@ -1690,6 +1691,7 @@ macro_rules! tree_core_methods {
                             key,
                             host_value,
                             hash_value,
+                            rotation_base,
                         )
                     })
                     .map_err(tree_core_runtime_error)?;
@@ -1874,6 +1876,30 @@ macro_rules! tree_core_methods {
 
             fn rotation_base_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<i64>> {
                 py.detach(|| self.core().rotation_base_of(node_id))
+                    .map_err(node_access_error)
+            }
+
+            fn rotation_base_below(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                extra_key: Option<String>,
+                key: &Bound<'_, PyAny>,
+                cache_salt: Option<String>,
+            ) -> PyResult<Option<i64>> {
+                let key = K::key_from(Cow::Owned(py_array_to_vec_i64(py, key)?)).into_owned();
+                py.detach(|| {
+                    self.core().rotation_base_below(
+                        node_id,
+                        KeyNamespaceRef::new(extra_key.as_deref(), cache_salt.as_deref()),
+                        &key,
+                    )
+                })
+                .map_err(node_access_error)
+            }
+
+            fn rotation_phase_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<i64>> {
+                py.detach(|| self.core().rotation_phase_of(node_id))
                     .map_err(node_access_error)
             }
 
@@ -3156,7 +3182,7 @@ macro_rules! tree_core_binding {
             }
 
             /// Insert a host-side (backuped) tree path descending from the given node.
-            #[pyo3(signature = (node_id, extra_key, key, host_value, hash_value, cache_salt = None))]
+            #[pyo3(signature = (node_id, extra_key, key, host_value, hash_value, cache_salt = None, rotation_base = None))]
             fn insert_host(
                 &self,
                 py: Python<'_>,
@@ -3166,10 +3192,11 @@ macro_rules! tree_core_binding {
                 host_value: PyTensor,
                 hash_value: Vec<String>,
                 cache_salt: Option<String>,
+                rotation_base: Option<i64>,
             ) -> PyResult<InsertResultBinding> {
                 catch_native_panic(|| {
                     self.inner.insert_host(
-                        py, node_id, extra_key, key, host_value, hash_value, cache_salt,
+                        py, node_id, extra_key, key, host_value, hash_value, cache_salt, rotation_base,
                     )
                 })
             }
@@ -3314,6 +3341,24 @@ macro_rules! tree_core_binding {
 
             fn rotation_base_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<i64>> {
                 catch_native_panic(|| self.inner.rotation_base_of(py, node_id))
+            }
+
+            #[pyo3(signature = (node_id, extra_key, key, cache_salt = None))]
+            fn rotation_base_below(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+                extra_key: Option<String>,
+                key: &Bound<'_, PyAny>,
+                cache_salt: Option<String>,
+            ) -> PyResult<Option<i64>> {
+                catch_native_panic(|| {
+                    self.inner.rotation_base_below(py, node_id, extra_key, key, cache_salt)
+                })
+            }
+
+            fn rotation_phase_of(&self, py: Python<'_>, node_id: NodeId) -> PyResult<Option<i64>> {
+                catch_native_panic(|| self.inner.rotation_phase_of(py, node_id))
             }
 
             fn dfs_weight_order(&self, py: Python<'_>, node_ids: Vec<NodeId>) -> PyResult<Vec<usize>> {

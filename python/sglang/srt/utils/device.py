@@ -47,6 +47,7 @@ __all__ = [
     "is_xpu",
     "register_xpu_device_properties_for_dynamo",
     "is_npu",
+    "is_mlu",
     "is_host_cpu_x86",
     "is_host_cpu_arm64",
     "is_cpu",
@@ -296,6 +297,15 @@ def is_blackwell_supported() -> bool:
 
 
 is_blackwell = is_blackwell_supported
+
+
+@lru_cache(maxsize=1)
+def is_integrated_gpu() -> bool:
+    """True when the GPU's memory is host memory (GB10 / DGX Spark). A
+    Grace-coupled discrete GPU (GH200, GB200) reports False."""
+    if not is_cuda():
+        return False
+    return bool(torch.cuda.get_device_properties(0).is_integrated)
 
 
 @lru_cache(maxsize=1)
@@ -610,6 +620,14 @@ def async_h2d(args: List, *, dtype: torch.dtype, device: torch.device) -> torch.
     on the current stream instead of synchronizing like a pageable copy."""
     pin = is_pin_memory_available(device)
     return torch.tensor(args, dtype=dtype, pin_memory=pin).to(device, non_blocking=pin)
+
+
+def rows_where(mask: torch.Tensor, count: int) -> torch.Tensor:
+    """The indices of the 1-D ``mask``'s True entries, ascending. The caller knows
+    their ``count`` on the host, so unlike ``nonzero`` this never syncs."""
+    if count == mask.numel():
+        return torch.arange(count, device=mask.device)
+    return torch.argsort(mask.logical_not().to(torch.uint8), stable=True)[:count]
 
 
 def async_h2d_stack(

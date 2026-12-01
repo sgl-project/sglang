@@ -81,7 +81,7 @@ Guidelines:
 
 ### KV cache sharding with File storage
 
-Use File storage with KV cache sharding on NVIDIA CUDA PD prefill workers with a single KV host pool. Configure plain TP for MLA or prefill attention CP for GQA. Leave `SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND` unset or set it to `python`. Replace `SHARED_HICACHE_PATH` with a directory accessible to every shard rank.
+Use File storage with KV cache sharding on NVIDIA CUDA PD prefill workers with a single KV host pool. Configure plain TP for MLA or prefill attention CP for GQA. Both the default Rust radix tree and the Python radix tree support this setup. Replace `SHARED_HICACHE_PATH` with a directory accessible to every shard rank.
 
 ```bash Command
 --enable-kv-cache-sharding \
