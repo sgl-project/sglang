@@ -777,6 +777,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.served_model_name = get_serving().served_model_name
         self.model_config = model_config_class.from_server_args(server_args)
         self.is_generation = self.model_config.is_generation
+        # Keep context_len alias for external integrations (e.g. ai-dynamo <= 1.8.0.dev20261130
+        # before ai-dynamo/dynamo#19712) that read tokenizer_manager.context_len directly.
+        self.context_len = self.model_config.context_len
         self.max_req_len = None
         self.max_req_input_len = None
         self.enable_priority_scheduling = get_schedule().enable_priority_scheduling
