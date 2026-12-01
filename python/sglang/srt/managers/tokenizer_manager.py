@@ -904,6 +904,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
         # Request states
         self.rid_to_state: Dict[str, ReqState] = {}
+        # Enqueue and abort-mark ownership stay empty until the opt-in is used.
+        self._cancel_retirement_enqueues: Dict[str, ReqState] = {}
+        self._cancel_retirement_abort_marks: Dict[str, ReqState] = {}
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
         self.event_loop = None
         self.asyncio_tasks = set()
@@ -2202,6 +2205,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         prepared_embeds = []
         pending_handles = []
         dispatched = False
+        enqueue_tracked = False
         dispatch_ready = self.encoder_dispatch_ready.get(tokenized_obj.rid)
 
         def mark_dispatched():
@@ -2231,6 +2235,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             time_stats = tokenized_obj.time_stats
             tokenized_obj.wrap_pickle_fields()
             send_future = self._dispatch_to_scheduler(tokenized_obj)
+            if (
+                self.enable_cancel_retirement_receipts
+                and isinstance(tokenized_obj, TokenizedGenerateReqInput)
+                and state is not None
+            ):
+                # No await occurs between the dispatch fence and this marker.
+                # A pending send is not proven non-admission: if it completes,
+                # only the scheduler can confirm retirement of that generation.
+                self._cancel_retirement_enqueues[tokenized_obj.rid] = state
+                enqueue_tracked = True
             try:
                 tokenized_obj.time_stats = time_stats
                 tokenized_obj.time_stats.set_api_server_dispatch_finish_time()
@@ -2243,6 +2257,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     ),
                 )
         finally:
+            if enqueue_tracked:
+                enqueues = self._cancel_retirement_enqueues
+                if enqueues.get(tokenized_obj.rid) is state:
+                    enqueues.pop(tokenized_obj.rid, None)
             if not dispatched:
                 for pointer in pending_handles:
                     pointer.close_and_unlink()
@@ -3021,10 +3039,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         reason=reason,
                     )
                 )
-            elif not state.dispatched:
-                # Proven non-admission: the existing dispatch fence prevents this
-                # captured state from reaching the scheduler, including pause
-                # gates and preprocessing. No scheduler IPC is necessary.
+            elif (
+                not state.dispatched
+                and self._cancel_retirement_enqueues.get(rid) is not state
+            ):
+                # Proven non-admission: no generation enqueue is in flight, so
+                # the dispatch fence prevents this captured state from reaching
+                # the scheduler. An in-flight send instead falls through to the
+                # scheduler-confirmation path below.
                 self._mark_abort_sent_and_observe(state)
                 registry.resolve(
                     CancellationRetirementOutput(
@@ -3039,8 +3061,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 marked_abort = False
 
                 def _resolve_dispatch_unknown() -> None:
-                    if marked_abort and self.rid_to_state.get(rid) is state:
-                        state.abort_sent = False
+                    if marked_abort:
+                        self._cancel_retirement_abort_marks.pop(cancellation_id, None)
+                        if self.rid_to_state.get(rid) is state:
+                            state.abort_sent = False
                     registry.resolve(
                         CancellationRetirementOutput(
                             rid=rid,
@@ -3063,6 +3087,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     _resolve_dispatch_unknown()
                 else:
                     marked_abort = self._mark_abort_sent_and_observe(state)
+                    if marked_abort:
+                        self._cancel_retirement_abort_marks[cancellation_id] = state
+
+                        def _release_abort_mark(_):
+                            self._cancel_retirement_abort_marks.pop(
+                                cancellation_id, None
+                            )
+
+                        # Bound marker ownership to the same five-minute receipt,
+                        # including local expiry if a scheduler reply is lost.
+                        receipt.result.add_done_callback(_release_abort_mark)
                     if isinstance(enqueue_future, asyncio.Future):
 
                         def _observe_enqueue(fut: asyncio.Future) -> None:
@@ -3083,6 +3118,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         return response(output.status, output.reason)
 
     def _handle_cancel_retirement_output(self, recv_obj: CancellationRetirementOutput):
+        marks = getattr(self, "_cancel_retirement_abort_marks", None)
+        marked_state = (
+            marks.pop(recv_obj.cancellation_id, None) if marks is not None else None
+        )
+        if recv_obj.status == "unsupported" and marked_state is not None:
+            state = self.rid_to_state.get(recv_obj.rid)
+            if (
+                state is marked_state
+                and state.request_instance_id == recv_obj.request_instance_id
+            ):
+                # The scheduler rejected the operation before aborting. Restore
+                # ordinary cancellation only for the instance marked by this wait.
+                state.abort_sent = False
         registry = getattr(self, "_cancel_retirement_registry", None)
         if registry is not None:
             registry.resolve(recv_obj)
