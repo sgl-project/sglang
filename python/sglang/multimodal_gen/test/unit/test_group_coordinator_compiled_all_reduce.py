@@ -32,6 +32,7 @@ def _group(name: str, *, accepts: bool) -> _Group:
         world_size=2,
         unique_name=name,
         srt_custom_allreduce=custom_ar,
+        pcie_ipc_comm=None,
         device_group=None,
     )
     group_coordinator._groups[name] = weakref.ref(group)

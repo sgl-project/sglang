@@ -96,6 +96,7 @@ def init_world_group(
         local_rank=local_rank,
         torch_distributed_backend=backend,
         use_device_communicator=True,
+        use_pcie_ipc_comm=True,
         group_name="world",
     )
 
@@ -232,6 +233,7 @@ def init_parallel_group_coordinator(
             group_ranks=group_ranks,
             local_rank=local_rank,
             torch_distributed_backend=backend,
+            use_pcie_ipc_comm=True,
             group_name="sp_group",
             **kwargs,
         )
@@ -249,6 +251,7 @@ def init_parallel_group_coordinator(
             torch_distributed_backend=backend,
             use_device_communicator=parallel_mode != "tensor",
             use_srt_custom_allreduce=parallel_mode == "tensor",
+            use_pcie_ipc_comm=parallel_mode in ("tensor", "replica"),
             group_name=group_name,
         )
 
