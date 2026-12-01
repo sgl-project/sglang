@@ -8,6 +8,9 @@ from sglang.kernels.ops.speculative.cache_locs import assign_extend_cache_locs_f
 from sglang.kernels.ops.speculative.reconstruct_tree import (
     reconstruct_indices_from_tree_mask_func,
 )
+from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
+    STOCK_SPECULATIVE_RUNTIME_HOOKS,
+)
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -22,7 +25,6 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, EagleDraftWorkerBase
 from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
 from sglang.srt.speculative.eagle_worker_common import (
-    STOCK_SPECULATIVE_RUNTIME_HOOKS,
     accept_draft_tree,
     bind_eagle_runtime_hooks,
 )
@@ -471,19 +473,21 @@ class NGRAMWorker(BaseSpecWorker):
                     retrieve_next_sibling_cpu,
                     torch.from_numpy(req_drafts).to(torch.int64).view(bs, -1),
                 )
-            verify.build_row_inputs(
-                host_tree,
-                logits_output=logits_output,
+            accept = verify.run(
+                logits_output,
+                tree=verify_input,
+                host_tree=host_tree,
                 # Host corpus lookup, so NGRAM stays synchronous: nothing pending.
                 barrier=None,
+                accept_core=lambda logits, sampling_info: accept_draft_tree(
+                    verify,
+                    logits,
+                    sampling_info,
+                    verify_input=verify_input,
+                    logits_output=logits_output,
+                    speculative_runtime_hooks=self._speculative_runtime_hooks,
+                ),
             )
-            accept = accept_draft_tree(
-                verify,
-                verify_input=verify_input,
-                logits_output=logits_output,
-                speculative_runtime_hooks=self._speculative_runtime_hooks,
-            )
-            verify.commit(accept, logits_output=logits_output)
             predict, accept_lens, accept_index = (
                 accept.tokens,
                 accept.accept_lens,
