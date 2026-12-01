@@ -704,8 +704,8 @@ class TestAllocationIntegration(CustomTestCase):
             token_to_kv_pool_allocator=SimpleNamespace(page_size=1)
         )
         scheduler.disagg_prefill_bootstrap_queue = bootstrap_queue
-        scheduler.send_kv_chunk = Mock(
-            side_effect=lambda r, last_chunk: r.disagg_kv_sender.send(
+        scheduler.send_kv = Mock(
+            side_effect=lambda r: r.disagg_kv_sender.send(
                 np.arange(len(r.origin_input_ids), dtype=np.int32)
             )
         )
@@ -734,7 +734,7 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
         self.assertFalse(req.pending_bootstrap)
         req.time_stats.set_bootstrap_done_time.assert_called_once_with()
-        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        scheduler.send_kv.assert_called_once_with(req)
         self.assertEqual(len(puts), 1)
 
     def test_transfer_info_before_arming_queues_from_the_scheduler(self):
@@ -756,7 +756,7 @@ class TestAllocationIntegration(CustomTestCase):
 
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
         self.assertFalse(req.pending_bootstrap)
-        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        scheduler.send_kv.assert_called_once_with(req)
 
     def armed_after_fire(self):
         """Arm a parked request, then let decode's transfer info start its
@@ -782,7 +782,7 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [req])
         self.assertFalse(req.pending_bootstrap)
         scheduler.request_retirer.release.assert_called_once()
-        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        scheduler.send_kv.assert_called_once_with(req)
         self.assertEqual(len(puts), 1)
 
     def test_armed_request_whose_first_poll_after_the_fire_is_transferring(self):
@@ -791,7 +791,7 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
         self.assertFalse(req.pending_bootstrap)
         self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
-        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        scheduler.send_kv.assert_called_once_with(req)
         self.assertEqual(len(puts), 1)
 
     def fail_after_arming(self, fail, deliver_info=True):

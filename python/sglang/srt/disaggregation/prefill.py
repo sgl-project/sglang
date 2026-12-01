@@ -1776,7 +1776,7 @@ class SchedulerDisaggregationPrefillMixin:
             )
 
     def arm_last_kv_chunk(self: Scheduler, req: Req) -> None:
-        """Send a parked request's last chunk before decode's transfer info
+        """Start a parked request's last send before decode's transfer info
         arrives: the KV manager holds it and queues it when that info completes,
         and the transfer poll only finishes the bootstrap. Decode keeps no radix
         cache under prefill_complete, so it holds no prefix. Finalize's second
@@ -1784,7 +1784,7 @@ class SchedulerDisaggregationPrefillMixin:
         result's checkpoint already published this KV."""
         req.disagg_kv_sender.hold_sends()
         self.disagg_prefill_bootstrap_queue.init_sender(req, decode_prefix_len=0)
-        self.send_kv_chunk(req, last_chunk=True)
+        self.send_kv(req)
         req.last_kv_chunk_armed = True
 
     def check_bootstrap(self: Scheduler, req: Req) -> bool:

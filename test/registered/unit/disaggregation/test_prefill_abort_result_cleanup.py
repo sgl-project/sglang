@@ -237,7 +237,7 @@ class TestPrefillCompleteResult(CustomTestCase):
         req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
         sends_when_ready = []
         req.disagg_kv_sender.mark_prefill_complete.side_effect = lambda: (
-            sends_when_ready.append(scheduler.send_kv_chunk.call_count)
+            sends_when_ready.append(scheduler.send_kv.call_count)
         )
         move([req], scheduler.prefill_launched_reqs)
         with patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"):
@@ -250,7 +250,7 @@ class TestPrefillCompleteResult(CustomTestCase):
         scheduler.disagg_prefill_bootstrap_queue.init_sender.assert_called_once_with(
             req, decode_prefix_len=0
         )
-        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        scheduler.send_kv.assert_called_once_with(req)
         self.assertTrue(req.last_kv_chunk_armed)
         # Decode has not answered: the transfer poll finishes the bootstrap.
         self.assertTrue(req.pending_bootstrap)
