@@ -11,6 +11,8 @@ from functools import cache
 
 import torch
 
+from sglang.srt.runtime_context import get_platform
+
 
 def linear_bf16_quack(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     from quack.gemm_interface import gemm_out
@@ -104,6 +106,8 @@ class Sm120Bf16Linear:
             or weight.data_ptr() % 16
             or not _is_sm120(x.device.index)
         ):
+            return None
+        if backend is linear_bf16_cublaslt and not get_platform().has_flashinfer:
             return None
         key = (backend, x.device.index, x.numel() // x.shape[-1], *weight.shape)
         cold = key not in self._warmed

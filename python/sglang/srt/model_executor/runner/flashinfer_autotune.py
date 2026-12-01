@@ -84,7 +84,7 @@ def should_run_flashinfer_autotune(
 ) -> bool:
     """Check if flashinfer autotune should be run."""
     mr = model_runner
-    if mr.device != "cuda":
+    if mr.device != "cuda" or not get_platform().has_flashinfer:
         return False
     if get_parallel().enable_kv_cache_sharding:
         # The generic dummy uses decode-shaped metadata and physical page zero.
@@ -188,7 +188,8 @@ def flashinfer_tactics_cache_for_persistence(
     None without persistence or FlashInfer-tuned kernels."""
     mr = model_runner
     if (
-        not get_foundry_adapter().enabled
+        not get_platform().has_flashinfer
+        or not get_foundry_adapter().enabled
         or mr.device != "cuda"
         or not _kernels_take_flashinfer_tactics(
             mr, for_speculative_draft=mr.is_draft_worker
@@ -719,6 +720,9 @@ def maybe_flashinfer_autotune_extend(
     the larger of the prefill ceiling and ``decode_num_tokens``, so it also
     covers the widest verify-row bucket.
     """
+    if not get_platform().has_flashinfer:
+        return
+
     mr = runner.model_runner
     # Prefer the per-rank scheduler buffer while preserving the legacy ceiling
     # when chunked prefill is disabled.

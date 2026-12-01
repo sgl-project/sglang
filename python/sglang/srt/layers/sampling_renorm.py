@@ -25,11 +25,14 @@ from typing import Optional, Union
 import torch
 
 from sglang.kernels.ops.sampling import renorm as _platform
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 
-try:
-    import flashinfer.sampling as _flashinfer_sampling
-except ImportError:  # pragma: no cover - non-CUDA builds
+if get_platform().has_flashinfer:
+    try:
+        import flashinfer.sampling as _flashinfer_sampling
+    except ImportError:  # pragma: no cover - non-CUDA builds
+        _flashinfer_sampling = None
+else:
     _flashinfer_sampling = None
 
 

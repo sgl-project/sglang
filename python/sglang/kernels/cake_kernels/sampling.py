@@ -6,6 +6,8 @@ from functools import lru_cache
 from importlib.util import find_spec
 from typing import TYPE_CHECKING
 
+from sglang.srt.runtime_context import get_platform
+
 if TYPE_CHECKING:
     import torch
 
@@ -26,7 +28,8 @@ def supports_softmax(logits: torch.Tensor) -> bool:
     import torch
 
     return (
-        logits.is_cuda
+        get_platform().has_flashinfer
+        and logits.is_cuda
         and torch.version.cuda is not None
         and logits.dtype == torch.float32
         and logits.ndim == 2

@@ -1136,7 +1136,7 @@ def is_mnnvl_fabric_device() -> bool:
 def is_fi_a2a_supported(
     *, dcp_size: int, tp_size: int, pp_size: int, nnodes: int
 ) -> bool:
-    if not get_platform().is_sm100:
+    if not (get_platform().has_flashinfer and get_platform().is_sm100):
         return False
     if is_mnnvl_fabric_device():
         return True

@@ -23,7 +23,12 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.layers.logprob_processor import (
     OutputLogprobProcessor,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel, get_server_args
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_parallel,
+    get_platform,
+    get_server_args,
+)
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.utils.common import get_bool_env_var
@@ -36,12 +41,13 @@ from sglang.srt.utils.device import (
     is_xpu,
 )
 
-if is_cuda():
+if is_cuda() or get_platform().has_flashinfer:
     from sglang.srt.layers.sampling_renorm import (
         top_k_renorm_prob,
         top_p_renorm_prob,
     )
 
+if get_platform().has_flashinfer:
     # Resolved on first call: CUDA builds without FlashInfer must still import
     # this module; they default to the pytorch sampling backend.
     min_p_sampling_from_probs = LazyImport(
@@ -51,7 +57,7 @@ if is_cuda():
         "flashinfer.sampling", "top_k_top_p_sampling_from_probs"
     )
 
-if is_musa() or is_xpu():
+elif is_musa() or is_xpu():
     from sgl_kernel import (
         min_p_sampling_from_probs,
         top_k_top_p_sampling_from_probs,

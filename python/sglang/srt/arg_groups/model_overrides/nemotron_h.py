@@ -101,6 +101,7 @@ def _nemotron_h_overrides(server_args: Any, hf_config: Any) -> dict:
         uses_expert_remap
         and cfg.moe_runner_backend == "auto"
         and get_platform().is_sm100
+        and get_platform().has_flashinfer
         and cfg.moe_a2a_backend == "none"
     ):
         # flashinfer_trtllm routes inside the kernel and cannot take the remap.
@@ -114,7 +115,11 @@ def _nemotron_h_overrides(server_args: Any, hf_config: Any) -> dict:
     ):
         if get_platform().is_hip and quantization == "modelopt_fp8":
             overrides["moe_runner_backend"] = "triton"
-        elif get_platform().is_sm100 and cfg.moe_a2a_backend == "none":
+        elif (
+            get_platform().is_sm100
+            and get_platform().has_flashinfer
+            and cfg.moe_a2a_backend == "none"
+        ):
             overrides["moe_runner_backend"] = "flashinfer_trtllm"
             logger.info(
                 f"Use flashinfer_trtllm as MoE runner backend on sm100 for {model_arch}"
@@ -141,12 +146,20 @@ def _nemotron_h_overrides(server_args: Any, hf_config: Any) -> dict:
             # before it was registered here, which is faster than
             # flashinfer_cutlass for it today.
             pass
-        elif get_platform().is_cuda and get_platform().device_capability >= (8, 9):
+        elif (
+            get_platform().is_cuda
+            and get_platform().has_flashinfer
+            and get_platform().device_capability >= (8, 9)
+        ):
             # FlashInfer builds its CUTLASS MoE only for SM89 and newer CUDA
             # GPUs; elsewhere (ROCm, SM80/SM86) keep the platform's auto runner.
             overrides["moe_runner_backend"] = "flashinfer_cutlass"
 
-    if get_platform().is_blackwell and is_attention_backend_not_set(cfg):
+    if (
+        get_platform().is_blackwell
+        and get_platform().has_flashinfer
+        and is_attention_backend_not_set(cfg)
+    ):
         if cfg.speculative_algorithm is not None:
             speculative_algorithm = cfg.speculative_algorithm.upper()
             if get_platform().is_sm100 and cfg.speculative_eagle_topk in (

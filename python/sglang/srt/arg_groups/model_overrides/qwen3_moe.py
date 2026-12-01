@@ -89,6 +89,7 @@ def _qwen3_moe_family_overrides(server_args: Any, hf_config: Any) -> dict:
             )
             and cfg.moe_a2a_backend == "none"
             and cfg.moe_runner_backend == "auto"
+            and get_platform().has_flashinfer
         ):
             overrides["moe_runner_backend"] = "flashinfer_trtllm"
             logger.info(

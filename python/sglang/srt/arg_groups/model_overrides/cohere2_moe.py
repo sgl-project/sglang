@@ -33,7 +33,7 @@ def _cohere2_moe_runner_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     if cfg.moe_runner_backend != "auto":
         return {}
-    if not get_platform().is_sm100:
+    if not (get_platform().is_sm100 and get_platform().has_flashinfer):
         return {}
     if model_config_of(server_args).quantization is not None:
         if not _is_nvfp4_pack_quantized(hf_config):

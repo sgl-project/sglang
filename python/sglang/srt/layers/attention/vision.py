@@ -55,11 +55,14 @@ if _is_npu:
 if _is_cuda:
     from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
 
+if get_platform().has_flashinfer:
     # Resolved on first call: CUDA builds without FlashInfer must still import
     # this module.
     cudnn_batch_prefill_with_kv_cache = LazyImport(
         "flashinfer.prefill", "cudnn_batch_prefill_with_kv_cache"
     )
+
+if _is_cuda:
 
     def flash_attn_func(*args, ver: int = 3, **kwargs):
         if ver == 4:
@@ -1382,6 +1385,8 @@ class VisionAttention(nn.Module):
             backend = "xpu_attn"
         else:
             backend = "sdpa"
+        if backend == "flashinfer_cudnn" and not get_platform().has_flashinfer:
+            raise ValueError("flashinfer_cudnn requires enabled FlashInfer support")
         if backend == "fa3" and get_platform().is_blackwell:
             raise ValueError("The 'fa3' backend is not supported on Blackwell GPUs")
 

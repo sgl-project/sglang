@@ -22,7 +22,7 @@ def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
     overrides: Dict[str, Any] = {}
     # Set attention backend for GPT-OSS
     if is_attention_backend_not_set(cfg):
-        if get_platform().is_sm100:
+        if get_platform().is_sm100 and get_platform().has_flashinfer:
             overrides["attention_backend"] = "trtllm_mha"
         elif get_platform().is_sm90:
             overrides["attention_backend"] = "fa3"
@@ -57,18 +57,30 @@ def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
         # use bf16 for mxfp4 triton kernels
         overrides["dtype"] = "bfloat16"
     if cfg.moe_runner_backend == "auto":
-        if get_platform().is_sm100 and is_mxfp4_quant_format:
+        if (
+            get_platform().is_sm100
+            and get_platform().has_flashinfer
+            and is_mxfp4_quant_format
+        ):
             overrides["moe_runner_backend"] = "flashinfer_mxfp4"
             logger.warning(
                 "Detected SM100 and MXFP4 quantization format for GPT-OSS model, enabling FlashInfer MXFP4 MOE kernel."
             )
-        elif get_platform().is_sm120 and is_mxfp4_quant_format:
+        elif (
+            get_platform().is_sm120
+            and get_platform().has_flashinfer
+            and is_mxfp4_quant_format
+        ):
             overrides["moe_runner_backend"] = "flashinfer_mxfp4"
             logger.warning(
                 "Detected SM120 and MXFP4 quantization format for GPT-OSS model, "
                 "enabling FlashInfer CUTLASS MXFP4 MOE kernel."
             )
-        elif get_platform().is_sm90 and is_mxfp4_quant_format:
+        elif (
+            get_platform().is_sm90
+            and get_platform().has_flashinfer
+            and is_mxfp4_quant_format
+        ):
             overrides["moe_runner_backend"] = "flashinfer_mxfp4"
             logger.warning(
                 "Detected SM90 and MXFP4 quantization format for GPT-OSS model, "

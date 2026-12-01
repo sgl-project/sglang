@@ -700,7 +700,7 @@ def post(
         if y is not None:
             return y
 
-    if envs.SGLANG_OPT_USE_FLASHINFER_MHC.get():
+    if get_platform().has_flashinfer and envs.SGLANG_OPT_USE_FLASHINFER_MHC.get():
         from flashinfer.mhc import mhc_post
 
         return mhc_post(x, residual, post_mix, comb)
