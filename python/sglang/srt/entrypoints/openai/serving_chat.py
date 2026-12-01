@@ -126,6 +126,7 @@ from sglang.srt.parser.python_chat_template import render_chat_segments
 from sglang.srt.parser.reasoning_parser import (
     IQuestQ1ReasoningDetector,
     ReasoningParser,
+    prompt_opens_gemma4_reasoning,
 )
 from sglang.srt.parser.response_template import (
     GRAMMAR_AFTER_REASONING,
@@ -1919,6 +1920,14 @@ class OpenAIServingChat(OpenAIServingBase):
             result.uses_response_template = True
         result.tool_call_constraint = tool_call_constraint
         result.require_reasoning = thinking_mode
+        if self.reasoning_parser == "gemma4":
+            # Some Gemma 4 templates end the rendered prompt inside an open
+            # thought channel (e.g. after a tool response); generation then
+            # starts inside reasoning. Otherwise the parser only enters
+            # reasoning when the reply opens the channel itself.
+            request._prompt_opens_reasoning = prompt_opens_gemma4_reasoning(
+                result.prompt
+            )
         if template_tool_parser is not None and result.uses_response_template:
             self._record_template_tool_call_grammar(
                 request, result, template_tool_parser
