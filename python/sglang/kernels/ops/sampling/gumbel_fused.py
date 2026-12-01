@@ -4,6 +4,14 @@ Replaces exponential_ / clamp / divide / argmax / gather (and the greedy-row arg
 where / gather) of the unseeded draft proposal path: the PyTorch argmax reduces
 a row with too little parallelism at vocabulary widths, and each of the other ops
 is its own kernel in graph replay.
+
+The variates come from philox keyed by the default CUDA generator's seed (all 64
+bits), with counter words (column, row, draw lo, draw hi). An eager draw reserves
+its draw number from the generator's offset, so ``torch.cuda.manual_seed`` and
+``torch.cuda.set_rng_state`` govern it exactly like ``exponential_``. A graph
+replay runs no host code, so captured draws take their number from a per-device
+counter that the finalize kernel advances; the top bit of the draw word keeps
+those numbers apart from reserved offsets. Every TP rank draws the same variates.
 """
 
 from typing import Dict, Optional, Tuple
@@ -14,36 +22,115 @@ import triton.language as tl
 
 _BLOCK = 8192
 _TINY = 1.1754943508222875e-38
+# One philox counter block per row and column; reserving 4 keeps the offset a
+# multiple of 4, as PyTorch's own philox ops do.
+_OFFSET_STEP = 4
 
-# Per-device philox key, advanced by the finalize kernel after every draw. It
-# starts from the generator's initial seed, so every TP rank draws the same
-# variates, and it lives outside any graph pool so replays keep advancing it.
-_SEED_STATE: Dict[int, torch.Tensor] = {}
+# [key, draw counter] (int64) read by captured draws, one per device. Reseeding
+# rewrites it in place (captured graphs hold its address) and restarts the counter.
+_GRAPH_STATE: Dict[int, torch.Tensor] = {}
+_GRAPH_SEED: Dict[int, int] = {}
 
 
-def _seed_state(device: torch.device) -> Optional[torch.Tensor]:
+def _as_int64(seed: int) -> int:
+    return seed - (1 << 64) if seed >= 1 << 63 else seed
+
+
+def _rekey(index: int, seed: int) -> None:
+    _GRAPH_STATE[index].copy_(torch.tensor([_as_int64(seed), 0], dtype=torch.int64))
+    _GRAPH_SEED[index] = seed
+
+
+def reset_rng_state() -> None:
+    """Re-key every device's captured-draw counter from its default generator and
+    restart it. ``set_random_seed`` calls this, so a reseed reaches graph replays."""
+    for index in _GRAPH_STATE:
+        _rekey(index, torch.cuda.default_generators[index].initial_seed())
+
+
+def _draw_rng(device: torch.device) -> Tuple[Optional[torch.Tensor], int, int]:
+    """``(graph_state, key, draw)`` for one draw.
+
+    Eager: ``graph_state`` is None and ``(key, draw)`` are the generator's seed and
+    a freshly reserved offset. Under capture: the kernels read and advance
+    ``graph_state`` instead.
+    """
     index = device.index if device.index is not None else torch.cuda.current_device()
-    state = _SEED_STATE.get(index)
-    if state is None:
-        if torch.cuda.is_current_stream_capturing():
-            return None
-        initial = torch.cuda.default_generators[index].initial_seed() & 0x7FFFFFFF
-        state = torch.full((1,), initial, dtype=torch.int32, device=device)
-        _SEED_STATE[index] = state
-    return state
+    if torch.cuda.is_current_stream_capturing():
+        state = _GRAPH_STATE.get(index)
+        if state is None:
+            # Captured before any eager draw: a per-replay key from the generator.
+            state = torch.randint(0, 2**62, (2,), dtype=torch.int64, device=device)
+        return state, 0, 0
+    generator = torch.cuda.default_generators[index]
+    seed = generator.initial_seed()
+    if index not in _GRAPH_STATE:
+        _GRAPH_STATE[index] = torch.empty(2, dtype=torch.int64, device=device)
+        _rekey(index, seed)
+    elif _GRAPH_SEED[index] != seed:
+        _rekey(index, seed)
+    offset = generator.get_offset()
+    generator.set_offset(offset + _OFFSET_STEP)
+    return None, _as_int64(seed), offset
 
 
 @triton.jit
+def race_scores(
+    p,
+    mask,
+    row,
+    cols,
+    top_ks,
+    rng_state,
+    rng_key,
+    rng_draw,
+    HAS_TOP_KS: tl.constexpr,
+    RNG_ON_DEVICE: tl.constexpr,
+    TINY: tl.constexpr,
+):
+    """Race scores ``p / E`` (``p`` itself on a greedy row); NaNs and masked
+    columns score -1 so they never win."""
+    greedy = False
+    if HAS_TOP_KS:
+        greedy = tl.load(top_ks + row) <= 1
+    if greedy:
+        scores = p
+    else:
+        if RNG_ON_DEVICE:
+            key = tl.load(rng_state)
+            draw = tl.load(rng_state + 1)
+            draw_hi = ((draw >> 32) & 0x7FFFFFFF) | 0x80000000
+        else:
+            key = rng_key.to(tl.int64)
+            draw = rng_draw.to(tl.int64)
+            draw_hi = (draw >> 32) & 0x7FFFFFFF
+        zero = cols * 0
+        r, _, _, _ = tl.random.philox(
+            key,
+            cols.to(tl.uint32),
+            (zero + row).to(tl.uint32),
+            (zero + (draw & 0xFFFFFFFF)).to(tl.uint32),
+            (zero + draw_hi).to(tl.uint32),
+        )
+        u = tl.random.uint_to_uniform_float(r)
+        scores = p / tl.maximum(-tl.log(tl.maximum(u, TINY)), TINY)
+    return tl.where(mask & (scores == scores), scores, -1.0)
+
+
+@triton.jit(do_not_specialize=["rng_key", "rng_draw"])
 def _race_partial_kernel(
     probs,
     probs_row_stride,
-    seed_ptr,
+    rng_state,
+    rng_key,
+    rng_draw,
     top_ks,
     partial_vals,
     partial_indices,
     vocab_size,
     num_splits: tl.constexpr,
     HAS_TOP_KS: tl.constexpr,
+    RNG_ON_DEVICE: tl.constexpr,
     BLOCK: tl.constexpr,
     TINY: tl.constexpr,
 ):
@@ -54,18 +141,19 @@ def _race_partial_kernel(
     p = tl.load(probs + row * probs_row_stride + offsets, mask=mask, other=0.0).to(
         tl.float32
     )
-    greedy = False
-    if HAS_TOP_KS:
-        greedy = tl.load(top_ks + row) <= 1
-    if greedy:
-        scores = p
-    else:
-        seed = tl.load(seed_ptr)
-        u = tl.rand(seed, (row * vocab_size + offsets).to(tl.int32))
-        q = tl.maximum(-tl.log(tl.maximum(u, TINY)), TINY)
-        scores = p / q
-    # Keep NaNs and the masked tail from winning.
-    scores = tl.where(mask & (scores == scores), scores, -1.0)
+    scores = race_scores(
+        p,
+        mask,
+        row,
+        offsets,
+        top_ks,
+        rng_state,
+        rng_key,
+        rng_draw,
+        HAS_TOP_KS,
+        RNG_ON_DEVICE,
+        TINY,
+    )
     best = tl.max(scores, axis=0)
     index = tl.argmax(scores, axis=0)
     out = row * num_splits + split
@@ -81,13 +169,13 @@ def _race_finalize_kernel(
     partial_indices,
     sample_p,
     sample_index,
-    seed_ptr,
+    rng_state,
     positions,
     draft_tokens,
     draft_tokens_stride,
     draft_token_column,
     num_splits: tl.constexpr,
-    ADVANCE_SEED: tl.constexpr,
+    ADVANCE_DRAW: tl.constexpr,
     ADVANCE_POSITIONS: tl.constexpr,
     WRITE_DRAFT_TOKEN: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -107,9 +195,9 @@ def _race_finalize_kernel(
         tl.store(draft_tokens + row * draft_tokens_stride + draft_token_column, index)
     if ADVANCE_POSITIONS:
         tl.store(positions + row, tl.load(positions + row) + 1)
-    if ADVANCE_SEED:
+    if ADVANCE_DRAW:
         if row == 0:
-            tl.store(seed_ptr, (tl.load(seed_ptr) + 1) & 0x7FFFFFFF)
+            tl.store(rng_state + 1, tl.load(rng_state + 1) + 1)
 
 
 def race_sample(
@@ -122,10 +210,9 @@ def race_sample(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Draw X ~ probs per row (rows with ``top_ks <= 1`` take the argmax instead).
 
-    Returns ``(probs[X], X)``, each ``[rows, 1]`` (fp32 / int64). The exponential
-    variates are keyed by a per-device counter that starts at the default CUDA
-    generator's initial seed and advances on device after each draw, so graph
-    replays draw fresh values and every TP rank draws the same ones.
+    Returns ``(probs[X], X)``, each ``[rows, 1]`` (fp32 / int64). The variates
+    follow the default CUDA generator (see the module docstring), so graph replays
+    draw fresh values and every TP rank draws the same ones.
 
     ``positions`` (if given) is advanced by one in place, and X is also stored
     into ``draft_tokens[:, draft_token_column]``, saving the separate launches.
@@ -142,10 +229,7 @@ def race_sample(
         assert draft_tokens.dtype == torch.int64 and draft_tokens.stride(1) == 1
         assert draft_tokens.shape[0] == rows
     num_splits = triton.cdiv(vocab_size, _BLOCK)
-    seed = _seed_state(probs.device)
-    advance_seed = seed is not None
-    if seed is None:
-        seed = torch.randint(0, 2**31 - 1, (1,), dtype=torch.int32, device=probs.device)
+    graph_state, key, draw = _draw_rng(probs.device)
     partial_vals = torch.empty(
         (rows, num_splits), dtype=torch.float32, device=probs.device
     )
@@ -155,13 +239,16 @@ def race_sample(
     _race_partial_kernel[(rows, num_splits)](
         probs,
         probs.stride(0),
-        seed,
-        top_ks if top_ks is not None else seed,
+        graph_state if graph_state is not None else sample_index,
+        key,
+        draw,
+        top_ks if top_ks is not None else sample_index,
         partial_vals,
         partial_indices,
         vocab_size,
         num_splits,
         HAS_TOP_KS=top_ks is not None,
+        RNG_ON_DEVICE=graph_state is not None,
         BLOCK=_BLOCK,
         TINY=_TINY,
         num_warps=8,
@@ -172,8 +259,7 @@ def race_sample(
         partial_indices,
         sample_p,
         sample_index,
-        seed,
-        advance_seed,
+        graph_state,
         positions,
         draft_tokens,
         draft_token_column,
@@ -187,8 +273,7 @@ def _finalize(
     partial_indices,
     sample_p,
     sample_index,
-    seed,
-    advance_seed,
+    graph_state,
     positions,
     draft_tokens,
     draft_token_column,
@@ -201,13 +286,13 @@ def _finalize(
         partial_indices,
         sample_p,
         sample_index,
-        seed,
+        graph_state if graph_state is not None else sample_index,
         positions if positions is not None else sample_index,
         draft_tokens if draft_tokens is not None else sample_index,
         draft_tokens.stride(0) if draft_tokens is not None else 0,
         draft_token_column,
         num_splits,
-        ADVANCE_SEED=advance_seed,
+        ADVANCE_DRAW=graph_state is not None,
         ADVANCE_POSITIONS=positions is not None,
         WRITE_DRAFT_TOKEN=draft_tokens is not None,
         BLOCK=triton.next_power_of_2(num_splits),
@@ -269,18 +354,18 @@ def softmax_race_sample(
     if out is None:
         probs = torch.empty_like(logits)
     elif (
-        out.shape == logits.shape and out.dtype == torch.float32 and out.stride(1) == 1
+        out.shape == logits.shape
+        and out.dtype == torch.float32
+        and out.stride(1) == 1
+        and out.device == logits.device
     ):
         probs = out
     else:
         return None
-    seed = _seed_state(logits.device)
-    advance_seed = seed is not None
-    if seed is None:
-        seed = torch.randint(
-            0, 2**31 - 1, (1,), dtype=torch.int32, device=logits.device
-        )
     device = logits.device
+    graph_state, key, draw = _draw_rng(device)
+    sample_p = torch.empty((rows, 1), dtype=torch.float32, device=device)
+    sample_index = torch.empty((rows, 1), dtype=torch.int64, device=device)
     partial_max = torch.empty((rows, num_splits), dtype=torch.float32, device=device)
     partial_sum = torch.empty((rows, num_splits), dtype=torch.float32, device=device)
     race_vals = torch.empty((rows, num_splits), dtype=torch.float32, device=device)
@@ -308,27 +393,27 @@ def softmax_race_sample(
         vocab_size,
         num_splits,
         1,
-        seed,
-        top_ks if top_ks is not None else seed,
+        graph_state if graph_state is not None else sample_index,
+        key,
+        draw,
+        top_ks if top_ks is not None else sample_index,
         race_vals,
         race_indices,
         BLOCK=block,
         SPLITS_BLOCK=triton.next_power_of_2(num_splits),
         RACE=True,
         HAS_TOP_KS=top_ks is not None,
+        RNG_ON_DEVICE=graph_state is not None,
         TINY=_TINY,
         num_warps=8,
     )
-    sample_p = torch.empty((rows, 1), dtype=torch.float32, device=device)
-    sample_index = torch.empty((rows, 1), dtype=torch.int64, device=device)
     _finalize(
         probs,
         race_vals,
         race_indices,
         sample_p,
         sample_index,
-        seed,
-        advance_seed,
+        graph_state,
         positions,
         draft_tokens,
         draft_token_column,

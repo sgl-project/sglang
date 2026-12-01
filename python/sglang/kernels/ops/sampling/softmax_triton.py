@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.sampling.gumbel_fused import race_scores
+
 # Split row reductions across CTAs and fuse temperature scaling. _MAX_BLOCK keeps
 # many-row batches from getting one huge block per row, which spills registers.
 _MIN_BLOCK = 2048
@@ -43,7 +45,7 @@ def _partial_max_sumexp_kernel(
     tl.store(partial_sum + out_offset, block_sum)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rng_key", "rng_draw"])
 def _normalize_kernel(
     logits,
     temperatures,
@@ -55,7 +57,9 @@ def _normalize_kernel(
     vocab_size,
     num_splits,
     rows_per_request,
-    seed_ptr,
+    rng_state,
+    rng_key,
+    rng_draw,
     top_ks,
     race_vals,
     race_indices,
@@ -63,6 +67,7 @@ def _normalize_kernel(
     SPLITS_BLOCK: tl.constexpr,
     RACE: tl.constexpr = False,
     HAS_TOP_KS: tl.constexpr = False,
+    RNG_ON_DEVICE: tl.constexpr = False,
     TINY: tl.constexpr = 1.1754943508222875e-38,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -83,15 +88,19 @@ def _normalize_kernel(
     tl.store(probs + row * probs_row_stride + offsets, p, mask=mask)
     if RACE:
         # Same scores as gumbel_fused._race_partial_kernel, on the in-register p.
-        greedy = False
-        if HAS_TOP_KS:
-            greedy = tl.load(top_ks + row) <= 1
-        if greedy:
-            scores = p
-        else:
-            u = tl.rand(tl.load(seed_ptr), (row * vocab_size + offsets).to(tl.int32))
-            scores = p / tl.maximum(-tl.log(tl.maximum(u, TINY)), TINY)
-        scores = tl.where(mask & (scores == scores), scores, -1.0)
+        scores = race_scores(
+            p,
+            mask,
+            row,
+            offsets,
+            top_ks,
+            rng_state,
+            rng_key,
+            rng_draw,
+            HAS_TOP_KS,
+            RNG_ON_DEVICE,
+            TINY,
+        )
         out = row * num_splits + split
         tl.store(race_vals + out, tl.max(scores, axis=0))
         tl.store(race_indices + out, split * BLOCK + tl.argmax(scores, axis=0))
@@ -160,6 +169,7 @@ def temperature_softmax(
         and out.shape == logits.shape
         and out.dtype == torch.float32
         and out.stride(1) == 1
+        and out.device == logits.device
     ):
         probs = out
     else:
@@ -194,6 +204,8 @@ def temperature_softmax(
         num_splits,
         rows_per_request,
         t,
+        0,
+        0,
         t,
         t,
         t,

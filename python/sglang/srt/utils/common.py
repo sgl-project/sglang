@@ -236,6 +236,10 @@ def set_random_seed(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+        # Only an imported race sampler can hold captured-draw state.
+        gumbel_fused = sys.modules.get("sglang.kernels.ops.sampling.gumbel_fused")
+        if gumbel_fused is not None:
+            gumbel_fused.reset_rng_state()
     if torch.xpu.is_available():
         torch.xpu.manual_seed_all(seed)
     if is_mlu():
