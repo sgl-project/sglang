@@ -82,6 +82,15 @@ def moe_align_block_size(
             "Padding expert IDs requires CUDA and the invalid-expert bucket"
         )
 
+    # A zero (or negative) block size divides by zero on the device: CUDA
+    # integer division by zero does not trap, so the kernel spins forever
+    # instead of failing. Reject it here, before any Triton or CUDA kernel
+    # is launched.
+    if block_size < 1:
+        raise ValueError(
+            f"moe_align_block_size: block_size must be at least 1, got {block_size}"
+        )
+
     if return_inactive_prefix_count:
         if not _is_cuda or ignore_invalid_expert or num_experts > 8191:
             raise ValueError(

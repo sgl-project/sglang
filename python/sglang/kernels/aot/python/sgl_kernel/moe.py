@@ -14,6 +14,14 @@ def moe_align_block_size(
     pad_sorted_token_ids=False,
     ignore_invalid_expert=False,
 ):
+    # A zero (or negative) block size divides by zero on the device: CUDA
+    # integer division by zero does not trap, so the kernel spins forever
+    # instead of failing. Reject it here, before the launch (and before any
+    # reliance on the prebuilt wheel carrying the matching C++ check).
+    if block_size < 1:
+        raise ValueError(
+            f"moe_align_block_size: block_size must be at least 1, got {block_size}"
+        )
     torch.ops.sgl_kernel.moe_align_block_size.default(
         topk_ids,
         num_experts,

@@ -581,5 +581,38 @@ def test_moe_align_checked_ids_preserve_bounds_on_replay(
         assert bool((backing[-4:] == poison).all())
 
 
+@pytest.mark.parametrize("block_size", [0, -1])
+def test_moe_align_block_size_rejects_non_positive_block_size(block_size):
+    """block_size <= 0 used to hang the GPU: CUDA integer division by zero
+    does not trap, so the kernel spun forever (issue #54376). It must fail
+    fast on the host instead. CPU tensors suffice: the guard runs before
+    any JIT module is loaded or kernel launched."""
+    ids = torch.zeros((4, 2), dtype=torch.int32)
+    with pytest.raises(ValueError, match="block_size must be at least 1"):
+        moe_align_block_size(
+            ids,
+            5,
+            block_size,
+            torch.empty((0,), dtype=torch.int32),
+            torch.empty((0,), dtype=torch.int32),
+            torch.empty((1,), dtype=torch.int32),
+            torch.empty((7,), dtype=torch.int32),
+        )
+
+
+@pytest.mark.parametrize("block_size", [0, -1])
+def test_moe_align_block_size_runtime_wrapper_rejects_non_positive_block_size(
+    block_size,
+):
+    """Same guard at the engine's runtime entry point (issue #54376)."""
+    from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
+        moe_align_block_size as align,
+    )
+
+    ids = torch.zeros((4, 2), dtype=torch.int32)
+    with pytest.raises(ValueError, match="block_size must be at least 1"):
+        align(ids, block_size, 4)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
