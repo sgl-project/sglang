@@ -50,6 +50,11 @@ on:
         type: string
         default: ''
         description: "Single test method to run inside test_case, formatted as Class.method. Empty runs every test in the file."
+      case_filter:
+        required: false
+        type: string
+        default: ''
+        description: "Comma-separated test_config_name values to run; an entry whose name is not listed is skipped. Empty or 'all' runs every case."
       image:
         required: false
         type: string
@@ -98,6 +103,9 @@ concurrency:
 jobs:
   e2e:
     name: ${{ inputs.test_config_name }}
+    # A caller's job-level `if` cannot read the matrix context, so matrix
+    # callers pass case_filter here and the skip happens on this job instead.
+    if: ${{ !cancelled() && (inputs.case_filter == '' || inputs.case_filter == 'all' || contains(format(',{0},', inputs.case_filter), format(',{0},', inputs.test_config_name))) }}
     runs-on: ${{ inputs.runner }}
     container:
       image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/sglang:main-x86

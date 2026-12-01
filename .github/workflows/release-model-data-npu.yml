@@ -85,13 +85,13 @@ jobs:
   collect-multi-node:
     name: ${{ matrix.name }}
     needs: [metadata]
-    # case_filter lets a manual run pick a subset (e.g. only the Qwen3.5 case).
+    # case_filter is forwarded to the reusable workflow and evaluated there:
+    # a job-level `if` cannot read the matrix context, so the caller cannot
+    # filter entries itself. Empty or "all" runs every case.
     #
     # TEMPORARY: PR-triggered runs only execute the newly added Qwen3.5 case,
     # so validating this PR does not re-collect the other four cases. Revert
-    # the `github.event_name == 'pull_request'` clause once the case is
-    # verified, restoring the case_filter-only condition.
-    if: ${{ !cancelled() && ((github.event_name == 'pull_request' && matrix.name == 'test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake') || (github.event_name == 'workflow_dispatch' && (inputs.case_filter == '' || inputs.case_filter == 'all' || contains(format(',{0},', inputs.case_filter), format(',{0},', matrix.name))))) }}
+    # the github.event_name == 'pull_request' branch below once verified.
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -122,6 +122,10 @@ jobs:
       test_type: ${{ matrix.test_type }}
       test_config_name: ${{ matrix.name }}
       test_case: ${{ matrix.test_case }}
+      # Matrix entries are filtered inside the reusable workflow. On PRs the
+      # TEMPORARY branch restricts collection to the Qwen3.5 case; a manual run
+      # uses the case_filter input ("all" or empty keeps every case).
+      case_filter: ${{ (github.event_name == 'pull_request' && 'test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake') || (github.event_name == 'workflow_dispatch' && inputs.case_filter) || 'all' }}
       # Only the DSV4-Flash accuracy case opts in; perf-only cases keep the
       # empty value and get no dataset env in the pods.
       accuracy_dataset: ${{ matrix.accuracy_dataset || '' }}
