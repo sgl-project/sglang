@@ -109,8 +109,13 @@ pub trait MmProcessor: Send + Sync {
         Ok(())
     }
 
-    /// Validate media with any token ids already supplied by the caller. Text
-    /// prompts have no ids during prefetch; the worker sees them after tokenization.
+    /// Validate media and any caller-supplied token IDs before prefetch. This
+    /// runs on the async admission path, so it must not block. An `Err` rejects
+    /// the request as invalid input (HTTP 400). Overrides must call
+    /// [`Self::check_media`] to preserve the processor's prefetch checks.
+    ///
+    /// Text prompts have no token IDs at admission. The built-in processor
+    /// calls this hook again after tokenization, with the IDs available.
     fn check_media_with_prompt(
         &self,
         mm: &MmData,
