@@ -2,87 +2,143 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import msgspec
 import torch
 
+from sglang.srt.layers.logprob_processor import compute_spec_logprobs
 
-class VerifyAccept(msgspec.Struct, frozen=True):
-    """A tree verify (EAGLE, NGRAM) gives ``tokens`` as its flat per-position
-    predictions and ``accept_index`` [bs, width] into them, -1 past the
-    accepted path. A chain verify (DFlash, DSpark) gives ``tokens`` as its
-    [bs, width] blocks and no ``accept_index``: each row accepts a prefix."""
+if TYPE_CHECKING:
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
 
-    tokens: torch.Tensor
-    # [bs], including the bonus token.
-    accept_lens: torch.Tensor
-    accept_index: Optional[torch.Tensor] = None
+
+class VerifyAccept(msgspec.Struct):
+    """A verify's accept as `VerifyStep.commit` reads it, in one of two shapes:
+    `TreeAccept` and `ChainAccept`."""
+
+    @property
+    def accept_lens(self) -> torch.Tensor:
+        """[bs], including the bonus token."""
+        raise NotImplementedError
 
     def accept_tokens(self) -> torch.Tensor:
         """[bs, width]; row i's first ``accept_lens[i]`` are its accepted tokens."""
-        if self.accept_index is None:
-            return self.tokens
-        return self.tokens[self.accept_index]
+        raise NotImplementedError
 
     def accept_mask(self) -> torch.Tensor:
         """[bs, width] bool, set at the accepted positions of ``accept_tokens``."""
-        if self.accept_index is not None:
-            return self.accept_index >= 0
-        positions = torch.arange(self.tokens.shape[1], device=self.tokens.device)
-        return positions < self.accept_lens[:, None]
+        raise NotImplementedError
+
+    def accept_rows(self) -> torch.Tensor:
+        """[bs, width]: the verify row (of its flat logits) each position of
+        ``accept_tokens`` came from."""
+        raise NotImplementedError
 
     def restrict_to_first_row(self, indices: torch.Tensor) -> None:
-        """Cut the tree accept of each request in ``indices`` to its first token,
-        in place: the first row's own distribution, so sampling stays exact. The
-        verify ran the full width and the cut follows the accept, unlike the
-        cutoff (``ChainAccept.cap_trim_lens``), which verifies fewer rows."""
+        """Cut the accept of each request in ``indices`` to its first token: the
+        first row's own distribution, so sampling stays exact. The verify ran the
+        full width and the cut follows the accept, unlike the cutoff
+        (``ChainAccept.cap_trim_lens``), which verifies fewer rows."""
+        raise NotImplementedError
+
+    def compute_logprobs(
+        self, batch: ScheduleBatch, logits_output: LogitsProcessorOutput
+    ) -> None:
+        """The accepted tokens' logprobs, into ``logits_output``."""
+        raise NotImplementedError
+
+
+class TreeAccept(VerifyAccept, frozen=True):
+    """A tree verify's (EAGLE, NGRAM) accept: ``tokens`` are its flat
+    per-position predictions and ``accept_index`` [bs, width] indexes them, -1
+    past the accepted path."""
+
+    tokens: torch.Tensor
+    accept_lens: torch.Tensor
+    accept_index: torch.Tensor
+
+    def accept_tokens(self) -> torch.Tensor:
+        return self.tokens[self.accept_index]
+
+    def accept_mask(self) -> torch.Tensor:
+        return self.accept_index >= 0
+
+    def accept_rows(self) -> torch.Tensor:
+        return self.accept_index
+
+    def restrict_to_first_row(self, indices: torch.Tensor) -> None:
+        """In place."""
         self.accept_lens.index_fill_(0, indices, 1)
         self.accept_index[:, 1:].index_fill_(0, indices, -1)
 
-    def as_commit(self) -> VerifyAccept:
-        return self
+    def compute_logprobs(
+        self, batch: ScheduleBatch, logits_output: LogitsProcessorOutput
+    ) -> None:
+        compute_spec_logprobs(
+            batch, logits_output, self.tokens, accept_index=self.accept_index
+        )
 
 
-class ChainAccept(msgspec.Struct):
-    """A chain verify's (DFlash, DSpark) accept, per request: the first
+class ChainAccept(VerifyAccept):
+    """A chain verify's (DFlash, DSpark, DFly) accept, per request: the first
     ``correct_len`` drafts match the target, ``bonus`` follows them, and the
     first ``commit_lens`` tokens of ``out_tokens`` [bs, width] commit:
     ``correct_len + 1``, or one for a request that ``restrict_to_first_row``
-    cuts."""
+    cuts. Out token (b, j) comes from verify row ``b * width + j``."""
 
     correct_len: torch.Tensor
     bonus: torch.Tensor
     commit_lens: torch.Tensor
     out_tokens: torch.Tensor
-    # prefix_lens + commit_lens.
+    # prefix_lens + commit_lens: every producer writes it so, and
+    # restrict_to_first_row reads the prefix back from it.
     new_seq_lens: torch.Tensor
     # The accepted drafts a planned verify length cut; None without a cutoff.
     cap_trim_lens: Optional[torch.Tensor] = None
-    # DSpark's verify epilogue wrote the accept and ran its commits (the verify
-    # graph's fold, or the sampling-accept region, eager at warmup and at
-    # uncaptured sizes); its tensors are views of the epilogue's buffers.
-    in_graph: bool = False
+
+    @property
+    def accept_lens(self) -> torch.Tensor:
+        return self.commit_lens
+
+    def accept_tokens(self) -> torch.Tensor:
+        return self.out_tokens
+
+    def accept_mask(self) -> torch.Tensor:
+        positions = torch.arange(
+            self.out_tokens.shape[1], device=self.out_tokens.device
+        )
+        return positions < self.commit_lens[:, None]
+
+    def accept_rows(self) -> torch.Tensor:
+        return torch.arange(
+            self.out_tokens.numel(), dtype=torch.int32, device=self.out_tokens.device
+        ).view_as(self.out_tokens)
 
     def restrict_to_first_row(self, indices: torch.Tensor) -> None:
-        """Cut the accept of each request in ``indices`` to its first token,
-        ``out_tokens[:, 0]`` (see ``VerifyAccept.restrict_to_first_row``).
-        ``correct_len`` stays whole: the acceptance estimators read it. Replaces
-        ``commit_lens``, ``bonus``, and ``new_seq_lens`` with new tensors: the
-        accept's may be views of static graph or ring buffers."""
-        # Both epilogue paths require that no stage edits the logits.
-        assert not self.in_graph, "the epilogue committed this accept uncut"
-        first_row_only = torch.zeros_like(self.commit_lens, dtype=torch.bool)
-        first_row_only.index_fill_(0, indices, True)
-        commit_lens = torch.where(first_row_only, 1, self.commit_lens)
-        self.new_seq_lens = self.new_seq_lens + (commit_lens - self.commit_lens).to(
-            self.new_seq_lens.dtype
+        """Commits ``out_tokens[:, 0]``; ``correct_len`` stays whole: the
+        acceptance estimators read it. Replaces ``commit_lens``, ``bonus``, and
+        ``new_seq_lens`` with new tensors: the accept's may be views of static
+        graph or ring buffers."""
+        cut = torch.zeros_like(self.commit_lens, dtype=torch.bool)
+        cut.index_fill_(0, indices, True)
+        self.new_seq_lens = torch.where(
+            cut,
+            self.new_seq_lens - self.commit_lens.to(self.new_seq_lens.dtype) + 1,
+            self.new_seq_lens,
         )
-        self.commit_lens = commit_lens
+        self.commit_lens = torch.where(cut, 1, self.commit_lens)
         self.bonus = torch.where(
-            first_row_only, self.out_tokens[:, 0].to(self.bonus.dtype), self.bonus
+            cut, self.out_tokens[:, 0].to(self.bonus.dtype), self.bonus
         )
 
-    def as_commit(self) -> VerifyAccept:
-        """What ``VerifyStep.commit`` takes."""
-        return VerifyAccept(tokens=self.out_tokens, accept_lens=self.commit_lens)
+    def compute_logprobs(
+        self, batch: ScheduleBatch, logits_output: LogitsProcessorOutput
+    ) -> None:
+        compute_spec_logprobs(
+            batch,
+            logits_output,
+            self.out_tokens.reshape(-1),
+            chain_stride=self.out_tokens.shape[1],
+        )

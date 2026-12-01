@@ -24,7 +24,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import mamba_track_grid
-from sglang.srt.sampling.verify_accept import VerifyAccept
+from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import (
     build_tree_kernel_efficient,
@@ -96,7 +96,7 @@ def bind_eagle_runtime_hooks(
     return hooks
 
 
-class PostVerifyGraphAccept(VerifyAccept, frozen=True, kw_only=True):
+class PostVerifyGraphAccept(TreeAccept, frozen=True, kw_only=True):
     """A tree accept the post-verify graphs made, with the commit outputs they
     also computed."""
 
@@ -117,7 +117,7 @@ def accept_draft_tree(
     uno_target_max_top_k: Optional[int] = None,
     simulated_acc_len_rng: Optional[torch.Generator] = None,
     sparse_bonus_argmax: bool = False,
-) -> VerifyAccept:
+) -> TreeAccept:
     """The tree accept core of EAGLE and NGRAM, which `VerifyStep.run` calls
     with the logits and sampling info after the stages: eagle_sample, with the
     runtime hooks' local keys under the NV mega runtime."""
@@ -149,7 +149,7 @@ def accept_draft_tree(
         sparse_bonus_argmax=sparse_bonus_argmax,
         local_keys=local_keys,
     )
-    return VerifyAccept(
+    return TreeAccept(
         tokens=predict, accept_lens=accept_lens, accept_index=accept_index
     )
 
@@ -780,7 +780,7 @@ def run_eagle_verify(
 
     def accept_tree(
         logits: torch.Tensor, sampling_info: SamplingBatchInfo
-    ) -> VerifyAccept:
+    ) -> TreeAccept:
         # SGLang's post-verify graphs when they are on, for a batch they can replay;
         # they skip the c128 cleanup below, so not for a KV pool that needs it.
         # They replay only rounds no stage edits, so they read logits_output as is.

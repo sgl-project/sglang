@@ -1257,9 +1257,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             and can_run_cuda_graph
             and (run_compact or self._verify_planner.mode_value == "static")
         )
+        region_accept = None
 
         def accept_core(target_logits, info):
-            nonlocal sampling_info
+            nonlocal sampling_info, region_accept
             # After the stages, the accept and the reads after it take the info
             # the watermark may have replaced. Without a stage run passes the
             # batch's, which would replace a simulated greedy accept's stand-in
@@ -1283,8 +1284,12 @@ class DSparkWorkerV2(BaseSpecWorker):
                 region_accept = self._sampling_accept_graph.run(
                     bs=bs, target_logits=target_logits
                 )
-                if region_accept is not None:
-                    return region_accept
+            if folded_accept or region_accept is not None:
+                # Both graph paths require that no stage edits the logits, so
+                # run never cuts the accept they committed.
+                assert verify.first_row_only_indices is None
+            if region_accept is not None:
+                return region_accept
             return self._verify_executor.accept_and_finalize(
                 folded_accept=folded_accept,
                 bs=bs,
@@ -1309,8 +1314,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             barrier=grammar_barrier,
             accept_core=accept_core,
         )
-        graph_accept = accept.in_graph
-        region_ran = graph_accept and not folded_accept
+        # The accept and its commits ran in a graph: the verify graph's fold or the
+        # sampling-accept region replayed right after it.
+        graph_accept = folded_accept or region_accept is not None
         if proposal.acceptance_features is not None and self._simulate_acc_len <= 0:
             self._observe_acceptance(
                 features=proposal.acceptance_features,
@@ -1321,7 +1327,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._deferred_draft_kv.note_staged(batch.reqs)
         engram_in_graph = (
             folded_accept and not run_compact and epilogue.folds_engram_commit
-        ) or (region_ran and self._sampling_accept_graph.committed_engram)
+        ) or (
+            region_accept is not None and self._sampling_accept_graph.committed_engram
+        )
         # The static verify graph committed the engram history when it folded the accept.
         if not engram_in_graph:
             self.model_runner.ngram_embedding_manager.update_after_verify(

@@ -40,14 +40,13 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, TypeVar
 import msgspec
 import torch
 
-from sglang.srt.layers.logprob_processor import compute_spec_logprobs
 from sglang.srt.sampling.custom_logit_processor import (
     apply_custom_logit_processor,
     first_row_only_indices,
 )
 from sglang.srt.sampling.grammar_mask import apply_grammar_mask
 from sglang.srt.sampling.logit_bias import apply_logit_bias
-from sglang.srt.sampling.verify_accept import ChainAccept, VerifyAccept
+from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.srt.utils.async_probe import (
     maybe_detect_inf,
     maybe_detect_nan,
@@ -72,7 +71,7 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_info import EagleVerifyInput
     from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 
-_Accept = TypeVar("_Accept", VerifyAccept, ChainAccept)
+_Accept = TypeVar("_Accept", bound=VerifyAccept)
 
 
 class SamplingPipeline(msgspec.Struct, frozen=True):
@@ -333,7 +332,7 @@ class VerifyStep(msgspec.Struct):
         """A verify after its target forward, in one call; call it after the
         target verify launches, so the host work on `host_tree` overlaps the
         forward. A tree verify passes its verify input as `tree`, and its
-        `accept_core` returns a `VerifyAccept`; a chain verify passes its
+        `accept_core` returns a `TreeAccept`; a chain verify passes its
         [bs, width] `draft_tokens` (and `positions` where a watermark may run,
         which reads them), and its `accept_core` returns a `ChainAccept`.
         `accept_core(logits, sampling_info)` is the worker's accept: over the
@@ -375,7 +374,7 @@ class VerifyStep(msgspec.Struct):
         accept = accept_core(logits, sampling_info)
         if self.first_row_only_indices is not None:
             accept.restrict_to_first_row(self.first_row_only_indices)
-        self.commit(accept.as_commit(), logits_output=logits_output)
+        self.commit(accept, logits_output=logits_output)
         return accept
 
     def adjust(
@@ -457,14 +456,4 @@ class VerifyStep(msgspec.Struct):
             self.watermark.commit(accept)
         if not batch.return_logprob or batch.forward_mode.is_idle():
             return
-        if accept.accept_index is not None:
-            compute_spec_logprobs(
-                batch, logits_output, accept.tokens, accept_index=accept.accept_index
-            )
-        else:
-            compute_spec_logprobs(
-                batch,
-                logits_output,
-                accept.tokens.reshape(-1),
-                chain_stride=accept.tokens.shape[1],
-            )
+        accept.compute_logprobs(batch, logits_output)

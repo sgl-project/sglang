@@ -109,8 +109,6 @@ class TestAcceptTailParity(CustomTestCase):
         )
 
         got, want = msgspec.structs.asdict(graph), msgspec.structs.asdict(eager)
-        self.assertTrue(got.pop("in_graph"))
-        self.assertFalse(want.pop("in_graph"))
         for field, value in want.items():
             self.assertTrue(
                 torch.equal(got[field].cpu().long(), value.cpu().long()), field
@@ -200,8 +198,7 @@ class TestFusedStaticAcceptTail(CustomTestCase):
                     got = msgspec.structs.asdict(fused.read_accept(BS))
                     ref = msgspec.structs.asdict(separate.read_accept(BS))
                     for field, value in ref.items():
-                        if field != "in_graph":
-                            self.assertTrue(torch.equal(got[field], value), field)
+                        self.assertTrue(torch.equal(got[field], value), field)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")

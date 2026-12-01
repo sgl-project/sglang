@@ -15,7 +15,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import get_exec, get_schedule, get_spec
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
-from sglang.srt.sampling.verify_accept import VerifyAccept
+from sglang.srt.sampling.verify_accept import ChainAccept
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -234,11 +234,17 @@ class DFlyWorkerV2(BaseSpecWorker):
             if target_predict is None:
                 self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus)
                 self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, out_tokens)
+        new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         verify.commit(
-            VerifyAccept(tokens=out_tokens, accept_lens=commit_lens),
+            ChainAccept(
+                correct_len=num_correct_drafts,
+                bonus=bonus,
+                commit_lens=commit_lens,
+                out_tokens=out_tokens,
+                new_seq_lens=new_seq_lens,
+            ),
             logits_output=logits_output,
         )
-        new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         if on_publish is not None:
             on_publish(new_seq_lens)
         source_rows = torch.arange(bs, device=self.device) * width + num_correct_drafts
