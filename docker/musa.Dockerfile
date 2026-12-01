@@ -165,7 +165,8 @@ RUN case "${PYTHON_INSTALL_METHOD}" in apt|uv|existing) ;; *) \
         rm -f /usr/lib/python${PYTHON_VERSION}/EXTERNALLY-MANAGED; \
     fi \
     && if [[ "${PYTHON_INSTALL_METHOD}" == "existing" ]] \
-        && "${python_bin}" -m pip --version >/dev/null 2>&1; then \
+        && "${python_bin}" -m pip --version >/dev/null 2>&1 \
+        && command -v "pip${PYTHON_VERSION}" >/dev/null 2>&1; then \
         :; \
     else \
         curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 \
@@ -185,8 +186,10 @@ RUN case "${PYTHON_INSTALL_METHOD}" in apt|uv|existing) ;; *) \
         done; \
     fi \
     && export PATH="/usr/local/bin:${PATH}" \
-    && ln -sfn /usr/local/bin/pip${PYTHON_VERSION} /usr/local/bin/pip \
-    && ln -sfn /usr/local/bin/pip${PYTHON_VERSION} /usr/local/bin/pip3 \
+    && pip_bin="$(command -v "pip${PYTHON_VERSION}")" \
+    && test -n "${pip_bin}" \
+    && ln -sfn "${pip_bin}" /usr/local/bin/pip \
+    && ln -sfn "${pip_bin}" /usr/local/bin/pip3 \
     && python -c "import sys; assert sys.version_info[:2] == (3, 12), sys.version" \
     && rm -rf /var/lib/apt/lists/*
 

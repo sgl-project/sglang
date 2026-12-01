@@ -23,7 +23,12 @@ from typing import List, Tuple
 import torch
 
 from sglang.kernels.jit.utils.arch import CompileArch, get_compile_arch
-from sglang.kernels.jit.utils.common import cache_once, is_hip_runtime, is_sail_runtime
+from sglang.kernels.jit.utils.common import (
+    cache_once,
+    is_hip_runtime,
+    is_musa_runtime,
+    is_sail_runtime,
+)
 from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
@@ -96,6 +101,29 @@ def cuda_lib_dir() -> str:
 
 
 @cache_once
+def musa_home() -> str:
+    for candidate in (os.environ.get("MUSA_HOME"), "/usr/local/musa"):
+        if candidate and os.path.isfile(os.path.join(candidate, "bin", "mcc")):
+            return candidate
+    mcc_path = shutil.which("mcc")
+    if mcc_path is not None:
+        return os.path.dirname(os.path.dirname(mcc_path))
+    raise RuntimeError("MUSA runtime requested but mcc was not found")
+
+
+@cache_once
+def cuda_stubs_dir() -> str:
+    """Directory holding the driver stub libraries (`libcuda.so`).
+
+    A module that calls the driver API links `-lcuda` against this stub; the
+    real `libcuda.so.1` is supplied by the installed driver at load time. Only
+    the stub ships with the toolkit, so this path -- not a plain `-lcuda` -- is
+    what makes the link resolve.
+    """
+    return os.path.join(cuda_home(), "lib64", "stubs")
+
+
+@cache_once
 def rocm_home() -> str:
     """ROCm install root, resolved the way tvm-ffi resolves it."""
     return os.environ.get("ROCM_HOME") or os.environ.get("ROCM_PATH") or "/opt/rocm"
@@ -112,6 +140,8 @@ def device_compiler_path() -> str:
         return hgcc_path()
     if is_hip_runtime():
         return os.path.join(rocm_home(), "bin", "hipcc")
+    if is_musa_runtime():
+        return os.path.join(musa_home(), "bin", "mcc")
     return os.path.join(cuda_home(), "bin", "nvcc")
 
 
@@ -186,7 +216,9 @@ def gpu_arch_name() -> str:
 
 @cache_once
 def toolkit_home() -> pathlib.Path:
-    """The CUDA/ROCm root, derived from the compiler already resolved."""
+    """The CUDA, ROCm, or MUSA root, derived from the resolved compiler."""
+    if is_musa_runtime():
+        return pathlib.Path(musa_home())
     return pathlib.Path(device_compiler_path()).parent.parent
 
 
@@ -222,6 +254,8 @@ def target_flags(arch: CompileArch | None = None) -> List[str]:
     if is_hip_runtime():
         return [f"--offload-arch={gpu_arch_name()}"]
     arch = arch or get_compile_arch()
+    if is_musa_runtime():
+        return [f"--offload-arch=mp_{arch.major}{arch.minor}"]
     target = f"{arch.major}{arch.minor}{arch.suffix}"
     return [f"-gencode=arch=compute_{target},code=sm_{target}"]
 
@@ -239,6 +273,8 @@ def base_cxx_flags() -> List[str]:
 def base_cuda_flags() -> List[str]:
     if is_hip_runtime():
         return ["-fPIC", "-D__HIP_PLATFORM_AMD__=1", "-fno-gpu-rdc"]
+    if is_musa_runtime():
+        return ["-fPIC", "-x", "musa"]
     return ["-Xcompiler", "-fPIC"]
 
 
@@ -246,6 +282,13 @@ def base_include_paths() -> List[str]:
     includes, _, _ = tvm_ffi_paths()
     if is_hip_runtime():
         return [*includes, f"{rocm_home()}/include"]
+    if is_musa_runtime():
+        import torchada
+
+        compat = (
+            pathlib.Path(torchada.__file__).resolve().parent / "csrc" / "stable_compat"
+        )
+        return [str(compat), *includes, f"{toolkit_home()}/include"]
     return list(includes)
 
 
@@ -268,6 +311,8 @@ def base_link_flags(*, with_device: bool) -> List[str]:
         ]
     if is_hip_runtime():
         return flags + [f"-L{rocm_home()}/lib", "-lamdhip64"]
+    if is_musa_runtime():
+        return flags + [f"-L{toolkit_home()}/lib", "-lmusart"]
     return flags + [f"-L{cuda_lib_dir()}", _cudart_link_flag()]
 
 

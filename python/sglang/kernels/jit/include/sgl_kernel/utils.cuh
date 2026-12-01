@@ -27,11 +27,54 @@
 #include <optional>
 #include <type_traits>
 #ifndef USE_ROCM
+#if defined(USE_MUSA)
+#include <musa.h>
+#ifndef CUDA_VERSION
+#define CUDA_VERSION 0
+#endif
+using CUcontext = MUcontext;
+using CUdevice = MUdevice;
+using CUdeviceptr = MUdeviceptr;
+using CUfunction = MUfunction;
+using CUmodule = MUmodule;
+using CUresult = MUresult;
+using CUstream = MUstream;
+using cudaLaunchAttribute = musaLaunchAttribute;
+using cudaLaunchConfig_t = musaLaunchConfig_t;
+inline constexpr auto CUDA_SUCCESS = MUSA_SUCCESS;
+#define cuGetErrorName muGetErrorName
+#define cuGetErrorString muGetErrorString
+#define CUDA_ERROR_INVALID_VALUE MUSA_ERROR_INVALID_VALUE
+#define cudaDevAttrComputeCapabilityMajor musaDevAttrComputeCapabilityMajor
+#define cudaDevAttrComputeCapabilityMinor musaDevAttrComputeCapabilityMinor
+#define cudaDeviceGetAttribute musaDeviceGetAttribute
+#define cudaFuncAttributeMaxDynamicSharedMemorySize musaFuncAttributeMaxDynamicSharedMemorySize
+#define cudaFuncSetAttribute musaFuncSetAttribute
+#define cudaGetLastError musaGetLastError
+#define cudaLaunchAttributeClusterDimension musaLaunchAttributeClusterDimension
+#define cudaLaunchAttributeCooperative musaLaunchAttributeCooperative
+#define cudaLaunchAttributeProgrammaticStreamSerialization musaLaunchAttributeProgrammaticStreamSerialization
+#define cudaLaunchKernel musaLaunchKernel
+#define cudaLaunchKernelEx musaLaunchKernelEx
+#define cudaMemcpyAsync musaMemcpyAsync
+#define cudaMemcpyDeviceToHost musaMemcpyDeviceToHost
+#define cudaMemcpyHostToDevice musaMemcpyHostToDevice
+#define cudaStreamPerThread musaStreamPerThread
+#else
 #include <cuda.h>
+#endif
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#if defined(USE_MUSA)
+using __nv_fp8_e4m3 = __mt_fp8_e4m3;
+using __nv_fp8_e5m2 = __mt_fp8_e5m2;
+using __nv_fp8x2_e4m3 = __mt_fp8x2_e4m3;
+using __nv_fp8x2_e5m2 = __mt_fp8x2_e5m2;
+using __nv_fp8x4_e4m3 = __mt_fp8x4_e4m3;
+using __nv_fp8x4_e5m2 = __mt_fp8x4_e5m2;
+#endif
 #else
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -102,7 +145,10 @@ using fp32x4_t = float4;
 #endif
 
 // DLPack device type for the current platform
-#ifndef USE_ROCM
+#if defined(USE_MUSA)
+inline constexpr auto kDLGPU = kDLExtDev;
+inline constexpr auto kDLGPUHost = kDLExtDev;
+#elif !defined(USE_ROCM)
 inline constexpr auto kDLGPU = kDLCUDA;
 inline constexpr auto kDLGPUHost = kDLCUDAHost;
 #else
