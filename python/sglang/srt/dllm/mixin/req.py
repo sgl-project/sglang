@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Optional
 from sglang.srt.dllm.config import DllmConfig
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 
 class DllmReqPhase(str, enum.Enum):

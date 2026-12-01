@@ -347,6 +347,11 @@ class PipelineConfig:
 
         return False
 
+    def custom_action_router(self) -> Any | None:
+        """Optional FastAPI APIRouter replacing the default action routers."""
+
+        return None
+
     def action_metadata(self, server_args: Any) -> dict[str, Any] | None:
         """Model-owned ``GET /v1/actions/metadata`` payload; None uses the generic one."""
 
@@ -500,6 +505,11 @@ class PipelineConfig:
         """Return whether multi-service disaggregated deployment is supported."""
 
         return True
+
+    def ulysses_exchange_over_cuda_ipc(self, server_args: Any) -> bool:
+        """Return whether the DiT's Ulysses exchanges run over CUDA IPC between
+        the group's GPUs, so that each worker enables peer access at its start."""
+        return False
 
     def supports_native_grouped_requests(self):
         """Return whether dynamic batches should run as grouped Req lists."""
@@ -1128,11 +1138,19 @@ class PipelineConfig:
                     )
                 pipeline_config_cls = model_info.pipeline_config_cls
         else:
-            model_info = get_model_info(
-                model_path,
-                backend=kwargs.get("backend"),
-                model_id=kwargs.get("model_id"),
-            )
+            try:
+                model_info = get_model_info(
+                    model_path,
+                    backend=kwargs.get("backend"),
+                    model_id=kwargs.get("model_id"),
+                )
+            except (ValueError, OSError):
+                if (
+                    not pipeline_class_name
+                    or get_pipeline_config_classes(pipeline_class_name) is None
+                ):
+                    raise
+                model_info = None
             if model_info is None:
                 if pipeline_class_name:
                     config_classes = get_pipeline_config_classes(pipeline_class_name)
