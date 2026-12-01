@@ -66,6 +66,7 @@ def make_backend(
         else hisparse_hicache_buffer.req_to_token
     )
     backend.req_to_token_pool = SimpleNamespace(req_to_token=backend.req_to_token)
+    backend.max_kv_len = backend.req_to_token.shape[1]
     backend._arange_buf = torch.arange(
         BS * NEXT_N + 1, device="cuda", dtype=torch.int32
     )

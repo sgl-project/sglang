@@ -3536,7 +3536,9 @@ class KVCacheConfigurator:
 
         return token_capacity
 
-    def resolve_max_num_reqs(self, token_capacity: int) -> int:
+    def resolve_max_num_reqs(
+        self, token_capacity: int, *, log_adjustment: bool = True
+    ) -> int:
         """Compute max concurrent requests (per dp worker) from the finalized
         token capacity."""
         if get_memory().enable_unified_memory and self._unified_sized is not None:
@@ -3559,16 +3561,17 @@ class KVCacheConfigurator:
             mamba_cap = get_schedule().max_mamba_cache_size // ratio
             if mamba_cap < max_num_reqs:
                 capped_by_mamba = True
-                logger.warning(
-                    "max_running_requests is capped to %d by the mamba state "
-                    "cache (max_mamba_cache_size=%d, %d state slots per "
-                    "request). To raise it: increase --mamba-full-memory-ratio "
-                    "or --max-mamba-cache-size, or halve the state size with "
-                    "--mamba-ssm-dtype bfloat16.",
-                    mamba_cap,
-                    get_schedule().max_mamba_cache_size,
-                    ratio,
-                )
+                if log_adjustment:
+                    logger.warning(
+                        "max_running_requests is capped to %d by the mamba state "
+                        "cache (max_mamba_cache_size=%d, %d state slots per "
+                        "request). To raise it: increase --mamba-full-memory-ratio "
+                        "or --max-mamba-cache-size, or halve the state size with "
+                        "--mamba-ssm-dtype bfloat16.",
+                        mamba_cap,
+                        get_schedule().max_mamba_cache_size,
+                        ratio,
+                    )
             max_num_reqs = min(max_num_reqs, mamba_cap)
 
             if max_num_reqs <= 0:
@@ -3581,7 +3584,8 @@ class KVCacheConfigurator:
                     f"(3) use GPUs with more memory."
                 )
         if (
-            requested_per_worker is not None
+            log_adjustment
+            and requested_per_worker is not None
             and max_num_reqs < requested_per_worker
             and not capped_by_mamba
         ):

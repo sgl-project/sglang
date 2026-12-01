@@ -2364,6 +2364,7 @@ class TestHiSparseHiCachePolicy(CustomTestCase):
             hicache_ratio=2,
             hicache_write_policy="write_back",
             hicache_mem_layout="page_first",
+            hicache_host_memory_mode="cache",
             kv_cache_dtype="bfloat16",
             dsa_prefill_backend="flashmla_sparse",
             dsa_decode_backend="flashmla_sparse",

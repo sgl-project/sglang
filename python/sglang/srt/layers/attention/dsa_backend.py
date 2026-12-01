@@ -2269,6 +2269,8 @@ class DeepseekSparseAttnBackend(
         bs: int,
         seq_lens: torch.Tensor,
         forward_mode: ForwardMode,
+        *,
+        req_pool_indices: torch.Tensor,
     ):
         """Create and store DSAMetadata for a new batch size during CUDA graph capture."""
         self.set_dsa_prefill_impl(forward_batch=None)
@@ -2443,7 +2445,9 @@ class DeepseekSparseAttnBackend(
         need to pass out_cache_loc / actual_forward_mode explicitly.
         """
         if bs not in self.decode_cuda_graph_metadata:
-            self._build_forward_metadata_cuda_graph(bs, seq_lens, forward_mode)
+            self._build_forward_metadata_cuda_graph(
+                bs, seq_lens, forward_mode, req_pool_indices=req_pool_indices[:bs]
+            )
             return
 
         metadata: DSAMetadata = self.decode_cuda_graph_metadata[bs]

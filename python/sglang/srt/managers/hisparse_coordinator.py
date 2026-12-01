@@ -71,6 +71,7 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
 from sglang.srt.mem_cache.pool_host.mha import HiSparseMHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_parallel
 
@@ -1582,8 +1583,8 @@ class _RequestState(msgspec.Struct, kw_only=True):
 
 
 class _PrefillReservation(msgspec.Struct, frozen=True):
-    temp: torch.Tensor
-    prefix_len: int
+    temp: Optional[torch.Tensor]
+    key: Optional[RadixKey]
 
 
 class HiSparseHiCacheBackend:
@@ -1635,35 +1636,82 @@ class HiSparseHiCacheBackend:
             return 0
         return self.cache.reserved_buffer_tokens
 
-    def reserve_prefill(self, req, *, max_new_tokens: int) -> bool:
+    def fits_gpu_resident(self, req, *, max_new_tokens: int) -> bool:
+        return (
+            len(req.full_untruncated_fill_ids) + max_new_tokens + self.cache.page_size
+            <= self.cache.pool.size
+        )
+
+    def _incremental_prefix_tokens(self, key, *, claimed, pending) -> int:
+        reused = 0
+        for node, offset, length in self.tree_cache.tree_core._walk_span(key, len(key)):
+            if node.id not in claimed:
+                break
+            reused = offset + length
+        for other in pending:
+            if other.extra_key == key.extra_key and other.cache_salt == key.cache_salt:
+                reused = max(reused, key.match(other, page_size=self.cache.page_size))
+        return len(key) - reused
+
+    def reserve_prefill(
+        self, req, *, max_new_tokens: int, allow_resident=False, force_resident=False
+    ) -> bool:
+        if req.rid in self.pending:
+            return True
         needed = self.temp_tokens_required(req, max_new_tokens=max_new_tokens)
-        if not needed:
+        if force_resident or not needed:
+            self.pending[req.rid] = _PrefillReservation(None, None)
             return True
         prefix_len = (
             len(req.full_untruncated_fill_ids)
             // self.cache.page_size
             * self.cache.page_size
         )
-        pending_tokens = sum(p.prefix_len for p in self.pending.values())
+        key = RadixKey(
+            req.full_untruncated_fill_ids,
+            req.extra_key,
+            limit=prefix_len,
+            cache_salt=req.cache_salt,
+        )
         claimed = {
             node.id: len(node.key)
             for state in self.requests.values()
             for node in state.nodes
         }
+        pending = []
+        pending_tokens = 0
+        for reservation in self.pending.values():
+            if reservation.key is not None:
+                pending_tokens += self._incremental_prefix_tokens(
+                    reservation.key, claimed=claimed, pending=pending
+                )
+                pending.append(reservation.key)
+        new_tokens = self._incremental_prefix_tokens(
+            key, claimed=claimed, pending=pending
+        )
         # Keep room for decode growth and fragmentation while allowing each
         # active prefix one home across the device and host tiers.
         capacity = self.cache.host_pool.size + int(self.cache.pool.size * 0.95)
         used = sum(claimed.values()) + pending_tokens + self.reserved_temp_tokens()
-        if prefix_len + needed > capacity - used:
-            return False
         from sglang.srt.mem_cache.common import evict_from_tree_cache
 
-        evict_from_tree_cache(self.tree_cache, needed)
-        temp = self.allocator.alloc(needed)
-        if temp is None:
-            return False
-        self.pending[req.rid] = _PrefillReservation(temp, prefix_len)
-        return True
+        if new_tokens + needed <= capacity - used:
+            evict_from_tree_cache(self.tree_cache, needed)
+            temp = self.allocator.alloc(needed)
+            if temp is not None:
+                self.pending[req.rid] = _PrefillReservation(temp, key)
+                return True
+        if allow_resident and self.fits_gpu_resident(
+            req, max_new_tokens=max_new_tokens
+        ):
+            self.pending[req.rid] = _PrefillReservation(None, None)
+            return True
+        return False
+
+    def release_prefill(self, rid: str) -> None:
+        reservation = self.pending.pop(rid, None)
+        if reservation is not None and reservation.temp is not None:
+            self.allocator.free(reservation.temp)
 
     def admit_request(self, req) -> bool:
         req_id = req.kv.req_pool_idx
@@ -1671,6 +1719,8 @@ class HiSparseHiCacheBackend:
             raise RuntimeError("HiSparse HiCache backend request admitted twice")
         prefix_len = req.kv.cache_protected_len
         reservation = self.pending.pop(req.rid, None)
+        if reservation is not None and reservation.temp is None:
+            return False
         if prefix_len < self.cache.reserved_buffer_tokens:
             if reservation is not None:
                 self.allocator.free(reservation.temp)
@@ -1740,30 +1790,37 @@ class HiSparseHiCacheBackend:
                 "HiSparse HiCache backend cannot discard an active prefix without backup"
             )
         self._wait_for_forward()
-        device_rows, order = component.value.to(self.cache.device).long().sort()
-        host_rows = component.host_value.to(self.cache.device).long()[order]
+        device_rows = component.value.to(device=self.cache.device, dtype=torch.long)
+        host_rows = component.host_value.to(device=self.cache.device, dtype=torch.long)
         for _, state in affected:
             if node.id not in state.host_locks:
                 state.host_locks[node.id] = self.tree_cache.inc_host_lock_ref(
                     node.id
                 ).to_dec_params()
         self.cache.preserve_index(device_rows, host_rows)
-        for req_id, state in affected:
-            row = self.cache.req_to_token[req_id, : state.prefix_len]
-            lookup = torch.searchsorted(device_rows, row.long()).clamp(
-                max=device_rows.numel() - 1
-            )
-            positions = ((row >= 0) & (device_rows[lookup] == row)).nonzero().flatten()
-            if not positions.numel():
-                continue
-            # Publish both maps before the allocator can hand these rows to another request.
-            self.cache.host_locs[req_id, positions] = host_rows[lookup[positions]]
-            row[positions] = -1
+        start = 0
+        parent = node.parent
+        while parent is not None:
+            start += len(parent.key)
+            parent = parent.parent
+        end = start + len(node.key)
+        assert all(end <= state.prefix_len for _, state in affected)
+        req_ids = torch.tensor(
+            [req_id for req_id, _ in affected],
+            dtype=torch.long,
+            device=self.cache.device,
+        )
+        locations = (req_ids, slice(start, end))
+        device_map = self.cache.req_to_token[locations]
+        demote = device_map == device_rows
+        # Rows already mapped to host may have outlived a later load-back.
+        self.cache.host_locs[locations] = torch.where(
+            demote, host_rows, self.cache.host_locs[locations]
+        )
+        self.cache.req_to_token[locations] = device_map.masked_fill(demote, -1)
 
     def request_finished(self, req) -> None:
-        reservation = self.pending.pop(req.rid, None)
-        if reservation is not None:
-            self.allocator.free(reservation.temp)
+        self.release_prefill(req.rid)
         state = self.requests.pop(req.kv.req_pool_idx, None)
         if state is None:
             return
@@ -1776,7 +1833,7 @@ class HiSparseHiCacheBackend:
 
     def reserved_temp_tokens(self) -> int:
         return (
-            len(self.requests) + len(self.pending)
+            len(self.requests) + sum(p.temp is not None for p in self.pending.values())
         ) * self.cache.reserved_buffer_tokens
 
     def reset(self) -> None:

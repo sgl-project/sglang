@@ -39,7 +39,10 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
-from sglang.srt.mem_cache.allocation_sizing import get_max_decode_ahead
+from sglang.srt.mem_cache.allocation_sizing import (
+    get_max_decode_ahead,
+    get_req_to_token_row_width,
+)
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     collect_sources_by_ratio,
     get_compress_state_write_pad,
@@ -335,6 +338,22 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             num_layers = kvc.layer_info.num_effective_layers
 
         self._cell_size = self._compute_cell_size(kvc, num_layers)
+        self._hisparse_workspace = None
+        if get_memory().hisparse_backend == "hicache":
+            from sglang.srt.mem_cache.sparsity.factory import (
+                parse_hisparse_hicache_config,
+            )
+
+            config = parse_hisparse_hicache_config(
+                model_top_k=kvc.model_config.hf_text_config.index_topk
+            )
+            self._hisparse_workspace = (
+                kvc,
+                get_req_to_token_row_width(kvc.model_config.context_len),
+                num_layers,
+                config.top_k,
+                config.buffer_tokens,
+            )
         has_kv_on_another_pp_stage = (
             self._cell_size == 0
             and mambaish is not None
@@ -867,7 +886,38 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             else self._zero_kv_max_tokens
         )
         max_total_num_tokens = max_total_num_tokens // page_size * page_size
+        if self._hisparse_workspace is not None:
+            max_total_num_tokens = self._fit_hisparse_workspace(
+                available_bytes, max_total_num_tokens, page_size
+            )
         return MemoryPoolConfig(max_total_num_tokens=max_total_num_tokens)
+
+    def _fit_hisparse_workspace(
+        self, available_bytes: int, capacity: int, page_size: int
+    ) -> int:
+        from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseHiCacheBuffer
+
+        kvc, context, layers, top_k, buffer_tokens = self._hisparse_workspace
+        lo, hi = 0, capacity // page_size
+        # Request rows are derived from token capacity. Both charges are
+        # monotonic in the page count, including when max-running is automatic.
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            tokens = mid * page_size
+            requests = kvc.resolve_max_num_reqs(tokens, log_adjustment=False)
+            rows = kvc._req_pool_rows(requests) + kvc._req_pool_pre_alloc_size() + 1
+            workspace_bytes = HiSparseHiCacheBuffer.workspace_bytes(
+                rows=rows,
+                context=context,
+                layers=layers,
+                top_k=top_k,
+                buffer_tokens=buffer_tokens,
+            )
+            if tokens * self._cell_size + workspace_bytes <= available_bytes:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo * page_size
 
     def calculate_pool_sizes_from_max_tokens(
         self, max_total_num_tokens: int, page_size: int

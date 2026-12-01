@@ -4,6 +4,7 @@ import atexit
 import unittest
 from array import array
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from parameterized import parameterized_class
@@ -63,7 +64,7 @@ class TestHiSparseHiCache(CustomTestCase):
             index_buf_size=size * 3 + 64,
         )
         self.reqs = ReqToTokenPool(
-            size=4, max_context_len=65536, device="cuda", enable_memory_saver=False
+            size=4, row_width=65536, device="cuda", enable_memory_saver=False
         )
         self.allocator = PagedTokenToKVPoolAllocator(
             size=size,
@@ -103,14 +104,18 @@ class TestHiSparseHiCache(CustomTestCase):
         self.coordinator.attach_tree(self.tree)
         self.assertEqual(self.cache.host_pool.layout, self.host_layout)
 
-    def _prefill(self, rid="a", length=256):
+    def _request(self, rid, tokens):
         req = Req(
             rid=rid,
             origin_input_text="",
-            origin_input_ids=array("q", range(length)),
+            origin_input_ids=array("q", tokens),
             sampling_params=SamplingParams(max_new_tokens=16),
         )
         req.refresh_fill_ids()
+        return req
+
+    def _prefill(self, rid="a", length=256):
+        req = self._request(rid, range(length))
         req.extend_end = length
         self.assertTrue(self.coordinator.reserve_prefill(req, max_new_tokens=16))
         self.reqs.alloc([req])
@@ -300,6 +305,88 @@ class TestHiSparseHiCache(CustomTestCase):
                 self.assertIs(current, table)
                 graph.replay()
                 torch.testing.assert_close(output[:2], expected)
+
+    def test_first_dsa_capture_and_replay_with_and_without_hicache(self):
+        self._build()
+        lengths = torch.tensor([32, 64, 128, 256], device="cuda")
+        indices = torch.tensor([1, 2, 3, 4], device="cuda")
+        for cache in (None, self.cache):
+            with self.subTest(hicache=cache is not None):
+                backend = make_backend(
+                    ForwardMode.DECODE,
+                    lengths,
+                    indices,
+                    index_kpool=1,
+                    hisparse_hicache_buffer=cache,
+                )
+                del backend.decode_cuda_graph_metadata[4]
+                # The static request buffer can be larger than this graph.
+                padded = torch.cat((indices, indices.new_tensor([100])))
+                backend._apply_cuda_graph_metadata(
+                    4, padded, lengths, lengths.cpu(), ForwardMode.DECODE, None
+                )
+                metadata = backend.forward_metadata
+                if cache is not None:
+                    self.assertEqual(metadata.indexer_page_table.shape[0], 4)
+                else:
+                    self.assertIsNone(metadata.indexer_page_table)
+                out = torch.empty_like(metadata.cache_seqlens_int32)
+                graph = torch.cuda.CUDAGraph()
+                torch.cuda.synchronize()
+                with torch.cuda.graph(graph):
+                    out.copy_(metadata.cache_seqlens_int32)
+                next_lengths = lengths.flip(0)
+                backend._apply_cuda_graph_metadata(
+                    4,
+                    padded,
+                    next_lengths,
+                    next_lengths.cpu(),
+                    ForwardMode.DECODE,
+                    None,
+                )
+                self.assertIs(backend.forward_metadata, metadata)
+                graph.replay()
+                torch.testing.assert_close(out, next_lengths.int())
+
+    def test_only_unclaimed_suffix_and_hot_slots_are_charged(self):
+        self._build()
+        pending = self._request("pending", range(256))
+        self.assertTrue(self.coordinator.reserve_prefill(pending, max_new_tokens=16))
+        for sharing in ("pending", "active"):
+            with self.subTest(sharing=sharing):
+                if sharing == "active":
+                    self.coordinator.release_prefill(pending.rid)
+                    first = self._prefill("active")
+                    self.assertTrue(self.coordinator.admit_request(first))
+                second = self._request("second", [*range(192), *range(2048, 2176)])
+                # 256 protected tokens + 64 hot slots + 128 suffix tokens + 64 hot slots.
+                with (
+                    patch.object(self.pool, "size", 512),
+                    patch.object(self.cache.host_pool, "size", 512 - int(512 * 0.95)),
+                ):
+                    self.assertTrue(
+                        self.coordinator.reserve_prefill(second, max_new_tokens=16)
+                    )
+                self.coordinator.release_prefill(second.rid)
+
+    def test_evict_shared_tail_updates_only_its_token_range(self):
+        self._build()
+        anchor = self._prefill("anchor", length=128)
+        self._finish(anchor)
+        reqs = [self._prefill("first"), self._prefill("second")]
+        for req in reqs:
+            self.assertTrue(self.coordinator.admit_request(req))
+        req_ids = torch.tensor([req.kv.req_pool_idx for req in reqs], device="cuda")
+        head = self.cache.req_to_token[req_ids, :128].clone()
+        self.assertEqual(
+            self.tree.evict(EvictParams(num_tokens=128)).num_tokens_evicted, 128
+        )
+        torch.testing.assert_close(self.cache.req_to_token[req_ids, :128], head)
+        self.assertTrue((self.cache.req_to_token[req_ids, 128:256] == -1).all().item())
+        self.assertTrue((self.cache.host_locs[req_ids, :128] == -1).all().item())
+        tails = self.cache.host_locs[req_ids, 128:256]
+        self.assertTrue((tails >= 0).all().item())
+        torch.testing.assert_close(tails[0], tails[1])
 
     def test_split_preserves_shared_host_lock_receipts(self):
         self._build()
