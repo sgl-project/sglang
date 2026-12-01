@@ -63,11 +63,17 @@ async fn follow(endpoint: String, live: broadcast::Sender<Arc<pb::KvEventBatch>>
         if live.receiver_count() == 0 {
             continue;
         }
-        // Readers see an undecodable batch as a gap.
-        let batch = match decode_batch(sequence_number, &payload) {
-            Ok(batch) => batch,
-            Err(error) => {
+        // The decode walks every token id of the batch: keep it off the API
+        // runtime, which serves requests. Readers see an undecodable batch as a gap.
+        let decoded = tokio::task::spawn_blocking(move || decode_batch(sequence_number, &payload));
+        let batch = match decoded.await {
+            Ok(Ok(batch)) => batch,
+            Ok(Err(error)) => {
                 tracing::warn!(sequence_number, %error, "dropping an undecodable KV event batch");
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(sequence_number, %error, "dropping a KV event batch whose decode failed");
                 continue;
             }
         };
