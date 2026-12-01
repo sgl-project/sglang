@@ -283,6 +283,23 @@ class TestUnifiedCacheWriteUsage(CustomTestCase):
             cache._prepare_cache_write_usage(req2)
         self.assertIsNone(req2.cache_write_tokens)
 
+    def test_excluded_cache_insert_reports_unknown(self):
+        """Override-embed requests skip insertion, so writes are not measured zero."""
+        from sglang.srt.managers.req_types import FINISH_LENGTH
+        from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+        from sglang.srt.mem_cache.common import release_kv_cache
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+
+        cache, allocator, pool = self._cache()
+        req = self._req(cache, allocator, pool, list(range(8)))
+        req.skip_radix_cache_insert = True
+        cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(token_ids=list(range(8))), req=req)
+        )
+        req.finished_reason = FINISH_LENGTH(length=0)
+        release_kv_cache(req, cache, checkpoint=True)
+        self.assertIsNone(req.cache_write_tokens)
+
     def test_disaggregated_decode_write_count_is_unknown(self):
         from sglang.srt.runtime_context import get_disagg
 

@@ -1082,6 +1082,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             if self.chat_encoding_spec == "kimi_k3":
                 num_cached_tokens = min(num_cached_tokens, num_prompt_tokens)
 
+        if get_serving().enable_cache_report and self.use_harmony:
+            num_cache_write_tokens = context.num_cache_write_tokens
+
         usage = UsageInfo(
             prompt_tokens=num_prompt_tokens,
             completion_tokens=num_generated_tokens,

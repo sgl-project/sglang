@@ -1635,6 +1635,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # happens to use the built-in implementation.
         if not getattr(req, "_cache_write_tracking_enabled", False):
             usage.mark_unknown()
+        elif req.skip_radix_cache_insert:
+            # Token IDs alone cannot key override-embedding KV, so release
+            # deliberately skips the reusable-write observation.
+            usage.mark_unknown()
         elif req.session is not None or req.session_id is not None:
             usage.mark_unknown()
         elif get_disagg().disaggregation_mode == "decode":
