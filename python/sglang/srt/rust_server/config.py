@@ -268,6 +268,9 @@ def _build_server_args(
         ),
         crash_dump=bool(get_observability().crash_dump_folder),
         server_added_custom_params=list(server_added_custom_params),
+        retirement_scope_error=(
+            scheduler._cancellation_retirement_scope_error() or None
+        ),
     )
 
 

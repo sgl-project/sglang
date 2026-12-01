@@ -21,6 +21,7 @@ use crate::message::response::ResponseItem;
 
 const CAPACITY: usize = 256;
 const RETENTION: Duration = Duration::from_secs(300);
+const CONTROL_RETRY_DELAY: Duration = Duration::from_millis(25);
 pub(super) const ENV_ENABLE: &str = "SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS";
 
 /// Narrow outcome for an opt-in retirement wait.
@@ -153,6 +154,9 @@ impl CoreHandle {
                             },
                         );
                         drop(ops);
+                        if let Some(hook) = &self.inner.abort_hook {
+                            hook.named_abort(public_rid);
+                        }
                         self.spawn_retirement(
                             captured,
                             scheduler_cancellation_id,
@@ -255,7 +259,7 @@ impl CoreHandle {
                 "cancellation retirement receipts do not support multi-rank peer fan-out".into(),
             );
         }
-        None
+        self.inner.metadata.retirement_scope_error.clone()
     }
 
     fn spawn_retirement(
@@ -320,14 +324,25 @@ impl CoreHandle {
 
         // Already accepted: do not send legacy Abort first — its priority lane
         // can remove the request before the independent receipt observer runs.
-        let correlation = Rid::new();
-        let control = ControlRequest::CancellationRetirementReq(CancellationRetirementReq::new(
-            correlation.as_str().to_owned(),
-            scheduler_cancellation_id.clone(),
-            request_instance_id.clone(),
-            Some(captured.rid.as_str().to_owned()),
-        ));
-        let bytes = self.submit_retirement_control(control).await?;
+        let (correlation, bytes) = loop {
+            let correlation = Rid::new();
+            let control =
+                ControlRequest::CancellationRetirementReq(CancellationRetirementReq::new(
+                    correlation.as_str().to_owned(),
+                    scheduler_cancellation_id.clone(),
+                    request_instance_id.clone(),
+                    Some(captured.rid.as_str().to_owned()),
+                ));
+            match self.submit_retirement_control(control).await {
+                Ok(bytes) => break (correlation, bytes),
+                // Keep the captured RID and scheduler operation ID across
+                // retries. Only the transport correlation ID changes.
+                Err(CoreError::Overloaded(_) | CoreError::Unavailable) => {
+                    tokio::time::sleep(CONTROL_RETRY_DELAY).await;
+                }
+                Err(error) => return Err(error),
+            }
+        };
         // timeout_at may poll an already-ready response before its timer.
         // Check explicitly before trusting or acting on a late positive.
         if Instant::now() >= deadline {

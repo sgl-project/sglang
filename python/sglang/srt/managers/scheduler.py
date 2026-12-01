@@ -6723,7 +6723,7 @@ class Scheduler(
             )
         ):
             return "distributed_scheduler"
-        if self.disaggregation_mode != DisaggregationMode.NULL:
+        if get_disagg().disaggregation_mode != "null":
             return "disaggregated_scheduler"
         if (
             not self._cancellation_retirement_cache_supported()
@@ -6737,7 +6737,7 @@ class Scheduler(
             or get_memory().enable_unified_cache_external_linker
             or get_memory().radix_cache_backend is not None
             or self.tree_cache.req_to_token_pool.holds_state_slots
-            or self.decode_offload_manager is not None
+            or decode_offloads_kvcache()
         ):
             return "unsupported_cache_ownership"
         if use_mlx():
@@ -6745,9 +6745,12 @@ class Scheduler(
         if (
             not self.spec_algorithm.is_none()
             or self.dllm_config is not None
-            or self.uocr_runtime is not None
+            or is_unlimited_ocr_v2(self.model_config.hf_config)
             or self.model_config.is_multimodal
-            or self.mm_receiver is not None
+            or (
+                get_disagg().language_only
+                and get_disagg().encoder_transfer_backend in ("zmq_to_scheduler", "mooncake")
+            )
         ):
             return "unsupported_execution_mode"
         if req is not None and (

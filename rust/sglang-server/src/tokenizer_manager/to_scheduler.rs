@@ -527,12 +527,7 @@ impl Intake {
     ) -> Option<bytes::Bytes> {
         let target = retirement.target_rid().unwrap_or(retirement.get_rid());
         let target_rid = Rid::from(target);
-        if !self.request_states.contains_key(&target_rid) {
-            return None;
-        }
-        if let Some(state) = self.request_states.get_mut(&target_rid) {
-            *state = RequestState::Aborted;
-        }
+        *self.request_states.get_mut(&target_rid)? = RequestState::Aborted;
         CancellationRetirementOutput {
             rid: retirement.get_rid().to_owned(),
             cancellation_id: retirement.cancellation_id().to_owned(),

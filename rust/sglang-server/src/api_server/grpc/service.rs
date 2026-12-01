@@ -2796,6 +2796,28 @@ mod tests {
         assert!(!again.retirement_confirmed);
         assert!(harness.intake_rx.try_recv().is_err());
 
+        control
+            .sink
+            .try_send(ResponseItem::Error(crate::utils::error::Error::QueueFull(
+                crate::utils::error::QueueStage::Scheduler,
+            )))
+            .unwrap();
+        let retry = tokio::time::timeout(Duration::from_secs(1), harness.next_control())
+            .await
+            .expect("retry after transient scheduler backpressure");
+        let RequestKind::Control(boxed) = retry.kind else {
+            panic!("expected control");
+        };
+        let crate::message::io_struct::ControlRequest::CancellationRetirementReq(retried) = *boxed
+        else {
+            panic!("expected CancellationRetirementReq");
+        };
+        assert_eq!(retried.target_rid(), req.target_rid());
+        assert_eq!(retried.request_instance_id(), req.request_instance_id());
+        assert_eq!(retried.cancellation_id(), req.cancellation_id());
+        assert_ne!(retried.get_rid(), req.get_rid());
+        let req = retried;
+
         let payload = crate::message::io_struct::CancellationRetirementOutput {
             rid: req.get_rid().to_owned(),
             cancellation_id: req.cancellation_id().to_owned(),
@@ -2805,10 +2827,7 @@ mod tests {
         }
         .encode()
         .unwrap();
-        control
-            .sink
-            .try_send(ResponseItem::Control(payload))
-            .unwrap();
+        retry.sink.try_send(ResponseItem::Control(payload)).unwrap();
 
         let retired = harness
             .service
