@@ -729,6 +729,16 @@ def resolve_transformer_quant_load_spec(
             transformer_override_config_path=transformer_override_config_path,
             arch_config=arch_config,
         )
+        if quant_config is not None and not getattr(
+            model_cls, "supports_runtime_quantization", True
+        ):
+            logger.warning(
+                "%s does not support runtime %s quantization; loading the "
+                "checkpoint in its source dtype instead.",
+                model_cls.__name__,
+                _get_quant_config_name(quant_config),
+            )
+            quant_config = None
 
     if quant_config is not None:
         packed = getattr(model_cls, "packed_modules_mapping", None)
@@ -972,6 +982,17 @@ def _resolve_weight_override_quantization(
         reverse_param_names_mapping=reverse_param_names_mapping,
         quant_ignore_remap=quant_ignore_remap,
     )
+    if description_config is None and detected_quantized_tensors:
+        from sglang.multimodal_gen.runtime.layers.quantization.lightx2v_fp8 import (
+            build_lightx2v_fp8_config,
+        )
+
+        description_config = build_lightx2v_fp8_config(safetensors_list)
+        if description_config is not None:
+            logger.info(
+                "Detected LightX2V Qwen-Image rowwise FP8 checkpoint (%d layers)",
+                len(description_config.fp8_layers),
+            )
     return (
         description_config,
         detected_quantized_tensors or description_config is not None,
