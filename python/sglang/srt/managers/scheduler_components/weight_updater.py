@@ -31,7 +31,7 @@ from sglang.srt.distributed.communication_op import (
     control_request_all_gather_object,
     control_request_barrier,
 )
-from sglang.srt.distributed.parallel_state import get_world_group
+from sglang.srt.distributed.utils import get_global_tcp_store
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
     BeginWeightUpdateReqOutput,
@@ -72,7 +72,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_model, get_parallel
+from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -149,7 +149,7 @@ class SchedulerWeightUpdaterManager:
     def __post_init__(self) -> None:
         self.tp_cpu_group = get_parallel().tp_group.cpu_group
 
-    def share_load_rejections(self, collective: bool = True) -> None:
+    def share_load_rejections(self) -> None:
         local: Dict[str, str] = {}
         for role, runner in self._select_runners():
             if role not in local:
@@ -158,17 +158,39 @@ class SchedulerWeightUpdaterManager:
                 )
                 if reason is not None:
                     local[role] = reason
+
+        elastic_ep = get_exec().moe.elastic_ep_backend is not None
+        ep_join_mode = get_exec().moe.ep_join_mode if elastic_ep else None
+        store = get_global_tcp_store() if elastic_ep else None
+        store_key = "weight_updater/startup_rejections"
+
         per_rank = [local]
-        if collective and torch.distributed.is_initialized():
-            world = get_world_group()
+        if ep_join_mode is not None:
+            if store is not None and store.check([store_key]):
+                per_rank.append(
+                    msgspec.json.decode(store.get(store_key), type=Dict[str, str])
+                )
+        elif torch.distributed.is_initialized():
+            world = get_parallel().world_group
             if world.world_size > 1:
                 per_rank = [None] * world.world_size
                 torch.distributed.all_gather_object(
                     per_rank, local, group=world.cpu_group
                 )
+
         for rejections in per_rank:
             for role, reason in rejections.items():
                 self._startup_rejections.setdefault(role, reason)
+
+        if (
+            ep_join_mode is None
+            and store is not None
+            and (
+                not torch.distributed.is_initialized()
+                or get_parallel().world_group.rank_in_group == 0
+            )
+        ):
+            store.set(store_key, msgspec.json.encode(self._startup_rejections))
 
     @contextmanager
     def _observe_weight_load(self, source: str) -> Iterator[None]:
@@ -263,7 +285,6 @@ class SchedulerWeightUpdaterManager:
     def _session_selector(
         self, req_selector: str
     ) -> Tuple[Optional[str], Optional[str]]:
-        """Keep session loads within the roles opened by begin_weight_update."""
         if req_selector == "all":
             return self._session.selector, None
         if _parse_runner_selector(req_selector) <= _parse_runner_selector(
@@ -279,7 +300,6 @@ class SchedulerWeightUpdaterManager:
     def _first_load_rejection(
         self, runners: List[Tuple[str, Any]], op: str, selector: str = "all"
     ) -> Optional[str]:
-        """The first startup-determined, rank-uniform reason a runner refuses ``op``."""
         for role in _parse_runner_selector(selector):
             if role in self._startup_rejections:
                 return self._startup_rejections[role]
@@ -300,18 +320,6 @@ class SchedulerWeightUpdaterManager:
                 message="update_weights_from_distributed must run between "
                 "begin_weight_update() and end_weight_update()",
             )
-        selector, error = self._session_selector(recv_req.selector)
-        if error is not None:
-            return UpdateWeightsFromDistributedReqOutput(success=False, message=error)
-        runners = self._select_runners(selector)
-        rejection = self._first_load_rejection(
-            runners, "update_weights_from_distributed", selector
-        )
-        if rejection is not None:
-            logger.error(rejection)
-            return UpdateWeightsFromDistributedReqOutput(
-                success=False, message=rejection
-            )
         with self._observe_weight_load("distributed"):
             self.scheduler.wait_for_launched_forward()
             # only the target runner joined the update group; drafts load its receive
@@ -328,7 +336,21 @@ class SchedulerWeightUpdaterManager:
                 success, message = False, f"Failed to receive weights: {e}"
                 logger.error(message)
             else:
-                success, message = self._load_into_selected_runners(weights, selector)
+                selector, error = self._session_selector(recv_req.selector)
+                if error is not None:
+                    success, message = False, error
+                else:
+                    runners = self._select_runners(selector)
+                    rejection = self._first_load_rejection(
+                        runners, "update_weights_from_distributed", selector
+                    )
+                    if rejection is not None:
+                        logger.error(rejection)
+                        success, message = False, rejection
+                    else:
+                        success, message = self._load_into_selected_runners(
+                            weights, selector
+                        )
             if success:
                 self._session = msgspec.structs.replace(
                     self._session, loaded_weights=True
@@ -470,17 +492,11 @@ class SchedulerWeightUpdaterManager:
         # Restoring packed weights already mutates storage. Check every runner
         # before touching any of them, including sessions used by P2P/RDMA
         # writers which bypass update_weights_from_tensor/distributed.
-        for role in _parse_runner_selector(recv_req.selector):
-            if role in self._startup_rejections:
-                return BeginWeightUpdateReqOutput(
-                    success=False, message=self._startup_rejections[role]
-                )
-        for _, runner in runners:
-            error = _unsupported_derived_weight_cache_error(
-                runner.weight_updater.get_model()
-            )
-            if error is not None:
-                return BeginWeightUpdateReqOutput(success=False, message=error)
+        rejection = self._first_load_rejection(
+            runners, "begin_weight_update", recv_req.selector
+        )
+        if rejection is not None:
+            return BeginWeightUpdateReqOutput(success=False, message=rejection)
         self.scheduler.wait_for_launched_forward()
         for _, runner in runners:
             runner.weight_updater.begin_weight_update()

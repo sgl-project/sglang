@@ -143,7 +143,6 @@ class NvFp4OnlineConfig(ModelOptQuantConfig):
         self.set_quantize_dense_linears(True)
 
     def set_quantize_dense_linears(self, quantize_dense_linears: bool) -> None:
-        """Dense models convert their linears; MoE models opt in by env."""
         self.quantize_dense_linears = (
             quantize_dense_linears or envs.SGLANG_NVFP4_ONLINE_DENSE_LINEAR.get()
         )
@@ -156,8 +155,6 @@ class NvFp4OnlineConfig(ModelOptQuantConfig):
         )
 
     def _is_fp4_ignored(self, prefix: str) -> bool:
-        # is_layer_skipped matches a fused layer only through its shard names,
-        # so also accept the fused name itself (e.g. mlp.gate_up_proj).
         return any(
             _module_path_match(ignored, prefix) for ignored in self.fp4_ignored_layers
         ) or is_layer_skipped(
@@ -235,14 +232,6 @@ class NvFp4OnlineConfig(ModelOptQuantConfig):
 
 
 class NvFp4OnlineLinearMethod(LinearMethodBase):
-    """Converts a dense linear to NVFP4 at load time.
-
-    Activations get one FP32 scale per token, which the FP4 GEMM applies as a
-    per-row alpha; only the FlashInfer cute-dsl epilogue does that. Shards the
-    FP4 GEMM cannot serve (N or K not a multiple of FP4_GEMM_ALIGNMENT, or a
-    non-BF16/FP16 weight such as an FP32 router) stay in source precision.
-    """
-
     def __init__(self) -> None:
         backend = get_fp4_gemm_runner_backend()
         if not backend.is_flashinfer_cutedsl():
@@ -351,11 +340,7 @@ class NvFp4OnlineLinearMethod(LinearMethodBase):
             per_token_activation=True,
             backend="cute-dsl",
             out_scale=layer.weight_scale_2,
-            # With one row, mm_fp4 takes its scalar-alpha path, which in
-            # FlashInfer < 0.7.6 reads alpha before griddepcontrol.wait; under
-            # PDL in a CUDA graph (bs=1 decode) the GEMM then writes zeros.
-            # Fixed upstream in flashinfer-ai/flashinfer#7288; drop this once
-            # the pin reaches 0.7.6.
+            # FlashInfer < 0.7.6 (flashinfer#7288): scalar-alpha PDL race on bs=1 CUDA graph.
             enable_pdl=False if x_2d.shape[0] == 1 else None,
         )
         out = fp4_gemm(
