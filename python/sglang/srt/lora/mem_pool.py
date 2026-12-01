@@ -375,6 +375,37 @@ class LoRAMemoryPool:
 
         return any(isinstance(m, FusedMoE) for m in base_model.modules())
 
+    @staticmethod
+    def _get_routed_moe_layer_ids(base_model: torch.nn.Module) -> Set[int]:
+        """Decoder layers holding a *routed* FusedMoE (not a shared expert).
+
+        Hybrid models (DeepSeek-V3, Llama-4-Maverick, ...) interleave dense
+        MLPs with MoE blocks, so the 4D `*_moe` per-expert buffer only needs
+        to be materialised for the layers that actually own a routed FusedMoE.
+        """
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+        layer_ids: Set[int] = set()
+        for name, module in base_model.named_modules():
+            if not isinstance(module, FusedMoE):
+                continue
+            if getattr(module, "is_shared_fused_moe", False):
+                continue
+            if (layer_id := get_layer_id(name)) is not None:
+                layer_ids.add(layer_id)
+        return layer_ids
+
+    @staticmethod
+    def _get_shared_fused_moe_layer_ids(base_model: torch.nn.Module) -> Set[int]:
+        """Decoder layers holding a shared-expert FusedMoE."""
+        layer_ids: Set[int] = set()
+        for name, module in base_model.named_modules():
+            if not getattr(module, "is_shared_fused_moe", False):
+                continue
+            if (layer_id := get_layer_id(name)) is not None:
+                layer_ids.add(layer_id)
+        return layer_ids
+
     def _get_num_local_experts(self, base_model: torch.nn.Module) -> int:
         """Resident factor count; new MoE LoRA providers use EP-local factors."""
         total = self._get_num_experts(base_model)
@@ -616,6 +647,11 @@ class LoRAMemoryPool:
             name: self._get_dense_module_layer_ids(base_model, name)
             for name in self.target_modules & {"gate_up_proj", "down_proj"}
         }
+        # Which decoder layers actually carry a (routed / shared) FusedMoE.
+        # Allocating the 4D per-expert buffers for every layer wastes HBM on
+        # hybrid models whose layers are mostly dense.
+        routed_moe_layer_ids = self._get_routed_moe_layer_ids(base_model)
+        shared_moe_layer_ids = self._get_shared_fused_moe_layer_ids(base_model)
 
         def alloc_per_layer(
             module_key: str,
@@ -667,12 +703,24 @@ class LoRAMemoryPool:
                             module_name, get_lora_shape_fn, layer_ids
                         )
 
-                    # MoE expert version (4D)
+                    # MoE expert version (4D), only for layers that own a
+                    # routed FusedMoE. Single-module tests without a
+                    # `layers.X.` name fall back to `None` (all layers).
                     moe_key = f"{module_name}_moe"
-                    buffer[moe_key] = alloc_per_layer(moe_key, get_lora_shape_fn)
+                    if routed_moe_layer_ids:
+                        buffer[moe_key] = alloc_per_layer(
+                            moe_key, get_lora_shape_fn, routed_moe_layer_ids
+                        )
+                    elif not shared_moe_layer_ids:
+                        buffer[moe_key] = alloc_per_layer(moe_key, get_lora_shape_fn)
 
                     # Shared-expert MoE version (4D, separate sink namespace).
-                    if self._has_shared_fused_moe(base_model):
+                    if shared_moe_layer_ids:
+                        shared_moe_key = f"{module_name}_shared_moe"
+                        buffer[shared_moe_key] = alloc_per_layer(
+                            shared_moe_key, get_lora_shape_fn, shared_moe_layer_ids
+                        )
+                    elif self._has_shared_fused_moe(base_model):
                         shared_moe_key = f"{module_name}_shared_moe"
                         buffer[shared_moe_key] = alloc_per_layer(
                             shared_moe_key, get_lora_shape_fn
@@ -1157,6 +1205,9 @@ class LoRAMemoryPool:
                 c = get_stacked_multiply(name, self.base_model)
                 max_r = self.max_lora_rank
                 target_buffer = self.A_buffer[name][layer_id]
+                # Layer pruned out of the hybrid per-layer allocation.
+                if target_buffer is None:
+                    continue
                 weights_cache_key = temp_A_cache_keys[name]
 
                 if name in [
@@ -1298,6 +1349,9 @@ class LoRAMemoryPool:
                 if name not in active_target_modules:
                     continue
                 target_buffer = self.B_buffer[name][layer_id]
+                # Layer pruned out of the hybrid per-layer allocation.
+                if target_buffer is None:
+                    continue
                 weights_cache_key = temp_B_cache_keys[name]
 
                 if name in [

@@ -572,5 +572,74 @@ class TestMaxRankSpacedDenseLoad(unittest.TestCase):
         torch.testing.assert_close(pool.B_buffer["qkv_proj"][0][0], expected_b)
 
 
+class TestHybridMoELayerPruning(unittest.TestCase):
+    def test_prunes_moe_buffers_on_dense_layers_and_skips_none_on_load(self):
+        class _FakeFusedMoE(torch.nn.Module):
+            def __init__(self, shared: bool = False):
+                super().__init__()
+                self.is_shared_fused_moe = shared
+                self.w = torch.nn.Parameter(torch.zeros(1))
+
+        class _Block(torch.nn.Module):
+            def __init__(self, *, dense: bool, shared_moe: bool = False):
+                super().__init__()
+                self.mlp = torch.nn.Module()
+                if dense:
+                    self.mlp.gate_up_proj = torch.nn.Linear(8, 8, bias=False)
+                else:
+                    self.mlp.experts = _FakeFusedMoE(shared=False)
+                    if shared_moe:
+                        self.mlp.shared_experts = _FakeFusedMoE(shared=True)
+
+        base_model = torch.nn.Module()
+        base_model.config = types.SimpleNamespace()
+        base_model.model = torch.nn.Module()
+        base_model.model.layers = torch.nn.ModuleList(
+            [
+                _Block(dense=True),
+                _Block(dense=False),
+                _Block(dense=True),
+                _Block(dense=False, shared_moe=True),
+            ]
+        )
+
+        pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
+        pool.target_modules = {"gate_up_proj"}
+        pool.num_layer = 4
+        pool.lora_layer_ids = {0, 1, 2, 3}
+        pool.max_lora_rank = 4
+        pool.dtype = torch.float32
+        pool.lora_added_tokens_size = 0
+        pool.has_embed_tokens_lora = False
+        pool.has_lm_head_lora = False
+        pool.A_buffer = {}
+        pool.B_buffer = {}
+        pool._get_num_local_experts = lambda _m: 4
+        pool.get_lora_A_shape = lambda *a: (2, 4, 4, 8)
+        pool.get_lora_B_shape = lambda *a: (2, 4, 8, 4)
+
+        moe_stub = types.ModuleType("sglang.srt.layers.moe.fused_moe_triton.layer")
+        moe_stub.FusedMoE = _FakeFusedMoE
+        with mock.patch.dict(
+            "sys.modules",
+            {"sglang.srt.layers.moe.fused_moe_triton.layer": moe_stub},
+        ):
+            pool.init_buffers(base_model)
+
+        for buf in (pool.A_buffer, pool.B_buffer):
+            self.assertEqual(
+                [t is not None for t in buf["gate_up_proj"]],
+                [True, False, True, False],
+            )
+            self.assertEqual(
+                [t is not None for t in buf["gate_up_proj_moe"]],
+                [False, True, False, True],
+            )
+            self.assertEqual(
+                [t is not None for t in buf["gate_up_proj_shared_moe"]],
+                [False, False, False, True],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
