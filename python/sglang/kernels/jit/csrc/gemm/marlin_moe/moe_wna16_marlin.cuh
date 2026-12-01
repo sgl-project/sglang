@@ -952,7 +952,8 @@ template <
     bool kHasBias,
     bool kExpertIdsAreSorted,
     bool kZeroInactiveOutput,
-    bool kHasInactivePrefixCount>
+    bool kHasInactivePrefixCount,
+    int kVerifyK = 0>
 void moe_wna16_marlin_gemm(
     tvm::ffi::TensorView a,
     tvm::ffi::TensorView c,
@@ -1215,6 +1216,55 @@ void moe_wna16_marlin_gemm(
 
   // Early return for zero-size M (moved after all validation)
   if (size_m == 0) return;
+
+  if constexpr (kVerifyK != 0) {
+    // Tuned on H200 for speculative-verify batches: 16 x 256 x 64 tiles, 128 threads, 3 stages. NVFP4 also
+    // gives each (M block, N tile) one CTA over all of K instead of the split-K schedule MXFP8 keeps.
+    auto launch = [&](auto fp4_tag) {
+      constexpr bool kFp4 = decltype(fp4_tag)::value;
+      constexpr int kCtasPerSm = kFp4 ? 4 : 3;
+      constexpr auto kernel = device::marlin_moe::Marlin<
+          scalar_t,
+          (kFp4 ? kFE2M1f : kFE4M3fn).id(),
+          (kFp4 ? kFE4M3fn : kBFloat16).id(),
+          128,
+          1,
+          16,
+          4,
+          false,
+          3,
+          (kFp4 ? 1 : 2),
+          false,
+          kIsEP,
+          kHasBias,
+          kExpertIdsAreSorted,
+          kZeroInactiveOutput,
+          kHasInactivePrefixCount,
+          (kFp4 ? kVerifyK : 0)>;
+      int smem = 0;
+      RuntimeDeviceCheck(cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+      smem = smem / kCtasPerSm - device::marlin_moe::kSharedMemoryLaunchReserve;
+      RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+      const int blocks = kFp4 ? static_cast<int>(expert_ids.size(0) * (size_n / 256)) : sms * kCtasPerSm;
+      // clang-format off
+      kernel<<<blocks, 128, smem, stream>>>(
+          static_cast<const int4*>(a.data_ptr()), static_cast<const int4*>(b_q_weight.data_ptr()),
+          static_cast<int4*>(c.data_ptr()), static_cast<int4*>(c_tmp.data_ptr()),
+          static_cast<const int4*>(b_bias.data_ptr()), static_cast<const int4*>(b_scales.data_ptr()),
+          static_cast<const uint16_t*>(global_scale.data_ptr()), static_cast<const int4*>(b_zeros.data_ptr()),
+          static_cast<const int*>(g_idx.data_ptr()), static_cast<const int32_t*>(sorted_token_ids.data_ptr()),
+          static_cast<const int32_t*>(expert_ids.data_ptr()), static_cast<const int32_t*>(num_tokens_post_padded.data_ptr()),
+          static_cast<const float*>(topk_weights.data_ptr()), static_cast<int>(top_k), mul_topk_weights, is_ep,
+          static_cast<int>(num_groups), static_cast<int>(size_m), static_cast<int>(size_n), static_cast<int>(size_k),
+          static_cast<int*>(workspace.data_ptr()), has_bias, use_atomic_add, use_fp32_reduce, smem);
+      // clang-format on
+    };
+    if (b_q_type == kFE2M1f)
+      launch(std::true_type{});
+    else
+      launch(std::false_type{});
+    return;
+  }
 
   device::marlin_moe::
       marlin_mm<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
