@@ -555,6 +555,7 @@ class Scheduler(
     kv_checksum_computer: Optional[KvChecksumComputer] = None
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    _rust_cancel_retirement_scope: Optional[str] = None
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
@@ -839,6 +840,7 @@ class Scheduler(
         self.init_request_receiver()
 
         self.maybe_init_decode_offload_manager()
+        self.init_rust_cancel_retirement_scope()
 
         self.init_batch_result_processor()
 
@@ -6706,7 +6708,17 @@ class Scheduler(
             return type(cache.tree_core) is RustUnifiedTreeCore
         return False
 
-    def _cancellation_retirement_scope_error(self, req: Optional[Req] = None) -> str:
+    def init_rust_cancel_retirement_scope(self) -> None:
+        if self.rust_server is None:
+            return
+        # Wait until the real MM receiver, OCR runtime and cache owners exist.
+        # Dynamic HiCache storage attach cannot change support: the required
+        # hierarchical-cache topology is already excluded.
+        verdict = self._cancellation_retirement_static_scope_error()
+        self._rust_cancel_retirement_scope = verdict
+        self.rust_server.server.set_cancel_retirement_scope(verdict)
+
+    def _cancellation_retirement_static_scope_error(self) -> str:
         if not envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.get():
             return "feature_disabled"
         parallel = get_parallel()
@@ -6723,7 +6735,7 @@ class Scheduler(
             )
         ):
             return "distributed_scheduler"
-        if get_disagg().disaggregation_mode != "null":
+        if self.disaggregation_mode != DisaggregationMode.NULL:
             return "disaggregated_scheduler"
         if (
             not self._cancellation_retirement_cache_supported()
@@ -6737,7 +6749,7 @@ class Scheduler(
             or get_memory().enable_unified_cache_external_linker
             or get_memory().radix_cache_backend is not None
             or self.tree_cache.req_to_token_pool.holds_state_slots
-            or decode_offloads_kvcache()
+            or self.decode_offload_manager is not None
         ):
             return "unsupported_cache_ownership"
         if use_mlx():
@@ -6745,14 +6757,19 @@ class Scheduler(
         if (
             not self.spec_algorithm.is_none()
             or self.dllm_config is not None
-            or is_unlimited_ocr_v2(self.model_config.hf_config)
+            or self.uocr_runtime is not None
             or self.model_config.is_multimodal
-            or (
-                get_disagg().language_only
-                and get_disagg().encoder_transfer_backend in ("zmq_to_scheduler", "mooncake")
-            )
+            or self.mm_receiver is not None
         ):
             return "unsupported_execution_mode"
+        return ""
+
+    def _cancellation_retirement_scope_error(self, req: Optional[Req] = None) -> str:
+        reason = self._rust_cancel_retirement_scope
+        if reason is None:
+            reason = self._cancellation_retirement_static_scope_error()
+        if reason:
+            return reason
         if req is not None and (
             req.session is not None
             or req.session_id is not None

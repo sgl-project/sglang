@@ -279,8 +279,6 @@ pub struct ServerArgs {
     /// `sampling_params.custom_params` keys the server itself adds to a
     /// request (none from a client); request logs and crash dumps leave them out.
     pub server_added_custom_params: Vec<String>,
-    /// Static cancellation receipt capability reported by the Python scheduler.
-    pub retirement_scope_error: Option<String>,
 }
 
 #[pyo3::pymethods]
@@ -350,7 +348,6 @@ impl ServerArgs {
         request_log,
         crash_dump,
         server_added_custom_params,
-        retirement_scope_error=None,
     ))]
     // The parameter list IS the schema; one keyword per field, all required.
     #[allow(clippy::too_many_arguments)]
@@ -418,7 +415,6 @@ impl ServerArgs {
         request_log: Option<RequestLogConfig>,
         crash_dump: bool,
         server_added_custom_params: Vec<String>,
-        retirement_scope_error: Option<String>,
     ) -> Self {
         Self {
             model_path,
@@ -484,7 +480,6 @@ impl ServerArgs {
             request_log,
             crash_dump,
             server_added_custom_params,
-            retirement_scope_error,
         }
     }
 }
@@ -557,7 +552,6 @@ impl Default for ServerArgs {
             request_log: None,
             crash_dump: false,
             server_added_custom_params: Vec::new(),
-            retirement_scope_error: None,
         }
     }
 }

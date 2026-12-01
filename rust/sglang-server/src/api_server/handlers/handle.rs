@@ -19,7 +19,6 @@ use crate::message::response::{
 use crate::multi_modality::worker::MmProcessor;
 use crate::tokenizer_manager::from_scheduler::ActivityCounter;
 use crate::tokenizer_manager::wiring::{AbortSource, RequestAdmission, TmEvent};
-use crate::utils::environ;
 use crate::utils::error::Error;
 use crate::utils::fsm::RequestState;
 
@@ -88,7 +87,6 @@ pub(crate) struct CoreMetadata {
     pub(super) incremental_streaming_output: bool,
     pub(super) allow_auto_truncate: bool,
     pub(super) skip_tokenizer_init: bool,
-    pub(super) retirement_scope_error: Option<String>,
     pub(super) deployment_info: crate::message::config::DeploymentInfo,
     pub(super) launch_server_info: Arc<serde_json::Map<String, serde_json::Value>>,
     pub(super) launch_model_info: Arc<serde_json::Map<String, serde_json::Value>>,
@@ -135,7 +133,6 @@ impl From<&ServerArgs> for CoreMetadata {
             incremental_streaming_output: args.incremental_streaming_output,
             allow_auto_truncate: args.allow_auto_truncate,
             skip_tokenizer_init: args.skip_tokenizer_init,
-            retirement_scope_error: args.retirement_scope_error.clone(),
             deployment_info: args.deployment_info.clone(),
             launch_server_info: args.launch_server_info.0.clone(),
             launch_model_info: args.launch_model_info.0.clone(),
@@ -216,10 +213,7 @@ impl CoreHandle {
                 mm_processor: SetOnce::new(),
                 instance_id: uuid::Uuid::new_v4().to_string(),
                 generations: Generations::default(),
-                retirements: RetirementRegistry::new(environ::env_bool(
-                    super::retirement::ENV_ENABLE,
-                    false,
-                )),
+                retirements: RetirementRegistry::default(),
                 metrics: config.metrics,
                 request_log: config.request_log,
                 dp_rank,

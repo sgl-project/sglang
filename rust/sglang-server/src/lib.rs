@@ -348,6 +348,11 @@ impl Server {
         self.rt.begin_drain(force);
     }
 
+    /// Publish cancellation receipt support after Python finishes scheduler setup.
+    pub fn set_cancel_retirement_scope(&self, verdict: &str) {
+        self.rt.set_cancel_retirement_scope(verdict);
+    }
+
     /// Python's `--warmups` finished: health may answer 200 once startup
     /// warmup has too. Only meaningful with `ServerArgs.custom_warmups_pending`.
     pub fn finish_custom_warmups(&self) {

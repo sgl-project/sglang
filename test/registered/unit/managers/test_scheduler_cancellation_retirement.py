@@ -71,9 +71,7 @@ def make_cpu_scheduler(send_output, *, cache_enabled=False, legacy_cache=False):
         token_to_kv_pool_allocator=scheduler.token_to_kv_pool_allocator,
         page_size=1,
     )
-    scheduler.model_config = SimpleNamespace(
-        is_multimodal=False, hf_config=SimpleNamespace(model_type="llama")
-    )
+    scheduler.model_config = SimpleNamespace(is_multimodal=False)
     if legacy_cache:
         scheduler.tree_cache = RadixCache(params)
     else:

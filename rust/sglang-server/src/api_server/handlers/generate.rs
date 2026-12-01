@@ -288,11 +288,17 @@ impl CoreHandle {
     /// IDs, and ID reuse. Every entry's abort comes here, and one by a
     /// non-empty `rid` tells the package's [`crate::AbortHook`] before anything
     /// ends.
-    pub(crate) fn abort(&self, rid: Option<&str>, ending: AbortEnding) -> bool {
-        if let (Some(hook), Some(rid)) = (&self.inner.abort_hook, rid)
+    pub(super) fn notify_named_abort(&self, rid: &str) {
+        if let Some(hook) = &self.inner.abort_hook
             && !rid.is_empty()
         {
             hook.named_abort(rid);
+        }
+    }
+
+    pub(crate) fn abort(&self, rid: Option<&str>, ending: AbortEnding) -> bool {
+        if let Some(rid) = rid {
+            self.notify_named_abort(rid);
         }
         self.inner
             .generations

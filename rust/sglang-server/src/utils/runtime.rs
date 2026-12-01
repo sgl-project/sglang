@@ -212,6 +212,10 @@ impl Runtime {
         self.core.begin_drain(force);
     }
 
+    pub fn set_cancel_retirement_scope(&self, verdict: &str) {
+        self.core.set_cancel_retirement_scope(verdict);
+    }
+
     /// Python's `--warmups` finished (see [`CoreHandle::finish_custom_warmups`]).
     pub fn finish_custom_warmups(&self) {
         self.core.finish_custom_warmups();
@@ -2306,7 +2310,7 @@ mod tests {
     /// (`/internal/peer`), and the gRPC `Abort`. An `abort_all` or an empty
     /// rid names no request, and does not.
     #[test]
-    fn every_abort_by_rid_reaches_the_abort_hook() {
+    fn every_named_abort_including_retirement_reaches_the_abort_hook() {
         use crate::message::ids::Rid;
         use crate::message::io_struct::{AbortReq, ControlRequest};
         use std::io::Write;
@@ -2377,8 +2381,24 @@ mod tests {
                 };
                 client.abort(request).await.expect("Abort RPC");
             }
+            rt.set_cancel_retirement_scope("");
+            for _ in 0..2 {
+                let err = client
+                    .abort(proto::AbortRequest {
+                        rid: "package-only".into(),
+                        wait_for_retirement_ms: Some(0),
+                        cancellation_id: "op-package-only".into(),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+            }
         });
-        assert_eq!(*named.0.lock().unwrap(), ["http", "relayed", "grpc"]);
+        assert_eq!(
+            *named.0.lock().unwrap(),
+            ["http", "relayed", "grpc", "package-only"]
+        );
         rt.request_shutdown();
     }
 
