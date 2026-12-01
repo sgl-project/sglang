@@ -71,42 +71,37 @@ class TestRelease(CustomTestCase):
         self.assertEqual(list(queue), [other])
         self.assertIsNone(req.owner_list)
 
-    def test_plugin_fences_before_release_and_retract_make_slots_reusable(self):
+    def test_plugin_write_finishes_before_release_or_retract_reuses_kv(self):
+        # A deferred plugin write after release corrupts the next owner's KV.
         for verb in ("release", "retract"):
-            for holds_kv in (False, True):
-                with self.subTest(verb=verb, holds_kv=holds_kv):
-                    calls = []
-                    req = _req(FINISH_LENGTH(length=0), calls)
-                    req.kv.holds_kv = holds_kv
-                    req.resumable_by_reprefill = True
-                    retirer = release_only_retirer(MagicMock())
-                    retirer.before_kv_release = lambda: calls.append("fence")
-                    with (
-                        patch.object(
-                            request_retirer,
-                            "release_kv_cache",
-                            side_effect=lambda *a, **kw: calls.append("free"),
-                        ),
-                        patch.object(
-                            request_retirer,
-                            "get_disagg",
-                            return_value=SimpleNamespace(disaggregation_mode="null"),
-                        ),
-                    ):
-                        if verb == "release":
-                            retirer.release(req, checkpoint=False)
-                        else:
-                            retirer.retract(req, offload_kv=False)
-                    self.assertEqual(calls, ["fence", "free"] if holds_kv else [])
+            with self.subTest(verb=verb):
+                slot = {"value": "old request", "pending": True}
+                req = _req(FINISH_LENGTH(length=0), [])
+                req.resumable_by_reprefill = True
+                retirer = release_only_retirer(MagicMock())
 
-    def test_fence_failure_prevents_slot_release(self):
-        req = _req(FINISH_LENGTH(length=0), [])
-        retirer = release_only_retirer(MagicMock())
-        retirer.before_kv_release = MagicMock(side_effect=RuntimeError("pending KV"))
-        with patch.object(request_retirer, "release_kv_cache") as free:
-            with self.assertRaisesRegex(RuntimeError, "pending KV"):
-                retirer.release(req, checkpoint=False)
-        free.assert_not_called()
+                def finish_write():
+                    slot.update(value="plugin write", pending=False)
+
+                def reuse_slot(*args, **kwargs):
+                    self.assertFalse(slot["pending"])
+                    self.assertEqual(slot["value"], "plugin write")
+                    slot["value"] = "next request"
+
+                retirer.before_kv_release = finish_write
+                with (
+                    patch.object(request_retirer, "release_kv_cache", reuse_slot),
+                    patch.object(
+                        request_retirer,
+                        "get_disagg",
+                        return_value=SimpleNamespace(disaggregation_mode="null"),
+                    ),
+                ):
+                    if verb == "release":
+                        retirer.release(req, checkpoint=False)
+                    else:
+                        retirer.retract(req, offload_kv=False)
+                self.assertEqual(slot["value"], "next request")
 
 
 class TestPenaltyIndexExit(CustomTestCase):

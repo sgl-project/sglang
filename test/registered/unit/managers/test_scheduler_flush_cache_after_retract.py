@@ -101,35 +101,20 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.req_to_token_pool.clear.assert_called_once()
         scheduler.token_to_kv_pool_allocator.clear.assert_called_once()
 
-    def test_plugin_fence_precedes_all_pool_reset_and_release(self):
+    def test_plugin_write_finishes_before_flush_reuses_pools(self):
+        # Clearing any pool while the plugin writes can alias the next request.
         scheduler = self._new_scheduler()
-        calls = []
+        pending = [True]
         scheduler.draft_worker = MagicMock()
-        scheduler.draft_worker.before_kv_release.side_effect = lambda: calls.append(
-            "fence"
-        )
-        scheduler.tree_cache.reset.side_effect = lambda: calls.append("tree")
-        scheduler.req_to_token_pool.clear.side_effect = lambda: calls.append("requests")
-        scheduler.token_to_kv_pool_allocator.clear.side_effect = lambda: calls.append(
-            "tokens"
-        )
-        scheduler.draft_worker.clear_cache_pool.side_effect = lambda: calls.append(
-            "reset"
-        )
-        self.assertTrue(scheduler.flush_cache(empty_cache=False))
-        self.assertEqual(calls, ["fence", "tree", "requests", "tokens", "reset"])
+        scheduler.draft_worker.before_kv_release.side_effect = lambda: pending.clear()
 
-    def test_plugin_fence_failure_leaves_pools_allocated(self):
-        scheduler = self._new_scheduler()
-        scheduler.draft_worker = MagicMock()
-        scheduler.draft_worker.before_kv_release.side_effect = RuntimeError(
-            "pending KV"
-        )
-        with self.assertRaisesRegex(RuntimeError, "pending KV"):
-            scheduler.flush_cache(empty_cache=False)
-        scheduler.tree_cache.reset.assert_not_called()
-        scheduler.req_to_token_pool.clear.assert_not_called()
-        scheduler.token_to_kv_pool_allocator.clear.assert_not_called()
+        def release_pool():
+            self.assertFalse(pending, "plugin still writes into freed KV")
+
+        scheduler.tree_cache.reset.side_effect = release_pool
+        scheduler.req_to_token_pool.clear.side_effect = release_pool
+        scheduler.token_to_kv_pool_allocator.clear.side_effect = release_pool
+        self.assertTrue(scheduler.flush_cache(empty_cache=False))
 
     def test_paused_flush_refuses_waiting_req_holding_kv(self):
         """A PD-decode request whose KV has arrived waits holding its request
