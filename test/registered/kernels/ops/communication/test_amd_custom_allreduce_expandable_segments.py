@@ -25,7 +25,8 @@ WORLD_SIZE = 2
 NUMEL = 64 * 1024
 # A staging buffer smaller than the input, so the deterministic path reduces it
 # in pieces; 2.5 buffers of fp32 input also leaves a partial piece at the end.
-SMALL_MAX_SIZE = 256 * 1024
+# gfx1250 cannot export the uncached meta buffer sized from a 256 KB one.
+SMALL_MAX_SIZE = 2 * 1024 * 1024
 OVERSIZED_NUMEL = SMALL_MAX_SIZE // 4 * 5 // 2
 
 
