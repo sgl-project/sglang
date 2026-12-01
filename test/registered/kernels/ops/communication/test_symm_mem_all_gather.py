@@ -229,6 +229,84 @@ def test_dp_rows_gather_matches_all_reduce_gather() -> None:
         assert torch.equal(out.view(torch.int16), expected.view(torch.int16)), step
 
 
+DP_ROWS_SHIFTED_ROWS = 32
+DP_ROWS_SHIFTED_LOOP = 16
+# Arbitrary; far longer than the other blocks' copy-out of these rows takes.
+DP_ROWS_WRITER_DELAY_NS = 50_000
+
+
+def _shifted_counts(num_dp: int, it: int) -> list[int]:
+    # At H=2048 the copy-out partition is 16 rows (4 blocks of 1024 chunks); these
+    # starts fall inside it, so a writer's rows cross the blocks that copy them out.
+    head = [[1, 4], [4, 1], [3, 9], [9, 3]][it % 4]
+    return (head + [(it + g) % 5 + 1 for g in range(num_dp)])[:num_dp]
+
+
+@pytest.mark.parametrize("writer_delay_ns", [0, DP_ROWS_WRITER_DELAY_NS])
+@torch.inference_mode()
+def test_dp_rows_gather_writer_start_off_partition(writer_delay_ns: int) -> None:
+    """Every writer's rows must land when its start is not on a copy-out block boundary,
+    in eager calls and in CUDA-graph replays, with fresh rows on every call. With the
+    writer's block 0 delayed, a copy-out that reads rows another block stored without
+    waiting for that block returns the previous call's rows."""
+    nccl_group = _init_nccl_group_once()
+    state = _init_dp_rows_state_once()
+    world_size, rank = state.world_size, state.rank_in_group
+    if state.symm_mem_hdl.multicast_ptr == 0:
+        pytest.skip(f"multimem multicast unavailable for world_size={world_size}")
+    device = torch.device(f"cuda:{int(os.environ['LOCAL_RANK'])}")
+    attn_tp, num_dp = 2, world_size // 2
+    dp, writes = rank // attn_tp, rank % attn_tp == 0
+    rows = DP_ROWS_SHIFTED_ROWS
+    local = torch.empty(rows, DP_ROWS_HIDDEN, dtype=torch.bfloat16, device=device)
+    out = torch.empty_like(local)
+    start = torch.zeros((), dtype=torch.int64, device=device)
+    num = torch.zeros((), dtype=torch.int64, device=device)
+    counts_gpu = torch.zeros(num_dp, dtype=torch.int64, device=device)
+
+    def gather() -> None:
+        dp_rows_gather_inner(
+            state,
+            out,
+            local,
+            start=start,
+            num=num,
+            counts=counts_gpu,
+            writes=writes,
+            writer_delay_ns=writer_delay_ns,
+        )
+
+    def check(it: int, run) -> None:
+        counts = _shifted_counts(num_dp, it)
+        starts = [sum(counts[:g]) for g in range(num_dp)]
+        gen = torch.Generator(device=device).manual_seed(1000 * it + dp)
+        local.copy_(torch.randn(local.shape, generator=gen, device=device))
+        if not writes:
+            local.fill_(7.0)
+        expected = torch.zeros_like(out)
+        if writes:
+            expected[starts[dp] : starts[dp] + counts[dp]] = local[: counts[dp]]
+        dist.all_reduce(expected, group=nccl_group)
+        start.fill_(starts[dp])
+        num.fill_(counts[dp])
+        counts_gpu.copy_(torch.tensor(counts, dtype=torch.int64))
+        out.fill_(float(it))
+        run()
+        torch.cuda.synchronize()
+        assert torch.equal(out.view(torch.int16), expected.view(torch.int16)), (
+            it,
+            counts,
+        )
+
+    for it in range(DP_ROWS_SHIFTED_LOOP):
+        check(it, gather)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gather()
+    for it in range(DP_ROWS_SHIFTED_LOOP, 2 * DP_ROWS_SHIFTED_LOOP):
+        check(it, graph.replay)
+
+
 if __name__ == "__main__":
     # multimem multicast needs world_size in {4, 6, 8} (cc9) or {6, 8} (cc10);
     # unsupported sizes self-skip via the multicast_ptr guard above.
