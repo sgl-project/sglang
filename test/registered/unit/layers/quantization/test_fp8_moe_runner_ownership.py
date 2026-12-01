@@ -124,6 +124,62 @@ class TestMoePaddingEnv(CustomTestCase):
 
 
 class TestFp8MoEAiterQuantInfo(CustomTestCase):
+    def test_native_fp4_weight_layout_follows_interleave_env(self):
+        for interleaved in (True, False):
+            with self.subTest(interleaved=interleaved):
+                method = Fp8MoEMethod(
+                    Fp8Config(
+                        is_checkpoint_fp8_serialized=True,
+                        weight_block_size=[128, 128],
+                        is_fp4_experts=True,
+                    )
+                )
+                layer = torch.nn.Module()
+                for name, shape in (
+                    ("w13_weight", (1, 256, 64)),
+                    ("w2_weight", (1, 128, 64)),
+                    ("w13_weight_scale_inv", (1, 256, 4)),
+                    ("w2_weight_scale_inv", (1, 128, 4)),
+                ):
+                    layer.register_parameter(
+                        name,
+                        torch.nn.Parameter(
+                            torch.ones(shape, dtype=torch.uint8),
+                            requires_grad=False,
+                        ),
+                    )
+
+                shuffle_modes = []
+
+                def shuffle_scale(scale, num_experts, gu_intv, gate_up):
+                    shuffle_modes.append(bool(gu_intv))
+                    return scale
+
+                def shuffle_weight(weight, *, is_guinterleave, gate_up):
+                    shuffle_modes.append(bool(is_guinterleave))
+                    return weight
+
+                with (
+                    envs.SGLANG_USE_AITER_MOE_GU_ITLV.override(interleaved),
+                    patch.object(fp8_module, "_use_aiter", True),
+                    patch.object(fp8_module, "_is_gfx1250_supported", False),
+                    patch.object(fp8_module, "_is_shuffle_moe_mxfp4", True),
+                    patch.object(
+                        fp8_module, "_require_fp4_dtype", return_value=torch.uint8
+                    ),
+                    patch.object(fp8_module, "shuffle_scale", shuffle_scale),
+                    patch.object(fp8_module, "shuffle_weight", shuffle_weight),
+                    patch.object(
+                        fp8_module,
+                        "get_moe_a2a_backend",
+                        return_value=SimpleNamespace(is_megamoe=lambda: False),
+                    ),
+                ):
+                    method.process_weights_after_loading_block_quant(layer)
+
+                self.assertEqual(shuffle_modes, [interleaved] * 4)
+                self.assertIs(layer._aiter_gate_up_interleaved, interleaved)
+
     def test_block_fp8_forwards_separated_layout_and_clamp(self):
         method = Fp8MoEMethod(
             Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
