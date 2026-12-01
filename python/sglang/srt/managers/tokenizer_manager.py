@@ -3062,10 +3062,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 marked_abort = False
 
                 def _resolve_dispatch_unknown() -> None:
+                    replay = False
                     if marked_abort:
-                        self._cancel_retirement_abort_marks.pop(cancellation_id, None)
-                        if self.rid_to_state.get(rid) is state:
-                            state.abort_sent = False
+                        marked_state = self._cancel_retirement_abort_marks.pop(
+                            cancellation_id, None
+                        )
+                        if marked_state is state:
+                            replay = self._restore_rejected_abort(
+                                rid, instance_id, state
+                            )
                     registry.resolve(
                         CancellationRetirementOutput(
                             rid=rid,
@@ -3075,6 +3080,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             reason="Cancellation dispatch failed; retirement is unknown",
                         )
                     )
+                    if replay:
+                        self._replay_deferred_abort(rid)
 
                 try:
                     enqueue_future = self._dispatch_to_scheduler(
@@ -3121,37 +3128,42 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return response("pending", "Retirement has not been confirmed")
         return response(output.status, output.reason)
 
+    def _restore_rejected_abort(
+        self, rid: str, instance_id: str, state: ReqState
+    ) -> bool:
+        """Restore a rejected wait and return whether deferred abort needs replay."""
+        deferred_state = self._cancel_retirement_deferred_aborts.pop(instance_id, None)
+        current = self.rid_to_state.get(rid)
+        if current is not state or state.request_instance_id != instance_id:
+            return False
+        state.abort_sent = False
+        return deferred_state is state
+
+    def _replay_deferred_abort(self, rid: str) -> None:
+        try:
+            self.abort_request(rid)
+        except Exception:
+            logger.exception(
+                "Failed to replay ordinary abort for rejected retirement %s", rid
+            )
+
     def _handle_cancel_retirement_output(self, recv_obj: CancellationRetirementOutput):
         marks = getattr(self, "_cancel_retirement_abort_marks", None)
         marked_state = (
             marks.pop(recv_obj.cancellation_id, None) if marks is not None else None
         )
-        deferred_state = self._cancel_retirement_deferred_aborts.pop(
-            recv_obj.request_instance_id, None
-        )
-        replay_rid = None
+        replay = False
         if recv_obj.status == "unsupported" and marked_state is not None:
-            state = self.rid_to_state.get(recv_obj.rid)
-            if (
-                state is marked_state
-                and state.request_instance_id == recv_obj.request_instance_id
-            ):
-                # The scheduler rejected the operation before aborting. Restore
-                # ordinary cancellation only for the instance marked by this wait.
-                state.abort_sent = False
-                if deferred_state is state:
-                    replay_rid = recv_obj.rid
+            # The scheduler rejected the operation before aborting. Restore
+            # ordinary cancellation only for the instance marked by this wait.
+            replay = self._restore_rejected_abort(
+                recv_obj.rid, recv_obj.request_instance_id, marked_state
+            )
         registry = getattr(self, "_cancel_retirement_registry", None)
         if registry is not None:
             registry.resolve(recv_obj)
-        if replay_rid is not None:
-            try:
-                self.abort_request(replay_rid)
-            except Exception:
-                logger.exception(
-                    "Failed to replay ordinary abort for rejected retirement %s",
-                    replay_rid,
-                )
+        if replay:
+            self._replay_deferred_abort(recv_obj.rid)
 
     def abort_request(self, rid: str = "", abort_all: bool = False):
         # Empty rid would startswith-match every request on the scheduler.
