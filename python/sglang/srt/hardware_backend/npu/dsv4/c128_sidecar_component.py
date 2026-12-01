@@ -504,18 +504,15 @@ class C128SidecarComponent(TreeComponent):
             # pin it anyway.
             if cd.host_value is None and not self.tree_core.is_write_back:
                 return result
+            result.set_lock_uuid(self.component_type, None, lock_host=True)
             cd.host_lock_ref += 1
             self.tree_core._update_evictable_leaf_sets(node)
         return result
 
     def release_component_lock(self, node, params, lock_host=False) -> None:
-        if lock_host:
+        if lock_host and self.component_type in params.component_host_lock_uuids:
             cd = node.component_data[self.component_type]
-            if cd.host_lock_ref == 0:
-                return
-            # Mirror of `acquire`. write_back uses a pure counter.
-            if cd.host_value is None and not self.tree_core.is_write_back:
-                return
+            assert cd.host_lock_ref > 0
             cd.host_lock_ref -= 1
             self.tree_core._update_evictable_leaf_sets(node)
 
