@@ -33,7 +33,13 @@ pub fn resolve_media_work(
     input_ids: TokenIds,
     mm: MmData,
 ) -> Result<ResolvedMediaWork, MediaError> {
-    resolve_media_work_with_budget(input_ids, mm, sglang_mm::driver::MAX_REQUEST_BYTES)
+    resolve_media_work_with_budget(input_ids, mm, effective_byte_limit(None))
+}
+
+pub(crate) fn effective_byte_limit(limit: Option<u64>) -> u64 {
+    use sglang_mm::driver::MAX_REQUEST_BYTES;
+
+    limit.unwrap_or(MAX_REQUEST_BYTES).min(MAX_REQUEST_BYTES)
 }
 
 pub(crate) fn resolve_media_work_with_budget(

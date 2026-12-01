@@ -110,6 +110,8 @@ pub trait MmProcessor: Send + Sync {
     }
 
     /// A processor may lower the whole-request media budget before fetch.
+    /// The prefetch layer charges I/O sources. Processors overriding this
+    /// hook also need to apply the limit to inline input in `process`.
     fn media_byte_limit(&self) -> Option<u64> {
         None
     }
@@ -269,10 +271,8 @@ impl MmProcessor for BuiltinMmProcessor {
 
     fn process(&self, input_ids: TokenIds, mm: MmData) -> Result<MmProcessOutput, MediaError> {
         self.check_media(&mm).map_err(MediaError::Client)?;
-        let media = match self.media_byte_limit() {
-            Some(limit) => super::payload::resolve_media_work_with_budget(input_ids, mm, limit)?,
-            None => super::payload::resolve_media_work(input_ids, mm)?,
-        };
+        let limit = super::payload::effective_byte_limit(self.media_byte_limit());
+        let media = super::payload::resolve_media_work_with_budget(input_ids, mm, limit)?;
         let input_ids = (media.input_ids.iter())
             .map(|&id| {
                 i32::try_from(id)
@@ -1459,6 +1459,28 @@ mod tests {
         assert_eq!(meta["items"][0]["modality"].as_str(), Some("audio"));
         assert!(meta["token_ids"].is_nil());
         assert_eq!(meta["mrope_delta"].as_i64(), Some(0));
+    }
+
+    #[test]
+    fn builtin_audio_budget_rejects_inline_bytes_before_decode() {
+        use base64::Engine as _;
+
+        let ctx = MmContext::new(MmSpec::qwen3_asr(2, 1, 3, 64, 480_000), None).unwrap();
+        assert_eq!(ctx.processor.media_byte_limit(), Some(64));
+        let encoded = base64::engine::general_purpose::STANDARD.encode([0u8; 65]);
+        let result = process_to_buffers(
+            &ctx,
+            vec![7, 1, 2, 3, 9],
+            MmData {
+                audio_data: vec![MmItem::Source(format!("data:audio/wav;base64,{encoded}"))],
+                ..Default::default()
+            },
+        );
+        let error = result.err().expect("oversized inline audio was accepted");
+        assert!(
+            error.to_string().contains("request media byte budget"),
+            "{error}"
+        );
     }
 
     /// One request's ids and buffers, as the worker gets them: [`process`],

@@ -18,6 +18,8 @@ from transformers import WhisperFeatureExtractor
 
 SAMPLES = 16_001
 FRAMES_IN_FIXTURE = 104
+CHECKPOINT = "Qwen/Qwen3-ASR-0.6B"
+REVISION = "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
 
 
 def main() -> None:
@@ -27,27 +29,27 @@ def main() -> None:
         type=Path,
         default=Path(__file__).resolve().parents[1] / "fixtures/audio_parity",
     )
-    output = parser.parse_args().output_dir
+    parser.add_argument(
+        "--local-processor",
+        type=Path,
+        help="Directory containing the pinned processor's preprocessor_config.json",
+    )
+    args = parser.parse_args()
+    output = args.output_dir
     output.mkdir(parents=True, exist_ok=True)
 
     torch.set_num_threads(1)
-    # PCM16 samples match wav() in qwen3_asr.rs. The extractor settings match
-    # preprocessor_config.json at the checkpoint revision recorded below.
+    # PCM16 samples match wav() in qwen3_asr.rs.
     signal = ((np.arange(SAMPLES) % 251) * 16 - 2000).astype(np.float32) / 32768
-    extractor = WhisperFeatureExtractor(
-        sampling_rate=16_000,
-        n_fft=400,
-        hop_length=160,
-        feature_size=128,
-        chunk_length=30,
-        padding_value=0.0,
-        dither=0.0,
+    extractor = WhisperFeatureExtractor.from_pretrained(
+        args.local_processor or CHECKPOINT,
+        revision=REVISION,
     )
     result = extractor(
         [signal],
         sampling_rate=16_000,
         padding="max_length",
-        truncation=True,
+        truncation=False,
         return_attention_mask=True,
         return_tensors="pt",
         device="cpu",
@@ -63,8 +65,8 @@ def main() -> None:
     values = features[:, :, :FRAMES_IN_FIXTURE].tobytes()
     (output / f"{stem}.features.f32le").write_bytes(values)
     record = {
-        "checkpoint": "Qwen/Qwen3-ASR-0.6B",
-        "revision": "5eb144179a02acc5e5ba31e748d22b0cf3e303b0",
+        "checkpoint": CHECKPOINT,
+        "revision": REVISION,
         "generator": "tests/scripts/generate_qwen3_asr_parity.py",
         "platform": f"{platform.system()} {platform.machine()}",
         "torch": torch.__version__,
