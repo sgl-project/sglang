@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 
 _GREEDY_VARIANT = "greedy"
+_NO_DSA_SEED_VARIANT = "no_dsa_seed"
 
 
 @dataclass
@@ -324,6 +325,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             model_runner.model, "draft_step_fold"
         )
         self.draft_step_folds = []  # keeps the captured graphs' folds alive
+        self._draft_noseed_cuda_graph = (
+            envs.SGLANG_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get()
+        )
 
         # Capture
         try:
@@ -363,12 +367,23 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
     def _sampling_variant(self, forward_batch: ForwardBatch) -> Optional[str]:
         # Under rejection sampling an all-greedy batch replays the graph that
         # skips the draft proposal distribution (see draft_forward).
-        if (
+        is_greedy = (
             get_spec().speculative_use_rejection_sampling
             and forward_batch.sampling_info is not None
             and forward_batch.sampling_info.facts.all_greedy
-        ):
+        )
+        no_seed = (
+            self._draft_noseed_cuda_graph
+            and self.buffers.dsa_seed_topk is not None
+            and forward_batch.spec_info is not None
+            and forward_batch.spec_info.dsa_topk_indices is None
+        )
+        if is_greedy and no_seed:
+            return f"{_GREEDY_VARIANT}_{_NO_DSA_SEED_VARIANT}"
+        if is_greedy:
             return _GREEDY_VARIANT
+        if no_seed:
+            return _NO_DSA_SEED_VARIANT
         return None
 
     # -----------------------------------------------------------------
@@ -632,17 +647,43 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 if get_spec().speculative_use_rejection_sampling
                 else (None,)
             )
-            for variant in variants:
-                self.backend.capture_one(
-                    self._make_graph_key(
-                        num_seqs,
-                        variant_label=variant,
-                        attention_variant=attention_variant,
-                    ),
-                    functools.partial(run_once, greedy=variant == _GREEDY_VARIANT),
-                    capture_inputs=None,
-                    post_warmup_hook=post_warmup_hook,
+            seed_variants = (
+                (False, True)
+                if (
+                    self._draft_noseed_cuda_graph
+                    and self.buffers.dsa_seed_topk is not None
                 )
+                else (False,)
+            )
+            orig_dsa_seed = spec_info.dsa_topk_indices
+            try:
+                for is_no_seed in seed_variants:
+                    if self.buffers.dsa_seed_topk is not None:
+                        spec_info.dsa_topk_indices = (
+                            None if is_no_seed else orig_dsa_seed
+                        )
+                    for variant in variants:
+                        variant_label = variant
+                        if is_no_seed:
+                            variant_label = (
+                                f"{variant}_{_NO_DSA_SEED_VARIANT}"
+                                if variant is not None
+                                else _NO_DSA_SEED_VARIANT
+                            )
+                        self.backend.capture_one(
+                            self._make_graph_key(
+                                num_seqs,
+                                variant_label=variant_label,
+                                attention_variant=attention_variant,
+                            ),
+                            functools.partial(
+                                run_once, greedy=variant == _GREEDY_VARIANT
+                            ),
+                            capture_inputs=None,
+                            post_warmup_hook=post_warmup_hook,
+                        )
+            finally:
+                spec_info.dsa_topk_indices = orig_dsa_seed
 
     def _postprocess_output_to_raw_bs(self, out, raw_bs):
         parent_list, top_scores_index, draft_tokens, draft_probs = (
