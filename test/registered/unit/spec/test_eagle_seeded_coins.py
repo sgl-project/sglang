@@ -30,7 +30,7 @@ DRAFT_TOKEN_NUM = 4
 def _coins(seeds, seq_lens):
     device = "cuda"
     return _seeded_verify_coins(
-        sampling_seed=torch.tensor(seeds, device=device, dtype=torch.int64),
+        sampling_seeds=torch.tensor(seeds, device=device, dtype=torch.int64),
         seq_lens=torch.tensor(seq_lens, device=device, dtype=torch.int64),
         draft_token_num=DRAFT_TOKEN_NUM,
         device=device,
@@ -127,7 +127,7 @@ class TestSeededVerifyCoins(CustomTestCase):
             device=device,
         )
         expected_coins, expected_final = _seeded_verify_coins(
-            sampling_seed=seeds,
+            sampling_seeds=seeds,
             seq_lens=seq_lens,
             draft_token_num=DRAFT_TOKEN_NUM,
             device=device,
