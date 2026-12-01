@@ -954,6 +954,13 @@ class CommonKVManager(BaseKVManager):
             failure_reason="Prefill bootstrap failed" if failed else None,
         )
 
+    def fail_before_sender(self, room: int) -> None:
+        """Wake decode even if encoder failure precedes its subscription."""
+        assert self.deferred_bootstrap is not None
+        self._notify_bootstrap(
+            room, self.deferred_bootstrap.fail(room, unowned_only=True)
+        )
+
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
             return False

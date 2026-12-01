@@ -1333,6 +1333,61 @@ class TestAdminApiKeyEnv(CustomTestCase):
         self.assertEqual(resolution_result(server_args, "admin_api_key"), "sk-flag")
 
 
+class TestEPDPrefillCompleteArgs(CustomTestCase):
+    def _args(self, **overrides):
+        fields = dict(
+            model_path="dummy",
+            disaggregation_mode="prefill",
+            disaggregation_transfer_backend="mooncake",
+            disaggregation_decode_allocation_policy="prefill_complete",
+            language_only=True,
+        )
+        return ServerArgs(**(fields | overrides))
+
+    def test_language_prefill_uses_resolved_encoder_backend(self):
+        for arch, backend, accepted in (
+            ("Qwen2_5_VLForConditionalGeneration", "auto", True),
+            ("KimiK3ForConditionalGeneration", "auto", False),
+            ("Qwen2_5_VLForConditionalGeneration", "mooncake", False),
+        ):
+            with self.subTest(arch=arch, backend=backend):
+                args = self._args(tp_size=2, encoder_transfer_backend=backend)
+                handle_pd_disaggregation(args)
+                self.assertEqual(
+                    resolution_result(args, "optimistic_prefill_attempts"), 1
+                )
+                model = SimpleNamespace(hf_config=SimpleNamespace(architectures=[arch]))
+                with (
+                    patch.object(
+                        pd_disaggregation_hook, "model_config_of", return_value=model
+                    ),
+                    patch.object(
+                        validation_hook, "validate_ib_devices", return_value=None
+                    ),
+                ):
+                    if accepted:
+                        pd_disaggregation_hook.handle_encoder_disaggregation(args)
+                        self.assertEqual(
+                            resolution_result(args, "encoder_transfer_backend"),
+                            "zmq_to_scheduler",
+                        )
+                    else:
+                        with self.assertRaisesRegex(ValueError, "zmq_to_scheduler"):
+                            pd_disaggregation_hook.handle_encoder_disaggregation(args)
+
+    def test_rejects_unsupported_epd_topologies(self):
+        for fields in (
+            dict(encoder_only=True, language_only=False, disaggregation_mode="null"),
+            dict(disaggregation_mode="decode"),
+            dict(pp_size=2),
+            dict(dp_size=2),
+            dict(attn_dp_size=2, tp_size=2),
+        ):
+            with self.subTest(fields=fields):
+                with self.assertRaisesRegex(ValueError, "prefill_complete"):
+                    handle_pd_disaggregation(self._args(**fields))
+
+
 class TestTokenSpaceProcessorArgs(CustomTestCase):
     def test_rejects_encoder_disaggregation(self):
         for role in ("encoder_only", "language_only"):

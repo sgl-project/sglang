@@ -131,13 +131,18 @@ class DeferredBootstrap:
             state = self.rooms.get(room)
             return state is not None and state.owner is not None and state.concluded
 
-    def fail(self, room: int) -> BootstrapNotification:
+    def fail(self, room: int, *, unowned_only: bool = False) -> BootstrapNotification:
         with self.lock:
             state = self._room(room)
+            if unowned_only and state.owner is not None:
+                # A rejected encoder request never owned an active sender.
+                return None
             if state.failed or state.concluded:
                 # Decode already holds a concluded transfer's Success.
                 return None
             state.failed = True
+            if state.owner is None:
+                state.expires_at = time.monotonic() + self.timeout
             return self._notification(state, state.endpoints)
 
     def cancel(self, room: int) -> None:

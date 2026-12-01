@@ -2830,6 +2830,14 @@ class Scheduler(
             recv_skipper=self.recv_skipper,
             input_blocker=self.input_blocker,
             mm_receiver=self.mm_receiver,
+            notify_encoder_failure=(
+                self.disagg_prefill_bootstrap_queue.kv_manager.fail_before_sender
+                if get_disagg().language_only
+                and self.disaggregation_mode == DisaggregationMode.PREFILL
+                and get_disagg().disaggregation_decode_allocation_policy
+                == "prefill_complete"
+                else None
+            ),
             model_config=self.model_config,
             max_recv_per_poll=self.max_recv_per_poll,
             request_retirer=self.request_retirer,

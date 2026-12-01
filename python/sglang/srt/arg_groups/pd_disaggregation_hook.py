@@ -229,8 +229,16 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         unsupported.append("decoupled speculation")
     if cfg.enable_pd_role_switch:
         unsupported.append("runtime PD role switching")
-    if cfg.encoder_only or cfg.language_only:
-        unsupported.append("encoder disaggregation")
+    if cfg.encoder_only or (cfg.language_only and cfg.disaggregation_mode != "prefill"):
+        unsupported.append(
+            "encoder disaggregation outside a language-only prefill worker"
+        )
+    if cfg.language_only and cfg.disaggregation_mode == "prefill":
+        # The scheduler receives encoder failures before it has a KV sender.
+        # With PP only stage 0 sees them, and with DP decode may still be
+        # waiting to discover the sender's rank.
+        if cfg.pp_size != 1 or num_dp_ranks_of(cfg) != 1:
+            unsupported.append("pipeline or data parallelism on the EPD prefill worker")
     if cfg.enable_hisparse:
         unsupported.append("HiSparse")
     if cfg.disaggregation_decode_host_receive_threshold < 1:
@@ -372,6 +380,15 @@ def handle_encoder_disaggregation(server_args: Any):
                 model_arch,
                 cfg.tp_size,
             )
+    if (
+        cfg.language_only
+        and cfg.disaggregation_decode_allocation_policy == "prefill_complete"
+        and cfg.encoder_transfer_backend != "zmq_to_scheduler"
+    ):
+        raise ValueError(
+            "EPD with prefill_complete requires --encoder-transfer-backend "
+            "zmq_to_scheduler on the prefill worker"
+        )
     if (cfg.encoder_only or cfg.language_only) and model_arch not in [
         "Qwen2VLForConditionalGeneration",
         "Qwen3VLForConditionalGeneration",

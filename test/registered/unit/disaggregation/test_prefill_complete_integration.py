@@ -43,6 +43,9 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
+from sglang.srt.managers.scheduler_components.request_receiver import (
+    SchedulerRequestReceiver,
+)
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
@@ -219,6 +222,48 @@ class TestAllocationIntegration(CustomTestCase):
     def test_receiver_hides_allocatable_status_until_source_finishes(self):
         sender, receiver = self.sender(), self.receiver()
         self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
+        sender.mark_prefill_complete()
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+
+    def test_encoder_failure_before_sender_wakes_decode_in_either_order(self):
+        override = get_context().override_server_args(
+            language_only=True, encoder_transfer_backend="zmq_to_scheduler"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        ingress = SimpleNamespace(
+            mm_receiver=Mock(),
+            request_retirer=Mock(),
+            notify_encoder_failure=self.prefill.fail_before_sender,
+        )
+        for room, subscribe_first in enumerate((False, True), start=1):
+            with self.subTest(subscribe_first=subscribe_first):
+                receiver = self.receiver(room)
+                if subscribe_first:
+                    self.flush()
+                    self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
+                req = Mock(
+                    bootstrap_host="prefill", bootstrap_room=room, return_logprob=False
+                )
+                ingress.mm_receiver.process_waiting_requests.return_value = (
+                    [],
+                    [(req, "Encoder timed out", 504)],
+                )
+                self.assertEqual(
+                    SchedulerRequestReceiver._apply_mm_receiver(ingress, []), []
+                )
+                ingress.request_retirer.retire_unadmitted.assert_called_with(req)
+                self.flush()
+                self.assertEqual(receiver.poll(), KVPoll.Failed)
+                self.assertNotIn(room, self.prefill.request_status)
+
+    def test_encoder_failure_cannot_fail_another_requests_sender(self):
+        sender, receiver = self.sender(), self.receiver()
+        self.flush()
+        self.prefill.fail_before_sender(1)
         self.flush()
         self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
         sender.mark_prefill_complete()

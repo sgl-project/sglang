@@ -18,6 +18,7 @@ import torch
 import zmq
 from torch.distributed import ReduceOp, all_reduce, barrier
 
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.disaggregation.utils import prepare_abort
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.environ import envs
@@ -82,6 +83,7 @@ class SchedulerRequestReceiver:
     # SGLANG_RUST_SERVER: requests are drained from the embedded Rust
     # listener's ring rather than received over zmq.
     rust_server_mode: bool
+    notify_encoder_failure: Optional[Callable[[int], None]] = None
     scripted_scheduler_hook: Optional[ScriptedSchedulerHook] = None
     scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder] = None
 
@@ -268,6 +270,12 @@ class SchedulerRequestReceiver:
                     status_code = HTTPStatus(int(error_code))
                 prepare_abort(req, error_msg, status_code=status_code)
                 self.request_retirer.retire_unadmitted(req)
+                if (
+                    self.notify_encoder_failure is not None
+                    and req.bootstrap_host not in (None, FAKE_BOOTSTRAP_HOST)
+                    and req.bootstrap_room is not None
+                ):
+                    self.notify_encoder_failure(req.bootstrap_room)
         return recv_reqs
 
     def _finalize_shm_features(self, recv_reqs: Optional[List]) -> None:

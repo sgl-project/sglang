@@ -68,8 +68,16 @@ prefill result, giving decode admission its own budget. On decode,
 then starts afresh for admission and again when destination indices are sent
 for transfer.
 
+For encoder–prefill–decode (EPD) serving, set the policy on the language-only
+prefill worker and the decode worker. The encoder runs with its usual arguments.
+The prefill worker must use HTTP and `zmq_to_scheduler` for encoder embeddings,
+with a single pipeline stage and a single data-parallel rank. Tensor parallelism
+is supported. Decode's readiness timeout includes any time it spends waiting
+for encoder embeddings. An encoder error observed by the prefill scheduler
+ends the pending decode reservation before KV transfer.
+
 The option does not support staging buffers, runtime PD role switching,
-encoder disaggregation, decoupled speculation, HiSparse, decode radix cache, decode
+decoupled speculation, HiSparse, decode radix cache, decode
 HiCache, or non-DSA auxiliary state pools. Prefill HiCache is limited to L2 with
 `write_back` and no storage backend. Unsupported configurations fail validation.
 

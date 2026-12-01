@@ -1,8 +1,11 @@
 import os
 import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 import openai
+import requests
 
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -11,8 +14,10 @@ from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
 )
 from sglang.test.test_utils import (
+    ADMIN_LAUNCH_ARGS_FOR_TEST,
     DEFAULT_SMALL_VLM_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+    admin_post,
     popen_launch_server,
 )
 from sglang.test.vlm_utils import (
@@ -31,6 +36,7 @@ class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
     """Regression test for Kimi-VL two-dimensional image grids in E/PD mode."""
 
     model = KIMI_VL_MODEL
+    pd_args = []
     model_args = [
         "--context-length=8192",
         "--dtype=bfloat16",
@@ -90,6 +96,7 @@ class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
             "zmq_to_scheduler",
             "--disaggregation-mode",
             "prefill",
+            *cls.pd_args,
             "--disaggregation-bootstrap-port",
             cls.bootstrap_port,
             "--tp",
@@ -114,6 +121,7 @@ class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
             "--trust-remote-code",
             "--disaggregation-mode",
             "decode",
+            *cls.pd_args,
             "--disaggregation-bootstrap-port",
             cls.bootstrap_port,
             "--tp",
@@ -144,7 +152,9 @@ class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
                     print(f"Error killing encode process: {e}")
 
     def test_multi_image_chat_completion(self):
-        client = openai.Client(api_key="sk-123456", base_url=f"{self.lb_url}/v1")
+        client = openai.Client(
+            api_key="sk-123456", base_url=f"{self.lb_url}/v1", timeout=90, max_retries=0
+        )
         response = client.chat.completions.create(
             model="default",
             messages=[
@@ -203,6 +213,53 @@ class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
                 process.poll(),
                 f"{name} process exited with code {process.returncode}",
             )
+
+
+class TestEPDPrefillCompleteKimiVL(TestEPDDisaggregationKimiVL):
+    """Run the same multi-image request with deferred decode KV reservation."""
+
+    pd_args = [
+        "--disaggregation-decode-allocation-policy",
+        "prefill_complete",
+        "--enable-metrics",
+        *ADMIN_LAUNCH_ARGS_FOR_TEST,
+    ]
+
+    def test_multi_image_chat_completion(self):
+        # Hold P so the wait is observable even when E and P finish quickly.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            admin_post(
+                self.prefill_url + "/pause_generation",
+                json={"mode": "in_place"},
+                timeout=10,
+            ).raise_for_status()
+            try:
+                future = executor.submit(super().test_multi_image_chat_completion)
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    if future.done():
+                        future.result()
+                        self.fail(
+                            "Multi-image completion finished while prefill was paused"
+                        )
+                    response = requests.get(
+                        self.decode_url + "/v1/loads?include=core,disagg,queues",
+                        timeout=5,
+                    )
+                    response.raise_for_status()
+                    (load,) = response.json()["loads"]
+                    if load["disaggregation"]["decode_prealloc_queue_reqs"]:
+                        self.assertEqual(load["queues"]["prealloc_ready"], 0, load)
+                        self.assertEqual(load["num_used_tokens"], 0, load)
+                        break
+                    time.sleep(0.1)
+                else:
+                    self.fail("Decode never queued the multi-image request")
+            finally:
+                admin_post(
+                    self.prefill_url + "/continue_generation", json={}, timeout=15
+                ).raise_for_status()
+            future.result(timeout=90)
 
 
 class TestEPDDisaggregationMultiEncoders(MMMUMixin, PDDisaggregationServerBase):
