@@ -1989,6 +1989,7 @@ class OpenAIServingChat(OpenAIServingBase):
         *,
         protocol: chat_encoding_adapters.NativeProtocol,
         body: dict[str, Any],
+        resolved_input_prefix: int = 0,
     ) -> chat_encoding_adapters.NativePrompt:
         """Render `body`, the Responses or Messages form of `request`, into its
         `input_ids` and images, and set its `tools` to the tools the model can call
@@ -2000,6 +2001,7 @@ class OpenAIServingChat(OpenAIServingBase):
             body=body,
             thinking=self._get_reasoning_from_request(request),
             effort=request.reasoning_effort,
+            resolved_input_prefix=resolved_input_prefix,
             response_schema=(
                 response_format.json_schema.schema_
                 if response_format is not None and response_format.json_schema
