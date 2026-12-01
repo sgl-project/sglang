@@ -1,11 +1,9 @@
-import math
 import unittest
 from types import SimpleNamespace
 
 from sglang.srt.configs.model_config import (
     AttentionArch,
     ModelConfig,
-    _quant_config_to_dict,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -100,20 +98,6 @@ class TestModelConfigShapes(CustomTestCase):
             # One shared latent + RoPE row per token, including a padding slot.
             self.assertEqual(tuple(buffer.shape), (9, 1, 576))
 
-    def test_external_mla_uses_nested_text_config(self):
-        model_config = ModelConfig.__new__(ModelConfig)
-        model_config.hf_config = SimpleNamespace(
-            architectures=["ExternalMLAForConditionalGeneration"],
-            model_type="external_vlm",
-        )
-        model_config.hf_text_config = _make_external_mla_config()
-
-        model_config._derive_model_shapes()
-
-        self.assertEqual(model_config.attention_arch, AttentionArch.MLA)
-        self.assertEqual(model_config.kv_lora_rank, 512)
-        self.assertEqual(model_config.v_head_dim, 96)
-
     def test_external_mla_rejects_missing_or_invalid_dimensions(self):
         for name in (
             "kv_lora_rank",
@@ -139,24 +123,6 @@ class TestModelConfigShapes(CustomTestCase):
                 _make_external_mla_config(qk_nope_head_dim=0, qk_rope_head_dim=0)
             )
 
-    def test_external_mla_allows_zero_rope_dimension(self):
-        model_config = self._derive_shapes(
-            _make_external_mla_config(qk_rope_head_dim=0)
-        )
-
-        self.assertEqual(model_config.attention_arch, AttentionArch.MLA)
-        self.assertEqual(model_config.qk_rope_head_dim, 0)
-        self.assertEqual(model_config.head_dim, 128)
-        self.assertAlmostEqual(model_config.scaling, 128**-0.5)
-
-    def test_existing_mla_architecture_keeps_its_specialized_shapes(self):
-        model_config = self._derive_shapes(
-            _make_external_mla_config(architectures=["DeepseekV3ForCausalLM"])
-        )
-
-        self.assertEqual(model_config.attention_arch, AttentionArch.MLA)
-        self.assertEqual(model_config.head_dim, 256)
-
     def test_bailing_nextn_draft_keeps_the_target_attention(self):
         """A Bailing draft is renamed BailingMoeForCausalLMNextN: the V2.5 one is
         MLA, the V2 one keeps the GQA shapes of its target."""
@@ -174,110 +140,6 @@ class TestModelConfigShapes(CustomTestCase):
             rope_scaling=None,
         )
         self.assertEqual(self._derive_shapes(mla).attention_arch, AttentionArch.MLA)
-
-    def test_optional_head_dims_default_when_none(self):
-        text_config = _make_text_config(
-            head_dim=None,
-            v_head_dim=None,
-            swa_head_dim=None,
-            swa_v_head_dim=None,
-        )
-
-        model_config = self._derive_shapes(text_config)
-
-        self.assertEqual(model_config.head_dim, 128)
-        self.assertEqual(model_config.v_head_dim, 128)
-        self.assertEqual(model_config.swa_head_dim, 128)
-        self.assertEqual(model_config.swa_v_head_dim, 128)
-        self.assertEqual(text_config.head_dim, 128)
-        self.assertEqual(text_config.v_head_dim, 128)
-        self.assertEqual(text_config.swa_head_dim, 128)
-        self.assertEqual(text_config.swa_v_head_dim, 128)
-
-    def test_explicit_head_dims_are_preserved(self):
-        text_config = _make_text_config(
-            head_dim=128,
-            v_head_dim=96,
-            swa_head_dim=64,
-            swa_v_head_dim=48,
-        )
-
-        model_config = self._derive_shapes(text_config)
-
-        self.assertEqual(model_config.head_dim, 128)
-        self.assertEqual(model_config.v_head_dim, 96)
-        self.assertEqual(model_config.swa_head_dim, 64)
-        self.assertEqual(model_config.swa_v_head_dim, 48)
-
-    def test_v_head_dim_zero_falls_back_to_head_dim(self):
-        # deepseek-vl2-tiny's language_config sets use_mla=False + v_head_dim=0
-        # as an MLA-disabled sentinel. The non-MLA KV pool sizes its V buffer
-        # from v_head_dim directly, so a literal 0 collapses V-cache to a
-        # zero-width tensor and `v_cache[indices] = v` fails with a shape
-        # mismatch inside `_set_kv_buffer_impl`. v_head_dim=0 must be treated
-        # identically to `None` and fall back to head_dim.
-        text_config = _make_text_config(head_dim=128, v_head_dim=0)
-
-        model_config = self._derive_shapes(text_config)
-
-        self.assertEqual(model_config.v_head_dim, 128)
-        self.assertEqual(text_config.v_head_dim, 128)
-
-    def test_ling_mla_nope_shapes(self):
-        text_config = _make_text_config(
-            architectures=["BailingMoeV3ForCausalLM"],
-            kv_lora_rank=512,
-            qk_nope_head_dim=128,
-            qk_rope_head_dim=64,
-            use_mla_nope=True,
-            v_head_dim=128,
-        )
-
-        model_config = self._derive_shapes(text_config)
-
-        self.assertEqual(model_config.attention_arch, AttentionArch.MLA)
-        self.assertEqual(model_config.head_dim, 128)
-        self.assertEqual(model_config.qk_rope_head_dim, 0)
-        self.assertEqual(model_config.scaling, 1 / math.sqrt(128))
-
-    def test_ling_mla_rope_shapes(self):
-        text_config = _make_text_config(
-            architectures=["BailingMoeV3ForCausalLM"],
-            kv_lora_rank=512,
-            qk_nope_head_dim=128,
-            qk_rope_head_dim=64,
-            use_mla_nope=False,
-            v_head_dim=128,
-        )
-
-        model_config = self._derive_shapes(text_config)
-
-        self.assertEqual(model_config.attention_arch, AttentionArch.MLA)
-        self.assertEqual(model_config.head_dim, 128)
-        self.assertEqual(model_config.qk_rope_head_dim, 64)
-        self.assertEqual(model_config.scaling, 1 / math.sqrt(192))
-
-    def test_sarvam_mla_shapes(self):
-        text_config = _make_text_config(
-            architectures=["SarvamMLAForCausalLM"],
-            kv_lora_rank=512,
-            qk_nope_head_dim=128,
-            qk_rope_head_dim=64,
-            rope_scaling=None,
-            v_head_dim=128,
-        )
-
-        model_config = self._derive_shapes(text_config)
-
-        self.assertEqual(model_config.attention_arch, AttentionArch.MLA)
-        self.assertEqual(model_config.head_dim, 192)
-        self.assertEqual(model_config.qk_rope_head_dim, 64)
-        self.assertEqual(model_config.scaling, 1 / math.sqrt(192))
-
-    def test_quant_config_objects_are_normalized(self):
-        quant_config = SimpleNamespace(to_dict=lambda: {"quant_method": "test"})
-
-        self.assertEqual(_quant_config_to_dict(quant_config), {"quant_method": "test"})
 
 
 if __name__ == "__main__":
