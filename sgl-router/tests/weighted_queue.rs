@@ -937,3 +937,118 @@ async fn backend_uses_the_load_source_attached_at_startup() {
     first.release.send(()).unwrap();
     running.await.unwrap();
 }
+
+#[tokio::test]
+async fn tenant_continuous_arrivals_do_not_multiply_backlogged_tenant_share() {
+    let mut engine = engine().await;
+    let ctx = context(&engine, Some(tenant_limits(128, 10_000)));
+    let blocker = ctx
+        .weighted_queue
+        .as_ref()
+        .unwrap()
+        .acquire_for(
+            Some("blocker"),
+            1,
+            0,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    let mut tasks = Vec::new();
+    for i in 0..40 {
+        tasks.push(tokio::spawn(finish(tenant_enqueue(
+            &ctx,
+            &format!("a-{i}"),
+            "a",
+            "1",
+        ))));
+    }
+    tasks.push(tokio::spawn(finish(tenant_enqueue(&ctx, "b-0", "b", "1"))));
+    drop(blocker);
+    let mut next_a = 0;
+    let mut next_b = 0;
+    let mut a_since_b = 0;
+    for _ in 0..60 {
+        let a = arrival(&mut engine).await;
+        if a.id.starts_with("a-") {
+            assert_eq!(a.id, format!("a-{next_a}"));
+            next_a += 1;
+            a_since_b += 1;
+            if next_b < 20 {
+                assert!(a_since_b <= 2, "a backlog must not multiply tenant share");
+            }
+        } else {
+            assert_eq!(a.id, format!("b-{next_b}"));
+            next_b += 1;
+            a_since_b = 0;
+            if next_b < 20 {
+                // Keep only one request from b pending while a remains backlogged.
+                tasks.push(tokio::spawn(finish(tenant_enqueue(
+                    &ctx,
+                    &format!("b-{next_b}"),
+                    "b",
+                    "1",
+                ))));
+            }
+        }
+        a.release.send(()).unwrap();
+    }
+    assert_eq!((next_a, next_b), (40, 20));
+    for task in tasks {
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn backend_waiting_request_reselects_replaced_worker() {
+    let mut old = engine().await;
+    let mut replacement = engine().await;
+    let ctx = backend_context(&old);
+    report_load(&ctx, &old, 1, std::time::Instant::now());
+    let running = tokio::spawn(finish(tenant_enqueue(&ctx, "replacement", "a", "1")));
+    assert_no_arrival(&mut old).await;
+    ctx.registry.remove(&WorkerId("fake".into()));
+    ctx.registry
+        .add(WorkerSpec {
+            id: WorkerId("fake".into()),
+            url: replacement.url.clone(),
+            mode: WorkerMode::Plain,
+            model_ids: vec![ModelId("tiny".into())],
+            ..Default::default()
+        })
+        .unwrap();
+    report_load(&ctx, &replacement, 0, std::time::Instant::now());
+    let a = arrival(&mut replacement).await;
+    assert_eq!(a.id, "replacement");
+    a.release.send(()).unwrap();
+    running.await.unwrap();
+    assert_no_arrival(&mut old).await;
+}
+
+#[tokio::test]
+async fn backend_missing_feedback_timeout_and_cancel_do_not_leak_after_recovery() {
+    let mut engine = engine().await;
+    let mut ctx = backend_context(&engine);
+    Arc::get_mut(&mut ctx).unwrap().proxy =
+        Arc::new(Proxy::new(Duration::from_millis(200)).unwrap());
+    let cancelled = tenant_enqueue(&ctx, "cancelled", "a", "100");
+    let timed = tenant_enqueue(&ctx, "timeout", "b", "100");
+    drop(cancelled);
+    let response = tokio::time::timeout(Duration::from_secs(3), timed)
+        .await
+        .unwrap();
+    error(
+        &response,
+        StatusCode::GATEWAY_TIMEOUT,
+        "weighted_queue_timeout",
+    );
+    assert_no_arrival(&mut engine).await;
+    // A fresh request must execute after feedback recovers; expired requests cannot revive.
+    report_load(&ctx, &engine, 0, std::time::Instant::now());
+    let running = tokio::spawn(finish(tenant_enqueue(&ctx, "recovered", "c", "100")));
+    let a = arrival(&mut engine).await;
+    assert_eq!(a.id, "recovered");
+    a.release.send(()).unwrap();
+    running.await.unwrap();
+    assert_no_arrival(&mut engine).await;
+}
