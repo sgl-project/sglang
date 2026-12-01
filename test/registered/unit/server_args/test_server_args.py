@@ -553,16 +553,36 @@ class TestPrepareServerArgs(CustomTestCase):
                     **generic_offload,
                 ).resolve_once()
 
-    def test_weight_cache_daemon_allows_static_eplb(self):
-        args = ServerArgs(
-            model_path="dummy",
-            weight_cache_mode="daemon",
-            enable_eplb=True,
+    def test_weight_cache_refuses_eplb_rebalancing(self):
+        for mode in ("daemon", "client"):
+            args = ServerArgs(
+                model_path="dummy", weight_cache_mode=mode, enable_eplb=True
+            )
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(ValueError, "--init-expert-location"),
+            ):
+                handle_load_format(args)
+        # A static layout needs no rebalancing.
+        handle_load_format(
+            ServerArgs(
+                model_path="dummy",
+                weight_cache_mode="client",
+                init_expert_location="/layouts/static.json",
+            )
         )
 
-        # This validation runs before model construction and should allow the
-        # daemon to build the same static EPLB layout as the engine.
-        handle_load_format(args)
+    def test_weight_cache_refuses_layer_offload(self):
+        for offload in ({"cpu_offload_gb": 4}, {"offload_group_size": 2}):
+            args = ServerArgs(model_path="dummy", weight_cache_mode="client", **offload)
+            with self.subTest(offload=offload):
+                with self.assertRaisesRegex(ValueError, "--cpu-offload-gb"):
+                    handle_load_format(args)
+
+    def test_weight_cache_refuses_dwdp(self):
+        args = ServerArgs(model_path="dummy", weight_cache_mode="client", dwdp_size=2)
+        with self.assertRaisesRegex(ValueError, "--dwdp-size"):
+            handle_load_format(args)
 
     def test_weight_cache_refuses_elastic_ep(self):
         for mode in ("daemon", "client"):

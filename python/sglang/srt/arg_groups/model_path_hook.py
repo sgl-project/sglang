@@ -298,6 +298,38 @@ def handle_load_format(server_args: Any):
             "Disable one of them (--weight-cache-mode off) for this configuration."
         )
 
+    # EPLB rebalancing rewrites the expert weights in place, which the weight
+    # cache shares; without rebalancing --enable-eplb keeps only its trivial
+    # initial layout. A static layout is --init-expert-location, which the
+    # snapshot carries.
+    if cfg.weight_cache_mode != "off" and cfg.enable_eplb:
+        raise ValueError(
+            "--weight-cache-mode is not supported together with --enable-eplb: "
+            "EPLB rebalancing rewrites the expert weights in place, and the weight "
+            "cache shares them with its daemon. For a static expert layout use "
+            "--init-expert-location; for EPLB rebalancing, --weight-cache-mode off."
+        )
+
+    # DWDP copies the routed experts after loading and frees the originals in
+    # place, which a weight cache engine maps from its daemon.
+    if cfg.weight_cache_mode != "off" and cfg.dwdp_size > 1:
+        raise ValueError(
+            "--weight-cache-mode is not supported together with --dwdp-size: DWDP "
+            "frees the loaded expert weights in place, and the weight cache maps "
+            "them from its daemon. Disable one of them (--weight-cache-mode off)."
+        )
+    # Layer offload moves weights to the host while the model is built: a
+    # snapshot reader builds it on meta and maps the weights from its daemon.
+    if cfg.weight_cache_mode != "off" and (
+        cfg.cpu_offload_gb > 0 or cfg.offload_group_size > 0
+    ):
+        raise ValueError(
+            "--weight-cache-mode is not supported together with --cpu-offload-gb "
+            "or --offload-group-size: layer offload moves the loaded weights to "
+            "the host while the model is built, and the weight cache maps them "
+            "from its daemon. Disable one of them (--weight-cache-mode off)."
+        )
+
 
 def validate_transfer_engine(server_args: Any):
     cfg = resolving_view(server_args)

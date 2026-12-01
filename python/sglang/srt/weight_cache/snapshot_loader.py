@@ -82,7 +82,9 @@ class _PreflightDeviceGuard(TorchFunctionMode):
 
 # Quantization methods a snapshot may carry. Add one only with its raw-load
 # parity record (roadmap E2).
-_SNAPSHOT_QUANT_METHODS = frozenset({""})  # unquantized
+# "" is unquantized. FP8 is block-wise only: the cache daemon refuses another
+# FP8 config before it loads (protocol.check_ipc_quant_support).
+_SNAPSHOT_QUANT_METHODS = frozenset({"", "fp8"})
 
 
 class SnapshotSettings(msgspec.Struct, frozen=True, kw_only=True):
@@ -130,8 +132,15 @@ _RAW_ONLY_SETTINGS = (
 
 # Model classes (LoadSpec.model_class) a snapshot may carry, each added with its
 # support record: a model may write its weights during inference, or hold state
-# that a snapshot does not carry.
-_SNAPSHOT_MODEL_CLASSES: frozenset[str] = frozenset()
+# that a snapshot does not carry. Record for these: loads through the cache
+# daemon as a snapshot source matched loads from the checkpoint on B200 (greedy
+# tokens, torch_ipc and vmm_fd, two engine starts each), Nov 2026.
+_SNAPSHOT_MODEL_CLASSES: frozenset[str] = frozenset(
+    {
+        "sglang.srt.models.qwen3.Qwen3ForCausalLM",
+        "sglang.srt.models.qwen3_moe.Qwen3MoeForCausalLM",
+    }
+)
 
 # The policy of snapshot_support, published in every manifest: an owner and a
 # reader under different policies refuse each other. Bump the revision whenever

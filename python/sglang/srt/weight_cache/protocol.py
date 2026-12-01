@@ -216,16 +216,12 @@ def post_load_packings(model: Any) -> Dict[str, str]:
 
 MAX_MSG_SIZE = 256 * 1024 * 1024  # 256 MiB
 
-# The socket protocol and the meaning of a fetch_state response. 2: the
-# entries are the GPU storages of a load-diff snapshot; the response's
-# "manifest" carries its load_diff bytes, every storage's size and device,
-# the CPU storages' bytes (sglang.srt.weight_cache.load_diff), and the packing
-# digest of every weight its kernels re-laid out (post_load_packings). 3: the
-# load_diff bytes are of format 2 (the objects that loading added: modules
-# and NamedTuples of listed classes, objects it moved). 4: they are of format
-# 3, which also carries the expert map the daemon placed its experts by; an
-# engine dispatches by it, not by its own.
-PROTOCOL_VERSION = 4
+# The socket protocol: a handshake, then "lookup", which answers the
+# SnapshotManifest published for the engine's LoadSpec, and "fetch", which
+# sends one version's storages through the daemon's transport
+# (TorchIpcTransport, VmmFdTransport); see weight_cache/daemon_loader.py. The
+# manifest carries load_diff bytes: a new load_diff format needs a new version.
+PROTOCOL_VERSION = 5
 
 
 class ProtocolVersionError(RuntimeError):

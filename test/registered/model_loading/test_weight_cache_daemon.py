@@ -307,7 +307,7 @@ class TestWeightCacheDaemonTP2(CustomTestCase):
         Without this, the test would still pass if the IPC path silently
         regressed to disk loading (the daemon would just sit unused), because
         generation output looks identical either way. The engine-side loader
-        logs "[WeightCacheModelLoader] Loaded model via IPC" on every rank, so
+        logs "[weight_cache] Installed the daemon's snapshot" on every rank, so
         its presence in the captured server logs is our proof the IPC path ran.
         """
         for stream in (getattr(self, "stdout", None), getattr(self, "stderr", None)):
@@ -322,7 +322,7 @@ class TestWeightCacheDaemonTP2(CustomTestCase):
                 with open(path, errors="replace") as f:
                     logs += f.read()
         self.assertIn(
-            "Loaded model via IPC",
+            "Installed the daemon's snapshot",
             logs,
             "Expected the client server to load weights via IPC, but the IPC "
             "load log line was not found — the loader likely fell back to disk.",
@@ -469,7 +469,7 @@ class TestWeightCacheDaemonTP1Smoke(CustomTestCase):
                 with open(path, errors="replace") as f:
                     logs += f.read()
         self.assertIn(
-            "Loaded model via IPC",
+            "Installed the daemon's snapshot",
             logs,
             "Expected the client server to load weights via IPC, but the IPC "
             "load log line was not found — the loader likely fell back to disk.",
@@ -500,9 +500,6 @@ class TestWeightCacheDaemonQwen3MoeEP(TestWeightCacheDaemonTP2):
         "--dp",
         "1",
         "--ep-size",
-        "2",
-        "--enable-eplb",
-        "--ep-num-redundant-experts",
         "2",
         "--random-seed",
         "42",

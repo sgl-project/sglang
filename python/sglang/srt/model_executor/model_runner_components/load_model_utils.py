@@ -436,6 +436,10 @@ def load_model_with_memory_saver(
             model_config=model_config,
         )
         device_config = DeviceConfig(device, gpu_id)
+        from sglang.srt.weight_cache.snapshot_loader import SnapshotLoader
+
+        if isinstance(loader, SnapshotLoader):
+            _prepare_snapshot_load(loader, load_config, model_config, device_config)
         if get_model().is_startup_weight_load_overlap:
             from sglang.srt.model_executor.model_runner_components.startup_weight_load import (
                 StartupWeightLoadManager,
@@ -475,6 +479,29 @@ def load_model_with_memory_saver(
         model=model,
         remote_instance_weight_info=remote_instance_weight_info,
         startup_weight_load=startup_weight_load,
+    )
+
+
+def _prepare_snapshot_load(loader, load_config, model_config, device_config) -> None:
+    """Before a snapshot source loads: every rank of the load looks up the same
+    snapshot version, or none does (snapshot_loader.pre_load_check)."""
+    from sglang.srt.weight_cache.config import path_checkpoint_id
+    from sglang.srt.weight_cache.snapshot_loader import (
+        pre_load_check,
+        resolve_load_group,
+    )
+
+    if get_model().is_startup_weight_load_overlap:
+        raise ValueError(
+            "Overlapped startup weight loading reads a checkpoint, and a snapshot "
+            "load reads none: disable it with the weight cache."
+        )
+    pre_load_check(
+        loader=loader,
+        model_config=model_config,
+        checkpoint_id=path_checkpoint_id(),
+        device_config=device_config,
+        group=resolve_load_group(load_config.load_group),
     )
 
 

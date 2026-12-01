@@ -875,7 +875,9 @@ class TestSnapshotLoader(CustomTestCase):
             mock.patch.object(validator, "preflight"),
             mock.patch.object(validator, "record_construction"),
             # Stands in for load-diff reading the expert map's digest in its bytes.
-            mock.patch.object(load_diff, "owner_expert_map_digest", lambda m: m.load_diff),
+            mock.patch.object(
+                load_diff, "owner_expert_map_digest", lambda m: m.load_diff
+            ),
         ):
             for loader, rank, size in cases:
                 with _topology(rank, size):
@@ -962,7 +964,7 @@ class TestSnapshotLoader(CustomTestCase):
         spec, settings = _spec(), snapshot_loader.SnapshotSettings()
         self.assertIsNone(snapshot_loader.snapshot_support(spec, settings=settings))
         for unverified in (
-            msgspec.structs.replace(spec, quant_method="fp8"),
+            msgspec.structs.replace(spec, quant_method="modelopt_fp4"),
             msgspec.structs.replace(spec, enable_eplb=True),
             msgspec.structs.replace(spec, model_class="models.gemma3n.Gemma3n"),
             msgspec.structs.replace(spec, role="draft"),

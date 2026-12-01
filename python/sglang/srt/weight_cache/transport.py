@@ -6,17 +6,27 @@ from __future__ import annotations
 import array
 import logging
 import os
+import pickle
 import socket
 import struct
 import time
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, MutableMapping, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    MutableMapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import torch
 
 from sglang.srt.utils import MultiprocessingSerializer, is_npu
 
-from .protocol import send_msg
+from .protocol import MAX_MSG_SIZE, recv_msg, send_msg
 from .schema import SnapshotManifest
 from .vmm_layout import pack_slot, plan_vmm_pack, validate_vmm_layout, view_from_entry
 
@@ -178,26 +188,6 @@ class WeightCacheTransportBackend(ABC):
         """Prepare daemon-side entries; the backend may consume the mapping."""
 
     @abstractmethod
-    def send_fetch_state_response(
-        self,
-        conn: socket.socket,
-        *,
-        config: Dict[str, Any],
-        entries: Dict[str, Dict[str, Any]],
-        pid: int,
-        preloaded_weights_bytes: int = 0,
-        extra: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        """Send a successful fetch_state response, with the fields of
-        ``extra`` (the protocol version, the load-diff manifest)."""
-
-    @abstractmethod
-    def recv_fetch_state_response(
-        self, sock: socket.socket, result: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        """Client-side receive hook after recv_msg."""
-
-    @abstractmethod
     def import_tensor(self, entry: Dict[str, Any]) -> torch.Tensor:
         """Import a single tensor from one entry."""
 
@@ -230,74 +220,22 @@ def _check_npu_zero_copy(
             )
 
 
-class TorchIpcTransportBackend(WeightCacheTransportBackend):
-    name = TORCH_IPC_BACKEND
-
-    def prepare_export(
-        self, state_tensors: MutableMapping[str, Tuple[torch.Tensor, bool]]
-    ) -> Dict[str, Dict[str, Any]]:
-        if is_npu():
-            _check_npu_zero_copy(state_tensors)
-        entries: Dict[str, Dict[str, Any]] = {}
-        for name, (tensor, is_param) in state_tensors.items():
-            entries[name] = {
-                "handle": MultiprocessingSerializer.serialize(
-                    tensor.data, output_str=True
-                ),
-                "shape": list(tensor.shape),
-                "dtype": str(tensor.dtype).replace("torch.", ""),
-                "is_param": is_param,
-            }
-        return entries
-
-    def send_fetch_state_response(
-        self,
-        conn: socket.socket,
-        *,
-        config: Dict[str, Any],
-        entries: Dict[str, Dict[str, Any]],
-        pid: int,
-        preloaded_weights_bytes: int = 0,
-        extra: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        send_msg(
-            conn,
-            {
-                "status": "ok",
-                "config": config,
-                "entries": entries,
-                "pid": pid,
-                "transport_backend": self.name,
-                "preloaded_weights_bytes": preloaded_weights_bytes,
-                **(extra or {}),
-            },
-        )
-
-    def recv_fetch_state_response(
-        self, sock: socket.socket, result: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        return result
-
-    def import_tensor(self, entry: Dict[str, Any]) -> torch.Tensor:
-        return MultiprocessingSerializer.deserialize(entry["handle"])
-
-
 class VmmFdTransportBackend(WeightCacheTransportBackend):
     """Share weights as CUDA VMM allocations passed as POSIX file descriptors.
 
     Daemon (``for_export`` + ``prepare_export``): copy every storage into a
     few large ``cuMemCreate`` allocations that can be exported as POSIX fds
     (layout in ``vmm_layout``), dropping its reference to each original once
-    it is copied. Each ``fetch_state`` gets the layout, then one freshly
-    exported fd per allocation over ``SCM_RIGHTS``.
+    it is copied. VmmFdTransport sends each reader the layout, then one
+    freshly exported fd per allocation over ``SCM_RIGHTS``.
 
-    Engine (``recv_fetch_state_response`` + ``import_tensor``): reserve one
-    virtual address range, import and map every allocation into it, and build
-    the tensors on top. CUDA frees a ``cuMemCreate`` allocation only after all
-    of its mappings and handles are released, so the engine's mappings keep
-    its weights valid even if the daemon exits. ``close`` unmaps them and
-    frees the address range. The IPC loader only closes it before any tensors
-    may reference its mappings. After that the mappings stay until process exit.
+    Engine (``_map_imported`` + ``import_tensor``, from VmmFdTransport.fetch):
+    reserve one virtual address range, import and map every allocation into
+    it (read-only for a reader), and build the tensors on top. CUDA frees a
+    ``cuMemCreate`` allocation only after all of its mappings and handles are
+    released, so the engine's mappings keep its weights valid even if the
+    daemon exits. ``close`` unmaps them and frees the address range; the
+    snapshot loader keeps a loaded model's mappings until process exit.
     """
 
     name = VMM_FD_BACKEND
@@ -316,6 +254,8 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         self._granularity = granularity
         self._max_alloc_bytes = max_alloc_bytes
         self._reservation = None  # VmmReservation holding every allocation
+        # A reader maps the owner's allocations read-only (VmmFdTransport).
+        self.read_only = False
         self._handles: List[Any] = []  # daemon: retained handles to export
         self._alloc_sizes: List[int] = []
         self._alloc_offsets: List[int] = []  # allocation starts in the reservation
@@ -501,51 +441,6 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
             raise
         return fds
 
-    def send_fetch_state_response(
-        self,
-        conn: socket.socket,
-        *,
-        config: Dict[str, Any],
-        entries: Dict[str, Dict[str, Any]],
-        pid: int,
-        preloaded_weights_bytes: int = 0,
-        extra: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        fds = self._export_fds()
-        try:
-            send_msg(
-                conn,
-                {
-                    "status": "ok",
-                    "config": config,
-                    "entries": entries,
-                    "pid": pid,
-                    "transport_backend": self.name,
-                    "preloaded_weights_bytes": preloaded_weights_bytes,
-                    "allocation_sizes": list(self._alloc_sizes),
-                    **(extra or {}),
-                },
-            )
-            send_fds(conn, fds)
-        finally:
-            for fd in fds:
-                os.close(fd)
-
-    def recv_fetch_state_response(
-        self, sock: socket.socket, result: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        sizes = result.get("allocation_sizes")
-        # Reject a bad layout before reading any fd. Closing the socket makes
-        # the kernel drop the fds still queued on it.
-        validate_vmm_layout(result["entries"], sizes)
-        fds = recv_fds(sock, len(sizes))
-        try:
-            self._map_imported(fds, sizes)
-        finally:
-            for fd in fds:
-                os.close(fd)
-        return result
-
     def _map_imported(self, fds: Sequence[int], sizes: Sequence[int]) -> None:
         """Import every allocation and map them back to back, in order, into
         one reserved address range on the current device."""
@@ -587,7 +482,11 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
                     f"the {granularity}-byte allocation granularity"
                 )
             reservation = VmmReservation(
-                sum(sizes), prop, device_id, alignment=granularity
+                sum(sizes),
+                prop,
+                device_id,
+                alignment=granularity,
+                read_only=self.read_only,
             )
             try:
                 for handle, offset, size in zip(handles, offsets, sizes):
@@ -658,7 +557,9 @@ def resolve_daemon_transport(requested: Optional[str]) -> str:
 
 def create_daemon_transport_backend(
     name: str, device_id: int
-) -> WeightCacheTransportBackend:
+) -> Optional["VmmFdTransportBackend"]:
+    """The export backend a daemon makes before it loads, so that an unusable
+    transport fails first: vmm_fd's; torch_ipc needs none."""
     if name == VMM_FD_BACKEND:
         if is_npu():
             raise RuntimeError(
@@ -667,10 +568,10 @@ def create_daemon_transport_backend(
             )
         backend = VmmFdTransportBackend.for_export(device_id)
     elif name == TORCH_IPC_BACKEND:
-        backend = TorchIpcTransportBackend()
+        backend = None
     else:
         raise ValueError(f"Unknown weight cache transport {name!r}")
-    logger.info("[weight_cache] Using transport backend: %s", backend.name)
+    logger.info("[weight_cache] Using transport: %s", name)
     return backend
 
 
@@ -686,9 +587,332 @@ def check_served_transport(requested: Optional[str], served: str) -> None:
     )
 
 
-def get_client_transport_backend(name: Optional[str]) -> WeightCacheTransportBackend:
-    if name in (None, "", TORCH_IPC_BACKEND):
-        return TorchIpcTransportBackend()
-    if name == VMM_FD_BACKEND:
-        return VmmFdTransportBackend()
-    raise RuntimeError(f"Unknown weight cache transport backend {name!r}")
+def _check_payload_size(nbytes: int) -> None:
+    """Owner, while publishing: refuse a payload no reader could read, so that
+    the publication vote stops every rank before anything is visible."""
+    if nbytes > MAX_MSG_SIZE - (1 << 20):
+        raise RuntimeError(
+            f"a reader's payload would take {nbytes} bytes, more than the "
+            f"{MAX_MSG_SIZE}-byte message cap"
+        )
+
+
+def _check_payload(
+    manifest: SnapshotManifest, gpu: Any, host: Any, nbytes: Optional[Dict] = None
+) -> None:
+    """Reader, before opening a handle or mapping an fd: the owner's payload
+    names exactly the manifest's storages, each once, its host storages as
+    bytes of their size and, where it states them (``nbytes``), its GPU
+    storages at their size."""
+    if not isinstance(gpu, dict) or not isinstance(host, dict):
+        raise RuntimeError("the owner sent a malformed payload")
+    if gpu.keys() & host.keys() or gpu.keys() | host.keys() != manifest.storages.keys():
+        raise RuntimeError("the owner's payload names other storages than its manifest")
+    for name, data in host.items():
+        if type(data) is not bytes or len(data) != manifest.storages[name].nbytes:
+            raise RuntimeError(
+                f"storage {name}: not {manifest.storages[name].nbytes} bytes"
+            )
+    for name, size in (nbytes or {}).items():
+        if size != manifest.storages[name].nbytes:
+            raise RuntimeError(
+                f"storage {name}: not {manifest.storages[name].nbytes} bytes"
+            )
+
+
+def _on_host(tensor: torch.Tensor) -> bool:
+    """A storage in host memory: sent as bytes, never mapped."""
+    return tensor.device.type == "cpu"
+
+
+def _place_fetched(
+    manifest: SnapshotManifest,
+    imported: Dict[str, torch.Tensor],
+    host: Dict[str, bytes],
+    device: torch.device,
+) -> Tuple[Dict[str, torch.Tensor], bool]:
+    """Reader: every storage of ``manifest`` as uint8 bytes, all or nothing,
+    and whether any maps the owner's memory. A storage the owner shares
+    ("shared_ro") on this GPU stays mapped; any other one is copied, so that
+    this process owns it; host storages arrive as bytes."""
+    from sglang.srt.platforms import current_platform
+
+    if set(imported) | set(host) != set(manifest.storages) or set(imported) & set(host):
+        raise RuntimeError(
+            "the owner's storages are not the manifest's: "
+            f"{sorted(set(imported) | set(host))[:5]} vs "
+            f"{sorted(manifest.storages)[:5]}"
+        )
+    here, target = None, torch.device("cpu")
+    if device.type != "cpu":
+        index = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+        here = current_platform.get_device_uuid(index)
+        target = torch.device(device.type, index)
+    out: Dict[str, torch.Tensor] = {}
+    mapped = False
+    digested = []
+    for name, meta in manifest.storages.items():
+        if name in host:
+            tensor = torch.frombuffer(bytearray(host[name]), dtype=torch.uint8)
+        else:
+            tensor = imported[name]
+        # One run of the storage's bytes, checked before anything is copied.
+        if (
+            tensor.dtype != torch.uint8
+            or tensor.dim() != 1
+            or tensor.numel() != meta.nbytes
+            or (meta.nbytes > 1 and tensor.stride() != (1,))
+        ):
+            raise RuntimeError(f"storage {name}: not {meta.nbytes} bytes")
+        if name not in host:
+            if (
+                meta.sharing == "shared_ro"
+                and meta.device_uuid == here
+                and tensor.device == target
+            ):
+                mapped = True
+            else:
+                # This process's own copy, on this rank's device.
+                tensor = tensor.to(target, copy=True)
+        if meta.digest is not None:
+            digested.append((name, tensor, meta.digest))
+        out[name] = tensor
+    if digested:
+        from .load_diff_format import storage_digests
+
+        algorithms = {want.partition(":")[0] for _, _, want in digested}
+        if algorithms != {"blake3"}:
+            raise RuntimeError(f"storage digests of unknown kind: {sorted(algorithms)}")
+        found = storage_digests([tensor for _, tensor, _ in digested])
+        wrong = [
+            name
+            for (name, _, want), got in zip(digested, found)
+            if want != f"blake3:{got.hex()}"
+        ]
+        if wrong:
+            raise RuntimeError(f"storages whose bytes are not the owner's: {wrong[:5]}")
+    return out, mapped
+
+
+class TorchIpcTransport(WeightTransport):
+    """CUDA IPC handles (torch's multiprocessing reducer).
+
+    Owner: publish keeps the storages alive; send_payload hands one reader
+    handles of its own on its connection. Reader: made with
+    ``request``, which opens a connection to the owner positioned at the
+    payload; fetch maps the storages the owner shares on this GPU and copies
+    the others."""
+
+    def __init__(self, request: Optional[Callable[[], socket.socket]] = None):
+        self._request = request
+        self._storages: Dict[str, torch.Tensor] = {}
+        self._host: Dict[str, bytes] = {}
+        self._handle_bytes = 0
+        self._fetched: Dict[str, torch.Tensor] = {}
+        self._mapped = False
+
+    def publish(self, *, storages: Dict[str, torch.Tensor]) -> Dict[str, Any]:
+        if is_npu():
+            _check_npu_zero_copy({name: (t, True) for name, t in storages.items()})
+        self._storages = dict(storages)
+        self._host = {
+            name: t.contiguous().numpy().tobytes()
+            for name, t in self._storages.items()
+            if _on_host(t)
+        }
+        # A storage that CUDA IPC cannot export (memory its caching allocator
+        # does not own) fails here, in the publication vote, rather than at
+        # every fetch. These handles are never handed out (each reader gets
+        # its own): like the storages, they stay for the daemon's lifetime.
+        self._handle_bytes = max(
+            (
+                len(MultiprocessingSerializer.serialize(t, output_str=True))
+                for t in self._storages.values()
+                if not _on_host(t)
+            ),
+            default=0,
+        )
+        _check_payload_size(self.payload_nbytes())
+        return {"kind": TORCH_IPC_BACKEND}
+
+    def _payload(self) -> Dict[str, Any]:
+        # Handles of its own for every reader: torch counts the uses of each
+        # serialization, and a reader's release ends one.
+        handles = {
+            name: MultiprocessingSerializer.serialize(t, output_str=True)
+            for name, t in self._storages.items()
+            if not _on_host(t)
+        }
+        return {"handles": handles, "bytes": self._host}
+
+    def payload_nbytes(self) -> int:
+        """Owner: a bound on the size of one reader's payload message, from the
+        largest handle publish made."""
+        handles = {
+            name: "x" * (2 * self._handle_bytes)
+            for name, t in self._storages.items()
+            if not _on_host(t)
+        }
+        return len(
+            pickle.dumps(
+                {"handles": handles, "bytes": self._host},
+                protocol=pickle.HIGHEST_PROTOCOL,
+            )
+        )
+
+    def send_payload(self, conn: socket.socket) -> None:
+        """Owner: everything one reader's fetch needs, on its connection."""
+        send_msg(conn, self._payload())
+
+    def fetch(
+        self, *, manifest: SnapshotManifest, device: torch.device
+    ) -> Dict[str, torch.Tensor]:
+        if self._request is None:
+            raise RuntimeError("this transport was not made for a reader")
+        sock = self._request()
+        try:
+            payload = recv_msg(sock)
+        finally:
+            sock.close()
+        if not isinstance(payload, dict):
+            raise RuntimeError("the owner sent a malformed payload")
+        handles, host = payload.get("handles"), payload.get("bytes")
+        _check_payload(manifest, handles, host)
+        imported = {
+            name: MultiprocessingSerializer.deserialize(handle)
+            for name, handle in handles.items()
+        }
+        self._fetched, self._mapped = _place_fetched(manifest, imported, host, device)
+        return dict(self._fetched)
+
+    def close(self) -> None:
+        self._storages, self._host, self._fetched = {}, {}, {}
+
+    @property
+    def zero_copy(self) -> bool:
+        return self._mapped
+
+
+class VmmFdTransport(WeightTransport):
+    """CUDA VMM allocations shared by file descriptor.
+
+    Owner: publish packs the storages into exportable allocations (and
+    consumes them); send_payload sends their layout and one fresh fd per
+    allocation. Reader: made with ``request`` like TorchIpcTransport; fetch
+    maps the owner's allocations read-only. The mapping keeps the memory
+    alive after the owner exits."""
+
+    def __init__(
+        self,
+        request: Optional[Callable[[], socket.socket]] = None,
+        *,
+        backend: Optional[VmmFdTransportBackend] = None,
+    ):
+        """``backend``: an owner's export backend, made before the model loads
+        (VmmFdTransportBackend.for_export) so that a GPU that cannot share
+        VMM memory fails first."""
+        self._request = request
+        self._backend = backend
+        self._entries: Dict[str, Dict[str, Any]] = {}
+        self._host: Dict[str, bytes] = {}
+        self._mapped = False
+
+    def publish(self, *, storages: Dict[str, torch.Tensor]) -> Dict[str, Any]:
+        if self._backend is None:
+            self._backend = VmmFdTransportBackend.for_export(
+                torch.cuda.current_device()
+            )
+        self._host = {
+            name: t.contiguous().numpy().tobytes()
+            for name, t in storages.items()
+            if _on_host(t)
+        }
+        gpu = {name: (t, True) for name, t in storages.items() if not _on_host(t)}
+        storages.clear()  # packing consumes them
+        self._entries = self._backend.prepare_export(gpu)
+        _check_payload_size(self.payload_nbytes())
+        return {"kind": VMM_FD_BACKEND}
+
+    def _payload(self) -> Dict[str, Any]:
+        assert self._backend is not None
+        return {
+            "entries": self._entries,
+            "allocation_sizes": list(self._backend._alloc_sizes),
+            "bytes": self._host,
+        }
+
+    def payload_nbytes(self) -> int:
+        """Owner: the size of one reader's payload message, the fds aside."""
+        return len(pickle.dumps(self._payload(), protocol=pickle.HIGHEST_PROTOCOL))
+
+    def send_payload(self, conn: socket.socket) -> None:
+        """Owner: the allocations' layout, then one fresh fd per allocation."""
+        assert self._backend is not None
+        fds = self._backend._export_fds()
+        try:
+            send_msg(conn, self._payload())
+            send_fds(conn, fds)
+        finally:
+            for fd in fds:
+                os.close(fd)
+
+    def fetch(
+        self, *, manifest: SnapshotManifest, device: torch.device
+    ) -> Dict[str, torch.Tensor]:
+        if self._request is None:
+            raise RuntimeError("this transport was not made for a reader")
+        backend = VmmFdTransportBackend()
+        backend.read_only = True
+        sock = self._request()
+        try:
+            meta = recv_msg(sock)
+            sizes = meta["allocation_sizes"]
+            # A bad layout or payload is refused before any fd is read; closing
+            # the socket makes the kernel drop the fds still queued on it.
+            validate_vmm_layout(meta["entries"], sizes)
+            for name, entry in meta["entries"].items():
+                # The owner exports each storage as one run of bytes.
+                if (
+                    entry.get("dtype") != "uint8"
+                    or entry.get("shape") != [entry.get("storage_nbytes")]
+                    or entry.get("stride") != [1]
+                    or entry.get("storage_offset") != 0
+                ):
+                    raise RuntimeError(f"storage {name}: not one run of bytes")
+            host = meta.get("bytes")
+            _check_payload(
+                manifest,
+                meta["entries"],
+                host,
+                {name: e["storage_nbytes"] for name, e in meta["entries"].items()},
+            )
+            fds = recv_fds(sock, len(sizes))
+            try:
+                backend._map_imported(fds, sizes)
+            finally:
+                for fd in fds:
+                    os.close(fd)
+            imported = {
+                name: backend.import_tensor(entry)
+                for name, entry in meta["entries"].items()
+            }
+            fetched, self._mapped = _place_fetched(manifest, imported, host, device)
+        except BaseException:
+            backend.close()
+            raise
+        finally:
+            sock.close()
+        self._backend = backend
+        return fetched
+
+    def close(self) -> None:
+        backend, self._backend = self._backend, None
+        self._entries, self._host = {}, {}
+        if backend is not None:
+            backend.close()
+
+    @property
+    def zero_copy(self) -> bool:
+        return self._mapped
