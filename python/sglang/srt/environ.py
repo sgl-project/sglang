@@ -1997,6 +1997,10 @@ class Envs:
     SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # Sampled top-k-1 chain verify at acceptance thresholds 1: one top-p target sample per
+    # verify row from a deterministic cluster kernel, drawn alike on every attention-TP rank
+    # (no broadcast), then the fused chain acceptance (speculative/chain_topp_sampling.py).
+    SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING = EnvBool(False)
     # The scheduler's per-pass TP syncs (request broadcast size, HiCache ready counts)
     # through a shared-memory table when the group shares a host (shm_tag_exchange.py).
     SGLANG_OPT_SCHEDULER_SHM_SYNC = EnvBool(
