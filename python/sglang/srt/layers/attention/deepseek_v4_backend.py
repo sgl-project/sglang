@@ -258,8 +258,14 @@ def _pad_last_dim(x: T, multiples_of: int = PAGE_INDEX_ALIGNED_SIZE) -> T:
     return F.pad(x, pad=(0, target_size - curr_size), mode="constant", value=-1)
 
 
+def _use_triton_sparse_mla() -> bool:
+    """SM80 has no FlashMLA: decode and sparse prefill run the Triton sparse MLA
+    (triton_sparse_mla), which reads the block-split V4.1 caches."""
+    return _is_cuda and get_platform().device_sm == 80
+
+
 def _create_flashmla_metadata():
-    if get_platform().is_sm120 or _is_xpu:
+    if get_platform().is_sm120 or _is_xpu or _use_triton_sparse_mla():
         return None
     from sglang.kernels.ops.attention.flash_mla_interface import get_mla_metadata
 
@@ -1370,7 +1376,7 @@ class DeepseekV4AttnBackend(
 
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool: DeepSeekV4TokenToKVPool = model_runner.token_to_kv_pool
-        if is_cuda():
+        if is_cuda() and not _use_triton_sparse_mla():
             from sglang.kernels.ops.attention import flash_mla_interface
 
             self._swa_interleaved = (
@@ -4604,6 +4610,23 @@ class DeepseekV4AttnBackend(
                     extra_indices_in_kvcache=extra_indices,
                     extra_topk_length=extra_topk_lengths,
                 )[0]
+            elif _use_triton_sparse_mla():
+                from sglang.kernels.ops.attention.dsv4.triton_sparse_mla import (
+                    triton_sparse_mla,
+                )
+
+                assert q.shape[1] == 1, q.shape
+                o = triton_sparse_mla(
+                    q.squeeze(1),
+                    swa_k_cache,
+                    swa_page_indices,
+                    swa_topk_lengths,
+                    attn_sink,
+                    self.softmax_scale,
+                    extra_kv=extra_k_cache,
+                    extra_indices=extra_indices,
+                    extra_topk_length=extra_topk_lengths,
+                ).unsqueeze(1)
             else:
                 if _is_xpu:
                     from sgl_kernel import flash_mla_with_kvcache
@@ -4770,6 +4793,20 @@ class DeepseekV4AttnBackend(
                 topk_length=combined_lens,
                 attn_sink=attn_sink,
                 sm_scale=self.softmax_scale,
+            )
+
+        if _use_triton_sparse_mla():
+            from sglang.kernels.ops.attention.dsv4.triton_sparse_mla import (
+                triton_sparse_mla,
+            )
+
+            return triton_sparse_mla(
+                q_flat,
+                kv,
+                combined_indices,
+                combined_lens,
+                attn_sink,
+                self.softmax_scale,
             )
 
         if _is_xpu:
