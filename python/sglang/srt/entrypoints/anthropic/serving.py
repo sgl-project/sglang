@@ -129,7 +129,7 @@ def _anthropic_usage_from_openai(
     usage_fields: dict[str, int] = {}
     if include_input:
         usage_fields["input_tokens"] = _anthropic_input_tokens(usage)
-        # prompt_tokens_details is set only with --enable-cache-report;
+        # prompt_tokens_details exists with --enable-cache-report or for media inputs;
         # without it the cached count is unknown, so the field is omitted, not 0.
         if usage.prompt_tokens_details is not None:
             usage_fields["cache_read_input_tokens"] = _cached_prompt_tokens(usage)
