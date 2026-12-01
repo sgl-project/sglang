@@ -251,8 +251,6 @@ class TestBatchInvariantOps(CustomTestCase):
         kernels' shape limits), and the env opt-out runs the previous kernels: the
         output is the pinned path's bit for bit and no batch-invariant kernel is
         launched (CUPTI kernel names)."""
-        from flashinfer.batch_invariant import BatchInvariantUnsupportedError
-
         from sglang.srt.environ import envs
         from sglang.srt.layers.quantization import fp8_utils
         from sglang.srt.layers.quantization.batch_invariant_quant import (
@@ -262,6 +260,7 @@ class TestBatchInvariantOps(CustomTestCase):
         if not flashinfer_bi_quant_supported(torch.cuda.current_device()):
             self.skipTest("FlashInfer batch-invariant MXFP8 kernels are unavailable")
         from flashinfer import mxfp8_quantize
+        from flashinfer.batch_invariant import BatchInvariantUnsupportedError
 
         generator = torch.Generator(device=device_type).manual_seed(0)
         lin = fp8_utils.flashinfer_mxfp8_blockscaled_linear
