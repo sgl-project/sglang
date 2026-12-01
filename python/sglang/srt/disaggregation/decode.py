@@ -2053,6 +2053,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         for decode_req in failed_reqs:
             self.scheduler.request_retirer.release(decode_req.req, checkpoint=False)
+            if self.kv_manager.enable_deferred_decode_kv_release:
+                self.kv_manager.clear_deferred_abort_state(
+                    decode_req.req.bootstrap_room
+                )
 
         move(preallocated_reqs, dst)
         self.note_destinations_queued(len(preallocated_reqs))
