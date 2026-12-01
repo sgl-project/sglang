@@ -121,6 +121,7 @@ RUST_SERVER_IGNORED_BY_DESIGN: Dict[str, str] = {
 # dedicated guard refuses in Rust-server mode. Each reason names that code in
 # parentheses.
 RUST_SERVER_HANDLED_ELSEWHERE: Dict[str, str] = {
+    "SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS": "Published to the Rust listener by the owning scheduler (maybe_init_rust_cancel_retirement_scope).",
     "SGLANG_TOOL_STRICT_LEVEL": "Refused above OFF: the Rust chat route applies only each tool's own strict (rust_server_unsupported_args).",
     "context_length": "Passed as model_config.context_len (_build_server_args).",
     "language_model_only": "Passed as model_config.is_multimodal (_build_server_args).",

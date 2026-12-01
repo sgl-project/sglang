@@ -1088,7 +1088,7 @@ async fn abort_request(
                 "rid": body.rid.unwrap_or_default(),
                 "cancellation_id": body.cancellation_id.unwrap_or_default(),
                 "status": "unsupported",
-                "reason": "Retirement receipts require the Python tokenizer",
+                "reason": "HTTP retirement receipts require the Python tokenizer; use native gRPC Abort on the Rust server",
                 "completion_scope": "scheduler_owned_request",
             })),
         )
@@ -2316,6 +2316,12 @@ mod tests {
                 let body: Value = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(body["status"], "unsupported");
                 assert_eq!(body["completion_scope"], "scheduler_owned_request");
+                assert!(
+                    body["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("native gRPC Abort")
+                );
             }
             if aborted {
                 assert!(
