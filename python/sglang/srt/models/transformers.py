@@ -231,9 +231,11 @@ def _normalize_tp_style(style: str) -> Style:
         "colwiseparallel": "colwise",
         "packed_colwise": "colwise",
         "local_colwise": "colwise",
+        "colwise_gather_output": "colwise_rep",
         "rowwiseparallel": "rowwise",
         "packed_rowwise": "rowwise",
         "local_rowwise": "rowwise",
+        "rowwise_split_input": "rowwise_rep",
         "local_packed_rowwise": "rowwise",
         # transformers' tied-embedding `base_model_tp_plan`s give the embedding this
         # style; `replace_vocab_embed_class` shards it instead.
