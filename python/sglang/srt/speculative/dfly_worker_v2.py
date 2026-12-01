@@ -15,7 +15,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import get_exec, get_schedule, get_spec
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
-from sglang.srt.sampling.verify_accept import VerifyAccept
+from sglang.srt.sampling.verify_accept import ChainAccept, VerifyAccept
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -233,26 +233,39 @@ class DFlyWorkerV2(BaseSpecWorker):
             if target_predict is None:
                 self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus)
                 self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, out_tokens)
+        accept = ChainAccept(
+            correct_len=num_correct_drafts,
+            bonus=bonus,
+            commit_lens=commit_lens,
+            out_tokens=out_tokens,
+            new_seq_lens=prefix_lens + commit_lens.to(prefix_lens.dtype),
+        )
+        verify.restrict_chain_accept_to_first_row(accept, prefix_lens=prefix_lens)
         verify.commit(
-            VerifyAccept(tokens=out_tokens, accept_lens=commit_lens),
+            VerifyAccept(tokens=accept.out_tokens, accept_lens=accept.commit_lens),
             logits_output=logits_output,
         )
-        new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         if on_publish is not None:
-            on_publish(new_seq_lens)
-        source_rows = torch.arange(bs, device=self.device) * width + num_correct_drafts
+            on_publish(accept.new_seq_lens)
+        # correct_len stays uncut in ChainAccept, not exposed as an uncut metric.
+        # Saved state instead follows the committed token after a restriction.
+        source_rows = (
+            torch.arange(bs, device=self.device, dtype=torch.int64) * width
+            + accept.commit_lens
+            - 1
+        )
         self._commit_state(batch, logits_output.hidden_states, source_rows)
         logits_output.hidden_states = None
         return GenerationBatchResult(
             logits_output=logits_output,
-            next_token_ids=out_tokens.reshape(-1),
-            accept_lens=commit_lens,
+            next_token_ids=accept.out_tokens.reshape(-1),
+            accept_lens=accept.commit_lens,
             can_run_cuda_graph=target_out.can_run_cuda_graph,
             next_draft_input=make_draft_input_v2(
-                bonus_tokens=bonus, new_seq_lens=new_seq_lens
+                bonus_tokens=accept.bonus, new_seq_lens=accept.new_seq_lens
             ),
             speculative_num_draft_tokens=width,
-            new_seq_lens=new_seq_lens,
+            new_seq_lens=accept.new_seq_lens,
             routed_experts_output=target_out.routed_experts_output,
             indexer_topk_output=target_out.indexer_topk_output,
             kv_weight_version_record=target_out.kv_weight_version_record,
