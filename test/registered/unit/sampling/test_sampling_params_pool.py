@@ -279,7 +279,7 @@ class TestPenaltyIndices(_PoolTestCase):
         step = _gather(pool, [1, 2, 4, 5]).penalties
 
         self.assertEqual(step.batch_size, 4)
-        self.assertEqual(step.batch_indices.tolist(), [1, 3])
+        self.assertEqual(step.rows.tolist(), [1, 3])
         self.assertEqual(step.penalty_indices.tolist(), [3, 0])
         self.assertEqual(step.penalty_indices.dtype, torch.int64)
         self.assertEqual(step.kinds, 5)

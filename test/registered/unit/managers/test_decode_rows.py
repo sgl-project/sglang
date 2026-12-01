@@ -172,7 +172,7 @@ class TestDecodeRows(CustomTestCase):
         self.assertIsNot(second, first)
         self.assertIsNone(second._logit_penalties)
         self.assertIs(second.penalty_indices, first.penalty_indices)
-        self.assertEqual(second.batch_indices.tolist(), [1])
+        self.assertEqual(second.rows.tolist(), [1])
 
 
 if __name__ == "__main__":

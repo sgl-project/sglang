@@ -218,7 +218,7 @@ class TestSamplingMetadataCUDA(_SamplingMetadataTestBase):
             step = PenaltyRows.build(pool, indices, host)
         torch.cuda.synchronize()
         self.assertEqual(copies.numels, [])
-        self.assertEqual(step.batch_indices.tolist(), [0, 2])
+        self.assertEqual(step.rows.tolist(), [0, 2])
 
     def test_logit_bias_admission_copies_only_the_entries(self):
         reqs = [_req(logit_bias={"1": 2, "31": -1}), _req(), _req(logit_bias={})]
