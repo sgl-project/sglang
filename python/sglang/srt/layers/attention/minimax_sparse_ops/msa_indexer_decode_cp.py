@@ -269,6 +269,7 @@ def make_msa_v1_indexer_decode_cp(
     group = parallel.attn_tp_group
     resolved_device = torch.device(device)
     why = None
+    warn = False
     if resolved_device.type != "cuda":
         why = f"device {resolved_device} is not CUDA"
     else:
@@ -280,14 +281,19 @@ def make_msa_v1_indexer_decode_cp(
             why = f"{num_local_index_heads} local index heads"
         elif not qmul4_available:
             why = "the Q8KV4 decode indexer is unavailable"
+            warn = True
         elif _MSA_IMPORT_ERROR is not None:
             why = f"MSA score-only entry points are missing ({_MSA_IMPORT_ERROR})"
+            warn = True
         elif max_rows <= 0:
             why = "no decode CUDA graph batch size to size the buffers"
         elif not in_one_nvlink_domain(group.cpu_group, resolved_device):
             why = "the attention TP ranks are not in one NVLink domain"
+            warn = True
     if why is not None:
-        logger.warning("MSA-v1 indexer decode CP disabled: %s", why)
+        (logger.warning if warn else logger.info)(
+            "MSA-v1 indexer decode CP disabled: %s", why
+        )
         return None
     cp = MSAV1IndexerDecodeCP(
         group=group,

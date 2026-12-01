@@ -799,3 +799,19 @@ for _op, _module in (
         )
     )
 del _op, _module
+
+for _fn in (
+    "compact_page_table",
+    "exchange_index_q",
+    "scatter_scores",
+    "gather_scores",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.msa_v1_indexer_decode_cp.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.attention.msa_v1.indexer_decode_cp:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn

@@ -91,13 +91,18 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
                 dtype=torch.float8_e4m3fn,
                 device=runner.device,
             )
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+
         graph_config = get_exec().graph.cuda_graph_config
+        decode_max_bs = (
+            (graph_config.decode.max_bs or 0)
+            if graph_config is not None
+            and graph_config.decode.backend != Backend.DISABLED
+            else 0
+        )
         self._msa_v1_indexer_cp = make_msa_v1_indexer_decode_cp(
             num_local_index_heads=self._msa_v1_num_index_heads,
-            max_rows=(
-                (graph_config.decode.max_bs if graph_config is not None else 0) or 0
-            )
-            * (self.speculative_num_draft_tokens or 1),
+            max_rows=decode_max_bs * (self.speculative_num_draft_tokens or 1),
             max_pages=self._msa_v1_max_pages(self.max_kv_len),
             qmul4_available=self._msa_v1_qmul4_available,
             device=runner.device,
