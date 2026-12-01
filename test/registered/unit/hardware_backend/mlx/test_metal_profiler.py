@@ -38,15 +38,7 @@ class TestApplyMetalProfilerPatches(unittest.TestCase):
     def setUp(self):
         import torch
 
-        self._original_profile = getattr(
-            torch.profiler.profile, "_sglang_original_profile", None
-        )
-
-    def tearDown(self):
-        import torch
-
-        if self._original_profile is not None:
-            torch.profiler.profile = self._original_profile
+        self.addCleanup(setattr, torch.profiler, "profile", torch.profiler.profile)
 
     def test_patch_replaces_profile(self):
         import torch
