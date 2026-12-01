@@ -12,6 +12,7 @@
 # limitations under the License.
 # ======================================================================="""A scheduler that manages a tensor parallel GPU worker."""
 
+import atexit
 import dataclasses
 import faulthandler
 import logging
@@ -761,6 +762,9 @@ class Scheduler(
 
         # Init prefill-decodedisaggregation
         self.init_disaggregation()
+
+        # Lend HBM to the Mooncake pool from a worker with no store client
+        self.maybe_init_hbm_lender()
 
         # Init overlap schedule
         self.init_overlap()
@@ -2779,6 +2783,36 @@ class Scheduler(
 
     def _target_model_runner(self) -> "ModelRunner":
         return self.tp_worker.model_runner
+
+    def maybe_init_hbm_lender(self) -> None:
+        self.hbm_lender = None
+        memory = get_memory()
+        # A Mooncake store client on this worker mounts the segment itself.
+        if (
+            self.enable_unified_cache_external_linker
+            or memory.hicache_storage_backend == "mooncake"
+        ):
+            return
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
+            startup_hbm_segment_size,
+        )
+
+        if not startup_hbm_segment_size():
+            return
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            MooncakeHbmLender,
+        )
+        from sglang.srt.mem_cache.unified_cache.linker_config import (
+            parse_linker_load_options,
+        )
+
+        _, _, backend_config = parse_linker_load_options(
+            memory.unified_cache_external_linker_config
+        )
+        self.hbm_lender = MooncakeHbmLender(
+            backend_config, tp_rank=get_parallel().tp_rank
+        )
+        atexit.register(self.hbm_lender.close)
 
     def maybe_init_uocr_runtime(self) -> None:
         """Initialize Unlimited-OCR v2 split-document KV reuse and prefetch."""

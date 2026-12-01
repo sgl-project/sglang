@@ -488,6 +488,21 @@ Host memory and lent HBM can share one NVLink pool: set `enable_egm_store_pool`
 with `global_segment_size` for the host part and `hbm_segment_size` for the device
 part (EGM must be enabled; see above).
 
+An explicit `hbm_segment_size` is taken out of the KV budget when
+`--max-total-tokens` is not set, so the profiled KV pool and the segment fit
+together. `"auto"` reserves nothing: it lends what is left once the pool exists.
+
+A worker that runs no store client can lend too. Pass the same JSON without
+`--enable-unified-cache-external-linker`, for example on a PD decode worker:
+
+```bash
+--disaggregation-mode decode \
+--unified-cache-external-linker-config '{"master_server_address": "<master-ip>:50051", "metadata_server": "P2PHANDSHAKE", "protocol": "nvlink", "hbm_segment_size": "40gb"}'
+```
+
+The worker then starts a Mooncake client with no host segment and no local
+buffer, mounts the segment, and issues no put or get.
+
 A peer that read or wrote a segment keeps it mapped, which pins that memory. With
 a Mooncake build that releases idle mappings, a peer drops a mapping no transfer
 used for `MC_NVLINK_REMAP_IDLE_SEC` seconds (default 60), so an engine that exits

@@ -3037,6 +3037,17 @@ class KVCacheConfigurator:
         )
         return token_to_kv_pool
 
+    def _hbm_segment_bytes(self) -> int:
+        # HBM lent to the Mooncake pool is allocated after the KV pool; an
+        # explicit size is taken out of the budget so both fit.
+        if self.is_draft_worker:
+            return 0
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
+            reserved_hbm_segment_bytes,
+        )
+
+        return reserved_hbm_segment_bytes()
+
     def _dflash_draft_kv_ring_bytes(self) -> int:
         if self.is_draft_worker or not get_spec().speculative_dflash_draft_kv_ring:
             return 0
@@ -3425,6 +3436,7 @@ class KVCacheConfigurator:
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
         rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)
+        rest_memory -= self._hbm_segment_bytes() / (1 << 30)
 
         # Loaded weights (target + draft) can exceed the static budget
         if rest_memory <= 0:

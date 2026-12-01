@@ -35,6 +35,27 @@ def parse_hbm_segment_size(value) -> int | str:
     return int(text)
 
 
+def startup_hbm_segment_size() -> int | str:
+    """`hbm_segment_size` this worker was started with, from the Mooncake linker
+    config. It applies with the linker off too: such a worker only lends."""
+    from sglang.srt.runtime_context import get_memory
+
+    memory = get_memory()
+    config = memory.unified_cache_external_linker_config
+    if memory.unified_cache_external_linker_backend != "mooncake" or not config:
+        return 0
+    return parse_hbm_segment_size(config.get("hbm_segment_size"))
+
+
+def reserved_hbm_segment_bytes() -> int:
+    """Device memory the KV pool must leave free for an explicit lend size.
+    "auto" lends what is left once the pool exists, so it reserves nothing."""
+    size = startup_hbm_segment_size()
+    if size == "auto":
+        return 0
+    return max(0, size) // SEGMENT_ALIGNMENT * SEGMENT_ALIGNMENT
+
+
 def resolve_hbm_segment_bytes(
     size: int | str, *, device: int, mem_fraction_static: float
 ) -> int:

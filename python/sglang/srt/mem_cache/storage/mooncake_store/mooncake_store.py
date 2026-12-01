@@ -158,6 +158,19 @@ def _resolve_egm_numa_nodes(configured: Optional[str]) -> str:
     return str(node)
 
 
+def _rank_device_name(device_name: str, tp_rank: Optional[int]) -> str:
+    """Resolve a JSON device_name ({tp_rank: device}) for this rank."""
+    if not device_name or not device_name.strip().startswith("{"):
+        return device_name
+    try:
+        device_config = json.loads(device_name)
+        # Try both integer and string keys since JSON parsing may convert keys
+        return device_config.get(tp_rank, "") or device_config.get(str(tp_rank), "")
+    except (json.JSONDecodeError, AttributeError):
+        logger.warning(f"Failed to parse device_name as JSON: {device_name}")
+        return ""
+
+
 @dataclass
 class MooncakeStoreConfig:
     local_hostname: str
@@ -466,6 +479,32 @@ class MooncakeBaseStore:
             getattr(storage_config, "extra_config", None) if storage_config else None
         )
 
+    def _mount_hbm_segment(self) -> Optional[MooncakeHbmSegment]:
+        if not self.config.hbm_segment_size:
+            return None
+        if self.config.standalone_storage:
+            raise ValueError(
+                "hbm_segment_size mounts this process's device memory; it "
+                "cannot be combined with standalone_storage."
+            )
+        device = torch.cuda.current_device()
+        size = resolve_hbm_segment_bytes(
+            self.config.hbm_segment_size,
+            device=device,
+            mem_fraction_static=get_schedule().mem_fraction_static,
+        )
+        if size == 0:
+            logger.warning("hbm_segment_size resolved to 0 bytes; lending no HBM.")
+            return None
+        return MooncakeHbmSegment(
+            store=self.store, size=size, protocol=self.config.protocol, device=device
+        )
+
+    def _unmount_hbm_segment(self) -> None:
+        if self.hbm_segment is not None:
+            self.hbm_segment.close()
+            self.hbm_segment = None
+
     def register_buffer(self, tensor: torch.Tensor):
         if self.store is None:
             raise RuntimeError("Mooncake store is not initialized.")
@@ -572,6 +611,41 @@ class MooncakeBaseStore:
             yield
         finally:
             self.clear_request_context()
+
+
+class MooncakeHbmLender(MooncakeBaseStore):
+    """A Mooncake client that only lends this worker's HBM to the pool.
+
+    For a worker that runs no store client of its own, such as a PD decode
+    worker: it has no host segment and no local buffer, mounts the segment
+    `hbm_segment_size` asks for, and issues no put or get.
+    """
+
+    def __init__(self, extra_config: dict, tp_rank: Optional[int] = None):
+        super().__init__()
+        self.store = self._import_mooncake_store()()
+        self.config = load_mooncake_store_config(extra_config)
+        setup_kwargs = {}
+        if self.config.tenant_id != DEFAULT_TENANT_ID:
+            setup_kwargs["tenant_id"] = self.config.tenant_id
+        ret_code = self.store.setup(
+            self.config.local_hostname,
+            self.config.metadata_server,
+            0,
+            0,
+            self.config.protocol,
+            _rank_device_name(self.config.device_name, tp_rank),
+            self.config.master_server_address,
+            **setup_kwargs,
+        )
+        if ret_code:
+            raise RuntimeError(
+                f"Failed to setup Mooncake HBM lender, error code: {ret_code}"
+            )
+        self.hbm_segment = self._mount_hbm_segment()
+
+    def close(self) -> None:
+        self._unmount_hbm_segment()
 
 
 class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
@@ -685,21 +759,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             if self.config.check_server:
                 self.check_server()
 
-            # Handle JSON device_name configuration
-            device_name = self.config.device_name
-            if device_name and device_name.strip().startswith("{"):
-                try:
-                    device_config = json.loads(device_name)
-                    tp_rank = storage_config.tp_rank
-                    # Try both integer and string keys since JSON parsing may convert keys
-                    device_name = device_config.get(tp_rank, "")
-                    if not device_name:
-                        device_name = device_config.get(str(tp_rank), "")
-                except (json.JSONDecodeError, AttributeError):
-                    logger.warning(
-                        f"Failed to parse device_name as JSON: {device_name}"
-                    )
-                    device_name = ""
+            device_name = _rank_device_name(
+                self.config.device_name, storage_config.tp_rank
+            )
             if self.config.standalone_storage:
                 if not isinstance(mem_pool.allocator, MooncakeHostTensorAllocator):
                     raise RuntimeError(
@@ -2039,33 +2101,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 return i // key_multiplier
         return len(query_keys) // key_multiplier
 
-    def _mount_hbm_segment(self) -> Optional[MooncakeHbmSegment]:
-        if not self.config.hbm_segment_size:
-            return None
-        if self.config.standalone_storage:
-            raise ValueError(
-                "hbm_segment_size mounts this process's device memory; it "
-                "cannot be combined with standalone_storage."
-            )
-        device = torch.cuda.current_device()
-        size = resolve_hbm_segment_bytes(
-            self.config.hbm_segment_size,
-            device=device,
-            mem_fraction_static=get_schedule().mem_fraction_static,
-        )
-        if size == 0:
-            logger.warning("hbm_segment_size resolved to 0 bytes; lending no HBM.")
-            return None
-        return MooncakeHbmSegment(
-            store=self.store, size=size, protocol=self.config.protocol, device=device
-        )
-
     def close(self):
         # MooncakeDistributedStore will automatically call the destructor, so
         # it is unnecessary to close it manually.
-        if self.hbm_segment is not None:
-            self.hbm_segment.close()
-            self.hbm_segment = None
+        self._unmount_hbm_segment()
 
     def clear(self) -> None:
         self.store.remove_all()
