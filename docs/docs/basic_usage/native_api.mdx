@@ -81,7 +81,7 @@ The response includes `rid`, `cancellation_id`, `status`, `reason`, and `complet
 
 | HTTP status | `status` | Meaning |
 | --- | --- | --- |
-| 200 | `retired` | The captured request instance has finished, has no in-flight scheduler steps or request-owned pool rows/state, and is absent from live scheduler holders. |
+| 200 | `retired` | The captured request instance has finished, has no in-flight scheduler steps or request-owned pool rows/state, and is absent from live scheduler holders. A request fenced before scheduler dispatch also qualifies; its `/generate` call may still be unwinding. |
 | 202 | `pending` | The wait expired before retirement was confirmed. Retry using the same cancellation ID. |
 | 409 | `unknown` | Retirement is not established: no captured live instance was found, cancellation dispatch failed, or the scheduler's receipt table is full. The request may still be running. |
 | 422 | `unsupported` | Receipts are disabled or the request/configuration is outside the supported scope. This operation does not cancel the request. |

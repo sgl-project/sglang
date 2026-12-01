@@ -7088,7 +7088,8 @@ class Scheduler(
 
     def _check_cancellation_retirements(self) -> None:
         """Poll only pending entries, due reply retries and due expiry."""
-        self._ensure_cancellation_retirement_storage()
+        if not self._cancellation_retirements:
+            return
         entries = self._cancellation_retirements
         now = time.monotonic()
 
@@ -7173,9 +7174,9 @@ class Scheduler(
         self, recv_req: CancellationRetirementReq
     ) -> None:
         """Cancel one captured request instance, then observe its retirement."""
+        self._ensure_cancellation_retirement_storage()
         if self.enable_cancel_retirement_receipts:
             self._check_cancellation_retirements()
-        self._ensure_cancellation_retirement_storage()
         entries = self._cancellation_retirements
         target_rid = (
             recv_req.rid if recv_req.target_rid is None else recv_req.target_rid

@@ -185,6 +185,18 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         scheduler.handle_cancellation_retirement(control)
         return control
 
+    def test_empty_receipt_table_skips_polling_work(self):
+        """An idle scheduler must not rebuild receipt state or read the clock."""
+        scheduler = self._scheduler()
+        scheduler._cancellation_retirements = {}
+        with (
+            patch.object(scheduler, "_ensure_cancellation_retirement_storage") as init,
+            patch("sglang.srt.managers.scheduler.time.monotonic") as clock,
+        ):
+            scheduler._check_cancellation_retirements()
+        init.assert_not_called()
+        clock.assert_not_called()
+
     def test_queued_output_precedes_release_but_receipt_follows_real_release(self):
         scheduler = self._scheduler()
         # UnifiedRadixCache is the default even with static, non-unified pools.
