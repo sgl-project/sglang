@@ -2410,9 +2410,9 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             )
 
     def test_npu_v4_budget_uses_bf16_kv_rows(self):
-        npu_configurator = "sglang.srt.hardware_backend.npu.dsv4.dsv4_pool_configurator"
+        npu_utils = "sglang.srt.hardware_backend.npu.utils"
         with (
-            patch(f"{npu_configurator}.is_npu_arch35", return_value=False),
+            patch(f"{npu_utils}.is_npu_arch35", return_value=False),
             self._planner("v4", None, 128, 128, [4, 128], [], npu=True) as planner,
         ):
             planner.swa_cap_tokens = 1280
@@ -2435,9 +2435,9 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             )
 
     def test_npu_v41_budget_uses_distinct_swa_and_compressed_rows(self):
-        npu_configurator = "sglang.srt.hardware_backend.npu.dsv4.dsv4_pool_configurator"
+        npu_utils = "sglang.srt.hardware_backend.npu.utils"
         with (
-            patch(f"{npu_configurator}.is_npu_arch35", return_value=True),
+            patch(f"{npu_utils}.is_npu_arch35", return_value=True),
             self._planner(
                 "v41", None, 128, 128, [1, 2, 2], [0, 1], npu=True
             ) as planner,
@@ -2457,10 +2457,11 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             )
 
     def test_a3_v41_c2_state_uses_padded_slots_and_ring_alignment(self):
-        npu_configurator = "sglang.srt.hardware_backend.npu.dsv4.dsv4_pool_configurator"
+        npu_utils = "sglang.srt.hardware_backend.npu.utils"
+        npu_layout = "sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout"
         with (
-            patch(f"{npu_configurator}.is_npu_arch35", return_value=False),
-            patch(f"{npu_configurator}.get_a3_c2_state_bank_count", return_value=6),
+            patch(f"{npu_utils}.is_npu_arch35", return_value=False),
+            patch(f"{npu_layout}.get_a3_c2_state_bank_count", return_value=6),
             self._planner("v41", None, 128, 128, [2], [0], npu=True) as planner,
         ):
             planner.ring_sizes[2] = 8
