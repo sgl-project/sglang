@@ -63,6 +63,7 @@ _is_npu = is_npu()
 _is_xpu = is_xpu()
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.tp_worker import TpModelWorker
@@ -1005,6 +1006,20 @@ def _verify_commit_step_indices(
     return last_correct_step_indices, mamba_steps_to_track
 
 
+def _zero_step_verify_runs_as_decode(attn_backend: AttentionBackend) -> bool:
+    from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+    )
+
+    if isinstance(attn_backend, HybridAttnBackend):
+        attn_backend = attn_backend.target_verify_backend()
+    return (
+        isinstance(attn_backend, HybridLinearAttnBackend)
+        and attn_backend.zero_step_verify_runs_as_decode()
+    )
+
+
 def commit_mamba_states_after_verify(
     target_worker: TpModelWorker,
     batch: ScheduleBatch,
@@ -1210,6 +1225,12 @@ def commit_mamba_states_after_verify(
         return
 
     attn_backend = model_runner.attn_backend
+    if draft_token_num == 1 and _zero_step_verify_runs_as_decode(attn_backend):
+        # steps=0: the GDN layers ran forward_decode on the one verify token,
+        # which every request accepts, so conv/ssm states are already in place.
+        if batch.mamba_track_indices is not None:
+            raise RuntimeError("steps=0 GDN decode verify does not track mamba states")
+        return
     if hasattr(attn_backend, "update_mamba_state_after_mtp_verify"):
         attn_backend.update_mamba_state_after_mtp_verify(
             last_correct_step_indices=last_correct_step_indices,

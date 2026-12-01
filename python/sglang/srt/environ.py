@@ -1990,6 +1990,10 @@ class Envs:
     # Saves the per-step draft forward, but the draft KV goes stale: an upshift
     # back to steps>0 starts from a cold draft state (low accept until it recovers).
     SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND = EnvBool(False)
+    # At steps=0 every request accepts its one verify token, so GDN layers run
+    # the decode kernels and update conv/ssm states in place, instead of writing
+    # per-step verify states and committing them after verify.
+    SGLANG_OPT_ZERO_STEP_GDN_DECODE = EnvBool(False)
     # Which speculative decisions rank 0 broadcasts to its TP group. Comma
     # separated presets ("all", "rng", "init", "off"), or SpecTpSyncSite slugs
     # and numbers, each negatable with a leading "-": "all,-dspark-plan,-dspark-draft".

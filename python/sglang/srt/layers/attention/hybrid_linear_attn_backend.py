@@ -49,9 +49,9 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import get_exec, get_memory, get_spec
+from sglang.srt.runtime_context import get_exec, get_memory, get_platform, get_spec
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
-from sglang.srt.speculative.spec_info import SpecInput
+from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang.srt.utils import is_pin_memory_available
 
 if TYPE_CHECKING:
@@ -72,6 +72,8 @@ _REPLAY_USE_PTX = torch.version.hip is None
 
 class MambaAttnBackendBase(AttentionBackend):
     supports_mis: bool = False
+    # Whether a 1-token target verify (steps=0) may run forward_decode.
+    supports_zero_step_decode_verify: bool = False
 
     @classmethod
     def validate_mis_support(cls, server_args) -> None:
@@ -1536,6 +1538,48 @@ class HybridLinearAttnBackend(AttentionBackend):
                 "Breakable prefill CUDA graphs capture the %s extend.",
                 type(linear_attn_backend).__name__,
             )
+        self._zero_step_decode_verify: Optional[bool] = None
+
+    def zero_step_verify_runs_as_decode(self) -> bool:
+        """Whether a 1-token verify (steps=0) runs the linear layers through
+        forward_decode. Static per server, so CUDA graphs and the post-verify
+        commit see the same answer."""
+        if self._zero_step_decode_verify is None:
+            from sglang.srt.speculative.ragged_verify import (
+                RaggedVerifyMode,
+                read_ragged_verify_mode,
+            )
+
+            algo = SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)
+            pool = self.linear_attn_backend.state_pool
+            router = self.linear_attn_backend.token_to_kv_pool.layer_router
+            self._zero_step_decode_verify = bool(
+                envs.SGLANG_OPT_ZERO_STEP_GDN_DECODE.get()
+                and get_platform().is_cuda
+                # These workers commit through commit_mamba_states_after_verify,
+                # which skips the commit; DFlash and DSpark call the hook directly.
+                and algo.is_eagle()
+                and not algo.is_frozen_kv_mtp()
+                and self.linear_attn_backend.supports_zero_step_decode_verify
+                # Prefix-cache tracking and these state layouts commit through
+                # the verify states.
+                and not get_exec().mamba.enable_mamba_extra_buffer
+                and not pp_spec_stable_rows_enabled()
+                and read_ragged_verify_mode() is RaggedVerifyMode.STATIC
+                and not pool.enable_linear_replayssm
+                and not pool.enable_linear_replayssm_spec
+                and not _has_ple_verify_states(router)
+            )
+            if self._zero_step_decode_verify:
+                logger.info("steps=0 verify runs the GDN decode kernels.")
+        return self._zero_step_decode_verify
+
+    def _verify_runs_as_decode(self, forward_batch: ForwardBatch) -> bool:
+        return (
+            forward_batch.forward_mode.is_target_verify()
+            and forward_batch.spec_info.draft_token_num == 1
+            and self.zero_step_verify_runs_as_decode()
+        )
 
     @property
     def data_type(self):
@@ -1806,7 +1850,9 @@ class HybridLinearAttnBackend(AttentionBackend):
                     mixed_qkv.shape[0], layer.num_v_heads, layer.head_v_dim
                 )
             return q.new_empty(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
-        elif dispatch_mode.is_decode():
+        elif dispatch_mode.is_decode() or (
+            is_linear_attn and self._verify_runs_as_decode(forward_batch)
+        ):
             return self.forward_decode(
                 layer,
                 forward_batch,
@@ -2091,6 +2137,21 @@ class HybridLinearAttnBackend(AttentionBackend):
             mamba_steps_to_track,
             src_indices_raw,
         )
+
+
+def _has_ple_verify_states(router) -> bool:
+    """Whether the pool keeps PLE side states that commit through verify snapshots."""
+    short_conv_pool = router.part_view(SHORT_CONV_PART)
+    ngram_pool = router.part_view(NGRAM_PART)
+    return (
+        short_conv_pool is not None
+        and short_conv_pool.conv_state is not None
+        and short_conv_pool.intermediate_conv_state is not None
+    ) or (
+        ngram_pool is not None
+        and ngram_pool.context is not None
+        and ngram_pool.intermediate_context is not None
+    )
 
 
 def commit_ple_states_after_verify(
