@@ -57,7 +57,8 @@ if _is_cpu:
     from sgl_kernel import assign_req_to_token_pool_cpu
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.mem_cache.kv.state_storage import StateStorage
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
@@ -863,6 +864,19 @@ def alloc_for_spec_decode(
     num_needed_tokens: int,
     batch: Optional[ScheduleBatch] = None,
 ) -> None:
+    # Nothing clamps the write below to the row: an allocation past it lands in
+    # the next request's row.
+    nxt_kv_lens_list = nxt_kv_lens_cpu.tolist()
+    req_to_token_row_width = req_to_token_pool.row_width
+    max_nxt_kv_len = max(nxt_kv_lens_list, default=0)
+    if max_nxt_kv_len > req_to_token_row_width:
+        raise RuntimeError(
+            f"Speculative decode allocation ({max_nxt_kv_len}) exceeds the "
+            f"req_to_token row width ({req_to_token_row_width}); the row width "
+            "(get_req_to_token_row_width) must cover the decode-ahead "
+            "(get_decode_ahead) and its page rounding."
+        )
+
     if num_needed_tokens > 0:
         if tree_cache.token_to_kv_pool_allocator.page_size == 1:
             out_cache_loc = alloc_token_slots(tree_cache, num_needed_tokens)
@@ -916,6 +930,5 @@ def alloc_for_spec_decode(
             len(reqs),
         )
 
-    nxt_kv_lens_list = nxt_kv_lens_cpu.tolist()
     for req, nxt_kv_len in zip(reqs, nxt_kv_lens_list, strict=True):
         req.kv.allocate_spec_decode(nxt_kv_len)
