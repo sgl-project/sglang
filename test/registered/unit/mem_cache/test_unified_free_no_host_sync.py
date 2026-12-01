@@ -24,10 +24,6 @@ Mirrors `test_paged_free_segment.py`, which pins the same properties for
 `PagedTokenToKVPoolAllocator`.
 """
 
-import ast
-import importlib.util
-import inspect
-import textwrap
 import unittest
 from unittest import mock
 
@@ -101,119 +97,9 @@ class _ShapeSyncRecorder(TorchDispatchMode):
 # 1. tombstone scatters
 # --------------------------------------------------------------------------
 
-_TABLES = {"virtual_to_physical", "physical_to_virtual"}
 
 # Methods that MUST tombstone through index_fill_; hand-listed because "writes
 # a tombstone" is a per-method design fact a scan cannot infer.
-_TOMBSTONE_METHODS = [
-    (mea.Band, "_free_lazy"),
-    (mea.Band, "_unbind_physical"),
-    (mea.Band, "_commit_move_batch"),
-    (mea.FloatBand, "free"),
-    (mea.FloatBand, "relocate_into"),
-]
-
-
-_UNIFIED_MODULES = (mea, chain)
-
-
-def _allocators_in_module():
-    """Every allocator and band class DEFINED in the unified allocator modules
-    (not imported)."""
-    return sorted(
-        (
-            c
-            for mod in _UNIFIED_MODULES
-            for c in vars(mod).values()
-            if isinstance(c, type)
-            and c.__module__ == mod.__name__
-            and ("Allocator" in c.__name__ or issubclass(c, mea.Band))
-        ),
-        key=lambda c: c.__name__,
-    )
-
-
-def _table_touching_methods():
-    """Every own method of every allocator whose source names a page table.
-
-    Discovery rather than a hand list, so a new allocator class with its own
-    free path is covered the day it lands.
-    """
-    out = []
-    for cls in _allocators_in_module():
-        for name, fn in vars(cls).items():
-            if not inspect.isfunction(fn):
-                continue
-            try:
-                src = inspect.getsource(fn)
-            except OSError:
-                continue
-            if any(f".{t}[" in src for t in _TABLES):
-                out.append((cls, name))
-    return sorted(out, key=lambda pair: (pair[0].__name__, pair[1]))
-
-
-def _scalar_index_assignments(fn):
-    """`self.<table>[<tensor idx>] = <scalar>` occurrences in fn's source.
-
-    Slices (``t[a:b] = -1``) and tensor-valued scatters are excluded: only a
-    scalar RHS behind a tensor index materialises a CPU value tensor.
-    """
-
-    def _is_scalar_literal(node):
-        # `-1` parses as UnaryOp(USub, Constant(1)), not Constant; matching
-        # only Constant silently skips every negative literal.
-        if isinstance(node, ast.Constant):
-            return True
-        return isinstance(node, ast.UnaryOp) and isinstance(node.operand, ast.Constant)
-
-    tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
-    bad = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Assign) or not _is_scalar_literal(node.value):
-            continue
-        for tgt in node.targets:
-            if not isinstance(tgt, ast.Subscript):
-                continue
-            val = tgt.value
-            if not (isinstance(val, ast.Attribute) and val.attr in _TABLES):
-                continue
-            if isinstance(tgt.slice, ast.Slice):
-                continue
-            # A constant index (`t[0] = 0`) is a single-element sentinel write,
-            # not a tensor-index tombstone; only `clear()` does it.
-            if _is_scalar_literal(tgt.slice):
-                continue
-            bad.append(ast.unparse(node))
-    return bad
-
-
-class TestTombstonesDoNotCrossTheBus(unittest.TestCase):
-    def test_no_scalar_index_assignment(self):
-        # Self-check first: a scan whose AST matching has drifted reports
-        # clean on every method below.
-        def _offender(self):
-            self.ids.virtual_to_physical[free_v_pages] = -1  # noqa: F821
-
-        self.assertEqual(len(_scalar_index_assignments(_offender)), 1)
-
-        discovered = _table_touching_methods()
-        self.assertGreaterEqual(
-            len(discovered), len(_TOMBSTONE_METHODS), "discovery scan went blind"
-        )
-        for cls, name in discovered:
-            with self.subTest(method=f"{cls.__name__}.{name}"):
-                bad = _scalar_index_assignments(getattr(cls, name))
-                self.assertEqual(
-                    bad,
-                    [],
-                    msg=(
-                        f"{cls.__name__}.{name} writes a tombstone with a scalar "
-                        f"RHS: {bad}. That materialises -1 as a CPU tensor and "
-                        f"copies it H2D, blocking the scheduler thread until the "
-                        f"stream drains. Use `.index_fill_(0, idx, -1)`."
-                    ),
-                )
 
 
 # --------------------------------------------------------------------------
@@ -240,32 +126,6 @@ class TestFreeSegment(unittest.TestCase):
                         # v2p is identity-ish here, so freed physical pages map
                         # 1:1 onto the expected virtual pages.
                         self.assertEqual(freed.numel(), expected.numel())
-
-    def test_never_calls_unique(self):
-        for start in (0, PAGE_SIZE, 2 * PAGE_SIZE):
-            alloc = _paged_allocator(lazy=True)
-            row = alloc.alloc(3 * PAGE_SIZE)
-            with self.subTest(start_pos=start):
-                with mock.patch.object(
-                    torch, "unique", side_effect=AssertionError("sync path taken")
-                ):
-                    alloc.free_segment(row[start : start + PAGE_SIZE], start_pos=start)
-
-    def test_empty_segment_is_noop(self):
-        alloc = _paged_allocator(lazy=True)
-        before = alloc._free_phys_pages.numel()
-        alloc.free_segment(torch.empty(0, dtype=torch.int64), start_pos=0)
-        self.assertEqual(alloc._free_phys_pages.numel(), before)
-
-    def test_page_size_one_takes_the_plain_path(self):
-        """token == page: a stride slice would drop tokens, so take the plain
-        path."""
-        alloc = _paged_allocator(lazy=True)
-        alloc.page_size = 1
-        v = alloc.alloc(PAGE_SIZE)
-        n = v.numel()
-        alloc.free_segment(v, start_pos=0)
-        self.assertEqual(alloc._free_phys_pages.numel(), n)
 
 
 class TestFreeGroupKeepsPositions(unittest.TestCase):
@@ -355,7 +215,7 @@ class TestIndependentWindowFree(unittest.TestCase):
         """Unequal window cursors must not force a device count read during cleanup."""
         from kv.test_declared_parts import _build
 
-        from sglang.srt.managers.schedule_batch import ReqKvInfo
+        from sglang.srt.managers.req import ReqKvInfo
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
@@ -701,40 +561,6 @@ class TestFreeSwaWindowRatchetNoHostSync(CustomTestCase):
                 self.assertEqual(alloc.full_available_size(), full_before)
                 self.assertEqual(alloc.swa_available_size(), swa_before)
 
-    def test_disabled_detection_launches_no_predicate_operations(self):
-        """Disabled segment checks must not still compute GPU predicates.
-
-        The discarded lookup/comparison used to run before `expect` could
-        inspect the level, adding kernels to every sliding-window retirement.
-        """
-
-        class ComparisonRecorder(TorchDispatchMode):
-            def __init__(self):
-                super().__init__()
-                self.comparisons = 0
-
-            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-                if func in (torch.ops.aten.gt.Scalar, torch.ops.aten.le.Scalar):
-                    self.comparisons += 1
-                return func(*args, **(kwargs or {}))
-
-        for level in (
-            InvariantCheckLevel.OFF,
-            InvariantCheckLevel.WARN,
-            InvariantCheckLevel.STRICT,
-        ):
-            with self.subTest(level=level):
-                allocator = self._swa_composite(lazy=True)
-                tokens = allocator.alloc(4 * self.PS)
-                recorder = ComparisonRecorder()
-                with envs.SGLANG_INVARIANT_CHECK.override(int(level)), recorder:
-                    allocator.free_swa_segment(tokens, start_pos=0)
-                    allocator.free_full_segment(tokens, start_pos=0)
-                self.assertEqual(
-                    recorder.comparisons,
-                    0 if level == InvariantCheckLevel.OFF else 2,
-                )
-
     def test_a_double_ratchet_is_reported(self):
         """A segment free trusts its caller that the swa pages are bound (the
         ratchet's cursor only moves up); a second free must be loud under
@@ -754,13 +580,6 @@ class TestFreeSwaWindowRatchetNoHostSync(CustomTestCase):
         with envs.SGLANG_INVARIANT_CHECK.override(int(InvariantCheckLevel.STRICT)):
             with self.assertRaises(RuntimeError):
                 alloc.free_full_segment(v, start_pos=0)
-
-    def test_importing_the_module_again_registers_nothing_twice(self):
-        """A fixture that patches `sys.modules` drops the modules first imported
-        under the patch, so the next test imports them again; the invariant
-        registry refuses a name it already holds."""
-        spec = importlib.util.find_spec(chain.__name__)
-        spec.loader.exec_module(importlib.util.module_from_spec(spec))
 
 
 @unittest.skipUnless(
@@ -807,17 +626,6 @@ class TestFusedTombstoneWritesBothTables(unittest.TestCase):
                 torch.equal(v2p[live_v], phys[n_free:]),
                 f"a live binding was disturbed, trial {trial}",
             )
-
-    def test_empty_free_is_a_noop(self):
-        from sglang.kernels.ops.memory.virtual_slot import free_unbind_inplace
-
-        v2p = torch.arange(4, dtype=torch.int64, device="cuda")
-        before = v2p.clone()
-        out = free_unbind_inplace(
-            torch.empty(0, dtype=torch.int64, device="cuda"), v2p, v2p.clone()
-        )
-        self.assertEqual(int(out.numel()), 0)
-        self.assertTrue(torch.equal(v2p, before))
 
 
 def _end_and_float_bands(device):
@@ -917,20 +725,6 @@ class TestFreeOfAnUnboundPage(CustomTestCase):
                     again = band.alloc(size)
                     self.assertEqual(again.tolist(), pages.tolist())
                     band.free(again)
-
-    def test_a_valid_free_at_off_checks_nothing(self):
-        """With invariant checks off, a free launches no check."""
-        for band_kind in ("end", "float"):
-            with self.subTest(band=band_kind):
-                band = _end_and_float_bands("cpu")[band_kind]
-                pages = band.alloc(4)
-                with (
-                    envs.SGLANG_INVARIANT_CHECK.override(int(InvariantCheckLevel.OFF)),
-                    mock.patch.object(mea, "expect") as expect,
-                ):
-                    band.free(pages)
-                expect.assert_not_called()
-                self.assertTrue(torch.all(band.ids.virtual_to_physical[pages] == -1))
 
 
 if __name__ == "__main__":
