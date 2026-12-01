@@ -747,6 +747,158 @@ class TestHf3fsDcpStorage(TestHf3fsDcpBase):
         self.assertEqual(rank_meta.free_pages, free_before)
         self.assertFalse(rank_meta.key_to_index)
 
+    def test_mismatched_indices_do_not_release_existing_pages(self):
+        metadata = Hf3fsLocalMetadataClient()
+        pool = _make_mla_host(0, 2)
+        self.addCleanup(pool.destroy)
+        store = self._store(_config(0), pool, metadata)
+        good_page = pool.get_dummy_flat_data_page()
+        self.assertEqual(store._batch_set(["existing"], [good_page]), [True])
+        rank_meta = metadata._metadata[f"{store.rank}:{store.namespace}"]
+        existing_index = rank_meta.key_to_index["existing"]
+        free_before = list(rank_meta.free_pages)
+        with mock.patch.object(
+            metadata,
+            "reserve_and_allocate_page_indices",
+            return_value=[(True, existing_index), (False, 123)],
+        ):
+            self.assertEqual(
+                store._batch_set(
+                    ["existing", "new-a", "new-b"],
+                    [good_page, good_page, good_page],
+                ),
+                [False, False, False],
+            )
+        self.assertNotIn(existing_index, rank_meta.free_pages)
+        self.assertEqual(rank_meta.free_pages, free_before)
+        self.assertEqual(list(rank_meta.key_to_index), ["existing"])
+
+    def test_sidecar_mismatched_indices_release_only_new_pages(self):
+        metadata = Hf3fsLocalMetadataClient()
+        pool = _make_mla_host(0, 2)
+        self.addCleanup(pool.destroy)
+        indexer = _make_indexer(pool, replicated=True)
+        store = self._store(_config(0), pool, metadata)
+        store.register_mem_host_pool_v2(indexer, PoolName.INDEXER)
+        ctx = store._pool_storage_ctx[PoolName.INDEXER]
+        transfer = PoolTransfer(
+            name=PoolName.INDEXER,
+            keys=["existing"],
+            host_indices=_page_indices(indexer, [0]),
+        )
+        self.assertEqual(store.batch_set_v2([transfer]), {PoolName.INDEXER: [True]})
+        rank_meta = metadata._metadata[f"{store.rank}:{ctx.namespace}"]
+        existing_index = rank_meta.key_to_index["existing_indexer"]
+        free_before = list(rank_meta.free_pages)
+        mismatched = PoolTransfer(
+            name=PoolName.INDEXER,
+            keys=["existing", "new-a", "new-b"],
+            host_indices=_page_indices(indexer, [0, 1, 2]),
+        )
+        with mock.patch.object(
+            metadata,
+            "reserve_and_allocate_page_indices",
+            return_value=[(True, existing_index), (False, 123)],
+        ):
+            self.assertEqual(
+                store.batch_set_v2([mismatched]),
+                {PoolName.INDEXER: [False, False, False]},
+            )
+        self.assertNotIn(existing_index, rank_meta.free_pages)
+        self.assertEqual(rank_meta.free_pages, free_before)
+        self.assertEqual(list(rank_meta.key_to_index), ["existing_indexer"])
+
+    def test_mixed_existing_and_new_pages_release_only_new_pages(self):
+        metadata = Hf3fsLocalMetadataClient()
+        pool = _make_mla_host(0, 2)
+        self.addCleanup(pool.destroy)
+        store = self._store(_config(0), pool, metadata)
+        good_page = pool.get_dummy_flat_data_page()
+        self.assertEqual(store._batch_set(["existing"], [good_page]), [True])
+        rank_meta = metadata._metadata[f"{store.rank}:{store.namespace}"]
+        existing_index = rank_meta.key_to_index["existing"]
+        free_before = list(rank_meta.free_pages)
+        bad_page = torch.zeros(1, dtype=good_page.dtype)
+        with self.assertRaisesRegex(ValueError, "page byte count mismatch"):
+            store._batch_set(
+                ["existing", "new-good", "new-bad"],
+                [good_page, good_page, bad_page],
+            )
+        self.assertNotIn(existing_index, rank_meta.free_pages)
+        self.assertCountEqual(rank_meta.free_pages, free_before)
+        self.assertEqual(list(rank_meta.key_to_index), ["existing"])
+
+    def test_noncontiguous_source_releases_reserved_pages(self):
+        metadata = Hf3fsLocalMetadataClient()
+        pool = _make_mla_host(0, 2)
+        self.addCleanup(pool.destroy)
+        store = self._store(_config(0), pool, metadata)
+        rank_meta = metadata._metadata[f"{store.rank}:{store.namespace}"]
+        free_before = list(rank_meta.free_pages)
+        good_page = pool.get_dummy_flat_data_page()
+        noncontiguous = good_page.clone().reshape(-1, 2).transpose(0, 1)
+        self.assertFalse(noncontiguous.is_contiguous())
+        with self.assertRaises(AssertionError):
+            store._batch_set(["noncontiguous"], [noncontiguous])
+        self.assertEqual(rank_meta.free_pages, free_before)
+        self.assertFalse(rank_meta.key_to_index)
+
+    def test_sidecar_partial_hit_preserves_target_alignment(self):
+        metadata = Hf3fsLocalMetadataClient()
+        source = _make_mla_host(0, 2)
+        self.addCleanup(source.destroy)
+        indexer = _make_indexer(source, replicated=True)
+        writer = self._store(_config(0), source, metadata)
+        writer.register_mem_host_pool_v2(indexer, PoolName.INDEXER)
+        keys = ["hit-a", "hit-b"]
+        transfer = PoolTransfer(
+            name=PoolName.INDEXER,
+            keys=keys,
+            host_indices=_page_indices(indexer, [0, 1]),
+        )
+        self.assertEqual(
+            writer.batch_set_v2([transfer]), {PoolName.INDEXER: [True, True]}
+        )
+        expected_b = _payloads(indexer, [1])[0]
+
+        target = _make_mla_host(0, 2)
+        self.addCleanup(target.destroy)
+        target_indexer = _make_indexer(target, replicated=True)
+        target_indexer.index_k_with_scale_buffer.zero_()
+        reader = self._store(_config(0), target, metadata)
+        reader.register_mem_host_pool_v2(target_indexer, PoolName.INDEXER)
+        target_transfer = PoolTransfer(
+            name=PoolName.INDEXER,
+            keys=["hit-a", "miss", "hit-b"],
+            host_indices=_page_indices(target_indexer, [0, 1, 2]),
+        )
+        self.assertEqual(
+            reader.batch_get_v2([target_transfer]),
+            {PoolName.INDEXER: [True, False, True]},
+        )
+        torch.testing.assert_close(
+            _payloads(target_indexer, [2])[0], expected_b, rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            _payloads(target_indexer, [1])[0],
+            torch.zeros_like(expected_b),
+            rtol=0,
+            atol=0,
+        )
+
+    def test_empty_batches_are_noops(self):
+        metadata = Hf3fsLocalMetadataClient()
+        pool = _make_mla_host(0, 2)
+        self.addCleanup(pool.destroy)
+        store = self._store(_config(0), pool, metadata)
+        rank_meta = metadata._metadata[f"{store.rank}:{store.namespace}"]
+        free_before = list(rank_meta.free_pages)
+        self.assertEqual(store._batch_set([], []), [])
+        self.assertEqual(store.batch_set_v2([]), {})
+        self.assertEqual(store.batch_get_v2([]), {})
+        self.assertEqual(rank_meta.free_pages, free_before)
+        self.assertFalse(rank_meta.key_to_index)
+
 
 if __name__ == "__main__":
     unittest.main()

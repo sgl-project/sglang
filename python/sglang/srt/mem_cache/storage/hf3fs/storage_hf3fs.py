@@ -533,7 +533,11 @@ class HiCacheHF3FS(HiCacheStorage):
                 self.metadata_client.confirm_write(
                     self.rank,
                     [],
-                    [index[1] for index in indices],
+                    [
+                        page_index
+                        for is_written, page_index in indices
+                        if not is_written and page_index != -1
+                    ],
                     namespace=self.namespace,
                 )
             return [False] * len(keys)
@@ -927,7 +931,14 @@ class HiCacheHF3FS(HiCacheStorage):
             )
             if indices:
                 self.metadata_client.confirm_write(
-                    self.rank, [], [idx[1] for idx in indices], namespace=ctx.namespace
+                    self.rank,
+                    [],
+                    [
+                        page_index
+                        for is_written, page_index in indices
+                        if not is_written and page_index != -1
+                    ],
+                    namespace=ctx.namespace,
                 )
             return [False] * page_num
 
