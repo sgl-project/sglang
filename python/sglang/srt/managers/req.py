@@ -1010,6 +1010,12 @@ class Req(ReqDllmMixin):
     def get_fill_ids(self) -> array:
         return self.full_untruncated_fill_ids[: self.extend_end]
 
+    def get_extend_ids(self) -> array:
+        """``get_fill_ids()[prefix_len:]`` without first copying the prefix.
+        ``extend_end`` can run past the array (mix_with_running,
+        convert_decode_to_extend); the slice clamps as ``get_fill_ids`` does."""
+        return self.full_untruncated_fill_ids[self.prefix_len : self.extend_end]
+
     def refresh_fill_ids(self) -> None:
         """Keep full_untruncated_fill_ids == origin_input_ids + output_ids by
         appending only the new output tokens.
