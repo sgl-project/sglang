@@ -584,14 +584,17 @@ class PrefillBootstrapQueue:
             return False
 
         req.time_stats.set_bootstrap_done_time()
-        decode_prefix_len = req.disagg_kv_sender.pop_decode_prefix_len()
+        self.init_sender(req, req.disagg_kv_sender.pop_decode_prefix_len())
+        req.pending_bootstrap = False
+        return True
+
+    def init_sender(self, req: Req, decode_prefix_len: int) -> None:
+        """Size the sender for the KV past the prefix decode already holds."""
         req.start_send_idx = decode_prefix_len
         # Base of the staging chunk grid (suffix-relative send coordinates).
         req.disagg_decode_prefix_len = decode_prefix_len
         num_pages = self._num_pages_to_send(req, decode_prefix_len)
         req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
-        req.pending_bootstrap = False
-        return True
 
     def _num_pages_to_send(self, req: Req, decode_prefix_len: int) -> int:
         return kv_to_page_num(
