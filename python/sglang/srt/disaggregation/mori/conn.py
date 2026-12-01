@@ -1916,6 +1916,23 @@ class MoriKVManager(CommonKVManager):
                 n_dst,
                 allow_positional_fallback=self.pp_size == 1,
             )
+        if state_type in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED):
+            # Both offsets use the source item length. Different ring sizes or
+            # compressed dtypes must fail before any entry can overwrite a peer.
+            if len(src_state_item_lens) != n_src or len(dst_state_item_lens) != n_dst:
+                raise RuntimeError(
+                    f"{state_type.upper()} item-length metadata is inconsistent"
+                )
+            mismatches = [
+                (i, j, src_state_item_lens[i], dst_state_item_lens[j])
+                for i, j in pairs
+                if src_state_item_lens[i] != dst_state_item_lens[j]
+            ]
+            if mismatches:
+                raise RuntimeError(
+                    f"{state_type.upper()} layout differs between mapped "
+                    f"prefill and decode entries: {mismatches}"
+                )
         for i, j in pairs:
             state_item_len = src_state_item_lens[i]
             if is_elided_entry(state_item_len, dst_state_item_lens, j):
