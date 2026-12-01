@@ -110,7 +110,7 @@ def test_explicit_seed_is_required(policy, seed):
     [
         ("golden_law", None),
         ("golden_law", "natural"),
-        ("tp_size", 8),
+        ("tp_size", 16),
     ],
 )
 def test_old_or_mismatched_policy_fails_closed(policy, field, value):

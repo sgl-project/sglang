@@ -208,7 +208,7 @@ class SimOpusNativeCostAdapter:
 
         if (
             step.topology.tp_size != self.native_source_policy.tp_size
-            or step.topology.tp_size not in (2, 4)
+            or step.topology.tp_size not in (2, 4, 8)
             or step.topology.attention_dp_size != 1
             or step.topology.pp_size != 1
             or len(step.groups) != 1

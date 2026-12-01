@@ -426,7 +426,7 @@ def test_reference_ledger_rejects_batch_65_and_mixed_mode():
         DSparkReferenceLedger(requests=rows).prepare(before, page_size=256)
     before = decode()
     mixed = replace(before, groups=(replace(before.groups[0], forward_mode="MIXED"),))
-    with pytest.raises(PredictorError, match="TP2/TP4 ADP1/PP1"):
+    with pytest.raises(PredictorError, match="TP2/TP4/TP8 ADP1/PP1"):
         DSparkReferenceLedger(requests=(seeded(),)).prepare(mixed, page_size=256)
 
 

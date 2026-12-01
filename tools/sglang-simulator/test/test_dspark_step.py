@@ -79,7 +79,7 @@ def session(before, cost=None, progress=None):
     return result
 
 
-@pytest.mark.parametrize("tp,dp", [(2, 1), (4, 1), (2, 2)])
+@pytest.mark.parametrize("tp,dp", [(2, 1), (4, 1), (8, 1), (2, 2)])
 def test_source_layout_and_idle_participants_are_retained_without_multiplier(tp, dp):
     before = step(tp, dp)
     result = session(before).execute(before)

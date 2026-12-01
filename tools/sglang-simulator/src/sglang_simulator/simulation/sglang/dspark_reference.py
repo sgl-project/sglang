@@ -274,12 +274,12 @@ class DSparkReferenceLedger(msgspec.Struct, frozen=True):
                 step.topology.attention_dp_size,
                 step.topology.pp_size,
             )
-            in {(2, 1, 1), (4, 1, 1), (2, 2, 1)}
+            in {(2, 1, 1), (4, 1, 1), (8, 1, 1), (2, 2, 1)}
             and {g.forward_mode for g in step.groups} - {"IDLE"}
             in ({"EXTEND"}, {"TARGET_VERIFY"})
             and all(len(g.requests) <= 64 for g in step.groups)
             and _integer(page_size, 1),
-            "reference bookkeeping requires TP2/TP4 ADP1/PP1 or TP2 ADP2/PP1 B1-B64 page domain",
+            "reference bookkeeping requires TP2/TP4/TP8 ADP1/PP1 or TP2 ADP2/PP1 B1-B64 page domain",
         )
         rows = {row.rid: row for row in self.requests}
         _require(

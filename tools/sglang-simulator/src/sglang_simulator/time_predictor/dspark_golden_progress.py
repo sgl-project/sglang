@@ -29,7 +29,7 @@ def _canonical(value):
 class SourceGoldenDSparkProgress:
     """One modeled choice per DECODE event, with idempotent before-work retries.
 
-    This law represents TP2/TP4 B1-B64, with ADP1/PP1. SDK policy verifies static
+    This law represents TP2/TP4/TP8 B1-B64, with ADP1/PP1. SDK policy verifies static
     Q5/Q6, captures and the golden cost realization. Session resolves every
     measured phase before calling this owner. Missing costs never draw progress.
     """
@@ -48,8 +48,8 @@ class SourceGoldenDSparkProgress:
         _require(
             getattr(source_policy, "golden_law", None) == LAW
             and type(source_policy.tp_size) is int
-            and source_policy.tp_size in (2, 4),
-            "native source policy has no golden351 law for TP2/TP4",
+            and source_policy.tp_size in (2, 4, 8),
+            "native source policy has no golden351 law for TP2/TP4/TP8",
         )
         self.topology = (source_policy.tp_size, 1, 1)
         self.seed = model_seed

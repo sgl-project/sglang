@@ -68,8 +68,8 @@ class SimOpusDSparkTimePredictor(InferTimePredictor):
             "provider_revision must be null or a full lowercase commit",
         )
         _require(
-            type(config.tp_size) is int and config.tp_size in (2, 4),
-            "native route requires TP2/TP4",
+            type(config.tp_size) is int and config.tp_size in (2, 4, 8),
+            "native route requires TP2/TP4/TP8",
             code="unsupported_topology",
         )
         _require(
