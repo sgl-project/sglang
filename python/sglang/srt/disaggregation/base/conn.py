@@ -35,6 +35,8 @@ class StateType(str, enum.Enum):
     DRAFT_RING = "draft_ring"
     # DeepSeek-V4 request-scoped compression state; preserve the legacy wire value.
     DSV4_REQUEST_STATE = "c128_state"
+    # DeepSeek-V4 compressed KV pages on NPU.
+    DSV4_C128 = "dsv4_c128"
     # One item per request row (req_pool_idx), sent row to row: the DeepSeek-V4
     # DSpark draft's SWA valid-from, and the DFLASH draft KV ring's floor.
     REQUEST_ROW = "request_row"
@@ -236,9 +238,6 @@ class BaseKVSender(ABC):
     def get_max_transfer_tokens(self) -> Optional[int]:
         """Optional page-aligned limit for one scheduler KV send."""
         return None
-
-    def should_send_kv_chunk(self, num_pages: int, last_chunk: bool) -> bool:
-        return num_pages > 0
 
     @abstractmethod
     def get_transfer_metric(self) -> KVTransferMetric:
