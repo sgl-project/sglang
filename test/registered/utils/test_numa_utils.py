@@ -3,6 +3,7 @@ import stat
 import subprocess
 import sys
 import unittest
+import unittest.mock
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -11,7 +12,10 @@ from sglang.srt.utils.numa_utils import (
     _create_numactl_executable,
     _numactl_cpu_mem_args,
     _probe_numactl_args,
+    allocate_on_node,
     configure_subprocess,
+    gpu_numa_node_for_host_memory,
+    node_available_bytes,
     numa_bind_to_node,
 )
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
@@ -319,6 +323,161 @@ class TestNumactlWrapperScript(unittest.TestCase):
         self.addCleanup(path.unlink, missing_ok=True)
 
         self.assertFalse(path.exists())
+
+
+class _FakeLibnuma:
+    """libnuma stand-in recording set_mempolicy calls; `refuse` lists modes that fail."""
+
+    def __init__(self, refuse=(), current_mode=0):
+        self.refuse = set(refuse)
+        self.current_mode = current_mode
+        self.calls = []
+
+    def numa_available(self):
+        return 0
+
+    def get_mempolicy(self, mode_ref, mask, maxnode, addr, flags):
+        mode_ref._obj.value = self.current_mode
+        return 0
+
+    def set_mempolicy(self, mode, mask, maxnode):
+        mode = getattr(mode, "value", mode)
+        if mode in self.refuse:
+            return -1
+        nodes = (
+            []
+            if not mask
+            else [i for i in range(128) if mask[i // 64] & (1 << (i % 64))]
+        )
+        self.calls.append((mode, nodes))
+        return 0
+
+
+class TestAllocateOnNode(unittest.TestCase):
+    """The scoped memory policy that places a host pool on its GPU's node."""
+
+    def setUp(self):
+        patcher = patch("sglang.srt.utils.numa_utils._mempolicy_refused_nodes", set())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _run(self, lib, **kwargs):
+        with patch("sglang.srt.utils.numa_utils.get_libnuma", return_value=lib):
+            with allocate_on_node(3, **kwargs) as mode:
+                inside = list(lib.calls)
+        return mode, inside
+
+    def test_strict_binds_then_restores_previous_policy(self):
+        lib = _FakeLibnuma()
+        mode, inside = self._run(lib, strict=True)
+        self.assertEqual(mode, "bind")
+        self.assertEqual(inside, [(2, [3])])
+        self.assertEqual(lib.calls[-1], (0, []))
+
+    def test_not_strict_uses_preferred(self):
+        lib = _FakeLibnuma()
+        mode, inside = self._run(lib, strict=False)
+        self.assertEqual(mode, "preferred")
+        self.assertEqual(inside, [(1, [3])])
+
+    def test_bind_refused_falls_back_to_preferred(self):
+        lib = _FakeLibnuma(refuse={2})
+        mode, inside = self._run(lib, strict=True)
+        self.assertEqual(mode, "preferred")
+        self.assertEqual(inside, [(1, [3])])
+
+    @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"})
+    def test_policy_refused_yields_unbound_and_restores_nothing(self):
+        lib = _FakeLibnuma(refuse={1, 2})
+        mode, _ = self._run(lib, strict=True)
+        self.assertIsNone(mode)
+        self.assertEqual(lib.calls, [])
+
+    @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "1"})
+    def test_policy_refused_raises_when_crash_enabled(self):
+        lib = _FakeLibnuma(refuse={1, 2})
+        with self.assertRaises(RuntimeError):
+            self._run(lib, strict=True)
+
+    @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"})
+    def test_refused_policy_is_reported_once_per_node(self):
+        lib = _FakeLibnuma(refuse={1, 2})
+        with self.assertLogs("sglang.srt.utils.numa_utils", level="WARNING") as logs:
+            self._run(lib, strict=True)
+            self._run(lib, strict=True)
+        self.assertEqual(len(logs.records), 1)
+
+    @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"})
+    def test_libnuma_missing_yields_unbound(self):
+        with patch("sglang.srt.utils.numa_utils.get_libnuma", return_value=None):
+            with allocate_on_node(3, strict=True) as mode:
+                pass
+        self.assertIsNone(mode)
+
+    def test_policy_restored_when_the_allocation_raises(self):
+        lib = _FakeLibnuma()
+        with patch("sglang.srt.utils.numa_utils.get_libnuma", return_value=lib):
+            with self.assertRaises(MemoryError):
+                with allocate_on_node(3, strict=True):
+                    raise MemoryError
+        self.assertEqual(lib.calls, [(2, [3]), (0, [])])
+
+
+class TestGpuNumaNodeForHostMemory(unittest.TestCase):
+    def _args(self, numa_node=None):
+        return MagicMock(numa_node=numa_node)
+
+    def test_explicit_numa_node_wins(self):
+        self.assertEqual(gpu_numa_node_for_host_memory(self._args([0, 0, 1, 1]), 2), 1)
+
+    @patch("sglang.srt.utils.numa_utils._is_cuda", True)
+    @patch("os.path.isdir", return_value=True)
+    def test_single_reported_node_is_used(self, _isdir):
+        with patch(
+            "sglang.srt.utils.numa_utils._query_numa_node_for_gpu", return_value=[3]
+        ):
+            self.assertEqual(gpu_numa_node_for_host_memory(self._args(), 0), 3)
+
+    @patch("sglang.srt.utils.numa_utils._is_cuda", True)
+    @patch("os.path.isdir", return_value=True)
+    def test_ambiguous_node_is_not_guessed(self, _isdir):
+        with patch(
+            "sglang.srt.utils.numa_utils._query_numa_node_for_gpu", return_value=[0, 1]
+        ):
+            self.assertIsNone(gpu_numa_node_for_host_memory(self._args(), 0))
+
+    @patch.dict(os.environ, {"SGLANG_AUTO_NUMA_BIND": "0"})
+    @patch("sglang.srt.utils.numa_utils._is_cuda", True)
+    @patch("os.path.isdir", return_value=True)
+    def test_auto_bind_disabled_returns_none(self, _isdir):
+        with patch(
+            "sglang.srt.utils.numa_utils._query_numa_node_for_gpu", return_value=[3]
+        ):
+            self.assertIsNone(gpu_numa_node_for_host_memory(self._args(), 0))
+
+
+class TestNodeAvailableBytes(unittest.TestCase):
+    def test_counts_free_and_file_pages(self):
+        meminfo = (
+            "Node 3 MemTotal:       1000 kB\n"
+            "Node 3 MemFree:         100 kB\n"
+            "Node 3 Active(anon):    500 kB\n"
+            "Node 3 Active(file):     20 kB\n"
+            "Node 3 Inactive(file):   30 kB\n"
+        )
+        with patch("builtins.open", unittest.mock.mock_open(read_data=meminfo)):
+            self.assertEqual(node_available_bytes(3), 150 * 1024)
+
+    def test_hugepage_pool_counts_free_pages_of_that_size(self):
+        with patch("builtins.open", unittest.mock.mock_open(read_data="7\n")) as m:
+            self.assertEqual(node_available_bytes(3, 2 * 1024**2), 7 * 2 * 1024**2)
+        self.assertIn(
+            "node3/hugepages/hugepages-2048kB/free_hugepages", m.call_args[0][0]
+        )
+
+    def test_unreadable_returns_none(self):
+        with patch("builtins.open", side_effect=OSError):
+            self.assertIsNone(node_available_bytes(3))
 
 
 if __name__ == "__main__":
