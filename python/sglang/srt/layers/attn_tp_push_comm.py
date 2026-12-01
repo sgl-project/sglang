@@ -32,10 +32,6 @@ class _AttnTpPushComm:
         self.device = torch.device(device)
         shape = (max_rows // 2, hidden)
         group_name = group.device_group.group_name
-        if hasattr(
-            symm_mem, "is_symm_mem_enabled_for_group"
-        ) and not symm_mem.is_symm_mem_enabled_for_group(group_name):
-            symm_mem.enable_symm_mem_for_group(group_name)
         self.slots = {}
         for kind in ("gather", "scatter"):
             local = symm_mem.empty(shape, dtype=torch.bfloat16, device=self.device)
@@ -74,9 +70,9 @@ class _AttnTpPushComm:
     def all_gather_into_tensor(self, output: torch.Tensor, shard: torch.Tensor):
         rows = shard.shape[0]
         received, handle = self._exchange("gather", shard)
-        output[self.rank * rows : (self.rank + 1) * rows].copy_(shard)
         output[self.peer * rows : (self.peer + 1) * rows].copy_(received)
         handle.barrier(channel=1)
+        output[self.rank * rows : (self.rank + 1) * rows].copy_(shard)
 
     def reduce_scatter_tensor(self, output: torch.Tensor, partial: torch.Tensor):
         rows = output.shape[0]
