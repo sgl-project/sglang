@@ -26,8 +26,9 @@ from sglang.srt.layers.logits_processor import (
     TokenCustomizedInfo,
 )
 from sglang.srt.managers.auxiliary_output import CommittedTokens
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -1743,7 +1744,9 @@ class SchedulerBatchResultProcessor:
                 think_end_ids = request_think_end_ids
             if not think_end_ids:
                 return
-        req.update_reasoning_tokens(next_token_id, think_end_ids)
+        req.update_reasoning_tokens(
+            next_token_id, think_end_ids, self.model_config.think_end_lookahead_id
+        )
 
     def _mamba_prefix_cache_update(
         self,
