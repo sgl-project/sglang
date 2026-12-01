@@ -409,7 +409,10 @@ def _dense_mlp_parallel_group() -> str:
     layout without a device-type branch in shared model code."""
     return (
         "attn_tp"
-        if get_parallel().enable_dense_mlp_attn_tp and is_dp_attention_enabled()
+        if (
+            get_parallel().dwdp_size > 1
+            or (get_parallel().enable_dense_mlp_attn_tp and is_dp_attention_enabled())
+        )
         else "tp"
     )
 
@@ -584,7 +587,9 @@ def _shared_experts_tp_size() -> Optional[int]:
 
 
 def _replicates_shared_experts() -> bool:
-    return _uses_ep_a2a() and _shared_experts_tp_size() in (None, 1)
+    return get_parallel().dwdp_size > 1 or (
+        _uses_ep_a2a() and _shared_experts_tp_size() in (None, 1)
+    )
 
 
 class KimiK3MoE(nn.Module):
@@ -911,7 +916,11 @@ class KimiK3MoE(nn.Module):
         cuda graph capture); only plain bf16/fp16 dense weights are merged —
         quantized or mixed-dtype checkpoints keep the unfused path.
         """
-        if not self.use_latent_moe or getattr(self, "_latent_dwdp", False):
+        if (
+            not self.use_latent_moe
+            or getattr(self, "_latent_dwdp", False)
+            or get_parallel().dwdp_size > 1
+        ):
             return
         # These merged layouts feed CUDA and ROCm fused front kernels. Keeping the
         # regular parameters on other devices avoids a large transient copy
@@ -967,7 +976,11 @@ class KimiK3MoE(nn.Module):
 
     @cached_property
     def _routed_needs_reduce(self):
-        return self.tp_size > 1 and get_moe_a2a_backend().is_none()
+        return (
+            self.tp_size > 1
+            and get_moe_a2a_backend().is_none()
+            and get_parallel().dwdp_size <= 1
+        )
 
     @cached_property
     def _eligible_for_fused_front(self) -> bool:
@@ -3150,7 +3163,11 @@ def _latent_moe_writes_stream(config: KimiLinearConfig, layer_idx: int) -> bool:
         config.attn_res_block_size is not None
         and _is_moe_layer(config, layer_idx)
         and _uses_latent_moe(config)
-        and not (is_dp_attention_enabled() and not _uses_ep_a2a())
+        and not (
+            is_dp_attention_enabled()
+            and not _uses_ep_a2a()
+            and get_parallel().dwdp_size <= 1
+        )
         # A prefill-CP extend gathers the MoE input over attention CP, so
         # its output rows are not this rank's residual rows.
         and get_parallel().attn_cp_size == 1

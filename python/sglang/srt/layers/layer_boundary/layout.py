@@ -126,7 +126,7 @@ def _batch_size(forward_batch: ForwardBatch) -> int:
 
 
 def _ffn_has_tokens(forward_batch: ForwardBatch) -> bool:
-    if is_dp_attention_enabled():
+    if is_dp_attention_enabled() and get_parallel().dwdp_size <= 1:
         # The FFN runs on every DP rank's tokens, so every rank decides alike.
         return (getattr(forward_batch, "global_dp_buffer_len", None) or 0) > 0
     return _batch_size(forward_batch) > 0

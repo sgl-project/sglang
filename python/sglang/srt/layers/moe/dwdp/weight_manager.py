@@ -9,7 +9,7 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 
-from sglang.srt.layers.moe.dwdp.layout import PeerRanges, lookup_owner
+from sglang.srt.layers.moe.dwdp.layout import PeerRanges
 from sglang.srt.layers.moe.dwdp.weight_buffer import WeightBuffer
 
 logger = logging.getLogger(__name__)
@@ -39,10 +39,13 @@ class DWDPWeightManager:
         self._transport = transport
 
         device = torch.device("cuda", weight_buffer.device_id)
-        self._copy_stream = torch.cuda.Stream(device=device)
+        num_streams = 2 if dwdp_size >= 4 else 1
+        self._copy_streams: List[torch.cuda.Stream] = [
+            torch.cuda.Stream(device=device) for _ in range(num_streams)
+        ]
 
-        self._prefetch_events: List[torch.cuda.Event] = [
-            torch.cuda.Event() for _ in range(2)
+        self._prefetch_events: List[List[torch.cuda.Event]] = [
+            [torch.cuda.Event() for _ in range(num_streams)] for _ in range(2)
         ]
         self._consume_events: List[torch.cuda.Event] = [
             torch.cuda.Event() for _ in range(2)
@@ -53,9 +56,30 @@ class DWDPWeightManager:
         for ev in self._consume_events:
             ev.record(current)
 
+        # Precompute rotated per-peer direct CUDA driver copy descriptors per layer
+        # so all ranks pull from disjoint peers concurrently without PyTorch dispatch overhead.
+        self._rotated_peers = [
+            (dwdp_rank + step) % dwdp_size for step in range(1, dwdp_size)
+        ]
+        self._copy_ops: Dict[int, List[List[Tuple[int, int, int]]]] = {}
+        for li in self._moe_layer_indices:
+            per_peer: List[List[Tuple[int, int, int]]] = []
+            for peer_rank in self._rotated_peers:
+                ps, pe = peer_ranges[peer_rank]
+                ops: List[Tuple[int, int, int]] = []
+                for name in self._weight_names:
+                    full_t = weight_buffer.get_full_tensor(li, name)
+                    src_t = peer_views[(peer_rank, li, name)]
+                    dst_slice = full_t[ps:pe]
+                    nbytes = dst_slice.numel() * dst_slice.element_size()
+                    ops.append((dst_slice.data_ptr(), src_t.data_ptr(), nbytes))
+                per_peer.append(ops)
+            self._copy_ops[li] = per_peer
+
         logger.debug(
             f"WeightManager rank={dwdp_rank}/{dwdp_size}, "
-            f"{len(moe_layer_indices)} MoE layers, weights={weight_names}"
+            f"{len(moe_layer_indices)} MoE layers, weights={weight_names}, "
+            f"copy_streams={num_streams}"
         )
 
     @property
@@ -75,42 +99,34 @@ class DWDPWeightManager:
         return self._moe_layer_indices[0]
 
     def prefetch_layer(self, layer_idx: int) -> None:
+        from cuda.bindings import driver as drv
+        from sglang.srt.utils.cuda_vmm_utils import check_drv
+
         buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
+        consume_ev = self._consume_events[buf_idx]
+        streams = self._copy_streams
+        n_streams = len(streams)
+        for s in streams:
+            s.wait_event(consume_ev)
 
-        with torch.cuda.stream(self._copy_stream):
-            # WAR: wait for compute to finish reading this slot before overwriting
-            self._copy_stream.wait_event(self._consume_events[buf_idx])
+        handles = tuple(s.cuda_stream for s in streams)
+        for peer_idx, ops in enumerate(self._copy_ops[layer_idx]):
+            h = handles[peer_idx % n_streams]
+            for dst_ptr, src_ptr, nbytes in ops:
+                check_drv(
+                    drv.cuMemcpyDtoDAsync(dst_ptr, src_ptr, nbytes, h),
+                    "cuMemcpyDtoDAsync",
+                )
 
-            self._prefetch_layer_per_slice(layer_idx)
-
-            self._prefetch_events[buf_idx].record(self._copy_stream)
-
-    def _prefetch_layer_per_slice(self, layer_idx: int) -> None:
-        for name in self._weight_names:
-            remote_slices = self._weight_buffer.get_remote_slices(layer_idx, name)
-            for dst_slice, expert_start, expert_end in remote_slices:
-                cursor = expert_start
-                dst_offset = 0
-                while cursor < expert_end:
-                    peer_rank = lookup_owner(cursor, self._peer_ranges)
-                    peer_start, peer_end = self._peer_ranges[peer_rank]
-                    local_offset = cursor - peer_start
-                    chunk_end = min(expert_end, peer_end)
-                    n = chunk_end - cursor
-
-                    peer_key = (peer_rank, layer_idx, name)
-                    src = self._peer_views[peer_key]
-                    dst_slice[dst_offset : dst_offset + n].copy_(
-                        src[local_offset : local_offset + n]
-                    )
-                    dst_offset += n
-                    cursor = chunk_end
+        for s, ev in zip(streams, self._prefetch_events[buf_idx]):
+            ev.record(s)
 
     def wait_prefetch(self, layer_idx: int) -> None:
         buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
         device = torch.device("cuda", self._weight_buffer.device_id)
         compute_stream = torch.cuda.current_stream(device)
-        compute_stream.wait_event(self._prefetch_events[buf_idx])
+        for ev in self._prefetch_events[buf_idx]:
+            compute_stream.wait_event(ev)
 
     def record_compute_and_prefetch_next(self, layer_idx: int) -> None:
         buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)

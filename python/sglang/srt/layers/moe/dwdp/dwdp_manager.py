@@ -29,6 +29,13 @@ _EXPERT_WEIGHT_NAMES = (
     "w13_weight",
     "w2_weight",
 )
+# Per-expert scale tensors (e.g. MXFP4 / FP4 block scales) can be tens of GBs
+# across all MoE layers; prefetch them via VMM alongside weights when present.
+_EXPERT_SCALE_NAMES = (
+    "w13_weight_scale",
+    "w2_weight_scale",
+)
+_PREFETCH_SCALE_MIN_BYTES = 8 * 1024 * 1024  # 8 MB total/layer across all experts
 
 
 class DwdpManager:
@@ -77,9 +84,22 @@ class DwdpManager:
         )
 
         local_params = {}
+        prefetched_names: List[str] = list(_EXPERT_WEIGHT_NAMES)
+        _, first_experts = moe_layers[0]
+        for sname in _EXPERT_SCALE_NAMES:
+            sparam = getattr(first_experts, sname, None)
+            if (
+                isinstance(sparam, torch.Tensor)
+                and sparam.ndim > 0
+                and sparam.shape[0] == self.layout.num_experts_per_worker
+                and sparam.numel() * sparam.element_size() * self.dwdp_size
+                >= _PREFETCH_SCALE_MIN_BYTES
+            ):
+                prefetched_names.append(sname)
+
         for li, experts in moe_layers:
-            local_params[(li, "w13_weight")] = experts.w13_weight.data
-            local_params[(li, "w2_weight")] = experts.w2_weight.data
+            for wname in prefetched_names:
+                local_params[(li, wname)] = getattr(experts, wname).data
         layer_weight_specs = build_layer_weight_specs(
             local_params, self.layout.num_routed_experts
         )
@@ -109,7 +129,7 @@ class DwdpManager:
             peer_views=transport.peer_views,
             peer_ranges=self.layout.peer_ranges,
             moe_layer_indices=self._moe_layer_indices,
-            weight_names=list(_EXPERT_WEIGHT_NAMES),
+            weight_names=prefetched_names,
             dwdp_rank=self.dwdp_rank,
             dwdp_size=self.dwdp_size,
             transport=transport,
@@ -122,7 +142,7 @@ class DwdpManager:
                     for name in weight_buffer.weight_names(li)
                 }
             )
-        self._allgather_small_params(moe_layers, group)
+        self._allgather_small_params(moe_layers, group, exclude=prefetched_names)
 
         logger.info("DWDP setup complete.")
 
@@ -145,6 +165,8 @@ class DwdpManager:
 
     @staticmethod
     def _collect_moe_layers(model: nn.Module) -> List[Tuple[int, FusedMoE]]:
+        if hasattr(model, "language_model") and model.language_model is not None:
+            model = model.language_model
         decoder = model.model if hasattr(model, "model") else model
         moe_layers = []
         for layer_idx, layer in enumerate(decoder.layers):
@@ -171,33 +193,43 @@ class DwdpManager:
                     continue
 
                 full_tensor = weight_buffer.get_full_tensor(li, name)
+                expert_bytes = weight_buffer.get_layout(li, name).expert_bytes
 
                 if edge.leading_edge > 0 and local_start > 0:
-                    prev = local_start - 1
-                    peer = lookup_owner(prev, peer_ranges)
-                    ps, _ = peer_ranges[peer]
-                    key = (peer, li, name)
-                    if key in peer_views:
-                        full_tensor[prev].copy_(peer_views[key][prev - ps])
+                    n_lead = (edge.leading_edge + expert_bytes - 1) // expert_bytes
+                    for prev in range(max(0, local_start - n_lead), local_start):
+                        peer = lookup_owner(prev, peer_ranges)
+                        ps, _ = peer_ranges[peer]
+                        key = (peer, li, name)
+                        if key in peer_views:
+                            full_tensor[prev].copy_(peer_views[key][prev - ps])
 
                 if edge.trailing_edge > 0 and local_end < full_tensor.shape[0]:
-                    nxt = local_end
-                    peer = lookup_owner(nxt, peer_ranges)
-                    ps, _ = peer_ranges[peer]
-                    key = (peer, li, name)
-                    if key in peer_views:
-                        full_tensor[nxt].copy_(peer_views[key][nxt - ps])
+                    n_trail = (edge.trailing_edge + expert_bytes - 1) // expert_bytes
+                    for nxt in range(
+                        local_end, min(full_tensor.shape[0], local_end + n_trail)
+                    ):
+                        peer = lookup_owner(nxt, peer_ranges)
+                        ps, _ = peer_ranges[peer]
+                        key = (peer, li, name)
+                        if key in peer_views:
+                            full_tensor[nxt].copy_(peer_views[key][nxt - ps])
 
         torch.cuda.synchronize(weight_buffer.device_id)
 
     def _allgather_small_params(
-        self, moe_layers: List[Tuple[int, FusedMoE]], group
+        self,
+        moe_layers: List[Tuple[int, FusedMoE]],
+        group,
+        exclude: Optional[List[str]] = None,
     ) -> None:
         local_experts = self.layout.num_experts_per_worker
         num_total = self.layout.num_routed_experts
 
         for li, experts in moe_layers:
-            for pname, data in experts.named_per_expert_tensors(local_experts):
+            for pname, data in experts.named_per_expert_tensors(
+                local_experts, exclude=exclude
+            ):
                 shards = [torch.empty_like(data) for _ in range(self.dwdp_size)]
                 dist.all_gather(shards, data, group=group.device_group)
                 full = torch.cat(shards, dim=0)[:num_total].contiguous()

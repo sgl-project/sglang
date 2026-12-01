@@ -737,10 +737,14 @@ class FusedMoE(torch.nn.Module):
         self._dwdp_bound = True
 
     def named_per_expert_tensors(
-        self, num_local_experts: int
+        self,
+        num_local_experts: int,
+        exclude: Optional[List[str]] = None,
     ) -> List[Tuple[str, torch.Tensor]]:
         """Expert-sharded side tensors (dim0 == num_local_experts): quant
-        scales, alphas, biases. Excludes the main w13/w2 expert weights."""
+        scales, alphas, biases. Excludes the main w13/w2 expert weights (and any
+        explicitly excluded tensors already handled via VMM prefetch)."""
+        excluded = set(exclude) if exclude is not None else {"w13_weight", "w2_weight"}
         found: Dict[str, torch.Tensor] = {}
         for name, param in self._parameters.items():
             if param is not None:
@@ -754,7 +758,7 @@ class FusedMoE(torch.nn.Module):
         return [
             (name, tensor)
             for name, tensor in sorted(found.items())
-            if name not in ("w13_weight", "w2_weight")
+            if name not in excluded
             and tensor.ndim > 0
             and tensor.shape[0] == num_local_experts
         ]
