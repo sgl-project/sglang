@@ -116,6 +116,7 @@ from sglang.srt.layers.attention.dsa.utils import (
     resolve_num_sms,
     resolve_paged_mqa_logits_metadata_fn,
     should_use_dsa_fused_topk,
+    sparse_attention_balanced,
 )
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -5375,6 +5376,10 @@ class DeepseekSparseAttnBackend(
             sum(extend_lens),
             self._shard_q_world,
         )
+        if not sparse_attention_balanced(
+            bounds, forward_batch.seq_lens_cpu, extend_lens, self.dsa_index_topk
+        ):
+            return {}
         return {
             "shard_q_bounds": bounds,
             "shard_q_bounds_gpu": torch.tensor(
