@@ -581,9 +581,9 @@ class TestOutputStoreFinalization(unittest.IsolatedAsyncioTestCase, CustomTestCa
             splits, {"routed_experts_splits": [], "indexer_topk_splits": []}
         )
         stash = collector.to_stash(**splits)
-        np.testing.assert_array_equal(
-            stash.routed_experts[(0, 1)], self.routed_experts
-        )
+        stored = stash.routed_experts[(0, 1)]
+        self.assertEqual(stored.dtype, np.int32)
+        np.testing.assert_array_equal(stored, self.routed_experts)
         np.testing.assert_array_equal(
             stash.indexer_topk[(0, 3)], self.indexer_topk.numpy()
         )

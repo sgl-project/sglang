@@ -2920,7 +2920,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     i=i,
                 )
                 if routed_experts is not None and collector is not None:
-                    collector.routed_experts = torch.from_numpy(routed_experts)
+                    # Stored rows stay int32: readers pad them with -1 in place.
+                    collector.routed_experts = torch.from_numpy(
+                        routed_experts.astype(np.int32, copy=False)
+                    )
                 elif routed_experts is not None:
                     # BatchStrOutput is pre-encoded by the detokenizer;
                     # BatchTokenIDOutput (skip_tokenizer_init) bypasses it.
