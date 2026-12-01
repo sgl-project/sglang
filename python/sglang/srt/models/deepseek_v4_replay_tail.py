@@ -63,7 +63,7 @@ from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     exit_late_layer_dp,
 )
 from sglang.srt.models.deepseek_v4_mhc import HcState
-from sglang.srt.runtime_context import get_flags, get_parallel
+from sglang.srt.runtime_context import get_exec, get_flags, get_parallel
 from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
@@ -168,6 +168,9 @@ class DecoderReplayTail:
             and max_rows > 0
             # Borrowed graph-pool storage forbids capturing mid-serving.
             and not envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
+            # The graphs turn on at the first full prefill chunk and pad rows to a
+            # bucket, so a request's bits would depend on what ran before it.
+            and not get_exec().deterministic.enable_deterministic_inference
         ):
             return None
         from sglang.srt.layers.attention.deepseek_v4_backend import SWA_WINDOW
