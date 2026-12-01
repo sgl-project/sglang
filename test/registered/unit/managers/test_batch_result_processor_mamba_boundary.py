@@ -5,8 +5,8 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import (
-    Req,
     ScheduleBatch,
     set_mamba_track_indices_from_reqs,
 )

@@ -36,6 +36,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
+from sglang.multimodal_gen.runtime.layers.usp import _usp_input_all_to_all_qkv
 from sglang.multimodal_gen.runtime.layers.visual_embedding import ModulateProjection
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -357,6 +358,15 @@ def ulysses_all_to_all(x, info: ParallelInfo, scatter_dim: int, gather_dim: int)
     return sequence_model_parallel_all_to_all_4D(
         x, scatter_dim=scatter_dim, gather_dim=gather_dim
     )
+
+
+def ulysses_input_qkv(q, k, v, info: ParallelInfo):
+    if info.sp_size == 1:
+        return q, k, v
+    # The packed inference exchange has no backward implementation.
+    if info.sp_size == 2 and info.tp_size == 1 and not torch.is_grad_enabled():
+        return _usp_input_all_to_all_qkv(q, k, v)
+    return tuple(ulysses_all_to_all(x, info, 2, 1) for x in (q, k, v))
 
 
 def sp_all_gather(x, info: ParallelInfo, dim: int):
