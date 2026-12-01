@@ -114,19 +114,24 @@ def test_qwen3vl_precomputed_image_features_match_pixel_inputs(model):
     generator = torch.Generator().manual_seed(42)
     for parameter in model.parameters():
         parameter.normal_(std=0.1, generator=generator)
+    # SRT selects its rotary kernel for the platform at initialization.
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model.to(device)
     # Two distinct references, each merged into one language-model token.
-    grid = torch.tensor([[1, 2, 2], [1, 2, 2]])
-    pixels = torch.arange(8 * 12, dtype=torch.float32).reshape(8, 12) / 96
+    grid = torch.tensor([[1, 2, 2], [1, 2, 2]], device=device)
+    pixels = (
+        torch.arange(8 * 12, dtype=torch.float32, device=device).reshape(8, 12) / 96
+    )
     features = model._get_flat_visual_features(pixels, grid)
     assert not torch.equal(features[0][0], features[0][1])
     for last_token in (4, 5):
-        ids = torch.tensor([[1, 2, 6, 2, last_token]])
+        ids = torch.tensor([[1, 2, 6, 2, last_token]], device=device)
         kwargs = dict(
             input_ids=ids,
             image_grid_thw=grid,
             use_cache=False,
             return_dict=True,
-            position_ids=torch.arange(ids.shape[1]).expand(3, 1, -1),
+            position_ids=torch.arange(ids.shape[1], device=device).expand(3, 1, -1),
         )
         expected = model(pixel_values=pixels, **kwargs).last_hidden_state
         actual = model(image_features=features, **kwargs).last_hidden_state
