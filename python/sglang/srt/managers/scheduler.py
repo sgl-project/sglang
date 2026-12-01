@@ -350,6 +350,7 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.boot_prime import BootPrimeDriver
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -2163,6 +2164,13 @@ class Scheduler(
         # Triton kernel device-load is a lazy first-use at serving time.
         triton_load_watch.install()
         triton_load_watch.mark_serving_started()
+
+        # Boot prime: warm L2 from L3 after init info is sent, before dispatch.
+        BootPrimeDriver.from_memory(get_memory()).run(
+            getattr(self.tree_cache, "cache_controller", None),
+            getattr(self.tree_cache, "tree_core", None),
+            self,
+        )
 
         if use_mlx():
             # MLX overlap uses mx.async_eval for CPU/GPU overlap,

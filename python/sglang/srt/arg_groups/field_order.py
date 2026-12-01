@@ -588,5 +588,9 @@ POSITIONAL_FIELD_ORDER = (
     "shortest_prefill_boundary_decay_start_chunks",
     "shortest_prefill_budget_min_ratio",
     "shortest_prefill_budget_doubling_chunks",
+    "enable_boot_prime",
+    "boot_prime_max_pages",
+    "boot_prime_time_budget_s",
+    "boot_prime_candidates_file",
 )
 # fmt: on

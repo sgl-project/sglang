@@ -343,3 +343,53 @@ class Memory(msgspec.Struct):
             "variable."
         ),
     ] = None
+
+    # -------------------------------------------------------------------------
+    # Boot prime
+    # -------------------------------------------------------------------------
+    enable_boot_prime: A[
+        bool,
+        Arg(
+            help=(
+                "Pull the hot L3 page set into the L2 host pool before the "
+                "engine reports ready, instead of waiting for the first request "
+                "to trigger a lazy prefetch. Runs on the scheduler thread "
+                "between init-info handoff and the event loop; a missing or "
+                "empty candidate list makes it a no-op, and any failure is "
+                "fail-open (serve cold). Requires a hierarchical cache with a "
+                "storage backend."
+            ),
+        ),
+    ] = False
+    boot_prime_max_pages: A[
+        int,
+        Arg(
+            help=(
+                "Maximum number of pages --enable-boot-prime will pull from "
+                "L3. Caps the candidate list after it is loaded."
+            ),
+        ),
+    ] = 4096
+    boot_prime_time_budget_s: A[
+        float,
+        Arg(
+            help=(
+                "Wall-clock budget in seconds for --enable-boot-prime. Prime "
+                "stops at the next batch boundary once the budget expires; a "
+                "partial prime is kept and the lazy prefetch path continues "
+                "after ready."
+            ),
+        ),
+    ] = 15.0
+    boot_prime_candidates_file: A[
+        Optional[str],
+        Arg(
+            help=(
+                "JSON file listing the pages --enable-boot-prime should pull, "
+                "as a list of hex page hashes (optionally objects with "
+                "\"hash\" and \"token_ids\"). Production feeds this from the "
+                "cache-hit oracle; an absent or empty file means nothing is "
+                "primed."
+            ),
+        ),
+    ] = None
