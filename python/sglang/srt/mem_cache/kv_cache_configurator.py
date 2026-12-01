@@ -43,6 +43,7 @@ from sglang.srt.configs.model_config import (
 from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import resolve_linear_attn_verify_backend
+from sglang.srt.layers.dcp.layout import dsa_shards_index_k, set_dsa_shards_index_k
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     get_kv_cache_quant_method,
     resolve_kv_cache_quant,
@@ -457,6 +458,14 @@ class KVCacheConfigurator:
     _unified_sized: Any = field(init=False, default=None)
 
     @property
+    def _is_npu_k31_target(self) -> bool:
+        return (
+            _is_npu
+            and not self.is_draft_worker
+            and is_kimi_k31(self.model_config.hf_config)
+        )
+
+    @property
     def use_combined_kv_buffer(self) -> bool:
         return (
             get_bool_env_var("SGLANG_NPU_USE_FLASH_MLA", "False")
@@ -509,6 +518,8 @@ class KVCacheConfigurator:
                 self.model,
                 use_mla_backend=self.use_mla_backend,
             )
+        if self._is_npu_k31_target and get_parallel().attn_dcp_size > 1:
+            set_dsa_shards_index_k()
 
     def hybrid_swa_token_capacity(
         self,
@@ -2951,6 +2962,8 @@ class KVCacheConfigurator:
             and not self.is_draft_worker
             and get_memory().enable_hisparse
         ):
+            if self._is_npu_k31_target and dsa_shards_index_k():
+                raise ValueError("Ascend Kimi K3.1 DCP does not support HiSparse.")
             reject_out_of_tree_path(
                 current_platform, subsystem="the HiSparse DSA KV pool"
             )
@@ -3100,6 +3113,8 @@ class KVCacheConfigurator:
                     NPUDSATokenToKVPool,
                 )
 
+                if self._is_npu_k31_target and dsa_shards_index_k():
+                    return partial(NPUDSATokenToKVPool, shard_index_k=True)
                 return NPUDSATokenToKVPool
             return dsa_pool_class
         if _is_npu:
