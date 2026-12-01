@@ -104,14 +104,19 @@ class AttnBlock(nn.Module):
                 self.fast_path_gate is not None
                 and self.fast_path_gate.enabled
                 and q.is_cuda
-                and q.dtype == torch.float32
                 and q.shape[-2] > 16384
             ):
                 # NCHW views force quadratic math SDPA. Dense head channels
-                # allow the existing FP32 memory-efficient kernel, if supported.
+                # allow the flash or memory-efficient kernels, if supported.
                 dense = tuple(tensor.contiguous() for tensor in (q, k, v))
                 params = torch.backends.cuda.SDPAParams(*dense, None, 0.0, False, False)
-                if torch.backends.cuda.can_use_efficient_attention(params):
+                if (
+                    q.dtype != torch.float32
+                    and torch.backends.cuda.can_use_flash_attention(params)
+                ):
+                    with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+                        h_ = nn.functional.scaled_dot_product_attention(*dense)
+                elif torch.backends.cuda.can_use_efficient_attention(params):
                     with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
                         h_ = nn.functional.scaled_dot_product_attention(*dense)
                 else:
