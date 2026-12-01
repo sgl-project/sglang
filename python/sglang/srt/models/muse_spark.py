@@ -1697,6 +1697,13 @@ class MuseSparkTextForCausalLM(nn.Module):
         for module in self.modules():
             if isinstance(module, MuseSpark1xRMSNorm):
                 module.precompute_effective_weight()
+        # Layer 0's input norm reads the FP32 stream: an FP32 weight lets F.rms_norm
+        # take its fused kernel instead of the unfused chain (as on ROCm).
+        first_norm = self.model.language_model.layers[0].input_layernorm
+        if first_norm._frozen_weight is not None:
+            object.__setattr__(
+                first_norm, "_frozen_weight", first_norm._frozen_weight.float()
+            )
         # Must follow precompute_effective_weight: the finalize op binds the weight.
         for module in self.modules():
             if (
