@@ -470,6 +470,9 @@ class DSAMetadata:
     # DCP decode: [rows] valid local KV slots of each top-k row, written in
     # place by the indexer; layers that reuse the top-k reuse it too
     dcp_topk_length: Optional[torch.Tensor] = None
+    # ROCm DCP prefill: this batch attends the all-gathered prefix in
+    # attn_dcp_metadata.dcp_kv_buffer; resolved once in init_forward_metadata.
+    dcp_gathered_prefill: bool = False
 
     # k_start and k_end in kv cache for each token.
     indexer_k_start_end: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
@@ -1958,6 +1961,28 @@ class DeepseekSparseAttnBackend(
                 forward_batch.batch_size,
             )
 
+        # Re-plan only over this backend's own plan: another planner's metadata
+        # (prepare_context_parallel_metadata_for_dcp) is not ours to replace.
+        dcp_gathered_prefill = False
+        if (
+            _is_hip
+            # The only mode the gathered route plans; a decode or draft batch
+            # never reaches for the DCP width.
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and self.attn_dcp_size > 1
+            # A sharded index-K gathers its own KV and breaks the
+            # replicated-index assumption this route is planned against.
+            and not self.dsa_shards_index_k
+            and (
+                forward_batch.attn_dcp_metadata is None
+                or is_dsa_dcp_gathered_prefill(forward_batch.attn_dcp_metadata)
+            )
+        ):
+            forward_batch.attn_dcp_metadata = self._plan_dcp_gathered_prefill(
+                forward_batch, page_table.shape[1]
+            )
+            dcp_gathered_prefill = forward_batch.attn_dcp_metadata is not None
+
         metadata = DSAMetadata(
             page_size=self.physical_page_size,
             cache_seqlens_int32=cache_seqlens_int32,
@@ -2011,6 +2036,7 @@ class DeepseekSparseAttnBackend(
             dcp_topk_length=self._dcp_topk_length_buffer(
                 forward_batch.forward_mode, seqlens_expanded
             ),
+            dcp_gathered_prefill=dcp_gathered_prefill,
         )
         metadata = self._init_kpool_metadata(
             metadata,
@@ -2019,30 +2045,7 @@ class DeepseekSparseAttnBackend(
             kpool_inputs=kpool_inputs,
         )
         self.forward_metadata = metadata
-        # Re-plan only over this backend's own plan: another planner's metadata
-        # (prepare_context_parallel_metadata_for_dcp) is not ours to replace.
-        if (
-            _is_hip
-            # The only mode the gathered route plans; a decode or draft batch
-            # never reaches for the DCP width.
-            and forward_batch.forward_mode.is_extend_without_speculative()
-            and self.attn_dcp_size > 1
-            and (
-                forward_batch.attn_dcp_metadata is None
-                or is_dsa_dcp_gathered_prefill(forward_batch.attn_dcp_metadata)
-            )
-        ):
-            forward_batch.attn_dcp_metadata = self._plan_dcp_gathered_prefill(
-                forward_batch, page_table.shape[1]
-            )
         self.init_kernel_metadata(forward_batch)
-
-    def _dcp_gathered_prefill(self, forward_batch: ForwardBatch) -> bool:
-        # A sharded index-K gathers its own KV and breaks the replicated-index
-        # assumption this route is planned against.
-        if not _is_hip or self.dsa_shards_index_k or self.attn_dcp_size == 1:
-            return False
-        return is_dsa_dcp_gathered_prefill(forward_batch.attn_dcp_metadata)
 
     def init_dcp_prefill_crossover(
         self, *, route: DcpOwnedRoute, partial_dtype: torch.dtype
@@ -2969,7 +2972,7 @@ class DeepseekSparseAttnBackend(
 
         # Do absorbed multi-latent attention (MLA path)
         kv_cache = self.kv_layers.read(layer.layer_id).key()
-        dcp_gathered = self._dcp_gathered_prefill(forward_batch)
+        dcp_gathered = metadata.dcp_gathered_prefill
         if dcp_gathered:
             # The caller all-gathered the prefix and appended this extend's KV.
             kv_cache = forward_batch.attn_dcp_metadata.dcp_kv_buffer
@@ -5381,7 +5384,7 @@ class DeepseekSparseAttnBackend(
                 )
             )
             # The gathered prefix is addressed by position, not by slot.
-            or self._dcp_gathered_prefill(forward_batch)
+            or self.forward_metadata.dcp_gathered_prefill
         )
         return DSAIndexerMetadata(
             indexer_page_table=self.forward_metadata.indexer_page_table,
