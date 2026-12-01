@@ -703,9 +703,8 @@ class Scheduler(
                 cache_controller.write_fence_stream = (
                     self.tp_worker.model_runner.forward_stream
                 )
-                # Not runs_ahead_of_forward: under PP a current-stream writer (a
-                # Mamba no_buffer state copy into a freed slot) can still race the
-                # write-back; overlap rules that writer out.
+                # Overlap only: under PP a Mamba no_buffer state copy can still
+                # write a freed slot on the current stream.
                 cache_controller.forward_on_fence_stream = self.enable_overlap
         self.emit_metrics_constants()
         self.maybe_init_hccl_dp_prewarm()
@@ -1264,7 +1263,7 @@ class Scheduler(
             )
         self.init_streams(model_runner)
         device_module = torch.get_device_module(model_runner.device)
-        # Warm up where forwards run so the allocations stay reusable.
+        # Warm up on the forward stream so the allocations stay reusable.
         with device_module.stream(self.forward_stream):
             prewarm_graph_pool_borrow()
             if self.draft_worker is None:
@@ -1831,19 +1830,13 @@ class Scheduler(
 
     @property
     def runs_ahead_of_forward(self) -> bool:
-        """Whether an earlier torch-stream forward may still be running while
-        the scheduler builds the next batch: overlap schedules the next step
-        during a forward, PP the next microbatch. Without either, the scheduler
-        processes each forward's result before it launches the next. MLX's own
-        overlap loop (mx.async_eval) is not covered."""
+        """An earlier forward may still run while the next batch is built
+        (overlap, PP); MLX's own overlap loop is not covered."""
         return self.enable_overlap or get_parallel().pp_size > 1
 
     def init_streams(self, model_runner) -> None:
-        # forward_stream is the stream forwards run on. A scheduler that runs
-        # ahead of them keeps its own stream so its GPU work does not queue
-        # behind them (run_event_loop may still alias it to forward_stream, see
-        # _gpu_work_on_forward_stream); otherwise both are the model runner's
-        # stream, which the cache and transfer components were built with.
+        # A scheduler that runs ahead of forwards gets its own stream so its
+        # work does not queue behind them; otherwise both share one stream.
         self.forward_stream = model_runner.forward_stream
         if self.runs_ahead_of_forward:
             self.schedule_stream = torch.get_device_module(model_runner.device).Stream(
