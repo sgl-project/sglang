@@ -11,6 +11,33 @@ pub(crate) enum ShutdownError {
     NoOwner,
 }
 
+impl CoreHandle {
+    pub(crate) fn install_shutdown_owner(&self, force: bool) {
+        let _ = self.inner.shutdown_force.set(force);
+    }
+
+    pub(crate) fn owning_instance_id(&self) -> &str {
+        &self.inner.instance_id
+    }
+
+    /// Synchronous acceptance, independent of the RPC reader's lifetime.
+    /// The atomic drain transition makes concurrent retries idempotent.
+    pub(crate) fn request_shutdown(&self, expected: &str) -> Result<bool, ShutdownError> {
+        if expected.is_empty() {
+            return Err(ShutdownError::MissingIdentity);
+        }
+        if expected != self.owning_instance_id() {
+            return Err(ShutdownError::DifferentInstance);
+        }
+        let force = *self
+            .inner
+            .shutdown_force
+            .get()
+            .ok_or(ShutdownError::NoOwner)?;
+        Ok(self.inner.drain.begin(force))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,32 +102,5 @@ mod tests {
         );
         assert!(core.is_draining());
         assert!(!core.is_drain_forced());
-    }
-}
-
-impl CoreHandle {
-    pub(crate) fn install_shutdown_owner(&self, force: bool) {
-        let _ = self.inner.shutdown_force.set(force);
-    }
-
-    pub(crate) fn owning_instance_id(&self) -> &str {
-        &self.inner.instance_id
-    }
-
-    /// Synchronous acceptance, independent of the RPC reader's lifetime.
-    /// The atomic drain transition makes concurrent retries idempotent.
-    pub(crate) fn request_shutdown(&self, expected: &str) -> Result<bool, ShutdownError> {
-        if expected.is_empty() {
-            return Err(ShutdownError::MissingIdentity);
-        }
-        if expected != self.owning_instance_id() {
-            return Err(ShutdownError::DifferentInstance);
-        }
-        let force = *self
-            .inner
-            .shutdown_force
-            .get()
-            .ok_or(ShutdownError::NoOwner)?;
-        Ok(self.inner.drain.begin(force))
     }
 }

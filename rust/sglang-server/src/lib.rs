@@ -291,10 +291,8 @@ impl Server {
 
     /// Non-blocking drain of the to_scheduler channel: one [`IngressRequest`]
     /// per request, its buffers moved out of Rust rather than copied (see the
-    /// type docs for the layout). Marks the scheduler non-idle first so a P/D
-    /// drain cannot latch on a stale idle report while this poll runs; any
-    /// [`crate::message::request::SchedulerRequest::pipeline_guard`] drops as
-    /// the entry converts.
+    /// type docs for the layout). A nonempty poll invalidates the scheduler
+    /// idle report while popped generations still hold their pipeline guards.
     #[pyo3(signature = (max = 256))]
     pub fn recv_requests(&self, py: Python<'_>, max: usize) -> PyResult<Vec<IngressRequest>> {
         self.rt
@@ -316,6 +314,16 @@ impl Server {
                 })
             })
             .collect()
+    }
+
+    /// Return the state needed for an opt-in P/D idle poll with its requests.
+    pub fn recv_requests_with_drain_state(
+        &self,
+        py: Python<'_>,
+        max: usize,
+    ) -> PyResult<(Vec<IngressRequest>, u8)> {
+        let requests = self.recv_requests(py, max)?;
+        Ok((requests, self.rt.drain_state()))
     }
 
     /// Park up to `timeout_ms` for an incoming request so the idle scheduler loop

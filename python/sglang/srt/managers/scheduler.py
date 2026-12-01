@@ -2713,7 +2713,7 @@ class Scheduler(
         """Prefill/Decode drain quiescence: ``is_fully_idle`` plus every
         request list empty, including lists that idle skips (PD_HELD,
         DEFERRED) so a held or deferred request cannot close the listener."""
-        if not self.is_fully_idle() or any(self.request_lists().values()):
+        if not self.is_fully_idle(require_empty_request_lists=True):
             return False
         queue = (
             self.disagg_prefill_bootstrap_queue
@@ -6395,7 +6395,12 @@ class Scheduler(
         return sum(1 for batch, _ in self.result_queue if not batch.is_empty())
 
     def is_fully_idle(
-        self, for_health_check=False, ignore_waiting=False, ignore_idle_batches=False
+        self,
+        for_health_check=False,
+        ignore_waiting=False,
+        ignore_idle_batches=False,
+        *,
+        require_empty_request_lists=False,
     ) -> bool:
         # Health check piggybacks on running requests in process_output.
         # Only running_batch + waiting_queue guarantee active GPU processing;
@@ -6414,7 +6419,9 @@ class Scheduler(
         )
 
         lists = self.request_lists()
-        if for_health_check:
+        if require_empty_request_lists:
+            busy_lists = set(lists)
+        elif for_health_check:
             busy_lists = {ListKind.CHUNKED, ListKind.WAITING}
             if not self.pause_state.paused:
                 busy_lists.add(ListKind.PD_RETRACTED)

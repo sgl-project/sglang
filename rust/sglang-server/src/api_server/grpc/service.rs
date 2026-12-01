@@ -80,7 +80,7 @@ impl GrpcService {
             shutdown_topology_supported: server_args.deployment_info.nnodes == 1
                 && server_args.deployment_info.dp_size == 1
                 && !server_args.deployment_info.enable_dp_attention
-                && !server_args.deployment_info.pd_role_switch_enabled
+                && !server_args.deployment_info.enable_pd_role_switch
                 && (server_args.disaggregation_mode
                     == crate::message::config::DisaggregationMode::Null
                     || (server_args.deployment_info.tp_size == 1
@@ -159,25 +159,14 @@ fn response_timeout(secs: u64) -> Duration {
 /// permits a configured admin key with native gRPC, so existing management
 /// RPCs must enforce that key too.
 fn require_admin_bearer<T>(request: &Request<T>, key: &str) -> Result<(), Status> {
+    // Unlike HTTP, reject repeated metadata entries rather than choosing one.
     let authorization = request.metadata().get_all("authorization");
     let mut values = authorization.iter();
-    let token = values
+    let header = values
         .next()
         .filter(|_| values.next().is_none())
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map(|(_, token)| token);
-    if !key.is_empty()
-        && token.is_some_and(|token| {
-            token.len() == key.len()
-                && token
-                    .bytes()
-                    .zip(key.bytes())
-                    .fold(0u8, |diff, (a, b)| diff | (a ^ b))
-                    == 0
-        })
-    {
+        .and_then(|value| value.to_str().ok());
+    if crate::api_server::http::auth::bearer_matches(header, key) {
         Ok(())
     } else {
         Err(Status::unauthenticated("requires the admin bearer token"))
@@ -1494,6 +1483,148 @@ mod tests {
         abort_rx: flume::Receiver<AbortSource>,
     }
 
+    #[tokio::test]
+    async fn every_native_management_rpc_requires_admin_before_dispatch() {
+        use tower::ServiceExt;
+
+        // Keep this exception list explicit. A new RPC must either prove its
+        // configured-admin check or be reviewed as a public method.
+        let public = [
+            "Generate",
+            "HealthCheck",
+            "GetModelInfo",
+            "GetServerInfo",
+            "GetHiCacheStorage",
+            "ListModels",
+            "Detokenize",
+            "ParseFunctionCall",
+            "SeparateReasoning",
+            "OpenSession",
+            "CloseSession",
+            "GetHiCacheL3CacheLayout",
+            "OllamaChat",
+            "OllamaGenerate",
+            "OllamaTags",
+            "OllamaShow",
+            "AnthropicMessages",
+            "AnthropicStreamMessages",
+            "AnthropicCountTokens",
+            "OpenAiCompletions",
+            "OpenAiStreamCompletions",
+            "OpenAiChatCompletions",
+            "OpenAiStreamChatCompletions",
+            "OpenAiEmbeddings",
+            "OpenAiClassify",
+            "OpenAiScore",
+            "OpenAiRerank",
+            "OpenAiTokenize",
+            "OpenAiDetokenize",
+            "OpenAiResponses",
+            "OpenAiListModels",
+            "OpenAiRetrieveModel",
+        ];
+        let mut h = Harness::new(4, false, Duration::from_secs(1));
+        h.service.admin_key = Some("test-key".into());
+        h.service.shutdown_enabled = true;
+        let router = api::sglang_service_server::SglangServiceServer::new(h.service);
+        let proto = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../proto/sglang/api/v1/service.proto"
+        ));
+        let mut inspected = 0;
+        for line in proto.lines() {
+            let Some((method, _)) = line
+                .trim()
+                .strip_prefix("rpc ")
+                .and_then(|rpc| rpc.split_once('('))
+            else {
+                continue;
+            };
+            if public.contains(&method) {
+                continue;
+            }
+            let request = http::Request::post(format!("/sglang.api.v1.SglangService/{method}"))
+                .header("content-type", "application/grpc")
+                .body(axum::body::Body::from(vec![0u8; 5]))
+                .unwrap();
+            let response =
+                tokio::time::timeout(Duration::from_millis(250), router.clone().oneshot(request))
+                    .await
+                    .unwrap_or_else(|_| panic!("{method} entered control intake without admin"))
+                    .unwrap();
+            assert_eq!(
+                response
+                    .headers()
+                    .get("grpc-status")
+                    .and_then(|status| status.to_str().ok()),
+                Some("16"), // UNAUTHENTICATED
+                "{method}"
+            );
+            inspected += 1;
+        }
+        assert!(inspected > 0);
+        assert!(h.intake_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pd_quiescence_timeout_survives_server_info_polling() {
+        use crate::api_server::core::DrainEnd;
+        use crate::message::config::{DeploymentInfo, DisaggregationMode};
+
+        let h = Harness::build(
+            4,
+            false,
+            Duration::from_secs(60),
+            true,
+            None,
+            ServerArgs {
+                disaggregation_mode: DisaggregationMode::Prefill,
+                deployment_info: DeploymentInfo {
+                    pd_shutdown_supported: true,
+                    ..Default::default()
+                },
+                ..test_server_args()
+            },
+        );
+        let core = h.service.core.clone();
+        core.begin_drain(false);
+        let timer = tokio::spawn(async move { core.drain_ended().await });
+        tokio::task::yield_now().await;
+
+        for i in 0..7 {
+            let info = h
+                .service
+                .get_server_info(Request::new(api::GetServerInfoRequest {}));
+            let scheduler = async {
+                let TmEvent::Intake { request, admission } =
+                    h.intake_rx.recv_async().await.unwrap()
+                else {
+                    panic!("expected GetServerInfo control");
+                };
+                assert!(admission.try_accept());
+                assert!(request.pipeline_guard.is_none());
+                tokio::time::advance(Duration::from_secs(5)).await;
+                let envelope = rmpv::Value::Map(vec![(
+                    rmpv::Value::from("internal_state"),
+                    rmpv::Value::Map(Vec::new()),
+                )]);
+                let mut payload = Vec::new();
+                rmpv::encode::write_value(&mut payload, &envelope).unwrap();
+                request
+                    .sink
+                    .try_send(ResponseItem::Control(payload.into()))
+                    .unwrap();
+            };
+            let (reply, ()) = tokio::join!(info, scheduler);
+            reply.unwrap();
+            if i < 5 {
+                assert!(!timer.is_finished());
+            }
+        }
+        assert!(timer.is_finished(), "polls must not postpone quiescence");
+        assert_eq!(timer.await.unwrap(), DrainEnd::QuiescenceUnconfirmed);
+    }
+
     fn shutdown_request(instance: &str, bearer: Option<&str>) -> Request<api::ShutdownRequest> {
         let mut req = Request::new(api::ShutdownRequest {
             expected_instance_id: instance.into(),
@@ -1687,7 +1818,7 @@ mod tests {
                     tp_size: 1,
                     pp_size: 1,
                     pd_shutdown_supported: true,
-                    pd_role_switch_enabled: true,
+                    enable_pd_role_switch: true,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -1734,7 +1865,8 @@ mod tests {
                     response_capacity,
                     response_activity: Default::default(),
                     startup_ready,
-                    is_disaggregation: false,
+                    is_disaggregation: server_args.disaggregation_mode
+                        != crate::message::config::DisaggregationMode::Null,
                     mm_limits: Default::default(),
                     multimodal: false,
                     peer_endpoints: Vec::new(),

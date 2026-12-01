@@ -1,6 +1,6 @@
 mod anthropic;
 pub(crate) mod app;
-mod auth;
+pub(in crate::api_server) mod auth;
 mod connections;
 mod corpus;
 pub(crate) mod generate_hook;

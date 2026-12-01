@@ -375,10 +375,14 @@ impl CoreHandle {
         kind: RequestKind,
         generation: Option<Generation>,
     ) -> Result<RuntimeCall, CoreError> {
-        let pipeline_guard = (self.inner.is_disaggregation
+        let generation_work = matches!(kind, RequestKind::Generate(_));
+        // Read-only control and tokenization calls do not own scheduler KV or
+        // start a new generation. Polling must not move the quiescence deadline.
+        let pipeline_guard = (generation_work
+            && self.inner.is_disaggregation
             && self.inner.metadata.deployment_info.pd_shutdown_supported)
             .then(|| self.inner.drain.track());
-        if matches!(kind, RequestKind::Generate(_)) && self.rejects_late_pd_generation() {
+        if generation_work && self.rejects_late_pd_generation() {
             return Err(CoreError::Unavailable);
         }
         let rid = request_rid(&kind);

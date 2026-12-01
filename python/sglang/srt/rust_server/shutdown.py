@@ -38,8 +38,8 @@ a SIGTERM in the launcher. A drain-ended datagram from a registered listener
 process, authenticated with Linux SCM_CREDENTIALS, adopts that shutdown and
 starts the same scheduler-exit bound. An arbitrary local sender cannot do so.
 
-A launcher that got no SIGTERM (another node's, or one scheduler's own, began
-the drain) treats its first scheduler exiting 0 as that gang shutdown: it
+If the launcher receives neither SIGTERM nor a trusted listener notification,
+it treats its first scheduler exiting 0 as a gang shutdown: it
 stops its subprocess watchdog and bounds the other schedulers by the same
 exit bound. A crashed scheduler exits non-zero after sending SIGQUIT to this
 process, whose handler kills the process tree; with a
@@ -91,6 +91,7 @@ class RustServerSigtermDrain:
         self._subprocess_watchdog = subprocess_watchdog
         self._sigterm_received = False
         self._drain_ended = False
+        self._adopted_listener_drain = False
         self._notify = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         self._notify.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         self._notify.bind("\0" + notify_name)
@@ -145,6 +146,7 @@ class RustServerSigtermDrain:
                     # The native RPC already applied its admin/epoch/owner
                     # checks. Preserve SIGTERM's watchdog and relay policy,
                     # even if this scheduler cannot return from a GPU call.
+                    self._adopted_listener_drain = True
                     self._on_sigterm()
                 self._drain_ended = True
         except BlockingIOError:
@@ -165,10 +167,15 @@ class RustServerSigtermDrain:
             self._poll_notify()
             if self._sigterm_received and not announced:
                 announced = True
-                logger.warning(
-                    "SIGTERM received. Draining requests and shutting down... "
-                    "(forwarded to the Rust listeners)"
-                )
+                if self._adopted_listener_drain:
+                    logger.warning(
+                        "Rust listener finished draining. Shutting down schedulers."
+                    )
+                else:
+                    logger.warning(
+                        "SIGTERM received. Draining requests and shutting down... "
+                        "(forwarded to the Rust listeners)"
+                    )
             if (
                 exit_deadline is None
                 and self._sigterm_received

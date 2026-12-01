@@ -5,15 +5,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, futures::Notified};
 
 /// Count of work a drain waits for. Each [`InFlight`] increments it until drop.
 #[derive(Default)]
 pub struct InFlightCount {
     count: AtomicUsize,
     notify_on_empty: AtomicBool,
-    /// Wakes drain waiters when the count or a related flag may have changed.
-    pub changed: Notify,
+    empty: Notify,
 }
 
 impl InFlightCount {
@@ -25,6 +24,10 @@ impl InFlightCount {
 
     pub fn notify_on_empty(&self) {
         self.notify_on_empty.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn emptied(&self) -> Notified<'_> {
+        self.empty.notified()
     }
 
     pub fn get(&self) -> usize {
@@ -49,7 +52,7 @@ impl Drop for InFlight {
         if self.0.count.fetch_sub(1, Ordering::SeqCst) == 1
             && self.0.notify_on_empty.load(Ordering::SeqCst)
         {
-            self.0.changed.notify_waiters();
+            self.0.empty.notify_waiters();
         }
     }
 }

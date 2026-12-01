@@ -124,7 +124,6 @@ def _build_server_args(
         "tp_size": get_parallel().tp_size,
         "pp_size": get_parallel().pp_size,
         "pd_shutdown_supported": supports_pd_shutdown_drain(),
-        "pd_role_switch_enabled": get_disagg().enable_pd_role_switch,
         "dp_rank": select_kv_publisher_dp_rank(
             get_parallel().attn_dp_size,
             get_parallel().attn_dp_rank,

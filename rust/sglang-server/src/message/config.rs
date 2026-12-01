@@ -367,7 +367,7 @@ impl ServerArgs {
         request_log,
         crash_dump,
         server_added_custom_params,
-        native_shutdown_enabled=false,
+        native_shutdown_enabled,
     ))]
     // The parameter list IS the schema; one keyword per field, all required.
     #[allow(clippy::too_many_arguments)]
@@ -650,7 +650,6 @@ pub struct DeploymentInfo {
     pub pp_size: u32,
     /// Private Python launch capability; absent/unknown stays false.
     pub pd_shutdown_supported: bool,
-    pub pd_role_switch_enabled: bool,
     pub dp_rank: Option<u32>,
     pub dist_init_addr: Option<String>,
     pub base_gpu_id: u32,

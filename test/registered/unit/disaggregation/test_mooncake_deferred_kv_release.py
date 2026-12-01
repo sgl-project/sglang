@@ -186,8 +186,17 @@ class TestMooncakeAbortNotification(
         manager.send_kvcache.assert_called_once()
         manager.conclude_failure.assert_called_once()
 
+    def test_partial_chunk_preserves_non_shutdown_room_marker(self):
+        manager = _manager()
+        self._prepare_worker(manager)
+        self._run_worker(manager, _chunk())
+        self.assertIn(ROOM, manager.transfer_infos)
+        self.assertIn(ROOM, manager._staging_outstanding)
+        self.assertEqual(manager._staging_outstanding[ROOM], 0)
+
     def test_partial_chunk_then_cancel_does_not_strand_shutdown(self):
         manager = _manager()
+        manager._track_partial_room_quiescence = True
         self._prepare_worker(manager)
         completed = []
 

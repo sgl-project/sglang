@@ -62,6 +62,9 @@ class _FakeServer:
         out, self.pending = self.pending[:limit], self.pending[limit:]
         return out
 
+    def recv_requests_with_drain_state(self, limit):
+        return self.recv_requests(limit), self.drain_state()
+
     def drain_complete(self):
         return self.complete
 
@@ -286,6 +289,24 @@ class _FakeWatchdog:
 
 def _name():
     return f"sglang-drain-unit-{os.getpid()}-{time.monotonic_ns()}"
+
+
+def test_sigterm_relay_accepts_only_the_drain_notification():
+    name = _name()
+    drain = rust_shutdown.RustServerSigtermDrain([], [], None, name)
+    try:
+        drain._on_sigterm()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+            sender.sendto(b"not drained", "\0" + name)
+        drain._poll_notify()
+        assert not drain._drain_ended
+
+        _notify(name)
+        drain._poll_notify()
+        assert drain._drain_ended
+        assert not drain._adopted_listener_drain
+    finally:
+        drain._notify.close()
 
 
 def _rpc_drained_wedged_child(ready, notify_now, sent, name):

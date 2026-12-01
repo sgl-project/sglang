@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::utils::inflight::{InFlight, InFlightCount};
@@ -39,8 +40,8 @@ pub(crate) struct DrainState {
     requires_scheduler_idle: bool,
     /// Serialize P/D admission with the compound zero-work/idle close check.
     /// Independent atomics alone could latch between tracking and validation.
-    /// Holds the current deadline, if waiting for P/D quiescence.
-    admission: Mutex<Option<Instant>>,
+    admission: Mutex<Admission>,
+    changed: Notify,
     /// Fresh idle report observed after the drain began (and since the last
     /// [`Self::track`]); cleared when tracking invalidates a stale report.
     scheduler_idle: AtomicBool,
@@ -48,6 +49,12 @@ pub(crate) struct DrainState {
     /// With the P/D gate, a normal drain latches after the idle report or the
     /// quiescence deadline. Later calls cannot change the outcome.
     drain_end: OnceLock<DrainEnd>,
+}
+
+#[derive(Default)]
+struct Admission {
+    // Set once the frontend empties, then reset only by new generation work.
+    quiescence_deadline: Option<Instant>,
 }
 
 /// How a drain ended.
@@ -81,12 +88,27 @@ impl DrainState {
     /// Invalidates any prior scheduler-idle report so a normal P/D drain must
     /// observe a fresh idle after this work.
     pub(crate) fn track(self: &Arc<Self>) -> InFlight {
-        let mut admission = self.admission_guard();
-        if let Some(deadline) = admission.as_deref_mut() {
-            *deadline = None;
+        // There is no idle report to invalidate before the drain starts.
+        // A count published concurrently with begin is visible to its latch
+        // check. A generation checks the latch after taking its guard.
+        if !self.requires_scheduler_idle {
+            return self.in_flight.track();
         }
+        let tracked = if !self.is_draining() {
+            let guard = self.in_flight.track();
+            if !self.is_draining() {
+                return guard;
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        // If begin raced the fast path, join the admission lock before the
+        // caller checks the latch. Keep the already acquired guard alive.
+        let mut admission = self.admission.lock().expect("P/D drain admission lock");
+        admission.quiescence_deadline = None;
         self.invalidate_scheduler_idle();
-        self.in_flight.track()
+        tracked.unwrap_or_else(|| self.in_flight.track())
     }
 
     /// Start draining (idempotent); `force` skips the wait for in-flight
@@ -106,7 +128,7 @@ impl DrainState {
                 "Drain requested: health now answers 503; draining requests and shutting down"
             );
         }
-        self.in_flight.changed.notify_waiters();
+        self.changed.notify_waiters();
         first
     }
 
@@ -129,7 +151,7 @@ impl DrainState {
 
     pub(crate) fn set_unhealthy(&self, unhealthy: bool) {
         if self.unhealthy.swap(unhealthy, Ordering::SeqCst) != unhealthy {
-            self.in_flight.changed.notify_waiters();
+            self.changed.notify_waiters();
         }
     }
 
@@ -137,7 +159,11 @@ impl DrainState {
     /// after the drain began. Ignored for unified serving and for
     /// force/unhealthy drains.
     pub(crate) fn report_scheduler_idle(&self, idle: bool) {
-        if !self.requires_scheduler_idle || !self.is_draining() || self.is_latched() {
+        if !self.requires_scheduler_idle
+            || !self.is_draining()
+            || self.is_latched()
+            || self.scheduler_idle.load(Ordering::SeqCst) == idle
+        {
             return;
         }
         let admission = self.admission_guard();
@@ -147,7 +173,7 @@ impl DrainState {
         let changed = self.scheduler_idle.swap(idle, Ordering::SeqCst) != idle;
         drop(admission);
         if changed {
-            self.in_flight.changed.notify_waiters();
+            self.changed.notify_waiters();
         }
     }
 
@@ -161,7 +187,7 @@ impl DrainState {
         !self.requires_scheduler_idle || self.scheduler_idle.load(Ordering::SeqCst)
     }
 
-    fn admission_guard(&self) -> Option<MutexGuard<'_, Option<Instant>>> {
+    fn admission_guard(&self) -> Option<MutexGuard<'_, Admission>> {
         self.requires_scheduler_idle
             .then(|| self.admission.lock().expect("P/D drain admission lock"))
     }
@@ -199,6 +225,7 @@ impl DrainState {
             let deadline = *admission
                 .as_deref_mut()
                 .expect("P/D quiescence requires an admission guard")
+                .quiescence_deadline
                 .get_or_insert_with(|| Instant::now() + PD_QUIESCENCE_TIMEOUT);
             if Instant::now() < deadline {
                 return DrainProgress::AwaitingQuiescence(deadline);
@@ -209,7 +236,7 @@ impl DrainState {
             if end == DrainEnd::QuiescenceUnconfirmed {
                 tracing::warn!("P/D quiescence unconfirmed at drain deadline; closing listeners");
             }
-            self.in_flight.changed.notify_waiters();
+            self.changed.notify_waiters();
         }
         DrainProgress::Ended(*self.drain_end.get().expect("drain outcome is latched"))
     }
@@ -219,7 +246,7 @@ impl DrainState {
         loop {
             // Register before checking, so a change between the check and
             // the await still wakes this waiter.
-            let notified = self.in_flight.changed.notified();
+            let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if let Some(value) = check(self) {
@@ -232,14 +259,25 @@ impl DrainState {
     /// Resolve once the drain has ended, and how.
     pub(crate) async fn ended(&self) -> DrainEnd {
         loop {
-            let notified = self.in_flight.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+            let changed = self.changed.notified();
+            let emptied = self.in_flight.emptied();
+            tokio::pin!(changed, emptied);
+            changed.as_mut().enable();
+            emptied.as_mut().enable();
             match self.drain_progress() {
                 DrainProgress::Ended(end) => return end,
-                DrainProgress::Waiting => notified.await,
+                DrainProgress::Waiting => {
+                    tokio::select! {
+                        _ = changed => {},
+                        _ = emptied => {},
+                    }
+                }
                 DrainProgress::AwaitingQuiescence(deadline) => {
-                    let _ = tokio::time::timeout_at(deadline, notified).await;
+                    tokio::select! {
+                        _ = changed => {},
+                        _ = emptied => {},
+                        _ = tokio::time::sleep_until(deadline) => {},
+                    }
                 }
             }
         }
