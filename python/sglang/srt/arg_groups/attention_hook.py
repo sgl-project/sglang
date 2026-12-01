@@ -290,6 +290,28 @@ def handle_attention_backend_compatibility(server_args: Any):
     run_post_process_pass(server_args, _deterministic_aiter_prefill_page_size)
 
 
+def _ssm_state_dtype(server_args: Any) -> str:
+    """The SSM state dtype the model's state pool will be built with.
+
+    ``--mamba-ssm-dtype`` (which resolution later exports as
+    ``SGLANG_MAMBA_SSM_DTYPE``), else that variable, else the checkpoint's
+    ``mamba_ssm_dtype``, else float32: ``mamba2_state_dtype``'s precedence.
+    """
+    import torch
+
+    from sglang.srt.configs.mamba_utils import mamba2_state_dtype
+
+    cfg = resolving_view(server_args)
+    if cfg.mamba_ssm_dtype is not None:
+        return cfg.mamba_ssm_dtype
+    dtype = mamba2_state_dtype(model_config_of(server_args).hf_config).temporal
+    return {
+        torch.float32: "float32",
+        torch.bfloat16: "bfloat16",
+        torch.float16: "float16",
+    }[dtype]
+
+
 def handle_linear_attn_backend(server_args: Any):
     cfg = resolving_view(server_args)
     import torch
@@ -353,14 +375,14 @@ def handle_linear_attn_backend(server_args: Any):
 
     if (
         decode == "flashinfer"
-        and cfg.mamba_ssm_dtype != "bfloat16"
         and get_platform().is_cuda
         and torch.cuda.get_device_capability()[0] >= 10
+        and (state_dtype := _ssm_state_dtype(server_args)) != "bfloat16"
     ):
         raise ValueError(
             "--linear-attn-decode-backend flashinfer on SM100+ requires "
             "--mamba-ssm-dtype bfloat16, "
-            f"got {cfg.mamba_ssm_dtype!r}"
+            f"got an SSM state dtype of {state_dtype!r}"
         )
 
     verify = cfg.linear_attn_verify_backend
@@ -385,14 +407,14 @@ def handle_linear_attn_backend(server_args: Any):
         )
     if (
         verify == "flashinfer"
-        and cfg.mamba_ssm_dtype != "bfloat16"
         and get_platform().is_cuda
         and torch.cuda.get_device_capability()[0] >= 10
+        and (state_dtype := _ssm_state_dtype(server_args)) != "bfloat16"
     ):
         raise ValueError(
             "--linear-attn-verify-backend flashinfer on SM100+ requires "
             "--mamba-ssm-dtype bfloat16, "
-            f"got {cfg.mamba_ssm_dtype!r}"
+            f"got an SSM state dtype of {state_dtype!r}"
         )
 
     # SM100+ FlashInfer GDN prefill requires CUDA 13+ (CuTe DSL kernel)
