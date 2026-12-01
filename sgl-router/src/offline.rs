@@ -404,7 +404,9 @@ mod tests {
     use crate::policies::{factory::build_policy, SelectionContext};
     use serde_json::json;
 
-    fn pools() -> (Vec<(String, usize)>, Vec<(String, usize)>) {
+    type WorkerPool = Vec<(String, usize)>;
+
+    fn pools() -> (WorkerPool, WorkerPool) {
         (
             (0..2)
                 .map(|i| (format!("http://node-{i}:30000"), 0))
