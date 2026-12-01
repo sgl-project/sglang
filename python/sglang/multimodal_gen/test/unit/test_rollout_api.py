@@ -400,6 +400,40 @@ class TestBuildResponse(unittest.TestCase):
         self.assertIsNotNone(resps[0].generated_output)
 
 
+class TestRolloutRequestFields(unittest.TestCase):
+    def test_a_key_the_request_does_not_name_is_rejected(self):
+        """A dropped key runs the rollout on the default it was meant to replace."""
+        from pydantic import ValidationError
+
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
+            RolloutRequest,
+        )
+
+        with self.assertRaises(ValidationError) as raised:
+            RolloutRequest(prompt="x", rollout_noise_levle=0.5)
+        self.assertIn("rollout_noise_levle", str(raised.exception))
+
+    def test_a_named_field_is_a_base_sampling_field_or_a_rollout_api_control(self):
+        """A model's own field named on the request is a second place for it, beside extra."""
+        import dataclasses
+
+        from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
+            RolloutRequest,
+        )
+
+        base_fields = {field.name for field in dataclasses.fields(SamplingParams)}
+        # Read by the rollout API itself; the sampling params never see them.
+        rollout_api_fields = {
+            "rollout_video_dtype",
+            "rollout_return_outputs_via_store",
+            "extra_sampling_params",
+        }
+        self.assertEqual(
+            set(RolloutRequest.model_fields) - base_fields, rollout_api_fields
+        )
+
+
 class TestBuildSamplingKwargs(unittest.TestCase):
     def _make_request(self, **overrides):
         from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
@@ -409,6 +443,48 @@ class TestBuildSamplingKwargs(unittest.TestCase):
         base = dict(prompt="x", num_inference_steps=4, rollout=True)
         base.update(overrides)
         return RolloutRequest(**base)
+
+    def test_named_sampling_fields_reach_the_sampling_kwargs(self):
+        """A field the request accepts and never forwards would be dropped with a 200."""
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.rollout_api import (
+            _build_sampling_kwargs,
+        )
+
+        named = {"quality": "exact", "guidance_scale_2": 3.5, "flow_shift": 10.0}
+        kwargs = _build_sampling_kwargs(self._make_request(**named))
+        self.assertEqual({name: kwargs[name] for name in named}, named)
+        # Unset, the key stays out and the model's own default applies.
+        self.assertFalse(named.keys() & _build_sampling_kwargs(self._make_request()))
+
+    def test_every_named_base_sampling_field_is_forwarded(self):
+        """A field named on the request and missing from the builder is accepted, then dropped."""
+        import dataclasses
+
+        from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
+            RolloutRequest,
+        )
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.rollout_api import (
+            _build_sampling_kwargs,
+        )
+
+        base_fields = {field.name for field in dataclasses.fields(SamplingParams)}
+        named = base_fields & set(RolloutRequest.model_fields)
+        # model_construct skips validation, so one marker shape fits every field's type.
+        markers = {name: (name,) for name in named}
+        kwargs = _build_sampling_kwargs(RolloutRequest.model_construct(**markers))
+        self.assertEqual({name: kwargs[name] for name in named}, markers)
+
+    def test_a_field_still_sent_through_extra_reaches_the_sampling_kwargs(self):
+        """Clients written before a field was named keep sending it in extra_sampling_params."""
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.rollout_api import (
+            _build_sampling_kwargs,
+        )
+
+        kwargs = _build_sampling_kwargs(
+            self._make_request(extra_sampling_params={"quality": "exact"})
+        )
+        self.assertEqual(kwargs["quality"], "exact")
 
     def test_step_index_filters_forwarded(self):
         from sglang.multimodal_gen.runtime.entrypoints.post_training.rollout_api import (
