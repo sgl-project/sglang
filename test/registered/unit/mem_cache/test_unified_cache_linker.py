@@ -392,6 +392,7 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         session=False,
         metrics=None,
         load_mode="prefetch",
+        async_lookup=True,
     ):
         cfg = CacheConfig(
             page_size=1 if mamba else 2,
@@ -413,6 +414,8 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             backend.pools[PoolName.SWA] = object()
         backend.load_mode = load_mode
         backend.prefetch_policy = policy
+        if async_lookup:
+            backend.prefetch_async_lookup = True
         backend.lookup_futures = []
         backend.prefetch_futures = []
 
@@ -554,6 +557,22 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 assert match.host_hit_length == hit_tokens
                 assert not hit_tokens or hit_tokens // 2 in leased
                 assert reduced == reduced_sizes
+
+    def test_prefetch_starts_load_immediately_with_default_sync_lookup(self):
+        cache, backend, req, allocator = self._fixture(async_lookup=False)
+        available = allocator.available_size()
+
+        self._enqueue(cache, req, complete_lookup=False)
+
+        assert backend.lookup.call_count == 1
+        assert not backend.lookup_futures
+        assert len(backend.prefetch_futures) == 1
+        assert allocator.available_size() == available - 6
+
+        backend.prefetch_futures[0].set_result(True)
+        cache.linker.check_prefetch_events()
+
+        assert self._match(cache, req).device_prefix_len == 6
 
     def test_publication_owns_swa_and_mamba_slots_and_frees_racing_duplicates(self):
         for mamba in (False, True):
@@ -795,9 +814,13 @@ class TestLinkerDevicePrefetch(CustomTestCase):
     def test_miss_refusal_or_no_capacity_can_retry_but_active_read_is_deduplicated(
         self,
     ):
-        for unavailable in ("miss", "refusal", "capacity"):
-            with self.subTest(unavailable=unavailable):
-                cache, backend, req, allocator = self._fixture()
+        for async_lookup, unavailable in product(
+            (False, True), ("miss", "refusal", "capacity")
+        ):
+            with self.subTest(async_lookup=async_lookup, unavailable=unavailable):
+                cache, backend, req, allocator = self._fixture(
+                    async_lookup=async_lookup
+                )
                 occupied = allocator.alloc(28) if unavailable == "capacity" else None
                 if unavailable == "miss":
                     backend.restorable = []
@@ -814,7 +837,8 @@ class TestLinkerDevicePrefetch(CustomTestCase):
                 backend.restorable = [1, 2, 3]
                 self._enqueue(cache, req)
                 self._enqueue(cache, req)
-                assert backend.submit_lookup.call_count == 2
+                lookup = backend.submit_lookup if async_lookup else backend.lookup
+                assert lookup.call_count == 2
                 assert len(backend.prefetch_futures) == 1
                 backend.prefetch_futures[-1].set_result(True)
                 cache.check_hicache_events()

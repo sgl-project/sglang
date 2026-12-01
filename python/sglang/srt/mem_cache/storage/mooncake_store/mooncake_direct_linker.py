@@ -161,6 +161,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             1, int(extra_config.get("linker_load_threads", DEFAULT_LOAD_THREADS))
         )
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
+        self.prefetch_async_lookup = extra_config.pop("prefetch_async_lookup", False)
         # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
         # `dp_rank`. Aligning the storage-config producers changes persisted
         # storage keys, so it waits for a storage-key format change.
@@ -265,7 +266,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
         )
         self.lookup_thread: threading.Thread | None = None
-        if self.load_mode == "prefetch":
+        if self.load_mode == "prefetch" and self.prefetch_async_lookup:
             self.lookup_thread = threading.Thread(
                 target=self.lookup_thread_func,
                 daemon=True,

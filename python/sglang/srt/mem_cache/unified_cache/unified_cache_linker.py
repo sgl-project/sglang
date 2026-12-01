@@ -204,6 +204,7 @@ class UnifiedCacheLinker(ABC):
     pools: dict[PoolName, object]
     load_mode = "layer_wise"
     prefetch_policy = "timeout"
+    prefetch_async_lookup = False
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 
@@ -372,6 +373,7 @@ class UnifiedCacheLinkerWrapper:
         self.cache = cache
         self.cache_linker = cache_linker
         self.load_mode = cache_linker.load_mode
+        self.prefetch_async_lookup = cache_linker.prefetch_async_lookup
         self.kv_sharded = (
             page_interleave_shard_size(cache.token_to_kv_pool_allocator) > 1
         )
@@ -514,23 +516,35 @@ class UnifiedCacheLinkerWrapper:
         if any(t is None for t in lookups):
             return
         anchor_node_id = req.last_node
+        lookup_future = None
+        pages = 0
+        if self.prefetch_async_lookup:
+            try:
+                lookup_future = self.cache_linker.submit_lookup(req.rid, lookups)
+            except Exception:
+                logger.warning(
+                    "External linker prefetch lookup submission failed", exc_info=True
+                )
+                if self.metrics is not None:
+                    self.metrics.increment_linker_failures("lookup")
+            accepted = torch.tensor([lookup_future is not None], dtype=torch.int)
+            self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
+            if not accepted.item():
+                if lookup_future is not None:
+                    lookup_future.cancel()
+                return
+        else:
+            try:
+                restorable = self.cache_linker.lookup(req.rid, lookups)
+            except Exception:
+                logger.warning("External linker prefetch lookup failed", exc_info=True)
+                if self.metrics is not None:
+                    self.metrics.increment_linker_failures("lookup")
+                restorable = []
+            pages = self._prefetch_hit_pages(len(hashes), restorable)
+            if not pages:
+                return
         anchor_lock = self.cache.inc_lock_ref(anchor_node_id).to_dec_params()
-        try:
-            lookup_future = self.cache_linker.submit_lookup(req.rid, lookups)
-        except Exception:
-            logger.warning(
-                "External linker prefetch lookup submission failed", exc_info=True
-            )
-            if self.metrics is not None:
-                self.metrics.increment_linker_failures("lookup")
-            lookup_future = None
-        accepted = torch.tensor([lookup_future is not None], dtype=torch.int)
-        self.cache._all_reduce_attn_groups(accepted, torch.distributed.ReduceOp.MIN)
-        if not accepted.item():
-            if lookup_future is not None:
-                lookup_future.cancel()
-            self.cache.dec_lock_ref(anchor_node_id, anchor_lock)
-            return
         state = _ExternalCachePrefetch(
             key=key,
             hashes=hashes,
@@ -544,6 +558,10 @@ class UnifiedCacheLinkerWrapper:
             + len(hashes) * self.cache.prefetch_timeout_per_page,
         )
         self.prefetches[request] = state
+        if pages:
+            self._start_prefetch_load(request, state, pages, restorable)
+            if state.discard:
+                self.check_prefetch_events()
 
     def check_prefetch_progress(self, request: CacheRequestHandle) -> bool:
         state = self.prefetches.get(request)
@@ -595,28 +613,30 @@ class UnifiedCacheLinkerWrapper:
     def check_prefetch_events(self) -> None:
         if not self.prefetches:
             return
-        lookup_pending = [
-            (request, state)
-            for request, state in self.prefetches.items()
-            if state.lookup_future is not None
-        ]
-        if lookup_pending:
-            ready = torch.tensor(
-                [state.lookup_future.done() for _, state in lookup_pending],
-                dtype=torch.int,
-            )
-            self.cache._all_reduce_attn_groups(ready, torch.distributed.ReduceOp.MIN)
-            for (request, _), done in zip(lookup_pending, ready.tolist()):
-                if done:
-                    self._finish_prefetch_lookup(request)
-
-        if not self.prefetches:
-            return
-        pending = [
-            (request, state)
-            for request, state in self.prefetches.items()
-            if state.lookup_future is None
-        ]
+        if self.prefetch_async_lookup:
+            lookup_pending = [
+                (request, state)
+                for request, state in self.prefetches.items()
+                if state.lookup_future is not None
+            ]
+            if lookup_pending:
+                ready = torch.tensor(
+                    [state.lookup_future.done() for _, state in lookup_pending],
+                    dtype=torch.int,
+                )
+                self.cache._all_reduce_attn_groups(
+                    ready, torch.distributed.ReduceOp.MIN
+                )
+                for (request, _), done in zip(lookup_pending, ready.tolist()):
+                    if done:
+                        self._finish_prefetch_lookup(request)
+            pending = [
+                (request, state)
+                for request, state in self.prefetches.items()
+                if state.lookup_future is None
+            ]
+        else:
+            pending = list(self.prefetches.items())
         if not pending:
             return
         progress = []
@@ -654,18 +674,29 @@ class UnifiedCacheLinkerWrapper:
         if state.discard:
             restorable = []
 
-        pages, _ = self._sync_restorable_prefix(
-            restorable, num_pages=len(state.hashes), device_hit_pages=0
-        )
-        self._record_lookup(
-            len(state.hashes) * self.cache.page_size,
-            pages * self.cache.page_size,
-        )
+        pages = self._prefetch_hit_pages(len(state.hashes), restorable)
         if not pages:
             self._finish_prefetch(request, publish=False)
             return
 
         state.lookup_future = None
+        self._start_prefetch_load(request, state, pages, restorable)
+
+    def _prefetch_hit_pages(self, num_pages: int, restorable: list[int]) -> int:
+        pages, _ = self._sync_restorable_prefix(
+            restorable, num_pages=num_pages, device_hit_pages=0
+        )
+        page_size = self.cache.page_size
+        self._record_lookup(num_pages * page_size, pages * page_size)
+        return pages
+
+    def _start_prefetch_load(
+        self,
+        request: CacheRequestHandle,
+        state: _ExternalCachePrefetch,
+        pages: int,
+        restorable: list[int],
+    ) -> None:
         end = state.device_hit_len + pages * self.cache.page_size
         state.key = state.key[:end]
         try:
