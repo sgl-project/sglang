@@ -7,16 +7,17 @@ import torch
 
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.mem_cache.dsv41_request_window import (
-    RequestWindow,
+    RequestWindowSpec,
     copy_packed_tokens,
     direct_window_layout,
     window_layout,
 )
+from sglang.srt.mem_cache.kv.memory.request_window import RequestWindowMemory
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=20, suite="stage-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=20, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 PAGE, LAYOUT, WINDOW = 16, KVLayout.V4, 128
 
@@ -36,14 +37,15 @@ def make_pool(size, layers):
 
 
 def make_window(num_slots, layers, max_draft):
-    return RequestWindow(
-        make_pool,
+    spec = RequestWindowSpec.create(
         num_slots=num_slots,
         layers=layers,
         page_size=PAGE,
         capacity=WINDOW + max_draft,
         workspace_rows=(num_slots + 1) * WINDOW + 64,
+        kv_layout=LAYOUT,
     )
+    return RequestWindowMemory(spec, dtype=torch.uint8, device="cuda").view
 
 
 def gather(buf, indices):
