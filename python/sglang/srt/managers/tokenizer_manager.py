@@ -637,6 +637,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     tokenized_generate_req_type = TokenizedGenerateReqInput
     batch_tokenized_generate_req_type = BatchTokenizedGenerateReqInput
     canary_info_hook: Optional[CanaryInfoTokenizerManagerHook] = None
+    enable_cancel_retirement_receipts: bool = False
 
     # Set by whoever owns the event loop, and left None for Engine and grpc,
     # which own no server. Class-level to leave the frozen __init__ alone.
@@ -896,6 +897,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         await async_sock_send(self.send_to_scheduler, obj)
 
     def init_running_status(self):
+        # Launch-time opt-in: request and batch hot paths never reread os.environ.
+        self.enable_cancel_retirement_receipts = (
+            envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.get()
+        )
         # Request states
         self.rid_to_state: Dict[str, ReqState] = {}
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
@@ -2180,11 +2185,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self,
         tokenized_obj: Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput],
     ):
-        if envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.get() and isinstance(
+        state = self.rid_to_state.get(tokenized_obj.rid)
+        if self.enable_cancel_retirement_receipts and isinstance(
             tokenized_obj, TokenizedGenerateReqInput
         ):
             # Capture before the first await: a caller may later reuse the rid.
-            state = self.rid_to_state.get(tokenized_obj.rid)
             tokenized_obj.request_instance_id = (
                 state.request_instance_id if state is not None else None
             )
@@ -2192,7 +2197,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         prepared_embeds = []
         pending_handles = []
         dispatched = False
-        state = self.rid_to_state.get(tokenized_obj.rid)
         dispatch_ready = self.encoder_dispatch_ready.get(tokenized_obj.rid)
 
         def mark_dispatched():
@@ -2897,7 +2901,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 return_exceptions=True,
             )
 
-    def _cancel_retirement_support_reason(self, state: ReqState) -> str:
+    def _cancel_retirement_static_support_reason(self) -> str:
         parallel = get_parallel()
         if any(
             getattr(parallel, key) != 1
@@ -2920,6 +2924,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return (
                 "Retirement receipts require one Python tokenizer and unified serving"
             )
+        return ""
+
+    def _cancel_retirement_support_reason(self, state: ReqState) -> str:
         obj = state.obj
         if (
             not isinstance(obj, GenerateReqInput)
@@ -2937,6 +2944,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         ):
             return "Only single text generation without sessions, LoRA or beam search is supported"
         return ""
+
+    def _mark_abort_sent_and_observe(self, state: ReqState) -> bool:
+        """Mark one cancellation and account for it at most once per state."""
+        if state.abort_sent:
+            return False
+        state.abort_sent = True
+        if self.enable_metrics:
+            self.metrics_collector.observe_one_aborted_request(
+                self.metrics_collector.labels
+            )
+        return True
 
     async def abort_request_and_wait(
         self, rid: str, cancellation_id: str, timeout_seconds: float = 1.0
@@ -2962,10 +2980,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "completion_scope": "scheduler_owned_request",
             }
 
-        if not envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.get():
+        if not self.enable_cancel_retirement_receipts:
             return response(
                 "unsupported", "Cancellation retirement receipts are disabled"
             )
+        # Topology is process-wide and must win over a missing local RID in
+        # multi-tokenizer mode. Per-request ownership remains a live check.
+        if reason := self._cancel_retirement_static_support_reason():
+            return response("unsupported", reason)
         registry = getattr(self, "_cancel_retirement_registry", None)
         if registry is None:
             registry = self._cancel_retirement_registry = (
@@ -2975,7 +2997,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if receipt is None:
             state = self.rid_to_state.get(rid)
             status = reason = ""
-            if state is None or not state.dispatched:
+            if state is None:
                 status = "unknown"
                 reason = "No dispatched request instance is available"
             elif reason := self._cancel_retirement_support_reason(state):
@@ -2994,9 +3016,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         reason=reason,
                     )
                 )
+            elif not state.dispatched:
+                # Proven non-admission: the existing dispatch fence prevents this
+                # captured state from reaching the scheduler, including pause
+                # gates and preprocessing. No scheduler IPC is necessary.
+                self._mark_abort_sent_and_observe(state)
+                registry.resolve(
+                    CancellationRetirementOutput(
+                        rid=rid,
+                        cancellation_id=cancellation_id,
+                        request_instance_id=instance_id,
+                        status="retired",
+                        reason="Request was fenced before scheduler dispatch",
+                    )
+                )
             else:
+                marked_abort = False
 
                 def _resolve_dispatch_unknown() -> None:
+                    if marked_abort and self.rid_to_state.get(rid) is state:
+                        state.abort_sent = False
                     registry.resolve(
                         CancellationRetirementOutput(
                             rid=rid,
@@ -3018,6 +3057,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 except Exception:
                     _resolve_dispatch_unknown()
                 else:
+                    marked_abort = self._mark_abort_sent_and_observe(state)
                     if isinstance(enqueue_future, asyncio.Future):
 
                         def _observe_enqueue(fut: asyncio.Future) -> None:
@@ -4904,8 +4944,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             time_stats = APIServerReqTimeStats(disagg_mode=self.disaggregation_mode)
             state = ReqState([], False, asyncio.Event(), sub_obj, time_stats)
             if (
-                envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.get()
-                and isinstance(obj, GenerateReqInput)
+                isinstance(obj, GenerateReqInput)
+                and self.enable_cancel_retirement_receipts
                 and getattr(obj, "is_single", False)
                 and obj.parallel_sample_num == 1
             ):

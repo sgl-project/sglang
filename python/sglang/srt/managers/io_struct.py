@@ -2558,6 +2558,19 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
     safe_to_restore: bool = False
 
 
+class AbortRequestHttpInput(BaseReq, kw_only=True):
+    """HTTP body for cancellation; never emitted on the scheduler IPC wire."""
+
+    abort_all: bool = False
+    wait_for_retirement: bool = False
+    cancellation_id: Optional[str] = None
+    timeout_seconds: float = 1.0
+
+    def __post_init__(self):
+        if self.rid is None:
+            self.rid = ""
+
+
 class AbortReq(BaseReq, kw_only=True):
     # Whether to abort all requests
     abort_all: bool = False
@@ -2566,11 +2579,6 @@ class AbortReq(BaseReq, kw_only=True):
     abort_message: Optional[str] = None
     weight_versions: Optional[WeightVersionSpans] = None
     prefill_weight_versions: Optional[WeightVersionSpans] = None
-
-    # HTTP-only opt-in; legacy cancellation still returns without a receipt.
-    wait_for_retirement: bool = False
-    cancellation_id: Optional[str] = None
-    timeout_seconds: float = 1.0
 
     def __post_init__(self):
         # FIXME: This is a hack to keep the same with the old code

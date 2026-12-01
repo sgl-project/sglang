@@ -8,8 +8,9 @@ do not establish GPU completion.
 
 import asyncio
 import unittest
+from array import array
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 import zmq
@@ -17,7 +18,7 @@ import zmq.asyncio
 from fastapi import FastAPI
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import maybe_stub_sgl_kernel
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
@@ -32,6 +33,7 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
     CancellationRetirementOutput,
     CancellationRetirementReq,
     GenerateReqInput,
+    TokenizedGenerateReqInput,
     async_sock_recv,
     msgpack_decode,
     msgpack_encode,
@@ -45,24 +47,35 @@ from sglang.srt.managers.tokenizer_manager import (  # noqa: E402
     TokenizerManager,
 )
 from sglang.srt.observability.req_time_stats import APIServerReqTimeStats  # noqa: E402
-from sglang.srt.runtime_context import create_context, use_context  # noqa: E402
+from sglang.srt.runtime_context import (  # noqa: E402
+    create_context,
+    get_serving,
+    use_context,
+)
+from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
-class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase):
+class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestCase):
     async def asyncSetUp(self):
+        self.tasks = []
         self.args = ServerArgs(model_path="dummy", device="cpu")
         self.scope = use_context(create_context(self.args, role="tokenizer"))
         self.scope.__enter__()
+        self.addCleanup(self.scope.__exit__, None, None, None)
         self.feature = envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.override(True)
         self.feature.__enter__()
+        self.addCleanup(self.feature.__exit__, None, None, None)
 
         self.context = zmq.asyncio.Context()
+        self.addCleanup(self.context.term)
         self.scheduler_input = self.context.socket(zmq.PULL)
+        self.addCleanup(self.scheduler_input.close, linger=0)
         self.scheduler_input.bind("inproc://cancel-retirement-frontend")
         self.sender = zmq.Socket(self.context, zmq.PUSH)
+        self.addCleanup(self.sender.close, linger=0)
         self.sender.connect("inproc://cancel-retirement-frontend")
 
         self.tm = TokenizerManager.__new__(TokenizerManager)
@@ -72,6 +85,7 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase):
         self.tm.send_to_scheduler = self.sender
         self.tm.enable_metrics = False
         self.tm.enable_lora = False
+        self.tm.enable_trace = False
         self.tm.incremental_streaming_output = False
         self.tm.disaggregation_mode = DisaggregationMode.NULL
         self.tm._config_updates = []
@@ -79,28 +93,20 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase):
 
         self.prior_state = http_server.get_global_state()
         http_server.set_global_state(SimpleNamespace(tokenizer_manager=self.tm))
+        self.addCleanup(http_server.set_global_state, self.prior_state)
         app = FastAPI()
         app.add_api_route("/abort_request", http_server.abort_request, methods=["POST"])
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         )
-        self.tasks = []
-        self.extra_sockets = []
+        self.addAsyncCleanup(self.client.aclose)
+        self.addAsyncCleanup(self._cancel_tasks)
 
-    async def asyncTearDown(self):
+    async def _cancel_tasks(self):
         for task in self.tasks:
             if not task.done():
                 task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
-        await self.client.aclose()
-        http_server._global_state = self.prior_state
-        self.sender.close(linger=0)
-        self.scheduler_input.close(linger=0)
-        for socket in self.extra_sockets:
-            socket.close(linger=0)
-        self.context.term()
-        self.feature.__exit__(None, None, None)
-        self.scope.__exit__(None, None, None)
 
     def _state(self, rid="request", instance="instance-a", **request_fields):
         obj = GenerateReqInput(rid=rid, text="hello", **request_fields)
@@ -155,7 +161,122 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase):
         request = await self._next_request()
         self.assertIsInstance(request, AbortReq)
         self.assertEqual(request.rid, "request")
-        self.assertFalse(request.wait_for_retirement)
+        self.assertFalse(hasattr(request, "wait_for_retirement"))
+
+    async def test_predispatch_wait_fences_non_admission_without_scheduler_ipc(self):
+        state = self._state()
+        state.dispatched = False
+        self.tm.enable_metrics = True
+        self.tm.metrics_collector = Mock()
+
+        response = await self._cancel()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "retired")
+        self.assertTrue(state.abort_sent)
+        self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
+        await self._no_request()
+
+        # A later disconnect must reuse the fence, not send a legacy abort too.
+        self.tm.abort_request(state.obj.rid)
+        self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
+        await self._no_request()
+
+    async def test_dispatched_wait_marks_abort_once_and_deduplicates_disconnect(self):
+        state = self._state()
+        self.tm.enable_metrics = True
+        self.tm.metrics_collector = Mock()
+
+        response = await self._cancel()
+        control = await self._next_request()
+
+        self.assertEqual(response.status_code, 202)
+        self.assertIsInstance(control, CancellationRetirementReq)
+        self.assertTrue(state.abort_sent)
+        self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
+        self.tm.abort_request(state.obj.rid)
+        self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
+        await self._no_request()
+
+    async def test_topology_is_rejected_before_an_unknown_rid_lookup(self):
+        with get_serving().override(tokenizer_worker_num=2):
+            response = await self._cancel(rid="not-on-this-worker")
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()["status"], "unsupported")
+        await self._no_request()
+
+    async def test_abort_ipc_has_no_http_wait_fields(self):
+        self.assertEqual(
+            AbortReq.__struct_fields__,
+            (
+                "rid",
+                "http_worker_ipc",
+                "abort_all",
+                "finished_reason",
+                "abort_message",
+                "weight_versions",
+                "prefill_weight_versions",
+            ),
+        )
+
+    async def test_send_one_request_reuses_the_state_lookup(self):
+        state = self._state()
+        tokenized = TokenizedGenerateReqInput(
+            rid=state.obj.rid,
+            input_text="",
+            input_ids=array("q", [1]),
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            time_stats=APIServerReqTimeStats(),
+        )
+
+        class CountingStates(dict):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.get_calls = 0
+
+            def get(self, *args, **kwargs):
+                self.get_calls += 1
+                return super().get(*args, **kwargs)
+
+        states = CountingStates(self.tm.rid_to_state)
+        self.tm.rid_to_state = states
+        self.tm._skip_dispatch_if_aborted = Mock(return_value=True)
+        self.tm.mm_processor = None
+
+        async def prepare_mm(_):
+            return []
+
+        self.tm.cuda_vmm_feature_transport = SimpleNamespace(
+            prepare_for_dispatch_async=prepare_mm,
+            cancel_for_dispatch=Mock(),
+        )
+        self.tm.positional_embeds_transport = SimpleNamespace(
+            prepare_for_dispatch=Mock(return_value=[]),
+            cancel_for_dispatch=Mock(),
+        )
+        await self.tm._send_one_request(tokenized)
+        self.assertEqual(states.get_calls, 1)
+        self.assertEqual(tokenized.request_instance_id, state.request_instance_id)
+
+    async def test_init_req_state_uses_the_launch_flag_snapshot(self):
+        self.tm.enable_cancel_retirement_receipts = False
+        obj = GenerateReqInput(rid="feature-off", text="hello")
+        obj.normalize_batch_and_arguments()
+        with patch.object(
+            envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS,
+            "get",
+            side_effect=AssertionError("request path reread the environment"),
+        ):
+            self.tm._init_req_state(obj)
+        self.assertIsNone(self.tm.rid_to_state[obj.rid].request_instance_id)
 
     async def test_timeout_retry_waits_for_receipt_not_ordinary_terminal(self):
         self._state()
@@ -278,13 +399,13 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rejected.status_code, 422)
         legacy = await self.client.post("/abort_request", json={"rid": rid})
         self.assertEqual(legacy.status_code, 200)
-        dispatched = await self._next_request()
-        self.assertIsInstance(dispatched, AbortReq)
-        self.assertEqual(dispatched.rid, rid)
+        # The wait-mode cancellation already fenced this state; disconnect does
+        # not emit a second legacy AbortReq.
+        await self._no_request()
 
     async def test_wait_requires_enabled_feature_exact_rid_and_bounded_timeout(self):
         self._state()
-        with envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.override(False):
+        with patch.object(self.tm, "enable_cancel_retirement_receipts", False):
             disabled = await self._cancel()
         self.assertEqual(disabled.status_code, 422)
         self.assertEqual(disabled.json()["status"], "unsupported")
@@ -366,6 +487,25 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(expired.json()["status"], "unknown")
         self.assertIn("expired", expired.json()["reason"].lower())
 
+    async def test_registry_expiry_stops_at_the_oldest_live_receipt(self):
+        registry = CancellationRetirementRegistry(ttl_seconds=10)
+        clock = SimpleNamespace(now=0.0)
+        with patch(
+            "sglang.srt.managers.cancellation_retirement.time",
+            SimpleNamespace(monotonic=lambda: clock.now),
+        ):
+            registry.create("oldest", "request", "instance")
+            clock.now = 1.0
+            registry.create("newer", "other", "other-instance")
+
+            class UnexpectedExpiryCheck:
+                def __rsub__(self, _):
+                    raise AssertionError("scanned past the oldest live receipt")
+
+            registry._receipts["newer"].created = UnexpectedExpiryCheck()
+            clock.now = 2.0
+            self.assertIsNotNone(registry.lookup("oldest", "request"))
+
     async def test_late_reply_expires_without_another_registry_operation(self):
         registry = CancellationRetirementRegistry()
         clock = SimpleNamespace(now=10.0)
@@ -400,10 +540,11 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase):
 
         state = self._state()
         replies = self.context.socket(zmq.PULL)
+        self.addCleanup(replies.close, linger=0)
         replies.bind("inproc://cancel-retirement-output")
         output_sender = zmq.Socket(self.context, zmq.PUSH)
+        self.addCleanup(output_sender.close, linger=0)
         output_sender.connect("inproc://cancel-retirement-output")
-        self.extra_sockets.extend((replies, output_sender))
 
         scheduler = make_cpu_scheduler(None)
         scheduler.ipc_channels.send_to_tokenizer = SenderWrapper(output_sender)
