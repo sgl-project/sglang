@@ -142,12 +142,12 @@ def edit_flags(argv: list[str], edits: str) -> list[str]:
         if flag.startswith("!--"):
             if len(edit) > 1:
                 raise ValueError(f"{flag} takes no value.")
-            kept = [group for group in groups if group[0] != flag[1:]]
+            kept = [group for group in groups if group[0].partition("=")[0] != flag[1:]]
             if len(kept) == len(groups):
                 raise ValueError(f"{flag[1:]} is not in the command.")
             groups = kept
         elif flag.startswith("--"):
-            flags = [group[0] for group in groups]
+            flags = [group[0].partition("=")[0] for group in groups]
             if flag in flags:
                 groups[flags.index(flag)] = edit
             else:

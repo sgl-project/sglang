@@ -668,6 +668,48 @@ class TestFlagEdits(unittest.TestCase):
             ["--model-path", "Qwen/Qwen3-8B", "--tp", "2", "--port", "8000"],
         )
 
+    def test_edit_existing_equals_form_flag(self):
+        argv = [*self.ARGV, "--port=30000"]
+        for edits in ("--port 8000", "--port=8000"):
+            with self.subTest(edits=edits):
+                updated = edit_flags(argv=argv, edits=edits)
+                self.assertEqual(updated, [*self.ARGV, "--port", "8000"])
+                self.assertEqual(edit_flags(argv=updated, edits="!--port"), self.ARGV)
+        self.assertEqual(argv, [*self.ARGV, "--port=30000"])
+
+    def test_remove_equals_form_flag_preserves_other_arguments(self):
+        for value in ("30000", "a b=c", "", "--literal"):
+            with self.subTest(value=value):
+                argv = [*self.ARGV, f"--test={value}", "--other=a b=c"]
+                self.assertEqual(
+                    edit_flags(argv=argv, edits="!--test"),
+                    [*self.ARGV, "--other=a b=c"],
+                )
+
+    def test_flag_edits_after_saving_equals_form_in_editor(self):
+        def editor(args):
+            Path(args[-1]).write_text(
+                "sglang serve --model-path 'a model' --port=30000\n"
+            )
+            return 0
+
+        for edits in (("!--port",), ("--port 8000", "!--port")):
+            with self.subTest(edits=edits):
+                with (
+                    patch.object(interactive.subprocess, "call", side_effect=editor),
+                    patch("builtins.input", side_effect=["e", *edits, ""]),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()) as stderr,
+                ):
+                    env, argv = interactive._ask_edits(
+                        env={},
+                        argv=self.ARGV,
+                        command=format_command(env={}, argv=self.ARGV),
+                    )
+                self.assertEqual(env, {})
+                self.assertEqual(argv, ["--model-path", "a model"])
+                self.assertEqual(stderr.getvalue(), "")
+
     def test_bad_edits_are_rejected(self):
         for edits in ("8000", "!--port", "!--tp 2", "--port '8000"):
             with self.subTest(edits):
