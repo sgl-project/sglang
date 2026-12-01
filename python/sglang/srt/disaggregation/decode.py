@@ -4238,14 +4238,18 @@ class SchedulerDisaggregationDecodeMixin:
             self.last_batch = batch
             self.invariant_checker.run(CheckPhase.BUSY, batch)
 
+    @staticmethod
+    def _nonblocking_admit_enabled() -> bool:
+        return (
+            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+            and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+        ) or envs.SGLANG_DISAGG_DECODE_NONBLOCKING_ADMIT.get()
+
     @torch.no_grad()
     def event_loop_overlap_disagg_decode(self: Scheduler):
         self.result_queue = deque()
         self.last_batch: Optional[ScheduleBatch] = None
-        defer_prealloc = (
-            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-            and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
-        )
+        defer_prealloc = self._nonblocking_admit_enabled()
 
         no_span = contextlib.nullcontext()
 
@@ -4300,8 +4304,12 @@ class SchedulerDisaggregationDecodeMixin:
                 with span("forward", self.forward_ct + 1):
                     batch_result = self.run_batch(batch)
                 # Allocation may read page indices back to the host. Submit it
-                # before the scheduler's WAR wait, after launching this forward.
-                if prealloc_deferred:
+                # before the scheduler's WAR wait, after launching this forward,
+                # unless the batch just retracted a request onto retracted_queue.
+                if (
+                    prealloc_deferred
+                    and not self.disagg_decode_prealloc_queue.retracted_queue
+                ):
                     self._preallocate_new_requests()
                 with span("queue_result", batch.forward_iter):
                     self._apply_war_barrier()
@@ -4418,8 +4426,7 @@ class SchedulerDisaggregationDecodeMixin:
         # EAGLE's seed uses pinned async_h2d_stack already. Other seed paths,
         # host restores and grammar may read device results back to the host.
         return (
-            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-            and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+            self._nonblocking_admit_enabled()
             and get_schedule().launches_before_result
             and self.spec_algorithm.is_eagle()
             and not self.enable_hisparse
