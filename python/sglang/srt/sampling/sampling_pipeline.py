@@ -11,9 +11,10 @@ Two entries run it:
 - verify: `SamplingPipeline.plan_verify` returns a `VerifyStep` before the
   target forward launches; its facts pick the verify's fast paths. After the
   launch EAGLE, NGRAM, and DFlash make one call, `VerifyStep.run`, which takes
-  the worker's accept core as a function; DSpark calls `build_row_inputs`, the
-  stages (`VerifyStep.adjust`), its accept core, the first-row restriction
-  (`restrict_chain_accept_to_first_row`), and `commit`.
+  the worker's accept core as a function; DSpark and Dfly call
+  `build_row_inputs`, the stages (`VerifyStep.adjust`), their accept core, and
+  `commit`, DSpark with the first-row restriction
+  (`restrict_chain_accept_to_first_row`) before `commit`.
 
 Each stage reads its step state from `SamplingBatchInfo`, which the scheduler
 builds at each launch (`set_step_state`). A verify differs only in what each
