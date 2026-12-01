@@ -56,9 +56,9 @@ To reduce DiT memory, stream its blocks from host memory:
 sglang serve --model-path tencent/Hy-Nomas --num-gpus 1 --dit-layerwise-offload true --port 30000
 ```
 
-### Offline single-event CUDA graphs
+### Offline CUDA graphs
 
-On one NVIDIA GPU, you can capture the resident BF16 DiT for a lossless offline event that uses FlexAttention. For a 640×352, 61-frame event, start the server with an explicit single-event warmup.
+On one NVIDIA GPU, you can capture the resident BF16 DiT for lossless offline generation with FlexAttention. For a 640×352, 61-frame event, start the server with an explicit single-event warmup.
 
 ```bash
 sglang serve --model-path tencent/Hy-Nomas --num-gpus 1 \
@@ -67,7 +67,11 @@ sglang serve --model-path tencent/Hy-Nomas --num-gpus 1 \
   --warmup-steps 8 --warmup-sampling-params '{"segments":[{"frames":61,"caption":"A fox in a forest."}],"prompt_format":"plain","guidance_scale":1.0}'
 ```
 
-Use the same event geometry in the request. The graph reuses the padded text shape and reads the current event’s attention mask on each replay. For camera-conditioned events, include the normalized pose matrices in the warmup’s `norm_extrinsics` field. Later requests with the same geometry can change the poses and caption. Switching between camera and camera-free inputs uses eager execution when the corresponding graph was not captured. Realtime sessions, multi-event requests and shapes omitted from warmup also run eagerly. Use the unquantized DiT and keep Cache-DiT, LoRA and compilation disabled for this configuration.
+Use the same event geometry in the request. The graph reuses the padded text shape and reads the current event’s attention mask on each replay. For camera-conditioned events, include the normalized pose matrices in the warmup’s `norm_extrinsics` field. Later requests with the same geometry can change the poses and caption. Switching between camera and camera-free inputs uses eager execution when the corresponding graph was not captured.
+
+For camera-free multi-event requests, give the warmup the same event lengths used in serving. For example, a 40-frame event followed by a 9-frame event uses `--warmup-num-frames 49` and two entries in `segments` with `frames` set to 40 and 9. Each attention layer reads the current session’s history. Cache writes run eagerly between events.
+
+Realtime sessions, camera-conditioned multi-event requests and shapes omitted from warmup use eager execution. Use the unquantized DiT and keep Cache-DiT, LoRA and compilation disabled for this configuration.
 
 ### Weights
 
