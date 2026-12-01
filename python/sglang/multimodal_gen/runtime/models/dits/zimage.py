@@ -33,6 +33,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
@@ -720,10 +721,16 @@ class ZImageTransformerBlock(nn.Module):
         skip_sequence_parallel_override: bool = False,
         *,
         rope_freqs_complex: Optional[torch.Tensor] = None,
+        modulation: Optional[torch.Tensor] = None,
     ):
+        """``modulation`` is this block's ``adaLN_modulation(adaln_input)`` when
+        the model computed every block's in one GEMM."""
         if self.modulation:
             assert adaln_input is not None
-            scale_msa_gate, _ = self.adaLN_modulation(adaln_input)
+            if modulation is not None:
+                scale_msa_gate = modulation
+            else:
+                scale_msa_gate, _ = self.adaLN_modulation(adaln_input)
             scale_msa, gate_msa, scale_mlp, gate_mlp = scale_msa_gate.unsqueeze(
                 1
             ).chunk(4, dim=2)
@@ -1064,6 +1071,9 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
         # stream -> (source cos/sin, kept alive, (cos_sin_cache, positions))
         self._rope_caches: dict[str, tuple] = {}
+        # (weight, bias) buffers holding every block's adaLN rows, see _stack_layer_modulations
+        self._stacked_modulation: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._modulation_stacking_tried = False
         # (image cos/sin, caption cos/sin) -> their [image, caption] concatenation
         self._unified_freqs_cis: tuple | None = None
         self._sharded_unified_freqs: tuple | None = None
@@ -1462,6 +1472,72 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         rope_cache = self._build_rope_cache(freqs_cis)
         self._rope_caches[stream] = ((cos, sin), rope_cache)
         return self._pin_for_active_capture(rope_cache)
+
+    def _stack_layer_modulations(self) -> None:
+        """Move every block's adaLN weight and bias into one buffer each, so one
+        GEMM per step computes all blocks' modulations; each block keeps a view.
+        Runs at the first forward, after loading and device placement."""
+        self._stacked_modulation = None
+        self._modulation_stacking_tried = True
+        linears = [
+            layer.adaLN_modulation[0] for layer in self.layers if layer.modulation
+        ]
+        if len(linears) != len(self.layers) or not all(
+            type(linear) is ReplicatedLinear
+            and type(linear.quant_method) is UnquantizedLinearMethod
+            and linear.bias is not None
+            and linear.weight.shape == linears[0].weight.shape
+            and linear.weight.device == linears[0].weight.device
+            for linear in linears
+        ):
+            logger.info(
+                "Z-Image keeps per-block adaLN modulation GEMMs (%s)",
+                sorted({type(linear.quant_method).__name__ for linear in linears}),
+            )
+            return
+        weight = torch.cat([linear.weight.data for linear in linears])
+        bias = torch.cat([linear.bias.data for linear in linears])
+        rows = linears[0].weight.shape[0]
+        for index, linear in enumerate(linears):
+            linear.weight.data = weight[index * rows : (index + 1) * rows]
+            linear.bias.data = bias[index * rows : (index + 1) * rows]
+        self._stacked_modulation = (weight, bias)
+        logger.info("Stacked %d Z-Image adaLN modulation GEMMs into one", len(linears))
+
+    def _layer_modulations(
+        self, adaln_input: Optional[torch.Tensor]
+    ) -> Optional[tuple[torch.Tensor, ...]]:
+        """Every block's adaLN modulation from one GEMM, or None."""
+        if (
+            adaln_input is None
+            or not request_allows_lossless()
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        first = self.layers[0].adaLN_modulation[0].weight
+        stacked = self._stacked_modulation
+        # offloading or reloading rebinds a block's weight away from the buffer
+        if stacked is None or first.data_ptr() != stacked[0].data_ptr():
+            if stacked is None and self._modulation_stacking_tried:
+                return None
+            if first.device != adaln_input.device:
+                return None
+            self._stack_layer_modulations()
+            stacked = self._stacked_modulation
+            if stacked is None:
+                return None
+        weight, bias = stacked
+        if weight.dtype != adaln_input.dtype:
+            return None
+        modulations = torch.nn.functional.linear(adaln_input, weight, bias)
+        # [b, layers * 4 * dim] -> [layers, b, 4 * dim]: each block's slice is
+        # contiguous, which the fused norm kernels index by batch row.
+        return tuple(
+            modulations.view(adaln_input.shape[0], len(self.layers), -1)
+            .transpose(0, 1)
+            .contiguous()
+        )
 
     def _get_unified_freqs_cis(
         self,
@@ -1913,7 +1989,8 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             ) = self._get_rope_cache("unified_sharded", unified_freqs_cis)
             num_replicated_suffix = 0
 
-        for layer in self.layers:
+        modulations = self._layer_modulations(adaln_input)
+        for index, layer in enumerate(self.layers):
             unified = layer(
                 unified,
                 unified_freqs_cis,
@@ -1924,6 +2001,7 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 attn_mask_meta=unified_attn_mask_meta,
                 num_replicated_suffix=num_replicated_suffix,
                 rope_freqs_complex=unified_rope_freqs_complex,
+                modulation=None if modulations is None else modulations[index],
             )
 
         if shard_unified:
