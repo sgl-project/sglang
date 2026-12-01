@@ -168,8 +168,9 @@ class TestGraphRoutingContext(CustomTestCase):
         runner.model = model
         return runner
 
-    def _debug_runner(self):
-        model = _RoutingModel(proxy_output=True)
+    def _debug_runner(self, *, model=None, capture_begin=None):
+        if model is None:
+            model = _RoutingModel(proxy_output=True)
         model_runner = self._model_runner(device="cuda", model=model)
         runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
         runner.model_runner = model_runner
@@ -179,6 +180,7 @@ class TestGraphRoutingContext(CustomTestCase):
         runner.dllm_uses_input_embeds = False
         runner.in_graph_metadata_prep_done = None
         runner.is_dllm = False
+        runner.megakernel_capture_begin = capture_begin
         static = _batch(4, 4)
         runner.attn_backend = captured_backend = _attention_backend()
         runner.capture_prepare = lambda *args, **kwargs: (
@@ -211,6 +213,7 @@ class TestGraphRoutingContext(CustomTestCase):
         model_runner.decode_cuda_graph_runner = runner
         for target, name, replacement in (
             (torch.cuda, "CUDAGraph", _NoDeviceGraph),
+            (torch.cuda, "current_stream", lambda *args: stream),
             (breakable_graph, "get_device_module", lambda: runner.device_module),
             (breakable_backend, "graph_pool_capture_scope", nullcontext),
             (breakable_backend, "graph_pool_replay_scope", nullcontext),
@@ -338,6 +341,27 @@ class TestGraphRoutingContext(CustomTestCase):
 
     def test_debug_saved_forward_failure_restores_parent(self):
         self._assert_failure_restores_parent(*self._debug_runner())
+
+    def test_capture_begin_runs_right_before_each_captured_forward(self):
+        """A megakernel's capture_begin runs once right before every forward of a decode
+        graph capture, with the runner kind, batch size, stream and static batch."""
+        model = _RoutingModel(proxy_output=True)
+        calls = []
+
+        def capture_begin(**kwargs):
+            calls.append((len(model.seen), kwargs))
+
+        model_runner, _, static, _ = self._debug_runner(
+            model=model, capture_begin=capture_begin
+        )
+        self.assertGreater(len(model.seen), 0)
+        self.assertEqual([seen for seen, _ in calls], list(range(len(model.seen))))
+        stream = model_runner.decode_cuda_graph_runner.device_module.current_stream()
+        for _, kwargs in calls:
+            self.assertEqual(kwargs.keys(), {"runner", "bs", "stream", "forward_batch"})
+            self.assertEqual((kwargs["runner"], kwargs["bs"]), ("decode", 4))
+            self.assertIs(kwargs["stream"], stream)
+            self.assertIs(kwargs["forward_batch"], static)
 
     def test_cpu_replay_failure_restores_parent(self):
         self._assert_failure_restores_parent(*self._cpu_runner())

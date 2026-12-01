@@ -62,6 +62,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
     get_exec,
+    get_forward,
     get_memory,
     get_model,
     get_parallel,
@@ -254,6 +255,20 @@ class KvPoolView:
         return value
 
     @property
+    def start_layer(self) -> int:
+        """The model layer id of the pool's first layer (a pipeline stage holds a range)."""
+        return self.pool.start_layer
+
+    @property
+    def layer_num(self) -> int:
+        return self.pool.layer_num
+
+    @property
+    def dtype(self) -> torch.dtype:
+        """The KV rows' logical dtype."""
+        return self.pool.dtype
+
+    @property
     def uniform_fp8(self) -> bool:
         return self.pool.uniform_fp8
 
@@ -374,14 +389,206 @@ class DsaView:
         (layer_id, forward_batch)."""
         return self._backend.get_indexer_metadata
 
+    @property
+    def num_q_heads(self) -> int:
+        """Query heads this rank attends: its attention-TP share, times the sharded
+        DCP size."""
+        return self._backend.num_q_heads
+
+    @property
+    def local_num_q_heads(self) -> int:
+        """Query heads per attention-TP rank."""
+        return self._backend.local_num_q_heads
+
+    @property
+    def raw_fp8_kv_layout(self) -> bool:
+        """Whether the decode route reads raw FP8 KV rows (no fp8_ds_mla tile scales)."""
+        from sglang.srt.layers.attention.dsa_backend import uses_raw_fp8_dsa_kv_layout
+
+        return uses_raw_fp8_dsa_kv_layout(self._backend.dsa_decode_impl)
+
+    @property
+    def kv_store_layout(self) -> KvStoreLayoutView:
+        """The byte layout of one token's KV row in the pool."""
+        backend = self._backend
+        return kv_store_layout(
+            nope=backend.kv_lora_rank,
+            rope=backend.qk_rope_head_dim,
+            row_elements=backend.kv_cache_dim,
+            dtype=backend.kv_cache_dtype,
+            scaled=backend.dsa_kv_cache_store_fp8,
+            scale_ue8m0=backend.kv_scale_ue8m0,
+        )
+
+
+class KvStoreLayoutView(msgspec.Struct, frozen=True):
+    """One token's MLA KV row, in bytes: [nope | per-group scales | rope]."""
+
+    row_bytes: int
+    nope_width: int
+    nope_dtype: torch.dtype
+    rope_width: int
+    rope_dtype: torch.dtype
+    rope_offset: int  # bytes
+    scale_count: int  # 0 without per-group scales (raw FP8 or BF16 rows)
+    scale_group: int  # nope values per scale, 0 without scales
+    scale_dtype: Optional[torch.dtype]
+    scale_offset: int  # bytes
+    scale_ue8m0: bool  # scales rounded to powers of two
+    raw_fp8: bool  # FP8 rows without scales
+
+
+def kv_store_layout(
+    *,
+    nope: int,
+    rope: int,
+    row_elements: int,
+    dtype: torch.dtype,
+    scaled: bool,
+    scale_ue8m0: bool,
+) -> KvStoreLayoutView:
+    """The layout of a pool row of row_elements elements of dtype. Scaled rows are
+    fp8_ds_mla: FP8 nope, one FP32 scale per group of nope values, BF16 rope; the
+    group follows from the row width."""
+    if scaled:
+        scale_count, rest = divmod(row_elements - nope - 2 * rope, 4)
+        if rest or scale_count <= 0 or nope % scale_count:
+            raise ValueError(
+                f"a {row_elements}-byte fp8_ds_mla row does not hold {nope} nope "
+                f"values with per-group FP32 scales and {rope} BF16 rope values"
+            )
+        return KvStoreLayoutView(
+            row_bytes=row_elements,
+            nope_width=nope,
+            nope_dtype=torch.float8_e4m3fn,
+            rope_width=rope,
+            rope_dtype=torch.bfloat16,
+            rope_offset=nope + 4 * scale_count,
+            scale_count=scale_count,
+            scale_group=nope // scale_count,
+            scale_dtype=torch.float32,
+            scale_offset=nope,
+            scale_ue8m0=scale_ue8m0,
+            raw_fp8=False,
+        )
+    if row_elements != nope + rope:
+        raise ValueError(
+            f"a {row_elements}-element KV row is not {nope} nope + {rope} rope values"
+        )
+    return KvStoreLayoutView(
+        row_bytes=row_elements * dtype.itemsize,
+        nope_width=nope,
+        nope_dtype=dtype,
+        rope_width=rope,
+        rope_dtype=dtype,
+        rope_offset=nope * dtype.itemsize,
+        scale_count=0,
+        scale_group=0,
+        scale_dtype=None,
+        scale_offset=0,
+        scale_ue8m0=False,
+        raw_fp8=dtype == torch.float8_e4m3fn,
+    )
+
+
+class WriteView(msgspec.Struct, frozen=True):
+    """Where the running forward writes its KV rows: one pool slot a token. Index-K
+    rows go to the same slots, paged by KvPoolView.index_page_size."""
+
+    out_cache_loc: Optional[torch.Tensor]
+    physical: bool  # slots address the physical pool rather than virtual pages
+    page_size: int  # tokens per KV page
+
+
+class DpAttentionView(msgspec.Struct, frozen=True):
+    """The running forward's DP-attention facts, as data."""
+
+    role: str  # "target" or "draft": whose forward this is
+    # Tokens of this forward on each attention-DP rank.
+    global_num_tokens_cpu: Optional[tuple[int, ...]]
+    global_num_tokens_gpu: Optional[torch.Tensor]
+    global_num_tokens_for_logprob_cpu: Optional[tuple[int, ...]]
+    global_num_tokens_for_logprob_gpu: Optional[torch.Tensor]
+    # "max_len": every rank pads to the longest and all-gathers; "sum_len": all-reduce
+    padding_mode: Optional[str]
+    global_dp_buffer_len: Optional[int]
+    # This rank's first row and row count in the gathered rows.
+    local_start_pos: Optional[torch.Tensor]
+    local_num_tokens: Optional[torch.Tensor]
+    is_extend_in_batch: bool
+    sp_active: bool  # attention-TP sequence parallelism is on for this forward
+    # Bound of the MoE input's real rows, or None (ForwardBatch.moe_num_token_non_padded).
+    moe_num_token_non_padded: Optional[torch.Tensor]
+    allocation_symmetric: bool  # every rank allocates the same gathered buffer
+
+
+def _tuple(values: Optional[list[int]]) -> Optional[tuple[int, ...]]:
+    return None if values is None else tuple(values)
+
+
+def _dp_view(forward_batch: Any, *, role: str) -> Optional[DpAttentionView]:
+    """The DP-attention facts of forward_batch, or None without DP attention."""
+    # dp_attention imports forward_batch_info, which imports this module
+    from sglang.srt.layers.dp_attention import (
+        get_dp_local_info,
+        is_allocation_symmetric,
+        is_dp_attention_enabled,
+    )
+
+    if forward_batch is None or not is_dp_attention_enabled():
+        return None
+    start = count = None
+    if forward_batch.global_num_tokens_gpu is not None:
+        start, count = get_dp_local_info(forward_batch)
+    mode = forward_batch.dp_padding_mode
+    padding_mode = None
+    if mode is not None:
+        padding_mode = "max_len" if mode.is_max_len() else "sum_len"
+    return DpAttentionView(
+        role=role,
+        global_num_tokens_cpu=_tuple(forward_batch.global_num_tokens_cpu),
+        global_num_tokens_gpu=forward_batch.global_num_tokens_gpu,
+        global_num_tokens_for_logprob_cpu=_tuple(
+            forward_batch.global_num_tokens_for_logprob_cpu
+        ),
+        global_num_tokens_for_logprob_gpu=forward_batch.global_num_tokens_for_logprob_gpu,
+        padding_mode=padding_mode,
+        global_dp_buffer_len=forward_batch.global_dp_buffer_len,
+        local_start_pos=start,
+        local_num_tokens=count,
+        is_extend_in_batch=bool(forward_batch.is_extend_in_batch),
+        sp_active=bool(get_forward().sp_active),
+        moe_num_token_non_padded=forward_batch.moe_num_token_non_padded(),
+        allocation_symmetric=is_allocation_symmetric(),
+    )
+
 
 class ForwardView:
     """The running forward's attention data, read from its attention backend; built
-    at capture for a graph step, so its tensors are the ones the graph replays."""
+    at capture for a graph step, so its tensors are the ones the graph replays.
+    Without a forward batch (an eager prefill, a draft entry) dp and write are None."""
 
-    def __init__(self, backend: Any, seal_cache: Optional[Callable] = None):
+    def __init__(
+        self,
+        backend: Any,
+        seal_cache: Optional[Callable] = None,
+        *,
+        forward_batch: Any = None,
+        role: str = "target",
+    ):
         self._backend = backend
         self.kv_pool = KvPoolView(backend.token_to_kv_pool, seal_cache)
+        # None without DP attention
+        self.dp: Optional[DpAttentionView] = _dp_view(forward_batch, role=role)
+        self.write: Optional[WriteView] = (
+            None
+            if forward_batch is None
+            else WriteView(
+                out_cache_loc=forward_batch.out_cache_loc,
+                physical=bool(forward_batch.out_cache_loc_is_physical),
+                page_size=int(backend.token_to_kv_pool.page_size),
+            )
+        )
 
     @property
     def metadata(self) -> Any:
@@ -427,8 +634,9 @@ class MegakernelBinding:
     source is sealed at the first read that finds it; ``assert_live`` (after the
     decode graphs are captured) raises once one was reallocated."""
 
-    def __init__(self, *, model: torch.nn.Module):
+    def __init__(self, *, model: torch.nn.Module, role: str = "target"):
         self.model = model
+        self.role = role  # "target" or "draft"
         self._sealed: dict[str, tuple] = {}
         self._cache_sources: dict[int, tuple] = {}
         # (pool, req_pool) and their tensor identities
@@ -483,11 +691,18 @@ class MegakernelBinding:
                     aux_hidden_states=verify.get("aux_hidden_states"),
                 )
             )
-        view = ForwardView(backend, self._seal_cache)
+        view = ForwardView(
+            backend, self._seal_cache, forward_batch=forward_batch, role=self.role
+        )
         dsa = view.dsa
         if dsa is not None:
             self._seal_dsa_buffers(backend, dsa)
         return view
+
+    def dp_view(self, forward_batch: Any) -> Optional[DpAttentionView]:
+        """forward_batch's DP-attention facts (ForwardView.dp) for plan(), which runs
+        before the step's view is built; None without DP attention."""
+        return _dp_view(forward_batch, role=self.role)
 
     def prefill_view(self) -> ForwardView:
         """The view for an eager prefill step, without graph-static decode metadata."""
@@ -1033,7 +1248,9 @@ def install_megakernel(
         reasons += _model_disable_reasons(spec=spec, model=model, hf_config=hf_config)
     _refuse(_gather_reasons(reasons))
 
-    binding = _binding_class(hf_config.architectures, kind=spec.binding)(model=model)
+    binding = _binding_class(hf_config.architectures, kind=spec.binding)(
+        model=model, role="draft" if is_draft else "target"
+    )
     context = BuildContext(
         widths=_kimi_build_widths(
             spec.max_rows, tokens, hf_config.architectures, is_draft=is_draft
@@ -1252,6 +1469,7 @@ def _entries(built: BuiltMegakernel) -> Mapping[str, Optional[Callable]]:
         "draft_extend": built.draft_extend,
         "begin_draft_round": built.begin_draft_round,
         "draft_step_fold": getattr(built, "draft_step_fold", None),  # optional
+        "capture_begin": getattr(built, "capture_begin", None),  # optional
     }
 
 

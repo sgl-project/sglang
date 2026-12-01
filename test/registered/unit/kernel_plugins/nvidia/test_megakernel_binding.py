@@ -112,6 +112,10 @@ class TestMegakernelBinding(CustomTestCase):
 
 class DsaPool:
     index_page_size = 64
+    page_size = 64
+    start_layer = 40
+    layer_num = 2
+    dtype = torch.float8_e4m3fn
 
     def __init__(self):
         self.keys = [torch.zeros(4, 1, 8) for _ in range(2)]
@@ -139,6 +143,10 @@ def dsa_backend(pool):
         physical_page_size=64,
         use_mha=False,
         kv_cache_dtype=torch.float8_e4m3fn,
+        dsa_kv_cache_store_fp8=True,
+        kv_scale_ue8m0=False,
+        num_q_heads=16,
+        local_num_q_heads=16,
         use_fused_topk=True,
         dsa_topk_backend="topk backend",
         attn_dcp_size=1,
@@ -171,6 +179,8 @@ class TestMegakernelBindingDsa(CustomTestCase):
             "workspace_buffer": "workspace_buffer",
             "multi_ctas_kv_counter_buffer": "_multi_ctas_kv_counter_buffer",
             "indexer_metadata": "get_indexer_metadata",
+            "num_q_heads": "num_q_heads",
+            "local_num_q_heads": "local_num_q_heads",
         }
         for member, attr in same.items():
             self.assertIs(getattr(dsa, member), getattr(backend, attr), member)
@@ -192,9 +202,83 @@ class TestMegakernelBindingDsa(CustomTestCase):
         self.assertIs(view.get_key_buffer(1), pool.keys[1])
         self.assertIs(view.get_index_k_with_scale_buffer(0), pool.index_k[0])
         self.assertEqual(view.index_page_size, 64)
+        self.assertEqual((view.start_layer, view.layer_num), (40, 2))
+        self.assertIs(view.dtype, torch.float8_e4m3fn)
         self.assertEqual(view.set_mla_kv_buffer(1, 2, 3, 4), (1, 2, 3, 4))
         # a pool without index-K pages
         self.assertIsNone(mb.KvPoolView(SimpleNamespace()).index_page_size)
+
+    def test_the_kv_store_layout_is_the_pools_row_format(self):
+        """MK's in-kernel KV write checks its compiled row layout against this one."""
+        fp8 = torch.float8_e4m3fn
+        # fp8_ds_mla: [512 FP8 nope | 4 FP32 scales, one per 128 nope | 64 BF16 rope]
+        scaled = mb.kv_store_layout(
+            nope=512,
+            rope=64,
+            row_elements=656,
+            dtype=fp8,
+            scaled=True,
+            scale_ue8m0=True,
+        )
+        self.assertEqual(
+            (scaled.row_bytes, scaled.scale_offset, scaled.scale_count),
+            (656, 512, 4),
+        )
+        self.assertEqual((scaled.scale_group, scaled.rope_offset), (128, 528))
+        self.assertEqual(
+            (scaled.nope_dtype, scaled.scale_dtype, scaled.rope_dtype),
+            (fp8, torch.float32, torch.bfloat16),
+        )
+        self.assertTrue(scaled.scale_ue8m0)
+        self.assertFalse(scaled.raw_fp8)
+        # raw FP8 (trtllm / prims_ts): [512 FP8 nope | 64 FP8 rope], no scales
+        raw = mb.kv_store_layout(
+            nope=512,
+            rope=64,
+            row_elements=576,
+            dtype=fp8,
+            scaled=False,
+            scale_ue8m0=False,
+        )
+        self.assertEqual(
+            (raw.row_bytes, raw.rope_offset, raw.scale_count), (576, 512, 0)
+        )
+        self.assertIs(raw.rope_dtype, fp8)
+        self.assertTrue(raw.raw_fp8)
+        bf16 = mb.kv_store_layout(
+            nope=512,
+            rope=64,
+            row_elements=576,
+            dtype=torch.bfloat16,
+            scaled=False,
+            scale_ue8m0=False,
+        )
+        self.assertEqual((bf16.row_bytes, bf16.rope_offset), (1152, 1024))
+        self.assertFalse(bf16.raw_fp8)
+        for row, scaled_row in ((600, True), (656, False)):
+            with self.subTest(row=row, scaled=scaled_row):
+                with self.assertRaises(ValueError):
+                    mb.kv_store_layout(
+                        nope=512,
+                        rope=64,
+                        row_elements=row,
+                        dtype=fp8,
+                        scaled=scaled_row,
+                        scale_ue8m0=False,
+                    )
+
+    def test_the_dsa_view_derives_its_row_layout_from_the_backend(self):
+        backend = dsa_backend(DsaPool())
+        with patch.object(mb, "get_attn_backend", return_value=backend):
+            dsa = mb.MegakernelBinding(model=torch.nn.Module()).forward_view().dsa
+        self.assertEqual(dsa.kv_store_layout.row_bytes, 656)
+        self.assertEqual(dsa.kv_store_layout.scale_count, 4)
+        # the raw-FP8 trtllm route reads 576-byte rows without scales
+        backend.kv_cache_dim, backend.dsa_kv_cache_store_fp8 = 576, False
+        self.assertTrue(dsa.raw_fp8_kv_layout)
+        self.assertTrue(dsa.kv_store_layout.raw_fp8)
+        backend.dsa_decode_impl = "flashmla_kv"
+        self.assertFalse(dsa.raw_fp8_kv_layout)
 
     def test_a_replaced_dsa_buffer_fails_assert_live(self):
         for attr, name in (
@@ -400,6 +484,83 @@ class TestHybridStepViews(CustomTestCase):
         with patch.object(mb, "get_attn_backend", return_value=backend):
             view = self._binding(aux_width=0).forward_view(step_batch(verify=True))
         self.assertIsNone(view.hybrid.aux_hidden_states)
+
+
+def dp_batch():
+    """A DP-attention ForwardBatch stand-in: 2 attention-DP ranks, 3 and 5 tokens."""
+    from sglang.srt.layers.dp_attention import DpPaddingMode
+
+    return SimpleNamespace(
+        global_num_tokens_cpu=[3, 5],
+        global_num_tokens_gpu=torch.tensor([3, 5]),
+        global_num_tokens_for_logprob_cpu=[1, 2],
+        global_num_tokens_for_logprob_gpu=torch.tensor([1, 2]),
+        dp_padding_mode=DpPaddingMode.MAX_LEN,
+        global_dp_buffer_len=10,
+        is_extend_in_batch=False,
+        out_cache_loc=torch.arange(3),
+        out_cache_loc_is_physical=True,
+        moe_num_token_non_padded=lambda: torch.tensor(3),
+    )
+
+
+class TestDpAttentionView(CustomTestCase):
+    """The DP-attention facts a megakernel serving DP-attention decode reads: each is a
+    field of the running forward's batch, so a renamed batch field breaks here."""
+
+    def _views(self, batch, *, dp_attention=True, role="draft"):
+        local = (torch.tensor(3), torch.tensor(5))
+        dp = "sglang.srt.layers.dp_attention"
+        with (
+            patch(f"{dp}.is_dp_attention_enabled", return_value=dp_attention),
+            patch(f"{dp}.is_allocation_symmetric", return_value=True),
+            patch(f"{dp}.get_dp_local_info", return_value=local),
+            patch.object(
+                mb, "get_forward", return_value=SimpleNamespace(sp_active=False)
+            ),
+            patch.object(mb, "get_attn_backend", return_value=dsa_backend(DsaPool())),
+        ):
+            binding = mb.MegakernelBinding(model=torch.nn.Module(), role=role)
+            return binding.dp_view(batch), binding.forward_view(batch), local
+
+    def test_the_dp_view_is_the_forwards_dp_attention_facts(self):
+        batch = dp_batch()
+        dp, view, (start, count) = self._views(batch)
+        self.assertEqual(dp.role, "draft")
+        self.assertEqual(dp.global_num_tokens_cpu, (3, 5))
+        self.assertIs(dp.global_num_tokens_gpu, batch.global_num_tokens_gpu)
+        self.assertEqual(dp.global_num_tokens_for_logprob_cpu, (1, 2))
+        self.assertIs(
+            dp.global_num_tokens_for_logprob_gpu,
+            batch.global_num_tokens_for_logprob_gpu,
+        )
+        self.assertEqual(dp.padding_mode, "max_len")
+        self.assertEqual(dp.global_dp_buffer_len, 10)
+        self.assertIs(dp.local_start_pos, start)
+        self.assertIs(dp.local_num_tokens, count)
+        self.assertEqual(int(dp.moe_num_token_non_padded), 3)
+        self.assertEqual((dp.is_extend_in_batch, dp.sp_active), (False, False))
+        self.assertTrue(dp.allocation_symmetric)
+        # the step's view carries the same facts
+        self.assertEqual(view.dp.global_num_tokens_cpu, (3, 5))
+        self.assertIs(view.dp.local_start_pos, start)
+
+    def test_the_write_view_is_the_forwards_kv_slots(self):
+        batch = dp_batch()
+        _, view, _ = self._views(batch)
+        self.assertIs(view.write.out_cache_loc, batch.out_cache_loc)
+        self.assertTrue(view.write.physical)
+        self.assertEqual(view.write.page_size, DsaPool.page_size)
+
+    def test_without_dp_attention_or_a_batch_there_is_no_dp_view(self):
+        dp, view, _ = self._views(dp_batch(), dp_attention=False)
+        self.assertIsNone(dp)
+        self.assertIsNone(view.dp)
+        self.assertIsNotNone(view.write)
+        with patch.object(mb, "get_attn_backend", return_value=dsa_backend(DsaPool())):
+            eager = mb.MegakernelBinding(model=torch.nn.Module()).prefill_view()
+        self.assertIsNone(eager.dp)
+        self.assertIsNone(eager.write)
 
 
 if __name__ == "__main__":

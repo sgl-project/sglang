@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.binding import megakernel_entry
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
@@ -321,6 +322,9 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             batch_sizes=self.specialized_batches,
         )
         self.attention_variant_sizes = self.specialized_batches
+        self.megakernel_capture_begin = megakernel_entry(
+            model_runner.model, "capture_begin"
+        )
 
         self.in_graph_metadata_prep_done: Optional[torch.cuda.Event] = None
         self._runtime_optimization = (
@@ -631,6 +635,13 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 global_num_tokens_cpu,
             )
             set_is_extend_in_batch(False)
+            if self.megakernel_capture_begin is not None:
+                self.megakernel_capture_begin(
+                    runner="draft_extend",
+                    bs=bs,
+                    stream=torch.cuda.current_stream(),
+                    forward_batch=forward_batch,
+                )
             return self.draft_runtime.run_draft_extend(
                 runner=self,
                 forward_batch=forward_batch,

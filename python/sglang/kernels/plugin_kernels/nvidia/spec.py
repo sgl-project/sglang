@@ -418,6 +418,12 @@ class BuiltMegakernel(Protocol):
     finalize(logits, positions, draft_tokens, column, mrope_positions) replaces the
     greedy chain's top-1 postprocess and M-RoPE + 1, returning (topk_p, topk_index);
     the round's draft forwards see it as ForwardBatch.draft_step_fold.
+    An optional capture_begin(*, runner, bs, stream, forward_batch) runs right before
+    the forward of each run a graph runner makes for a batch size, its warm-up runs
+    and the captured one, so work it launches on stream is captured at the head of
+    that graph. runner is "decode" or "target_verify" (the target's decode runner),
+    "draft_loop" or "draft_extend" (the EAGLE draft runners); it must launch the same
+    work on every rank.
     The entries a built object offers must agree on every rank.
 
     A built object may also offer graph_variants: None, or a mapping from a
@@ -470,6 +476,7 @@ ENTRIES = (
     "draft_extend",
     "begin_draft_round",
     "draft_step_fold",
+    "capture_begin",
 )
 # The graph runners a built object's graph_variants may key: the target's verify
 # graphs, the EAGLE draft graphs and the EAGLE draft-extend graphs

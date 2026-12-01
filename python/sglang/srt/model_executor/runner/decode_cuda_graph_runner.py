@@ -42,6 +42,7 @@ from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_can_run_graph,
+    megakernel_entry,
     megakernel_tensor_graph_variants,
     megakernel_verify_variants,
 )
@@ -318,6 +319,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     # Set in __init__: the multiple a graph rounds its token rows up to (padded target
     # verify graphs); 1 keeps a graph's token rows at bs * captured_req_width.
     graph_token_row_alignment = 1
+    # Set in __init__: the megakernel's capture_begin entry, None on SGLang's own path.
+    megakernel_capture_begin: Optional[Callable] = None
 
     def __init__(
         self,
@@ -430,6 +433,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
         self.attention_graph_variants = megakernel_tensor_graph_variants(
             self.model_runner.model, self.attention_graph_variants
+        )
+        self.megakernel_capture_begin = megakernel_entry(
+            self.model_runner.model, "capture_begin"
         )
 
         if (
@@ -1615,6 +1621,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                 self.model_runner.model, forward_batch.input_ids, state
                             )
 
+                    if self.megakernel_capture_begin is not None:
+                        self.megakernel_capture_begin(
+                            runner=(
+                                "target_verify"
+                                if forward_batch.forward_mode.is_target_verify()
+                                else "decode"
+                            ),
+                            bs=bs,
+                            stream=torch.cuda.current_stream(),
+                            forward_batch=forward_batch,
+                        )
                     out = forward(
                         forward_batch.input_ids,
                         forward_batch.positions,

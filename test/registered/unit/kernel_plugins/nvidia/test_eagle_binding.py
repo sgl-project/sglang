@@ -556,6 +556,15 @@ class TestEagleEntries(CustomTestCase):
         # not a draft-loop entry: the stock dispatch stays
         self.assertIsNone(_init(draft={"draft_step_fold": fold}))
 
+    def test_capture_begin_is_offered_only_by_a_build_that_has_one(self):
+        """The graph runners call it at each capture; a build without it is skipped."""
+        begin = object()
+        self.assertIs(
+            runtime.megakernel_entry(_model(capture_begin=begin), "capture_begin"),
+            begin,
+        )
+        self.assertIsNone(runtime.megakernel_entry(_model(), "capture_begin"))
+
     def test_always_present_dispatch_preserves_the_stock_path(self):
         stock_result = object()
         with patch.object(eagle_megakernel, "init_eagle_megakernel", return_value=None):

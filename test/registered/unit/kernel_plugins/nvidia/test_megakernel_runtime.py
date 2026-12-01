@@ -35,7 +35,7 @@ register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
 
 
 class OtherBinding:
-    def __init__(self, *, model):
+    def __init__(self, *, model, role="target"):
         self.model = model
 
 
