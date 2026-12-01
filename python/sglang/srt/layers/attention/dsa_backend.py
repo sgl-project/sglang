@@ -5511,6 +5511,22 @@ class DeepseekSparseAttnMultiStepBackend:
                         metadata, precomputed, ForwardMode.DECODE
                     )
                     backend.forward_metadata = metadata
+                if (
+                    envs.SGLANG_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get()
+                    and getattr(forward_batch.spec_info, "dsa_topk_indices", None)
+                    is None
+                    and is_cuda()
+                ):
+                    first_backend = self.attn_backends[0]
+                    seqlens_2d = first_backend._dcp_local_ctx_lens(
+                        _to_2d_context_lens(metadata0.cache_seqlens_int32, bs)
+                    )
+                    first_backend._refresh_paged_mqa_schedule_metadata(
+                        metadata0, seqlens_2d
+                    )
+                    first_backend._refresh_topk_v2_plan(metadata0)
+                    if metadata0.paged_mqa_ctx_lens_2d is not None:
+                        metadata0.paged_mqa_ctx_lens_2d.copy_(seqlens_2d)
 
                 # Copy remaining backends one by one (if > 3 backends)
                 for i in range(3, self.speculative_num_steps - 1):

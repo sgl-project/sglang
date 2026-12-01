@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt.environ import envs
+
 from sglang.srt.disaggregation.utils import get_dsa_seed_metadata_dim
 from sglang.srt.layers.attention.dsa.utils import (
     should_remap_pd_dsa_seed_to_local_slots,
@@ -143,7 +145,9 @@ def build_eagle_disagg_draft_input(
         bonus_tokens=last_tokens_tensor,
         dsa_topk_indices=dsa_topk_indices,
         cuda_graph_compatible=not (
-            requires_dsa_seed_for_cuda_graph and dsa_topk_indices is None
+            requires_dsa_seed_for_cuda_graph
+            and dsa_topk_indices is None
+            and not envs.SGLANG_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get()
         ),
     )
     spec_info.capture_hidden_mode = CaptureHiddenMode.LAST
