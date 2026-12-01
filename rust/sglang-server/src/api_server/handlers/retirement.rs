@@ -131,13 +131,13 @@ impl CoreHandle {
                 }
                 existing.outcome.subscribe()
             } else {
+                if ops.entries.len() >= CAPACITY {
+                    return Err(CoreError::Overloaded(
+                        "cancellation receipt capacity reached; retry later".into(),
+                    ));
+                }
                 match self.inner.generations.capture_one(public_rid) {
                     Ok(captured) => {
-                        if ops.entries.len() >= CAPACITY {
-                            return Err(CoreError::Overloaded(
-                                "cancellation receipt capacity reached; retry later".into(),
-                            ));
-                        }
                         let (tx, rx) = watch::channel(None);
                         let outcome = Arc::new(tx);
                         let created = Instant::now();
@@ -180,11 +180,6 @@ impl CoreHandle {
                         rx
                     }
                     Err(capture_err) => {
-                        if ops.entries.len() >= CAPACITY {
-                            return Err(CoreError::Overloaded(
-                                "cancellation receipt capacity reached; retry later".into(),
-                            ));
-                        }
                         let err = match capture_err {
                             CaptureError::NotFound => CoreError::FailedPrecondition(
                                 "cancellation target is unknown or already finished".into(),
@@ -416,6 +411,9 @@ impl CoreHandle {
     ) -> RetirementResult {
         if let Some(done) = rx.borrow().clone() {
             return done;
+        }
+        if wait_ms == 0 {
+            return Ok(false);
         }
         let deadline = Instant::now() + Duration::from_millis(u64::from(wait_ms));
         loop {
