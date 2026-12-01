@@ -9,7 +9,11 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcesso
 from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
 from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
 from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
-from sglang.srt.multimodal.media_io import ImageData, download_remote_media
+from sglang.srt.multimodal.media_io import (
+    ImageData,
+    download_remote_media,
+    resolve_media_url,
+)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
@@ -37,6 +41,8 @@ def _resolve_image(image):
         image = image.url
     if isinstance(image, str) and image.startswith(("http://", "https://")):
         return download_remote_media(image, timeout=30)
+    if isinstance(image, str) and (resolved := resolve_media_url(image)) is not None:
+        return resolved
     return image
 
 
