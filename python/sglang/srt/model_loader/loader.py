@@ -1797,7 +1797,11 @@ class ShardedStateLoader(BaseModelLoader):
         state_dict_part: Dict[str, torch.Tensor] = {}
         for key, tensor in state_dict.items():
             param_size = tensor.nelement() * tensor.element_size()
-            if state_dict_part and max_size is not None and total_size + param_size > max_size:
+            if (
+                state_dict_part
+                and max_size is not None
+                and total_size + param_size > max_size
+            ):
                 filename = pattern.format(rank=rank, part=part_idx)
                 save_file(
                     state_dict_part,

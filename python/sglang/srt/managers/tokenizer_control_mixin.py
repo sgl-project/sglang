@@ -181,7 +181,9 @@ def _merge_lora_update_results(results: List[LoRAUpdateOutput]) -> LoRAUpdateOut
     )
 
 
-def _save_sharded_model_unsupported_reason(*, quantization: Optional[str]) -> Optional[str]:
+def _save_sharded_model_unsupported_reason(
+    *, quantization: Optional[str]
+) -> Optional[str]:
     # A save is valid only if a fresh engine launched with the same flags and
     # --load-format sharded_state rebuilds the same per-rank weights.
     parallel = get_parallel()
