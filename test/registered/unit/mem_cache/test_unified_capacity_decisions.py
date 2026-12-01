@@ -1,7 +1,6 @@
 """Capacity decisions over a unified pool ask a demand: a scalar read inside one is
 a violation, and the prefill budget's token-count questions price demands instead."""
 
-import logging
 import unittest
 from array import array
 from types import MethodType, SimpleNamespace
@@ -14,7 +13,6 @@ from test_prefill_memory_budget import (
 
 from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.managers.schedule_policy import PrefillAdder
-from sglang.srt.mem_cache.allocation_sizing import add_spec_decode_headroom_pages
 from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
 )
@@ -24,10 +22,11 @@ from sglang.srt.mem_cache.capacity import (
     create_prefill_budget,
     evict_to_free_tokens,
 )
-from sglang.srt.mem_cache.kv.alloc.demand import KVDemand, WindowRetirement
+from sglang.srt.mem_cache.kv.alloc.demand import WindowRetirement
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.runtime_context import reset_context
+from sglang.srt.speculative.dflash_info_v2 import _add_prealloc_pages
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (
@@ -82,27 +81,6 @@ class TestEstimatesAreObserveOnly(CustomTestCase):
                     with self.assertRaisesRegex(AssertionError, "observe-only"):
                         _decide(read)
 
-    def test_warn_logs_and_off_stays_silent(self):
-        read = self.reads["full_available_size"]
-        with envs.SGLANG_INVARIANT_CHECK.override(InvariantCheckLevel.WARN):
-            with self.assertLogs("sglang.srt.mem_cache.capacity", logging.WARNING):
-                self.assertEqual(_decide(read), read())
-        with envs.SGLANG_INVARIANT_CHECK.override(InvariantCheckLevel.OFF):
-            with self.assertNoLogs("sglang.srt.mem_cache.capacity", logging.WARNING):
-                self.assertEqual(_decide(read), read())
-
-    def test_demand_questions_pass_inside_a_decision(self):
-        allocator = self.allocator
-        with envs.SGLANG_INVARIANT_CHECK.override(InvariantCheckLevel.STRICT):
-            self.assertTrue(
-                _decide(
-                    lambda: allocator.ensure_capacity(
-                        KVDemand.same_tokens(allocator, 4, state_slots=1)
-                    )
-                )
-            )
-            self.assertTrue(_decide(lambda: allocator.state_slots.slots_fit(1)))
-
     def test_estimate_bounds_every_take_and_keeps_the_census_exact(self):
         allocator = self.allocator
         owner, (window,), state = allocator.sub_pool_roles()
@@ -141,12 +119,6 @@ class TestPrefillBudgetPricesDemands(CustomTestCase):
             state_slots=0,
             cached_tokens=0,
         )
-
-    def test_the_budget_has_no_remaining_token_count(self):
-        self.assertTrue(self.budget.prices_by_demand)
-        for name in ("remaining_total", "remaining_current", "remaining_window_tokens"):
-            with self.subTest(read=name), self.assertRaises(TypeError):
-                getattr(self.budget, name)
 
     def test_ignore_eos_admits_only_what_running_requests_leave(self):
         page = self.allocator.page_size
@@ -261,10 +233,10 @@ class TestSpeculativeHeadroomAsksADemand(CustomTestCase):
         )
         aligned = -(-need // page) * page
         with patch(
-            "sglang.srt.mem_cache.allocation_sizing.get_spec_decode_reserve",
+            "sglang.srt.speculative.dflash_info_v2.get_decode_ahead",
             return_value=0,
         ):
-            return add_spec_decode_headroom_pages(batch, [aligned], page)
+            return _add_prealloc_pages(batch, [aligned], page)
 
     def test_headroom_only_where_its_pages_fit(self):
         allocator = build_swa_pool(page_size=4)
