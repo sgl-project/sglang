@@ -18,20 +18,22 @@ import sys
 import types
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
 
-from sglang.srt.layers.linear import ReplicatedLinear
-from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.lora import lora_manager as lora_manager_module
+from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig
 from sglang.srt.lora.lora_manager import LoRAManager
+from sglang.srt.lora.utils import (
+    get_normalized_target_modules,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=18, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 # A VL model whose vision tower nests under `layers.<i>.` just like the decoder,
 # so get_layer_id() resolves both to layer 0 and only should_apply_lora can tell
@@ -39,9 +41,6 @@ register_cpu_ci(est_time=18, suite="base-a-test-cpu")
 LANGUAGE_QKV = "language_model.model.layers.0.mixer.qkv_proj"
 VISION_QKV = "vision_model.encoder.layers.0.attn.attn.qkv_proj"
 LANGUAGE_EMBED_TOKENS = "language_model.model.embed_tokens"
-# Intern-S2-Mobius routed banks: a FusedMoE outside the decoder hierarchy, so
-# get_layer_id() returns None and should_apply_lora rejects the prefix.
-META_MLP_BANK = "model.meta_mlp.0.experts"
 
 
 class _TiedEmbedding(torch.nn.Module):
@@ -118,153 +117,66 @@ class TestShouldApplyLoRAGate(CustomTestCase):
         return manager
 
     def test_vision_tower_module_sharing_a_target_name_is_skipped(self):
+        """The vision tower's qkv_proj is skipped while the decoder's is wrapped,
+        and the gate stays below the embed_tokens / lm_head handling, which sits
+        outside the gated prefix and must still be wrapped."""
+        embed_tokens = VocabParallelEmbedding.__new__(VocabParallelEmbedding)
         manager = self._manager(
             modules=[
                 (LANGUAGE_QKV, torch.nn.Module()),
                 (VISION_QKV, torch.nn.Module()),
+                (LANGUAGE_EMBED_TOKENS, embed_tokens),
             ],
-            target_modules={"qkv_proj"},
+            target_modules={"qkv_proj", "embed_tokens"},
         )
 
         with patch.object(manager, "set_lora_module", side_effect=lambda name, _: name):
             manager.init_lora_modules()
 
         self.assertEqual(list(manager.lora_modules[0]), [LANGUAGE_QKV])
-
-    def test_model_scope_keeps_decoder_projections(self):
-        """Decoder FFN, expert, and hybrid projections stay inside LoRA scope."""
-        from sglang.srt.models.gemma4_mm import Gemma4ForConditionalGeneration
-        from sglang.srt.models.mllama4 import Llama4ForConditionalGeneration
-        from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
-
-        for model_class, prefix, projections, encoders in (
-            (
-                Llama4ForConditionalGeneration,
-                "language_model.model.layers.0.",
-                (
-                    "feed_forward.down_proj",
-                    "feed_forward.experts",
-                    "feed_forward.shared_expert.gate_up_proj",
-                ),
-                ("vision_model", "multi_modal_projector"),
-            ),
-            (
-                Gemma4ForConditionalGeneration,
-                "language_model.layers.0.",
-                ("moe.experts",),
-                ("vision_tower", "audio_tower"),
-            ),
-            (
-                Qwen4ExpForConditionalGeneration,
-                "model.layers.0.",
-                (
-                    "qkv_proj",
-                    "o_proj",
-                    "linear_attn.in_proj_qkvz",
-                    "mlp.experts",
-                    "mlp.shared_expert.down_proj",
-                ),
-                ("visual",),
-            ),
-        ):
-            with self.subTest(model=model_class.__name__):
-                model = object.__new__(model_class)
-                torch.nn.Module.__init__(model)
-                for projection in projections:
-                    name = prefix + projection
-                    self.assertTrue(model.should_apply_lora(name), name)
-                for encoder in encoders:
-                    name = encoder + ".layers.0.qkv_proj"
-                    self.assertFalse(model.should_apply_lora(name), name)
-
-    def test_embed_tokens_outside_the_gated_prefix_is_still_wrapped(self):
-        """The gate stays below the embed_tokens / lm_head handling."""
-        embed_tokens = VocabParallelEmbedding.__new__(VocabParallelEmbedding)
-        manager = self._manager(
-            modules=[(LANGUAGE_EMBED_TOKENS, embed_tokens)],
-            target_modules={"embed_tokens"},
-        )
-
-        with patch.object(manager, "set_lora_module", side_effect=lambda name, _: name):
-            manager.init_lora_modules()
-
         self.assertEqual(manager.embed_tokens_module, LANGUAGE_EMBED_TOKENS)
 
-    def test_routed_bank_outside_the_gated_prefix_still_raises(self):
-        """Routed-bank targets raise instead of being skipped by the gate."""
-        bank = FusedMoE.__new__(FusedMoE)
-        manager = self._manager(
-            modules=[(META_MLP_BANK, bank)],
-            target_modules={"gate_up_proj", "down_proj"},
+
+class TestAttentionGateTargets(CustomTestCase):
+    def test_attention_gate_is_explicit_and_never_stacked_with_mlp(self):
+        """The attention gate used to become gate_up_proj, colliding with MLP LoRA."""
+        self.assertEqual(get_normalized_target_modules(["gate_proj"]), {"gate_up_proj"})
+        self.assertEqual(
+            get_normalized_target_modules(
+                ["model.layers.0.self_attn.gate_proj", "mlp.gate_proj"]
+            ),
+            {"self_attn.gate_proj", "gate_up_proj"},
         )
-
-        with patch.object(manager, "set_lora_module", side_effect=lambda name, _: name):
-            with self.assertRaisesRegex(ValueError, "meta_mlp routed banks"):
-                manager.init_lora_modules()
-
-
-class TestTargetValidation(CustomTestCase):
-    """init_state rejects unsupported targets before any module is wrapped."""
-
-    @staticmethod
-    def _manager(adapter_targets=None):
-        manager = LoRAManager.__new__(LoRAManager)
-        modules = [("model.layers.0.experts", FusedMoE.__new__(FusedMoE))]
-        manager.base_model = SimpleNamespace(named_modules=lambda: modules)
-        manager.configs = {}
-        if adapter_targets is not None:
-            manager.configs["adapter"] = LoRAConfig.from_dict(
-                {"target_modules": adapter_targets, "r": 8, "lora_alpha": 8}
-            )
-        manager.lora_refs = {
-            "adapter": SimpleNamespace(lora_name="adapter", lora_path="/unused")
-        }
-        manager.init_lora_adapters = Mock()
-        manager.lora_backend = Mock()
-        manager.init_lora_modules = Mock()
-        manager.init_memory_pool = Mock()
-        manager.lora_added_tokens_size = None
-        return manager
-
-    @staticmethod
-    def _replicated_q():
-        return patch.object(
-            lora_manager_module,
-            "get_parallel",
-            return_value=SimpleNamespace(dcp_replicate_q_proj=True),
+        prefix = "base_model.model.model.layers.0."
+        attn_key = prefix + "self_attn.gate_proj.lora_A.weight"
+        mlp_key = prefix + "mlp.gate_proj.lora_A.weight"
+        up_key = prefix + "mlp.up_proj.lora_A.weight"
+        attn, gate, up = [torch.full((2, 8), x) for x in (1.0, 2.0, 3.0)]
+        adapter = LoRAAdapter(
+            uid="gate",
+            config=LoRAConfig.from_dict(
+                dict(
+                    peft_type="LORA",
+                    r=2,
+                    lora_alpha=2,
+                    target_modules=["self_attn.gate_proj", "gate_proj", "up_proj"],
+                )
+            ),
+            base_hf_config=SimpleNamespace(num_hidden_layers=1),
+            load_config=None,
+            lora_backend=None,
         )
-
-    def test_normalized_q_target_rejects_replication_before_attachment(self):
-        """Explicit and adapter-inferred q_proj targets hit the same check."""
-        explicit = self._manager()
-        inferred = self._manager("all-linear")
-        inferred.base_model.named_modules().append(
-            ("model.layers.0.q_proj", ReplicatedLinear.__new__(ReplicatedLinear))
+        adapter.initialize_weights_from_tensors(
+            {attn_key: attn, mlp_key: gate, up_key: up}
         )
-        for manager, kwargs in (
-            (explicit, dict(target_modules={"q_proj"})),
-            (inferred, dict(lora_paths=[object()])),
-        ):
-            with (
-                self.subTest(**kwargs),
-                self._replicated_q(),
-                self.assertRaisesRegex(ValueError, "Replicated-Q"),
-            ):
-                manager.init_state(max_lora_rank=8, **kwargs)
-            self.assertIn("qkv_proj", manager.target_modules)
-            manager.init_lora_modules.assert_not_called()
-            manager.init_memory_pool.assert_not_called()
-
-    def test_indexer_target_requires_unfused_projection(self):
-        manager = self._manager()
-        manager.base_model.named_modules().append(
-            (
-                "model.layers.0.self_attn.indexer",
-                SimpleNamespace(use_dsa_indexer_fusion=True),
-            )
+        weights = adapter.layers[0].weights
+        self.assertEqual(
+            set(weights), {attn_key, mlp_key.replace("gate_proj", "gate_up_proj")}
         )
-        with self.assertRaisesRegex(ValueError, "DSA indexer Q/K fusion"):
-            manager.init_lora_shapes(max_lora_rank=8, target_modules={"wk"})
+        torch.testing.assert_close(weights[attn_key], attn)
+        torch.testing.assert_close(
+            weights[mlp_key.replace("gate_proj", "gate_up_proj")], torch.cat((gate, up))
+        )
 
 
 if __name__ == "__main__":

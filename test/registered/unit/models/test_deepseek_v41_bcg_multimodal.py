@@ -9,14 +9,14 @@ import torch
 
 import sglang.srt.models.deepseek_v4 as dsv4
 from sglang.srt.layers.engram import engram_gate
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class TestDeepseekV41BCGMultimodal(CustomTestCase):
@@ -85,9 +85,14 @@ class TestDeepseekV41BCGMultimodal(CustomTestCase):
                     residual, kv, weight, weight, 1e-6, 1e-6, input_ids, image_id
                 )
 
-        layer = SimpleNamespace(
+        class Layer(SimpleNamespace):
+            def __call__(self, *, hidden_states, **kwargs):
+                return hidden_states
+
+        layer = Layer(
             engram=Engram(),
             hc_cfg=None,
+            boundary_mhc_fusions=False,
             forward_hc_pre_from_prev=lambda **kw: kw["state"],
         )
         model = SimpleNamespace(

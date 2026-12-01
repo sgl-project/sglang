@@ -34,7 +34,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     default_cuda_graph_config,
     with_phase,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -85,6 +85,19 @@ SPEC = MonoSpec(
     load_tensor=_load_tensor,
 )
 OLD_SPEC = replace(SPEC, api_version=registry.MONOKERNEL_API_VERSION - 1)
+
+
+def _refuse_unchecked(model, hf, copies):
+    raise AssertionError("the model checks ran on another model")
+
+
+# a spec whose model checks fail on any model they should never see
+UNCHECKED = replace(
+    SPEC,
+    model_disable_reasons=lambda model, hf, copies: (
+        _refuse_unchecked(model, hf, copies) if hf.model_type != "fake" else []
+    ),
+)
 # a DSpark draft at 2 draft tokens with anchor sampling: 1-token blocks
 ONE_TOKEN_DRAFT = replace(SPEC, tokens_per_request=lambda model: 1)
 
@@ -104,7 +117,9 @@ def reasons_for(cfg, arch=ARCH, isa="gfx950", model_type="fake"):
         hf_config=SimpleNamespace(architectures=[arch], model_type=model_type),
         dtype="bfloat16",
     )
-    return monokernel_disable_reasons(cfg=cfg, model_config=model_config, isa=isa)
+    return monokernel_disable_reasons(
+        cfg=cfg, backend=BACKEND, model_config=model_config, isa=isa
+    )
 
 
 def batch(mode, bs, rows):
@@ -115,7 +130,7 @@ def batch(mode, bs, rows):
     )
 
 
-def install(*, archs, lookups=None, is_load_observed=False):
+def install(*, archs, lookups=None, is_load_observed=False, model_type="fake"):
     """install_monokernel_forward on an Lm, as rank 0 of two whose gathered lookups
     are lookups, or as the only rank."""
     lm = Lm()
@@ -133,15 +148,18 @@ def install(*, archs, lookups=None, is_load_observed=False):
     ):
         binding.install_monokernel_forward(
             model=lm,
-            hf_config=SimpleNamespace(architectures=archs),
+            hf_config=SimpleNamespace(architectures=archs, model_type=model_type),
             capture_tail_hooks=[],
         )
     return lm
 
 
-def runner(*, capture_bs):
+def runner(*, capture_bs, is_draft_worker=False):
     """A decode CUDA graph runner, as the capture tail hook sees it."""
-    return SimpleNamespace(capture_bs=capture_bs)
+    return SimpleNamespace(
+        capture_bs=capture_bs,
+        model_runner=SimpleNamespace(is_draft_worker=is_draft_worker),
+    )
 
 
 class Lm(torch.nn.Module):
@@ -163,6 +181,9 @@ class TestMonokernelFramework(CustomTestCase):
         registry_patch.start()
         self.addCleanup(registry_patch.stop)
         registry.register(backend=BACKEND, architecture=ARCH, path=f"{__name__}:SPEC")
+        registry.register(
+            backend=BACKEND, architecture="Unchecked", path=f"{__name__}:UNCHECKED"
+        )
 
     def test_find_spec_refuses_with_a_reason(self):
         register = partial(registry.register, backend=BACKEND)
@@ -357,6 +378,12 @@ class TestMonokernelFramework(CustomTestCase):
         lm = install(archs=["Draft"], is_load_observed=True)
         self.assertEqual(lm(torch.zeros(1), None, batch("target_verify", 2, 2)), "mono")
 
+    def test_another_models_draft_keeps_its_forward(self):
+        # another target's draft shares the architecture but not the spec's
+        # hf_config: it keeps its forward instead of reaching the model checks
+        lm = install(archs=["Unchecked"], is_load_observed=True, model_type="other")
+        self.assertNotIn("forward", vars(lm))
+
     def test_every_rank_takes_the_same_lookup_branch(self):
         # every rank refuses together: one returning alone would hang its peers
         ours = (True, True, "", (SPEC.name, SPEC.api_version))
@@ -435,6 +462,23 @@ class TestMonokernelFramework(CustomTestCase):
         eager = binding._eager_keys(served=served, captured=check.captured.values())
         self.assertEqual([k.batch_size for k in eager], [8])
 
+    def test_a_draft_runners_captures_are_not_checked(self):
+        # the draft decode and draft extend runners run the model runner's capture tail
+        # hooks too; their steps (1 token, or an extend) are not the served verify keys
+        served = frozenset(
+            ShapeKey(forward_mode="target_verify", batch_size=bs, tokens_per_request=4)
+            for bs in (1, 2)
+        )
+        check = binding._CaptureCheck(spec=SPEC, isa="gfx950", served=served)
+        with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
+            for draft_step in (batch("decode", 1, 1), batch("draft_extend_v2", 1, 4)):
+                check(runner(capture_bs=[1], is_draft_worker=True), None, draft_step, 1)
+            self.assertFalse(check.is_done)
+            self.assertEqual(check.captured, {})
+            # the target's own runner is still checked
+            with self.assertRaisesRegex(ValueError, "none of the 1 captured decode"):
+                check(runner(capture_bs=[1]), None, batch("decode", 1, 1), 1)
+
     def test_the_runtime_reads_the_published_config(self):
         graphs = with_phase(default_cuda_graph_config(), Phase.DECODE, bs=[1, 2, 8])
         publish(
@@ -462,6 +506,30 @@ class TestMonokernelFramework(CustomTestCase):
                 ("target_verify", 8, 48),
             ],
         )
+
+    def test_the_nvidia_megakernel_flag_selects_the_msa_backend(self):
+        for field, backend in (
+            ("enable_amd_monokernel", BACKEND),
+            ("enable_nvidia_megakernel", binding.MSA_BACKEND),
+        ):
+            with self.subTest(field=field):
+                publish(ServerArgs(model_path="dummy", **{field: True}), role="test")
+                self.assertEqual(binding._backend(), backend)
+                reset_context()
+        with patch.dict(
+            registry._REGISTRY, {binding.MSA_BACKEND: {(ARCH, None): "x:y"}}
+        ):
+            self.assertTrue(binding.msa_serves([ARCH]))
+            self.assertFalse(binding.msa_serves(["OtherForCausalLM"]))
+
+    def test_the_legacy_spec_module_registers_into_the_same_registry(self):
+        """The MSA plugin pinned in docker/Dockerfile.cu134 imports
+        sglang.srt.monokernels.spec; its specs must reach the registry the binding reads."""
+        from sglang.srt.monokernels import spec as legacy
+
+        self.assertIs(legacy.register, registry.register)
+        self.assertIs(legacy.MonoSpec, MonoSpec)
+        self.assertEqual(legacy.MONOKERNEL_API_VERSION, registry.MONOKERNEL_API_VERSION)
 
     def test_deadlines_stay_below_the_watchdog(self):
         self.assertEqual(deadline_s(None), MAX_DEADLINE_S)

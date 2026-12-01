@@ -7,17 +7,43 @@ import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base.conn import StateType
-from sglang.srt.disaggregation.common.dcp_pack import (
-    dcp_pack_buffer_bytes,
-    init_dcp_pack_buffers,
-)
+from sglang.srt.disaggregation.common.utils import build_dcp_token_transfer_plan
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager, NixlKVSender
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+
+
+def _plan(*, src, dst, page_size, dcp_size, dcp_rank, **kwargs):
+    return build_dcp_token_transfer_plan(
+        np.asarray(src, dtype=np.int32),
+        np.asarray(dst, dtype=np.int32),
+        physical_page_size=page_size,
+        dcp_size=dcp_size,
+        dcp_rank=dcp_rank,
+        **kwargs,
+    )
+
+
+class TestDcpCollapsedDraftPlan(CustomTestCase):
+    def test_collapsed_draft_takes_the_target_rows(self):
+        plan = _plan(
+            src=[5, 2, 11, 4],
+            dst=[7],
+            page_size=2,
+            dcp_size=4,
+            dcp_rank=2,
+            num_kv_tokens=8,
+            draft_rows_collapsed=True,
+        )
+        self.assertEqual(plan.target_src_token_indices.tolist(), [4, 8])
+        self.assertEqual(plan.target_dst_token_indices.tolist(), [14, 15])
+        self.assertEqual(plan.draft_src_token_indices.tolist(), [4, 8])
+        self.assertEqual(plan.draft_dst_token_indices.tolist(), [14, 15])
 
 
 class TestDcpCachedPrefixSend(CustomTestCase):
@@ -31,6 +57,8 @@ class TestDcpCachedPrefixSend(CustomTestCase):
             page_size=page_size,
             gpu_id=0,
             state_types=[StateType.MAMBA],
+            dsa_index_k_token_bytes=None,
+            state_sub_pools=[None],
         )
         mgr._dcp_pack_buffers = None
         mgr._dcp_pack_max_tokens = None
@@ -90,15 +118,16 @@ class TestDcpCachedPrefixSend(CustomTestCase):
                     token_to_kv_pool_allocator=SimpleNamespace(
                         page_size=page_size,
                         translate_kv_indices_for_transfer=lambda x: x,
+                        state_ids=lambda sub_pool: IdSpace(key=(sub_pool, None)),
+                        storage=None,
                     ),
                     req_to_token_pool=SimpleNamespace(
                         req_to_token=torch.arange(total).reshape(1, -1),
                         req_index_to_mamba_index_mapping=torch.tensor([17]),
-                        translate_mamba_indices=lambda x: x,
+                        state_sub_pool="mamba",
                     ),
                     disagg_metadata_buffers=Mock(),
                     disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=mgr),
-                    disagg_prefill_pending_chunk_rids=set(),
                 )
                 SchedulerDisaggregationPrefillMixin._send_kv_chunk(
                     scheduler, req, last_chunk=True
@@ -130,63 +159,57 @@ class TestDcpCachedPrefixSend(CustomTestCase):
                 self.assertEqual(int(calls[-1].kwargs["state_indices"][0][0]), 17)
 
 
-class TestDcpPackBufferBytes(CustomTestCase):
-    def test_sizes_fixed_regions_for_each_dcp_rank(self):
-        self.assertEqual(
-            dcp_pack_buffer_bytes(
-                [64 * 16, 64 * 16],
-                page_size=64,
-                max_tokens=10,
-                dcp_size=4,
-            ),
-            4 * 3 * (16 + 16),
+class TestHostTensorIndicesEvent(CustomTestCase):
+    def test_sharded_sender_gets_completed_indices_before_filtering(self):
+        # CP-TP sharing does not set enable_all_cp_ranks_for_transfer. Shard
+        # filtering still runs in send(), before a worker could wait for D2H.
+        page_size, total = 64, 5
+        manager = SimpleNamespace(
+            enable_all_cp_ranks_for_transfer=False,
+            kv_shard_size=4,
+            kv_args=SimpleNamespace(state_types=[], state_sub_pools=[]),
         )
-
-    def test_rejects_invalid_item_lens(self):
-        with self.assertRaisesRegex(ValueError, "at least one page"):
-            dcp_pack_buffer_bytes([0], page_size=64, max_tokens=8)
-        with self.assertRaisesRegex(ValueError, "page-aligned"):
-            dcp_pack_buffer_bytes([100], page_size=64, max_tokens=8)
-
-
-class TestInitDcpPackBuffers(CustomTestCase):
-    """The pack kernel is Triton-only: a non-CUDA device must get no buffers
-    (per-token fallback) rather than crash, and an indexed "cuda:N" device must
-    still get them, not silently fall back."""
-
-    _KV_ARGS = SimpleNamespace(
-        kv_item_lens=[64 * 16], page_size=64, num_draft_entries=0, gpu_id=3
-    )
-
-    def test_non_triton_device_gets_no_buffers(self):
-        register_fn = Mock()
-        with patch(
-            "sglang.srt.disaggregation.common.dcp_pack.StagingBuffer"
-        ) as staging_buffer:
-            buffers = init_dcp_pack_buffers(
-                register_fn, self._KV_ARGS, 2, 4, 64, device_type="xpu"
-            )
-
-        self.assertEqual(buffers, [])
-        staging_buffer.assert_not_called()
-        register_fn.assert_not_called()
-
-    def test_cuda_buffers_use_the_bare_device_type_and_gpu_id(self):
-        with (
-            patch(
-                "sglang.srt.disaggregation.common.dcp_pack.StagingBuffer"
-            ) as staging_buffer,
-            patch(
-                "sglang.srt.disaggregation.common.staging_handler._get_custom_mem_pool",
-                return_value=(None, None),
+        sender = SimpleNamespace(
+            supports_host_tensor_indices=True,
+            kv_mgr=manager,
+            get_max_transfer_tokens=lambda: None,
+            should_send_kv_chunk=lambda num_pages, is_last: True,
+            send=Mock(),
+        )
+        req = SimpleNamespace(
+            rid="sharded-host-indices",
+            kv=SimpleNamespace(req_pool_idx=0),
+            origin_input_ids=[0] * total,
+            extend_end=total,
+            start_send_idx=0,
+            disagg_kv_sender=sender,
+        )
+        scheduler = SimpleNamespace(
+            enable_staging=False,
+            token_to_kv_pool_allocator=SimpleNamespace(
+                page_size=page_size,
+                translate_kv_indices_for_transfer=lambda x: x,
+                storage=None,
             ),
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.arange(5 * page_size, 5 * page_size + total).reshape(
+                    1, -1
+                )
+            ),
+            disagg_metadata_buffers=Mock(),
+            disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=manager),
+            disagg_prefill_pending_chunk_rids=set(),
+        )
+        with patch(
+            "sglang.srt.disaggregation.prefill.async_d2h",
+            side_effect=AssertionError("shard filtering cannot read an async copy"),
         ):
-            buffers = init_dcp_pack_buffers(
-                Mock(), self._KV_ARGS, 2, 4, 64, device_type="cuda:0"
+            SchedulerDisaggregationPrefillMixin._send_kv_chunk(
+                scheduler, req, last_chunk=True
             )
-
-        self.assertEqual(len(buffers), 2)
-        self.assertEqual(staging_buffer.call_args.args[1], "cuda:3")
+        self.assertIsInstance(sender.send.call_args.args[0], np.ndarray)
+        np.testing.assert_array_equal(sender.send.call_args.args[0], [5])
+        self.assertNotIn("indices_event", sender.send.call_args.kwargs)
 
 
 class TestTryDcpPack(CustomTestCase):
