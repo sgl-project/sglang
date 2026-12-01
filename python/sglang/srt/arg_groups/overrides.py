@@ -880,7 +880,7 @@ _KIMI_K31_DSA_BACKENDS = ("flashmla_kv", "trtllm", "prims_ts")
 # ROCm: the Triton kernels dequantize the same fp8_ds_mla rows and run BF16 dots.
 _KIMI_K31_DSA_BACKEND_HIP = "triton"
 if is_sail():
-    _KIMI_K31_DSA_BACKENDS += ("flashmla_sparse",)
+    _KIMI_K31_DSA_BACKENDS += ("flashmla_sparse", "flashmla_sparse_q8")
 
 
 def _kimi_k31_kv_cache_dtype(view: Any) -> dict:
@@ -922,7 +922,8 @@ def _kimi_k31_dsa_backends(view: Any) -> dict:
     # phase follows the set one.
     chosen = {getattr(view, f) for f in fields} - {None}
     if len(chosen) > 1 and (
-        not is_sail() or not chosen <= {"flashmla_sparse", "flashmla_kv"}
+        not is_sail()
+        or not chosen <= {"flashmla_sparse", "flashmla_sparse_q8", "flashmla_kv"}
     ):
         raise ValueError(
             "Kimi-K3.1 needs the same --dsa-prefill-backend and "

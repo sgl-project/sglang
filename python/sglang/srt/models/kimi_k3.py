@@ -1377,6 +1377,16 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         #   current: front ---------- dispatch ---------- routed GEMMs -- tail
         #   alt:     all-gather ----- shared MLP -------- reduce-scatter
         fine_grained_overlap = self._can_overlap_shared_experts_npu(hidden_states)
+        # On SAIL eager execution (e.g. 4096-token prefill), CPU dispatch runs
+        # far ahead of the PPU across all 92 MoE layers; marking the 56 MiB
+        # shared_input/shared_output buffers with record_stream pins ~10+ GiB in
+        # CUDACachingAllocator deferred-free limbo and triggers OOM stalls.
+        # Stream ordering already guarantees safety here: shared_input stays
+        # alive past current_stream.wait_event(shared_event), and every reuse of
+        # self.alt_stream begins with self.alt_stream.wait_stream(current_stream).
+        defer_sbo_record_stream = not (
+            is_sail() and not torch.cuda.is_current_stream_capturing()
+        )
         shared_input = None
         shared_output = None
         shared_event = None
@@ -1402,7 +1412,8 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
                 shared_input = hidden_states
                 if self._shared_experts_tp_comm:
                     shared_input = self._gather_shared_expert_inputs(hidden_states)
-                shared_input.record_stream(self.alt_stream)
+                if defer_sbo_record_stream:
+                    shared_input.record_stream(self.alt_stream)
                 self.alt_stream.wait_stream(current_stream)
                 with torch.cuda.stream(self.alt_stream):
                     shared_output = self.shared_experts(shared_input)
@@ -1464,7 +1475,8 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             # still needs to reduce-scatter its TP-partial MLP output here.
             current_stream = torch.cuda.current_stream()
             current_stream.wait_event(shared_event)
-            shared_output.record_stream(current_stream)
+            if defer_sbo_record_stream or fine_grained_overlap:
+                shared_output.record_stream(current_stream)
             if self._shared_experts_tp_comm and not fine_grained_overlap:
                 shared_output = self._reduce_scatter_shared_experts(
                     shared_output, hidden_states
