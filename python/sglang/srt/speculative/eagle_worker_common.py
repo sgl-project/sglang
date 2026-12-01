@@ -17,15 +17,16 @@ from sglang.kernels.ops.speculative.eagle import (
 from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
-    default_speculative_runtime_hooks,
+    STOCK_SPECULATIVE_RUNTIME_HOOKS,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import mamba_track_grid
-from sglang.srt.sampling.verify_accept import VerifyAccept
+from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
+from sglang.srt.speculative.eagle_post_verify_graphs import EaglePostVerifyGraphs
 from sglang.srt.speculative.eagle_utils import (
     build_tree_kernel_efficient,
     eagle_prepare_for_verify,
@@ -39,17 +40,11 @@ from sglang.srt.speculative.spec_utils import (
     record_stream_for_v2_verify,
 )
 from sglang.srt.utils import is_cpu
-from sglang.srt.utils.async_probe import (
-    maybe_detect_inf,
-    maybe_detect_oob,
-)
+from sglang.srt.utils.async_probe import maybe_detect_oob
 from sglang.srt.utils.device import is_npu
 
 _is_cpu = is_cpu()
 _is_npu = is_npu()
-
-
-STOCK_SPECULATIVE_RUNTIME_HOOKS = default_speculative_runtime_hooks()
 
 
 _SHARDED_VERIFY_TARGET_MODEL_CLASSES = frozenset(
@@ -100,8 +95,11 @@ def bind_eagle_runtime_hooks(
 
 
 def accept_draft_tree(
-    verify: VerifyStep,
+    batch: ScheduleBatch,
+    logits: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
     *,
+    watermark: bool,
     verify_input: Any,
     logits_output: Any,
     speculative_runtime_hooks: Any,
@@ -109,18 +107,15 @@ def accept_draft_tree(
     uno_target_max_top_k: Optional[int] = None,
     simulated_acc_len_rng: Optional[torch.Generator] = None,
     sparse_bonus_argmax: bool = False,
-) -> VerifyAccept:
-    """The tree accept core of EAGLE and NGRAM: eagle_sample, with the runtime
-    hooks' local keys under the NV mega runtime."""
-    batch = verify.batch
-    maybe_detect_inf(logits_output.next_token_logits, "verify: target model logits")
+) -> TreeAccept:
+    """eagle_sample, with the runtime hooks' local keys under the NV mega runtime."""
     local_keys = None
     simulated_acc_len = None
     # Custom logit processor rounds keep the forced length drawn on the host, and
     # need no local keys: verify gathers the logits a stage edits.
     if (
         envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-        and not verify.facts.custom_logit_processor
+        and not sampling_info.facts.custom_logit_processor
     ):
         local_keys = speculative_runtime_hooks.local_keys
         # Without its forced length on the device, eagle_sample would leave the fused
@@ -131,16 +126,18 @@ def accept_draft_tree(
             )
     predict, accept_lens, accept_index = eagle_sample(
         verify_input,
-        verify,
+        batch,
         logits_output,
+        logits,
+        sampling_info,
+        watermark=watermark,
         uno_target_max_top_k=uno_target_max_top_k,
         simulated_acc_len=simulated_acc_len,
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
         local_keys=local_keys,
     )
-    verify.restrict_tree_accept_to_first_row(accept_lens, accept_index)
-    return VerifyAccept(
+    return TreeAccept(
         tokens=predict, accept_lens=accept_lens, accept_index=accept_index
     )
 
@@ -152,12 +149,11 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.sampling.sampling_pipeline import VerifyStep
+    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
         EAGLEDraftCudaGraphRunner,
     )
     from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
-    from sglang.srt.speculative.eagle_post_verify_graphs import EaglePostVerifyGraphs
 
 
 def check_draft_branch_tail_copy(token_to_kv_pool, topk: int, page_size: int) -> None:
@@ -765,26 +761,41 @@ def run_eagle_verify(
     )
     logits_output = forward_batch_output.logits_output
 
-    verify.build_row_inputs(
-        host_tree, logits_output=logits_output, barrier=grammar_barrier
-    )
     kvcache = token_to_kv_pool_allocator.get_kvcache()
     clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
-    # SGLang's post-verify graphs when they are on, for a batch they can replay;
-    # they skip the c128 cleanup below, so not for a KV pool that needs it.
-    post = (
-        None
-        if post_verify_graphs is None or clears_c128
-        else post_verify_graphs.run(
+
+    logits, sampling_info = verify.adjust(
+        logits_output,
+        draft_tokens=verify_input.draft_token.reshape(bs, verify_input.draft_token_num),
+        tree=verify_input,
+        host_tree=host_tree,
+        barrier=grammar_barrier,
+    )
+    # The post-verify graphs skip the c128 cleanup below. They replay only rounds
+    # no stage edits, so commit never cuts their accept.
+    post = None
+    if post_verify_graphs is not None and not clears_c128:
+        post = post_verify_graphs.run(
             batch=batch,
             verify_input=verify_input,
             logits_output=logits_output,
             can_run_cuda_graph=can_run_cuda_graph,
             max_top_k=uno_target_max_top_k,
         )
-    )
     if post is not None:
-        predict, accept_lens, accept_index, new_seq_lens, bonus_tokens = post[:5]
+        predict, accept_lens, accept_index, new_seq_lens, bonus_tokens, extend = post
+        assert not verify.facts.edits_logits
+        accept = verify.commit(
+            TreeAccept(
+                tokens=predict, accept_lens=accept_lens, accept_index=accept_index
+            ),
+            logits_output=logits_output,
+        )
+        predict, accept_lens, accept_index = (
+            accept.tokens,
+            accept.accept_lens,
+            accept.accept_index,
+        )
         if (c := target_worker.model_runner.canary_manager) is not None:
             c.on_verify_accept(
                 logits_output=logits_output,
@@ -793,12 +804,6 @@ def run_eagle_verify(
                 accept_lens=accept_lens,
                 num_draft_tokens=num_draft_tokens,
             )
-        verify.commit(
-            VerifyAccept(
-                tokens=predict, accept_lens=accept_lens, accept_index=accept_index
-            ),
-            logits_output=logits_output,
-        )
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=predict,
@@ -812,11 +817,14 @@ def run_eagle_verify(
             indexer_topk_output=forward_batch_output.indexer_topk_output,
             kv_weight_version_record=forward_batch_output.kv_weight_version_record,
             extra_keep_alive_refs=[verify_forward_batch],
-            prepared_draft_extend_inputs=post[5],
+            prepared_draft_extend_inputs=extend,
         )
 
     accept = accept_draft_tree(
-        verify,
+        batch,
+        logits,
+        sampling_info,
+        watermark=verify.watermark is not None,
         verify_input=verify_input,
         logits_output=logits_output,
         speculative_runtime_hooks=speculative_runtime_hooks,
@@ -825,7 +833,7 @@ def run_eagle_verify(
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
     )
-    verify.commit(accept, logits_output=logits_output)
+    accept = verify.commit(accept, logits_output=logits_output)
     predict, accept_lens, accept_index = (
         accept.tokens,
         accept.accept_lens,
