@@ -881,18 +881,10 @@ class CommonKVManager(BaseKVManager):
                 "compatible metadata buffers."
             )
 
-    def update_status(
-        self,
-        bootstrap_room: int,
-        status: KVPoll,
-        expected: Optional[KVPoll] = None,
-    ):
-        """``expected`` applies the update only to a room still in that status."""
+    def update_status(self, bootstrap_room: int, status: KVPoll):
         # Bootstrap thread and scheduler thread can both open the same room.
         with self._status_lock:
             current = self.request_status.get(bootstrap_room)
-            if expected is not None and current != expected:
-                return
             if current is None:
                 # Only an opening status may create a room; anything else would
                 # resurrect a cleared one. A new room drops stale deferred-ACK state.
@@ -2725,7 +2717,7 @@ class CommonKVSender(BaseKVSender):
         ):
             return KVPoll.Transferring
         if status == KVPoll.Bootstrapping:
-            timeout_status = self._check_bootstrap_timeout(check_status)
+            timeout_status = self._check_bootstrap_timeout()
             if timeout_status is not None:
                 status = timeout_status
         if status in (KVPoll.Success, KVPoll.Failed):
@@ -2753,7 +2745,7 @@ class CommonKVSender(BaseKVSender):
             and deferred.awaits_release(self.bootstrap_room)
         )
 
-    def _check_bootstrap_timeout(self, check_status) -> Optional[KVPoll]:
+    def _check_bootstrap_timeout(self) -> Optional[KVPoll]:
         start = (
             self._prefill_complete_time
             if self.kv_mgr.defer_decode_allocation
@@ -2769,21 +2761,12 @@ class CommonKVSender(BaseKVSender):
             "which means prefill instances fail to receive the KV indices from the decode instance of this request. "
             "If a greater mean TTFT is acceptable, you can 'export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=600' (10 minutes) to relax the timeout condition. "
         )
-        # The room may have left Bootstrapping since the caller read it; then it
-        # keeps its later status, with no failure recorded, instead of failing
-        # with a chunk possibly queued.
-        self.kv_mgr.update_status(
-            self.bootstrap_room, KVPoll.Failed, expected=KVPoll.Bootstrapping
-        )
-        if self.kv_mgr.request_status.get(self.bootstrap_room, KVPoll.Failed) != (
-            KVPoll.Failed
-        ):
-            return check_status(self.bootstrap_room)
         self.kv_mgr.record_failure(
             self.bootstrap_room,
             f"Request {self.bootstrap_room} timed out after {elapsed:.1f}s "
             f"in KVPoll.Bootstrapping",
         )
+        self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
         return KVPoll.Failed
 
     def clear(self) -> None:
