@@ -107,7 +107,6 @@ def mamba2_state_dtype(config=None) -> Mamba2StateDType:
     return Mamba2StateDType(conv=conv_dtype, temporal=ssm_dtype)
 
 
-@dataclass(kw_only=True, frozen=True)
 def kda_replayssm_record_dtype(
     *, conv_dtype: torch.dtype, ssm_dtype: torch.dtype
 ) -> torch.dtype:
@@ -118,6 +117,7 @@ def kda_replayssm_record_dtype(
     return ssm_dtype
 
 
+@dataclass(kw_only=True, frozen=True)
 class BaseLinearStateParams(ABC):
     dtype: Mamba2StateDType = field(default_factory=lambda: mamba2_state_dtype(None))
     layers: list[int]
