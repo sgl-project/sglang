@@ -54,6 +54,22 @@ def _assert_seam_close(actual, expected):
         )
 
 
+def _assert_fused_seam_close(out, *, y, residual, pre, post_mix, comb, nxt):
+    """A post-plus-seam launch against the post, combine and mixes it replaces, each
+    on the launch's own operands."""
+    updated = mhc.post(
+        cfg=nxt.cfg, x=y, residual=residual, post_mix=post_mix, comb=comb
+    )
+    torch.testing.assert_close(
+        out.residual.float(), updated.float(), atol=6e-2, rtol=6e-2
+    )
+    expected = (
+        mhc.combine(hc=nxt, state=mhc.HcState(streams=out.residual, pre=pre)),
+        mhc.mix_stats(hc=nxt, x=out.residual),
+    )
+    _assert_seam_close((out.input.rows, out.stats), expected)
+
+
 @unittest.skipUnless(is_hip() and is_gfx95_supported(), "Mega-mHC is the gfx950 path")
 class TestMegaMhcSeams(CustomTestCase):
     def test_closed_seam_matches_combine_norm_and_mixes(self):
@@ -80,6 +96,41 @@ class TestMegaMhcSeams(CustomTestCase):
                         extend=True,
                     )
                     _assert_seam_close((out.input.rows, out.stats), expected)
+
+    def test_draft_stage_matches_the_plain_stage(self):
+        """A DSpark draft stage runs its attention seam, then the attention post with
+        the FFN seam, as two launches instead of the plain combine, mixes and post."""
+        attn, ffn = _sublayer(seed=1), _sublayer(seed=2)
+        for rows in (7, 2048):
+            g = torch.Generator(device="cpu").manual_seed(rows)
+            residual = torch.randn(rows, HC, H, generator=g).to(
+                device="cuda", dtype=torch.bfloat16
+            )
+            prev_pre = torch.rand(rows, HC, generator=g).to(device="cuda")
+            # stands in for the attention output
+            y = torch.randn(rows, H, generator=g).to(
+                device="cuda", dtype=torch.bfloat16
+            )
+            with self.subTest(rows=rows):
+                opened = mhc.mega_draft_open(hc=attn, residual=residual, pre=prev_pre)
+                expected = (
+                    mhc.combine(
+                        hc=attn, state=mhc.HcState(streams=residual, pre=prev_pre)
+                    ),
+                    mhc.mix_stats(hc=attn, x=residual),
+                )
+                _assert_seam_close((opened.input.rows, opened.stats), expected)
+                out = mhc.mega_draft_post(y=y, opened=opened, nxt=ffn)
+                pre, post_mix, comb = opened.stats
+                _assert_fused_seam_close(
+                    out,
+                    y=y,
+                    residual=residual,
+                    pre=pre,
+                    post_mix=post_mix,
+                    comb=comb,
+                    nxt=ffn,
+                )
 
 
 if __name__ == "__main__":
