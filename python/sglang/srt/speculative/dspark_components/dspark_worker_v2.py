@@ -25,7 +25,7 @@ from sglang.srt.runtime_context import (
     mamba_track_grid,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.verify_accept import ChainAccept
+from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -388,8 +388,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             block_pos_offsets=self._block_pos_offsets,
         )
         self._simulate_acc_len = float(envs.SGLANG_SIMULATE_ACC_LEN.get())
-        # The step's simulated correct length, read by the eager and graph accepts.
-        self._simulated_correct_len = (
+        # The step's simulated correct-draft count, read by the eager and graph accepts.
+        self._simulated_num_correct_drafts = (
             torch.zeros((1,), dtype=torch.int64, device=self.device)
             if self._simulate_acc_len > 0
             else None
@@ -455,7 +455,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 verify_num_draft_tokens=self.verify_num_draft_tokens,
                 device=self.device,
                 tp_sync=self._tp_sync,
-                simulated_correct_len=self._simulated_correct_len,
+                simulated_correct_len=self._simulated_num_correct_drafts,
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
                 commit_ctx=CommitInjectCtx(
                     draft_model=self.draft_model,
@@ -498,7 +498,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             tp_sync=self._tp_sync,
             verify_epilogue=self._verify_epilogue,
             simulate_acc_len=self._simulate_acc_len,
-            simulated_correct_len=self._simulated_correct_len,
+            simulated_correct_len=self._simulated_num_correct_drafts,
             block_verification=get_spec().speculative_use_block_verification,
         )
 
@@ -556,18 +556,18 @@ class DSparkWorkerV2(BaseSpecWorker):
         self,
         *,
         features: torch.Tensor,
-        accept: ChainAccept,
+        accept: BlockAccept,
         layout: Optional[RaggedVerifyLayout],
     ) -> None:
         bs = features.shape[0]
         num_graded_drafts = (
-            torch.full_like(accept.correct_len, self.gamma)
+            torch.full_like(accept.num_correct_drafts, self.gamma)
             if layout is None
             else torch.clamp(layout.verify_lens[:bs] - 1, max=self.gamma)
         )
         self._acceptance_estimator.observe(
             features=features,
-            num_correct_drafts=accept.correct_len + accept.cap_trim_lens,
+            num_correct_drafts=accept.num_correct_drafts + accept.cap_trim_lens,
             num_graded_drafts=num_graded_drafts,
         )
 
@@ -1042,12 +1042,12 @@ class DSparkWorkerV2(BaseSpecWorker):
         verify = self.target_worker.model_runner.sampling_pipeline.plan_verify(
             batch, watermark_full_mask=False
         )
-        # Simulated acceptance overrides correct_len; the bonus is drawn at that row
-        # with the request's sampling params. SGLANG_SIMULATE_ACC_GREEDY also runs the
-        # draft and accept greedy, on a greedy stand-in for the batch's info.
+        # Simulated acceptance overrides num_correct_drafts; the bonus is drawn at that
+        # row with the request's sampling params. SGLANG_SIMULATE_ACC_GREEDY also runs
+        # the draft and accept greedy, on a greedy stand-in for the batch's info.
         simulate_bonus_sampling_info = None
         if (
-            self._simulated_correct_len is not None
+            self._simulated_num_correct_drafts is not None
             and not sampling_info.facts.all_greedy
         ):
             simulate_bonus_sampling_info = sampling_info
@@ -1113,9 +1113,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         # Must stay ahead of the target verify launch below.
         host_tree = (
-            HostVerifyTree.from_linear_chain(verify_ids_2d)
-            if verify.needs_host_tree
-            else None
+            HostVerifyTree.from_block(verify_ids_2d) if verify.needs_host_tree else None
         )
 
         fold_eligible = (
@@ -1217,7 +1215,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.model_runner.ngram_embedding_manager.update_after_verify(
             verify_ids_2d=verify_ids_2d,
             req_pool_indices=batch.req_pool_indices,
-            commit_lens=accept.commit_lens,
+            accept_lens=accept.accept_lens,
         )
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
@@ -1229,8 +1227,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         if sampling_mask_capture is not None:
             logits_output.sampling_mask_output = sampling_mask_capture.build_output(
-                out_tokens=accept.out_tokens,
-                commit_lens=accept.commit_lens,
+                accept_tokens=accept.tokens,
+                accept_lens=accept.accept_lens,
             )
         if on_publish is not None:
             if confidence is not None:
@@ -1242,7 +1240,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             batch=batch,
             seq_lens_pre_verify=prefix_lens,
             seq_lens_post_verify=accept.new_seq_lens,
-            commit_lens=accept.commit_lens,
+            commit_lens=accept.accept_lens,
         )
 
         folded_commit = folded_accept and (
@@ -1258,7 +1256,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     hidden_strided=hidden_strided,
                     verify_window=verify_window,
                     logits_output=logits_output,
-                    commit_lens=accept.commit_lens,
+                    commit_lens=accept.accept_lens,
                     bs=bs,
                     run_compact=run_compact,
                 )
@@ -1279,10 +1277,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             draft_block=draft_block,
             sampling_info=sampling_info,
             facts=verify.facts,
-            correct_len=accept.correct_len,
+            num_correct_drafts=accept.num_correct_drafts,
             cap_trim_lens=accept.cap_trim_lens,
-            bonus=accept.bonus,
-            commit_lens=accept.commit_lens,
+            bonus_tokens=accept.bonus_tokens,
+            accept_lens=accept.accept_lens,
             verify_token_budget=verify_token_budget,
             req_pool_indices=batch.req_pool_indices,
             verify_tier_num_tokens=int(batch.spec_verify_tier_num_tokens),
@@ -1290,14 +1288,14 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
         next_draft_input = make_next_draft_input(
-            bonus_tokens=accept.bonus,
+            bonus_tokens=accept.bonus_tokens,
             new_seq_lens=accept.new_seq_lens,
         )
         return GenerationBatchResult(
             logits_output=logits_output,
-            next_token_ids=accept.out_tokens.reshape(-1),
-            accept_lens=accept.commit_lens,
-            block_accept_lens=accept.correct_len + 1 + accept.cap_trim_lens,
+            next_token_ids=accept.tokens.reshape(-1),
+            accept_lens=accept.accept_lens,
+            block_accept_lens=accept.num_correct_drafts + 1 + accept.cap_trim_lens,
             cap_lens=(
                 layout.verify_lens.to(torch.int32) if layout is not None else None
             ),

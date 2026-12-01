@@ -335,7 +335,7 @@ BINDINGS: dict[str, WorkerMember] = {
     "verify_num_draft_tokens": WorkerMember("verify_num_draft_tokens", int),
     "random_seed": WorkerMember("_target_worker.random_seed", int),
     "simulated_correct_len": WorkerMember(
-        "_simulated_correct_len", (torch.Tensor, type(None))
+        "_simulated_num_correct_drafts", (torch.Tensor, type(None))
     ),
     "simulated_acc_len_rng": WorkerMember(
         "_verify_executor._simulated_acc_len_rng", (torch.Generator, type(None))

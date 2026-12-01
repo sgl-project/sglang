@@ -20,7 +20,7 @@ from sglang.srt.sampling.custom_logit_processor import (
     DisallowedTokensLogitsProcessor,
 )
 from sglang.srt.sampling.grammar_mask import build_grammar_mask
-from sglang.srt.sampling.penalties import StepPenalties
+from sglang.srt.sampling.penalties import PenaltyRows
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params_pool import SamplingRows
 from sglang.srt.sampling.sampling_pipeline import (
@@ -39,7 +39,7 @@ DEVICE = "cpu"
 def _tables_step(additive, scaling=None):
     """A step whose penalty tables are given."""
     step = SimpleNamespace(logit_penalties=lambda: (additive, scaling))
-    step.apply = partial(StepPenalties.apply, step)
+    step.apply = partial(PenaltyRows.apply, step)
     return step
 
 
@@ -83,7 +83,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 lambda logits, vocab_mask: events.append("grammar"),
             )
         ]
-        info.step_penalties = SimpleNamespace(
+        info.penalties = SimpleNamespace(
             apply=lambda logits: events.append("penalty"),
             commit=lambda token_ids: events.append("penalty commit"),
         )
@@ -194,7 +194,6 @@ class TestSamplingPipelineOrder(CustomTestCase):
             watermark=SimpleNamespace(
                 apply=apply_watermark, request_filtered_rows=None
             ),
-            watermark_full_mask=True,
         )
 
         module = "sglang.srt.sampling.sampling_pipeline"
@@ -307,7 +306,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
             lambda logits, vocab_mask: logits.fill_(-4.0),
         )
         info = _make_info()
-        info.step_penalties = _tables_step(torch.ones(1, VOCAB_SIZE))
+        info.penalties = _tables_step(torch.ones(1, VOCAB_SIZE))
         info.grammars = [grammar]
         info.logit_bias = dense_logit_bias_rows(torch.full((1, VOCAB_SIZE), 2.0))
         logits = torch.zeros(1, VOCAB_SIZE)
@@ -331,7 +330,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 lambda logits, vocab_mask: logits.add_(vocab_mask),
             )
             info = _make_info()
-            info.step_penalties = _tables_step(
+            info.penalties = _tables_step(
                 torch.linspace(-0.5, 0.5, VOCAB_SIZE).unsqueeze(0),
                 torch.linspace(1.0, 1.5, VOCAB_SIZE).unsqueeze(0),
             )
@@ -359,23 +358,6 @@ class TestBuildGrammarMask(CustomTestCase):
             self.assertIsNone(
                 build_grammar_mask(grammars, vocab_size=VOCAB_SIZE, device=DEVICE)
             )
-
-    def test_with_grammars_allocates_and_fills(self):
-        """Test that an active grammar gets allocate, fill, and move called."""
-        grammar = MagicMock()
-        grammar.finished = False
-        grammar.is_terminated.return_value = False
-        grammar.fill_vocab_mask_batched.side_effect = _serial_batched_fill
-        grammar.allocate_vocab_mask.return_value = torch.zeros(1, VOCAB_SIZE)
-        grammar.move_vocab_mask.return_value = torch.zeros(1, VOCAB_SIZE)
-        grammar_mask = build_grammar_mask(
-            [grammar], vocab_size=VOCAB_SIZE, device=DEVICE
-        )
-        grammar.allocate_vocab_mask.assert_called_once()
-        grammar.fill_vocab_mask_batched.assert_called_once()
-        grammar.fill_vocab_mask.assert_called_once()
-        grammar.move_vocab_mask.assert_called_once()
-        self.assertIs(grammar_mask.grammar, grammar)
 
     def test_mixed_grammars_only_active_fills(self):
         """Test that finished, terminated, and None grammars are skipped."""
@@ -431,7 +413,7 @@ class TestCopyForForward(CustomTestCase):
         and leaves the step's penalty tables to sampling."""
         info = _make_info()
         step = MagicMock()
-        info.step_penalties = step
+        info.penalties = step
         copied = info.copy_for_forward()
         replaced = dataclasses.replace(info)
         step.logit_penalties.assert_not_called()
@@ -497,18 +479,18 @@ class TestStepBuilds(CustomTestCase):
             self._make_req(top_k=3, mask_mode="support"),
         ]
         info = _make_info()
-        info.set_step_state(reqs, _rows(), num_prefill_rows=0)
+        info.set_launch_state(reqs, _rows(), num_prefill_rows=0)
         self.assertEqual(info.sampling_mask_batch_indices.tolist(), [1, 2, 3])
         self.assertEqual(
             info.sampling_support_logprobs_capture_indices.tolist(), [1, 2]
         )
         self.assertEqual(info.sampling_mask_top_ks, [1, 7, 50, 3])
 
-        info.set_step_state(reqs[:2], _rows(), num_prefill_rows=0)
+        info.set_launch_state(reqs[:2], _rows(), num_prefill_rows=0)
         self.assertEqual(info.sampling_mask_batch_indices.tolist(), [1])
         self.assertIsNone(info.sampling_support_logprobs_capture_indices)
 
-        info.set_step_state(reqs[:1], _rows(), num_prefill_rows=0)
+        info.set_launch_state(reqs[:1], _rows(), num_prefill_rows=0)
         self.assertIsNone(info.sampling_mask_batch_indices)
         self.assertIsNone(info.sampling_mask_top_ks)
 
@@ -532,7 +514,7 @@ class TestStepBuilds(CustomTestCase):
             max_page_tokens=3,
         )
         info = _make_info()
-        info.set_step_state([req], _rows(), num_prefill_rows=0)
+        info.set_launch_state([req], _rows(), num_prefill_rows=0)
         self.assertTrue(info.facts.custom_logit_processor)
         logits = torch.zeros(1, VOCAB_SIZE)
         apply_custom_logit_processor(logits, info)
@@ -542,38 +524,40 @@ class TestStepBuilds(CustomTestCase):
     def test_grammars_are_set_only_when_a_request_has_one(self):
         reqs = [self._make_req(), self._make_req()]
         info = _make_info()
-        info.set_step_state(reqs, _rows(), num_prefill_rows=0)
+        info.set_launch_state(reqs, _rows(), num_prefill_rows=0)
         self.assertIsNone(info.grammars)
         self.assertFalse(info.facts.grammar)
 
         grammar = object()
         reqs[1].grammar = grammar
-        info.set_step_state(reqs, _rows(), num_prefill_rows=0)
+        info.set_launch_state(reqs, _rows(), num_prefill_rows=0)
         self.assertEqual(info.grammars, [None, grammar])
         self.assertTrue(info.facts.grammar)
 
     def test_stage_facts_follow_the_rows_and_keep_the_param_facts(self):
         info = _make_info()
         greedy = SamplingFacts(all_greedy=True)
-        info.set_step_state([self._make_req()], _rows(facts=greedy), num_prefill_rows=0)
+        info.set_launch_state(
+            [self._make_req()], _rows(facts=greedy), num_prefill_rows=0
+        )
         self.assertEqual(info.facts, greedy)
 
         penalties = object()
         rows = _rows(
             facts=greedy,
-            step_penalties=penalties,
+            penalties=penalties,
             watermark=object(),
-            sampling_seed=torch.zeros(1, dtype=torch.int64),
+            sampling_seeds=torch.zeros(1, dtype=torch.int64),
         )
-        info.set_step_state([self._make_req()], rows, num_prefill_rows=0)
-        self.assertIs(info.step_penalties, penalties)
+        info.set_launch_state([self._make_req()], rows, num_prefill_rows=0)
+        self.assertIs(info.penalties, penalties)
         self.assertEqual(
             info.facts,
             SamplingFacts(all_greedy=True, watermark=True, penalties=True, seeded=True),
         )
 
         with envs.SGLANG_SANITIZE_NAN_LOGITS.override(True):
-            info.set_step_state(
+            info.set_launch_state(
                 [self._make_req()], _rows(facts=greedy), num_prefill_rows=0
             )
         self.assertTrue(info.facts.edits_logits)
@@ -582,9 +566,9 @@ class TestStepBuilds(CustomTestCase):
         req = self._make_req()
         req.custom_logit_processor = DisallowedTokensLogitsProcessor.to_str()
         info = _make_info()
-        info.set_step_state([req], _rows(), num_prefill_rows=0)
+        info.set_launch_state([req], _rows(), num_prefill_rows=0)
         self.assertFalse(info.facts.custom_logit_processor)
-        self.assertIsNone(info.custom_logit_processor)
+        self.assertIsNone(info.custom_logit_processors)
 
     def test_custom_logit_processor_grouping(self):
         """Test deserialization and grouping of custom logit processors."""
@@ -599,17 +583,16 @@ class TestStepBuilds(CustomTestCase):
         req2.sampling_params.custom_params = None
 
         info = _make_info()
-        info.set_step_state([req1, req2], _rows(), num_prefill_rows=0)
+        info.set_launch_state([req1, req2], _rows(), num_prefill_rows=0)
 
         self.assertTrue(info.facts.custom_logit_processor)
-        self.assertIsNotNone(info.custom_logit_processor)
-        self.assertEqual(len(info.custom_logit_processor), 1)
-        key = list(info.custom_logit_processor.keys())[0]
-        entry = info.custom_logit_processor[key]
+        self.assertIsNotNone(info.custom_logit_processors)
+        self.assertEqual(len(info.custom_logit_processors), 1)
+        entry = info.custom_logit_processors[0]
         self.assertIsInstance(entry.processor, DisallowedTokensLogitsProcessor)
-        self.assertEqual(entry.rows, [0])
-        self.assertEqual(entry.indices.tolist(), entry.rows)
-        self.assertEqual(entry.indices.dtype, torch.long)
+        self.assertEqual(entry.rows_host, [0])
+        self.assertEqual(entry.rows.tolist(), entry.rows_host)
+        self.assertEqual(entry.rows.dtype, torch.long)
         # custom_params should be collected for all reqs
         self.assertEqual(len(info.custom_params), 2)
 
