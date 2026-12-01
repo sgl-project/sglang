@@ -484,6 +484,43 @@ def test_selector_accept_uses_greedy_fallback_without_staged_sample(monkeypatch)
     assert sync_sites == [worker_mod.SpecTpSyncSite.DFLASH_ACCEPT_GREEDY]
 
 
+class _FakeTpSync:
+    """Stands in for a TP group whose rank 0 holds ``rank0``'s tensors."""
+
+    def __init__(self, rank0):
+        self.rank0 = list(rank0)
+        self.sites = []
+
+    def sync(self, site, values):
+        self.sites.append(site)
+        assert values.is_contiguous()
+        values.copy_(self.rank0.pop(0))
+        return values
+
+
+@pytest.mark.parametrize("staged_sample", [True, False])
+def test_selector_draft_is_broadcast_from_rank0_in_one_collective(staged_sample):
+    from sglang.srt.speculative import dflash_worker_v2 as worker_mod
+
+    rank0_tokens = torch.tensor([[5, 6, 7]])
+    tp_sync = _FakeTpSync([rank0_tokens])
+    sample = (
+        (torch.tensor([[[5, 1], [6, 2], [7, 3]]]), torch.rand(1, 3, 2))
+        if staged_sample
+        else None
+    )
+    worker = SimpleNamespace(_tp_sync=tp_sync, _selector_sample=sample)
+
+    draft_next = worker_mod.DFlashWorkerV2._broadcast_selector_draft(
+        worker, torch.tensor([[1, 6, 7]])
+    )
+
+    assert draft_next.tolist() == rank0_tokens.tolist()
+    # The staged sample feeds only rank 0's accept, which is itself broadcast.
+    assert worker._selector_sample is sample
+    assert tp_sync.sites == [worker_mod.SpecTpSyncSite.DFLASH_SELECTOR]
+
+
 @pytest.mark.parametrize("branch", ["selector", "sampled", "cutoff", "triton_failed"])
 def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
     monkeypatch, branch
