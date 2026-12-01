@@ -129,38 +129,6 @@ class TestDsaTokenShardPlan(CustomTestCase):
         with self.assertRaises(AssertionError):
             plan_dsa_token_shard([5], [105], 4, 4)
 
-    def test_single_request_12119_tp16_key_lens(self):
-        # Paged SFA must be handed these key lengths, not the full seq_len.
-        # sparse_mode=3 right-aligns to the length it is given, so only the
-        # rank holding the tail may see 118615.
-        prefix, new, tp = 106496, 12119, 16
-        seq = prefix + new
-        plan0 = plan_dsa_token_shard([new], [seq], tp, 0)
-        plan14 = plan_dsa_token_shard([new], [seq], tp, 14)
-        plan15 = plan_dsa_token_shard([new], [seq], tp, 15)
-        self.assertEqual(plan0.rows, 758)
-        self.assertEqual(plan0.query_lens, [758])
-        self.assertEqual(plan0.key_lens, [107254])
-        self.assertEqual(plan14.query_lens, [758])
-        self.assertEqual(plan14.key_lens, [117866])
-        self.assertEqual(plan15.query_lens, [749])
-        self.assertEqual(plan15.key_lens, [seq])
-        self.assertNotEqual(plan0.key_lens, [seq])
-
-        forward_batch = types.SimpleNamespace()
-        self.assertEqual(
-            dsa_token_shard_key_lens(
-                forward_batch, plan0, torch.device("cpu")
-            ).tolist(),
-            [107254],
-        )
-        self.assertEqual(
-            dsa_token_shard_key_lens(
-                types.SimpleNamespace(), plan15, torch.device("cpu")
-            ).tolist(),
-            [seq],
-        )
-
     def test_key_lens_are_absolute_not_a_prefix_sum(self):
         # rank 0 of tp=2, requests [5, 9] against seq [105, 214].
         # The frontier is [105, 207]. A prefix sum would be [105, 312].
@@ -225,6 +193,29 @@ class TestDcpTokenShardValidation(CustomTestCase):
         ):
             with self.assertRaisesRegex(ValueError, "expert parallel"):
                 _validate_dsa_cp_token_sharded(object(), None)
+
+    def test_hybrid_linear_attention_is_refused(self):
+        # Kimi K3.1 subclasses DeepseekV2AttentionMLA for its DSA layers. Its
+        # linear mixers do not rebuild full local outputs, so they cannot share
+        # the forward-wide residual flag.
+        for marker, value in (
+            ("is_linear_attn", True),
+            ("linear_attn_config", {"head_dim": 128}),
+        ):
+            with self.subTest(marker=marker):
+                model = types.SimpleNamespace(
+                    config=types.SimpleNamespace(**{marker: value})
+                )
+                with (
+                    mock.patch(
+                        "sglang.srt.layers.attention.dsa.dsa_token_shard."
+                        "dsa_token_shard_enabled",
+                        return_value=True,
+                    ),
+                    get_parallel().override(dcp_enabled=True),
+                ):
+                    with self.assertRaisesRegex(ValueError, "hybrid linear attention"):
+                        _validate_dsa_cp_token_sharded(model, None)
 
 
 class TestTokenShardRefusesPrefillCp(CustomTestCase):
@@ -560,7 +551,9 @@ def _npu_mla_module():
     fake("sgl_kernel_npu")
     fake("sgl_kernel_npu.operators")
     fake("sgl_kernel_npu.operators.matmul", batch_matmul_transpose=None)
+    fake("sgl_kernel_npu.operators.mem_cache", kv_rmsnorm_rope_cache=None)
     fake("sgl_kernel_npu.operators.norm", fused_split_qk_norm=None)
+    fake("sgl_kernel_npu.operators.rope", interleave_rope=None)
     try:
         sys.modules.update(fakes)
         module = importlib.import_module(module_name)

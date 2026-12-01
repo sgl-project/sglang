@@ -242,7 +242,7 @@ def dsa_token_shard_restore_tokens(
 
 
 def dsa_cp_stream_o_proj() -> bool:
-    return envs.SGLANG_NPU_STREAM_O_PROJ.get()
+    return envs.SGLANG_NPU_USE_STREAM_O_PROJ.get()
 
 
 def _validate_dsa_cp_token_sharded(model, spec_algorithm):
@@ -255,6 +255,15 @@ def _validate_dsa_cp_token_sharded(model, spec_algorithm):
         raise ValueError("DSA-CP token sharding requires NPU and attention TP > 1")
     if not parallel.dcp_enabled:
         raise ValueError("DSA-CP token sharding requires DCP")
+    config = getattr(model, "config", None)
+    if getattr(config, "is_linear_attn", False) or getattr(
+        config, "linear_attn_config", None
+    ):
+        # The residual flag spans every mixer, but only DSA layers rebuild a
+        # complete output on local rows.
+        raise ValueError(
+            "DSA-CP token sharding does not support hybrid linear attention"
+        )
     if parallel.dcp_replicate_q_proj:
         raise ValueError(
             "DSA-CP token sharding and --dcp-replicate-q-proj use different "
@@ -299,7 +308,7 @@ def _dequantized_linear_weight(layer, input_size, device, dtype) -> torch.Tensor
 
 def prepare_dsa_cp_token_sharded(*, model, device, dtype, spec_algorithm) -> None:
     """Prepare full-head attention weights for the opt-in DCP residual rebuild."""
-    if not envs.SGLANG_NPU_DSA_CP_TOKEN_SHARDED.get():
+    if not envs.SGLANG_NPU_ENABLE_DSA_CP_TOKEN_SHARDED.get():
         return
     layers = _validate_dsa_cp_token_sharded(model, spec_algorithm)
     tp_group = get_parallel().attn_tp_group
@@ -324,7 +333,7 @@ def select_dsa_cp_token_sharded(forward_batch) -> bool:
     """Decide once, after the DCP gather plan and before the model forward."""
     metadata = forward_batch.attn_dcp_metadata
     if (
-        not envs.SGLANG_NPU_DSA_CP_TOKEN_SHARDED.get()
+        not envs.SGLANG_NPU_ENABLE_DSA_CP_TOKEN_SHARDED.get()
         or metadata.extend_gather_plan is None
         or get_dsa_token_shard_plan(forward_batch) is None
     ):

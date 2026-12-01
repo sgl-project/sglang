@@ -82,6 +82,16 @@ This document provides a list of commonly used environment variables and aims to
       <td>Under DCP, a DSA extend with more new tokens than this gathers <br/> the prefix KV whatever the byte comparison says, because the <br/> query path's FP32 merge grows with the new tokens.</td>
       <td><code>4096</code></td>
     </tr>
+    <tr>
+      <td><code>SGLANG_NPU_ENABLE_DSA_CP_TOKEN_SHARDED</code></td>
+      <td>Opts DSA DCP extends into contiguous attention-TP token slices. <br/> Attention completes its output on local rows, so the residual uses <br/> reduce-scatter instead of all-reduce. Requires TP MoE and does not <br/> support speculative decoding, DP attention, prefill CP, or hybrid <br/> linear attention.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_NPU_USE_STREAM_O_PROJ</code></td>
+      <td>Under DSA DCP token sharding, assembles each full O-projection <br/> weight on demand instead of retaining a full replica per layer.</td>
+      <td><code>true</code></td>
+    </tr>
   </tbody>
 </table>
 
