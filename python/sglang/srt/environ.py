@@ -2406,6 +2406,10 @@ class Envs:
     SGLANG_DSA_FUSE_TOPK = EnvBool(True)
     # Opt into the PPU-only compiler mode for BF16 prefill TopK.
     SGLANG_DSA_TOPK_NO_SIMT = EnvBool(False)
+    # Opt-in PPU DeepSelect fused page-table top-k for decode (PAGED bf16).
+    # Serves the wheel selection through a single page-table gather instead of
+    # the per-query index_select expansion the dsv4 path pays for.
+    SGLANG_DSA_DEEPSELECT_DECODE = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK = EnvStr(None)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)

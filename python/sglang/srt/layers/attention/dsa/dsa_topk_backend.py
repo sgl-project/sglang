@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from enum import Enum, IntEnum, auto
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
@@ -16,6 +18,14 @@ _FLASHINFER_TIE_BREAK_VALUES = {
     "small": 1,
     "large": 2,
 }
+
+
+_DEEPSELECT_DECODE_HIT = "__deepselect_decode_hit__"
+# Rows the decode fusion serves: PAGED calls with fewer rows than this are
+# decode-shaped and fall through to the fused wheel route.
+_DECODE_PAGED_MAX_ROWS = 512
+_DEEPSELECT_LOGGED: set = set()
+logger = logging.getLogger(__name__)
 
 
 class TopkTransformMethod(IntEnum):
@@ -301,6 +311,23 @@ class DSATopKBackend(Enum):
                     if batch_idx_list is not None
                     else attn_metadata.page_table_1
                 )
+                # v2 paged keeps plain decode whenever its row/table contract
+                # matches; this route serves the calls that fall through, e.g.
+                # MTP rows whose count differs from real_page_table.
+                if (
+                    row_starts is None
+                    and batch_idx_list is None
+                    and logits.shape[0] < _DECODE_PAGED_MAX_ROWS
+                ):
+                    fused = _deepselect_decode_slots(
+                        logits,
+                        lengths,
+                        topk,
+                        page_table_size_1,
+                        cu_seqlens_q_topk,
+                    )
+                    if fused is not None:
+                        return fused
                 # Route PAGED path through dsv4's bf16 topk kernel when gate is on
                 # and logits are bf16; falls back to fast_topk_transform_fused otherwise.
                 if sail_bf16_paged and logits.dtype == torch.bfloat16:
@@ -391,6 +418,100 @@ class DSATopKBackend(Enum):
             raise RuntimeError(f"Unsupported {topk_transform_method = }.")
 
         raise RuntimeError(f"Unsupported {self = } for SGLANG_DSA_FUSE_TOPK.")
+
+
+def _deepselect_decode_skip_reason(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    page_table_size_1: torch.Tensor,
+    cu_seqlens_q_topk: Optional[torch.Tensor],
+) -> Optional[str]:
+    """Return why the decode fusion cannot serve this call, else None."""
+    from sglang.kernels.ops.attention.dsa.deep_select import MAX_TOPK
+
+    if not is_sail():
+        return "not a PPU(sail) device"
+    if logits.dim() != 2:
+        return f"logits rank {logits.dim()} != 2"
+    if logits.dtype != torch.bfloat16:
+        return f"logits dtype {logits.dtype} != bfloat16"
+    if not 0 < topk <= MAX_TOPK:
+        return f"topk {topk} outside the deep select contract (1..{MAX_TOPK})"
+    rows = logits.shape[0]
+    if rows == 0 or lengths.shape[0] != rows:
+        return "row count mismatch between logits and lengths"
+    if cu_seqlens_q_topk is not None:
+        # The gather reads page_table_size_1[req_idx[row]] unconditionally, so a
+        # metadata mismatch must be caught here instead of on device.
+        if cu_seqlens_q_topk.numel() - 1 > page_table_size_1.shape[0]:
+            return "more request owners than page-table rows"
+    elif page_table_size_1.shape[0] != rows:
+        return "one-shot rows need a per-row page table"
+    return None
+
+
+def _deepselect_decode_slots(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    page_table_size_1: torch.Tensor,
+    cu_seqlens_q_topk: Optional[torch.Tensor],
+) -> Optional[torch.Tensor]:
+    """Decode-shaped PAGED top-k served by the DeepSelect wheel.
+
+    Skips the per-query ``index_select`` expansion of the page_size=1 table:
+    the wheel selects the columns and one Triton launch gathers the slots by
+    request. Returns None when the switch is off or a precondition is unmet,
+    leaving the caller on the dsv4 fused path.
+    """
+    if not envs.SGLANG_DSA_DEEPSELECT_DECODE.get():
+        return None
+    reason = _deepselect_decode_skip_reason(
+        logits, lengths, topk, page_table_size_1, cu_seqlens_q_topk
+    )
+    if reason is not None:
+        if reason not in _DEEPSELECT_LOGGED:
+            _DEEPSELECT_LOGGED.add(reason)
+            logger.warning(
+                "SGLANG_DSA_DEEPSELECT_DECODE is on but skipped: %s", reason
+            )
+        return None
+
+    rows = logits.shape[0]
+    if cu_seqlens_q_topk is None:
+        req_idx = torch.arange(rows, device=logits.device, dtype=torch.int32)
+    else:
+        q_ids = torch.arange(rows, device=logits.device)
+        req_idx = torch.searchsorted(
+            cu_seqlens_q_topk[1:].contiguous(), q_ids, right=True
+        ).to(torch.int32)
+
+    from sglang.kernels.ops.attention.dsa.deep_select import (
+        topk_transform_paged_slots,
+    )
+
+    out = topk_transform_paged_slots(
+        logits, lengths, topk, page_table_size_1, req_idx
+    )
+    if out is None:
+        reason = "wheel rejected the score layout"
+        if reason not in _DEEPSELECT_LOGGED:
+            _DEEPSELECT_LOGGED.add(reason)
+            logger.warning(
+                "SGLANG_DSA_DEEPSELECT_DECODE is on but skipped: %s", reason
+            )
+        return None
+    if _DEEPSELECT_DECODE_HIT not in _DEEPSELECT_LOGGED:
+        _DEEPSELECT_LOGGED.add(_DEEPSELECT_DECODE_HIT)
+        logger.info(
+            "DSA PAGED decode top-k served by PPU deep_select "
+            "(rows=%d cols=%d topk=%d)",
+            rows,
+            logits.shape[1],
+            topk,
+        )
+    return out
 
 
 def _topk_unfused(
