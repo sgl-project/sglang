@@ -300,6 +300,7 @@ class DSparkRuntime(Protocol):
     bindings: ClassVar[frozenset[str]]
     guards: ClassVar[Mapping[str, Any]]
     admission: DSparkAdmission
+    before_draft_forward: Optional[Callable]
 
     def __init__(self, binding: DSparkBinding, built: Any) -> None: ...
 
@@ -338,6 +339,12 @@ BINDINGS: dict[str, WorkerMember] = {
     "draft_parallel_layout": WorkerMember("draft_parallel_layout", object),
     "draft_block_spec_info": WorkerMember("_draft_block_spec_info", object),
     "random_seed": WorkerMember("_target_worker.random_seed", int),
+    "simulated_correct_len": WorkerMember(
+        "_simulated_correct_len", (torch.Tensor, type(None))
+    ),
+    "simulated_acc_len_rng": WorkerMember(
+        "_verify_executor._simulated_acc_len_rng", (torch.Generator, type(None))
+    ),
     "target_worker": WorkerMember("_target_worker", object),
     "target_model_runner": WorkerMember("model_runner", object),
     "draft_model_runner": WorkerMember("draft_model_runner", object),
@@ -480,6 +487,7 @@ class DSparkDispatch:
         self.runtime = runtime
         self.binding = binding
         self.graph_owners = binding.graph_owners
+        self.before_draft_forward = getattr(runtime, "before_draft_forward", None)
         admission = getattr(runtime, "admission", DSparkAdmission())
         if not isinstance(admission, DSparkAdmission):
             raise TypeError("DSpark admission must be a DSparkAdmission")

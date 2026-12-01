@@ -3,6 +3,7 @@
 import itertools
 import sys
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -135,6 +136,67 @@ class TestDSparkRuntime(CustomTestCase):
                 expected.speculative_num_draft_tokens,
             )
             self.assertIs(published[0], result.new_seq_lens)
+
+    def test_simulation_state_is_shared_with_stock_fallback(self):
+        scalar = torch.zeros(1, dtype=torch.int64)
+        rng = torch.Generator().manual_seed(1234)
+        worker = SimpleNamespace(
+            _simulated_correct_len=scalar,
+            _verify_executor=SimpleNamespace(_simulated_acc_len_rng=rng),
+        )
+        names = frozenset({"simulated_correct_len", "simulated_acc_len_rng"})
+        bound = mod.DSparkBinding(worker, names)
+        self.assertIs(bound.pull("simulated_correct_len"), scalar)
+        self.assertIs(bound.pull("simulated_acc_len_rng"), rng)
+
+    def test_declined_round_keeps_pending_draft_forward_phase_available(self):
+        from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+        from sglang.srt.speculative.dspark_components import dspark_worker_v2
+
+        before_forward = Mock()
+        runtime = type(
+            "PendingDraftRuntime",
+            (FakeDSparkRuntime,),
+            {"before_draft_forward": staticmethod(before_forward)},
+        )
+        dispatch = self._bind(runtime=runtime)
+        self.assertIs(dispatch.before_draft_forward, before_forward)
+        reqs = [object(), object()]
+        batch = _batch(
+            return_logprob=True,
+            spec_info=DFlashDraftInputV2.create_idle_input(device="cpu"),
+            reqs=reqs,
+            seq_lens_cpu=None,
+        )
+        worker = self._worker(dispatch)
+        worker._prepare_inputs_once = False
+        worker._verify_inputs_ready = worker._simulated_correct_len = None
+        worker._sim_draw_ahead = False
+        worker._block_pos_offsets = torch.arange(5)
+        worker.model_runner = SimpleNamespace()
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(model=object(), sampling_pipeline=Mock())
+        )
+        worker._draft_context = nullcontext
+        worker._observers.segment.side_effect = lambda *a: nullcontext()
+
+        class DraftReached(Exception):
+            pass
+
+        def propose(**kwargs):
+            self.assertIs(kwargs["before_forward"], before_forward)
+            kwargs["before_forward"](graph_bs=None, reqs=kwargs["batch"].reqs)
+            raise DraftReached
+
+        worker._proposer = SimpleNamespace(propose=propose)
+        with (
+            patch.object(torch.Tensor, "record_stream"),
+            patch.object(torch, "get_device_module"),
+            patch.object(dspark_worker_v2, "alloc_verify_window"),
+            self.assertRaises(DraftReached),
+        ):
+            worker._forward_decode(batch, on_publish=None)
+        before_forward.assert_called_once_with(graph_bs=None, reqs=reqs)
 
     def test_offer_and_build_admission_disagreement_fail_at_setup_on_every_rank(self):
         for rank in (0, 1):

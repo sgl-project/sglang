@@ -1194,6 +1194,11 @@ class DSparkWorkerV2(BaseSpecWorker):
                 target_model=target_model,
                 sampling_info=sampling_info,
                 anchor_prepared=anchor_ids is not None,
+                before_forward=(
+                    self._dspark_runtime.before_draft_forward
+                    if self._dspark_runtime is not None
+                    else None
+                ),
             )
         if self._verify_inputs_ready is not None:
             self._stage_target_verify_metadata(
