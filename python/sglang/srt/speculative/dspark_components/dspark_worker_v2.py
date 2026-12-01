@@ -27,7 +27,7 @@ from sglang.srt.runtime_context import (
     mamba_track_grid,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.verify_accept import VerifyAccept
+from sglang.srt.sampling.verify_accept import ChainAccept, VerifyAccept
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -77,7 +77,6 @@ from sglang.srt.speculative.dspark_components.dspark_sampling_accept_graph impor
     DsparkSamplingAcceptGraph,
 )
 from sglang.srt.speculative.dspark_components.dspark_verify import (
-    AcceptOuts,
     CommitInjectCtx,
     DsparkVerifyEpilogue,
     TargetVerifyExecutor,
@@ -635,7 +634,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self,
         *,
         features: torch.Tensor,
-        accept: AcceptOuts,
+        accept: ChainAccept,
         layout: Optional[RaggedVerifyLayout],
     ) -> None:
         bs = features.shape[0]
@@ -1309,15 +1308,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             # The graph accepts never run with a custom logit processor: it
             # adjusts the logits.
-            accept.commit_lens, accept.bonus, accept.new_seq_lens = (
-                verify.restrict_chain_accept_to_first_row(
-                    out_tokens=accept.out_tokens,
-                    commit_lens=accept.commit_lens,
-                    bonus=accept.bonus,
-                    prefix_lens=prefix_lens,
-                    new_seq_lens=accept.new_seq_lens,
-                )
-            )
+            verify.restrict_chain_accept_to_first_row(accept, prefix_lens=prefix_lens)
         verify.commit(
             VerifyAccept(tokens=accept.out_tokens, accept_lens=accept.commit_lens),
             logits_output=logits_output,

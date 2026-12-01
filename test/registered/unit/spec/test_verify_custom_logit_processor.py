@@ -17,8 +17,8 @@ from sglang.srt.sampling.sampling_batch_info import (
     SamplingFacts,
 )
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
+from sglang.srt.sampling.verify_accept import ChainAccept
 from sglang.srt.speculative import dfly_worker_v2, eagle_utils
-from sglang.srt.speculative.dspark_components.dspark_verify import AcceptOuts
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
 from sglang.srt.speculative.host_verify_tree import HostVerifyTree
@@ -142,7 +142,7 @@ class TestFirstRowOnlyAccept(CustomTestCase):
     def test_first_row_only_chain_commits_one_token_and_counts_the_uncut_accept(self):
         """Request 0 accepted 2 drafts and was cut to one token, request 1 accepted
         none, request 2 is not first-row-only."""
-        accept = AcceptOuts(
+        accept = ChainAccept(
             correct_len=torch.tensor([2, 0, 2]),
             bonus=torch.tensor([23, 31, 43]),
             cap_trim_lens=torch.tensor([1, 0, 0], dtype=torch.int32),
@@ -150,14 +150,8 @@ class TestFirstRowOnlyAccept(CustomTestCase):
             new_seq_lens=torch.tensor([13, 21, 33]),
             out_tokens=torch.tensor([[21, 22, 23], [31, 0, 0], [41, 42, 43]]),
         )
-        accept.commit_lens, accept.bonus, accept.new_seq_lens = self._verify(
-            [0, 1]
-        ).restrict_chain_accept_to_first_row(
-            out_tokens=accept.out_tokens,
-            commit_lens=accept.commit_lens,
-            bonus=accept.bonus,
-            prefix_lens=torch.tensor([10, 20, 30]),
-            new_seq_lens=accept.new_seq_lens,
+        self._verify([0, 1]).restrict_chain_accept_to_first_row(
+            accept, prefix_lens=torch.tensor([10, 20, 30])
         )
         self.assertEqual(accept.commit_lens.tolist(), [1, 1, 3])
         self.assertEqual(accept.commit_lens.dtype, torch.int32)
@@ -298,19 +292,26 @@ class TestDFlyChainVerifyWithoutTree(unittest.TestCase):
                 else:
                     self.assertEqual(verify.first_row_only_indices.tolist(), [0])
 
-                commit_lens, bonus, new_seq_lens = verify.restrict_chain_accept_to_first_row(
-                    out_tokens=out_tokens,
-                    commit_lens=torch.tensor([3, 3]),
+                accept = ChainAccept(
+                    correct_len=torch.tensor([2, 2]),
                     bonus=torch.tensor([4, 4]),
-                    prefix_lens=torch.tensor([5, 5]),
+                    commit_lens=torch.tensor([3, 3]),
+                    out_tokens=out_tokens,
                     new_seq_lens=torch.tensor([5, 5]) + torch.tensor([3, 3]),
                 )
-                self.assertEqual(
-                    commit_lens.tolist(), [3, 3] if supports_row_prefix else [1, 3]
+                verify.restrict_chain_accept_to_first_row(
+                    accept, prefix_lens=torch.tensor([5, 5])
                 )
-                self.assertEqual(bonus.tolist(), [4, 4] if supports_row_prefix else [2, 4])
                 self.assertEqual(
-                    new_seq_lens.tolist(), [8, 8] if supports_row_prefix else [6, 8]
+                    accept.commit_lens.tolist(),
+                    [3, 3] if supports_row_prefix else [1, 3],
+                )
+                self.assertEqual(
+                    accept.bonus.tolist(), [4, 4] if supports_row_prefix else [2, 4]
+                )
+                self.assertEqual(
+                    accept.new_seq_lens.tolist(),
+                    [8, 8] if supports_row_prefix else [6, 8],
                 )
 
 
