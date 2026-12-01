@@ -287,7 +287,7 @@ class TestPostVerifyGraphs(CustomTestCase):
                 graphs._capture(
                     SimpleNamespace(
                         num_requests=bs,
-                        is_all_greedy=greedy,
+                        facts=SamplingFacts(all_greedy=greedy),
                         device="cpu",
                         outputs=(torch.zeros(1),),
                     )
@@ -545,7 +545,7 @@ def _temperature_sampled(batch):
     """The round's batch with temperature-1 sampling and no truncation on every request."""
     bs = len(batch.seq_lens)
     info = SimpleNamespace(**vars(batch.sampling_info))
-    info.is_all_greedy = False
+    info.facts = SamplingFacts()
     info.temperatures = torch.ones((bs, 1), device="cuda")
     info.top_ks = torch.full((bs,), 1 << 30, dtype=torch.int32, device="cuda")
     info.top_ps = torch.ones((bs,), device="cuda")
@@ -608,11 +608,6 @@ class TestPresizedPoolHoldsLaterKeys(CustomTestCase):
                     sampled = _temperature_sampled(batch)
                     got = graphs.run(
                         batch=sampled,
-                        route=VerifyRoute.derive(
-                            sampled.sampling_info,
-                            has_grammar=sampled.has_grammar,
-                            has_watermark=sampled.sampling_info.watermark is not None,
-                        ),
                         verify_input=verify_input,
                         logits_output=SimpleNamespace(
                             next_token_logits=logits_buf,
