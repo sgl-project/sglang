@@ -609,6 +609,14 @@ def run_bench_serving(
                     parts = stripped_line.split()
                     if len(parts) >= 3:
                         metrics["accept_length"] = parts[2]
+                elif stripped_line.startswith("Successful requests:"):
+                    # Format: "Successful requests:                     64"
+                    parts = stripped_line.split()
+                    if len(parts) >= 3:
+                        try:
+                            metrics["successful_requests"] = int(parts[2])
+                        except ValueError:
+                            pass
                 elif stripped_line.startswith("Cache hit rate:"):
                     # Overall KV hit rate, e.g. "Cache hit rate: 82.2%"
                     parts = stripped_line.split()
@@ -1104,6 +1112,19 @@ def assert_metrics(self, metrics):
         self.assertGreater(
             float(metrics["accept_length"]) / spec_num_draft_tokens,
             self.accept_rate,
+        )
+    # Once an expected request count is set, require every benchmark request
+    # to have succeeded: a failed request drops its cached-token accounting
+    # and makes the hit-rate numbers meaningless. A missing line (e.g. the
+    # bench output was not parsed) fails rather than being skipped.
+    expected_successful_requests = getattr(self, "expected_successful_requests", None)
+    if expected_successful_requests is not None:
+        successful = int(metrics.get("successful_requests") or 0)
+        self.assertEqual(
+            successful,
+            int(expected_successful_requests),
+            f"only {successful}/{expected_successful_requests} benchmark "
+            "requests succeeded",
         )
     # Once a hit-rate baseline dict is set, a missing "Cache Hit Details"
     # section (e.g. the case did not set cache_report=True or the server

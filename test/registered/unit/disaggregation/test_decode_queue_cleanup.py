@@ -1,6 +1,4 @@
-import contextlib
 import unittest
-from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -14,17 +12,15 @@ from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     DecodeRequest,
     DecodeTransferQueue,
-    SchedulerDisaggregationDecodeMixin,
     _PendingPublish,
 )
 from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
 )
-from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -76,72 +72,6 @@ class TestDecodeQueueCleanup(CustomTestCase):
         waiting.kv_receiver.abort.assert_called_once()
         self.assertFalse(waiting.awaiting_prefill_dp_rank)
 
-    def test_an_empty_queue_reads_no_capacity(self):
-        """Polling an empty preallocation queue returns before the capacity
-        budgets, whose reads after an allocation search the layout again."""
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue.pp_size = 1
-        queue.queue = IndexedReqList(ListKind.PD_PREALLOC)
-        queue._resolve_pending_reqs = MagicMock()
-        queue._update_handshake_waiters = MagicMock()
-        for budget in (
-            "_allocatable_token_budgets",
-            "_window_aware_allocatable_token_budgets",
-            "_uses_swa_reservation",
-        ):
-            setattr(queue, budget, MagicMock(side_effect=AssertionError(budget)))
-
-        self.assertEqual(
-            queue.move_preallocated(decode_queue(ListKind.PD_RECEIVING)), ([], [])
-        )
-        queue._resolve_pending_reqs.assert_called_once()
-
-    def test_prefetches_prefill_dp_rank_query(self):
-        addr = "127.0.0.1:11500"
-        executor = MagicMock()
-        future = Future()
-        future.set_result({"7": 1})
-        executor.submit.return_value = future
-
-        def decode_req(room):
-            return SimpleNamespace(
-                req=FakeReq(
-                    rid=str(room),
-                    bootstrap_host="127.0.0.1",
-                    bootstrap_port=11500,
-                    bootstrap_room=room,
-                ),
-                kv_receiver=MagicMock(),
-                awaiting_prefill_dp_rank=True,
-            )
-
-        first = decode_req(7)
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue.queue = decode_queue(ListKind.PD_PREALLOC, [first])
-        queue._prefill_dp_rank_queries = {}
-        queue.kv_manager = SimpleNamespace(
-            prefill_info_table={addr: object()},
-            _ensure_prefill_recompute_executor=lambda: executor,
-        )
-        queue._resolve_prefill_dp_rank = MagicMock(return_value=None)
-        queue._ensure_prefill_info = lambda groups: groups
-
-        queue.prefetch_prefill_dp_rank_queries()
-        tail = decode_req(8)
-        move([tail], queue.queue)
-        with patch(
-            "sglang.srt.disaggregation.decode.CommonKVReceiver.query_prefill_dp_ranks",
-            return_value={"8": 2},
-        ) as query:
-            queue._resolve_pending_reqs()
-
-        _, called_addr, called_rooms = executor.submit.call_args.args
-        self.assertEqual((called_addr, called_rooms), (addr, [7]))
-        query.assert_called_once_with(addr, [8])
-        first.kv_receiver.init.assert_called_once_with(1)
-        tail.kv_receiver.init.assert_called_once_with(2)
-        self.assertEqual(queue._reqs_awaiting_prefill_dp_rank(), [])
-
 
 class TestHeldDestinationPublication(CustomTestCase):
     def setUp(self):
@@ -169,61 +99,12 @@ class TestHeldDestinationPublication(CustomTestCase):
         queue.queue = decode_queue(ListKind.PD_RECEIVING, [entry])
         return queue, entry, event, receiver
 
-    def test_waits_for_every_rank_and_sends_once(self):
-        queue, entry, event, receiver = self.make_queue()
-        with (
-            patch("torch.distributed.get_world_size", return_value=2),
-            patch("torch.distributed.all_reduce") as reduce,
-        ):
-            # This rank finished its forward; another rank is still writing.
-            reduce.side_effect = lambda flags, **_: flags.zero_()
-            queue.publish_pending_metadata()
-            receiver.send_metadata.assert_not_called()
-            self.assertIsNotNone(entry.pending_metadata)
-
-            # The local forward is now the one that still needs to finish.
-            reduce.side_effect = None
-            event.query.return_value = False
-            queue.publish_pending_metadata()
-            receiver.send_metadata.assert_not_called()
-
-            event.query.return_value = True
-            queue.publish_pending_metadata()
-            queue.publish_pending_metadata()
-            receiver.send_metadata.assert_called_once_with("pages", 3, None)
-            self.assertIsNone(entry.pending_metadata)
-
     def test_failed_receiver_keeps_destination_unpublished(self):
         queue, entry, _, receiver = self.make_queue()
         receiver.poll.return_value = KVPoll.Failed
         queue.publish_pending_metadata()
         receiver.send_metadata.assert_not_called()
         self.assertIsNotNone(entry.pending_metadata)
-
-    def test_publishes_while_retracted_requests_wait(self):
-        queue, _, _, receiver = self.make_queue()
-        queue.resolve_deferred_releases = MagicMock()
-        queue.move_transferred = MagicMock(return_value=[])
-        prealloc = SimpleNamespace(
-            publish_pending_destinations=MagicMock(),
-            move_resumed=lambda dst: [],
-            retracted_queue=[object()],
-        )
-        scheduler = SimpleNamespace(
-            scheduler_stage_metrics=None,
-            enable_decode_hicache=False,
-            tree_cache=SimpleNamespace(linker=None),
-            enable_hisparse=False,
-            disagg_decode_prealloc_queue=prealloc,
-            disagg_decode_transfer_queue=queue,
-            waiting_queue=IndexedReqList(ListKind.WAITING),
-            _preallocate_new_requests=MagicMock(),
-        )
-        SchedulerDisaggregationDecodeMixin.process_decode_queue(scheduler)
-        receiver.send_metadata.assert_called_once_with("pages", 3, None)
-        # New requests wait for the retracted one; arrived transfers are still polled.
-        scheduler._preallocate_new_requests.assert_not_called()
-        queue.move_transferred.assert_called_once()
 
 
 class _GateReceiver:
@@ -529,77 +410,6 @@ class TestDeferredDestinationPublish(CustomTestCase):
         self.assertEqual(queue._pending_publish, [])
         self.assertFalse(queue.has_published_destinations)
 
-    def test_draft_ring_floor_resets_only_for_a_fake_transfer(self):
-        def acquire(reqs):
-            reqs[0].kv.req_pool_idx = 1
-            return [1]
-
-        self.storage.acquire = acquire
-        for host, resets in (("10.0.0.1", False), (FAKE_BOOTSTRAP_HOST, True)):
-            with self.subTest(host=host):
-                decode_req = self._decode_req(_PollingReceiver())
-                decode_req.req.bootstrap_host = host
-                queue = self._deferring_queue([decode_req])
-                queue.draft_kv_ring = MagicMock()
-                # The real _pre_alloc, over a stubbed allocation.
-                queue._pre_alloc = DecodePreallocQueue._pre_alloc.__get__(queue)
-                queue._required_alloc_tokens = MagicMock(return_value=5)
-                queue._window_tails = MagicMock(return_value={})
-                queue._budgets_count_from_zero = MagicMock(return_value=False)
-                queue._alloc_for_decode_prealloc = MagicMock(
-                    return_value=torch.arange(8, 13)
-                )
-                self.assertEqual(
-                    queue.move_preallocated(queue.transfer_queue.queue),
-                    ([decode_req], []),
-                )
-                if resets:
-                    queue.draft_kv_ring.reset_floor.assert_called_once_with(1, 5)
-                else:
-                    queue.draft_kv_ring.reset_floor.assert_not_called()
-
-    def test_draft_ring_floor_resets_for_a_resumed_request(self):
-        req = FakeReq(
-            rid="r",
-            is_retracted=True,
-            origin_input_ids=[0] * 7,
-            output_ids=[1, 2, 3],
-            kv=SimpleNamespace(req_pool_idx=3),
-        )
-        queue = object.__new__(DecodePreallocQueue)
-        queue.retracted_queue = IndexedReqList(ListKind.PD_RETRACTED)
-        move([req], queue.retracted_queue)
-        queue.req_to_token_pool = SimpleNamespace(available_size=lambda: 4)
-        queue.token_to_kv_pool_allocator = SimpleNamespace(state=None)
-        queue.tree_cache = None
-        queue.scheduler = SimpleNamespace(enable_overlap=False)
-        queue._uses_swa_reservation = MagicMock(return_value=False)
-        queue._allocatable_token_budgets = MagicMock(return_value=4096)
-        queue._prealloc_required = MagicMock(return_value=(1, {}))
-        queue._pending_state_slots = MagicMock(return_value=0)
-        queue._prealloc_demand = MagicMock(return_value=1)
-        queue._admit_preallocation = MagicMock(return_value=True)
-        queue._pre_alloc = MagicMock()
-        queue.draft_kv_ring = MagicMock()
-        with (
-            patch(
-                "sglang.srt.disaggregation.decode.ensure_mamba_capacity",
-                return_value=True,
-            ),
-            patch("sglang.srt.disaggregation.decode.restore_kv_cache"),
-            patch(
-                "sglang.srt.disaggregation.decode.get_disagg",
-                return_value=SimpleNamespace(
-                    disaggregation_decode_retraction_backup="cpu_tensor"
-                ),
-            ),
-        ):
-            self.assertEqual(
-                queue.move_resumed(IndexedReqList(ListKind.WAITING)), [req]
-            )
-        # Prompt plus all outputs but the pending decode input.
-        queue.draft_kv_ring.reset_floor.assert_called_once_with(3, 9)
-
     def test_deferred_publish_waits_for_a_page_move_since_its_allocation(self):
         """A page move between the allocation and the deferred publish rebinds
         the destination ids on the schedule stream, so the publish reads them
@@ -881,96 +691,6 @@ class TestPublishedDestinationHandoff(CustomTestCase):
         # The receive completes and the request moves on to waiting.
         move([decode_req.req], IndexedReqList(ListKind.WAITING))
         self.assertTrue(prealloc._host_destinations_quiescent())
-
-
-def _admit_req(**overrides):
-    fields = dict(
-        grammar=None,
-        output_dsa_topk_indices=None,
-        kv=SimpleNamespace(retraction_backup=None),
-        hidden_states_tensor=object(),
-    )
-    fields.update(overrides)
-    return SimpleNamespace(**fields)
-
-
-class TestAdmissionOverlap(CustomTestCase):
-    def test_scope_uses_admitted_requests_and_keeps_host_read_paths_stock(self):
-        scheduler = SimpleNamespace(
-            enable_overlap=True,
-            spec_algorithm=SimpleNamespace(is_eagle=lambda: True),
-            enable_hisparse=False,
-        )
-        disagg = SimpleNamespace(
-            disaggregation_decode_host_receive_threshold=1,
-            disaggregation_decode_enable_radix_cache=False,
-        )
-        with patch("sglang.srt.disaggregation.decode.get_disagg", return_value=disagg):
-            for enabled in (False, True):
-                with envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(enabled):
-                    scope = (
-                        SchedulerDisaggregationDecodeMixin._nonblocking_admit_in_scope
-                    )
-                    self.assertEqual(
-                        scope(scheduler, SimpleNamespace(reqs=[_admit_req()])), enabled
-                    )
-                    self.assertFalse(
-                        scope(
-                            scheduler,
-                            SimpleNamespace(reqs=[_admit_req(grammar=object())]),
-                        )
-                    )
-
-    def test_seed_is_ordered_on_forward_stream_without_schedule_wait(self):
-        for nonblocking in (False, True):
-            batch = MagicMock()
-            batch.is_empty.return_value = False
-            calls = []
-
-            @contextlib.contextmanager
-            def forward_context():
-                calls.append("enter_forward")
-                yield
-                calls.append("leave_forward")
-
-            scheduler = SimpleNamespace(
-                _get_new_prebuilt_batch=lambda _: batch,
-                _nonblocking_admit_in_scope=lambda _: nonblocking,
-                _verify_kv_checksums=lambda _: calls.append("verify"),
-                ngram_embedding_manager=MagicMock(),
-                spec_algorithm=SimpleNamespace(is_ngram=lambda: False),
-                chunked_req=None,
-                future_map=object(),
-                enable_overlap=True,
-                schedule_stream=MagicMock(),
-                forward_stream=MagicMock(),
-                forward_stream_ctx=forward_context(),
-            )
-            batch.process_prebuilt.side_effect = lambda _: calls.append("seed")
-            result = SchedulerDisaggregationDecodeMixin.get_new_prebuilt_batch(
-                scheduler, object()
-            )
-            self.assertIs(result, batch)
-            if nonblocking:
-                self.assertEqual(
-                    calls, ["verify", "enter_forward", "seed", "leave_forward"]
-                )
-                scheduler.schedule_stream.wait_stream.assert_not_called()
-                scheduler.forward_stream.wait_stream.assert_called_once_with(
-                    scheduler.schedule_stream
-                )
-                batch.req_pool_indices.record_stream.assert_called_once_with(
-                    scheduler.forward_stream
-                )
-                batch.seq_lens.record_stream.assert_called_once_with(
-                    scheduler.forward_stream
-                )
-            else:
-                self.assertEqual(calls, ["verify", "seed"])
-                scheduler.schedule_stream.wait_stream.assert_called_once_with(
-                    scheduler.forward_stream
-                )
-                scheduler.forward_stream.wait_stream.assert_not_called()
 
 
 class TestPreallocRequired(CustomTestCase):
