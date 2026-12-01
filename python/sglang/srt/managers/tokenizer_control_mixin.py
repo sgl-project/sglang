@@ -183,6 +183,7 @@ def _merge_lora_update_results(results: List[LoRAUpdateOutput]) -> LoRAUpdateOut
 
 def _save_sharded_model_unsupported_reason() -> Optional[str]:
     parallel = get_parallel()
+    moe = get_exec().moe
     # ShardedStateLoader names files by tp_rank only, so these ranks would collide.
     if parallel.pp_size > 1:
         return "save_sharded_model does not support pipeline parallelism (pp_size > 1)."
@@ -194,14 +195,13 @@ def _save_sharded_model_unsupported_reason() -> Optional[str]:
     # over the full TP group would mismatch other ranks' collectives.
     if parallel.attn_dp_enabled and (
         parallel.enable_dp_attention_local_control_broadcast
-        or get_exec().moe.is_ep_scale_joiner
+        or moe.is_ep_scale_joiner
     ):
         return (
             "save_sharded_model does not support local DP-attention control "
             "broadcast or elastic EP joiners."
         )
     # The save records no expert placement; a reload starts from --init-expert-location.
-    moe = get_exec().moe
     if moe.enable_eplb or moe.ep_num_redundant_experts > 0:
         return (
             "save_sharded_model does not support EPLB or redundant experts "
