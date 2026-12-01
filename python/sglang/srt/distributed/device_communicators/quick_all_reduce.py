@@ -168,6 +168,9 @@ class QuickAllReduce:
         self.init_quick_all_reduce()
 
     def init_quick_all_reduce(self):
+        # Read before any return below and before init_custom_qr, so a malformed
+        # value can neither leave the handle open nor turn QuickReduce off.
+        self.first_min_bytes = self._read_first_min_bytes()
         # On RocM, bfloat16 kernels are slower than fp16
         # due to slower match operations
         # If environment variable is set to 1, we convert input to fp16
@@ -203,10 +206,6 @@ class QuickAllReduce:
         # A qr_max_size of 0 keeps the kernel default (2GB).
         self._ptr = ops.init_custom_qr(self.rank, self.world_size, qr_max_size)
         self.qr_max_size = qr_max_size if qr_max_size > 0 else ops.qr_max_size()
-        self.first_min_bytes = parse_first_min_bytes(
-            value=envs.SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES.get(),
-            world_size=self.world_size,
-        )
         if self.first_min_bytes > self.qr_max_size:
             logger.warning(
                 "SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES (%d) is above the quick "
@@ -216,6 +215,19 @@ class QuickAllReduce:
             )
         self.create_shared_buffer()
         self.disabled = False
+
+    def _read_first_min_bytes(self) -> int:
+        value = envs.SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES.get()
+        try:
+            return parse_first_min_bytes(value=value, world_size=self.world_size)
+        except ValueError:
+            if self.rank == 0:
+                logger.warning(
+                    "SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES=%r is not an integer or "
+                    "a list of world_size:bytes pairs, so it is ignored.",
+                    value,
+                )
+            return 0
 
     def create_shared_buffer(self):
         """
@@ -289,12 +301,15 @@ class QuickAllReduce:
 def parse_first_min_bytes(value: str, world_size: int) -> int:
     """Read SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES for ``world_size``: one
     integer for every world size, or ``world_size:bytes`` pairs such as
-    ``4:2097152,8:6291456``, where a world size that is not listed gets 0."""
+    ``4:2097152,8:6291456``, where a world size that is not listed gets 0.
+    Raises ``ValueError`` if any pair is malformed, also one for another world
+    size."""
     if ":" not in value:
         return int(value)
     min_bytes = 0
     for pair in value.split(","):
         size, _, pair_bytes = pair.partition(":")
+        pair_min_bytes = int(pair_bytes)
         if int(size) == world_size:
-            min_bytes = int(pair_bytes)
+            min_bytes = pair_min_bytes
     return min_bytes
