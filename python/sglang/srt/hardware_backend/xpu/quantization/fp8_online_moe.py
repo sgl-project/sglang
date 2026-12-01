@@ -11,7 +11,9 @@ quantized as soon as this rank's copy is complete, the way the online MXFP4
 so the weights and scales are the same.
 
 ``Fp8Config.get_quant_method`` selects ``XPUOnlineFp8MoEMethod`` on XPU when the
-checkpoint is not FP8.
+checkpoint is not FP8. Load formats that do not load through the parameters'
+weight loaders (``--load-format dummy`` among them) keep ``Fp8MoEMethod``'s
+allocation and quantize after loading.
 """
 
 from __future__ import annotations
@@ -22,11 +24,28 @@ from typing import Callable
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, scaled_fp8_quant
+from sglang.srt.configs.load_config import LoadFormat
 from sglang.srt.layers.quantization.dequantization import copy_missing_attrs
 from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
 from sglang.srt.layers.quantization.online_quantization import CopyNumelCounter
+from sglang.srt.runtime_context import get_model
 
 _NAMES = ("w13", "w2")
+# Formats whose loader calls each parameter's weight_loader. Others write the
+# parameters directly (dummy fills them in place), so the experts must exist.
+_WEIGHT_LOADER_FORMATS = tuple(
+    f.value
+    for f in (
+        LoadFormat.AUTO,
+        LoadFormat.SAFETENSORS,
+        LoadFormat.PT,
+        LoadFormat.NPCACHE,
+        LoadFormat.MISTRAL,
+        LoadFormat.FASTSAFETENSORS,
+        LoadFormat.INSTANTTENSOR,
+        LoadFormat.RUNAI_STREAMER,
+    )
+)
 
 
 class XPUOnlineFp8MoEMethod(Fp8MoEMethod):
@@ -44,8 +63,7 @@ class XPUOnlineFp8MoEMethod(Fp8MoEMethod):
             # The loader was not installed (padded experts).
             super().process_weights_after_loading_online_quant(layer)
             return
-        # Quantize what was not quantized while loading (an incomplete weight,
-        # or ``--load-format dummy``, which never calls the loader).
+        # Quantize what was not quantized while loading (an incomplete weight).
         for name in _NAMES:
             if getattr(layer, f"{name}_weight").dtype != fp8_dtype:
                 _quantize(layer, name)
@@ -54,11 +72,13 @@ class XPUOnlineFp8MoEMethod(Fp8MoEMethod):
 def _install_online_loader(method: Fp8MoEMethod, layer: torch.nn.Module) -> None:
     """Move w13 / w2 to the meta device and wrap their weight loaders.
 
-    Block-quantized, FP4 and padded expert weights keep quantizing after
-    loading. Sets ``layer.xpu_online_fp8_moe`` when the loaders are installed.
+    Block-quantized, FP4 and padded expert weights, and load formats that do
+    not call the weight loaders, keep quantizing after loading. Sets
+    ``layer.xpu_online_fp8_moe`` when the loaders are installed.
     """
     if (
-        method.block_quant
+        _load_format() not in _WEIGHT_LOADER_FORMATS
+        or method.block_quant
         or method.is_fp4_expert
         or getattr(layer.w13_weight, "weight_padded", False)
     ):
@@ -77,6 +97,11 @@ def _install_online_loader(method: Fp8MoEMethod, layer: torch.nn.Module) -> None
         setattr(layer, f"{name}_weight", meta)
     layer.xpu_online_fp8_moe_load_device = load_device
     layer.xpu_online_fp8_moe = True
+
+
+def _load_format() -> str:
+    load_format = get_model().load_format
+    return getattr(load_format, "value", load_format)
 
 
 def _online_weight_loader(
@@ -112,11 +137,13 @@ def _online_weight_loader(
                 weight, loaded_numel = source, 0
 
             # The original loader narrows for TP and maps experts, so count what
-            # it copies rather than what arrives.
+            # it copies rather than what arrives. FusedMoE.weight_loader_fused
+            # (use_weight_loader_fused) loads a whole w13 / w2 and takes no expert_id.
+            args = () if expert_id is None else (expert_id,)
             counter = CopyNumelCounter()
             with counter:
                 original_weight_loader(
-                    weight, loaded_weight, weight_name, shard_id, expert_id
+                    weight, loaded_weight, weight_name, shard_id, *args
                 )
             loaded_numel += counter.copied_numel
             if loaded_numel == weight.numel():
@@ -131,8 +158,8 @@ def _quantize(layer: torch.nn.Module, name: str) -> None:
     weight = getattr(layer, f"{name}_weight")
     source = weight
     if weight.is_meta:
-        # Never loaded: random values, as initialize_dummy_weights gives the
-        # unquantized weights.
+        # Never loaded (the checkpoint lacks this layer's experts): small random
+        # values, as initialize_dummy_weights gives unquantized weights.
         source = torch.empty_like(
             weight, device=layer.xpu_online_fp8_moe_load_device
         ).uniform_(-1e-3, 1e-3)

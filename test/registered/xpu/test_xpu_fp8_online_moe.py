@@ -16,6 +16,7 @@ from sglang.srt.hardware_backend.xpu.quantization.fp8_online_moe import (
 )
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
+from sglang.srt.model_loader.weight_utils import initialize_dummy_weights
 from sglang.srt.utils import is_xpu
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -28,6 +29,7 @@ INTERMEDIATE = 384
 NUM_EXPERTS = 4
 SHARD_DIM = {"w1": 0, "w3": 0, "w2": 1}
 FP8_MODULE = "sglang.srt.layers.quantization.fp8"
+ONLINE_MODULE = "sglang.srt.hardware_backend.xpu.quantization.fp8_online_moe"
 
 
 class _StubFusedMoE(torch.nn.Module):
@@ -43,8 +45,12 @@ class _StubFusedMoE(torch.nn.Module):
     _map_global_expert_id_to_local_expert_id = (
         FusedMoE._map_global_expert_id_to_local_expert_id
     )
+    # use_weight_loader_fused=True (GptOss, Inkling): a whole w13 / w2, no expert_id.
+    weight_loader_fused = FusedMoE.weight_loader_fused
 
     quant_config = None
+    scheme = None
+    use_flashinfer_trtllm_moe = False
     use_padded_loading = False
     use_presharded_weights = False
     uses_expert_location = False
@@ -92,9 +98,10 @@ def _checkpoint(num_experts=NUM_EXPERTS):
     return experts
 
 
-def _make(tp_size, tp_rank, xpu=True, ep_size=1, ep_rank=0):
+def _make(tp_size, tp_rank, xpu=True, ep_size=1, ep_rank=0, fused=False):
     """A layer as create_weights leaves it: ``XPUOnlineFp8MoEMethod``, or with
-    ``xpu=False`` the ``Fp8MoEMethod`` every other platform uses."""
+    ``xpu=False`` the ``Fp8MoEMethod`` every other platform uses. ``fused`` binds
+    ``FusedMoE.weight_loader_fused`` as FusedMoE does for use_weight_loader_fused."""
     cls = XPUOnlineFp8MoEMethod if xpu else Fp8MoEMethod
     method = cls(Fp8Config(is_checkpoint_fp8_serialized=False))
     layer = _StubFusedMoE(tp_size, tp_rank, ep_size, ep_rank)
@@ -106,7 +113,7 @@ def _make(tp_size, tp_rank, xpu=True, ep_size=1, ep_rank=0):
             hidden_size=HIDDEN,
             intermediate_size_per_partition=INTERMEDIATE // tp_size,
             params_dtype=torch.bfloat16,
-            weight_loader=layer.weight_loader,
+            weight_loader=layer.weight_loader_fused if fused else layer.weight_loader,
         )
     return method, layer
 
@@ -119,6 +126,16 @@ def _load(layer, order, ckpt):
         name = "w2_weight" if shard_id == "w2" else "w13_weight"
         param = params[name]
         param.weight_loader(param, ckpt[e][shard_id], name, shard_id, e)
+
+
+def _load_fused(layer, ckpt):
+    """GptOss-style load_weights: one [E, 2I, H] gate_up and one [E, H, I] down
+    tensor, through each parameter's weight_loader without an expert_id."""
+    w13 = torch.stack([torch.cat([e["w1"], e["w3"]]) for e in ckpt])
+    w2 = torch.stack([e["w2"] for e in ckpt])
+    params = dict(layer.named_parameters())
+    for name, shard_id, tensor in (("w13_weight", "w13", w13), ("w2_weight", "w2", w2)):
+        params[name].weight_loader(params[name], tensor, name, shard_id)
 
 
 def _process(method, layer):
@@ -146,6 +163,9 @@ class _BackendMocked(CustomTestCase):
         )
         backend.start()
         self.addCleanup(backend.stop)
+        load_format = mock.patch(f"{ONLINE_MODULE}._load_format", return_value="auto")
+        self.load_format = load_format.start()
+        self.addCleanup(load_format.stop)
 
 
 @unittest.skipUnless(is_xpu(), "needs an XPU device")
@@ -234,8 +254,38 @@ class TestXpuOnlineFp8MoE(_BackendMocked):
                 _process(method, layer)
                 self.assertSameWeights(layer, ref)
 
+    def test_fused_weight_loader(self):
+        # use_weight_loader_fused=True: FusedMoE.weight_loader_fused takes no expert_id.
+        ckpt = _checkpoint()
+        for tp_size, tp_rank in ((1, 0), (2, 0), (2, 1)):
+            with self.subTest(tp_size=tp_size, tp_rank=tp_rank):
+                ref_method, ref = _make(tp_size, tp_rank, xpu=False, fused=True)
+                _load_fused(ref, ckpt)
+                _process(ref_method, ref)
+
+                method, layer = _make(tp_size, tp_rank, fused=True)
+                self.assertTrue(layer.w13_weight.is_meta)
+                _load_fused(layer, ckpt)
+                self.assertEqual(layer.w13_weight.dtype, ref.w13_weight.dtype)
+                self.assertEqual(layer.w2_weight.dtype, ref.w2_weight.dtype)
+                _process(method, layer)
+                self.assertSameWeights(layer, ref)
+
+    def test_dummy_load_format(self):
+        # DummyModelLoader: initialize_dummy_weights(model), then
+        # process_weights_after_loading; the experts must be allocated for the first.
+        self.load_format.return_value = "dummy"
+        ref_method, ref = _make(1, 0, xpu=False)
+        method, layer = _make(1, 0)
+        self.assertFalse(getattr(layer, "xpu_online_fp8_moe", False))
+        self.assertFalse(layer.w13_weight.is_meta)
+        for m, l in ((ref_method, ref), (method, layer)):
+            initialize_dummy_weights(l)
+            _process(m, l)
+        self.assertSameWeights(layer, ref)
+
     def test_never_loaded_weight_is_materialized(self):
-        # --load-format dummy never calls the weight loader.
+        # The checkpoint never delivers this layer's experts.
         method, layer = _make(1, 0)
         _process(method, layer)
         for name in ("w13_weight", "w2_weight"):
