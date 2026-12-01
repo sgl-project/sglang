@@ -304,20 +304,23 @@ def _decode_partials(
             if WIDE == 0:
                 for tile in tl.range(big_lo, big_hi, num_stages=2):
                     m, l, acc = _interior_tile(
-                        q, m, l, acc, tile * INTERIOR, b, hk, d, scale, K, V, KScale, VScale,
-                        PageTable, SK0, SK1, SK2, SS0, SS1, SP, PAGE, INTERIOR, D, MXFP8,
+                        q, m, l, acc, tile * INTERIOR, b, hk, d, scale, K, V,
+                        KScale, VScale, PageTable, SK0, SK1, SK2, SS0, SS1, SP, PAGE,
+                        INTERIOR, D, MXFP8,
                     )  # fmt: skip
             elif wide:
                 for tile in tl.range(big_lo, big_hi, num_stages=2):
                     m, l, acc = _interior_tile(
-                        q, m, l, acc, tile * WIDE, b, hk, d, scale, K, V, KScale, VScale,
-                        PageTable, SK0, SK1, SK2, SS0, SS1, SP, PAGE, WIDE, D, MXFP8,
+                        q, m, l, acc, tile * WIDE, b, hk, d, scale, K, V,
+                        KScale, VScale, PageTable, SK0, SK1, SK2, SS0, SS1, SP, PAGE,
+                        WIDE, D, MXFP8,
                     )  # fmt: skip
             else:
                 for tile in tl.range(big_lo, big_hi, num_stages=2):
                     m, l, acc = _interior_tile(
-                        q, m, l, acc, tile * INTERIOR, b, hk, d, scale, K, V, KScale, VScale,
-                        PageTable, SK0, SK1, SK2, SS0, SS1, SP, PAGE, INTERIOR, D, MXFP8,
+                        q, m, l, acc, tile * INTERIOR, b, hk, d, scale, K, V,
+                        KScale, VScale, PageTable, SK0, SK1, SK2, SS0, SS1, SP, PAGE,
+                        INTERIOR, D, MXFP8,
                     )  # fmt: skip
     stat = (split * batch * QLEN + token) * (HEADS_K * GROUP) + qh
     tl.store(MPartial + stat, m, head_mask)
