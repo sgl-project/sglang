@@ -301,11 +301,17 @@ def exact_vae_convolutions(exact: bool):
         cudnn.deterministic, cudnn.benchmark = previous
 
 
-def flux3_vae_dtype(server_args: ServerArgs, package_config) -> torch.dtype:
-    """--component-precisions.vae, else the package's dtype"""
+def flux3_vae_dtype(
+    server_args: ServerArgs, package_config, *, decode: bool = False
+) -> torch.dtype:
+    """--component-precisions.vae, else --vae-decode-precision for the decoder,
+    else the package's dtype"""
     override = resolve_component_precision_override(server_args, "vae")
     if override is not None:
         return override
+    decode_precision = server_args.pipeline_config.vae_decode_precision
+    if decode and decode_precision is not None:
+        return precision_to_dtype(decode_precision, "vae_decode_precision")
     return precision_to_dtype(package_config.vae.dtype)
 
 
@@ -970,7 +976,9 @@ class Flux3ImageDecodeStage(PipelineStage):
                 self._component_stage_name(stage_name),
                 "vae",
                 phase="decode",
-                target_dtype=flux3_vae_dtype(server_args, self.package_config),
+                target_dtype=flux3_vae_dtype(
+                    server_args, self.package_config, decode=True
+                ),
                 memory_intensive=True,
                 keep_ready_after_warmup=True,
                 preferred_ready_after_request=keep,
