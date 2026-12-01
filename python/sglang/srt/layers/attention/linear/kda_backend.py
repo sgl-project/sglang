@@ -573,6 +573,72 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 dtype=torch.int32,
                 device=model_runner.device,
             )
+        self.rubin_pending = None
+        if envs.SGLANG_OPT_KDA_RUBIN_MTP_VERIFY.get():
+            self._init_rubin_verify(verify_backend)
+
+    def _init_rubin_verify(self, verify_backend) -> None:
+        """Lagged-state verify on TRT-LLM's Rubin kernel (kda_rubin_verify.py).
+
+        `temporal` and the conv windows lag each request by its pending drafts between
+        verifies, so every configuration with a reader of the main slot is refused here:
+        no_buffer radix (snapshots the main slot), PD (transfers it), the K3.1 megakernel
+        (its own verify and commit). extra_buffer tracking is materialized by the commit.
+        """
+        from sglang.kernels.ops.attention.linear.kda_rubin_verify import (
+            rubin_pending_caches,
+        )
+        from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+
+        mamba = get_exec().mamba
+        pool = self.state_pool
+        num_spec = (get_spec().speculative_num_draft_tokens or 0) - 1
+        reasons = [
+            reason
+            for reason, bad in (
+                ("needs SM107", torch.cuda.get_device_capability() != (10, 7)),
+                ("needs the nv_cutedsl verify backend", not verify_backend.is_nv_cutedsl()),
+                (
+                    "needs --enable-linear-replayssm-spec",
+                    pool is None or not getattr(pool, "replayssm_is_kda", False),
+                ),
+                (
+                    "needs the slot-indexed ReplaySSM ring (no unified memory)",
+                    pool is not None and getattr(pool, "replayssm_request_ring", False),
+                ),
+                ("needs 1..7 drafts", not 1 <= num_spec <= 7),
+                ("needs topk 1", (get_spec().speculative_eagle_topk or 1) != 1),
+                ("PD transfers the lagged state", get_disagg().disaggregation_mode != "null"),
+                (
+                    "no_buffer radix snapshots the lagged main slot",
+                    not get_memory().disable_radix_cache
+                    and mamba.mamba_radix_cache_strategy != "extra_buffer",
+                ),
+                ("the megakernel owns the KDA verify", megakernel_enabled()),
+            )
+            if bad
+        ]
+        if reasons:
+            raise ValueError(
+                "SGLANG_OPT_KDA_RUBIN_MTP_VERIFY: " + "; ".join(reasons)
+            )
+        state = pool.get_speculative_mamba2_params_all_layers()
+        if state.temporal.dtype != torch.float32:
+            raise ValueError("SGLANG_OPT_KDA_RUBIN_MTP_VERIFY: needs an fp32 SSM state")
+        self.rubin_num_spec = num_spec
+        self.rubin_caches = rubin_pending_caches(
+            state.replayssm_rawk, state.replayssm_rawv, state.replayssm_g, num_spec
+        )
+        # Slot-indexed; the extra last entry absorbs -1 rows.
+        self.rubin_pending = torch.zeros(
+            state.temporal.shape[1] + 1, dtype=torch.int32, device=self.device
+        )
+        rank0_log("KDA Rubin MTP verify enabled (lagged state, no post-verify fold).")
+
+    def _rubin_reset_pending(self, cache_indices: torch.Tensor) -> None:
+        # Extend writes a fresh state and conv window: nothing pending.
+        if self.rubin_pending is not None:
+            self.rubin_pending[cache_indices.long()] = 0
 
     @staticmethod
     def _can_fuse_accept_state(verify_backend) -> bool:
@@ -716,6 +782,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 "track tables"
             )
             track_rows = self._prefill_graph_track_rows(forward_batch)
+        self._rubin_reset_pending(cache_indices)
         meta.fill(
             extend_seq_lens=list(forward_batch.extend_seq_lens_cpu),
             cache_indices=cache_indices,
@@ -763,6 +830,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # An eager forward never runs on a graph bucket's tables.
         self.prefill_graph_metadata = None
         super().init_forward_metadata(forward_batch)
+        if forward_batch.forward_mode.is_extend_without_speculative():
+            self._rubin_reset_pending(self.forward_metadata.mamba_cache_indices)
         if (
             self.kernel_dispatcher.extend_kernel.wants_int64_query_start_loc
             and forward_batch.forward_mode.is_extend_without_speculative()
@@ -1313,6 +1382,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
         mamba_cache_params = self.state_layer_cache(layer.layer_id)
         conv_states = mamba_cache_params.conv[0]
         ssm_states = mamba_cache_params.temporal
+        if self.rubin_pending is not None:
+            return self._run_rubin_verify(
+                layer, forward_batch, mixed_qkv, a, b, conv_states, ssm_states
+            )
         intermediate_state_cache = getattr(mamba_cache_params, "intermediate_ssm", None)
         # ReplaySSM: intermediate_ssm is intentionally None (the ring + commit-time
         # fold replace the per-step snapshots). Pass None to the verify kernel so it
@@ -1808,6 +1881,62 @@ class KDAAttnBackend(MambaAttnBackendBase):
             ring.device == mixed_qkv.device
             for ring in (replayssm_rawv, replayssm_rawk, replayssm_g, replayssm_beta)
         )
+
+    def _run_rubin_verify(
+        self, layer, forward_batch, mixed_qkv, a, b, conv_states, ssm_states
+    ) -> torch.Tensor:
+        from sglang.kernels.ops.attention.linear.kda_rubin_verify import (
+            rubin_kda_verify,
+        )
+
+        fm = self.forward_metadata
+        onorm_gate = getattr(layer, "_k3_onorm_gate", None)
+        fused_static = getattr(layer, "_k3_fused_decode_args", None)
+        if (
+            forward_batch.ragged_verify_layout is not None
+            or fm.retrieve_parent_token is not None
+            or onorm_gate is None
+            or fused_static is None
+            or forward_batch.spec_info.draft_token_num != self.rubin_num_spec + 1
+        ):
+            # The committed state is lagged: no per-call fallback exists.
+            raise RuntimeError(
+                "Rubin KDA verify needs a dense chain verify with the fused output norm"
+            )
+        batch_size = fm.query_start_loc.shape[0] - 1
+        seq_len = mixed_qkv.shape[0]
+        h, dk = layer.num_v_heads, layer.head_k_dim
+        x_q, x_k, x_v = mixed_qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
+        w_q, w_k, w_v = layer.conv_weights.split(
+            [layer.q_dim, layer.k_dim, layer.v_dim], dim=0
+        )
+        out = rubin_kda_verify(
+            x_q=x_q.reshape(1, seq_len, h, dk),
+            x_k=x_k.reshape(1, seq_len, h, dk),
+            x_v=x_v.reshape(1, seq_len, h, layer.head_v_dim),
+            w_q=w_q,
+            w_k=w_k,
+            w_v=w_v,
+            conv_state=conv_states,
+            g=a.reshape(1, seq_len, h, dk),
+            beta=b,
+            A_log=layer.A_log.reshape(-1),
+            dt_bias=layer.dt_bias.reshape(-1),
+            recurrent_state=ssm_states,
+            caches=self.rubin_caches.layer(
+                self.state_layer(layer.layer_id).view_layer_id
+            ),
+            slots=fm.mamba_cache_indices[:batch_size].to(torch.int32),
+            pending=self.rubin_pending,
+            num_spec=self.rubin_num_spec,
+            lower_bound=float(layer.lower_bound),
+            scale=layer.head_q_dim**-0.5,
+            onorm_gate=onorm_gate.reshape(1, seq_len, h, layer.head_v_dim),
+            onorm_weight=fused_static[5],
+            onorm_eps=fused_static[6],
+        )
+        layer._k3_onorm_consumed = True
+        return out
 
     def _can_run_dspark_cutedsl_mtp(
         self,

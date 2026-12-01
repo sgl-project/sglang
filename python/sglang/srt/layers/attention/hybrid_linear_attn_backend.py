@@ -1864,6 +1864,24 @@ class HybridLinearAttnBackend(AttentionBackend):
         mamba_pool = self.linear_attn_backend.state_pool
         mamba_caches = mamba_pool.get_speculative_mamba2_params_all_layers()
 
+        rubin_pending = getattr(self.linear_attn_backend, "rubin_pending", None)
+        if rubin_pending is not None:
+            from sglang.kernels.ops.attention.linear.kda_rubin_verify import (
+                commit_kda_rubin_after_verify,
+            )
+
+            commit_kda_rubin_after_verify(
+                temporal=mamba_caches.temporal,
+                conv=mamba_caches.conv[0],
+                caches=self.linear_attn_backend.rubin_caches,
+                pending=rubin_pending,
+                state_batch_indices=state_indices_tensor,
+                accept_lens=last_correct_step_indices + 1,
+                mamba_track_indices=mamba_track_indices,
+                mamba_steps_to_track=mamba_steps_to_track,
+            )
+            return
+
         # ReplaySSM-KDA: the accepted drafts live in the ring (written during
         # verify); no intermediate_ssm is allocated. Replay the accepted
         # prefix into `temporal` instead of scattering an intermediate state.
