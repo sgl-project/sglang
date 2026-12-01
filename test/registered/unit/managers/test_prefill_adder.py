@@ -1250,6 +1250,92 @@ class TestPrefillAdder(CustomTestCase):
                 else:
                     defer.assert_called_once_with(req, "mamba")
 
+    def _assert_swap(self, adder, running_batch, req, *, released):
+        """With the batch full, ``req``'s preemption releases only if
+        ``released``."""
+        admits = adder.preempt_after_matching(
+            req, needs_row=True, has_chunked_req=False, truncation_align_size=None
+        )
+        self.assertEqual(admits, released)
+        self.assertEqual(running_batch.release_req.called, released)
+
+    def test_preemption_releases_nothing_the_queue_cannot_take_back(self):
+        """A resumable victim with no room in the waiting queue would end in a
+        503, so the queue is asked first; an aborted victim needs no room."""
+        for resumable, room in ((True, False), (True, True), (False, True)):
+            with self.subTest(resumable=resumable, room=room):
+                low = self.create_mock_req("low", priority=0, max_new_tokens=16)
+                low.resumable_by_reprefill = resumable
+                adder, running_batch = self._shared_preemption_adder([low])
+                running_batch.release_req.return_value = resumable
+                adder.can_requeue = MagicMock(return_value=room)
+                new_req = self.create_shared_req("new")
+                new_req.priority = 5
+
+                self._assert_swap(adder, running_batch, new_req, released=room)
+                adder.can_requeue.assert_called_once_with(
+                    [low] if resumable else [], [new_req]
+                )
+
+    def test_preemption_releases_nothing_the_delayer_would_hold_back(self):
+        """A delayed pass prefills no one, so the delayer is asked before the
+        release, about the batch as it stands without the victim."""
+        for allow in (False, True):
+            with self.subTest(allow=allow):
+                low = self.create_mock_req("low", priority=0, max_new_tokens=16)
+                adder, running_batch = self._shared_preemption_adder([low])
+                running_batch.batch_size.return_value = 1
+                delayer = MagicMock()
+                delayer.negotiate_should_allow_prefill.return_value = allow
+                adder.prefill_delayer_single_pass = delayer
+                new_req = self.create_shared_req("new")
+                new_req.priority = 5
+
+                self._assert_swap(adder, running_batch, new_req, released=allow)
+                kwargs = delayer.negotiate_should_allow_prefill.call_args.kwargs
+                self.assertEqual(kwargs["running_batch"], 0)
+
+    def test_preemption_waits_for_a_load_back_in_flight_on_the_anchor(self):
+        """Load-back defers a request whose anchor is still loading, so no one
+        is released for it until that load ends."""
+        for waits in (True, False):
+            with self.subTest(waits=waits):
+                low = self.create_mock_req("low", priority=0, max_new_tokens=16)
+                adder, running_batch = self._shared_preemption_adder([low])
+                new_req = self.create_shared_req("new")
+                new_req.priority = 5
+                new_req.needs_host_load_back.return_value = True
+                new_req.best_match_node = MagicMock()
+                self.mock_tree_cache.load_back_waits = lambda req: waits
+                adder.memory_budget.load_back_fits = lambda **kwargs: True
+
+                with patch.object(
+                    schedule_policy, "UnifiedRadixCache", type(self.mock_tree_cache)
+                ):
+                    self._assert_swap(adder, running_batch, new_req, released=not waits)
+
+    def test_preemption_releases_nothing_for_an_ignore_eos_chunk_of_no_tokens(self):
+        """An ignore-EOS chunk limit below the cut grid runs no chunk, so no one
+        is released for it."""
+        self.mock_tree_cache.disable = True
+        for grid in (64, 1):
+            with self.subTest(grid=grid):
+                low = self.create_mock_req("low", priority=0, max_new_tokens=16)
+                low.origin_input_ids = list(range(4))
+                adder, running_batch = self._shared_preemption_adder([low])
+                adder.is_hybrid_swa = False
+                adder.memory_budget.ignore_eos_decode_fits = (
+                    lambda req_states, **kwargs: len(req_states) == 1
+                )
+                adder.mamba_chunk_grid, adder.strict_chunk_grid = grid, True
+                new_req = self.create_shared_req("new")
+                new_req.priority = 5
+                new_req.sampling_params.ignore_eos = True
+                new_req.full_untruncated_fill_ids = list(range(32))
+                new_req.origin_input_ids = list(range(32))
+
+                self._assert_swap(adder, running_batch, new_req, released=grid == 1)
+
     def test_preemption_aborts_a_victim_that_cannot_resume(self):
         """A victim whose release finds no KV backup or rebuild is aborted, not
         requeued: requeueing it would resume a request whose KV is gone."""

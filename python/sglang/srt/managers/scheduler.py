@@ -4014,6 +4014,38 @@ class Scheduler(
         self._retry_storage_prefetch(req)
         return True
 
+    def can_requeue_preempted(
+        self, preempted: Sequence[Req], admitted: Sequence[Req]
+    ) -> bool:
+        """Whether `_abort_on_queued_limit` lets every one of ``preempted`` back
+        into the waiting queue once the ``admitted`` requests have left it."""
+        # Only this queue has a limit.
+        if (
+            self.max_queued_requests is None
+            or self.disaggregation_mode != DisaggregationMode.NULL
+        ):
+            return True
+        num_leaving = sum(r in self.waiting_queue for r in admitted)
+        overflow = (
+            len(self.waiting_queue)
+            - num_leaving
+            + len(preempted)
+            - self.max_queued_requests
+        )
+        if overflow <= 0 or not preempted:
+            return True
+        # A full queue gives up its least preferred request to a preferred one,
+        # so each request over the limit needs a waiting one below all preempted.
+        direction = 1 if self.schedule_low_priority_values_first else -1
+        least_preferred = max(direction * r.priority for r in preempted)
+        leaving = set(admitted)
+        num_outranked = sum(
+            direction * r.priority > least_preferred
+            for r in self.waiting_queue
+            if r not in leaving
+        )
+        return num_outranked >= overflow
+
     def requeue_preempted(self, adder: PrefillAdder) -> None:
         """Requeue the requests a prefill pass preempted, and abort the ones it
         could not resume."""
@@ -4836,6 +4868,7 @@ class Scheduler(
             prefill_tile_block_m=prefill_tile_block_m,
             request_retirer=self.request_retirer,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
+            can_requeue=self.can_requeue_preempted,
         )
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
@@ -4938,6 +4971,9 @@ class Scheduler(
                 req.beam_group.beam_width if req.beam_group is not None else None
             )
             num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
+            if self.enable_priority_preemption and adder.preempts_by_demand:
+                # An earlier release may have freed more rows than were taken since.
+                running_batch.batch_is_full = False
             if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
                 running_bs,
                 candidate_beam_width,

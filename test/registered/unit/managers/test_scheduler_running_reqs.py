@@ -1,3 +1,4 @@
+import itertools
 import unittest
 from array import array
 from functools import partial
@@ -17,6 +18,7 @@ from sglang.test.test_utils import (
 maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
@@ -48,6 +50,13 @@ def _req(rid):
     return Req(rid, "", array("q", [1, 2, 3]), SamplingParams())
 
 
+def _queued_req(rid, priority):
+    req = _req(rid)
+    req.priority = priority
+    req.time_stats.wait_queue_entry_time = 0.0
+    return req
+
+
 def _finish(req):
     req.finished_reason = FINISH_LENGTH(length=1)
 
@@ -64,6 +73,64 @@ def _batch(reqs, mode, chunked_req=None):
     batch.seq_lens_cpu = torch.full((n,), 4)
     batch.orig_seq_lens = torch.full((n,), 4, dtype=torch.int32)
     return batch
+
+
+def _waiting_req():
+    return SimpleNamespace(
+        owner_list=None,
+        beam_group=None,
+        token_indices_to_pool=None,
+        init_next_round_input=Mock(),
+        kv=SimpleNamespace(holds_kv=False, holds_mamba=False),
+    )
+
+
+class _PassSeen(Exception):
+    pass
+
+
+def _prepare_preempting_pass(s, adder_class, waiting):
+    """Let `_get_new_batch_prefill_raw` of ``s`` offer ``waiting`` to
+    ``adder_class`` with priority preemption on."""
+    s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
+    s.enable_priority_preemption = True
+    s.is_hybrid_swa = False
+    move(waiting, s.waiting_queue)
+    s.min_free_slots_delayer = None
+    s.policy = Mock(
+        _bounded_active=False,
+        calc_priority=lambda waiting, *args, **kwargs: list(waiting),
+        admission_candidates=lambda waiting: iter(waiting),
+        prefill_token_budget=lambda **kwargs: None,
+    )
+    s.disagg_prefill_bootstrap_queue = None
+    s.chunked_prefill_size = 8192
+    s.dynamic_chunk_sizer = None
+    s.tp_worker = SimpleNamespace(
+        model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
+    )
+    s.get_prefill_adder_class = lambda: adder_class
+    s.request_retirer = None
+    s.page_size = 1
+    s.tree_cache = SimpleNamespace(buffer_pipeline=None)
+    s.token_to_kv_pool_allocator = SimpleNamespace(
+        state_slots=None, pools_share_memory=False
+    )
+    s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
+    s.max_prefill_tokens = 1 << 20
+    s.is_mixed_chunk = False
+    s.priority_scheduling_preemption_threshold = 0
+    s.max_prefill_bs = 0
+    s.max_running_requests = 4
+    s.enable_lora = False
+    s.enable_hicache_storage = False
+    s.enable_unified_cache_external_linker = False
+    s.enable_lmcache = False
+    s.truncation_align_size = None
+    s.uocr_runtime = None
+    s._set_or_validate_priority = Mock(return_value=True)
+    s._abort_on_queued_limit = Mock(return_value=False)
+    s._prefetch_kvcache = Mock()
 
 
 class _ForwardLaunched(Exception):
@@ -379,17 +446,52 @@ class TestRunningReqsHooks(CustomTestCase):
         must preempt, and only once the request's prompt is prepared."""
         self._assert_preempted_victim_requeued(free_rows=1)
 
+    def test_a_row_preemption_freed_serves_the_next_candidate(self):
+        """A release may free more rows than its request takes, so the next
+        candidate preempts for a row only if it lacks one itself."""
+        asked = []
+
+        class _Adder(PrefillAdder):
+            preempts_by_demand = True
+
+            def __init__(self, *_, **__):
+                self.can_run_list = []
+                self.preempt_list = []
+                self.preempt_aborted = []
+
+            def budget_state(self):
+                return AddReqResult.CONTINUE
+
+            def preempt_before_matching(self, req):
+                return True
+
+            def preempt_after_matching(self, req, *, needs_row, **_):
+                asked.append(needs_row)
+                if len(asked) == 2:
+                    raise _PassSeen
+                return True
+
+            def add_one_req(self, req, **_):
+                self.can_run_list.append(req)
+                return AddReqResult.CONTINUE
+
+        s = _scheduler()
+        _prepare_preempting_pass(s, _Adder, [_waiting_req(), _waiting_req()])
+        # Before the loop, then none for the first candidate; its release leaves
+        # one spare for the second.
+        s.get_num_allocatable_reqs = Mock(side_effect=[1, 0, 2])
+
+        with self.assertRaises(_PassSeen):
+            s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+
+        self.assertEqual(asked, [True, False])
+
     def _assert_preempted_victim_requeued(self, *, free_rows):
         s = _scheduler()
         victim, other = _req("v"), _req("o")
         running_batch = ScheduleBatch(reqs=[victim, other])
         move(running_batch.reqs, s.running_reqs)
-        waiting = SimpleNamespace(
-            owner_list=None,
-            beam_group=None,
-            init_next_round_input=Mock(),
-            kv=SimpleNamespace(holds_mamba=False),
-        )
+        waiting = _waiting_req()
 
         class _Adder(PrefillAdder):
             def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
@@ -397,6 +499,8 @@ class TestRunningReqsHooks(CustomTestCase):
                 self.can_run_list = []
                 self.preempt_list = []
                 self.preempt_aborted = []
+
+            preempts_by_demand = True
 
             def budget_state(self):
                 return AddReqResult.CONTINUE
@@ -412,46 +516,8 @@ class TestRunningReqsHooks(CustomTestCase):
             def add_one_req(self, req, **_):
                 return AddReqResult.NO_TOKEN
 
-        s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
-        s.enable_priority_preemption = True
-        s.is_hybrid_swa = False
-        move([waiting], s.waiting_queue)
-        s.min_free_slots_delayer = None
+        _prepare_preempting_pass(s, _Adder, [waiting])
         s.get_num_allocatable_reqs = lambda *args, **kwargs: free_rows
-        s.policy = Mock(
-            _bounded_active=False,
-            calc_priority=lambda waiting, *args, **kwargs: list(waiting),
-            admission_candidates=lambda waiting: iter(waiting),
-            prefill_token_budget=lambda **kwargs: None,
-        )
-        s.disagg_prefill_bootstrap_queue = None
-        s.chunked_prefill_size = 8192
-        s.dynamic_chunk_sizer = None
-        s.tp_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
-        )
-        s.get_prefill_adder_class = lambda: _Adder
-        s.request_retirer = None
-        s.page_size = 1
-        s.tree_cache = SimpleNamespace(buffer_pipeline=None)
-        s.token_to_kv_pool_allocator = SimpleNamespace(
-            state_slots=None, pools_share_memory=False
-        )
-        s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
-        s.max_prefill_tokens = 1 << 20
-        s.is_mixed_chunk = False
-        s.priority_scheduling_preemption_threshold = 0
-        s.max_prefill_bs = 0
-        s.max_running_requests = 4
-        s.enable_lora = False
-        s.enable_hicache_storage = False
-        s.enable_unified_cache_external_linker = False
-        s.enable_lmcache = False
-        s.truncation_align_size = None
-        s.uocr_runtime = None
-        s._set_or_validate_priority = Mock(return_value=True)
-        s._abort_on_queued_limit = Mock(return_value=False)
-        s._prefetch_kvcache = Mock()
 
         new_batch, _ = s._get_new_batch_prefill_raw(None, running_batch)
 
@@ -477,6 +543,79 @@ class TestRunningReqsHooks(CustomTestCase):
             with self.assertRaisesRegex(RuntimeError, r"launched with \[\]"):
                 never_launched = _batch([_req("c")], ForwardMode.DECODE)
                 s.process_batch_result(never_launched, MagicMock())
+
+
+class TestRequeuePreempted(CustomTestCase):
+    def test_queue_check_agrees_with_the_queue_limit(self):
+        """Preemption releases only requests the queue takes back, so the check
+        must say yes exactly when `_abort_on_queued_limit` then queues them all,
+        whatever order they come back in."""
+        priorities = (0, 1, 2)
+        cases = itertools.product(
+            (1, 2, 3),  # limit
+            itertools.product(priorities, repeat=2),  # other waiting requests
+            ((p,) for p in priorities),  # one preempted request
+            (False, True),  # lower values first
+        )
+        two_preempted = itertools.product(
+            (1, 2, 3),
+            itertools.product(priorities, repeat=2),
+            itertools.permutations(priorities, 2),
+            (False, True),
+        )
+        answers = set()
+        for limit, others, preempted, low_first in [*cases, *two_preempted]:
+            for num_others in range(min(limit, len(others) + 1)):
+                s = _scheduler()
+                s.max_queued_requests = limit
+                s.enable_priority_scheduling = True
+                s.schedule_low_priority_values_first = low_first
+                aborted = []
+
+                def abort(req, *, message):
+                    aborted.append(req.rid)
+                    if req.owner_list is s.waiting_queue:
+                        move([req], s.running_reqs)
+
+                s._abort_unavailable = abort
+                admitted = _queued_req("admitted", 2)
+                queue = [admitted] + [
+                    _queued_req(f"other{i}", p)
+                    for i, p in enumerate(others[:num_others])
+                ]
+                move(queue, s.waiting_queue)
+                victims = [
+                    _queued_req(f"victim{i}", p) for i, p in enumerate(preempted)
+                ]
+                fits = s.can_requeue_preempted(victims, [admitted])
+                move([admitted], s.running_reqs)
+
+                for victim in victims:
+                    if not s._abort_on_queued_limit(victim):
+                        move([victim], s.waiting_queue)
+                        # Queued after the others, so a tie evicts it first.
+                        victim.time_stats.wait_queue_entry_time = 1.0
+
+                kept = not any(rid.startswith("victim") for rid in aborted)
+                self.assertEqual(
+                    fits, kept, (limit, others[:num_others], preempted, low_first)
+                )
+                answers.add((fits, len(aborted) > 0))
+        # Refused, queued into free slots, and queued over an outranked request.
+        self.assertEqual(answers, {(False, True), (True, False), (True, True)})
+
+    def test_a_dllm_pass_that_admits_nothing_still_requeues(self):
+        """Preempted requests are released already, so a pass that admits no one
+        must still queue them."""
+        adder = SimpleNamespace(can_run_list=[])
+        s = MagicMock(enable_priority_preemption=True)
+        s._should_skip_prefill.return_value = False
+        s._create_dllm_prefill_adder.return_value = adder
+
+        batch = SchedulerDllmMixin.get_new_batch_dllm(s, ScheduleBatch(reqs=[]), [])
+
+        self.assertIsNone(batch)
+        s._update_state_for_batch.assert_called_once_with(adder)
 
 
 class TestPriorityPreemptionUnderUnifiedMemory(CustomTestCase):

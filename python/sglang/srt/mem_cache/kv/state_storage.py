@@ -117,13 +117,14 @@ class StateStorage:
         )
 
     def held_request_slots(self, table, req: Req) -> int:
-        """Slots the request holds before acquire: its working and tracking
-        slots once taken, and the cached checkpoint its working copy is made
-        from; with `pending_request_slots`, every slot it occupies once acquired."""
+        """Slots the request holds: its working slot, its occupied tracking
+        slots (lazy mode holds a second one around a boundary) and the cached
+        checkpoint its working copy is made from; before acquire, with
+        `pending_request_slots`, every slot it occupies once acquired."""
         return (
             int(req.kv.holds_mamba)
             + (
-                table.mamba_initial_tracking_slots
+                req.kv.mamba_ping_pong_empty.count(False)
                 if table.enable_mamba_extra_buffer
                 and req.kv.mamba_ping_pong_track_buffer is not None
                 else 0

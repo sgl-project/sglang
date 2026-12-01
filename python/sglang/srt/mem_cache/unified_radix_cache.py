@@ -4684,10 +4684,7 @@ class UnifiedRadixCache(BasePrefixCache):
             # ongoing_load_back is keyed by anchor. A host-only mamba
             # checkpoint stays off the device after its load, so another
             # request can reach this anchor before the first H->D is acked.
-            if (
-                self._mamba_host_only_checkpoint()
-                and best_match_node_id in self.ongoing_load_back
-            ):
+            if self._anchor_load_in_flight(best_match_node_id):
                 return None
             if self.load_back(best_match_node_id, mem_quota, req=req):
                 new_indices = self.tree_core.collect_full_device_indices(
@@ -4704,6 +4701,18 @@ class UnifiedRadixCache(BasePrefixCache):
                 return len(new_indices), best_match_node_id
 
         return 0, last_best_match_device_node_id
+
+    def _anchor_load_in_flight(self, node_id: NodeId) -> bool:
+        return self._mamba_host_only_checkpoint() and node_id in self.ongoing_load_back
+
+    def load_back_waits(self, req: Req) -> bool:
+        """Whether `init_load_back` would defer ``req`` to a later pass because
+        an earlier load-back from its anchor is still in flight."""
+        if self.buffer_pipeline is not None or (
+            self.linker is not None and self.linker.has_hit(req.rid)
+        ):
+            return False
+        return self._anchor_load_in_flight(req.best_match_node)
 
     def load_back_is_cache_owned(self) -> bool:
         # Linker-loaded slots stay request-owned until the load succeeds.

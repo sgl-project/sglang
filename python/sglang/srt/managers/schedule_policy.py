@@ -1131,6 +1131,7 @@ class PrefillAdder:
         prefill_tile_block_m: int = 64,
         request_retirer: Optional[RequestRetirer] = None,
         kv_awaiting_transfer: bool = False,
+        can_requeue: Optional[Callable[[Sequence[Req], Sequence[Req]], bool]] = None,
     ):
         self.page_size = page_size
         self.mamba_chunk_grid = mamba_prefill_chunk_grid(tree_cache)
@@ -1152,6 +1153,9 @@ class PrefillAdder:
         self.request_retirer = request_retirer
         # Finished prefills hold KV until decode pulls it (PD prefill).
         self.kv_awaiting_transfer = kv_awaiting_transfer
+        # Whether the waiting queue takes back preempted requests (first
+        # argument) once the admitted ones (second) leave it; None: no limit.
+        self.can_requeue = can_requeue
         self.new_token_ratio = new_token_ratio
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
@@ -2060,36 +2064,16 @@ class PrefillAdder:
         ):
             return AddReqResult.NO_TOKEN
 
-        if (self.prefill_delayer_single_pass is not None) and (
-            not self.prefill_delayer_single_pass.negotiate_should_allow_prefill(
-                local_prefillable=True,
-                running_batch=self.running_batch.batch_size(),
-                max_prefill_bs=self.max_prefill_bs,
-                max_running_requests=self.max_running_requests,
-                waiting_queue_len=self.waiting_queue_len,
-            )
-        ):
+        if not self._prefill_delayer_allows():
             return AddReqResult.OTHER
 
+        extend_len = self._select_ignore_eos_extend(req, chunk_limit)
+        if isinstance(extend_len, AddReqResult):
+            return extend_len
+
         if self.dllm_config is not None:
-            if self.rem_dllm_tokens <= 0:
-                return AddReqResult.OTHER
-
-            if (
-                tile_stop := self._check_prefill_tile_budget(cand_extend_input_len)
-            ) is not None:
-                return tile_stop
-
             self._add_dllm_req(req)
-        elif (
-            chunk_limit is None  # chunked prefill is disabled
-            or cand_extend_input_len <= chunk_limit  # it is the last chunk
-        ):
-            if (
-                tile_stop := self._check_prefill_tile_budget(cand_extend_input_len)
-            ) is not None:
-                return tile_stop
-
+        elif extend_len == cand_extend_input_len:
             # Non-chunked prefill — the whole sequence is committed this iter.
             if not self._kv_shard_reserve_scratch(
                 prefix_len=req.prefix_len,
@@ -2110,39 +2094,28 @@ class PrefillAdder:
                 cached_tokens=req.prefix_len,
             )
         else:
-            if chunk_limit <= 0:
-                return AddReqResult.OTHER
-
             # Chunked prefill
-            trunc_len = self.floor_chunked_tokens(chunk_limit, cand_extend_input_len)
-            if trunc_len <= 0:
-                return AddReqResult.OTHER
-
-            if (tile_stop := self._check_prefill_tile_budget(trunc_len)) is not None:
-                return tile_stop
-
-            # Reserve after the tile gate so rejected requests consume no scratch.
             # A streaming session lends its prefix even with the radix cache disabled.
             if not self._kv_shard_reserve_scratch(
-                prefix_len=req.prefix_len, extend_len=trunc_len
+                prefix_len=req.prefix_len, extend_len=extend_len
             ):
                 return AddReqResult.OTHER
 
-            req.extend_end = req.prefix_len + trunc_len
+            req.extend_end = req.prefix_len + extend_len
             self.can_run_list.append(req)
             self.new_chunked_req = req
             self._update_prefill_budget(
                 0,
-                trunc_len,
+                extend_len,
                 0,
                 req.retracted_stain,
                 state_slots=self._state_slots_for_req(req),
                 request_rows=self._request_rows_for_req(req),
                 request_slot_reserve=self._request_slot_reserve_for_req(
-                    req, extend_input_len=trunc_len
+                    req, extend_input_len=extend_len
                 ),
                 # A budget that admitted the whole request commits the rest.
-                unfinished_input_len=cand_extend_input_len - trunc_len,
+                unfinished_input_len=cand_extend_input_len - extend_len,
                 deferred_max_new_tokens=min(
                     req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS
                 ),
@@ -2151,6 +2124,38 @@ class PrefillAdder:
             )
 
         return self.budget_state()
+
+    def _select_ignore_eos_extend(
+        self, req: Req, chunk_limit: Optional[int]
+    ) -> int | AddReqResult:
+        """The extend length one ignore-EOS admission runs this pass, or the
+        refusal its compute budgets give."""
+        extend_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        if self.dllm_config is not None:
+            if self.rem_dllm_tokens <= 0:
+                return AddReqResult.OTHER
+        elif chunk_limit is not None and extend_len > chunk_limit:
+            if chunk_limit <= 0:
+                return AddReqResult.OTHER
+            extend_len = self.floor_chunked_tokens(chunk_limit, extend_len)
+            if extend_len <= 0:
+                return AddReqResult.OTHER
+        if (tile_stop := self._check_prefill_tile_budget(extend_len)) is not None:
+            return tile_stop
+        return extend_len
+
+    def _prefill_delayer_allows(self, *, leaving: int = 0) -> bool:
+        """Ask the prefill delayer, if any, to let this pass prefill, as it
+        stands once ``leaving`` running requests are preempted. The first
+        answer of a pass holds for the rest of it."""
+        delayer = self.prefill_delayer_single_pass
+        return delayer is None or delayer.negotiate_should_allow_prefill(
+            local_prefillable=True,
+            running_batch=self.running_batch.batch_size() - leaving,
+            max_prefill_bs=self.max_prefill_bs,
+            max_running_requests=self.max_running_requests,
+            waiting_queue_len=self.waiting_queue_len,
+        )
 
     def _defer_staged_for_capacity_if_idle(self, req: Req, *, pool: str) -> None:
         # Running work, admitted prefills (including continuing chunks) and KV
@@ -2219,15 +2224,7 @@ class PrefillAdder:
                 return admission
 
             # A rejected candidate must not report prefillable or queue H2D.
-            if (self.prefill_delayer_single_pass is not None) and (
-                not self.prefill_delayer_single_pass.negotiate_should_allow_prefill(
-                    local_prefillable=True,
-                    running_batch=self.running_batch.batch_size(),
-                    max_prefill_bs=self.max_prefill_bs,
-                    max_running_requests=self.max_running_requests,
-                    waiting_queue_len=self.waiting_queue_len,
-                )
-            ):
+            if not self._prefill_delayer_allows():
                 return AddReqResult.OTHER
 
             # Reserve sharded scratch before any load-back is queued: a load
@@ -2599,6 +2596,12 @@ class PrefillAdder:
         self._release_victims(set(victims))
         return True
 
+    @property
+    def preempts_by_demand(self) -> bool:
+        """Whether preemption asks admission about a prepared request, so that
+        it needs a victim for a row only while the request itself lacks one."""
+        return self.memory_budget.prices_by_demand
+
     def preempt_before_matching(self, req: Req) -> bool:
         """Whether a full batch may still admit ``req``. A fixed pool preempts
         now; a demand-priced one only checks for candidates, and preempts once
@@ -2748,7 +2751,8 @@ class PrefillAdder:
         truncation_align_size: Optional[int],
     ) -> bool:
         """Release the fewest leading ``candidates`` after which admission
-        selects a prefill for ``req``; nothing when all of them do not do it."""
+        selects a prefill for ``req``; nothing when all of them do not do it,
+        or when the queue or the prefill delayer would turn the swap down."""
         with self._pinned_match(req):
             victims = self._victims_by_demand(
                 req,
@@ -2756,9 +2760,25 @@ class PrefillAdder:
                 has_chunked_req=has_chunked_req,
                 truncation_align_size=truncation_align_size,
             )
-            if victims:
-                self._release_victims(set(victims))
-        return bool(victims)
+            # The delayer last: asking it counts as this pass's prefill attempt.
+            if not (
+                victims
+                and self._can_requeue_with(req, victims)
+                and self._prefill_delayer_allows(leaving=len(victims))
+            ):
+                return False
+            self._release_victims(set(victims))
+        return True
+
+    def _can_requeue_with(self, req: Req, victims: Sequence[Req]) -> bool:
+        """Whether the waiting queue takes back every request this pass would
+        then have preempted, once it admits ``req``."""
+        if self.can_requeue is None:
+            return True
+        resumable = [r for r in victims if r.resumable_by_reprefill]
+        return self.can_requeue(
+            [*self.preempt_list, *resumable], [*self.can_run_list, req]
+        )
 
     def _victims_by_demand(
         self,
@@ -2806,7 +2826,9 @@ class PrefillAdder:
             refusal, paged_input, chunk_limit = self._check_ignore_eos_memory(
                 req, truncation_align_size=truncation_align_size
             )
-            if refusal is not None:
+            if refusal is not None or isinstance(
+                self._select_ignore_eos_extend(req, chunk_limit), AddReqResult
+            ):
                 return False
             running = [r for r in self.running_batch.reqs if r not in leaving]
             states = map(self._ignore_eos_state, [req, *running, *self.can_run_list])
@@ -2832,6 +2854,10 @@ class PrefillAdder:
             return False
         if not req.needs_host_load_back():
             return True
+        if isinstance(
+            self.tree_cache, UnifiedRadixCache
+        ) and self.tree_cache.load_back_waits(req):
+            return False
         return self.memory_budget.load_back_fits(
             **self._load_back_budget(
                 req,

@@ -75,12 +75,13 @@ class SchedulerDllmMixin:
         forward_mode = self._process_dllm_batches(adder, running_batch=running_batch)
 
         can_run_list = adder.can_run_list
+        # Preempted requests are released already, admitted or not.
+        self._update_state_for_batch(adder)
         if not can_run_list:
             return None
 
-        # Record metrics and update state
+        # Record metrics
         set_time_batch(can_run_list, "set_forward_entry_time")
-        self._update_state_for_batch(adder)
 
         # Create and prepare batch
         new_batch = self._create_dllm_batch(
@@ -287,6 +288,7 @@ class SchedulerDllmMixin:
             prefill_max_requests=get_schedule().prefill_max_requests,
             dllm_config=self.dllm_config,
             request_retirer=self.request_retirer,
+            can_requeue=self.can_requeue_preempted,
         )
 
     def _process_dllm_batches(
@@ -392,6 +394,8 @@ class SchedulerDllmMixin:
             # Check if batch is full
             running_bs = len(running_batch.reqs)
             num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
+            if self.enable_priority_preemption and adder.preempts_by_demand:
+                running_batch.batch_is_full = False
             if len(adder.can_run_list) >= self.get_num_allocatable_reqs(
                 running_bs, num_held_rows=num_held_rows
             ):
