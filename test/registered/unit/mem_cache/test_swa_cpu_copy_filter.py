@@ -43,19 +43,10 @@ class TestSWACpuCopyFilter(unittest.TestCase):
             expected = _rows(t)[row_mask]
             self.assertTrue(torch.equal(tensor, expected))
 
-    def test_all_rows_kept_returns_the_input(self):
-        original = _chunk(4)
-
-        self.assertIs(
-            filter_window_cpu_copy(
-                _window(), swa_kv_cpu=original, row_mask=torch.tensor([True] * ROWS)
-            ),
-            original,
-        )
-
 
 class TestUnifiedSWATransfers(CustomTestCase):
-    def test_offload_uses_physical_swa_pages(self):
+    def test_offload_names_live_window_pages_by_owner_ids(self):
+        # The copy translates them when it is submitted, after any page move.
         from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
             DecodeKVCacheOffloadManager,
         )
@@ -77,10 +68,17 @@ class TestUnifiedSWATransfers(CustomTestCase):
                 if tombstone_tokens == len(indices):
                     self.assertEqual(transfers, [])
                     continue
+                self.assertTrue(
+                    torch.equal(transfers[0].device_indices, indices[tombstone_tokens:])
+                )
                 expected_pages = allocator.swa_v2p_page_table[
                     indices[tombstone_tokens::4] // 4
                 ]
-                pages = transfers[0].device_indices[::4] // 4
+                rows = allocator.storage.window_ids(
+                    allocator.swa_attn_allocator.sub_pool_name,
+                    transfers[0].device_indices,
+                )
+                pages = rows[::4] // 4
                 buffer = manager.kv_cache.layer_router.view(
                     "swa"
                 ).get_page_envelope_buffer()

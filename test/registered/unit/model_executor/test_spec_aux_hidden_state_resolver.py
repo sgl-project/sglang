@@ -33,7 +33,7 @@ def _config(*, num_nextn_predict_layers, num_hidden_layers=1):
         num_hidden_layers=num_hidden_layers,
         num_attention_layers=num_hidden_layers,
         is_hybrid_swa=False,
-        is_deepseek_v4_arch=False,
+        is_compressed_kv_arch=False,
     )
 
 
@@ -118,7 +118,9 @@ class TestDSparkResolverStages(unittest.TestCase):
                 server_args=None,
                 model_config=target,
                 spec_algorithm=SimpleNamespace(
-                    is_dflash_family=lambda: True, is_dspark=lambda: True
+                    is_dflash_family=lambda: True,
+                    uses_block_verify=lambda: True,
+                    is_dspark=lambda: True,
                 ),
                 is_draft_worker=False,
             )

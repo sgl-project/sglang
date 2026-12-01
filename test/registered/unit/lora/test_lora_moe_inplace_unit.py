@@ -16,6 +16,7 @@ import unittest.mock as mock
 import torch
 
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.test.test_utils import CustomTestCase
 
 
 def _make_base_layer() -> types.SimpleNamespace:
@@ -48,7 +49,7 @@ def _make_base_layer() -> types.SimpleNamespace:
     )
 
 
-class FusedMoEWithLoRAInplaceTest(unittest.TestCase):
+class FusedMoEWithLoRAInplaceTest(CustomTestCase):
     def test_constructor_forces_inplace_off(self):
         from sglang.srt.lora.layers import FusedMoEWithLoRA
 
