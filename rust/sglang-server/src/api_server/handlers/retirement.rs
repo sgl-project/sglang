@@ -74,7 +74,9 @@ impl Default for RetirementRegistry {
     fn default() -> Self {
         Self {
             ops: Mutex::new(HashMap::new()),
-            scope_error: RwLock::new(Some(DISABLED.into())),
+            scope_error: RwLock::new(Some(
+                "cancellation retirement capability has not been published by the scheduler".into(),
+            )),
         }
     }
 }
@@ -167,21 +169,19 @@ impl CoreHandle {
                                     .into(),
                             ),
                         };
-                        let (tx, rx) = watch::channel(None);
-                        let outcome = Arc::new(tx);
+                        // Bind the key to the final error before any retry
+                        // can observe the operation, even if the hook blocks.
+                        let (tx, rx) = watch::channel(Some(Err(err)));
                         ops.insert(
                             cancellation_id.to_owned(),
                             Operation {
                                 public_rid: public_rid.to_owned(),
                                 created: Instant::now(),
-                                outcome: outcome.clone(),
+                                outcome: Arc::new(tx),
                             },
                         );
                         drop(ops);
                         self.notify_named_abort(public_rid);
-                        // Retain the failed capture so the same key never selects
-                        // later work under a reused public RID within the window.
-                        outcome.send_replace(Some(Err(err)));
                         rx
                     }
                 }
@@ -192,23 +192,8 @@ impl CoreHandle {
     }
 
     pub(crate) fn set_cancel_retirement_scope(&self, verdict: &str) {
-        let reason = match verdict {
-            "" => None,
-            "feature_disabled" => Some(DISABLED),
-            "distributed_scheduler" => Some("cancellation retirement requires one scheduler rank"),
-            "disaggregated_scheduler" => Some("cancellation retirement requires unified serving"),
-            "unsupported_cache_ownership" => {
-                Some("cancellation retirement does not support this cache configuration")
-            }
-            "unsupported_mlx_backend" => {
-                Some("cancellation retirement does not support the MLX backend")
-            }
-            "unsupported_execution_mode" => {
-                Some("cancellation retirement does not support this execution mode")
-            }
-            _ => Some("the scheduler does not support cancellation retirement"),
-        };
-        *self.inner.retirements.scope_error.write().unwrap() = reason.map(str::to_owned);
+        *self.inner.retirements.scope_error.write().unwrap() =
+            (!verdict.is_empty()).then(|| scheduler_retirement_reason(verdict).to_owned());
     }
 
     #[cfg(test)]
@@ -386,14 +371,14 @@ impl CoreHandle {
                 Err(CoreError::Unimplemented(if output.reason.is_empty() {
                     "cancellation retirement is unsupported for this configuration".into()
                 } else {
-                    output.reason
+                    scheduler_retirement_reason(&output.reason).to_owned()
                 }))
             }
             CancellationRetirementStatus::Unknown => {
                 Err(CoreError::FailedPrecondition(if output.reason.is_empty() {
                     "cancellation retirement is unknown".into()
                 } else {
-                    output.reason
+                    scheduler_retirement_reason(&output.reason).to_owned()
                 }))
             }
         }
@@ -440,6 +425,35 @@ impl CoreHandle {
                 }
             }
         }
+    }
+}
+
+fn scheduler_retirement_reason(reason: &str) -> &str {
+    match reason {
+        "feature_disabled" => DISABLED,
+        "distributed_scheduler" => "cancellation retirement requires one scheduler rank",
+        "disaggregated_scheduler" => "cancellation retirement requires unified serving",
+        "unsupported_cache_ownership" => {
+            "cancellation retirement does not support this cache configuration"
+        }
+        "unsupported_mlx_backend" => "cancellation retirement does not support the MLX backend",
+        "unsupported_execution_mode" => {
+            "cancellation retirement does not support this execution mode"
+        }
+        "unsupported_request_ownership" => {
+            "cancellation retirement does not support this request's resource ownership"
+        }
+        "unsupported_request_queue" => {
+            "cancellation retirement does not support this request queue"
+        }
+        "request_instance_not_found" => {
+            "the scheduler could not find the captured request instance"
+        }
+        "receipt_capacity" => "the scheduler's cancellation receipt registry is full",
+        "too_many_waiters" => "too many callers are already waiting on this cancellation",
+        "operation_conflict" => "the cancellation is already bound to a different request instance",
+        "receipt_expired" => "the scheduler's cancellation receipt expired",
+        _ => reason,
     }
 }
 

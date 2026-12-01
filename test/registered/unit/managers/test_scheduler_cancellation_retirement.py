@@ -665,6 +665,26 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         self.assertTrue(replacement.kv.holds_kv)
         self.assertIn(replacement, scheduler.waiting_queue)
 
+    def test_rust_listener_receives_the_scheduler_capability_snapshot(self):
+        scheduler = self._scheduler()
+        scheduler.rust_server = SimpleNamespace(server=Mock())
+        scheduler.maybe_init_rust_cancel_retirement_scope()
+        publish_scope = scheduler.rust_server.server.set_cancel_retirement_scope
+        publish_scope.assert_called_once_with("")
+
+        unsupported = self._scheduler()
+        unsupported.rust_server = SimpleNamespace(server=Mock())
+        with get_parallel().override(dp_size=2):
+            # Published capabilities are scoped to the initialized listener.
+            self.assertEqual(scheduler._cancellation_retirement_scope_error(), "")
+            unsupported.maybe_init_rust_cancel_retirement_scope()
+        unsupported.rust_server.server.set_cancel_retirement_scope.assert_called_once_with(
+            "distributed_scheduler"
+        )
+        self.assertEqual(
+            unsupported._cancellation_retirement_scope_error(), "distributed_scheduler"
+        )
+
     def test_rust_server_presence_no_longer_excludes_retirement_scope(self):
         scheduler = self._scheduler()
         scheduler.rust_server = object()

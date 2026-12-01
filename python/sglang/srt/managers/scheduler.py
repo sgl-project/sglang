@@ -555,7 +555,8 @@ class Scheduler(
     kv_checksum_computer: Optional[KvChecksumComputer] = None
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
-    _rust_cancel_retirement_scope: Optional[str] = None
+    # Capability snapshot for the embedded Rust listener and its requests.
+    _cancel_retirement_static_scope: Optional[str] = None
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
@@ -840,7 +841,7 @@ class Scheduler(
         self.init_request_receiver()
 
         self.maybe_init_decode_offload_manager()
-        self.init_rust_cancel_retirement_scope()
+        self.maybe_init_rust_cancel_retirement_scope()
 
         self.init_batch_result_processor()
 
@@ -6708,14 +6709,14 @@ class Scheduler(
             return type(cache.tree_core) is RustUnifiedTreeCore
         return False
 
-    def init_rust_cancel_retirement_scope(self) -> None:
+    def maybe_init_rust_cancel_retirement_scope(self) -> None:
         if self.rust_server is None:
             return
         # Wait until the real MM receiver, OCR runtime and cache owners exist.
         # Dynamic HiCache storage attach cannot change support: the required
         # hierarchical-cache topology is already excluded.
         verdict = self._cancellation_retirement_static_scope_error()
-        self._rust_cancel_retirement_scope = verdict
+        self._cancel_retirement_static_scope = verdict
         self.rust_server.server.set_cancel_retirement_scope(verdict)
 
     def _cancellation_retirement_static_scope_error(self) -> str:
@@ -6765,7 +6766,7 @@ class Scheduler(
         return ""
 
     def _cancellation_retirement_scope_error(self, req: Optional[Req] = None) -> str:
-        reason = self._rust_cancel_retirement_scope
+        reason = self._cancel_retirement_static_scope
         if reason is None:
             reason = self._cancellation_retirement_static_scope_error()
         if reason:
