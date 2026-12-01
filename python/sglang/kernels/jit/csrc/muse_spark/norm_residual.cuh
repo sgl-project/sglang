@@ -83,7 +83,7 @@ template <
     bool kGate,
     bool kCommon,
     int kGroup>
-__global__ void __launch_bounds__(kNumThreads, 1)
+__global__ void __launch_bounds__(kNumThreads)
     muse_spark_norm_residual_kernel(const __grid_constant__ NormResidualParams params) {
   using namespace device;
   using namespace device::norm_residual;
@@ -126,7 +126,9 @@ __global__ void __launch_bounds__(kNumThreads, 1)
   F32Vec alpha_pf[kPreSlots][kFParts], beta_pf[kPreSlots][kFParts];
   BF16Vec pre_w_pf[kPreSlots];
 
-  if (gridDim.x <= 96) PDLTriggerSecondary<kUsePDL>();
+  // SM90 launch (kGroup 4): one wave or less starts the next kernel early.
+  if constexpr (kGroup == 4)
+    if (gridDim.x <= 96) PDLTriggerSecondary<kUsePDL>();
   PDLWaitPrimary<kUsePDL>();
 
   float sum_sq = 0.0f;
@@ -716,8 +718,8 @@ struct MuseSparkNormResidual {
             kHasGate,
             false,
             kGroup>;
-        // the model's flags as constants
-        if constexpr (kHasGate)
+        // SM90 launch: the model's flags as constants
+        if constexpr (kHasGate && kGroup == 4)
           if (gate_channel_wise && pre_weight.has_value() && !pre_norm_bf16)
             kernel = muse_spark_norm_residual_kernel<
                 kHidden,
