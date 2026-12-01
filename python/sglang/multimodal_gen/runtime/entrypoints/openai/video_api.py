@@ -63,7 +63,10 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.video_progress import (
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
-from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.multimodal_gen.runtime.utils.logging_utils import (
+    init_logger,
+    log_generation_failure,
+)
 from sglang.srt.observability.trace import extract_trace_headers
 
 logger = init_logger(__name__)
@@ -252,6 +255,7 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
         "task_type": request.task_type,
         "request_data_type": DataType.VIDEO,
         "num_outputs_per_prompt": max(1, min(int(num_outputs), 10)),
+        "allow_dynamic_batching": request.allow_dynamic_batching,
         "size": request.size,
         "width": request.width,
         "height": request.height,
@@ -418,7 +422,7 @@ async def _dispatch_job_async(
             # DELETE removed the job and stopped its generation
             logger.info("Video job %s was deleted", job_id)
             return
-        logger.error("Video job %s failed (%s)", job_id, type(e).__name__)
+        log_generation_failure(logger, "Video", job_id, e)
         await VIDEO_STORE.update_fields(
             job_id,
             {
@@ -451,6 +455,7 @@ async def create_video(
     task_type: Optional[str] = Form(None),
     n: Optional[int] = Form(1),
     num_outputs_per_prompt: Optional[int] = Form(None),
+    allow_dynamic_batching: Optional[bool] = Form(None),
     seconds: Optional[int] = Form(None),
     size: Optional[str] = Form(None),
     fps: Optional[int] = Form(None),
@@ -585,6 +590,9 @@ async def create_video(
                     model=form_value("model", model),
                     task_type=form_text_value("task_type", task_type),
                     n=form_value("n", n),
+                    allow_dynamic_batching=form_value(
+                        "allow_dynamic_batching", allow_dynamic_batching
+                    ),
                     num_outputs_per_prompt=form_value(
                         "num_outputs_per_prompt", num_outputs_per_prompt
                     ),

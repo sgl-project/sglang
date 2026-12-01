@@ -29,6 +29,7 @@ from sglang.srt.multimodal.cache import (
     PreprocessFingerprintProvider,
     build_processor_fingerprint,
 )
+from sglang.srt.multimodal.media_budget import clear_inherited_media_budget
 from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
     media_url_security_config,
@@ -57,6 +58,7 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.utils import envs, logger
+from sglang.srt.utils.process import kill_itself_when_parent_died
 
 
 @dataclasses.dataclass
@@ -217,7 +219,9 @@ def _forget_parent_executor_wakeups():
 
 
 def _init_cpu_worker(media_url_policy: tuple) -> None:
+    kill_itself_when_parent_died()
     _forget_parent_executor_wakeups()
+    clear_inherited_media_budget()
     # A spawned worker starts from the default media policy, not the server's.
     configure_media_url_security(*media_url_policy)
 
