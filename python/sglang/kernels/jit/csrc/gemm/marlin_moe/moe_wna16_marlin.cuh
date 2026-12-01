@@ -1217,7 +1217,49 @@ void moe_wna16_marlin_gemm(
   // Early return for zero-size M (moved after all validation)
   if (size_m == 0) return;
 
-  if constexpr (kVerifyK != 0) {
+  if constexpr (kVerifyK == 0) {
+    device::marlin_moe::
+        marlin_mm<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
+            a.data_ptr(),
+            b_q_weight.data_ptr(),
+            c.data_ptr(),
+            c_tmp.data_ptr(),
+            b_bias.data_ptr(),
+            b_scales.data_ptr(),
+            global_scale.data_ptr(),
+            b_zeros.data_ptr(),
+            g_idx.data_ptr(),
+            perm.data_ptr(),
+            a_tmp.data_ptr(),
+            sorted_token_ids.data_ptr(),
+            expert_ids.data_ptr(),
+            num_tokens_post_padded.data_ptr(),
+            topk_weights.data_ptr(),
+            static_cast<int>(moe_block_size),
+            static_cast<int>(top_k),
+            mul_topk_weights,
+            is_ep,
+            static_cast<int>(size_m),
+            static_cast<int>(size_n),
+            static_cast<int>(size_k),
+            workspace.data_ptr(),
+            b_q_type,
+            b_s_type,
+            has_bias,
+            has_act_order,
+            is_k_full,
+            has_zp,
+            static_cast<int>(num_groups),
+            static_cast<int>(group_size),
+            dev,
+            stream,
+            thread_k,
+            thread_n,
+            sms,
+            use_atomic_add,
+            use_fp32_reduce,
+            is_zp_float);
+  } else {
     // Tuned on H200 for speculative-verify batches: 16 x 256 x 64 tiles, 128 threads, 3 stages. NVFP4 also
     // gives each (M block, N tile) one CTA over all of K instead of the split-K schedule MXFP8 keeps.
     auto launch = [&](auto fp4_tag) {
@@ -1263,50 +1305,7 @@ void moe_wna16_marlin_gemm(
       launch(std::true_type{});
     else
       launch(std::false_type{});
-    return;
   }
-
-  device::marlin_moe::
-      marlin_mm<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
-          a.data_ptr(),
-          b_q_weight.data_ptr(),
-          c.data_ptr(),
-          c_tmp.data_ptr(),
-          b_bias.data_ptr(),
-          b_scales.data_ptr(),
-          global_scale.data_ptr(),
-          b_zeros.data_ptr(),
-          g_idx.data_ptr(),
-          perm.data_ptr(),
-          a_tmp.data_ptr(),
-          sorted_token_ids.data_ptr(),
-          expert_ids.data_ptr(),
-          num_tokens_post_padded.data_ptr(),
-          topk_weights.data_ptr(),
-          static_cast<int>(moe_block_size),
-          static_cast<int>(top_k),
-          mul_topk_weights,
-          is_ep,
-          static_cast<int>(size_m),
-          static_cast<int>(size_n),
-          static_cast<int>(size_k),
-          workspace.data_ptr(),
-          b_q_type,
-          b_s_type,
-          has_bias,
-          has_act_order,
-          is_k_full,
-          has_zp,
-          static_cast<int>(num_groups),
-          static_cast<int>(group_size),
-          dev,
-          stream,
-          thread_k,
-          thread_n,
-          sms,
-          use_atomic_add,
-          use_fp32_reduce,
-          is_zp_float);
 }
 
 }  // namespace sglang
