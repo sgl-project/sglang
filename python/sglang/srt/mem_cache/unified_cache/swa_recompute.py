@@ -39,6 +39,8 @@ class SWARecompute(msgspec.Struct):
     start: int
     # FULL ids from ``start`` whose SWA rows only the replay reads; freed after the forward.
     workspace: torch.Tensor
+    # FULL-pinned until release: a retracted request's workspace rows stay mapped.
+    pinned_node: NodeId
     # False once a batch took the replay.
     pending: bool = True
 
@@ -105,36 +107,19 @@ def init_swa_recompute(
     full_len, node_id = _recomputable_full_len(cache, key, matched_len)
     if node_id is None:
         return None
-    replay_len = cache.swa_recompute_len
     window = ceil_align(cache.sliding_window_size, cache.page_size)
-    allocator = cache.token_to_kv_pool_allocator
-    tree_core = cache.tree_core
 
-    tree_core.inc_full_pin(node_id)
+    cache.tree_core.inc_full_pin(node_id)
+    replayed = None
     try:
-        if allocator.swa_available_size() < replay_len:
-            cache.evict_for_alloc(
-                KVDemand(window_tokens={_window_sub_pool(cache): replay_len})
-            )
-        if allocator.swa_available_size() < replay_len:
-            return None
-        gained = tree_core.collect_full_device_indices(node_id, req.last_node)[
-            : full_len - matched_len
-        ]
-        replayed = gained[-replay_len:]
-        swa_indices = allocator.swa_attn_allocator.alloc(replay_len)
-        assert swa_indices is not None
-        allocator.set_full_to_swa_mapping(replayed, swa_indices)
-        for action in tree_core.attach_swa_window(
-            key,
-            full_len - window,
-            full_len,
-            swa_indices[-window:].to(torch.int64),
-            component_type=cache.slot_id(TREE_WINDOW),
-        ):
-            cache._apply_cache_action(action)
+        replayed = _bind_replay_rows(
+            cache, req=req, key=key, node_id=node_id, full_len=full_len
+        )
     finally:
-        tree_core.dec_full_pin(node_id)
+        if replayed is None:
+            cache.tree_core.dec_full_pin(node_id)
+    if replayed is None:
+        return None
 
     match = cache.match_prefix(MatchPrefixParams(key=key))
     assert match.device_prefix_len == full_len, (
@@ -144,8 +129,48 @@ def init_swa_recompute(
     return (
         full_len - matched_len,
         match.last_device_node,
-        SWARecompute(start=full_len - replay_len, workspace=replayed[:-window]),
+        SWARecompute(
+            start=full_len - cache.swa_recompute_len,
+            workspace=replayed[:-window],
+            pinned_node=node_id,
+        ),
     )
+
+
+def _bind_replay_rows(
+    cache: UnifiedRadixCache, *, req: Req, key: RadixKey, node_id: NodeId, full_len: int
+) -> Optional[torch.Tensor]:
+    """Map fresh SWA rows to the replayed FULL rows and publish the last window."""
+    replay_len = cache.swa_recompute_len
+    window = ceil_align(cache.sliding_window_size, cache.page_size)
+    allocator = cache.token_to_kv_pool_allocator
+    tree_core = cache.tree_core
+    gained = tree_core.collect_full_device_indices(node_id, req.last_node)[
+        : full_len - req.prefix_len
+    ]
+    replayed = gained[-replay_len:]
+    # Host sync, bind path only: another request's unreleased replay may map
+    # these rows, and a second mapping would free its rows on release.
+    if allocator.full_to_swa_index_mapping[replayed].any():
+        return None
+    if allocator.swa_available_size() < replay_len:
+        cache.evict_for_alloc(
+            KVDemand(window_tokens={_window_sub_pool(cache): replay_len})
+        )
+    if allocator.swa_available_size() < replay_len:
+        return None
+    swa_indices = allocator.swa_attn_allocator.alloc(replay_len)
+    assert swa_indices is not None
+    allocator.set_full_to_swa_mapping(replayed, swa_indices)
+    for action in tree_core.attach_swa_window(
+        key,
+        full_len - window,
+        full_len,
+        swa_indices[-window:].to(torch.int64),
+        component_type=cache.slot_id(TREE_WINDOW),
+    ):
+        cache._apply_cache_action(action)
+    return replayed
 
 
 def release_swa_recompute_workspace(cache: UnifiedRadixCache, req: Req) -> None:
@@ -157,3 +182,4 @@ def release_swa_recompute_workspace(cache: UnifiedRadixCache, req: Req) -> None:
     cache.token_to_kv_pool_allocator.free_swa_segment(
         recompute.workspace, start_pos=recompute.start
     )
+    cache.tree_core.dec_full_pin(recompute.pinned_node)

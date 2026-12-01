@@ -726,6 +726,60 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         release_swa_recompute_workspace(cache, req)
         cache.sanity_check()
 
+    def _bound_swa_recompute(self, cache, allocator, req_to_token_pool, tokens):
+        cache.swa_recompute_len = 8
+        self._insert(cache, allocator, req_to_token_pool, tokens)
+        window_pool = cache.window_sub_pool_of_slot(cache.slot_id(TREE_WINDOW))
+        cache.evict(EvictParams(window_num_tokens={window_pool: len(tokens)}))
+        req = SimpleNamespace(
+            prefix_len=0,
+            last_node=match_prefix(cache, tokens).last_device_node,
+            swa_recompute=None,
+        )
+        _, _, req.swa_recompute = init_swa_recompute(
+            cache, req, RadixKey(array("q", tokens))
+        )
+        return req
+
+    @requires_full_swa_ps1_window4
+    def test_swa_recompute_refuses_rows_another_replay_still_maps(self):
+        """A shorter prefix whose replay overlaps an unreleased replay's rows is not
+        bound; a second mapping would let one release free the other's rows."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        tokens = self._make_seq(1, 32)
+        first = self._bound_swa_recompute(cache, allocator, req_to_token_pool, tokens)
+        # Its window is the first replay's workspace, which the tree still tombstones.
+        shorter = tokens[: len(tokens) - 2 * self.cfg.sliding_window_size]
+        req = SimpleNamespace(
+            prefix_len=0,
+            last_node=match_prefix(cache, shorter).last_device_node,
+            swa_recompute=None,
+        )
+
+        self.assertIsNone(init_swa_recompute(cache, req, RadixKey(array("q", shorter))))
+        release_swa_recompute_workspace(cache, first)
+        cache.sanity_check()
+
+    @requires_full_swa_ps1_window4
+    def test_swa_recompute_pins_full_rows_until_release(self):
+        """An unlocked (retracted) request's replay rows keep their FULL KV under
+        eviction until the workspace is released."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        tokens = self._make_seq(1, 32)
+        req = self._bound_swa_recompute(cache, allocator, req_to_token_pool, tokens)
+        key = RadixKey(array("q", tokens))
+
+        cache.evict(EvictParams(num_tokens=len(tokens)))
+
+        self.assertEqual(
+            cache.tree_core.match_full_device_prefix(key)[0],
+            len(tokens) - self.cfg.sliding_window_size,
+        )
+        release_swa_recompute_workspace(cache, req)
+        cache.evict(EvictParams(num_tokens=len(tokens)))
+        self.assertEqual(cache.tree_core.match_full_device_prefix(key)[0], 0)
+        cache.sanity_check()
+
     @requires_swa_only
     @requires_ps1_window4
     def test_swa_unfinished_req_repoints_whole_insert_below_window(self):

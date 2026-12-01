@@ -934,9 +934,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         if on_publish is not None:
             on_publish(batch_output.new_seq_lens)
 
-        self._inject_prefill_target_hidden(
-            batch, logits_output, placement, target_hidden_is_projected
-        )
+        # Replayed positions first: they are older and may share draft ring slots.
         for recompute, replay_placement in zip(
             batch_output.swa_recompute_outputs or (), replay_placements, strict=True
         ):
@@ -946,6 +944,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 replay_placement,
                 target_hidden_is_projected,
             )
+        self._inject_prefill_target_hidden(
+            batch, logits_output, placement, target_hidden_is_projected
+        )
         batch_output.next_draft_input = make_next_draft_input(
             bonus_tokens=next_token_ids,
             new_seq_lens=new_seq_lens,
