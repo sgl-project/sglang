@@ -408,13 +408,12 @@ class QwenSparseAttnBackend(AttentionBackend):
         if config is None:
             config = getattr(model_config, "hf_config", None)
         self.qsa_profile = parse_qsa_profile(config)
-        self.max_context_len = int(getattr(model_config, "context_len", 0))
+        req_pool = getattr(runner, "req_to_token_pool", None)
         self.compress_ratio = (
             self.qsa_profile.compress_ratio
             if self.qsa_profile is not None
             else int(getattr(config, "indexer_compress_ratio", 4))
         )
-        req_pool = getattr(runner, "req_to_token_pool", None)
         self.req_to_token = getattr(req_pool, "req_to_token", None)
         self.req_to_token_pool = req_pool
         self.forward_metadata: Optional[QwenSparseAttnMetadata] = None
@@ -426,6 +425,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             Tuple[int, int, torch.dtype, torch.device],
             Tuple[torch.Tensor, torch.Tensor],
         ] = {}
+        # Scratch handed to CUDA graph capture, by address: the graphs keep raw
+        # pointers to it after a larger eager batch replaces it in _fa2_scratch.
+        self._fa2_graph_scratch: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
         self._graph_seq_lens = None
         self._graph_token_to_batch = None
         self._graph_cu_seqlens_q = None
@@ -796,8 +798,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         if self.device is None:
             self.device = forward_batch.seq_lens.device
-        if not self.max_context_len:
-            self.max_context_len = self.req_to_token.shape[1]
         if forward_batch.forward_mode.is_idle() or forward_batch.seq_lens.numel() == 0:
             # DP idle forwards reach metadata init even though layers skip attention;
             # so do the zero-row DECODE steps the MTP wrapper makes of them.
@@ -1136,13 +1136,13 @@ class QwenSparseAttnBackend(AttentionBackend):
             is_draft_runner=self.runner is not None and self.runner.is_draft_worker,
             skip_prefill=False,
             max_bs=max_bs,
-            max_context_len=self.max_context_len,
+            max_kv_len=self.req_to_token_pool.row_width,
             num_draft_tokens=get_spec().speculative_num_draft_tokens,
             device=self.device,
             is_read=False,
         )
         self._cuda_graph_max_tokens = max_num_tokens
-        max_blocks = math.ceil(self.max_context_len / self.compress_ratio)
+        max_blocks = math.ceil(self.req_to_token_pool.row_width / self.compress_ratio)
         max_pages = max(
             1,
             math.ceil(max_blocks / self.token_to_kv_pool.qsa_compressed_page_size),
@@ -2135,6 +2135,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         head_dim: int,
         dtype: torch.dtype,
         device: torch.device,
+        in_graph: bool,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         key = (num_kv_heads, head_dim, dtype, device)
         buffers = self._fa2_scratch.get(key)
@@ -2147,6 +2148,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                 torch.zeros(shape, dtype=dtype, device=device),
             )
             self._fa2_scratch[key] = buffers
+        if in_graph:
+            self._fa2_graph_scratch[buffers[0].data_ptr()] = buffers
         return buffers[0][:capacity], buffers[1][:capacity]
 
     def _get_trtllm_sparse_tables(self, batch, pages_per_row, page, device):
@@ -2211,6 +2214,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_buffer.shape[2],
             packed_dtype,
             k_buffer.device,
+            in_graph=metadata.is_cuda_graph,
         )
         if new_kv is not None:
             k, v, loc, width = new_kv
@@ -2479,6 +2483,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_buffer.shape[2],
             q.dtype,
             k_buffer.device,
+            in_graph=metadata.is_cuda_graph,
         )
         qwen_sparse_kv_extraction_compact_triton(
             k_buffer,
