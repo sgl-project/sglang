@@ -181,7 +181,9 @@ class TestCapturerWidthFollowsTheInstalledCount(CustomTestCase):
         def record(self, model_config, **kwargs):
             seen.update(kwargs)
 
-        features = SimpleNamespace(enable_return_routed_experts=True)
+        features = SimpleNamespace(
+            enable_return_routed_experts=True, routed_experts_encoding="base64_int32"
+        )
         with (
             mock.patch.object(
                 re_mod, "get_exec", return_value=SimpleNamespace(features=features)
@@ -229,6 +231,13 @@ class TestOutputRankHostCache(CustomTestCase):
                 re_mod, "get_moe_a2a_backend", return_value=MoeA2ABackend(backend)
             ),
             mock.patch.object(re_mod, "is_dp_attention_enabled", return_value=True),
+            mock.patch.object(
+                re_mod,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    features=SimpleNamespace(routed_experts_encoding="base64_int32")
+                ),
+            ),
             mock.patch.dict(
                 base_mod.ALLOC_MEMORY_FUNCS,
                 {"cpu": lambda dims, dtype, **_: torch.empty(dims, dtype=dtype)},
@@ -279,11 +288,7 @@ class TestOutputRankHostCache(CustomTestCase):
         output_rank = self._capturer(attn_tp_rank=0)
         self.assertTrue(output_rank.has_host_cache)
         self.assertIsNone(self._run_forward(output_rank, topk))
-        # The capturer keeps each row sorted; replay reads only the expert set.
-        rows = self._read(output_rank)
-        self.assertTrue(
-            torch.equal(rows.to(torch.int32), topk[1:4].sort(dim=-1).values)
-        )
+        self.assertTrue(torch.equal(self._read(output_rank), topk[1:4]))
 
         other_rank = self._capturer(attn_tp_rank=1)
         self.assertFalse(other_rank.has_host_cache)

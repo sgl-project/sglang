@@ -177,7 +177,9 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             start_cpu_monitor_thread("detokenizer")
 
     def init_routed_experts_encoder(self):
-        self.routed_experts_encoder = RoutedExpertsEncoder()
+        self.routed_experts_encoder = RoutedExpertsEncoder(
+            get_exec().features.routed_experts_encoding
+        )
 
     def init_request_dispatcher(self):
         self._request_dispatcher = TypeBasedDispatcher(

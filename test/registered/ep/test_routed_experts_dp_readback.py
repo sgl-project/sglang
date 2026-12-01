@@ -75,6 +75,8 @@ class _ReadbackMixin:
             "--ep",
             "2",
             "--enable-return-routed-experts",
+            "--routed-experts-encoding",
+            "zstd",
             "--disable-cuda-graph",
             "--disable-radix-cache",
             # Keep the startup budget within the test's 256-token buffer.

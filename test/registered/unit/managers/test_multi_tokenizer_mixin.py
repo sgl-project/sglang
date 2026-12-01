@@ -301,7 +301,7 @@ class TestMultiTokenizerMixin(CustomTestCase):
         """Output-store requests read these tensors after IPC and the per-worker split."""
         output = _make_batch_str_output()
         output.output_ids = [array("q", [1]), array("q", [2])]
-        routed = np.array([[[3, 4]]], dtype=np.uint8)
+        routed = np.array([[[3, 4]]], dtype=np.int32)
         indexer = torch.zeros((1, 2, 3), dtype=torch.int32)
         output.routed_experts_raw = [routed, None]
         output.indexer_topk_raw = [None, indexer]

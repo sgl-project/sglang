@@ -1,6 +1,7 @@
 from typing import Any, Optional
 
 import numpy as np
+import pybase64
 import torch
 import torch.nn.functional as F
 
@@ -22,7 +23,11 @@ from sglang.srt.runtime_context import (
     is_scheduler_io_rank,
 )
 from sglang.srt.state_capturer.base import BaseTopkCapturer
-from sglang.srt.state_capturer.routed_experts_codec import decode_routed_experts
+from sglang.srt.state_capturer.routed_experts_codec import (
+    ZSTD,
+    decode_routed_experts,
+    is_zstd_routed_experts,
+)
 
 
 def _host_dtype() -> torch.dtype:
@@ -86,6 +91,8 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         device: str,
     ):
         self.num_fused_shared_experts = num_fused_shared_experts
+        # Sorting and narrowing change the rows clients see, so only zstd does them.
+        self.sort_rows = get_exec().features.routed_experts_encoding == ZSTD
         topk_size = model_config.hf_text_config.num_experts_per_tok
         num_layers = model_config.hf_text_config.num_hidden_layers
 
@@ -110,7 +117,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             # Other ranks compute the same ids (or join the gather below) and
             # send nothing, so they keep no rows.
             allocate_caches=is_scheduler_io_rank(),
-            host_dtype=_host_dtype(),
+            host_dtype=_host_dtype() if self.sort_rows else torch.int32,
         )
 
         # Rebuild the full token batch before routed-expert readback.
@@ -153,7 +160,9 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
     def _canonicalize_rows(self, slice_gpu: torch.Tensor) -> torch.Tensor:
         # replay needs only the expert set; sorted rows compress far better. Only the
         # padded rows hold -1, and they are sliced off before this, so narrowing is exact.
-        return slice_gpu.sort(dim=-1).values.to(self.host_cache.buffer.dtype)
+        if self.sort_rows:
+            slice_gpu = slice_gpu.sort(dim=-1).values
+        return slice_gpu.to(self.host_cache.buffer.dtype)
 
     def _get_local_slice(
         self,
@@ -192,9 +201,11 @@ def destroy_global_experts_capturer():
 
 
 def extract_routed_experts_from_meta_info(data):
-    """Flat int32 routed experts from a response."""
-    rows = decode_routed_experts(data["meta_info"]["routed_experts"])
-    return rows.astype(np.int32).reshape(-1)
+    """Flat int32 routed experts from a response, in either encoding."""
+    payload = data["meta_info"]["routed_experts"]
+    if not is_zstd_routed_experts(payload):
+        return np.frombuffer(pybase64.b64decode(payload, validate=True), dtype=np.int32)
+    return decode_routed_experts(payload).astype(np.int32).reshape(-1)
 
 
 def disable_routed_experts_capture_for_draft(model: Any) -> None:

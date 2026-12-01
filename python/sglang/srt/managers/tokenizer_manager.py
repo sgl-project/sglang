@@ -840,7 +840,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         return not self.is_pause and self.is_healthy()
 
     def init_routed_experts_encoder(self):
-        self.routed_experts_encoder = RoutedExpertsEncoder()
+        self.routed_experts_encoder = RoutedExpertsEncoder(
+            get_exec().features.routed_experts_encoding
+        )
 
     def init_request_logging_and_dumping(self):
         # TODO: Refactor and organize the log export code.

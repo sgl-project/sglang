@@ -1,6 +1,7 @@
-"""The wire format of returned routed experts (``meta_info["routed_experts"]``).
+"""The wire formats of returned routed experts (``meta_info["routed_experts"]``).
 
-Base64 of a 16-byte header -- magic ``SGRE``, version, numpy dtype string, num_tokens,
+``--routed-experts-encoding base64_int32`` (default): base64 of the int32 rows in router
+order, ``[num_tokens, num_layers, topk]``. ``zstd``: base64 of a 16-byte header -- magic ``SGRE``, version, numpy dtype string, num_tokens,
 num_layers, topk -- then one zstd frame of the rows laid out ``[num_layers,
 num_tokens, topk]``. Rows come from the capturer sorted and in its narrow host dtype;
 replay needs only each row's expert set, and sorted, layer-major rows compress best.
@@ -17,6 +18,9 @@ _LEVEL = 1
 # Multi-threaded zstd only pays off once the frame spans several jobs.
 _THREADED_MIN_BYTES = 4 << 20
 _THREADS = 4
+
+BASE64_INT32 = "base64_int32"
+ZSTD = "zstd"
 
 _MAGIC = b"SGRE"
 _VERSION = 1
@@ -38,7 +42,8 @@ class RoutedExpertsEncoder:
     """Encodes per-request rows, reusing its zstd compressors; built once per process
     that serializes responses."""
 
-    def __init__(self):
+    def __init__(self, encoding: str = ZSTD):
+        self._zstd = encoding == ZSTD
         self._compressor = zstandard.ZstdCompressor(level=_LEVEL)
         self._threaded_compressor = zstandard.ZstdCompressor(
             level=_LEVEL, threads=_THREADS
@@ -46,6 +51,10 @@ class RoutedExpertsEncoder:
 
     def encode(self, rows: np.ndarray) -> str:
         """Encode one request's ``[num_tokens, num_layers, topk]`` rows."""
+        if not self._zstd:
+            return pybase64.b64encode_as_string(
+                np.ascontiguousarray(rows, dtype=np.int32)
+            )
         if rows.dtype.str not in _DTYPE_STRS:
             raise ValueError(f"routed experts dtype {rows.dtype} is not a host dtype")
         layer_major = _swap_leading_axes(np.ascontiguousarray(rows))
@@ -65,6 +74,12 @@ class RoutedExpertsEncoder:
         if rows_list is None:
             return None
         return [self.encode(rows) if rows is not None else None for rows in rows_list]
+
+
+def is_zstd_routed_experts(payload: str) -> bool:
+    """Whether ``payload`` is the ``zstd`` format: a base64 int32 payload cannot start
+    with the magic, whose first int32 is no expert id."""
+    return pybase64.b64decode(payload[:8])[:4] == _MAGIC
 
 
 def decode_routed_experts(payload: str) -> np.ndarray:

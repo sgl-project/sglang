@@ -7,8 +7,10 @@ import numpy as np
 import pybase64
 
 from sglang.srt.state_capturer.routed_experts_codec import (
+    BASE64_INT32,
     RoutedExpertsEncoder,
     decode_routed_experts,
+    is_zstd_routed_experts,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -48,6 +50,13 @@ class TestRoutedExpertsCodec(CustomTestCase):
         rows = _routing(2000, 16, 8, 128, np.uint8)
         base64_int32_chars = rows.size * 4 * 4 / 3
         self.assertLess(len(self.encoder.encode(rows)), base64_int32_chars / 4)
+
+    def test_base64_int32_is_the_raw_rows_and_has_no_magic(self):
+        rows = _routing(5, 3, 4, 128, np.int32)
+        payload = RoutedExpertsEncoder(BASE64_INT32).encode(rows)
+        self.assertEqual(payload, pybase64.b64encode(rows.tobytes()).decode())
+        self.assertFalse(is_zstd_routed_experts(payload))
+        self.assertTrue(is_zstd_routed_experts(self.encoder.encode(rows)))
 
     def test_empty(self):
         rows = np.empty((0, 4, 8), dtype=np.uint8)

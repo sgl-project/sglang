@@ -1,4 +1,5 @@
-"""Captured routing reaches the host cache sorted and in the narrowest dtype."""
+"""With --routed-experts-encoding zstd, captured routing reaches the host cache sorted
+and in the narrowest dtype; with the default it is unchanged."""
 
 import unittest
 from types import SimpleNamespace
@@ -38,22 +39,32 @@ class TestRoutedExpertsHostCache(CustomTestCase):
 
     def test_rows_are_sorted_and_narrowed_exactly(self):
         cap = object.__new__(re_mod.RoutedExpertsCapturer)
+        cap.sort_rows = True
         cap.host_cache = SimpleNamespace(buffer=torch.zeros(1, dtype=torch.uint8))
         rows = torch.tensor([[[255, 3, 127, 0], [9, 8, 7, 6]]], dtype=torch.int32)
         out = cap._canonicalize_rows(rows)
         self.assertEqual(out.dtype, torch.uint8)
         torch.testing.assert_close(out.to(torch.int32), rows.sort(dim=-1).values)
 
+    def test_default_encoding_keeps_router_order_and_int32(self):
+        cap = object.__new__(re_mod.RoutedExpertsCapturer)
+        cap.sort_rows = False
+        cap.host_cache = SimpleNamespace(buffer=torch.zeros(1, dtype=torch.int32))
+        rows = torch.tensor([[[255, 3, 127, 0], [9, 8, 7, 6]]], dtype=torch.int32)
+        torch.testing.assert_close(cap._canonicalize_rows(rows), rows)
+
     def test_overlap_output_never_aliases_the_device_cache(self):
         """The next forward overwrites the device cache, so the overlap path's rows
         must own their storage, whether cloned (base) or freshly built (routed)."""
         from sglang.srt.state_capturer.base import BaseTopkCapturer
 
-        for cls, host_dtype in (
-            (BaseTopkCapturer, torch.int32),
-            (re_mod.RoutedExpertsCapturer, torch.uint8),
+        for cls, host_dtype, sort_rows in (
+            (BaseTopkCapturer, torch.int32, None),
+            (re_mod.RoutedExpertsCapturer, torch.int32, False),
+            (re_mod.RoutedExpertsCapturer, torch.uint8, True),
         ):
             cap = object.__new__(cls)
+            cap.sort_rows = sort_rows
             cap.topk_size = 4
             device = torch.tensor([[[9, 3, 7, 1]], [[2, 8, 4, 6]]], dtype=torch.int32)
             cap.device_cache = SimpleNamespace(buffer=device)
