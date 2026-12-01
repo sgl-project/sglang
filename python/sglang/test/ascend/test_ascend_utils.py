@@ -105,6 +105,15 @@ GRANITE_3_0_3B_A800M_INSTRUCT_WEIGHTS_PATH = os.path.join(
 GRANITE_3_1_8B_INSTRUCT_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "ibm-granite/granite-3.1-8b-instruct"
 )
+GRANITE_4_2_3B_WEIGHTS_PATH = os.path.join(
+    MODEL_WEIGHTS_DIR, "ibm-granite/granite-4.2-3b"
+)
+GRANITE_4_2_8B_WEIGHTS_PATH = os.path.join(
+    MODEL_WEIGHTS_DIR, "ibm-granite/granite-4.2-8b"
+)
+GRANITE_4_2_30B_WEIGHTS_PATH = os.path.join(
+    MODEL_WEIGHTS_DIR, "ibm-granite/granite-4.2-30b"
+)
 GROK_2_WEIGHTS_PATH = os.path.join(MODEL_WEIGHTS_DIR, "huihui-ai/grok-2")
 GROK_2_WEIGHTS_TOKENIZER_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "huihui-ai/grok-2/tokenizer.tok.json"
