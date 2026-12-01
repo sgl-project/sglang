@@ -153,7 +153,6 @@ export DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=1024
 export DEEPEP_NORMAL_LONG_SEQ_ROUND=10
 export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
 export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=72
-export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 
 python3 -m sglang.launch_server \
     --model-path $MODEL_PATH \
@@ -172,16 +171,6 @@ python3 -m sglang.launch_server \
     --reasoning-parser deepseek-r1 \
     --tool-call-parser deepseekv3 \
     --mem-fraction-static 0.9
-```
-
-The command above runs without speculative decoding. To enable NEXTN speculative decoding with the built-in MTP head,
-insert these flags before the last line of the launch command:
-
-```shell
-    --speculative-algorithm NEXTN \
-    --speculative-num-steps 3 \
-    --speculative-eagle-topk 1 \
-    --speculative-num-draft-tokens 4 \
 ```
 
 For the complete benchmark data and additional single-node configurations, see

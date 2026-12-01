@@ -148,10 +148,6 @@ MODEL_PATH=/path/to/Kimi-K2.6-w4a8
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
 
-export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
-export DEEPEP_HCCL_BUFFSIZE=1200
-export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=96
-
 python3 -m sglang.launch_server \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
@@ -161,14 +157,11 @@ python3 -m sglang.launch_server \
     --quantization modelslim \
     --dtype bfloat16 \
     --tp-size 16 \
-    --mem-fraction-static 0.865 \
     --chunked-prefill-size 32768 \
     --enable-multimodal \
     --mm-attention-backend ascend_attn \
     --sampling-backend ascend \
     --enable-dp-attention --dp-size 16 \
-    --moe-a2a-backend deepep \
-    --deepep-mode auto \
     --reasoning-parser kimi_k2 \
     --tool-call-parser kimi_k2
 ```

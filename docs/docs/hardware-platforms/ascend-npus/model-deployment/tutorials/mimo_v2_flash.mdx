@@ -142,9 +142,6 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
 
 export ASCEND_USE_FIA=1
-export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
-export DEEPEP_HCCL_BUFFSIZE=1024
-export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=128
 
 python3 -m sglang.launch_server \
     --model-path $MODEL_PATH \
@@ -153,13 +150,10 @@ python3 -m sglang.launch_server \
     --attention-backend ascend \
     --device npu \
     --tp-size 16 \
-    --mem-fraction-static 0.8 \
     --swa-full-tokens-ratio 0.3 \
     --max-running-requests 64 \
     --enable-dp-attention --dp-size 2 \
-    --enable-dp-lm-head \
-    --moe-a2a-backend deepep \
-    --deepep-mode auto
+    --enable-dp-lm-head
 ```
 
 The command above runs without speculative decoding. To enable EAGLE speculative decoding with the draft head bundled in
