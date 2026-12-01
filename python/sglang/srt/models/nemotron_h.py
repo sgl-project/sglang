@@ -246,6 +246,8 @@ class NemotronHMoE(nn.Module):
         is_nextn: bool = False,
     ) -> None:
         super().__init__()
+        # The all-to-all backend this module is built for; its methods read this.
+        self.moe_a2a_backend = get_moe_a2a_backend()
 
         self.layer_id = layer_idx
         self.is_nextn = is_nextn
@@ -376,7 +378,7 @@ class NemotronHMoE(nn.Module):
         ):
             return self._forward_core_prefill_overlap(hidden_states)
         if _is_cuda and (
-            not get_moe_a2a_backend().is_flashinfer() or get_is_capture_mode()
+            not self.moe_a2a_backend.is_flashinfer() or get_is_capture_mode()
         ):
             return self._forward_core_shared_routed_overlap(hidden_states)
         return self._forward_core_normal(hidden_states)

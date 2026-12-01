@@ -206,6 +206,8 @@ class GptOssSparseMoeBlock(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        # The all-to-all backend this module is built for; its methods read this.
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.layer_id = layer_id
         self.hidden_size = config.hidden_size
         self.activation = config.hidden_act
@@ -276,7 +278,7 @@ class GptOssSparseMoeBlock(nn.Module):
         if get_parallel().dwdp_size > 1:
             return self.forward_dwdp(hidden_states)
 
-        if not get_moe_a2a_backend().is_deepep():
+        if not self.moe_a2a_backend.is_deepep():
             return self.forward_normal(hidden_states)
         else:
             raise NotImplementedError("forward_deepep branch not implemented yet")

@@ -158,6 +158,8 @@ class Inkling2Gate(nn.Module):
 class Inkling2Experts(nn.Module):
     def __init__(self, config, num_experts, checkpoint_prefix, quant_config):
         super().__init__()
+        # The all-to-all backend this module is built for; its methods read this.
+        self.moe_a2a_backend = get_moe_a2a_backend()
         parallel = get_parallel()
         self.tp_rank, self.tp_size = parallel.moe_tp_rank, parallel.moe_tp_size
         self.ep_rank = parallel.moe_ep_rank
@@ -326,7 +328,7 @@ class Inkling2Experts(nn.Module):
     def _empty_weight(self, shape, dtype):
         if (
             torch.get_default_device().type == "cuda"
-            and get_moe_a2a_backend().is_megamoe()
+            and self.moe_a2a_backend.is_megamoe()
             and self.ep_size > 1
         ):
             weight = domain_paged_empty(shape, dtype)
@@ -397,7 +399,7 @@ class Inkling2Experts(nn.Module):
         """CUTLASS-layout copies of the MXFP8 weight scales for MegaMoE,
         rewritten in place on reload (captured CUDA graphs hold the addresses)."""
         if not (
-            get_moe_a2a_backend().is_megamoe()
+            self.moe_a2a_backend.is_megamoe()
             and self.ep_size > 1
             and not self.use_marlin
             and self.w13_weight.dtype == self.w2_weight.dtype == torch.float8_e4m3fn
@@ -418,7 +420,7 @@ class Inkling2Experts(nn.Module):
         (`gate_up_interleaved` layout); runs after the NVFP4 scale swizzle and the
         MXFP8 CUTLASS scales."""
         if not (
-            get_moe_a2a_backend().is_megamoe()
+            self.moe_a2a_backend.is_megamoe()
             and self.ep_size > 1
             and not self.use_marlin
             and self._routed_kernels is not None
