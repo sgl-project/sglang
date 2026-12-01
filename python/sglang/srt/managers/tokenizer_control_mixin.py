@@ -182,6 +182,8 @@ def _merge_lora_update_results(results: List[LoRAUpdateOutput]) -> LoRAUpdateOut
 
 
 def _save_sharded_model_unsupported_reason() -> Optional[str]:
+    # A save is valid only if a fresh engine launched with the same flags and
+    # --load-format sharded_state rebuilds the same per-rank weights.
     parallel = get_parallel()
     moe = get_exec().moe
     # ShardedStateLoader names files by tp_rank only, so these ranks would collide.
@@ -193,20 +195,33 @@ def _save_sharded_model_unsupported_reason() -> Optional[str]:
         )
     # Each attention-DP leader gets the request on its own here, so the gather
     # over the full TP group would mismatch other ranks' collectives.
-    if parallel.attn_dp_enabled and (
-        parallel.enable_dp_attention_local_control_broadcast
-        or moe.is_ep_scale_joiner
+    if (
+        parallel.attn_dp_enabled
+        and parallel.enable_dp_attention_local_control_broadcast
     ):
         return (
-            "save_sharded_model does not support local DP-attention control "
-            "broadcast or elastic EP joiners."
+            "save_sharded_model does not support local DP-attention control broadcast."
         )
-    # The save records no expert placement; a reload starts from --init-expert-location.
-    if moe.enable_eplb or moe.ep_num_redundant_experts > 0:
+    # The files keep the current physical expert slots, which a reload does not rebuild.
+    if (
+        moe.enable_eplb
+        or moe.ep_num_redundant_experts > 0
+        or moe.init_expert_location != "trivial"
+        or moe.elastic_ep_backend is not None
+    ):
         return (
-            "save_sharded_model does not support EPLB or redundant experts "
-            "(--enable-eplb, --ep-num-redundant-experts)."
+            "save_sharded_model does not support non-trivial expert placement "
+            "(--enable-eplb, --ep-num-redundant-experts, --init-expert-location, "
+            "--elastic-ep-backend)."
         )
+    # Only the resident expert slots are model parameters; the rest live in a host store.
+    if moe.enable_paged_experts:
+        return "save_sharded_model does not support --enable-paged-experts."
+    # Loaded adapters and the draft model are not part of the saved state.
+    if get_lora().enable_lora:
+        return "save_sharded_model does not support LoRA (--enable-lora)."
+    if get_spec().speculative_algorithm is not None:
+        return "save_sharded_model does not support speculative decoding."
     return None
 
 
