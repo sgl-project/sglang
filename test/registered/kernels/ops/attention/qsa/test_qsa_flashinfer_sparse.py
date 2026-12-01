@@ -35,7 +35,7 @@ needs_sparse = pytest.mark.skipif(
 )
 
 
-def make_problem(lens, seed):
+def make_problem(lens, seed, heads=HEADS, kv_heads=KV_HEADS):
     """Page-aligned pool with shuffled physical pages, block ids and queries."""
     torch.manual_seed(seed)
     rows = len(lens)
@@ -48,14 +48,14 @@ def make_problem(lens, seed):
         page_table.long()[:, :, None] * PAGE + torch.arange(PAGE, device="cuda")
     ).view(rows, pages * PAGE)
     slots = (rows * pages + 1) * PAGE
-    k_cache = torch.randn(slots, KV_HEADS, DIM, device="cuda", dtype=torch.bfloat16)
-    v_cache = torch.randn(slots, KV_HEADS, DIM, device="cuda", dtype=torch.bfloat16)
+    k_cache = torch.randn(slots, kv_heads, DIM, device="cuda", dtype=torch.bfloat16)
+    v_cache = torch.randn(slots, kv_heads, DIM, device="cuda", dtype=torch.bfloat16)
     seq_lens = torch.tensor(lens, device="cuda", dtype=torch.int32)
     blocks = torch.full((rows, BLOCK_TOPK), -1, device="cuda", dtype=torch.int32)
     for row, n in enumerate(lens):
         chosen = torch.randperm(n // RATIO, device="cuda")[:BLOCK_TOPK]
         blocks[row, : chosen.numel()] = chosen.int()
-    q = torch.randn(rows, HEADS, DIM, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(rows, heads, DIM, device="cuda", dtype=torch.bfloat16)
     return q, k_cache, v_cache, page_table, req_to_token, seq_lens, blocks
 
 
@@ -67,10 +67,10 @@ def reference(q, k_cache, v_cache, req_to_token, seq_lens, blocks):
     return qsa_sparse_attention_reference(q, k_cache, v_cache, physical, SCALE)
 
 
-def make_sparse(max_context_len):
+def make_sparse(max_context_len, heads=HEADS, kv_heads=KV_HEADS):
     return FlashInferSparseDecode(
-        num_qo_heads=HEADS,
-        num_kv_heads=KV_HEADS,
+        num_qo_heads=heads,
+        num_kv_heads=kv_heads,
         head_dim=DIM,
         page_size=PAGE,
         compress_ratio=RATIO,
@@ -88,11 +88,18 @@ def assert_matches(actual, expected):
 @needs_sparse
 # LENGTH: the table is already full width and passes through. 4 * LENGTH: it is
 # narrower than the planned context and is copied, like an eager batch table.
-@pytest.mark.parametrize("max_context_len", [LENGTH, 4 * LENGTH])
-def test_matches_reference(max_context_len):
-    q, k, v, page_table, req_to_token, seq_lens, blocks = make_problem(LENS, 1)
+# (6, 2) is the TP4 per-rank geometry: only with more than one KV head does the
+# pool's [slots, Hkv, D] order differ from the kernel's HND view.
+@pytest.mark.parametrize(
+    "max_context_len,heads,kv_heads",
+    [(LENGTH, HEADS, KV_HEADS), (4 * LENGTH, HEADS, KV_HEADS), (LENGTH, 6, 2)],
+)
+def test_matches_reference(max_context_len, heads, kv_heads):
+    q, k, v, page_table, req_to_token, seq_lens, blocks = make_problem(
+        LENS, 1, heads, kv_heads
+    )
     rows = len(LENS)
-    sparse = make_sparse(max_context_len)
+    sparse = make_sparse(max_context_len, heads, kv_heads)
     out = sparse.forward(
         q=q.view(rows, -1),
         k_buffer=k,
@@ -104,9 +111,9 @@ def test_matches_reference(max_context_len):
         layer_id=0,
         exact_rows=True,
     )
-    assert out.shape == (rows, HEADS * DIM)
+    assert out.shape == (rows, heads * DIM)
     assert_matches(
-        out.view(rows, HEADS, DIM), reference(q, k, v, req_to_token, seq_lens, blocks)
+        out.view(rows, heads, DIM), reference(q, k, v, req_to_token, seq_lens, blocks)
     )
 
 
