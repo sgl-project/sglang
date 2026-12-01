@@ -190,7 +190,6 @@ class TestBCGTPGraphCapture(CustomTestCase):
     def test_tp_graph_capture_reuses_the_runners_capture_stream(self):
         # Handing our own stream in keeps graph_capture() from creating a second
         # one that nothing captures on.
-        events = []
         capture_stream = MagicMock()
         tp_group = MagicMock()
         tp_group.world_size = 2

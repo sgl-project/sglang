@@ -262,7 +262,6 @@ class WanS2VBeforeDenoisingStage(PipelineStage):
         original_fps = vr.get_avg_fps()
         total_frames = len(vr)
         interval = max(1, round(original_fps / self.transformer.fps))
-        required_span = (infer_frames - 1) * interval
         start_frame = 0
         sampled_indices = []
         for i in range(infer_frames):
