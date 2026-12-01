@@ -9,7 +9,7 @@ Two entries run it:
 - decode: `SamplingPipeline.sample`, which binds, applies, samples, and commits
   in one call;
 - verify: `SamplingPipeline.plan_verify` returns a `VerifyStep` before the
-  target forward launches; its facts pick the verify's fast paths. After the
+  target forward launches; the batch's facts pick the verify's fast paths. After the
   launch every verify worker calls `VerifyStep.adjust` for the stages, runs its
   own accept on their output, and hands the accept to `VerifyStep.commit`.
 
@@ -59,10 +59,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.sampler import Sampler
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-    from sglang.srt.sampling.sampling_batch_info import (
-        SamplingBatchInfo,
-        SamplingFacts,
-    )
+    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.sampling.sampling_observer import SamplingObserver
     from sglang.srt.sampling.watermarking.interface import (
         VerifyWatermark,
@@ -179,9 +176,9 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
     def plan_verify(
         self, batch: ScheduleBatch, *, watermark_full_mask: bool
     ) -> VerifyStep:
-        """Plan a target verify's sampling: take the batch's facts and bind its
-        watermark. Call it before the target forward launches, so the facts can
-        pick the forward's own fast paths.
+        """Plan a target verify's sampling: bind its watermark. Call it before
+        the target forward launches, so the batch's facts can pick the forward's
+        own fast paths.
 
         `watermark_full_mask`: the verify's custom mask has the FULL_MASK layout,
         prefix columns included.
@@ -192,20 +189,21 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
             watermark = self.watermark.bind_verify(
                 info.watermark, full_mask=watermark_full_mask
             )
-        return VerifyStep(batch=batch, facts=info.facts, watermark=watermark)
+        return VerifyStep(batch=batch, watermark=watermark)
 
 
 class VerifyStep(msgspec.Struct, frozen=True):
     """One target verify's sampling state, from `SamplingPipeline.plan_verify`:
-    the facts its fast paths read and the bound watermark."""
+    the batch, whose sampling info holds the facts its fast paths read, and the
+    bound watermark."""
 
     batch: ScheduleBatch
-    facts: SamplingFacts
     watermark: Optional[VerifyWatermark]
 
     @property
     def needs_host_tree(self) -> bool:
-        return self.facts.grammar or self.facts.custom_logit_processor
+        facts = self.batch.sampling_info.facts
+        return facts.grammar or facts.custom_logit_processor
 
     def adjust(
         self,
@@ -224,9 +222,10 @@ class VerifyStep(msgspec.Struct, frozen=True):
         maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
         maybe_detect_inf(logits_output.next_token_logits, "verify: model logits")
         batch = self.batch
+        facts = batch.sampling_info.facts
         grammar_mask = row_prefixes = None
         if host_tree is not None:
-            if self.facts.grammar:
+            if facts.grammar:
                 grammar_mask = build_verify_grammar_mask(
                     grammars=batch.sampling_info.grammars,
                     tree=host_tree,
@@ -234,10 +233,10 @@ class VerifyStep(msgspec.Struct, frozen=True):
                     device=logits_output.next_token_logits.device,
                     barrier=barrier,
                 )
-            if self.facts.custom_logit_processor:
+            if facts.custom_logit_processor:
                 row_prefixes = host_tree.row_prefixes()
         logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
-        if self.facts.edits_logits and not batch.forward_mode.is_idle():
+        if facts.edits_logits and not batch.forward_mode.is_idle():
             logits, sampling_info = self._run_stages(
                 logits_output.gather_vocab_shard(),
                 draft_tokens,
@@ -257,7 +256,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
         committed."""
         batch = self.batch
         info = batch.sampling_info
-        if self.facts.custom_logit_processor:
+        if info.facts.custom_logit_processor:
             cut_rows = first_row_only_rows(info)
             if cut_rows is not None:
                 accept = accept.first_row_only(cut_rows)
@@ -326,7 +325,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
             sampling_info = _without_request_filters(
                 sampling_info, self.watermark.request_filtered_rows
             )
-        if self.facts.custom_logit_processor:
+        if sampling_info.facts.custom_logit_processor:
             assert row_prefixes is not None, "verify needs the draft row prefixes"
             _custom_logit_processor_stage(
                 verify_logits,

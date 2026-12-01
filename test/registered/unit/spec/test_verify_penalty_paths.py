@@ -63,11 +63,7 @@ def _row_counts(logits, tokens):
 
 
 def _verify(batch):
-    return VerifyStep(
-        batch=batch,
-        facts=batch.sampling_info.facts,
-        watermark=None,
-    )
+    return VerifyStep(batch=batch, watermark=None)
 
 
 def _adjust(verify, verify_input, logits_output, host_tree=None):

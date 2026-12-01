@@ -784,7 +784,7 @@ def run_eagle_verify(
         )
     if post is not None:
         predict, accept_lens, accept_index, new_seq_lens, bonus_tokens, extend = post
-        assert not verify.facts.edits_logits
+        assert not batch.sampling_info.facts.edits_logits
         accept = verify.commit(
             TreeAccept(
                 tokens=predict, accept_lens=accept_lens, accept_index=accept_index

@@ -190,7 +190,6 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 return_logprob=False,
                 forward_mode=SimpleNamespace(is_idle=lambda: False),
             ),
-            facts=SamplingFacts(custom_logit_processor=True),
             watermark=SimpleNamespace(
                 apply=apply_watermark, request_filtered_rows=None
             ),

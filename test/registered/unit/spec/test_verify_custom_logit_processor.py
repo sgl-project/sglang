@@ -115,11 +115,7 @@ def _batch(processor, *, greedy, device):
 
 
 def _verify(batch):
-    return VerifyStep(
-        batch=batch,
-        facts=batch.sampling_info.facts,
-        watermark=None,
-    )
+    return VerifyStep(batch=batch, watermark=None)
 
 
 class TestFirstRowOnlyAccept(CustomTestCase):

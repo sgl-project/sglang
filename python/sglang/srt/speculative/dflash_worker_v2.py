@@ -938,9 +938,9 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def _can_skip_verify_logits(self, verify: VerifyStep) -> bool:
         """The accept reads only the target argmax: the vocab shards stay ungathered."""
-        if verify.batch.return_logprob or verify.facts.edits_logits:
-            return False
         sampling_info = verify.batch.sampling_info
+        if verify.batch.return_logprob or sampling_info.facts.edits_logits:
+            return False
         # A sampling mask is captured from the full target distribution.
         if sampling_info.sampling_mask_batch_indices is not None:
             return False
