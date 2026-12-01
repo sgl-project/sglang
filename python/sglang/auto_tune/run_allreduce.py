@@ -11,6 +11,11 @@ GPU. ``--sizes`` is the message sizes in bytes. Each is timed as a bf16 tensor.
 ``--graph 1`` times calls captured into a CUDA graph and writes
 ``allreduce_configs_graph.json`` for ``SGLANG_TUNED_GRAPH_CONFIG``.
 
+``--source server`` is a separate run that times the server's own
+``GroupCoordinator.all_reduce`` instead of the scanned communicators, and
+writes ``allreduce_server_<mode>.json``. It is a reference for comparison and
+cannot be loaded as a tuned table.
+
 How a run goes. Every rank runs all of it, on its own GPU, unless a step says
 rank 0:
 
@@ -23,7 +28,8 @@ rank 0:
               2. _init_distributed: set_device(LOCAL_RANK), then
                  init_process_group("nccl")
               3. check that --tp equals the number of processes
-              4. run_allreduce_tuning -> tune_allreduce
+              4. run_allreduce_tuning -> tune_allreduce (--source server opens
+                 only GroupCoordinator.all_reduce, the rest is the same)
                    for each size, for each backend:
                      barrier -> _agree -> pass 1 timing -> _combine_ranks
                      -> pass 2 timing (eager only) -> _combine_ranks
@@ -49,6 +55,7 @@ from sglang.auto_tune.allreduce_tuner import (
     _SYNC_EVERY,
     DEFAULT_NUM_WARMUP,
     QR_QUANT_REGIMES,
+    SOURCES,
     print_allreduce_summary,
     run_allreduce_tuning,
 )
@@ -268,6 +275,20 @@ examples:
         ),
     )
     parser.add_argument(
+        "--source",
+        choices=SOURCES,
+        default="tuner",
+        help=(
+            "tuner (default): time every communicator the scan finds. server: "
+            "time only the server's GroupCoordinator.all_reduce, which picks "
+            "its own kernel for each size, as a reference to compare the "
+            "tuner's table against. Use a separate torchrun session for each. "
+            "The server run writes allreduce_server_<eager|graph>.json, "
+            "which SGLANG_TUNED_*_CONFIG cannot load. --skip, --scandir, "
+            "--qr-quant and the other tuner options are ignored."
+        ),
+    )
+    parser.add_argument(
         "--timeout",
         dest="stack_period_s",
         type=float,
@@ -387,6 +408,7 @@ def main(argv: list[str] | None = None) -> None:
             use_median=args.median,
             sync_every=args.sync_every,
             device_time=args.device_time,
+            source=args.source,
             aiter_dir=args.aiter_dir,
             sglang_dir=args.sglang_dir,
             skip=tuple(name for names in args.skip for name in names),
