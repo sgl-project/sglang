@@ -17,13 +17,18 @@ if is_xpu():
     from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
     from sglang.srt.layers.moe.topk import StandardTopKOutput
     from sglang.srt.layers.moe.utils import initialize_moe_config
-    from sglang.srt.layers.quantization.fp8 import Fp8Config
+    from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
     from sglang.srt.model_executor.cuda_graph_config import (
         Backend,
         CudaGraphConfig,
         PhaseConfig,
     )
-    from sglang.srt.runtime_context import SpawnRanks, publish, reset_context
+    from sglang.srt.runtime_context import (
+        SpawnRanks,
+        get_parallel,
+        publish,
+        reset_context,
+    )
     from sglang.srt.server_args import ServerArgs
 
 
@@ -80,11 +85,13 @@ def _checkpoint_weights(rng, block_fp8):
     return weights
 
 
-def _load_layer(weights, block_fp8):
+def _load_layer(weights, block_fp8, *, paged=False):
     args = ServerArgs(
         model_path="dummy",
         device="xpu",
         moe_runner_backend="auto",
+        enable_paged_experts=paged,
+        paged_experts_num_resident=8,
         cuda_graph_config=CudaGraphConfig(
             prefill=PhaseConfig(backend=Backend.DISABLED),
             decode=PhaseConfig(backend=Backend.DISABLED),
@@ -188,6 +195,67 @@ def test_fp8_moe_no_combine(block_fp8):
         ),
     )
     assert _apply(layer, empty, no_combine=True).shape == (0, TOP_K, HIDDEN_SIZE)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize(
+    ("block_fp8", "load_time_fp8"),
+    [(False, False), (True, False), (False, True)],
+    ids=["online", "block", "online-with-load-time-method"],
+)
+def test_fp8_moe_paged(block_fp8, load_time_fp8, monkeypatch):
+    rng = torch.Generator().manual_seed(16)
+    weights = _checkpoint_weights(rng, block_fp8)
+    reference = _load_layer(weights, block_fp8)
+    if load_time_fp8:
+
+        class LoadTimeFp8MoEMethod(Fp8MoEMethod):
+            def create_weights(self, *args, **kwargs):
+                raise AssertionError(
+                    "Paged experts must stage checkpoint weights first"
+                )
+
+        monkeypatch.setattr(
+            Fp8Config,
+            "get_quant_method",
+            lambda config, layer, prefix: LoadTimeFp8MoEMethod(config),
+        )
+    paged = _load_layer(weights, block_fp8, paged=True)
+
+    base_method = paged.quant_method.base_method
+    assert base_method.get_moe_runner_backend(paged).is_intel_xpu()
+    assert base_method.moe_runner_config.num_experts == 8
+    assert base_method.moe_runner_config.num_local_experts == 8
+    assert paged.w13_weight.shape[0] == paged.w2_weight.shape[0] == 8
+    assert paged.w13_weight.dtype == paged.w2_weight.dtype == torch.float8_e4m3fn
+    host = paged.quant_method.store.host
+    scale = "weight_scale_inv" if block_fp8 else "weight_scale"
+    assert set(host) == {
+        "w13_weight",
+        "w2_weight",
+        f"w13_{scale}",
+        f"w2_{scale}",
+    }
+    for name, rows in host.items():
+        assert rows.is_pinned()
+        torch.testing.assert_close(
+            rows.view(torch.uint8),
+            getattr(reference, name).detach().cpu().view(torch.uint8),
+            atol=0,
+            rtol=0,
+        )
+
+    first = [[0, 3, 6, 10], [1, 3, -1, 10]]
+    multiple_waves = [[2, 9, 12, 15], [0, 3, 11, 14], [6, 4, -1, 13]]
+    for ids in (first, multiple_waves, first, [[-1] * TOP_K]):
+        dispatch = _dispatch(ids, rng)
+        entries = _apply(
+            reference, dispatch, no_combine=True, no_combine_keep_router_weight=True
+        )
+        expected = entries.sum(dim=1, dtype=torch.float32).bfloat16()
+        with get_parallel().override(tp_group=None):
+            actual = paged(dispatch.hidden_states, dispatch.topk_output)
+        torch.testing.assert_close(actual, expected, atol=5e-4, rtol=0.01)
 
 
 if __name__ == "__main__":

@@ -272,7 +272,13 @@ class ExpertSlotSizing:
                 reserve / _GIB,
             )
         # On the disk tier a layer grows to its host rows at most.
-        ks = self._grow(base, [m.max_resident for m in methods], row, spare)
+        ks = self._grow(
+            base,
+            [m.max_resident for m in methods],
+            row,
+            spare,
+            alignments=[m.contract.slot_alignment for m in methods],
+        )
         slab = self._allocate(ks, methods)
         offset = 0
         for layer, m, k in zip(self.layers, methods, ks):
@@ -284,18 +290,22 @@ class ExpertSlotSizing:
         return ks
 
     @staticmethod
-    def _grow(base, num_experts, row, spare) -> List[int]:
-        """K per layer: whole rounds of one more slot in every layer below its E, while a
-        round fits ``spare`` bytes."""
+    def _grow(base, num_experts, row, spare, alignments=None) -> List[int]:
+        """Grow each layer's slot table by its runner's alignment, while a round fits."""
+        if alignments is None:
+            alignments = [1] * len(base)
         ks = list(base)
         while True:
-            open_ = [i for i, k in enumerate(ks) if k < num_experts[i]]
-            cost = sum(row[i] for i in open_)
+            open_ = [i for i, k in enumerate(ks) if k + alignments[i] <= num_experts[i]]
+            cost = sum(row[i] * alignments[i] for i in open_)
             if not open_ or spare < cost:
                 return ks
-            rounds = min(spare // cost, min(num_experts[i] - ks[i] for i in open_))
+            rounds = min(
+                spare // cost,
+                min((num_experts[i] - ks[i]) // alignments[i] for i in open_),
+            )
             for i in open_:
-                ks[i] += rounds
+                ks[i] += rounds * alignments[i]
             spare -= rounds * cost
 
     def _allocate(self, ks, methods) -> torch.Tensor:

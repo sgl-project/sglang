@@ -3567,7 +3567,11 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             return
 
         configured_backend = get_moe_runner_backend()
-        moe_runner_backend = self._resolve_moe_runner_backend()
+        moe_runner_backend = (
+            MoeRunnerBackend.INTEL_XPU
+            if self.uses_native_xpu_moe(moe_runner_config)
+            else self._resolve_moe_runner_backend()
+        )
 
         if (
             configured_backend.is_flashinfer_cutlass()
@@ -3591,6 +3595,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             self._owns_moe_runner = True
         else:
             # Direct kernels declare the layout they consume.
+            self.runner = None
             self._moe_runner_backend = moe_runner_backend
 
     def get_moe_runner_backend(self, layer):
