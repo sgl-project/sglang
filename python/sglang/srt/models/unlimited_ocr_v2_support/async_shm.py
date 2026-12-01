@@ -111,11 +111,6 @@ class AsyncShmMaterializer:
             self.receive_reservation = reservation
             return True
 
-    def receive_reserved(self) -> bool:
-        """Return whether a receive reservation is active."""
-        with self.lock:
-            return self.receive_reservation > 0
-
     def has_pending(self) -> bool:
         """Return whether received values are still queued for publication."""
         with self.lock:

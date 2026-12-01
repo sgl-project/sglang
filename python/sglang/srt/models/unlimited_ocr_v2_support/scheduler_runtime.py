@@ -230,10 +230,6 @@ class UocrSchedulerRuntime:
             META_FORCED_TOKENS: [[n] for n in forced],
         }
 
-    def held_req_count(self) -> int:
-        """Request rows retained windows hold."""
-        return len(self._reuse.held_slots())
-
     def enqueue(
         self,
         waiting_queue: IndexedReqList,

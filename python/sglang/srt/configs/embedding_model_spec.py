@@ -156,39 +156,6 @@ _CLASSIFICATION_ARCHITECTURES = {
 }
 
 
-def embedding_support_matrix() -> list[dict[str, Any]]:
-    """Return registry-backed rows for docs, tooling, and CI coverage checks.
-
-    Entries describe architecture-level guarantees.  Runtime-only properties,
-    such as the available Matryoshka dimensions and captured BCG sizes, belong
-    to :func:`resolved_embedding_plan`.
-    """
-
-    rows = []
-    for architecture, (family, execution, pooling) in _EMBEDDING_ARCHITECTURES.items():
-        spec = _native_embedding_spec(family, execution, pooling)
-        rows.append({"architecture": architecture, **spec.as_dict()})
-    rows.append(
-        {
-            "architecture": "Gemma3TextModel (use_bidirectional_attention=true)",
-            **_embedding_gemma_spec().as_dict(),
-        }
-    )
-    rows.append(
-        {
-            "architecture": "EmbeddingGemma2Model",
-            **_embedding_gemma2_spec().as_dict(),
-        }
-    )
-    rows.append(
-        {
-            "architecture": "Ministral3Model (is_causal=false, pooling=avg)",
-            **_embedding_nemotron3_spec().as_dict(),
-        }
-    )
-    return rows
-
-
 def _embedding_gemma2_spec() -> EmbeddingModelSpec:
     return EmbeddingModelSpec(
         family="embedding_gemma2",
