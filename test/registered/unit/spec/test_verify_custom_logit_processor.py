@@ -20,6 +20,7 @@ from sglang.srt.sampling.sampling_batch_info import (
 )
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.sampling.verify_accept import BlockAccept, TreeAccept
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
@@ -114,8 +115,12 @@ def _batch(processor, *, greedy, device):
     )
 
 
-def _verify(batch):
-    return VerifyStep(batch=batch, watermark=None)
+def _verify(batch, verify_input):
+    return VerifyStep(
+        batch=batch,
+        rows=VerifyRows.tree(verify_input, full_mask=False),
+        watermark=None,
+    )
 
 
 class TestFirstRowOnlyAccept(CustomTestCase):
@@ -228,16 +233,10 @@ class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
                 logits_output = LogitsProcessorOutput(
                     next_token_logits=_logits(layout, 2, peak=50.0)
                 )
-                verify = _verify(batch)
                 verify_input = _verify_input(layout, kind=kind, bs=2)
+                verify = _verify(batch, verify_input)
                 logits, info = verify.adjust(
-                    logits_output,
-                    draft_tokens=verify_input.draft_token.reshape(
-                        -1, verify_input.draft_token_num
-                    ),
-                    verify_input=verify_input,
-                    host_tree=_host_tree(layout, 2),
-                    barrier=None,
+                    logits_output, host_tree=_host_tree(layout, 2), barrier=None
                 )
                 result = verify.commit(
                     accept_draft_tree(
