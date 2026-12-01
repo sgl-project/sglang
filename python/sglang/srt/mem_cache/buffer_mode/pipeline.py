@@ -70,7 +70,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
 from sglang.srt.utils.device import async_d2h
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
         PrefetchOperation,
     )
@@ -538,11 +538,10 @@ class BufferModePipeline:
             state.parent_node_id, ()
         ):
             return True
-        if (
-            state.parent_last_hash is not None
-            and self._cache.storage_existence_cache.pool(PoolName.KV).contains(
-                state.parent_last_hash
-            )
+        # A head split off a node in flight has no in-flight entry of its own:
+        # its pages ride the original node's write.
+        if state.parent_last_hash is not None and self._pool_covered(
+            PoolName.KV, [state.parent_last_hash]
         ):
             return True
         return any(
