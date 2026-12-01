@@ -2,6 +2,7 @@ import ctypes
 import gc
 import os
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
@@ -15,8 +16,10 @@ from sglang.srt.mem_cache.pool_host import base
 from sglang.srt.mem_cache.pool_host import common as host_common
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
+    HostTensorAllocator,
     _cuda_host_register,
     _cuda_host_unregister,
+    alloc_with_host_register,
     alloc_with_pin_memory_xpu,
 )
 from sglang.srt.mem_cache.storage.mmap import mmap_allocator
@@ -368,6 +371,75 @@ class TestHiCacheHostRegister(unittest.TestCase):
         # An empty tensor has data_ptr() == 0 on every backend and is not a failure.
         empty = _FakeBuffer(0, 0)
         self.assertIs(alloc(empty), empty)
+
+
+class _RecordingAllocator(HostTensorAllocator):
+    """Allocates plain memory and records whether a NUMA scope was open."""
+
+    def __init__(self, scopes):
+        super().__init__()
+        self.scopes = scopes
+        self.scopes_open_at_allocate = None
+
+    def allocate(self, dims, dtype, device):
+        self.scopes_open_at_allocate = len(self.scopes)
+        return torch.empty(dims, dtype=dtype)
+
+
+class TestHostPoolNumaPlacement(unittest.TestCase):
+    """alloc_with_host_register places the pool on its GPU's NUMA node."""
+
+    def _alloc(self, *, node, available, ranks=2):
+        scopes = []
+        allocator = _RecordingAllocator(scopes)
+
+        @contextmanager
+        def fake_scope(target, *, strict):
+            scopes.append((target, strict))
+            yield "bind" if strict else "preferred"
+
+        with (
+            mock.patch.object(host_common, "_host_pool_numa_node", return_value=node),
+            mock.patch.object(
+                host_common.numa_utils, "node_available_bytes", return_value=available
+            ),
+            mock.patch.object(host_common.numa_utils, "allocate_on_node", fake_scope),
+            mock.patch.object(host_common, "_ranks_per_host", return_value=ranks),
+            mock.patch.object(
+                host_common, "_uses_hip_owned_host_memory", return_value=False
+            ),
+        ):
+            buffer = alloc_with_host_register(
+                (1024,),
+                dtype=torch.uint8,
+                device="cpu",
+                pin_memory=False,
+                allocator=allocator,
+            )
+        self.assertEqual(buffer.numel(), 1024)
+        # The policy must be in force while the allocator prefaults the buffer.
+        self.assertEqual(allocator.scopes_open_at_allocate, len(scopes))
+        return scopes
+
+    def test_no_node_allocates_without_a_policy(self):
+        self.assertEqual(self._alloc(node=None, available=1024**3), [])
+
+    def test_pool_that_fits_is_bound(self):
+        self.assertEqual(self._alloc(node=3, available=1024**3), [(3, True)])
+
+    @mock.patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"})
+    def test_pool_that_does_not_fit_is_only_preferred(self):
+        # 1024 bytes x 2 ranks > 1500 bytes available on the node.
+        self.assertEqual(self._alloc(node=3, available=1500), [(3, False)])
+
+    @mock.patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "1"})
+    def test_pool_that_does_not_fit_raises_when_crash_enabled(self):
+        with self.assertRaisesRegex(RuntimeError, "NUMA node 3"):
+            self._alloc(node=3, available=1500)
+
+    @mock.patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"})
+    def test_unknown_node_memory_is_only_preferred(self):
+        self.assertEqual(self._alloc(node=3, available=None), [(3, False)])
 
 
 if __name__ == "__main__":
