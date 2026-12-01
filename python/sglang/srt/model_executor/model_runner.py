@@ -1719,6 +1719,16 @@ class ModelRunner:
                 return size_full
         return self.effective_max_total_num_tokens
 
+    def model_context(self):
+        """Select the per-model values of this runner's current model.
+
+        The one place a runner binds them: every path that builds, captures or
+        executes this runner's model enters it. It restores the previous values
+        on exit, including on exceptions, and reads ``self.model`` when entered,
+        so a replaced model brings its own values.
+        """
+        return get_model().override(shared_experts=self.model.shared_experts_config)
+
     def _load_format_scope(self, load_format: Optional[str]):
         """Make this runner's load format the published one while it loads.
 
@@ -2185,6 +2195,15 @@ class ModelRunner:
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
+        # The model's own hooks (prepare_for_forward) run inside the scope too.
+        with self.model_context():
+            return self._forward_in_model_scope(forward_batch, pp_proxy_tensors)
+
+    def _forward_in_model_scope(
+        self,
+        forward_batch: ForwardBatch,
+        pp_proxy_tensors: Optional[PPProxyTensors],
+    ) -> ModelRunnerOutput:
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
             prepare(forward_batch)
@@ -2197,10 +2216,7 @@ class ModelRunner:
                 ForwardContext(attn_backend=self.attn_backend),
                 forward_batch=forward_batch,
             )
-        with (
-            get_model().override(shared_experts=self.model.shared_experts_config),
-            ctx_mgr,
-        ):
+        with ctx_mgr:
             mode_check = (
                 forward_batch.forward_mode.is_cpu_graph
                 if self.device == "cpu"
