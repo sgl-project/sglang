@@ -9,6 +9,7 @@ import msgspec
 import torch
 
 from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.sampling.custom_logit_processor import (
     UOCR_PAGE_GUARD_PROCESSOR,
@@ -62,6 +63,8 @@ class SamplingFacts(msgspec.Struct, frozen=True):
     penalties: bool = False
     logit_bias: bool = False
     custom_logit_processor: bool = False
+    # The sanitize stage heals NaN and inf on every row (SGLANG_SANITIZE_NAN_LOGITS).
+    sanitize: bool = False
     # Some row samples with its own seed (deterministic mode seeds every row).
     seeded: bool = False
 
@@ -93,6 +96,7 @@ class SamplingFacts(msgspec.Struct, frozen=True):
             or self.penalties
             or self.logit_bias
             or self.custom_logit_processor
+            or self.sanitize
         )
 
 
@@ -235,6 +239,7 @@ class SamplingBatchInfo:
             penalties=self.step_penalties is not None,
             logit_bias=self.logit_bias is not None,
             custom_logit_processor=has_custom_logit_processor,
+            sanitize=envs.SGLANG_SANITIZE_NAN_LOGITS.get(),
             seeded=self.sampling_seed is not None,
         )
 

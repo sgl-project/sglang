@@ -474,33 +474,14 @@ def get_token_ids_logprobs_chunk(
 def compute_spec_logprobs(
     batch: ScheduleBatch,
     logits_output: LogitsProcessorOutput,
-    predict: torch.Tensor,
-    *,
-    accept_index: Optional[torch.Tensor] = None,
-    chain_stride: Optional[int] = None,
+    gathered_logits: torch.Tensor,
+    accepted_token_ids: torch.Tensor,
+    max_accept: int,
 ):
-    assert (accept_index is None) != (chain_stride is None), (
-        "pass exactly one of accept_index / chain_stride"
-    )
-
+    """The logprobs of a verify's accepted tokens, into ``logits_output``:
+    ``gathered_logits`` [bs * max_accept, vocab] holds the logits row of each
+    token in ``accepted_token_ids`` [bs * max_accept]."""
     bs = len(batch.seq_lens)
-    next_token_logits = logits_output.next_token_logits
-
-    if accept_index is not None:
-        max_accept = accept_index.shape[1]
-        flat_accept_idx = accept_index.long().reshape(-1)
-        gathered_logits = next_token_logits[flat_accept_idx]
-        accepted_token_ids = predict[flat_accept_idx]
-    else:
-        max_accept = chain_stride
-        # Guards the layout contract the identity gather rests on: out token
-        # (b, j) must come from logits row b * stride + j.
-        assert next_token_logits.shape[0] == bs * max_accept, (
-            f"chain layout expects {bs * max_accept} logits rows, got "
-            f"{next_token_logits.shape[0]}"
-        )
-        gathered_logits = next_token_logits
-        accepted_token_ids = predict
 
     if (
         batch.sampling_info.facts.all_greedy

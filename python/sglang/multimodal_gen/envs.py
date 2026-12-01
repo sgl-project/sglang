@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     SGLANG_EXTERNAL_MODEL_PACKAGE: str = ""
     SGLANG_DIFFUSION_DISABLE_SP_PAD_MASK: bool = False
     SGLANG_DIFFUSION_DISABLE_STAGE_NAN_CHECK: bool = False
+    SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG: bool = False
     SGLANG_DIFFUSION_DISABLE_MAPPED_COURIER: bool = False
     SGLANG_DIFFUSION_HOST_SPILL_DIR: str = os.path.expanduser(
         "~/.cache/sglang/diffusion/host_spill"
@@ -138,6 +139,7 @@ if TYPE_CHECKING:
     SGLANG_CACHE_DIT_SECONDARY_DMD_SVD_PRECISION: str = "medium"
     # model loading
     SGLANG_USE_RUNAI_MODEL_STREAMER: bool = True
+    SGLANG_DIFFUSION_REPLICATED_WEIGHT_COPY: bool = True
     SGLANG_LINGBOT_ENABLE_INTERACTIVE_KV_WINDOW: bool = False
     SGLANG_LINGBOT_LAZY_VAE_ENCODE_BLACK_FRAMES: int | None = None
     SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND: str | None = None
@@ -300,6 +302,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # request. Shape/type checks still run; only the NaN scan is skipped.
     "SGLANG_DIFFUSION_DISABLE_STAGE_NAN_CHECK": _lazy_bool(
         "SGLANG_DIFFUSION_DISABLE_STAGE_NAN_CHECK"
+    ),
+    # Encode large compressed PNG outputs with Pillow on one thread instead of
+    # the strip-parallel encoder; pixels are identical either way.
+    "SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG": _lazy_bool(
+        "SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG"
     ),
     # Select a built-in platform or an installed platform entry point.
     # Empty means automatic plugin activation followed by built-in detection.
@@ -525,6 +532,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # model loading
     "SGLANG_USE_RUNAI_MODEL_STREAMER": _lazy_bool(
         "SGLANG_USE_RUNAI_MODEL_STREAMER", "true"
+    ),
+    # a DiT that every rank loads whole reaches the GPUs as one host slice per
+    # rank plus an all-gather; 0 has every rank copy the whole checkpoint
+    "SGLANG_DIFFUSION_REPLICATED_WEIGHT_COPY": _lazy_bool(
+        "SGLANG_DIFFUSION_REPLICATED_WEIGHT_COPY", "true"
     ),
     "SGLANG_LINGBOT_ENABLE_INTERACTIVE_KV_WINDOW": _lazy_bool(
         "SGLANG_LINGBOT_ENABLE_INTERACTIVE_KV_WINDOW"
