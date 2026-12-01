@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
+mod backend_queue;
 mod forward;
 mod openai;
 mod preparation;
@@ -190,13 +191,54 @@ async fn serve_http(
     body: Bytes,
 ) -> Result<Response<Body>, ApiError> {
     let start = Instant::now();
+    if ctx.backend_capacity.is_some() {
+        return Box::pin(serve_http_backend(ctx, endpoint, headers, body, start)).await;
+    }
     let permit = queue_admit(&ctx, &mut headers, body.len(), start).await?;
     let (request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
-    let response = routing.dispatch(&ctx, request, headers, start).await?;
+    let response = routing
+        .dispatch(&ctx, request, headers, start, None)
+        .await?;
     Ok(match permit {
         Some(permit) => response.map(|body| crate::server::response_guard::body(body, permit)),
         None => response,
     })
+}
+
+async fn serve_http_backend(
+    ctx: Arc<AppContext>,
+    endpoint: Endpoint,
+    mut headers: HeaderMap,
+    body: Bytes,
+    start: Instant,
+) -> Result<Response<Body>, ApiError> {
+    let (tenant, weight) = queue_hint(&ctx, &mut headers)?;
+    let body_bytes = body.len();
+    let (request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
+    let (permit, selected) = {
+        let routing = &routing;
+        let request = &request;
+        let headers = &headers;
+        let context = &ctx;
+        backend_queue::admit_and_select(
+            context,
+            &request.model,
+            tenant.as_deref(),
+            weight,
+            body_bytes,
+            start,
+            move |excluded| async move {
+                routing
+                    .select_workers(context, request, headers, &excluded)
+                    .await
+            },
+        )
+        .await?
+    };
+    let response = routing
+        .dispatch(&ctx, request, headers, start, Some(selected))
+        .await?;
+    Ok(response.map(|body| crate::server::response_guard::body(body, permit)))
 }
 
 /// Route one native Generate request without converting it through JSON.
@@ -206,12 +248,24 @@ pub async fn route_generate(
     mut headers: HeaderMap,
 ) -> (Result<GrpcResponse, ApiError>, Option<RequestLogContext>) {
     let start = Instant::now();
+    let hint = if ctx.backend_capacity.is_some() {
+        match queue_hint(ctx, &mut headers) {
+            Ok(hint) => hint,
+            Err(error) => return (Err(error), None),
+        }
+    } else {
+        (None, 1)
+    };
     let body_bytes = if ctx.weighted_queue.is_some() {
         prost::Message::encoded_len(&request)
     } else {
         0
     };
-    let permit = match queue_admit(ctx, &mut headers, body_bytes, start).await {
+    let permit = match if ctx.backend_capacity.is_none() {
+        queue_admit(ctx, &mut headers, body_bytes, start).await
+    } else {
+        Ok(None)
+    } {
         Ok(permit) => permit,
         Err(error) => return (Err(error), None),
     };
@@ -240,8 +294,43 @@ pub async fn route_generate(
     })();
     match prepared {
         Ok((mut prepared, routing)) => {
-            let (result, log) =
-                forward_request_grpc(request, ctx, &mut prepared, &routing, headers, start).await;
+            let (permit, selected) = if ctx.backend_capacity.is_some() {
+                let selected = {
+                    let prepared = &prepared;
+                    let routing = &routing;
+                    let headers = &headers;
+                    backend_queue::admit_and_select(
+                        ctx,
+                        &prepared.model,
+                        hint.0.as_deref(),
+                        hint.1,
+                        body_bytes,
+                        start,
+                        move |excluded| async move {
+                            routing
+                                .select_workers(ctx, prepared, headers, &excluded)
+                                .await
+                        },
+                    )
+                    .await
+                };
+                match selected {
+                    Ok((permit, workers)) => (Some(permit), Some(workers)),
+                    Err(error) => return (Err(error), None),
+                }
+            } else {
+                (permit, None)
+            };
+            let (result, log) = forward_request_grpc(
+                request,
+                ctx,
+                &mut prepared,
+                &routing,
+                headers,
+                start,
+                selected,
+            )
+            .await;
             let result = result.map(|mut response| {
                 if let Some(permit) = permit {
                     response.replies = Box::pin(crate::server::response_guard::Guarded::new(
@@ -267,6 +356,21 @@ async fn queue_admit(
     let Some(queue) = &ctx.weighted_queue else {
         return Ok(None);
     };
+    let (tenant, weight) = queue_hint(ctx, headers)?;
+    let budget = ctx.request_budget();
+    let deadline = start
+        .checked_add(budget)
+        .map(tokio::time::Instant::from_std)
+        .ok_or(crate::server::weighted_queue::QueueError::Timeout)?;
+    Ok(Some(
+        queue
+            .acquire_for(tenant.as_deref(), weight, body_bytes, deadline)
+            .await?,
+    ))
+}
+
+fn queue_hint(ctx: &AppContext, headers: &mut HeaderMap) -> Result<(Option<String>, u8), ApiError> {
+    use crate::server::weighted_queue::{QueueError, QueueMode};
     let mut values = headers.get_all("x-sgl-request-weight").iter();
     let weight = match values.next() {
         None => 1,
@@ -274,23 +378,41 @@ async fn queue_admit(
             let value = value.as_bytes();
             if values.next().is_some() || value.is_empty() || !value.iter().all(u8::is_ascii_digit)
             {
-                return Err(crate::server::weighted_queue::QueueError::InvalidWeight.into());
+                return Err(QueueError::InvalidWeight.into());
             }
             let weight = std::str::from_utf8(value)
                 .ok()
                 .and_then(|s| s.parse::<u8>().ok())
                 .filter(|weight| (1..=100).contains(weight))
-                .ok_or(crate::server::weighted_queue::QueueError::InvalidWeight)?;
+                .ok_or(QueueError::InvalidWeight)?;
             weight
         }
     };
+    let tenant = if ctx
+        .weighted_queue
+        .as_ref()
+        .is_some_and(|queue| queue.mode() == QueueMode::Tenant)
+    {
+        let mut ids = headers.get_all("x-sgl-tenant-id").iter();
+        let id = ids.next().ok_or(QueueError::InvalidTenant)?.as_bytes();
+        if ids.next().is_some()
+            || id.is_empty()
+            || id.len() > 128
+            || !id.iter().all(u8::is_ascii_graphic)
+        {
+            return Err(QueueError::InvalidTenant.into());
+        }
+        Some(
+            std::str::from_utf8(id)
+                .map_err(|_| QueueError::InvalidTenant)?
+                .to_owned(),
+        )
+    } else {
+        None
+    };
     headers.remove("x-sgl-request-weight");
-    let budget = ctx.request_budget();
-    let deadline = start
-        .checked_add(budget)
-        .map(tokio::time::Instant::from_std)
-        .ok_or(crate::server::weighted_queue::QueueError::Timeout)?;
-    Ok(Some(queue.acquire(weight, body_bytes, deadline).await?))
+    headers.remove("x-sgl-tenant-id");
+    Ok((tenant, weight))
 }
 
 impl Endpoint {
@@ -437,6 +559,7 @@ impl<'a> ModelRouting<'a> {
         mut request: PreparedRequest,
         headers: HeaderMap,
         start: Instant,
+        mut selected: Option<SelectedWorkers>,
     ) -> Result<Response<Body>, ApiError> {
         let mut excluded = Vec::new();
         let mut failed = None;
@@ -460,10 +583,22 @@ impl<'a> ModelRouting<'a> {
                     break;
                 }
             }
-            let workers = match self
-                .select_workers(ctx, &request, &headers, &excluded)
+            let picked = if let Some(workers) = selected.take() {
+                Ok(workers)
+            } else if ctx.backend_capacity.is_some() {
+                backend_queue::select_for_retry(ctx, start, &request.model, |blocked| {
+                    let mut excluded = excluded.clone();
+                    excluded.extend(blocked);
+                    let request = &request;
+                    let headers = &headers;
+                    async move { self.select_workers(ctx, request, headers, &excluded).await }
+                })
                 .await
-            {
+            } else {
+                self.select_workers(ctx, &request, &headers, &excluded)
+                    .await
+            };
+            let workers = match picked {
                 Ok(workers) => workers,
                 // Every eligible worker already failed this request: report the last failure.
                 Err(error) => return failed.ok_or(error),
@@ -545,11 +680,19 @@ async fn select_workers(
     let candidates = prefills_with_decode(ctx, request, candidates, resolver, &routing_context);
     let prefill = pick_prefill_worker(ctx, request, policy, &candidates, &routing_context)?;
     let decode = pick_decode_worker(ctx, request, &prefill, resolver, &routing_context, true)?;
-    record_prefill_route(ctx, routing_context.prefix_matches.as_ref(), &prefill.url);
+    if ctx.backend_capacity.is_none() {
+        record_prefill_route(ctx, routing_context.prefix_matches.as_ref(), &prefill.url);
+    }
     Ok(SelectedWorkers {
         prefill,
         decode,
         track_dispatch_timestamps: policy.needs_dispatch_timestamps(),
+        reserved_prefill: None,
+        reserved_decode: None,
+        route_signal: ctx
+            .backend_capacity
+            .as_ref()
+            .and_then(|_| routing_context.prefix_matches.map(Arc::new)),
     })
 }
 

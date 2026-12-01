@@ -46,6 +46,9 @@ pub(super) struct SelectedWorkers {
     pub(super) prefill: Arc<Worker>,
     pub(super) decode: Option<Arc<Worker>>,
     pub(super) track_dispatch_timestamps: bool,
+    pub(super) reserved_prefill: Option<LoadGuard>,
+    pub(super) reserved_decode: Option<LoadGuard>,
+    pub(super) route_signal: Option<Arc<crate::policies::PrefixLookupResult>>,
 }
 
 /// PD sends to both workers and returns the decode response.
@@ -100,6 +103,7 @@ pub(super) async fn forward_request_grpc(
     routing: &super::ModelRouting<'_>,
     headers: HeaderMap,
     request_started_at: Instant,
+    mut selected: Option<SelectedWorkers>,
 ) -> (Result<GrpcResponse, ApiError>, Option<RequestLogContext>) {
     let transport = Grpc(Arc::new(rpc));
     let mut excluded = Vec::new();
@@ -126,10 +130,32 @@ pub(super) async fn forward_request_grpc(
                 break;
             }
         }
-        let workers = match routing
-            .select_workers(ctx, request, &headers, &excluded)
+        let picked = if let Some(workers) = selected.take() {
+            Ok(workers)
+        } else if ctx.backend_capacity.is_some() {
+            super::backend_queue::select_for_retry(
+                ctx,
+                request_started_at,
+                &request.model,
+                |blocked| {
+                    let mut excluded = excluded.clone();
+                    excluded.extend(blocked);
+                    let request = &*request;
+                    let headers = &headers;
+                    async move {
+                        routing
+                            .select_workers(ctx, request, headers, &excluded)
+                            .await
+                    }
+                },
+            )
             .await
-        {
+        } else {
+            routing
+                .select_workers(ctx, request, &headers, &excluded)
+                .await
+        };
+        let workers = match picked {
             Ok(workers) => workers,
             Err(error) => return failed.unwrap_or((Err(error), None)),
         };
@@ -188,7 +214,13 @@ async fn dispatch<T: Transport>(
         prefill,
         decode,
         track_dispatch_timestamps,
+        reserved_prefill,
+        reserved_decode,
+        route_signal,
     } = workers;
+    if let Some(signal) = route_signal {
+        super::record_prefill_route(ctx, Some(&signal), &prefill.url);
+    }
     let decode_url_header = decode
         .as_ref()
         .and_then(|worker| parse_decode_url_header(&worker.url));
@@ -206,11 +238,13 @@ async fn dispatch<T: Transport>(
         .flatten();
 
     // Track worker occupancy and the prompt's contribution to active load.
-    let worker_load_guard = if track_dispatch_timestamps {
-        prefill.timestamped_load_guard()
-    } else {
-        prefill.load_guard()
-    };
+    let worker_load_guard = reserved_prefill.unwrap_or_else(|| {
+        if track_dispatch_timestamps {
+            prefill.timestamped_load_guard()
+        } else {
+            prefill.load_guard()
+        }
+    });
     let active_request_guard = ctx.router_inflight_load.register_aged(
         prefill.id.clone(),
         prefill.url.clone(),
@@ -287,7 +321,7 @@ async fn dispatch<T: Transport>(
                 decode_slot.clone(),
             );
             // Counted from arrival, so decode selection sees requests waiting here.
-            let decode_load = decode.load_guard();
+            let decode_load = reserved_decode.unwrap_or_else(|| decode.load_guard());
             if let Some(slot) = &decode_slot {
                 let mut abort = ctx.proxy.abort_on_drop(
                     &prefill.url,

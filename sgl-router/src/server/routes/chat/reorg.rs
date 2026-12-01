@@ -86,16 +86,24 @@ pub(super) async fn select_workers(
     for bucket in buckets {
         match bucket.pick_engines(&ctx.registry, &bucket_request).await {
             Ok(picks) => {
-                record_prefill_route(
-                    ctx,
-                    prefix.local_signal().as_deref(),
-                    &picks.prefill.engine.url,
-                );
+                if ctx.backend_capacity.is_none() {
+                    record_prefill_route(
+                        ctx,
+                        prefix.local_signal().as_deref(),
+                        &picks.prefill.engine.url,
+                    );
+                }
                 // Dispatch only after this bucket supplies the entire plain or PD selection.
                 return Ok(SelectedWorkers {
                     prefill: picks.prefill.engine,
                     decode: picks.decode.map(|pick| pick.engine),
                     track_dispatch_timestamps: false,
+                    reserved_prefill: None,
+                    reserved_decode: None,
+                    route_signal: ctx
+                        .backend_capacity
+                        .as_ref()
+                        .and_then(|_| prefix.local_signal()),
                 });
             }
             Err((stage, error)) => {

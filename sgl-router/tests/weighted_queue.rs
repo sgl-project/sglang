@@ -19,7 +19,9 @@ use sgl_router::discovery::{ModelId, WorkerId, WorkerMode, WorkerSpec};
 use sgl_router::policies::factory::build_registry_with_defaults;
 use sgl_router::proxy::Proxy;
 use sgl_router::server::{
-    app::build_router, app_context::AppContext, weighted_queue::WeightedQueueConfig,
+    app::build_router,
+    app_context::AppContext,
+    weighted_queue::{QueueMode, WeightedQueueConfig},
 };
 use sgl_router::tokenizer::TokenizerRegistry;
 use sgl_router::workers::WorkerRegistry;
@@ -76,6 +78,7 @@ fn config(max_attempts: u32) -> Config {
 
 struct Arrival {
     forwarded_weight: Option<String>,
+    forwarded_tenant: Option<String>,
     id: String,
     release: oneshot::Sender<()>,
 }
@@ -115,6 +118,9 @@ async fn fake_chat(
 ) -> axum::response::Response {
     let (release, wait) = oneshot::channel();
     tx.send(Arrival {
+        forwarded_tenant: headers
+            .get("x-sgl-tenant-id")
+            .map(|value| value.to_str().unwrap().to_owned()),
         forwarded_weight: headers
             .get("x-sgl-request-weight")
             .map(|value| value.to_str().unwrap().to_owned()),
@@ -154,6 +160,9 @@ fn limits(queued: usize, timeout: u64) -> WeightedQueueConfig {
 fn context(engine: &Engine, queue: Option<WeightedQueueConfig>) -> Arc<AppContext> {
     let mut cfg = config(1);
     cfg.server.weighted_queue = queue;
+    context_config(engine, cfg)
+}
+fn context_config(engine: &Engine, cfg: Config) -> Arc<AppContext> {
     let tokenizers = Arc::new(TokenizerRegistry::load_from_config(&cfg).unwrap());
     let registry = Arc::new(WorkerRegistry::default());
     registry
@@ -191,7 +200,9 @@ fn dispatch(ctx: &Arc<AppContext>, req: Request<Body>) -> ResponseFuture {
     async move { app.oneshot(req).await.unwrap() }.boxed()
 }
 fn enqueue(ctx: &Arc<AppContext>, id: &str, weight: &str) -> ResponseFuture {
-    let mut future = dispatch(ctx, request(id, Some(weight), false));
+    poll_ingress(dispatch(ctx, request(id, Some(weight), false)))
+}
+fn poll_ingress(mut future: ResponseFuture) -> ResponseFuture {
     // Poll ingress synchronously through admission; no worker may be selected yet.
     let waker = futures::task::noop_waker();
     assert!(matches!(
@@ -199,6 +210,24 @@ fn enqueue(ctx: &Arc<AppContext>, id: &str, weight: &str) -> ResponseFuture {
         Poll::Pending
     ));
     future
+}
+fn tenant_request(id: &str, tenant: &str, weight: &str) -> Request<Body> {
+    let mut req = request(id, Some(weight), false);
+    req.headers_mut()
+        .insert("x-sgl-tenant-id", tenant.parse().unwrap());
+    req
+}
+fn tenant_enqueue(ctx: &Arc<AppContext>, id: &str, tenant: &str, weight: &str) -> ResponseFuture {
+    poll_ingress(dispatch(ctx, tenant_request(id, tenant, weight)))
+}
+fn tenant_limits(queued: usize, timeout: u64) -> WeightedQueueConfig {
+    WeightedQueueConfig {
+        mode: QueueMode::Tenant,
+        max_tenants: 8,
+        max_queued_requests_per_tenant: queued,
+        max_queued_body_bytes_per_tenant: 1_000_000,
+        ..limits(queued * 2, timeout)
+    }
 }
 async fn arrival(engine: &mut Engine) -> Arrival {
     tokio::time::timeout(Duration::from_secs(5), engine.arrivals.recv())
@@ -518,4 +547,393 @@ async fn request_budget_includes_queue_and_retry_backoff() {
         .await
         .unwrap();
     assert!(bad.arrivals.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn tenant_backlog_does_not_multiply_share_and_preserves_fifo() {
+    let mut engine = engine().await;
+    let ctx = context(&engine, Some(tenant_limits(128, 10_000)));
+    let blocker = ctx
+        .weighted_queue
+        .as_ref()
+        .unwrap()
+        .acquire_for(
+            Some("blocker"),
+            1,
+            0,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    let mut tasks = Vec::new();
+    for i in 0..100 {
+        tasks.push(tokio::spawn(finish(tenant_enqueue(
+            &ctx,
+            &format!("a-{i}"),
+            "a",
+            "1",
+        ))));
+    }
+    tasks.push(tokio::spawn(finish(tenant_enqueue(&ctx, "b", "b", "1"))));
+    drop(blocker);
+    let mut next_a = 0;
+    let mut b_position = None;
+    for position in 0..101 {
+        let a = arrival(&mut engine).await;
+        assert_eq!(a.forwarded_weight, None);
+        assert_eq!(a.forwarded_tenant, None);
+        if a.id == "b" {
+            b_position = Some(position);
+        } else {
+            assert_eq!(a.id, format!("a-{next_a}"));
+            next_a += 1;
+        }
+        a.release.send(()).unwrap();
+    }
+    assert!(
+        b_position.unwrap() <= 3,
+        "a tenant's backlog must not buy extra share"
+    );
+    assert_eq!(next_a, 100);
+    for task in tasks {
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn tenant_four_to_one_share_is_observed_at_worker_with_both_backlogged() {
+    let mut engine = engine().await;
+    let ctx = context(&engine, Some(tenant_limits(128, 10_000)));
+    let blocker = ctx
+        .weighted_queue
+        .as_ref()
+        .unwrap()
+        .acquire_for(
+            Some("blocker"),
+            1,
+            0,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    let mut tasks = Vec::new();
+    for i in 0..100 {
+        tasks.push(tokio::spawn(finish(tenant_enqueue(
+            &ctx,
+            &format!("a-{i}"),
+            "a",
+            "4",
+        ))));
+        tasks.push(tokio::spawn(finish(tenant_enqueue(
+            &ctx,
+            &format!("b-{i}"),
+            "b",
+            "1",
+        ))));
+    }
+    drop(blocker);
+    let mut first_fifty_a = 0;
+    let mut next_a = 0;
+    let mut next_b = 0;
+    for position in 0..200 {
+        let a = arrival(&mut engine).await;
+        if a.id.starts_with("a-") {
+            assert_eq!(a.id, format!("a-{next_a}"));
+            next_a += 1;
+            if position < 50 {
+                first_fifty_a += 1;
+            }
+        } else {
+            assert_eq!(a.id, format!("b-{next_b}"));
+            next_b += 1;
+        }
+        a.release.send(()).unwrap();
+    }
+    assert!(
+        (39..=41).contains(&first_fifty_a),
+        "worker observed {first_fifty_a}:{} instead of 4:1",
+        50 - first_fifty_a
+    );
+    for task in tasks {
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn tenant_quota_cancellation_and_timeout_release_tenant_capacity() {
+    let mut engine = engine().await;
+    let mut cfg = tenant_limits(1, 100);
+    cfg.max_tenants = 3;
+    let ctx = context(&engine, Some(cfg));
+    let blocker = ctx
+        .weighted_queue
+        .as_ref()
+        .unwrap()
+        .acquire_for(
+            Some("blocker"),
+            1,
+            0,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    let cancelled = tenant_enqueue(&ctx, "cancelled", "a", "1");
+    let rejected = dispatch(&ctx, tenant_request("full", "a", "1")).await;
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    let b = tenant_enqueue(&ctx, "b", "b", "1");
+    drop(cancelled);
+    let timed = tenant_enqueue(&ctx, "timeout", "c", "1");
+    error(
+        &tokio::time::timeout(Duration::from_secs(3), timed)
+            .await
+            .unwrap(),
+        StatusCode::GATEWAY_TIMEOUT,
+        "weighted_queue_timeout",
+    );
+    drop(b);
+    let replacement = tenant_enqueue(&ctx, "replacement", "d", "1");
+    let running = tokio::spawn(finish(replacement));
+    drop(blocker);
+    let a = arrival(&mut engine).await;
+    assert_eq!(a.id, "replacement");
+    a.release.send(()).unwrap();
+    running.await.unwrap();
+    assert!(engine.arrivals.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn tenant_headers_are_validated_and_off_mode_preserves_headers() {
+    let engine = engine().await;
+    let ctx = context(&engine, Some(tenant_limits(8, 10_000)));
+    for tenant in [None, Some(""), Some("a b"), Some("\t")] {
+        let mut req = request("invalid", Some("1"), false);
+        if let Some(tenant) = tenant {
+            req.headers_mut()
+                .insert("x-sgl-tenant-id", tenant.parse().unwrap());
+        }
+        error(
+            &dispatch(&ctx, req).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_tenant_id",
+        );
+    }
+    let long = "a".repeat(129);
+    error(
+        &dispatch(&ctx, tenant_request("long", &long, "1")).await,
+        StatusCode::BAD_REQUEST,
+        "invalid_tenant_id",
+    );
+    let mut duplicate = tenant_request("duplicate", "a", "1");
+    duplicate
+        .headers_mut()
+        .append("x-sgl-tenant-id", "b".parse().unwrap());
+    error(
+        &dispatch(&ctx, duplicate).await,
+        StatusCode::BAD_REQUEST,
+        "invalid_tenant_id",
+    );
+    drop(ctx);
+    let mut engine = engine;
+    let ctx = context(
+        &engine,
+        Some(WeightedQueueConfig {
+            mode: QueueMode::Off,
+            ..limits(1, 100)
+        }),
+    );
+    assert!(ctx.weighted_queue.is_none());
+    let running = tokio::spawn(finish(dispatch(
+        &ctx,
+        tenant_request("off", "a", "invalid"),
+    )));
+    let a = arrival(&mut engine).await;
+    assert_eq!(a.forwarded_weight.as_deref(), Some("invalid"));
+    assert_eq!(a.forwarded_tenant.as_deref(), Some("a"));
+    a.release.send(()).unwrap();
+    running.await.unwrap();
+}
+
+fn backend_context(engine: &Engine) -> Arc<AppContext> {
+    let mut cfg = config(1);
+    let mut queue = tenant_limits(128, 10_000);
+    queue.max_inflight = 8;
+    queue.backend = Some(
+        sgl_router::server::backend_capacity::BackendCapacityConfig {
+            max_inflight_per_worker: 1,
+            poll_interval_ms: 20,
+            limits: Default::default(),
+        },
+    );
+    cfg.server.weighted_queue = Some(queue);
+    context_config(engine, cfg)
+}
+fn report_load(ctx: &AppContext, engine: &Engine, running: u64, at: std::time::Instant) {
+    ctx.engine_reported_load.set(
+        &engine.url,
+        0,
+        sgl_router::state::load_monitor::engine_reported_load::LoadStat {
+            num_running_reqs: running,
+            num_waiting_reqs: 0,
+            num_tokens: 0,
+            max_total_num_tokens: 1000,
+            native_cache: None,
+        },
+        at,
+    );
+}
+async fn assert_no_arrival(engine: &mut Engine) {
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), engine.arrivals.recv())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn backend_feedback_keeps_requests_queued_and_favors_new_tenant() {
+    let mut engine = engine().await;
+    let ctx = backend_context(&engine);
+    report_load(&ctx, &engine, 1, std::time::Instant::now());
+    let mut tasks = Vec::new();
+    for i in 0..20 {
+        tasks.push(tokio::spawn(finish(tenant_enqueue(
+            &ctx,
+            &format!("a-{i}"),
+            "a",
+            "1",
+        ))));
+    }
+    tasks.push(tokio::spawn(finish(tenant_enqueue(&ctx, "b", "b", "100"))));
+    assert_no_arrival(&mut engine).await;
+    report_load(&ctx, &engine, 0, std::time::Instant::now());
+    let first = arrival(&mut engine).await;
+    assert_eq!(
+        first.id, "b",
+        "blocked requests must retain their place in tenant scheduling"
+    );
+    assert_no_arrival(&mut engine).await;
+    first.release.send(()).unwrap();
+    for i in 0..20 {
+        let a = arrival(&mut engine).await;
+        assert_eq!(a.id, format!("a-{i}"));
+        a.release.send(()).unwrap();
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn backend_stale_feedback_waits_for_refresh_and_stream_drop_releases_capacity() {
+    let mut engine = engine().await;
+    let ctx = backend_context(&engine);
+    report_load(
+        &ctx,
+        &engine,
+        0,
+        std::time::Instant::now() - Duration::from_secs(60),
+    );
+    let mut req = tenant_request("stream", "a", "1");
+    *req.body_mut() = Body::from(
+        json!({"model":"tiny", "messages":[{"role":"user","content":"stream"}],"stream":true})
+            .to_string(),
+    );
+    let stream = tokio::spawn(dispatch(&ctx, req));
+    assert_no_arrival(&mut engine).await;
+    report_load(&ctx, &engine, 0, std::time::Instant::now());
+    let a = arrival(&mut engine).await;
+    let response = tokio::time::timeout(Duration::from_secs(5), stream)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let next = tokio::spawn(finish(tenant_enqueue(&ctx, "next", "b", "1")));
+    assert_no_arrival(&mut engine).await;
+    drop(response);
+    let _ = a.release.send(());
+    let a = arrival(&mut engine).await;
+    assert_eq!(a.id, "next");
+    a.release.send(()).unwrap();
+    next.await.unwrap();
+}
+
+#[tokio::test]
+async fn backend_pd_waits_for_both_workers_without_reserving_half() {
+    let mut prefill = engine().await;
+    let mut decode = engine().await;
+    let ctx = backend_context(&prefill);
+    ctx.registry.remove(&WorkerId("fake".into()));
+    for (id, engine, mode, bootstrap_port) in [
+        ("prefill", &prefill, WorkerMode::Prefill, Some(8997)),
+        ("decode", &decode, WorkerMode::Decode, None),
+    ] {
+        ctx.registry
+            .add(WorkerSpec {
+                id: WorkerId(id.into()),
+                url: engine.url.clone(),
+                mode,
+                bootstrap_port,
+                model_ids: vec![ModelId("tiny".into())],
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    report_load(&ctx, &prefill, 0, std::time::Instant::now());
+    report_load(&ctx, &decode, 1, std::time::Instant::now());
+    let running = tokio::spawn(finish(dispatch(&ctx, tenant_request("pd", "a", "1"))));
+    assert_no_arrival(&mut prefill).await;
+    assert_no_arrival(&mut decode).await;
+    assert_eq!(
+        ctx.registry
+            .get(&WorkerId("prefill".into()))
+            .unwrap()
+            .router_inflight_load(),
+        0
+    );
+    assert_eq!(
+        ctx.registry
+            .get(&WorkerId("decode".into()))
+            .unwrap()
+            .router_inflight_load(),
+        0
+    );
+    report_load(&ctx, &decode, 0, std::time::Instant::now());
+    let p = arrival(&mut prefill).await;
+    assert_eq!(p.id, "pd");
+    p.release.send(()).unwrap();
+    let d = arrival(&mut decode).await;
+    assert_eq!(d.id, "pd");
+    d.release.send(()).unwrap();
+    running.await.unwrap();
+    assert_eq!(
+        ctx.registry
+            .get(&WorkerId("prefill".into()))
+            .unwrap()
+            .router_inflight_load(),
+        0
+    );
+    assert_eq!(
+        ctx.registry
+            .get(&WorkerId("decode".into()))
+            .unwrap()
+            .router_inflight_load(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn backend_uses_the_load_source_attached_at_startup() {
+    let mut engine = engine().await;
+    let mut ctx = backend_context(&engine);
+    let load =
+        sgl_router::state::load_monitor::engine_reported_load::EngineReportedLoadTable::new();
+    Arc::get_mut(&mut ctx)
+        .unwrap()
+        .set_engine_reported_load(load);
+    report_load(&ctx, &engine, 0, std::time::Instant::now());
+    let running = tokio::spawn(finish(dispatch(&ctx, tenant_request("attached", "a", "1"))));
+    let first = arrival(&mut engine).await;
+    assert_eq!(first.id, "attached");
+    first.release.send(()).unwrap();
+    running.await.unwrap();
 }

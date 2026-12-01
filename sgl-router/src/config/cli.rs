@@ -126,6 +126,9 @@ pub struct ServerArgs {
     /// Optional JSON configuration for request-weighted admission.
     #[arg(long, value_name = "FILE")]
     pub weighted_queue_config: Option<std::path::PathBuf>,
+    /// Override the configured queue mode; without a file, use default limits.
+    #[arg(long, value_enum)]
+    pub queue_mode: Option<crate::server::weighted_queue::QueueMode>,
     /// Address to bind the HTTP server to.
     #[arg(long, default_value_t = default_host())]
     pub host: String,
@@ -684,7 +687,7 @@ impl Cli {
             .as_deref()
             .map(|key| bearer(key, "--worker-management-api-key"))
             .transpose()?;
-        let weighted_queue = self
+        let mut weighted_queue = self
             .server
             .weighted_queue_config
             .as_ref()
@@ -700,6 +703,14 @@ impl Cli {
                 Ok::<_, anyhow::Error>(config)
             })
             .transpose()?;
+        if let Some(mode) = self.server.queue_mode {
+            weighted_queue
+                .get_or_insert_with(|| crate::server::weighted_queue::WeightedQueueConfig {
+                    max_inflight: 128,
+                    ..Default::default()
+                })
+                .mode = mode;
+        }
         let config = Config {
             server: ServerConfig {
                 weighted_queue,
@@ -1536,6 +1547,50 @@ mod tests {
             assert!(help.contains("Examples:"));
             assert!(help.contains("Choose exactly one discovery backend"));
         }
+    }
+
+    #[test]
+    fn queue_mode_selects_defaults_and_overrides_the_file() {
+        use crate::server::weighted_queue::QueueMode;
+        use std::io::Write;
+        for (value, expected) in [
+            ("off", QueueMode::Off),
+            ("request", QueueMode::Request),
+            ("tenant", QueueMode::Tenant),
+        ] {
+            let config = into_config_owned(with_model(&[
+                "--worker-urls",
+                "http://10.0.0.1:30000",
+                "--queue-mode",
+                value,
+            ]))
+            .unwrap();
+            let queue = config.server.weighted_queue.unwrap();
+            assert_eq!(queue.mode, expected);
+            assert_eq!(queue.max_inflight, 128);
+        }
+        let mut file = tempfile::NamedTempFile::new_in(std::env::current_dir().unwrap()).unwrap();
+        file.write_all(br#"{"mode":"tenant","max_inflight":7}"#)
+            .unwrap();
+        let config = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://10.0.0.1:30000",
+            "--weighted-queue-config",
+            file.path().to_str().unwrap(),
+            "--queue-mode",
+            "off",
+        ]))
+        .unwrap();
+        let queue = config.server.weighted_queue.unwrap();
+        assert_eq!(queue.mode, QueueMode::Off);
+        assert_eq!(queue.max_inflight, 7);
+        assert!(Cli::try_parse_from(with_model(&[
+            "--worker-urls",
+            "http://10.0.0.1:30000",
+            "--queue-mode",
+            "unknown"
+        ]))
+        .is_err());
     }
 
     #[test]

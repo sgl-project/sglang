@@ -874,3 +874,151 @@ async fn weighted_queue_native_metadata_and_stream_share_http_capacity() {
         );
     }
 }
+
+#[tokio::test]
+async fn tenant_native_backend_capacity_waits_for_stream_completion() {
+    use sgl_router::server::backend_capacity::BackendCapacityConfig;
+    use sgl_router::server::weighted_queue::{QueueMode, WeightedQueue, WeightedQueueConfig};
+    use sgl_router::state::load_monitor::engine_reported_load::LoadStat;
+    use tokio::sync::{mpsc, oneshot};
+
+    let (arrived, mut arrivals) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+    let port = MockEngine::default()
+        .stream(
+            "Generate",
+            move |request: tonic::Request<proto::GenerateRequest>| {
+                assert!(request.metadata().get("x-sgl-tenant-id").is_none());
+                assert!(request.metadata().get("x-sgl-request-weight").is_none());
+                let (release, wait) = oneshot::channel();
+                arrived.send(release).unwrap();
+                stream::once(async { Ok(frame("first", false)) })
+                    .chain(stream::once(async move {
+                        let _ = wait.await;
+                        Ok(frame("last", true))
+                    }))
+                    .boxed()
+            },
+        )
+        .start()
+        .await;
+    let url = "http://127.0.0.1:1";
+    let mut ctx = router_ctx(&[(WorkerMode::Plain, url, Some(port))]);
+    let config = WeightedQueueConfig {
+        mode: QueueMode::Tenant,
+        max_inflight: 8,
+        max_queued_requests: 8,
+        max_queued_body_bytes: 1_000_000,
+        queue_timeout_ms: 1_000,
+        backend: Some(BackendCapacityConfig {
+            max_inflight_per_worker: 1,
+            poll_interval_ms: 20,
+            limits: Default::default(),
+        }),
+        ..Default::default()
+    };
+    let mutable = Arc::get_mut(&mut ctx).unwrap();
+    mutable.config.server.weighted_queue = Some(config.clone());
+    mutable.weighted_queue = Some(WeightedQueue::new(config).unwrap());
+    mutable.set_engine_reported_load(mutable.engine_reported_load.clone());
+    ctx.engine_reported_load.set(
+        url,
+        0,
+        LoadStat {
+            num_running_reqs: 0,
+            num_waiting_reqs: 0,
+            num_tokens: 0,
+            max_total_num_tokens: 1_000,
+            native_cache: None,
+        },
+        Instant::now(),
+    );
+    let mut client = serve_grpc(ctx.clone()).await;
+    let request = |tenant: &str, weight: &str| {
+        let mut request = tonic::Request::new(generate(true));
+        request
+            .metadata_mut()
+            .insert("x-sgl-tenant-id", tenant.parse().unwrap());
+        request
+            .metadata_mut()
+            .insert("x-sgl-request-weight", weight.parse().unwrap());
+        request
+    };
+    for tenant in ["", "has space"] {
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                client.generate(request(tenant, "1"))
+            )
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code(),
+            Code::InvalidArgument
+        );
+    }
+    let mut duplicate = request("a", "1");
+    duplicate
+        .metadata_mut()
+        .append("x-sgl-tenant-id", "b".parse().unwrap());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), client.generate(duplicate))
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    let mut first =
+        tokio::time::timeout(Duration::from_secs(2), client.generate(request("a", "1")))
+            .await
+            .unwrap()
+            .unwrap()
+            .into_inner();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), first.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
+    let release = tokio::time::timeout(Duration::from_secs(2), arrivals.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut next_client = client.clone();
+    let next = tokio::spawn(async move {
+        let mut request = tonic::Request::new(generate(true));
+        request
+            .metadata_mut()
+            .insert("x-sgl-tenant-id", "b".parse().unwrap());
+        request
+            .metadata_mut()
+            .insert("x-sgl-request-weight", "100".parse().unwrap());
+        collect(next_client.generate(request).await).await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), arrivals.recv())
+            .await
+            .is_err()
+    );
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while first.message().await.unwrap().is_some() {}
+    })
+    .await
+    .unwrap();
+    let release = tokio::time::timeout(Duration::from_secs(2), arrivals.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    release.send(()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), next)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .len(),
+        2
+    );
+}
