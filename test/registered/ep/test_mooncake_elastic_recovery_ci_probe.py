@@ -12,6 +12,11 @@ if str(TEST_ROOT) not in sys.path:
 
 # Set this before importing the manual module: it reads the value into a
 # module-level constant during import.
+os.environ.setdefault("DEFAULT_MODEL_CACHE_DIR", "/mnt/qjh000/models")
+os.environ.setdefault(
+    "SGLANG_ELASTIC_RECOVER_TEST_MODEL",
+    "neuralmagic/DeepSeek-Coder-V2-Lite-Instruct-FP8",
+)
 os.environ.setdefault("SGLANG_ELASTIC_RECOVER_REQUEST_TIMEOUT_S", "300")
 
 from manual.ep.test_elastic_recover import (  # noqa: E402
