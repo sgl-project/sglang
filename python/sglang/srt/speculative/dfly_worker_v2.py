@@ -14,7 +14,6 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import get_exec, get_schedule, get_spec
-from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.sampling.verify_accept import ChainAccept
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -36,7 +35,6 @@ from sglang.srt.speculative.spec_utils import (
     check_simulate_acc_token_mode,
     simulated_acc_len_generator,
 )
-from sglang.srt.utils.async_probe import maybe_detect_nan
 
 
 class DFlyWorkerV2(BaseSpecWorker):
@@ -211,52 +209,60 @@ class DFlyWorkerV2(BaseSpecWorker):
             batch=None, forward_batch=verify_forward_batch, is_verify=True
         )
         logits_output = target_out.logits_output
-        maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
         candidates = self.dfly.candidates_out[: bs * width].view(bs, width)
-        num_correct_drafts, bonus, target_predict = self._accept(
-            verify, draft_input, candidates, logits_output.next_token_logits
-        )
-        out_tokens, commit_lens = commit_accept(candidates, num_correct_drafts, bonus)
-        if SIMULATE_ACC_LEN > 0:
-            apply_dflash_simulated_acceptance(
-                candidates=candidates,
-                target_predict=target_predict,
-                accept_len=num_correct_drafts,
-                commit_lens=commit_lens,
-                bonus=bonus,
-                out_tokens=out_tokens,
-                simulate_acc_len=SIMULATE_ACC_LEN,
-                simulate_acc_method=SIMULATE_ACC_METHOD,
-                simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
-                next_token_logits=logits_output.next_token_logits,
-                generator=self._simulated_acc_len_rng,
+
+        def accept_chain(logits, info):
+            num_correct_drafts, bonus, target_predict = self._accept(
+                draft_input, candidates, logits, info
             )
-            if target_predict is None:
-                self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus)
-                self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, out_tokens)
-        new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
-        verify.commit(
-            ChainAccept(
+            out_tokens, commit_lens = commit_accept(
+                candidates, num_correct_drafts, bonus
+            )
+            if SIMULATE_ACC_LEN > 0:
+                apply_dflash_simulated_acceptance(
+                    candidates=candidates,
+                    target_predict=target_predict,
+                    accept_len=num_correct_drafts,
+                    commit_lens=commit_lens,
+                    bonus=bonus,
+                    out_tokens=out_tokens,
+                    simulate_acc_len=SIMULATE_ACC_LEN,
+                    simulate_acc_method=SIMULATE_ACC_METHOD,
+                    simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
+                    next_token_logits=logits,
+                    generator=self._simulated_acc_len_rng,
+                )
+                if target_predict is None:
+                    self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus)
+                    self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, out_tokens)
+            return ChainAccept(
                 correct_len=num_correct_drafts,
                 bonus=bonus,
                 commit_lens=commit_lens,
                 out_tokens=out_tokens,
-                new_seq_lens=new_seq_lens,
-            ),
-            logits_output=logits_output,
+                new_seq_lens=prefix_lens + commit_lens.to(prefix_lens.dtype),
+            )
+
+        accept = verify.run(
+            logits_output,
+            draft_tokens=candidates,
+            host_tree=None,
+            barrier=None,
+            accept_core=accept_chain,
         )
+        new_seq_lens = accept.new_seq_lens
         if on_publish is not None:
             on_publish(new_seq_lens)
-        source_rows = torch.arange(bs, device=self.device) * width + num_correct_drafts
+        source_rows = torch.arange(bs, device=self.device) * width + accept.correct_len
         self._commit_state(batch, logits_output.hidden_states, source_rows)
         logits_output.hidden_states = None
         return GenerationBatchResult(
             logits_output=logits_output,
-            next_token_ids=out_tokens.reshape(-1),
-            accept_lens=commit_lens,
+            next_token_ids=accept.out_tokens.reshape(-1),
+            accept_lens=accept.commit_lens,
             can_run_cuda_graph=target_out.can_run_cuda_graph,
             next_draft_input=make_draft_input_v2(
-                bonus_tokens=bonus, new_seq_lens=new_seq_lens
+                bonus_tokens=accept.bonus, new_seq_lens=new_seq_lens
             ),
             speculative_num_draft_tokens=width,
             new_seq_lens=new_seq_lens,
@@ -307,15 +313,8 @@ class DFlyWorkerV2(BaseSpecWorker):
         batch.seq_lens_cpu, batch.seq_lens_sum = seq_lens_cpu, seq_lens_sum
         return verify_forward_batch
 
-    def _accept(self, verify: VerifyStep, draft_input, candidates, next_token_logits):
-        sampling_info = verify.batch.sampling_info
-        if sampling_info is not None:
-            verify.adjust(next_token_logits, candidates)
-        if (
-            sampling_info is not None
-            and not sampling_info.is_all_greedy
-            and is_dflash_sampling_verify_available()
-        ):
+    def _accept(self, draft_input, candidates, next_token_logits, sampling_info):
+        if not sampling_info.is_all_greedy and is_dflash_sampling_verify_available():
             num_correct_drafts, bonus = (
                 compute_dflash_sampling_correct_drafts_and_bonus(
                     candidates=candidates,

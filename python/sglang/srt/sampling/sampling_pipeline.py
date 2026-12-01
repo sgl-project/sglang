@@ -10,9 +10,8 @@ Two entries run it:
   in one call;
 - verify: `SamplingPipeline.plan_verify` returns a `VerifyStep` before the
   target forward launches; its facts pick the verify's fast paths. After the
-  launch EAGLE, NGRAM, DFlash, and DSpark make one call, `VerifyStep.run`,
-  which takes the worker's accept core as a function; DFly probes, calls the
-  stages (`VerifyStep.adjust`), and commits itself.
+  launch every verify worker makes one call, `VerifyStep.run`, which takes the
+  worker's accept core as a function.
 
 Each stage reads its step state from `SamplingBatchInfo`, which the scheduler
 builds at each launch (`set_step_state`). A verify differs only in what each
@@ -361,7 +360,7 @@ class VerifyStep(msgspec.Struct):
         maybe_detect_inf(logits_output.next_token_logits, "verify: target model logits")
         logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
         if self.facts.edits_logits and not batch.forward_mode.is_idle():
-            logits, sampling_info = self.adjust(
+            logits, sampling_info = self._adjust(
                 logits_output.gather_vocab_shard(),
                 draft_tokens,
                 positions=positions,
@@ -370,10 +369,10 @@ class VerifyStep(msgspec.Struct):
         accept = accept_core(logits, sampling_info)
         if self.first_row_only_indices is not None:
             accept.restrict_to_first_row(self.first_row_only_indices)
-        self.commit(accept, logits_output=logits_output)
+        self._commit(accept, logits_output=logits_output)
         return accept
 
-    def adjust(
+    def _adjust(
         self,
         logits: torch.Tensor,
         draft_tokens: torch.Tensor,
@@ -439,7 +438,7 @@ class VerifyStep(msgspec.Struct):
         )
         return verify_logits, sampling_info
 
-    def commit(
+    def _commit(
         self, accept: VerifyAccept, *, logits_output: LogitsProcessorOutput
     ) -> None:
         batch = self.batch
