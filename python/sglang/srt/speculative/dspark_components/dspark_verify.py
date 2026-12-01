@@ -51,10 +51,8 @@ from sglang.srt.managers.overlap_utils import (
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.sampling.sampling_batch_info import (
-    adjusts_logits,
-    need_truncated_sampling,
-)
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.verify_accept import ChainAccept
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
@@ -111,12 +109,6 @@ def draft_folds_static_commit(
         and draft.key == target.key
         and target.write is None
     )
-
-
-def verify_logits_adjustments_are_noop(sampling_info, *, has_grammar: bool) -> bool:
-    if sampling_info is None:
-        return not has_grammar
-    return not adjusts_logits(sampling_info, has_grammar=has_grammar)
 
 
 class TargetVerifyResult(msgspec.Struct, frozen=True):
@@ -219,7 +211,7 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
-    ) -> AcceptOuts:
+    ) -> ChainAccept:
         """Produce the per-request accept outcome after target verify.
 
         Folded path: the accept/finalize/out-token kernels already ran inside
@@ -253,11 +245,11 @@ class TargetVerifyExecutor:
             draft_input=draft_input,
             gamma=self.gamma,
             verify_num_draft_tokens=self.verify_num_draft_tokens,
-            cutoff_verify_lens=None if layout is None else layout.verify_lens,
+            cutoff_layout=layout,
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
         )
-        return build_accept_outs(
+        return build_chain_accept(
             correct_len=correct_len,
             bonus=bonus,
             cap_trim_lens=cap_trim_lens,
@@ -283,7 +275,6 @@ class TargetVerifyExecutor:
     ) -> bool:
         """Whether the eager accept shares the requests over the TP2 group:
         rank 0's result is broadcast under the sync site anyway."""
-        all_greedy = sampling_info is None or sampling_info.is_all_greedy
         return (
             self._accept_split_group is not None
             and bs >= 2
@@ -293,7 +284,14 @@ class TargetVerifyExecutor:
             # The draft-vocab-sharded accept gathers across the group.
             and draft_block.vocab_shard is None
             # Block-wise rejection draws are keyed by the row within the call.
-            and (all_greedy or self._rejection_noise is None)
+            and (
+                sampling_info.facts.all_greedy
+                or not _blockwise_rejection_applies(
+                    facts=sampling_info.facts,
+                    rejection_noise=self._rejection_noise,
+                    block_verification=self._block_verification,
+                )
+            )
         )
 
     def is_deferred_layout(self, logits: Optional[torch.Tensor]) -> bool:
@@ -636,15 +634,6 @@ class CommitInjectCtx(msgspec.Struct):
     # SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH: returns the target's engram hasher
     # (or None), whose history commit the static epilogue then records in-graph.
     resolve_engram_hasher: Optional[object] = None
-
-
-class AcceptOuts(msgspec.Struct):
-    correct_len: torch.Tensor
-    bonus: torch.Tensor
-    cap_trim_lens: torch.Tensor
-    commit_lens: torch.Tensor
-    new_seq_lens: torch.Tensor
-    out_tokens: torch.Tensor
 
 
 class StaticVerifyIO(msgspec.Struct, frozen=True):
@@ -1026,8 +1015,8 @@ class DsparkVerifyEpilogue:
         self.future_relay.new_seq_lens[rows] = self.new_seq_lens_buf[:bs]
         self.future_relay.output_tokens[rows] = self.bonus_buf[:bs]
 
-    def read_accept(self, bs: int) -> AcceptOuts:
-        return AcceptOuts(
+    def read_accept(self, bs: int) -> ChainAccept:
+        return ChainAccept(
             correct_len=self.correct_len_buf[:bs],
             bonus=self.bonus_buf[:bs],
             cap_trim_lens=self.cap_trim_lens_buf[:bs],
@@ -1155,9 +1144,9 @@ class DsparkVerifyEpilogue:
             cutoff_verify_lens=cutoff_verify_lens,
         )
         if self.simulate_fold:
-            # Before the TP broadcast in build_accept_outs: every rank commits rank 0's draw.
+            # Before the TP broadcast in build_chain_accept: every rank commits rank 0's draw.
             bonus = self.sim_bonus(logits, bs).to(bonus.dtype).view_as(bonus)
-        accept = build_accept_outs(
+        accept = build_chain_accept(
             correct_len=correct_len,
             bonus=bonus,
             cap_trim_lens=cap_trim_lens,
@@ -1220,8 +1209,8 @@ def accept_split_group():
 
 
 def _accept_sync_site(sampling_info, simulate_bonus_sampling_info) -> SpecTpSyncSite:
-    greedy_bonus = simulate_bonus_sampling_info is None and (
-        sampling_info is None or sampling_info.is_all_greedy
+    greedy_bonus = (
+        simulate_bonus_sampling_info is None and sampling_info.facts.all_greedy
     )
     return (
         SpecTpSyncSite.DSPARK_ACCEPT_GREEDY
@@ -1230,7 +1219,7 @@ def _accept_sync_site(sampling_info, simulate_bonus_sampling_info) -> SpecTpSync
     )
 
 
-def build_accept_outs(
+def build_chain_accept(
     *,
     correct_len: torch.Tensor,
     bonus: torch.Tensor,
@@ -1245,9 +1234,9 @@ def build_accept_outs(
     target_logits: Optional[torch.Tensor] = None,
     simulate_bonus_sampling_info=None,
     simulated_bonus_seed: Optional[int] = None,
-    out: Optional[AcceptOuts] = None,
+    out: Optional[ChainAccept] = None,
     block_accept_lens_out: Optional[torch.Tensor] = None,
-) -> AcceptOuts:
+) -> ChainAccept:
     """``out``: static buffers (the in-graph accept's) to copy the results into;
     ``block_accept_lens_out`` (with ``out``) gets commit_lens + cap_trim_lens.
     ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus."""
@@ -1292,7 +1281,7 @@ def build_accept_outs(
         verify_num_draft_tokens=verify_num_draft_tokens,
         gamma=gamma,
     )
-    accept = AcceptOuts(
+    accept = ChainAccept(
         correct_len=correct_len,
         bonus=bonus,
         cap_trim_lens=finalized.cap_trim_lens,
@@ -1327,7 +1316,7 @@ def sample_simulated_bonus(
 ) -> torch.Tensor:
     """The bonus token at the (simulated) correct_len row, drawn from the target
     distribution the sampling accept uses: temperature, then top-k / top-p / min-p."""
-    if need_truncated_sampling(sampling_info):
+    if sampling_info.facts.truncates:
         probs = build_speculative_verify_target_probs(
             next_token_logits=target_logits.index_select(
                 0, _simulated_rows(correct_len, verify_num_draft_tokens)
@@ -1358,7 +1347,7 @@ def _simulated_rows(correct_len: torch.Tensor, rows_per_request: int) -> torch.T
 
 
 def _accepts_on_shards(
-    draft_block: DraftBlockResult, sampling_info, block_verification: bool
+    draft_block: DraftBlockResult, facts: SamplingFacts, block_verification: bool
 ) -> bool:
     # The sharded accept is a Triton chain rule on temperature-only target
     # probabilities; block verification and truncated sampling need the whole vocab.
@@ -1368,7 +1357,7 @@ def _accepts_on_shards(
         shard is not None
         and not getattr(draft_block, "greedy_draft", False)
         and not block_verification
-        and not need_truncated_sampling(sampling_info)
+        and not facts.truncates
     )
 
 
@@ -1395,14 +1384,12 @@ def _note_blockwise_rejection() -> None:
 
 def _blockwise_rejection_applies(
     *,
-    sampling_info,
+    facts: SamplingFacts,
     rejection_noise: Optional[RejectionNoise],
     block_verification: bool,
 ) -> bool:
     return (
-        rejection_noise is not None
-        and not block_verification
-        and not need_truncated_sampling(sampling_info)
+        rejection_noise is not None and not block_verification and not facts.truncates
     )
 
 
@@ -1461,7 +1448,7 @@ def accept_draft_tokens_tp_split(
     draft_block: DraftBlockResult,
     sampling_info,
     verify_num_draft_tokens: int,
-    cutoff_verify_lens: Optional[torch.Tensor] = None,
+    cutoff_layout: Optional[RaggedVerifyLayout] = None,
     target_logits_are_shards: bool = False,
     **accept_kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1471,12 +1458,13 @@ def accept_draft_tokens_tp_split(
     half = (bs + 1) // 2
     rows = slice(0, half) if group.rank_in_group == 0 else slice(half, bs)
     num_rows = rows.stop - rows.start
-    if sampling_info is not None:
-        sampling_info = copy.copy(sampling_info)
-        sampling_info.temperatures = sampling_info.temperatures[rows]
-        sampling_info.top_ps = sampling_info.top_ps[rows]
-        sampling_info.top_ks = sampling_info.top_ks[rows]
-        sampling_info.min_ps = sampling_info.min_ps[rows]
+    sampling_info = copy.copy(sampling_info)
+    sampling_info.temperatures = sampling_info.temperatures[rows]
+    sampling_info.top_ps = sampling_info.top_ps[rows]
+    sampling_info.top_ks = sampling_info.top_ks[rows]
+    sampling_info.min_ps = sampling_info.min_ps[rows]
+    if sampling_info.sampling_seed is not None:
+        sampling_info.sampling_seed = sampling_info.sampling_seed[rows]
     corrected_logits = draft_block.corrected_logits
     if target_logits_are_shards:
         target_logits = _exchange_vocab_shards(
@@ -1500,8 +1488,12 @@ def accept_draft_tokens_tp_split(
         ),
         sampling_info=sampling_info,
         verify_num_draft_tokens=verify_num_draft_tokens,
-        cutoff_verify_lens=(
-            None if cutoff_verify_lens is None else cutoff_verify_lens[rows]
+        cutoff_layout=(
+            None
+            if cutoff_layout is None
+            else msgspec.structs.replace(
+                cutoff_layout, verify_lens=cutoff_layout.verify_lens[rows]
+            )
         ),
         **accept_kwargs,
     )
@@ -1528,20 +1520,20 @@ def accept_draft_tokens(
     draft_input: DFlashDraftInputV2,
     gamma: int,
     verify_num_draft_tokens: int,
-    cutoff_verify_lens: Optional[torch.Tensor] = None,
+    cutoff_layout: Optional[RaggedVerifyLayout] = None,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
-    all_greedy = sampling_info is None or sampling_info.is_all_greedy
-    if all_greedy:
+    cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
+    if sampling_info.facts.all_greedy:
         return AcceptGreedy.execute(
             candidates=candidates,
             target_logits=target_logits,
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
         )
-    if _accepts_on_shards(draft_block, sampling_info, block_verification):
+    if _accepts_on_shards(draft_block, sampling_info.facts, block_verification):
         # Block-wise rejection scans the whole draft vocab. This kernel is the
         # same chain rule and reads the draft logits on the local shard.
         shard = draft_block.vocab_shard
@@ -1558,7 +1550,7 @@ def accept_draft_tokens(
             verify_lens=cutoff_verify_lens,
         )
     elif _blockwise_rejection_applies(
-        sampling_info=sampling_info,
+        facts=sampling_info.facts,
         rejection_noise=rejection_noise,
         block_verification=block_verification,
     ):
@@ -1588,7 +1580,7 @@ def accept_draft_tokens(
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
         )
-    if not sampling_info.is_any_greedy:
+    if not sampling_info.facts.any_greedy:
         return sampled
     greedy_len, greedy_bonus, greedy_trim = AcceptGreedy.execute(
         candidates=candidates,

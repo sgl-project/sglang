@@ -14,7 +14,6 @@ from sglang.kernels.ops.speculative.dflash import (
 )
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
 from sglang.srt.environ import envs
-from sglang.srt.sampling.sampling_batch_info import need_truncated_sampling
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
     _dflash_top_p_renorm_prob,
@@ -123,7 +122,7 @@ def _accept_sampling_core(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
-    plain = not need_truncated_sampling(sampling_info)
+    plain = not sampling_info.facts.truncates
     if (
         _SPLIT_ACCEPT
         and plain
@@ -167,13 +166,13 @@ def _accept_sampling_core(
         else:
             cap_trim_lens = torch.zeros_like(correct_len)
         return correct_len, cap_trim_lens, accept_index, predicts
-    if not sampling_info.need_top_k_sampling and not sampling_info.need_min_p_sampling:
+    if not sampling_info.facts.need_top_k and not sampling_info.facts.need_min_p:
         target_probs = SoftmaxTemp.execute(
             logits=target_logits,
             temperatures=sampling_info.temperatures,
             rows_per_request=verify_num_draft_tokens,
         )
-        if sampling_info.need_top_p_sampling:
+        if sampling_info.facts.need_top_p:
             target_probs = _dflash_top_p_renorm_prob(
                 target_probs,
                 torch.repeat_interleave(

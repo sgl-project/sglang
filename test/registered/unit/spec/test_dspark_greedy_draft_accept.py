@@ -5,6 +5,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.speculative.dspark_components import dspark_verify
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_observability import (
@@ -44,7 +45,9 @@ class TestGreedyDraftAccept(CustomTestCase):
                 candidates=torch.zeros(BS, GAMMA + 1, dtype=torch.int64),
                 target_logits=torch.randn(BS * (GAMMA + 1), VOCAB),
                 draft_block=block,
-                sampling_info=SimpleNamespace(is_all_greedy=False, is_any_greedy=False),
+                sampling_info=SimpleNamespace(
+                    facts=SamplingFacts(),
+                ),
                 draft_input=None,
                 gamma=GAMMA,
                 verify_num_draft_tokens=GAMMA + 1,
@@ -93,7 +96,7 @@ class TestAcceptTpSplit(CustomTestCase):
                 temperatures=torch.ones(BS),
                 greedy_draft=True,
             ),
-            sampling_info=None,
+            sampling_info=SamplingBatchInfo.greedy(BS, vocab_size=VOCAB, device="cpu"),
             draft_input=None,
             gamma=GAMMA,
             verify_num_draft_tokens=rows,
