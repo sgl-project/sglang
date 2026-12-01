@@ -70,11 +70,11 @@ for transfer.
 
 For encoder–prefill–decode (EPD) serving, set the policy on the language-only
 prefill worker and the decode worker. The encoder runs with its usual arguments.
-The prefill worker must use HTTP and `zmq_to_scheduler` for encoder embeddings,
+Use `zmq_to_scheduler` to deliver encoder embeddings to the prefill worker,
 with a single pipeline stage and a single data-parallel rank. Tensor parallelism
 is supported. Decode's readiness timeout includes any time it spends waiting
 for encoder embeddings. An encoder error observed by the prefill scheduler
-ends the pending decode reservation before KV transfer.
+wakes decode with a failure before it reserves KV.
 
 The option does not support staging buffers, runtime PD role switching,
 decoupled speculation, HiSparse, decode radix cache, decode
