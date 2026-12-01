@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import functools
+import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 import torch
 
@@ -165,6 +166,10 @@ class FlashAttentionMetadata:
 
     # For sliding window attention topk>1 spec decoding
     swa_spec_metadata: Optional[FlashAttentionMetadata] = None
+
+    # Deterministic FA3 window-layer extend layouts by query tile period; see
+    # swa_aligned_extend_layout.
+    swa_aligned_layouts: Optional[dict] = None
 
 
 class FlashAttentionBackend(AttentionBackend):
@@ -392,6 +397,18 @@ class FlashAttentionBackend(AttentionBackend):
             self._decode_uses_static_max_seqlen_k = (
                 runtime_policy.decode_uses_static_max_seqlen_k
             )
+        # Two FA3 choices make a deterministic extend row depend on its batch:
+        # - the SM90 forward runs a one-MMA-warpgroup kernel with other key tiles
+        #   when max_seqlen_q * (q heads per kv head) <= 64 (sgl-flash-attn
+        #   hopper/heuristics.h, use_one_mma_wg), so extends floor max_seqlen_q;
+        # - a window layer's key tiles start at the window of each query tile's
+        #   first row, so they move with where the extend starts (a radix-cache
+        #   hit, a chunk end); window extends are aligned to the tile grid.
+        # 0 when deterministic FA3 is off.
+        q_per_kv = self.num_attention_heads // self.num_kv_heads
+        self.deterministic_min_seqlen_q = (
+            64 // q_per_kv + 1 if deterministic and self.fa_impl_ver == 3 else 0
+        )
         # Set (never getattr'd) so forward_extend can identity-check "is this the
         # full-CG prefill metadata?" to disable the pointer-keyed shear-bias
         # block-schedule cache (see forward_extend rel_bias handling).
@@ -483,6 +500,50 @@ class FlashAttentionBackend(AttentionBackend):
         ):
             return 4
         return self.fa_impl_ver
+
+    def _deterministic_extend_layout(
+        self,
+        *,
+        q: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        max_seqlen_q: int,
+        metadata: FlashAttentionMetadata,
+        forward_batch: ForwardBatch,
+        layer: RadixAttention,
+        window_layer: bool,
+    ):
+        """Pins the two FA3 extend choices noted in __init__. Returns the
+        kernel's (q, cu_seqlens_q, max_seqlen_q) and, for an aligned window
+        layer, the rows to take its output back from (else None)."""
+        floor = self.deterministic_min_seqlen_q
+        if not window_layer or metadata is self.full_cg_prefill_metadata:
+            return q, cu_seqlens_q, max(max_seqlen_q, floor), None
+        # PackGQA (FA3's default for paged local attention) puts a token's
+        # query heads of one KV head on consecutive tile rows.
+        rows_per_token = (
+            1 if layer.pack_gqa is False else layer.tp_q_head_num // layer.tp_k_head_num
+        )
+        period = fa3_query_tile_period(rows_per_token)
+        # Built by the first window layer of a forward, reused by the rest.
+        key = (period, q.shape[1:], q.dtype)
+        if metadata.swa_aligned_layouts is None:
+            metadata.swa_aligned_layouts = {}
+        if key not in metadata.swa_aligned_layouts:
+            metadata.swa_aligned_layouts[key] = swa_aligned_extend_layout(
+                q=q,
+                cu_seqlens_q=cu_seqlens_q,
+                cache_seqlens=metadata.cache_seqlens_int32,
+                prefix_lens=forward_batch.extend_prefix_lens_cpu,
+                extend_lens=forward_batch.extend_seq_lens_cpu,
+                period=period,
+            )
+        layout = metadata.swa_aligned_layouts[key]
+        if layout is None:
+            return q, cu_seqlens_q, max(max_seqlen_q, floor), None
+        rows, aligned_cu_seqlens_q, aligned_max_seqlen_q, aligned_q = layout
+        # The zero rows are never written, so the buffer serves every layer.
+        aligned_q.index_copy_(0, rows, q)
+        return aligned_q, aligned_cu_seqlens_q, max(aligned_max_seqlen_q, floor), rows
 
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
@@ -2141,6 +2202,25 @@ class FlashAttentionBackend(AttentionBackend):
                 )
             else:
                 q = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+                aligned_rows = None
+                if (
+                    self.deterministic_min_seqlen_q
+                    and ver == 3
+                    and forward_batch.forward_mode == ForwardMode.EXTEND
+                ):
+                    q, cu_seqlens_q, max_seqlen_q, aligned_rows = (
+                        self._deterministic_extend_layout(
+                            q=q,
+                            cu_seqlens_q=cu_seqlens_q,
+                            max_seqlen_q=max_seqlen_q,
+                            metadata=metadata,
+                            forward_batch=forward_batch,
+                            layer=layer,
+                            window_layer=is_swa_layer
+                            and causal
+                            and not (use_local_attn or layer.is_cross_attention),
+                        )
+                    )
                 result = self.flash_attn_with_kvcache(
                     q=q,
                     k_cache=key_cache,
@@ -2156,10 +2236,12 @@ class FlashAttentionBackend(AttentionBackend):
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
                     num_splits=num_splits,
-                    out=_fa_out,
+                    out=_fa_out if aligned_rows is None else None,
                     **kwargs,
                     ver=ver,
                 )
+                if aligned_rows is not None:
+                    result = gather_aligned_rows(result, aligned_rows, out=_fa_out)
 
             if return_lse and not use_cascade_attn:
                 if not isinstance(result, tuple):
@@ -4009,3 +4091,65 @@ def draft_decode_set_expand_metadata(
 @torch._dynamo.disable()
 def merge_state_v2_wrapper(o, s_a, o_exp, s_b):
     return merge_state_v2(o, s_a, o_exp, s_b)
+
+
+def fa3_query_tile_period(rows_per_token: int) -> int:
+    """Token count that holds a whole number of FA3 forward query tiles for
+    every tile height the kernel uses (64, 128 and 192 rows, SM8x and SM90),
+    when each token takes rows_per_token tile rows. 48 for gpt-oss (8 query
+    heads per KV head)."""
+    return math.lcm(
+        *(rows // math.gcd(rows, rows_per_token) for rows in (64, 128, 192))
+    )
+
+
+def swa_aligned_extend_layout(
+    *,
+    q: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    prefix_lens: List[int],
+    extend_lens: List[int],
+    period: int,
+):
+    """Puts prefix_len % period zero query rows before each extend, so its FA3
+    query tiles start on the same absolute token grid as a prefill from token 0.
+    A window layer's key tiles start at the window of each query tile's first
+    row; on that grid a query sums its keys in the same order however its
+    prompt was split. The zero rows sit at cached-prefix positions and their
+    outputs are dropped. Keys a hybrid SWA pool already evicted read its
+    padding slot, and only masked or dropped rows see them.
+
+    Returns None when every extend already starts on the grid, else
+    (rows, cu_seqlens_q, max_seqlen_q, zeros): query i moves to row rows[i] of
+    zeros, a buffer shaped for the padded queries. Rows past cu_seqlens_q[-1]
+    (graph padding) go after the last extend.
+    """
+    pads = [prefix_len % period for prefix_len in prefix_lens]
+    if not any(pads):
+        return None
+    num_tokens = q.shape[0]
+    q_lens = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+    # prefix_len % period again, on the device: no host-to-device copy.
+    device_pads = (cache_seqlens - q_lens) % period
+    aligned_cu_seqlens_q = torch.nn.functional.pad(
+        torch.cumsum(q_lens + device_pads, dim=0, dtype=torch.int32), (1, 0)
+    )
+    token = torch.arange(num_tokens, dtype=torch.int32, device=q.device)
+    seq = torch.searchsorted(cu_seqlens_q[1:], token, right=True).clamp_(
+        max=len(pads) - 1
+    )
+    rows = token + torch.cumsum(device_pads, dim=0, dtype=torch.int32)[seq]
+    max_seqlen_q = max(e + p for e, p in zip(extend_lens, pads))
+    zeros = q.new_zeros(num_tokens + sum(pads), *q.shape[1:])
+    return rows.long(), aligned_cu_seqlens_q, max_seqlen_q, zeros
+
+
+def gather_aligned_rows(result, rows: torch.Tensor, out: Optional[torch.Tensor]):
+    """Takes the extend's own rows back out of a swa_aligned_extend_layout call."""
+    if isinstance(result, tuple):
+        o, lse, *rest = result
+        return (o.index_select(0, rows), lse.index_select(-1, rows), *rest)
+    if out is None:
+        return result.index_select(0, rows)
+    return torch.index_select(result, 0, rows, out=out)
