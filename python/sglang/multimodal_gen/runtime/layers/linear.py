@@ -256,7 +256,6 @@ def preshuffle_linear_for_aiter_gemm(layer: torch.nn.Module) -> bool:
     weight = getattr(layer, "weight", None)
     if (
         not USE_AITER_GFX95
-        or not envs.SGLANG_DIFFUSION_AITER_PRESHUFFLED_GEMM
         or not isinstance(getattr(layer, "quant_method", None), UnquantizedLinearMethod)
         or getattr(layer, "bias", None) is not None
         or weight is None
@@ -307,12 +306,6 @@ def restore_plain_linear_weights(module: torch.nn.Module) -> None:
         weight = getattr(layer, "weight", None)
         if not getattr(weight, "aiter_preshuffled", False):
             continue
-        if weight.dim() != 2:
-            raise NotImplementedError(
-                f"{type(layer).__name__} is offloaded with a weight pre-shuffled "
-                "for the gfx950 asm GEMM; set SGLANG_DIFFUSION_AITER_PRESHUFFLED_GEMM=0 "
-                "to merge LoRA or update weights under layerwise offload."
-            )
         n, k = weight.shape
         # inverse of aiter's (16, 16) bf16 shuffle: 16 x 32 tiles of 4 x 8 values
         tiles = weight.data.view(n // 16, k // 32, 4, 16, 8)

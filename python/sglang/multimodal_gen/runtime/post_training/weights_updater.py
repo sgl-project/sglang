@@ -70,6 +70,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import (
     LoRAPipeline,
     stack_or_compose_fused_lora,
 )
+from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER_GFX95
 from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_download_model
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.weight_sync.tensor_bucket import (
@@ -193,7 +194,8 @@ def _load_weights_into_module(module: torch.nn.Module, weights_iter) -> None:
     """
     with torch.inference_mode():
         restore_weight_snapshot(module)
-        restore_plain_linear_weights(module)
+        if USE_AITER_GFX95:
+            restore_plain_linear_weights(module)
         model_params = dict(module.named_parameters())
         weights_iter = _iter_module_weight_updates(module, weights_iter, model_params)
 

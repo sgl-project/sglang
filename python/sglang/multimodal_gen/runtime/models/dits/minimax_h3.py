@@ -151,6 +151,8 @@ from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
 )
+from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER_GFX95
+from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -3253,6 +3255,14 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             )
         if self.adaln_cache is not None:
             self.adaln_cache.load(self.video_patch_proj.weight.device)
+        # under layerwise offload the real weights live in host buffers, which
+        # restore_plain_linear_weights cannot un-shuffle before a LoRA merge
+        # or weight update
+        if (
+            not USE_AITER_GFX95
+            or get_global_server_args().has_layerwise_offload_components()
+        ):
+            return
         # out_proj and fc2 (5376 outputs) run faster on the default GEMM
         for module in self.modules():
             if isinstance(module, MiniMaxH3Attention):

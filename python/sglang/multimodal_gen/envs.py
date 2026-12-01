@@ -85,9 +85,6 @@ if TYPE_CHECKING:
     # the buffers do not fit; 0 or 1 keeps the sequential exchange; N >= 2 forces
     # N groups
     SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS: int = -1
-    # gfx950: run the DiT linears a model opts in through AITER's asm bf16 GEMM
-    # on a weight pre-shuffled once after load
-    SGLANG_DIFFUSION_AITER_PRESHUFFLED_GEMM: bool = True
     # every in-kernel peer wait of the copy-engine transports: a deadlock
     # backstop, not a per-step budget, as a rank can legitimately stall for
     # seconds (layerwise offload, wan2.2 expert-tower swaps). Expiry retires the
@@ -475,9 +472,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS": _lazy_int(
         "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", -1
-    ),
-    "SGLANG_DIFFUSION_AITER_PRESHUFFLED_GEMM": _lazy_bool(
-        "SGLANG_DIFFUSION_AITER_PRESHUFFLED_GEMM", "true"
     ),
     "SGLANG_DIFFUSION_IPC_A2A_TIMEOUT_MS": _lazy_float(
         "SGLANG_DIFFUSION_IPC_A2A_TIMEOUT_MS", 10000.0

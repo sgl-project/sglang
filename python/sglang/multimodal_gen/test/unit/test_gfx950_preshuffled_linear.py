@@ -99,20 +99,17 @@ def _tiny_h3():
     return model, attentions, mlps
 
 
-class _PreshuffleEnabled(unittest.TestCase):
-    def setUp(self):
-        super().setUp()
-        patcher = patch.object(
-            linear.envs, "SGLANG_DIFFUSION_AITER_PRESHUFFLED_GEMM", True
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
+def _server_args(layerwise_offload: bool):
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3
+
+    args = SimpleNamespace(has_layerwise_offload_components=lambda: layerwise_offload)
+    return patch.object(minimax_h3, "get_global_server_args", return_value=args)
 
 
 @unittest.skipUnless(
     linear.USE_AITER_GFX95, "needs a gfx950 GPU with SGLANG_USE_AITER=1"
 )
-class TestGfx950PreshuffledLinear(_PreshuffleEnabled):
+class TestGfx950PreshuffledLinear(unittest.TestCase):
     def test_preshuffled_weight_runs_the_asm_gemm_and_matches_fp32(self):
         layer = _layer(n=768, k=512)
         plain = layer.weight.detach().clone()
@@ -150,14 +147,6 @@ class TestGfx950PreshuffledLinear(_PreshuffleEnabled):
                 _, calls = _apply_counting_asm(layer, x)
                 self.assertEqual(calls, 0)
 
-    def test_env_off_keeps_the_default_gemm(self):
-        layer = _layer(n=256, k=512)
-        with patch.object(
-            linear.envs, "SGLANG_DIFFUSION_AITER_PRESHUFFLED_GEMM", False
-        ):
-            self.assertFalse(linear.preshuffle_linear_for_aiter_gemm(layer))
-        self.assertFalse(getattr(layer.weight, "aiter_preshuffled", False))
-
     def test_restore_gives_back_the_plain_weight_and_the_default_gemm(self):
         layer = _layer(n=768, k=512)
         plain = layer.weight.detach().clone()
@@ -172,27 +161,17 @@ class TestGfx950PreshuffledLinear(_PreshuffleEnabled):
         self.assertEqual(calls, 0)
         torch.testing.assert_close(out, F.linear(x, plain), atol=0, rtol=0)
 
-    def test_restore_rejects_an_offloaded_preshuffled_weight(self):
-        module = torch.nn.Module()
-        module.weight = torch.nn.Parameter(
-            torch.empty(1, device="cuda", dtype=torch.bfloat16), requires_grad=False
-        )
-        module.weight.aiter_preshuffled = True
-        with self.assertRaisesRegex(
-            NotImplementedError, "SGLANG_DIFFUSION_AITER_PRESHUFFLED_GEMM=0"
-        ):
-            linear.restore_plain_linear_weights(module)
-
 
 @unittest.skipUnless(
     linear.USE_AITER_GFX95, "needs a gfx950 GPU with SGLANG_USE_AITER=1"
 )
-class TestMiniMaxH3PreshuffledGemm(_PreshuffleEnabled):
+class TestMiniMaxH3PreshuffledGemm(unittest.TestCase):
     def test_post_load_weights_preshuffles_only_qkv_proj_and_fc1(self):
         model, attentions, mlps = _tiny_h3()
         plain_qkv = attentions[0].qkv_proj.weight.detach().clone()
 
-        model.post_load_weights()
+        with _server_args(layerwise_offload=False):
+            model.post_load_weights()
 
         for attention in attentions:
             self.assertTrue(attention.qkv_proj.weight.aiter_preshuffled)
@@ -206,6 +185,21 @@ class TestMiniMaxH3PreshuffledGemm(_PreshuffleEnabled):
         out, _ = attentions[0].qkv_proj(x)
         _assert_matches_fp32(out, x, plain_qkv)
 
+    def test_layerwise_offload_keeps_every_linear_on_the_default_gemm(self):
+        model, attentions, mlps = _tiny_h3()
+        plain_qkv = attentions[0].qkv_proj.weight.detach().clone()
+
+        with _server_args(layerwise_offload=True):
+            model.post_load_weights()
+
+        for layer in [l for a in attentions for l in (a.qkv_proj, a.out_proj)] + [
+            l for m in mlps for l in (m.fc1, m.fc2)
+        ]:
+            self.assertFalse(getattr(layer.weight, "aiter_preshuffled", False))
+        torch.testing.assert_close(
+            attentions[0].qkv_proj.weight.data, plain_qkv, atol=0, rtol=0
+        )
+
     def test_weight_update_of_a_preshuffled_dit_matches_the_plain_dit(self):
         from sglang.multimodal_gen.runtime.post_training.weights_updater import (
             _load_weights_into_module,
@@ -213,10 +207,9 @@ class TestMiniMaxH3PreshuffledGemm(_PreshuffleEnabled):
 
         shuffled, shuffled_attn, shuffled_mlp = _tiny_h3()
         plain, plain_attn, plain_mlp = _tiny_h3()
-        shuffled.post_load_weights()
-        with patch.object(
-            linear.envs, "SGLANG_DIFFUSION_AITER_PRESHUFFLED_GEMM", False
-        ):
+        with _server_args(layerwise_offload=False):
+            shuffled.post_load_weights()
+        with _server_args(layerwise_offload=True):
             plain.post_load_weights()
         names = {id(p): n for n, p in plain.named_parameters()}
         update = [
@@ -244,7 +237,9 @@ class TestMiniMaxH3PreshuffledGemm(_PreshuffleEnabled):
 
         model, attentions, mlps = _tiny_h3()
         plain_qkv = attentions[0].qkv_proj.weight.detach().clone()
-        model.post_load_weights()
+        with _server_args(layerwise_offload=False):
+            model.post_load_weights()
+        self.assertTrue(attentions[0].qkv_proj.weight.aiter_preshuffled)
 
         class _Pipeline(LoRAPipeline):
             def create_pipeline_stages(self, server_args):
