@@ -1,7 +1,8 @@
-"""Muse NVFP4 experts on Marlin: Marlin applies one global scale to both halves
-of w13, so the base method gets the gate's scale for w13 and up / gate folded
-into w2's scale (a zero gate scale folds nothing), and a padded shard (96 wide)
-with unequal gate and up scales loads instead of hitting the base refusal."""
+"""Muse NVFP4 experts on Marlin go through the base ModelOpt Marlin weight prep
+with both w13 global scale columns. Marlin applies the gate's scale to both
+halves of w13, so a shard that Marlin pads (96 wide) is refused at load unless
+its gate and up scales are exactly equal; an unpadded shard (128 wide) keeps
+main's collapse to the gate column. w2's global scale is left as loaded."""
 
 import unittest
 from types import SimpleNamespace
@@ -21,7 +22,7 @@ register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
 
 
 class TestMuseNvFp4MarlinScales(CustomTestCase):
-    def test_marlin_folds_the_up_gate_ratio_into_w2(self):
+    def _process(self, intermediate_size, gate_up_scales):
         a2a = SimpleNamespace(
             is_none=lambda: True,
             is_deepep=lambda: False,
@@ -58,21 +59,35 @@ class TestMuseNvFp4MarlinScales(CustomTestCase):
             )
             layer = torch.nn.Module()
             layer.moe_runner_config = SimpleNamespace(is_gated=True)
-            method.create_weights(layer, 4, 128, 96, torch.bfloat16)
-            layer.gate_up_proj_weight_scale_2.data.copy_(
-                torch.tensor([[0.25, 1.0], [0.25, 0.25], [0.5, 0.25], [0.0, 1.0]])
-            )
-            down = layer.down_proj_weight_scale_2
-            down.data.fill_(2.0)
-            method.process_weights_after_loading(layer)
+            method.create_weights(layer, 2, 128, intermediate_size, torch.bfloat16)
+            layer.gate_up_proj_weight_scale_2.data.copy_(torch.tensor(gate_up_scales))
+            layer.down_proj_weight_scale_2.data.fill_(2.0)
+            error = None
+            try:
+                method.process_weights_after_loading(layer)
+            except ValueError as e:
+                error = e
+        return layer, prep, error
+
+    def test_padded_shard_with_unequal_scales_is_refused(self):
+        _, prep, error = self._process(96, [[0.25, 1.0], [0.5, 0.5]])
+        self.assertIsNotNone(error)
+        self.assertIn("is padded to 128", str(error))
+        prep.assert_not_called()
+
+    def test_padded_shard_with_equal_scales_loads(self):
+        layer, prep, error = self._process(96, [[0.25, 0.25], [0.5, 0.5]])
+        self.assertIsNone(error)
         prep.assert_called_once_with(layer)
-        torch.testing.assert_close(
-            layer.w13_weight_scale_2, torch.tensor([0.25, 0.25, 0.5, 0.0])
-        )
-        torch.testing.assert_close(
-            layer.w2_weight_scale_2, torch.tensor([8.0, 2.0, 1.0, 2.0])
-        )
-        torch.testing.assert_close(down, torch.full((4,), 2.0))
+        torch.testing.assert_close(layer.w13_weight_scale_2, torch.tensor([0.25, 0.5]))
+        torch.testing.assert_close(layer.w2_weight_scale_2, torch.full((2,), 2.0))
+
+    def test_unpadded_shard_keeps_the_gate_scale(self):
+        layer, prep, error = self._process(128, [[0.25, 1.0], [0.5, 0.25]])
+        self.assertIsNone(error)
+        prep.assert_called_once_with(layer)
+        torch.testing.assert_close(layer.w13_weight_scale_2, torch.tensor([0.25, 0.5]))
+        torch.testing.assert_close(layer.w2_weight_scale_2, torch.full((2,), 2.0))
 
 
 if __name__ == "__main__":

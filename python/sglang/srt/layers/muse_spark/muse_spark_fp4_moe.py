@@ -509,10 +509,14 @@ class MuseSpark1xFp4Experts(nn.Module):
     ) -> torch.Tensor:
         if post_expert_norm is None:
             raise ValueError(
-                "The NVFP4 Marlin fallback requires moe_use_post_expert_norm=True; "
-                "it has no combine path without the post-expert norm. Run this "
-                "checkpoint on SM100+ with --moe-runner-backend flashinfer_trtllm "
-                "instead."
+                "The NVFP4 Marlin fallback requires moe_use_post_expert_norm=True. "
+                "Marlin carries one NVFP4 global scale per expert, so "
+                "w13_weight_scale_2 is collapsed to its gate column and every "
+                "expert output picks up a constant gain 1/r with "
+                "r = w3_weight_scale_2 / w1_weight_scale_2. The post-expert "
+                "RMSNorm cancels that gain exactly; without it the expert "
+                "outputs are mis-scaled per expert. Run this checkpoint on "
+                "SM100+ with --moe-runner-backend flashinfer_trtllm instead."
             )
         if pre_expert_norm is not None:
             hidden_states = pre_expert_norm(hidden_states)

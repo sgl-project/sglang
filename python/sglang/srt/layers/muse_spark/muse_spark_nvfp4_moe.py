@@ -127,17 +127,6 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
     def _process_weights_for_marlin(self, layer):
         for alias, native in self._MARLIN_PARAM_ALIASES:
             setattr(layer, alias, getattr(layer, native))
-        # Marlin applies one global scale to both halves of w13, so w13 gets the
-        # gate's; silu(gate) * up is linear in up and Muse's Marlin forward adds
-        # no bias or clamp, so up / gate moves to w2's scale unchanged.
-        gate, up = layer.gate_up_proj_weight_scale_2.data.unbind(1)
-        ratio = torch.where(gate == 0, torch.ones_like(gate), up / gate)
-        layer.w13_weight_scale_2 = torch.nn.Parameter(
-            gate.contiguous(), requires_grad=False
-        )
-        layer.w2_weight_scale_2 = torch.nn.Parameter(
-            layer.down_proj_weight_scale_2.data * ratio, requires_grad=False
-        )
         result = super().process_weights_after_loading(layer)
         # Marlin repacks into freshly allocated parameters. Drop the native
         # names so the unpacked originals are freed instead of being kept
