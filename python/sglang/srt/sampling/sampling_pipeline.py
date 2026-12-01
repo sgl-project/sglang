@@ -43,7 +43,7 @@ from sglang.srt.sampling.custom_logit_processor import (
 )
 from sglang.srt.sampling.grammar_mask import (
     apply_grammar_mask,
-    build_grammar_vocab_mask,
+    build_verify_grammar_mask,
 )
 from sglang.srt.sampling.logit_bias import apply_logit_bias
 from sglang.srt.sampling.verify_accept import VerifyAccept
@@ -227,10 +227,10 @@ class VerifyStep(msgspec.Struct, frozen=True):
         grammar_mask = row_prefixes = None
         if host_tree is not None:
             if self.facts.grammar:
-                grammar_mask = build_grammar_vocab_mask(
-                    reqs=batch.reqs,
+                grammar_mask = build_verify_grammar_mask(
+                    grammars=batch.sampling_info.grammars,
                     tree=host_tree,
-                    sampling_info=batch.sampling_info,
+                    vocab_size=batch.sampling_info.vocab_size,
                     device=logits_output.next_token_logits.device,
                     barrier=barrier,
                 )

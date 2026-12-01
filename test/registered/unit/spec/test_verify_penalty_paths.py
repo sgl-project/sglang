@@ -165,7 +165,7 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         logits_output = LogitsProcessorOutput(next_token_logits=logits)
         host_tree = HostVerifyTree.from_host(next_child, next_sibling, verify_tokens)
         with patch(
-            "sglang.srt.sampling.sampling_pipeline.build_grammar_vocab_mask",
+            "sglang.srt.sampling.sampling_pipeline.build_verify_grammar_mask",
             return_value=grammar_mask,
         ):
             _adjust(_verify(batch), verify_input, logits_output, host_tree=host_tree)
