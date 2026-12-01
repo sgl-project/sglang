@@ -21,11 +21,23 @@ logger = logging.getLogger(__name__)
 def _beam_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     overrides: Dict[str, Any] = {}
+    if get_platform().is_sm120 and cfg.kv_cache_dtype == "nvfp4":
+        raise ValueError(
+            "Beam does not support --kv-cache-dtype nvfp4 on SM120: trtllm_mha "
+            "prefills an NVFP4 KV cache only on SM100, and Beam's hybrid SWA "
+            "KV pool cannot allocate NVFP4 buffers for FlashInfer prefill. "
+            "Use --kv-cache-dtype fp8_e4m3."
+        )
     # Beam serves on TRT-LLM MHA (FMHA-v2/XQA on Hopper and SM120, trtllm-gen
     # on Blackwell) rather than the generic Hopper default (fa3). Other
-    # platforms keep the generic selection.
-    if is_attention_backend_not_set(cfg) and (
-        get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_sm120
+    # platforms keep the generic selection, and deterministic inference picks
+    # its own batch-invariant backend, which excludes trtllm_mha.
+    if (
+        is_attention_backend_not_set(cfg)
+        and not cfg.enable_deterministic_inference
+        and (
+            get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_sm120
+        )
     ):
         # FMHA-v2 prefill on SM120 cannot read an fp8_e4m3 KV cache
         # (attention_hook.py rejects it); decode stays on XQA.
