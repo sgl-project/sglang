@@ -9,6 +9,7 @@ from sglang.kernels.ops.attention import qwen38_qsa_sm121_varlen
 from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as qsa_backend_module
 from sglang.srt.layers.attention.qsa import qsa_indexer as qsa_indexer_module
+from sglang.srt.layers.attention.qsa.config import QSAProfile
 from sglang.srt.layers.attention.qsa.kernel import (
     expand_qsa_block_indices,
     qsa_fast_topk,
@@ -606,7 +607,7 @@ def test_qsa_indexer_ignores_dp_attention_token_padding():
 
 def test_qsa_cuda_extend_ignores_dp_attention_padding(monkeypatch):
     if not torch.cuda.is_available():
-        return
+        pytest.skip("CUDA GPU required")
 
     kernel_shapes = []
 
@@ -1134,9 +1135,21 @@ def test_qsa_prefill_mqa_inputs_gather_all_compressed_keys_at_once(dtype):
     ]
 
 
-def test_qsa_extend_metadata_carries_host_sequence_lengths():
+@pytest.mark.parametrize("is_npu", [False, True])
+def test_qsa_extend_metadata_carries_host_sequence_lengths(monkeypatch, is_npu):
     runner, pool, req_pool = _make_qsa_runner_and_pool()
+    runner.is_draft_worker = False
+    runner.model_config.get_total_num_kv_heads = lambda: 2
+    monkeypatch.setattr(qsa_backend_module, "_is_npu", is_npu)
+    monkeypatch.setattr(
+        qsa_backend_module,
+        "get_parallel",
+        lambda: SimpleNamespace(attn_tp_size=8, attn_tp_rank=0, dcp_enabled=False),
+    )
     backend = QwenSparseAttnBackend(runner)
+    backend.qsa_profile = QSAProfile(
+        n_heads=4, kv_heads=1, head_dim=128, budget=TOKEN_TOPK, compress_ratio=4
+    )
     forward_batch = SimpleNamespace(
         token_to_kv_pool=routed(pool),
         req_to_token_pool=req_pool,
@@ -1144,6 +1157,7 @@ def test_qsa_extend_metadata_carries_host_sequence_lengths():
         seq_lens=torch.tensor([8, 6], dtype=torch.int32),
         seq_lens_cpu=torch.tensor([8, 6], dtype=torch.int32),
         forward_mode=ForwardMode.EXTEND,
+        attn_cp_metadata=None,
         extend_seq_lens=torch.tensor([4, 6], dtype=torch.int32),
         extend_seq_lens_cpu=[4, 6],
         extend_prefix_lens=torch.tensor([4, 0], dtype=torch.int32),
@@ -1156,6 +1170,7 @@ def test_qsa_extend_metadata_carries_host_sequence_lengths():
     backend.init_forward_metadata(forward_batch)
     indexer = backend.forward_metadata.indexer_metadata
     assert indexer.prefill_sequence_lengths_cpu == (8, 6)
+    assert (indexer.prefill_tp_layout is not None) == is_npu
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -1339,7 +1354,7 @@ def test_qsa_block_expansion_adds_only_incomplete_tail():
 
 def test_qsa_triton_block_expansion_matches_torch_reference():
     if not torch.cuda.is_available():
-        return
+        pytest.skip("CUDA GPU required")
     torch.manual_seed(9)
     # Regression coverage for the largest default CUDA graph batch.  The old
     # 2-D Triton expansion exceeded the per-program element limit at bs=512.
