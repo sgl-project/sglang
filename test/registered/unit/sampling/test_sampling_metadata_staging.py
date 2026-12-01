@@ -13,14 +13,14 @@ from sglang.srt.sampling.logit_bias import (
     LogitBiasStore,
     apply_logit_bias,
 )
-from sglang.srt.sampling.penalties import PenaltyStatusPool, StepPenalties
+from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatusPool
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cpu_ci,
     register_cuda_ci,
 )
-from sglang.test.sampling_test_utils import build_step_penalties
+from sglang.test.sampling_test_utils import build_penalty_rows
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
@@ -72,8 +72,8 @@ def _admitted_pool(reqs, device):
     return pool
 
 
-def _step_penalties(reqs, device):
-    return build_step_penalties(reqs, _admitted_pool(reqs, device))
+def _penalty_rows(reqs, device):
+    return build_penalty_rows(reqs, _admitted_pool(reqs, device))
 
 
 def _write_logit_bias(reqs, store):
@@ -125,14 +125,14 @@ class TestSamplingMetadataCPU(_SamplingMetadataTestBase):
         reqs[0].tokenizer.additional_stop_token_ids = {4, None}
         reqs[0].tokenizer.eos_token_id = 1
         pool = _admitted_pool(reqs, self.device)
-        penalty_indices = build_step_penalties(reqs, pool).penalty_indices
+        penalty_indices = build_penalty_rows(reqs, pool).penalty_indices
         self.assert_device_tensor(
             pool.live_tables().min_new_tokens[penalty_indices],
             torch.tensor([2, 1], dtype=torch.int32),
             torch.int32,
         )
         for step in range(3):
-            penalties = build_step_penalties(reqs, pool)
+            penalties = build_penalty_rows(reqs, pool)
             additive, scaling = penalties.logit_penalties()
             self.assertIsNone(scaling)
             expected = torch.zeros(3, VOCAB_SIZE)
@@ -142,7 +142,7 @@ class TestSamplingMetadataCPU(_SamplingMetadataTestBase):
             penalties.commit(torch.ones(3, dtype=torch.long, device=self.device))
 
     def test_min_tokens_without_any_stop_tokens(self):
-        penalties = _step_penalties([_req(min_new_tokens=1)], self.device)
+        penalties = _penalty_rows([_req(min_new_tokens=1)], self.device)
         additive, _ = penalties.logit_penalties()
         self.assert_device_tensor(additive, torch.zeros(1, VOCAB_SIZE))
 
@@ -197,7 +197,7 @@ class TestSamplingMetadataCUDA(_SamplingMetadataTestBase):
                 _req(min_new_tokens=2, stop_token_ids=[2, 3]) for _ in range(batch_size)
             ]
             with _H2DCopies() as copies:
-                additive, _ = _step_penalties(reqs, self.device).logit_penalties()
+                additive, _ = _penalty_rows(reqs, self.device).logit_penalties()
             torch.cuda.synchronize()
             copy_counts[batch_size] = len(copies.numels)
             self.assertTrue(torch.isneginf(additive[:, 2:4]).all().item())
@@ -215,7 +215,7 @@ class TestSamplingMetadataCUDA(_SamplingMetadataTestBase):
         host = np.array([0, -1, 1], dtype=np.int64)
         indices = torch.tensor(host, dtype=torch.int32, device=self.device)
         with _H2DCopies() as copies:
-            step = StepPenalties.build(pool, indices, host)
+            step = PenaltyRows.build(pool, indices, host)
         torch.cuda.synchronize()
         self.assertEqual(copies.numels, [])
         self.assertEqual(step.batch_indices.tolist(), [0, 2])

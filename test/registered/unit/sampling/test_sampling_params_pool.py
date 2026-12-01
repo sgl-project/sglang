@@ -265,8 +265,8 @@ class TestSeeds(_PoolTestCase):
 
 
 class TestPenaltyIndices(_PoolTestCase):
-    def test_step_penalties_take_the_rows_with_an_index(self):
-        """The gather gives StepPenalties the penalized rows in batch order and
+    def test_penalty_rows_take_the_rows_with_an_index(self):
+        """The gather gives PenaltyRows the penalized rows in batch order and
         their indices, from the gathered field alone."""
         pool = SamplingParamsPool(
             num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
@@ -276,14 +276,14 @@ class TestPenaltyIndices(_PoolTestCase):
             [_req(1), _req(2, penalty_index=3), _req(4), _req(5, penalty_index=0)]
         )
 
-        step = _gather(pool, [1, 2, 4, 5]).step_penalties
+        step = _gather(pool, [1, 2, 4, 5]).penalties
 
         self.assertEqual(step.batch_size, 4)
         self.assertEqual(step.batch_indices.tolist(), [1, 3])
         self.assertEqual(step.penalty_indices.tolist(), [3, 0])
         self.assertEqual(step.penalty_indices.dtype, torch.int64)
         self.assertEqual(step.kinds, 5)
-        self.assertIsNone(_gather(pool, [1, 4]).step_penalties)
+        self.assertIsNone(_gather(pool, [1, 4]).penalties)
 
 
 class TestSlotLifecycle(_PoolTestCase):
@@ -301,7 +301,7 @@ class TestSlotLifecycle(_PoolTestCase):
 
         rows = _gather(pool, [6])
 
-        self.assertEqual(rows.step_penalties.penalty_indices.tolist(), [2])
+        self.assertEqual(rows.penalties.penalty_indices.tolist(), [2])
         self.assertEqual(rows.sampling_seed.tolist(), [7])
         self.assertEqual(rows.top_ks.tolist(), [20])
 
@@ -318,7 +318,7 @@ class TestSlotLifecycle(_PoolTestCase):
 
         rows = _gather(pool, [3])
 
-        self.assertIsNone(rows.step_penalties)
+        self.assertIsNone(rows.penalties)
         self.assertIsNone(rows.sampling_seed)
         self.assertIsNone(rows.watermark)
         self.assertEqual(pool.table.values[pool.table.PENALTY_INDEX, 3].item(), -1)

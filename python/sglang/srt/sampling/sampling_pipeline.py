@@ -157,8 +157,8 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
 
         if watermark is not None:
             watermark.commit(next_token_ids)
-        if sampling_info.step_penalties is not None:
-            sampling_info.step_penalties.commit(next_token_ids)
+        if sampling_info.penalties is not None:
+            sampling_info.penalties.commit(next_token_ids)
         return next_token_ids
 
     def plan_verify(
@@ -222,7 +222,7 @@ def _adjust_before_watermark(
     ``next_child`` / ``next_sibling`` give, and logit_bias gets ``width`` rows
     per request.
     """
-    penalties = sampling_info.step_penalties
+    penalties = sampling_info.penalties
     if penalties is not None:
         if draft_tokens is None:
             penalties.apply(logits)
@@ -373,8 +373,8 @@ class VerifyStep(msgspec.Struct, frozen=True):
             cut_indices = first_row_only_indices(info)
             if cut_indices is not None:
                 accept = accept.first_row_only(cut_indices)
-        if info.step_penalties is not None:
-            info.step_penalties.commit(
+        if info.penalties is not None:
+            info.penalties.commit(
                 accept.accept_tokens(), accept_mask=accept.accept_mask()
             )
         if self.watermark is not None:

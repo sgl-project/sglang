@@ -16,7 +16,7 @@ from sglang.srt.sampling.custom_logit_processor import (
     CustomLogitProcessor,
 )
 from sglang.srt.sampling.logit_bias import LogitBiasRows
-from sglang.srt.sampling.penalties import StepPenalties
+from sglang.srt.sampling.penalties import PenaltyRows
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.watermarking.interface import WatermarkPrefill, WatermarkRows
 from sglang.srt.sampling.watermarking.runtime import build_watermark_prefill
@@ -116,7 +116,7 @@ class SamplingBatchInfo:
     min_ps: Optional[torch.Tensor] = None
     # Per-row seeds, or None to sample unseeded; deterministic mode seeds every row.
     sampling_seed: Optional[torch.Tensor] = None
-    step_penalties: Optional[StepPenalties] = None
+    penalties: Optional[PenaltyRows] = None
     # Per-row watermark policy, None unless some row is a watermark candidate.
     watermark: Optional[WatermarkRows] = None
     # The rows' logit_bias entries, None unless some row has a logit_bias.
@@ -236,7 +236,7 @@ class SamplingBatchInfo:
             self.facts,
             grammar=self.grammars is not None,
             watermark=self.watermark is not None,
-            penalties=self.step_penalties is not None,
+            penalties=self.penalties is not None,
             logit_bias=self.logit_bias is not None,
             custom_logit_processor=has_custom_logit_processor,
             sanitize=envs.SGLANG_SANITIZE_NAN_LOGITS.get(),

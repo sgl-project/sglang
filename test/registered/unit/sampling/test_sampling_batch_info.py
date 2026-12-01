@@ -20,7 +20,7 @@ from sglang.srt.sampling.custom_logit_processor import (
     DisallowedTokensLogitsProcessor,
 )
 from sglang.srt.sampling.grammar_mask import build_grammar_mask
-from sglang.srt.sampling.penalties import StepPenalties
+from sglang.srt.sampling.penalties import PenaltyRows
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params_pool import SamplingRows
 from sglang.srt.sampling.sampling_pipeline import (
@@ -39,7 +39,7 @@ DEVICE = "cpu"
 def _tables_step(additive, scaling=None):
     """A step whose penalty tables are given."""
     step = SimpleNamespace(logit_penalties=lambda: (additive, scaling))
-    step.apply = partial(StepPenalties.apply, step)
+    step.apply = partial(PenaltyRows.apply, step)
     return step
 
 
@@ -83,7 +83,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 lambda logits, vocab_mask: events.append("grammar"),
             )
         ]
-        info.step_penalties = SimpleNamespace(
+        info.penalties = SimpleNamespace(
             apply=lambda logits: events.append("penalty"),
             commit=lambda token_ids: events.append("penalty commit"),
         )
@@ -307,7 +307,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
             lambda logits, vocab_mask: logits.fill_(-4.0),
         )
         info = _make_info()
-        info.step_penalties = _tables_step(torch.ones(1, VOCAB_SIZE))
+        info.penalties = _tables_step(torch.ones(1, VOCAB_SIZE))
         info.grammars = [grammar]
         info.logit_bias = dense_logit_bias_rows(torch.full((1, VOCAB_SIZE), 2.0))
         logits = torch.zeros(1, VOCAB_SIZE)
@@ -331,7 +331,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 lambda logits, vocab_mask: logits.add_(vocab_mask),
             )
             info = _make_info()
-            info.step_penalties = _tables_step(
+            info.penalties = _tables_step(
                 torch.linspace(-0.5, 0.5, VOCAB_SIZE).unsqueeze(0),
                 torch.linspace(1.0, 1.5, VOCAB_SIZE).unsqueeze(0),
             )
@@ -431,7 +431,7 @@ class TestCopyForForward(CustomTestCase):
         and leaves the step's penalty tables to sampling."""
         info = _make_info()
         step = MagicMock()
-        info.step_penalties = step
+        info.penalties = step
         copied = info.copy_for_forward()
         replaced = dataclasses.replace(info)
         step.logit_penalties.assert_not_called()
@@ -563,12 +563,12 @@ class TestStepBuilds(CustomTestCase):
         penalties = object()
         rows = _rows(
             facts=greedy,
-            step_penalties=penalties,
+            penalties=penalties,
             watermark=object(),
             sampling_seed=torch.zeros(1, dtype=torch.int64),
         )
         info.set_launch_state([self._make_req()], rows, num_prefill_rows=0)
-        self.assertIs(info.step_penalties, penalties)
+        self.assertIs(info.penalties, penalties)
         self.assertEqual(
             info.facts,
             SamplingFacts(all_greedy=True, watermark=True, penalties=True, seeded=True),

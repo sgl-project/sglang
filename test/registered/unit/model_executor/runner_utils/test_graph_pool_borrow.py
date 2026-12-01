@@ -175,7 +175,7 @@ class TestGraphPoolBorrow(CustomTestCase):
             draft_probs=None,
         )
         sampling_info = SimpleNamespace(
-            step_penalties=None,
+            penalties=None,
             logit_bias=None,
             facts=SamplingFacts(),
             temperatures=torch.ones((1, 1)),

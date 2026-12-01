@@ -158,16 +158,16 @@ class TestDecodeRows(CustomTestCase):
         self.assertIs(batch.decode_rows, decode_rows)
         self.assertIs(rows.temperatures, first.temperatures)
 
-    def test_each_launch_gets_its_own_step_penalties(self):
-        """StepPenalties caches its launch's penalties from the counts then."""
+    def test_each_launch_gets_its_own_penalties(self):
+        """PenaltyRows caches its launch's penalties from the counts then."""
         self.pool.penalty_status_pool = SimpleNamespace(kinds=[1])
         self.reqs[1].penalty_index = 0
         self.pool.write([self.reqs[1]])
         batch = _batch(self.reqs)
 
-        first = self.launch(batch).step_penalties
+        first = self.launch(batch).penalties
         first._logit_penalties = (None, None)
-        second = self.launch(batch).step_penalties
+        second = self.launch(batch).penalties
 
         self.assertIsNot(second, first)
         self.assertIsNone(second._logit_penalties)

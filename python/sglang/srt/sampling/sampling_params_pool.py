@@ -23,7 +23,7 @@ import torch
 
 from sglang.srt.runtime_context import get_exec, get_spec
 from sglang.srt.sampling.logit_bias import LogitBiasRows, LogitBiasStore
-from sglang.srt.sampling.penalties import PenaltyStatusPool, StepPenalties
+from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatusPool
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.watermarking.runtime import (
@@ -43,7 +43,7 @@ class SamplingRows(NamedTuple):
     """The state read from a batch's rows of `SamplingParamsPool`, in batch
     order; field names match `SamplingBatchInfo`'s. A running batch's decode
     launches share one gather (`DecodeRows`), so its tensors are never edited in
-    place; only `step_penalties` is per launch."""
+    place; only `penalties` is per launch."""
 
     temperatures: torch.Tensor  # [bs, 1] fp32
     top_ps: torch.Tensor  # [bs] fp32
@@ -53,7 +53,7 @@ class SamplingRows(NamedTuple):
     # [bs] int64 seeds, or None to sample unseeded; deterministic mode seeds every row.
     sampling_seed: Optional[torch.Tensor]
     # The penalized rows, None when no row is penalized.
-    step_penalties: Optional[StepPenalties]
+    penalties: Optional[PenaltyRows]
     # The watermark policy, None unless some row is a candidate.
     watermark: Optional[WatermarkRows]
     # The rows' logit_bias entries, None unless some row has a logit_bias.
@@ -81,17 +81,17 @@ class SamplingRows(NamedTuple):
                 if _deterministic()
                 else None
             ),
-            step_penalties=None,
+            penalties=None,
             watermark=None,
             logit_bias=None,
         )
 
     def for_another_launch(self) -> SamplingRows:
         """The same rows for another launch of the same requests in the same
-        slots; only `step_penalties` holds per-launch state."""
-        if self.step_penalties is None:
+        slots; only `penalties` holds per-launch state."""
+        if self.penalties is None:
             return self
-        return self._replace(step_penalties=self.step_penalties.for_another_launch())
+        return self._replace(penalties=self.penalties.for_another_launch())
 
 
 class SamplingParamsTable:
@@ -249,7 +249,7 @@ class SamplingParamsPool:
                 need_min_p=bool(self.uses_min_p_host[slots].any()),
             ),
             sampling_seed=seeds,
-            step_penalties=StepPenalties.build(
+            penalties=PenaltyRows.build(
                 self.penalty_status_pool,
                 values[self.table.PENALTY_INDEX],
                 self.penalty_indices_host[slots],

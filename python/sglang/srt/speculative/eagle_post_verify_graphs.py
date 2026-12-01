@@ -280,7 +280,7 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
     # capture round's values.
     assert slot.facts.all_greedy or "temperatures" in staged
     sampling_info = SimpleNamespace(
-        step_penalties=None,
+        penalties=None,
         logit_bias=None,
         sampling_seed=None,
         watermark=None,

@@ -357,7 +357,7 @@ class _StepParams(NamedTuple):
 
 
 @dataclasses.dataclass
-class StepPenalties:
+class PenaltyRows:
     pool: PenaltyStatusPool
     batch_size: int
     batch_indices: torch.Tensor
@@ -373,7 +373,7 @@ class StepPenalties:
         pool: PenaltyStatusPool,
         penalty_indices: torch.Tensor,
         penalty_indices_host: np.ndarray,
-    ) -> Optional[StepPenalties]:
+    ) -> Optional[PenaltyRows]:
         """From each batch row's penalty index ([bs] on the device and its host
         copy, -1 for a row without one), without a copy or a sync."""
         penalized = penalty_indices_host[penalty_indices_host >= 0]
@@ -389,7 +389,7 @@ class StepPenalties:
             kinds=kinds,
         )
 
-    def for_another_launch(self) -> StepPenalties:
+    def for_another_launch(self) -> PenaltyRows:
         """A copy without this launch's built penalties: the copy builds its own
         from the counts at its launch."""
         return dataclasses.replace(self)

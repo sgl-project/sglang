@@ -7,7 +7,7 @@ import torch
 from sglang.srt.sampling.penalties import PenaltyStatusPool
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.sampling_test_utils import build_step_penalties
+from sglang.test.sampling_test_utils import build_penalty_rows
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -76,7 +76,7 @@ class TestMinNewTokens(CustomTestCase):
         for req in reqs:
             _admit(pool, req)
 
-        additive, _ = build_step_penalties(reqs, pool).logit_penalties()
+        additive, _ = build_penalty_rows(reqs, pool).logit_penalties()
 
         blocked = torch.isneginf(additive)
         self.assertEqual(
@@ -87,7 +87,7 @@ class TestMinNewTokens(CustomTestCase):
 
 class TestHistory(CustomTestCase):
     def _step(self, pool, reqs, histories, rng):
-        step = build_step_penalties(reqs, pool)
+        step = build_penalty_rows(reqs, pool)
         torch.testing.assert_close(
             _stacked(*step.logit_penalties(), len(reqs)),
             torch.stack(_expected_penalties(reqs, histories)),
@@ -139,13 +139,13 @@ class TestHistory(CustomTestCase):
         for req in reqs:
             _admit(pool, req)
 
-        build_step_penalties(reqs, pool).commit(torch.tensor([-1, VOCAB_SIZE]))
-        build_step_penalties(reqs, pool).commit(
+        build_penalty_rows(reqs, pool).commit(torch.tensor([-1, VOCAB_SIZE]))
+        build_penalty_rows(reqs, pool).commit(
             torch.tensor([[3, VOCAB_SIZE, -1], [VOCAB_SIZE + 5, 2, 2]]),
             accept_mask=torch.tensor([[True, True, False], [False, True, True]]),
         )
 
-        additive, _ = build_step_penalties(reqs[:1], pool).logit_penalties()
+        additive, _ = build_penalty_rows(reqs[:1], pool).logit_penalties()
         expected, _ = _expected_penalties(reqs[:1], [[3]])
         torch.testing.assert_close(additive, expected)
         self.assertEqual(pool.live_tables().lens[reqs[0].penalty_index].item(), 1)
@@ -157,7 +157,7 @@ class TestHistory(CustomTestCase):
         _admit(pool, live)
         _admit(pool, a)
         index = a.penalty_index
-        step = build_step_penalties([a], pool)
+        step = build_penalty_rows([a], pool)
 
         pool.free(a)
         step.commit(torch.tensor([7]))
@@ -165,7 +165,7 @@ class TestHistory(CustomTestCase):
         _admit(pool, b)
         self.assertEqual(b.penalty_index, index)
 
-        additive, _ = build_step_penalties([b], pool).logit_penalties()
+        additive, _ = build_penalty_rows([b], pool).logit_penalties()
         torch.testing.assert_close(additive, _expected_penalties([b], [[3]])[0])
 
     def test_step_after_the_last_free_reads_and_counts_nothing(self):
@@ -182,9 +182,9 @@ class TestHistory(CustomTestCase):
         b = _req(2, output_ids=[5], presence_penalty=1.0)
         _admit(pool, a)
         _admit(pool, b)
-        read_at_launch = build_step_penalties([a, b], pool)
+        read_at_launch = build_penalty_rows([a, b], pool)
         tables = read_at_launch.logit_penalties()
-        step = build_step_penalties([a, b], pool)
+        step = build_penalty_rows([a, b], pool)
 
         pool.free(a)
         pool.free(b)
@@ -198,18 +198,18 @@ class TestHistory(CustomTestCase):
         c = _req(3, frequency_penalty=1.0, output_ids=[3])
         _admit(pool, c)
         self.assertEqual(c.penalty_index, 0)
-        additive, _ = build_step_penalties([c], pool).logit_penalties()
+        additive, _ = build_penalty_rows([c], pool).logit_penalties()
         torch.testing.assert_close(additive, _expected_penalties([c], [[3]])[0])
 
     def test_readmission_resets_a_discarded_chunk_sample(self):
         pool = _pool()
         a = _req(1, presence_penalty=1.0)
         _admit(pool, a)
-        middle_chunk = build_step_penalties([a], pool)
+        middle_chunk = build_penalty_rows([a], pool)
         middle_chunk.commit(torch.tensor([9]))
 
         _admit(pool, a)
-        additive, _ = build_step_penalties([a], pool).logit_penalties()
+        additive, _ = build_penalty_rows([a], pool).logit_penalties()
         torch.testing.assert_close(additive, torch.zeros(1, VOCAB_SIZE))
 
 
@@ -220,7 +220,7 @@ class TestParams(CustomTestCase):
         a = _req(2, min_new_tokens=5, stop_token_ids=[3], repetition_penalty=2.0)
         _admit(pool, live)
         _admit(pool, a)
-        build_step_penalties([live, a], pool).logit_penalties()
+        build_penalty_rows([live, a], pool).logit_penalties()
         index = a.penalty_index
 
         pool.free(a)
@@ -228,7 +228,7 @@ class TestParams(CustomTestCase):
         _admit(pool, b)
         self.assertEqual(b.penalty_index, index)
 
-        step = build_step_penalties([live, b], pool)
+        step = build_penalty_rows([live, b], pool)
         torch.testing.assert_close(
             _stacked(*step.logit_penalties(), 2),
             torch.stack(_expected_penalties([live, b], [[], [3, 3]])),
@@ -238,13 +238,13 @@ class TestParams(CustomTestCase):
         pool = _pool()
         a = _req(1, min_new_tokens=4, stop_token_ids=[7])
         _admit(pool, a)
-        build_step_penalties([a], pool).logit_penalties()
+        build_penalty_rows([a], pool).logit_penalties()
         b = _req(2, min_new_tokens=4, stop_token_ids=[1, 2, 3, 4, 5])
         c = _req(3, presence_penalty=1.0)
         for req in (b, c):
             _admit(pool, req)
 
-        step = build_step_penalties([a, b, c], pool)
+        step = build_penalty_rows([a, b, c], pool)
         torch.testing.assert_close(
             _stacked(*step.logit_penalties(), 3),
             torch.stack(_expected_penalties([a, b, c], [[], [], []])),
@@ -280,8 +280,8 @@ class TestBuild(CustomTestCase):
         pool = _pool()
         req = _req(1, frequency_penalty=1.0, output_ids=[2])
         _admit(pool, req)
-        previous = build_step_penalties([req], pool)
-        current = build_step_penalties([req], pool)
+        previous = build_penalty_rows([req], pool)
+        current = build_penalty_rows([req], pool)
         previous.commit(torch.tensor([7]))
 
         additive, _ = current.logit_penalties()

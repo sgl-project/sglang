@@ -247,7 +247,7 @@ def test_eagle_dense_verify_applies_min_p():
         min_ps=torch.tensor([0.2, 0.0]),
         temperatures=torch.ones((bs, 1)),
         sampling_seed=None,
-        step_penalties=None,
+        penalties=None,
         logit_bias=None,
     )
     verify_input = SimpleNamespace(

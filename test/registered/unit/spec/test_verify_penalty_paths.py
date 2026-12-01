@@ -20,7 +20,7 @@ from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.sampling_test_utils import (
-    build_step_penalties,
+    build_penalty_rows,
     dense_logit_bias_rows,
 )
 from sglang.test.test_utils import CustomTestCase
@@ -42,7 +42,7 @@ def _step(num_reqs):
     pool = PenaltyStatusPool(VOCAB_SIZE, "cpu")
     pool.alloc(reqs)
     pool.reset_history(reqs)
-    return build_step_penalties(reqs, pool)
+    return build_penalty_rows(reqs, pool)
 
 
 def _sampling_info(bs):
@@ -94,7 +94,7 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         batch = SimpleNamespace(
             device="cpu",
             sampling_info=SimpleNamespace(
-                step_penalties=step,
+                penalties=step,
                 logit_bias=None,
                 facts=SamplingFacts(penalties=True),
             ),
@@ -121,7 +121,7 @@ class TestVerifyPenaltyPaths(CustomTestCase):
             apply=lambda t: t.masked_fill_(banned, float("-inf"))
         )
         info = _sampling_info(bs)
-        info.step_penalties = _step(bs)
+        info.penalties = _step(bs)
         generator = torch.Generator().manual_seed(0)
         logit_bias = torch.randn(bs, VOCAB_SIZE, generator=generator)
         info.logit_bias = dense_logit_bias_rows(logit_bias)
@@ -130,7 +130,7 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         )
 
         expected = logits.clone()
-        info.step_penalties.apply_verify(
+        info.penalties.apply_verify(
             expected, verify_tokens, next_child=next_child, next_sibling=next_sibling
         )
         expected.masked_fill_(banned, float("-inf"))
