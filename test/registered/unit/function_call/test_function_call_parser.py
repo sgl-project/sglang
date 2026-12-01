@@ -3180,6 +3180,79 @@ class TestGlm4MoeDetector(CustomTestCase):
             tool_calls[1]["parameters"], '{"city": "Shanghai", "date": "2024-06-28"}'
         )
 
+    def _stream(self, chunks):
+        normal_text = ""
+        tool_calls = []
+        for chunk in chunks:
+            result = self.detector.parse_streaming_increment(chunk, self.tools)
+            normal_text += result.normal_text
+            for call in result.calls:
+                while len(tool_calls) <= call.tool_index:
+                    tool_calls.append({"name": "", "parameters": ""})
+                if call.name:
+                    tool_calls[call.tool_index]["name"] = call.name
+                if call.parameters:
+                    tool_calls[call.tool_index]["parameters"] += call.parameters
+        return normal_text, tool_calls
+
+    def test_streaming_text_before_tool_call_in_same_chunk(self):
+        """Text sharing a chunk with <tool_call> must not be dropped."""
+        call = (
+            "<arg_key>city</arg_key>\n<arg_value>Beijing</arg_value>\n"
+            "<arg_key>date</arg_key>\n<arg_value>2024-06-27</arg_value>\n"
+        )
+        cases = {
+            "complete_call_in_one_chunk": [
+                f"Let me check.\n<tool_call>get_weather\n{call}</tool_call>"
+            ],
+            "call_continues_in_later_chunks": [
+                "Let me check.\n<tool_call>get_weather\n",
+                call,
+                "</tool_call>",
+            ],
+            "partial_marker_buffered_first": [
+                "Let me check.\n<tool_",
+                f"call>get_weather\n{call}</tool_call>",
+            ],
+            "text_in_separate_chunk": [
+                "Let me check.\n",
+                f"<tool_call>get_weather\n{call}</tool_call>",
+            ],
+        }
+        for case, chunks in cases.items():
+            with self.subTest(case=case):
+                self.detector = Glm4MoeDetector()
+                normal_text, tool_calls = self._stream(chunks)
+                self.assertEqual(normal_text, "Let me check.\n")
+                self.assertEqual(len(tool_calls), 1)
+                self.assertEqual(tool_calls[0]["name"], "get_weather")
+                self.assertEqual(
+                    json.loads(tool_calls[0]["parameters"]),
+                    {"city": "Beijing", "date": "2024-06-27"},
+                )
+
+    def test_streaming_text_before_tool_call_matches_non_streaming(self):
+        text = (
+            "Sure.<tool_call>get_weather\n"
+            "<arg_key>city</arg_key>\n<arg_value>Beijing</arg_value>\n"
+            "<arg_key>date</arg_key>\n<arg_value>2024-06-27</arg_value>\n"
+            "</tool_call><tool_call>get_weather\n"
+            "<arg_key>city</arg_key>\n<arg_value>Shanghai</arg_value>\n"
+            "<arg_key>date</arg_key>\n<arg_value>2024-06-28</arg_value>\n"
+            "</tool_call>"
+        )
+        expected = self.detector.detect_and_parse(text, self.tools)
+        self.detector = Glm4MoeDetector()
+        second = text.rindex("<tool_call>")
+        normal_text, tool_calls = self._stream(
+            [text[:20], text[20:second], text[second:]]
+        )
+        self.assertEqual(normal_text, expected.normal_text)
+        self.assertEqual(
+            [(tc["name"], json.loads(tc["parameters"])) for tc in tool_calls],
+            [(c.name, json.loads(c.parameters)) for c in expected.calls],
+        )
+
     def test_streaming_long_argument_is_not_rescanned(self):
         from unittest.mock import patch
 
@@ -4312,6 +4385,23 @@ class TestLing3Detector(unittest.TestCase):
                 self.assertEqual(len(tool_calls), 1)
                 self.assertEqual(tool_calls[0]["name"], "get_weather")
                 self.assertEqual(tool_calls[0]["parameters"], expected)
+
+    def test_streaming_text_before_tool_call_in_same_chunk(self):
+        normal_text = ""
+        calls = []
+        for chunk in [
+            "Checking.<tool_call>get_weather\n",
+            "<arg_key>city</arg_key><arg_value>Beijing</arg_value>",
+            "</tool_call>",
+        ]:
+            result = self.detector.parse_streaming_increment(chunk, self.tools)
+            normal_text += result.normal_text
+            calls.extend(result.calls)
+        self.assertEqual(normal_text, "Checking.")
+        self.assertEqual(calls[0].name, "get_weather")
+        self.assertEqual(
+            json.loads("".join(c.parameters for c in calls)), {"city": "Beijing"}
+        )
 
 
 class TestJsonArrayParser(unittest.TestCase):
