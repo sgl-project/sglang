@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from sglang.srt.arg_groups import cp_tp_group_sharing_hook
 from sglang.srt.arg_groups.cp_tp_group_sharing_hook import resolve_cp_tp_group_sharing
+from sglang.srt.environ import envs
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -106,6 +107,63 @@ class TestQwenExpCpTpGroupSharing(CustomTestCase):
         )
         with self.assertRaisesRegex(ValueError, "pp-size > 1"):
             _resolve(_args(cp_strategy="zigzag", pp_size=2), model)
+
+
+class TestQwenInterleaveCpTpGroupSharing(CustomTestCase):
+    def _resolve(self, **kwargs):
+        config = dict(
+            tp_size=4,
+            attn_cp_size=4,
+            ep_size=4,
+            moe_a2a_backend="megamoe",
+            disaggregation_mode="prefill",
+            disaggregation_transfer_backend="mooncake",
+        )
+        return _resolve(_args(**(config | kwargs)), _QWEN_EXP)
+
+    def test_pd_prefill_mooncake_direct(self):
+        with envs.SGLANG_DISAGG_STAGING_BUFFER.override(False):
+            declare = self._resolve()
+        self.assertTrue(declare.call_args.kwargs["enable_cp_tp_group_sharing"])
+
+    def test_pd_prefill_rejects_staging(self):
+        with (
+            envs.SGLANG_DISAGG_STAGING_BUFFER.override(True),
+            self.assertRaisesRegex(ValueError, "SGLANG_DISAGG_STAGING_BUFFER"),
+        ):
+            self._resolve()
+
+    def test_pd_prefill_rejects_other_transfer_backends(self):
+        with self.assertRaisesRegex(ValueError, "disaggregation-transfer-backend"):
+            self._resolve(disaggregation_transfer_backend="nixl")
+
+    def test_rejects_decode_node(self):
+        with self.assertRaisesRegex(ValueError, "disaggregation-mode decode"):
+            self._resolve(disaggregation_mode="decode")
+
+    def test_integrated_prefill(self):
+        declare = self._resolve(disaggregation_mode="null")
+        self.assertTrue(declare.call_args.kwargs["enable_cp_tp_group_sharing"])
+
+    def test_interleave_moe_rejects_waterfill(self):
+        with self.assertRaisesRegex(ValueError, "--enable-waterfill"):
+            self._resolve(enable_waterfill=True)
+
+    def test_interleave_requires_megamoe(self):
+        with self.assertRaisesRegex(ValueError, "--cp-strategy zigzag"):
+            self._resolve(moe_a2a_backend="deepep")
+
+    def test_megamoe_requires_interleave(self):
+        with self.assertRaisesRegex(ValueError, "--moe-a2a-backend"):
+            self._resolve(cp_strategy="zigzag", ep_size=1)
+
+    def test_interleave_moe_rejects_pipeline_parallelism(self):
+        with self.assertRaisesRegex(ValueError, "pp-size > 1"):
+            self._resolve(pp_size=2)
+
+    def test_interleave_moe_rejects_native_mtp(self):
+        with self.assertRaisesRegex(ValueError, "--speculative-algorithm"):
+            self._resolve(speculative_algorithm="NEXTN")
 
 
 if __name__ == "__main__":

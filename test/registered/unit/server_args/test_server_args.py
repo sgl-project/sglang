@@ -743,6 +743,51 @@ class TestPrepareServerArgs(CustomTestCase):
             ):
                 validate_mega_moe_token_budget(args, "Qwen3MoeForCausalLM")
 
+    def test_qwen4_interleave_megamoe_validates_padded_rows(self):
+        from sglang.srt.arg_groups import mega_moe_hook as hook
+        from sglang.srt.environ import envs
+
+        cfg = SimpleNamespace(
+            moe_a2a_backend="megamoe",
+            encoder_only=False,
+            model_path="dummy",
+            quantization="fp8",
+            disaggregation_mode="prefill",
+            pp_size=1,
+            enable_dynamic_chunking=False,
+            enable_prefill_cp=True,
+            attn_cp_size=4,
+            cp_strategy="interleave",
+        )
+        model = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["Qwen4ExpForConditionalGeneration"]
+            ),
+            hf_quant_config={},
+        )
+        for chunk_size, cap, required in (
+            (65536, 16384, 16384),
+            (65536, 8192, 16384),
+            (65537, 16384, 16388),
+            (65537, 16388, 16388),
+            (3, 4, 4),
+        ):
+            cfg.chunked_prefill_size = chunk_size
+            with (
+                self.subTest(chunk_size=chunk_size, cap=cap),
+                patch.object(hook, "resolving_view", return_value=cfg),
+                patch.object(hook, "model_config_of", return_value=model),
+                override_platform(is_hip=False),
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(cap),
+            ):
+                if cap < required:
+                    with self.assertRaisesRegex(
+                        ValueError, f"required_per_rank={required}"
+                    ):
+                        hook.validate_mega_moe_token_budget_for_model(None)
+                else:
+                    hook.validate_mega_moe_token_budget_for_model(None)
+
     def test_minimax_megamoe_eager_and_prefill_graph_capacity(self):
         from sglang.srt.arg_groups import mega_moe_hook as hook
         from sglang.srt.environ import envs
