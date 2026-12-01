@@ -8,6 +8,8 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
+import numpy as np
+
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
@@ -70,6 +72,9 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 # The decode manager's control endpoint in TestAllocationIntegration.
 DECODE = ("decode", 2)
+# Decode's complete transfer info for room 1, as the prefill bootstrap thread
+# receives it (no destination indices: nothing here runs the transfer worker).
+TRANSFER_INFO = [b"1", b"decode", b"2", b"decode:5", b"", b"", b"", b"1"]
 
 
 class _ChunkedSlot(SimpleNamespace):
@@ -381,6 +386,7 @@ class TestAllocationIntegration(CustomTestCase):
         self.addCleanup(override.restore)
         req = FakeReq(
             rid="retry",
+            last_kv_chunk_armed=False,
             cache_request_handle=CacheRequestHandle(rid="retry", attempt_id=0),
             prefill_attempt_count=1,
             output_ids=[42],
@@ -460,6 +466,7 @@ class TestAllocationIntegration(CustomTestCase):
         class _Req:
             owner_list = None
             release_mm_inputs_on_abort = Req.release_mm_inputs_on_abort
+            last_kv_chunk_armed = False
 
         req = _Req()
         req.rid = "retry-mm"
@@ -594,6 +601,7 @@ class TestAllocationIntegration(CustomTestCase):
             rid="parked",
             disagg_kv_sender=sender,
             pending_bootstrap=True,
+            last_kv_chunk_armed=False,
             prefill_attempt_count=1,
             skip_radix_cache_insert=False,
         )
@@ -616,6 +624,176 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
         scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
         self.assertFalse(req.pending_bootstrap)
+
+    def receive_on_bootstrap_thread(self, mgr, msg):
+        """Run ``mgr``'s bootstrap thread over one message, then stop it."""
+
+        def recv_multipart():
+            mgr._stopped = True
+            return msg
+
+        mgr.server_socket = SimpleNamespace(recv_multipart=recv_multipart)
+        mgr._stopped = False
+        mgr._worker_threads = []
+        mgr.is_mla_backend = False
+        mgr.start_prefill_thread()
+        mgr._worker_threads[0].join(5)
+        self.assertFalse(mgr._worker_threads[0].is_alive())
+
+    def transfer_queue_puts(self, mgr):
+        """Each chunk queued for ``mgr``'s transfer worker, with its thread."""
+        puts = []
+        mgr.disaggregation_mode = DisaggregationMode.PREFILL
+        mgr.enable_all_cp_ranks_for_transfer = False
+        mgr.transfer_queues = [
+            SimpleNamespace(
+                put=lambda chunk: puts.append((chunk, threading.current_thread()))
+            )
+        ]
+        return puts
+
+    def armed_scheduler(self, sender):
+        """A parked request and the scheduler that arms its last chunk."""
+        req = FakeReq(
+            rid="parked",
+            disagg_kv_sender=sender,
+            pending_bootstrap=True,
+            last_kv_chunk_armed=False,
+            return_routed_experts=False,
+            finished_reason=None,
+            bootstrap_host=FAKE_BOOTSTRAP_HOST,
+            finish_outside_step=Mock(),
+            return_logprob=False,
+            origin_input_ids=[1, 2],
+            metadata_buffer_index=0,
+            time_stats=Mock(),
+        )
+        scheduler = self.inflight_scheduler([req])
+        bootstrap_queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
+        bootstrap_queue.scheduler = SimpleNamespace(
+            token_to_kv_pool_allocator=SimpleNamespace(page_size=1)
+        )
+        scheduler.disagg_prefill_bootstrap_queue = bootstrap_queue
+        scheduler.send_kv_chunk = Mock(
+            side_effect=lambda r, last_chunk: r.disagg_kv_sender.send(
+                np.arange(len(r.origin_input_ids), dtype=np.int32)
+            )
+        )
+        return scheduler, req
+
+    def test_armed_last_chunk_starts_on_the_bootstrap_thread(self):
+        sender, receiver = self.sender(), self.receiver()
+        self.flush()
+        puts = self.transfer_queue_puts(self.prefill)
+        scheduler, req = self.armed_scheduler(sender)
+        scheduler.arm_last_kv_chunk(req)
+        sender.mark_prefill_complete()
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+        self.assertEqual(puts, [])
+        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+        self.assertTrue(req.pending_bootstrap)
+
+        self.receive_on_bootstrap_thread(self.prefill, TRANSFER_INFO)
+        [(chunk, thread)] = puts
+        self.assertTrue(chunk.is_last_chunk)
+        self.assertIsNot(thread, threading.current_thread())
+        self.assertEqual(self.prefill.send_counts(1), (1, 0))
+
+        # The step boundary only finishes the bootstrap; it sends nothing.
+        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+        self.assertFalse(req.pending_bootstrap)
+        req.time_stats.set_bootstrap_done_time.assert_called_once_with()
+        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        self.assertEqual(len(puts), 1)
+
+    def test_transfer_info_before_arming_queues_from_the_scheduler(self):
+        sender, receiver = self.sender(), self.receiver()
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+        puts = self.transfer_queue_puts(self.prefill)
+        self.receive_on_bootstrap_thread(self.prefill, TRANSFER_INFO)
+        self.assertEqual(sender.poll(), KVPoll.WaitingForInput)
+
+        scheduler, req = self.armed_scheduler(sender)
+        scheduler.arm_last_kv_chunk(req)
+        [(chunk, thread)] = puts
+        self.assertTrue(chunk.is_last_chunk)
+        self.assertIs(thread, threading.current_thread())
+        self.prefill._queue_held_chunks(1)
+        self.assertEqual(len(puts), 1)
+
+        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+        self.assertFalse(req.pending_bootstrap)
+        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+
+    def armed_after_fire(self):
+        """Arm a parked request, then let decode's transfer info start its
+        chunk on the bootstrap thread."""
+        sender, receiver = self.sender(), self.receiver()
+        self.flush()
+        puts = self.transfer_queue_puts(self.prefill)
+        scheduler, req = self.armed_scheduler(sender)
+        scheduler.arm_last_kv_chunk(req)
+        sender.mark_prefill_complete()
+        self.flush()
+        self.receive_on_bootstrap_thread(self.prefill, TRANSFER_INFO)
+        self.assertEqual(len(puts), 1)
+        return scheduler, req, puts
+
+    def test_armed_request_whose_first_poll_after_the_fire_is_success(self):
+        scheduler, req, puts = self.armed_after_fire()
+        # A fast transfer finished before the next step boundary.
+        self.prefill.update_status(1, KVPoll.Success)
+        scheduler.request_retirer = leaving_retirer()
+        scheduler.req_to_metadata_buffer_idx_allocator = Mock()
+        scheduler._release_mm_inputs = Mock()
+        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [req])
+        self.assertFalse(req.pending_bootstrap)
+        scheduler.request_retirer.release.assert_called_once()
+        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        self.assertEqual(len(puts), 1)
+
+    def test_armed_request_whose_first_poll_after_the_fire_is_transferring(self):
+        scheduler, req, puts = self.armed_after_fire()
+        self.prefill.update_status(1, KVPoll.Transferring)
+        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+        self.assertFalse(req.pending_bootstrap)
+        self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
+        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        self.assertEqual(len(puts), 1)
+
+    def fail_after_arming(self, fail, deliver_info=True):
+        """Arm, fail the room with ``fail(sender)``, then deliver decode's
+        transfer info: the armed chunk never reaches the transfer worker."""
+        sender, receiver = self.sender(), self.receiver()
+        self.flush()
+        puts = self.transfer_queue_puts(self.prefill)
+        scheduler, req = self.armed_scheduler(sender)
+        scheduler.arm_last_kv_chunk(req)
+        sender.mark_prefill_complete()
+        fail(sender)
+        self.flush()
+        if deliver_info:
+            self.receive_on_bootstrap_thread(self.prefill, TRANSFER_INFO)
+        else:
+            self.assertEqual(list(self.prefill._held_chunks), [1])
+        self.assertEqual(puts, [])
+        self.assertEqual(sender.poll(), KVPoll.Failed)
+        sender.clear()
+        self.assertEqual(self.prefill._held_chunks, {})
+
+    def test_abort_after_arming_never_starts_the_chunk(self):
+        self.fail_after_arming(lambda sender: sender.abort())
+
+    def time_out(self, sender):
+        # The transfer poll's timeout marks the room without retiring sends.
+        self.prefill.record_failure(1, "timed out")
+        self.prefill.update_status(1, KVPoll.Failed)
+
+    def test_failure_before_transfer_info_drops_the_held_chunk(self):
+        self.fail_after_arming(self.time_out, deliver_info=False)
 
     def test_parked_prefill_reclaims_only_one_slot(self):
         reqs = [Req(str(i), "", [1], SamplingParams()) for i in range(2)]

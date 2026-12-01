@@ -38,6 +38,7 @@ class _Req(FakeReq):
         )
         self.metadata_buffer_index = 7 if allocated else -1
         self.pending_bootstrap = allocated
+        self.last_kv_chunk_armed = False
         self.disagg_kv_sender = Mock()
         self.to_finish = FINISH_ABORT() if allocated else None
         self.finished_reason = None if allocated else FINISH_ABORT()
@@ -79,6 +80,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.request_retirer = release_only_retirer(self.tree_cache)
         self.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
         self.send_kv_chunk = Mock()
+        self.disagg_prefill_bootstrap_queue = Mock()
         self.output_streamer = Mock()
         self.metrics_reporter = SimpleNamespace(report_prefill_stats=Mock())
         self.maybe_send_health_check_signal = Mock()
@@ -225,7 +227,33 @@ class TestPrefillCompleteResult(CustomTestCase):
         scheduler.process_batch_result_disagg_prefill(batch, result)
         self.assertEqual(observed, [([11], [1.0, 2.0], [5, 6], True)])
         self.assertTrue(req.pending_bootstrap)
-        scheduler.send_kv_chunk.assert_not_called()
+
+    def parked_result(self):
+        """Process a parked request's last result; return the scheduler, the
+        request, and how many sends had started when decode was told."""
+        scheduler = _Scheduler()
+        req = _Req()
+        req.to_finish = None
+        req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
+        sends_when_ready = []
+        req.disagg_kv_sender.mark_prefill_complete.side_effect = lambda: (
+            sends_when_ready.append(scheduler.send_kv_chunk.call_count)
+        )
+        move([req], scheduler.prefill_launched_reqs)
+        with patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"):
+            scheduler.process_batch_result_disagg_prefill(_batch(req), _result())
+        return scheduler, req, sends_when_ready
+
+    def test_parked_result_arms_its_last_chunk_before_decode_is_told(self):
+        scheduler, req, sends_when_ready = self.parked_result()
+        self.assertEqual(sends_when_ready, [1])
+        scheduler.disagg_prefill_bootstrap_queue.init_sender.assert_called_once_with(
+            req, decode_prefix_len=0
+        )
+        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        self.assertTrue(req.last_kv_chunk_armed)
+        # Decode has not answered: the transfer poll finishes the bootstrap.
+        self.assertTrue(req.pending_bootstrap)
 
     @patch(
         "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",
