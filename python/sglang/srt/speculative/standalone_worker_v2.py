@@ -66,8 +66,7 @@ class StandaloneDraftWorker(EagleDraftWorker):
 
         # Load draft model weights only. The standalone draft is a real model,
         # so its MoE layers are built under the draft's construction-time
-        # settings (the scope does not swap runner_backend — the draft's
-        # forwards run outside that context).
+        # settings; the scope does not swap runner_backend.
         with (
             draft_tp_context(self.parallel_layout),
             draft_pp_context(),
