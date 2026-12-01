@@ -2769,6 +2769,7 @@ exit 1
             "image_tag",
             "image_digest",
             "skip_wheel_build",
+            "hardware_filter",
         ):
             self.assertIn(key, dispatch_inputs)
             default = str(dispatch_inputs[key].get("default", ""))
@@ -2782,6 +2783,7 @@ exit 1
             "image_tag",
             "image_digest",
             "skip_wheel_build",
+            "hardware_filter",
         ):
             self.assertIn(key, call_inputs)
             default = str(call_inputs[key].get("default", ""))
@@ -2794,6 +2796,7 @@ exit 1
         )
         call_secrets = workflow["on"]["workflow_call"]["secrets"]
         recipe_env = workflow["jobs"]["recipe-sanity"]["env"]
+        recipe_810e_env = workflow["jobs"]["recipe-sanity-810e"]["env"]
         pr_workflow = yaml.load(
             (REPO_ROOT / ".github/workflows/pr-test-ppu.yml").read_text(
                 encoding="utf-8"
@@ -2807,6 +2810,7 @@ exit 1
             )
             expected_expr = f"${{{{ secrets.{secret_key} }}}}"
             self.assertEqual(recipe_env[secret_key], expected_expr)
+            self.assertEqual(recipe_810e_env[secret_key], expected_expr)
             self.assertEqual(pr_fast_secrets[secret_key], expected_expr)
 
     def test_nightly_model_sanity_throttles_concurrency(self):
@@ -2822,6 +2826,18 @@ exit 1
         self.assertEqual(
             strategy["max-parallel"],
             "${{ inputs.tier == 'fast_sanity' && 32 || 4 }}",
+        )
+        strategy_810e = workflow["jobs"]["recipe-sanity-810e"]["strategy"]
+        self.assertEqual(
+            strategy_810e["max-parallel"],
+            "${{ inputs.tier == 'fast_sanity' && 32 || 2 }}",
+        )
+        conc_group = workflow["concurrency"]["group"]
+        self.assertIn("sglang-ppu-nightly-m890", conc_group)
+        self.assertIn("sglang-ppu-nightly-810e", conc_group)
+        self.assertIn("sglang-ppu-nightly-invalid-", conc_group)
+        self.assertNotIn(
+            "recipe-sanity-810e", workflow["jobs"]["recipe-sanity-multinode"]["needs"]
         )
 
     def test_ppu_workflows_declare_minimal_secrets_and_fork_checkout_policy(self):
@@ -2844,7 +2860,7 @@ exit 1
             self.assertEqual(str(cfg.get("required", "")).lower(), "false", key)
             self.assertFalse(key.startswith("PPU_CI_NOTIFY_"))
 
-        expected_counts = {"pr-test-ppu.yml": 3, "nightly-test-ppu.yml": 4}
+        expected_counts = {"pr-test-ppu.yml": 3, "nightly-test-ppu.yml": 5}
         for filename, expected_candidate_count in expected_counts.items():
             wf = yaml.load(
                 (REPO_ROOT / ".github/workflows" / filename).read_text(
@@ -8037,15 +8053,24 @@ class MultiNodeRecipeTest(unittest.TestCase):
         self.assertEqual(gate_multi["uses"], "./.github/workflows/ppu-approval.yml")
         self.assertEqual(gate_multi["with"]["label"], "run-ci-ppu-multinode")
         single = workflow["jobs"]["recipe-sanity"]
+        single_810e = workflow["jobs"]["recipe-sanity-810e"]
         self.assertEqual(single["env"]["RECIPE_NNODES"], "1")
         self.assertEqual(single["env"]["PPU_CI_ALLOW_MULTINODE_HOST_ACCESS"], "false")
+        self.assertEqual(single_810e["env"]["RECIPE_NNODES"], "1")
+        self.assertEqual(
+            single_810e["env"]["PPU_CI_ALLOW_MULTINODE_HOST_ACCESS"], "false"
+        )
         plan_job = workflow["jobs"]["plan"]
         self.assertIn("pr-gate-multinode", plan_job["needs"])
         plan_run = next(s["run"] for s in plan_job["steps"] if s.get("id") == "plan")
         self.assertNotIn("--topology", plan_run)
         self.assertIn("run-ci-ppu-multinode", plan_run)
         self.assertIn("prior_single_run", plan_run)
-        for job_obj in (single, workflow["jobs"]["recipe-sanity-multinode"]):
+        for job_obj in (
+            single,
+            single_810e,
+            workflow["jobs"]["recipe-sanity-multinode"],
+        ):
             trusted_checkout = next(
                 s
                 for s in job_obj["steps"]
@@ -9464,13 +9489,13 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 )
                 return [
                     len(json.loads(parsed[k])["include"])
-                    for k in ("models", "multinode_models")
+                    for k in ("models", "models_810e", "multinode_models")
                 ]
 
-            # 1) Nightly label schedules 20 single-node + 0 multi-node.
+            # 1) Nightly label schedules 12 M890P + 8 OAM-810E single-node + 0 multi-node.
             runs_json.write_text('{"workflow_runs":[]}\n', encoding="utf-8")
             jobs_json.write_text('{"jobs":[]}\n', encoding="utf-8")
-            self.assertEqual(run_plan("run-ci-ppu-nightly", False), [20, 0])
+            self.assertEqual(run_plan("run-ci-ppu-nightly", False), [12, 8, 0])
 
             # 2) Prior non-cancelled run whose single-node jobs were skipped must NOT suppress single-node.
             runs_json.write_text(
@@ -9487,9 +9512,9 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [20, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 8, 1])
 
-            # 3) Prior run with active/completed single-node jobs suppresses duplicate 11 single-node jobs.
+            # 3) Prior run with active/completed single-node jobs suppresses duplicate single-node jobs.
             jobs_json.write_text(
                 json.dumps(
                     {
@@ -9504,10 +9529,10 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 1])
 
             # 4) Overlapping earlier in-progress run (id 100 < 123) that passed pr-gate or plan
-            #    before named single-node matrix jobs materialize also suppresses duplicate 11 jobs.
+            #    before named single-node matrix jobs materialize also suppresses duplicate single-node jobs.
             runs_json.write_text(
                 json.dumps(
                     {
@@ -9540,7 +9565,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 jobs_json.write_text(
                     json.dumps({"jobs": inflight_jobs}), encoding="utf-8"
                 )
-                self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 1])
+                self.assertEqual(run_plan("run-ci-ppu-multinode", True), [0, 0, 1])
 
             # 5) Prior run that only has gang job (no single-node ownership) must NOT suppress single-node.
             jobs_json.write_text(
@@ -9557,7 +9582,7 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [20, 1])
+            self.assertEqual(run_plan("run-ci-ppu-multinode", True), [12, 8, 1])
 
     def test_recent_failures_ignores_passing_image_resolution_archive_and_catches_real_failures(
         self,
@@ -10003,6 +10028,333 @@ class MultiNodeRecipeTest(unittest.TestCase):
             "    printf '%s\\n' multinode_network > \"$PPU_CI_ARTIFACT_DIR/worker-phase.txt\"",
             pod_text,
         )
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is required")
+    def test_hardware_filter_selector_plan_and_finish_isolation(self):
+        import yaml
+
+        # 1) recipe_select CLI --hardware positive & negative contracts
+        def run_select(*extra_args: str) -> dict:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(REPO_ROOT / "scripts/ci/ppu/recipe_select.py"),
+                    *extra_args,
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            return json.loads(proc.stdout)
+
+        all_items = run_select("model_sanity")["include"]
+        m890_items = run_select("model_sanity", "--hardware", "zhenwu_m890")["include"]
+        e810_items = run_select("model_sanity", "--hardware", "zhenwu_810e")["include"]
+        self.assertEqual(
+            run_select("model_sanity", "--hardware", "all")["include"], all_items
+        )
+        self.assertTrue(m890_items)
+        self.assertTrue(e810_items)
+        self.assertTrue(all(item.get("board") != "OAM-810E" for item in m890_items))
+        self.assertTrue(all(item.get("board") == "OAM-810E" for item in e810_items))
+        self.assertIn("qwen3.8-2.4t-mxfp4", [item["model"] for item in m890_items])
+        self.assertEqual(len(m890_items) + len(e810_items), len(all_items))
+        self.assertEqual(
+            run_select(
+                "model_sanity",
+                "--model-filter",
+                "qwen3.8-2.4t-mxfp4",
+                "--hardware",
+                "zhenwu_m890",
+            )["include"],
+            [{"model": "qwen3.8-2.4t-mxfp4", "ppu_count": 8, "nnodes": 2}],
+        )
+        with self.assertRaisesRegex(ValueError, "unsupported hardware filter"):
+            select("model_sanity", "", hardware="invalid")
+        with self.assertRaisesRegex(ValueError, "targets hardware 'zhenwu_m890'"):
+            select("model_sanity", "qwen3.8-2.4t-mxfp4", hardware="zhenwu_810e")
+
+        # 2) Workflow plan step: invalid hardware_filter fails closed, valid filters split matrices,
+        #    and blank hardware_filter omits --hardware for un-rebased PR compatibility.
+        wf = yaml.load(
+            (REPO_ROOT / ".github/workflows/nightly-test-ppu.yml").read_text(
+                encoding="utf-8"
+            ),
+            Loader=yaml.BaseLoader,
+        )
+        plan_step = next(
+            s["run"] for s in wf["jobs"]["plan"]["steps"] if s.get("id") == "plan"
+        )
+        finish_step = next(
+            s["run"]
+            for s in wf["jobs"]["recipe-sanity-finish"]["steps"]
+            if s.get("id") == "summary"
+        )
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
+        ).strip()
+
+        def exec_plan(
+            hw_filter: str,
+            *,
+            event_name: str = "workflow_dispatch",
+            tier: str = "model_sanity",
+            model_filter: str = "",
+            pr_head: str = "",
+            wheel_id: str = "",
+            workflow_ref: str = "t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@refs/heads/test",
+        ) -> tuple[subprocess.CompletedProcess, dict]:
+            with tempfile.TemporaryDirectory() as raw_root:
+                out = Path(raw_root) / "out"
+                out.write_text("", encoding="utf-8")
+                env = {
+                    **os.environ,
+                    "PATH": os.pathsep.join(
+                        (str(Path(sys.executable).parent), os.environ["PATH"])
+                    ),
+                    "TIER": tier,
+                    "INPUT_REF": "",
+                    "INPUT_TARGET_REF": "",
+                    "MODEL_FILTER": model_filter,
+                    "HARDWARE_FILTER": hw_filter,
+                    "IMAGE_TAG": "v1.0.0-test",
+                    "IMAGE_DIGEST": "",
+                    "APPROVED_SHA": sha,
+                    "PR_HEAD": pr_head,
+                    "PR_NUMBER": "",
+                    "EVENT_NAME": event_name,
+                    "WORKFLOW_REF": workflow_ref,
+                    "EVENT_ACTION": "",
+                    "TRIGGER_LABEL": "",
+                    "MULTINODE_APPROVED": "true",
+                    "MULTINODE_APPROVED_SHA": sha,
+                    "SKIP_BUILD": "true",
+                    "WHEEL_RUN": "",
+                    "WHEEL_ID": wheel_id,
+                    "GITHUB_RUN_ID": "123",
+                    "GITHUB_SHA": sha,
+                    "GITHUB_REPOSITORY": "t-head/sglang-for-sail",
+                    "GITHUB_OUTPUT": str(out),
+                }
+                proc = subprocess.run(
+                    ["bash", "-c", plan_step],
+                    cwd=REPO_ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                parsed = (
+                    dict(line.split("=", 1) for line in out.read_text().splitlines())
+                    if out.read_text().strip()
+                    else {}
+                )
+                return proc, parsed
+
+        bad_proc, _ = exec_plan("810e")
+        self.assertNotEqual(bad_proc.returncode, 0)
+        self.assertIn("require hardware_filter", bad_proc.stderr)
+
+        # Nightly dispatches reject "all" and invalid pools; blank defaults to zhenwu_m890.
+        nightly_refs = (
+            "t-head/sglang-for-sail/.github/workflows/nightly-test-ppu.yml@refs/heads/test",
+            "t-head/sglang-for-sail/.github/workflows/nightly-dispatch-ppu.yml@refs/heads/sail_ci_cd",
+        )
+        for bad_hw in ("all", "810e"):
+            for ev in ("workflow_dispatch", "schedule"):
+                for mf in ("", " , ", "deepseek-v4-flash-810e-w8a8"):
+                    for wref in nightly_refs:
+                        with self.subTest(bad_hw=bad_hw, ev=ev, mf=mf, wref=wref):
+                            bad_nightly, _ = exec_plan(
+                                bad_hw,
+                                event_name=ev,
+                                model_filter=mf,
+                                workflow_ref=wref,
+                            )
+                            self.assertNotEqual(bad_nightly.returncode, 0)
+                            self.assertIn("require hardware_filter", bad_nightly.stderr)
+
+        e810_proc, e810_out = exec_plan("zhenwu_810e")
+        self.assertEqual(e810_proc.returncode, 0, e810_proc.stdout + e810_proc.stderr)
+        self.assertEqual(e810_out["hardware"], "zhenwu_810e")
+        self.assertEqual(e810_out["has_single_node"], "false")
+        self.assertEqual(e810_out["has_810e"], "true")
+        self.assertEqual(e810_out["has_multi_node"], "false")
+        self.assertEqual(json.loads(e810_out["models"])["include"], [])
+        self.assertEqual(
+            json.loads(e810_out["models_810e"])["include"],
+            json.loads(e810_out["all_models"])["include"],
+        )
+
+        m890_proc, m890_out = exec_plan("zhenwu_m890")
+        self.assertEqual(m890_proc.returncode, 0, m890_proc.stdout + m890_proc.stderr)
+        self.assertEqual(m890_out["hardware"], "zhenwu_m890")
+        self.assertEqual(m890_out["has_single_node"], "true")
+        self.assertEqual(m890_out["has_810e"], "false")
+        self.assertEqual(m890_out["has_multi_node"], "true")
+        self.assertEqual(json.loads(m890_out["models_810e"])["include"], [])
+
+        # Blank hardware_filter on Nightly defaults to zhenwu_m890 (matches concurrency group)
+        # and rejects an 810E-only model_filter rather than crossing pools.
+        for ev in ("workflow_dispatch", "schedule"):
+            for wref in nightly_refs:
+                with self.subTest(ev=ev, wref=wref):
+                    blank_proc, blank_out = exec_plan(
+                        "", event_name=ev, workflow_ref=wref
+                    )
+                    self.assertEqual(
+                        blank_proc.returncode,
+                        0,
+                        blank_proc.stdout + blank_proc.stderr,
+                    )
+                    self.assertEqual(blank_out["hardware"], "zhenwu_m890")
+                    self.assertEqual(blank_out["has_810e"], "false")
+                    self.assertEqual(blank_out["all_models"], m890_out["all_models"])
+        cross_pool_proc, _ = exec_plan(
+            "",
+            event_name="workflow_dispatch",
+            model_filter="deepseek-v4-flash-810e-w8a8",
+        )
+        self.assertNotEqual(cross_pool_proc.returncode, 0)
+
+        # pr-test-ppu.yml workflow_dispatch and PR runs (with numeric wheel_id) keep both pools.
+        pr_disp_proc, pr_disp_out = exec_plan(
+            "",
+            event_name="workflow_dispatch",
+            workflow_ref="t-head/sglang-for-sail/.github/workflows/pr-test-ppu.yml@refs/heads/test",
+        )
+        self.assertEqual(
+            pr_disp_proc.returncode, 0, pr_disp_proc.stdout + pr_disp_proc.stderr
+        )
+        self.assertEqual(pr_disp_out["hardware"], "")
+        self.assertEqual(pr_disp_out["has_single_node"], "true")
+        self.assertEqual(pr_disp_out["has_810e"], "true")
+
+        pr_proc, pr_out = exec_plan(
+            "", event_name="pull_request_target", pr_head=sha, wheel_id="111"
+        )
+        self.assertEqual(pr_proc.returncode, 0, pr_proc.stdout + pr_proc.stderr)
+        self.assertEqual(pr_out["artifact"], "111")
+        self.assertEqual(pr_out["skip_wheel_install"], "false")
+        self.assertEqual(pr_out["hardware"], "")
+        self.assertEqual(pr_out["has_single_node"], "true")
+        self.assertEqual(pr_out["has_810e"], "true")
+        self.assertEqual(pr_out["has_multi_node"], "true")
+        m890_models = {
+            m["model"] for m in json.loads(m890_out["all_models"])["include"]
+        }
+        e810_models = {
+            m["model"] for m in json.loads(e810_out["all_models"])["include"]
+        }
+        self.assertTrue(m890_models)
+        self.assertTrue(e810_models)
+        self.assertTrue(m890_models.isdisjoint(e810_models))
+
+        # Legacy un-rebased PR compat: blank hardware_filter must NOT pass --hardware.
+        with tempfile.TemporaryDirectory() as raw_root:
+            ws = Path(raw_root) / "ws"
+            (ws / "scripts/ci/ppu").mkdir(parents=True)
+            (ws / "scripts/ci/ppu/recipe_image.py").write_text(
+                (REPO_ROOT / "scripts/ci/ppu/recipe_image.py").read_text(
+                    encoding="utf-8"
+                ),
+                encoding="utf-8",
+            )
+            (ws / "scripts/ci/ppu/recipe_select.py").write_text(
+                "import sys\n"
+                "assert '--hardware' not in sys.argv, f'unexpected --hardware: {sys.argv}'\n"
+                'print(\'{"include":[{"model":"glm-5.3","ppu_count":8}]}\')\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "ci@example.com"], cwd=ws, check=True
+            )
+            subprocess.run(["git", "config", "user.name", "CI"], cwd=ws, check=True)
+            subprocess.run(["git", "add", "."], cwd=ws, check=True)
+            subprocess.run(
+                ["git", "commit", "--no-gpg-sign", "-q", "-m", "stub"],
+                cwd=ws,
+                check=True,
+            )
+            stub_sha = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=ws, text=True
+            ).strip()
+            out = Path(raw_root) / "out"
+            out.write_text("", encoding="utf-8")
+            proc = subprocess.run(
+                ["bash", "-c", plan_step],
+                cwd=ws,
+                env={
+                    **os.environ,
+                    "PATH": os.pathsep.join(
+                        (str(Path(sys.executable).parent), os.environ["PATH"])
+                    ),
+                    "TIER": "fast_sanity",
+                    "INPUT_REF": "",
+                    "INPUT_TARGET_REF": "",
+                    "MODEL_FILTER": "",
+                    "HARDWARE_FILTER": "",
+                    "IMAGE_TAG": "",
+                    "IMAGE_DIGEST": "",
+                    "APPROVED_SHA": stub_sha,
+                    "PR_HEAD": "",
+                    "PR_NUMBER": "",
+                    "EVENT_NAME": "workflow_dispatch",
+                    "EVENT_ACTION": "",
+                    "TRIGGER_LABEL": "",
+                    "MULTINODE_APPROVED": "false",
+                    "MULTINODE_APPROVED_SHA": "",
+                    "SKIP_BUILD": "true",
+                    "WHEEL_RUN": "",
+                    "WHEEL_ID": "111",
+                    "GITHUB_RUN_ID": "123",
+                    "GITHUB_SHA": stub_sha,
+                    "GITHUB_REPOSITORY": "t-head/sglang-for-sail",
+                    "GITHUB_OUTPUT": str(out),
+                },
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        # 3) recipe-sanity-finish truth table across M890P, 810E, and multi-node lanes
+        for s_res, e_res, m_res, h_s, h_e, h_m, exp in (
+            ("success", "skipped", "skipped", "true", "false", "false", "success"),
+            ("skipped", "success", "skipped", "false", "true", "false", "success"),
+            ("success", "success", "success", "true", "true", "true", "success"),
+            ("success", "failure", "skipped", "true", "true", "false", "failure"),
+            ("success", "cancelled", "skipped", "true", "true", "false", "cancelled"),
+            ("skipped", "skipped", "skipped", "false", "false", "false", "failure"),
+        ):
+            with (
+                self.subTest(s=s_res, e=e_res, m=m_res),
+                tempfile.TemporaryDirectory() as raw_root,
+            ):
+                out = Path(raw_root) / "out"
+                out.write_text("", encoding="utf-8")
+                proc = subprocess.run(
+                    ["bash", "-c", finish_step],
+                    env={
+                        **os.environ,
+                        "SINGLE_RESULT": s_res,
+                        "E810_RESULT": e_res,
+                        "MULTI_RESULT": m_res,
+                        "HAS_SINGLE": h_s,
+                        "HAS_810E": h_e,
+                        "HAS_MULTI": h_m,
+                        "GITHUB_OUTPUT": str(out),
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(proc.returncode, 0 if exp == "success" else 1)
+                self.assertIn(f"result={exp}", out.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

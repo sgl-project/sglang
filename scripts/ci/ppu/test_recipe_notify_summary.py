@@ -1061,6 +1061,47 @@ class SGLangNotificationTest(unittest.TestCase):
                 self.assertEqual(result["job_id"], 789)
                 self.assertEqual(result["job_elapsed_s"], 7200)
 
+    def test_hardware_label_renders_in_title_and_is_wired_in_workflow(self):
+        workflow_path = (
+            Path(__file__).resolve().parents[3]
+            / ".github/workflows/nightly-test-ppu.yml"
+        )
+        workflow_doc = yaml.safe_load(workflow_path.read_text())
+        send = next(
+            step
+            for step in workflow_doc["jobs"]["notify-summary"]["steps"]
+            if step.get("name") == "Send one Markdown notification"
+        )
+        self.assertEqual(
+            "${{ needs.plan.outputs.hardware || inputs.hardware_filter || 'zhenwu_m890' }}",
+            send["env"]["NOTIFY_HARDWARE"],
+        )
+        report = {"results": [{"model": "atlas", "status": "pass"}]}
+        for hw, expected_label in (
+            ("zhenwu_m890", "[sglang | v1.0.0 | M890P] PPU Nightly 晨报"),
+            ("zhenwu_810e", "[sglang | v1.0.0 | 810E] PPU Nightly 晨报"),
+            ("all", "[sglang | v1.0.0] PPU Nightly 晨报"),
+            ("", "[sglang | v1.0.0] PPU Nightly 晨报"),
+            ("unknown-hw", "[sglang | v1.0.0] PPU Nightly 晨报"),
+        ):
+            with (
+                self.subTest(hw=hw),
+                patch.dict(
+                    "os.environ",
+                    {
+                        "GITHUB_REPOSITORY": "t-head/sglang-for-sail",
+                        "GITHUB_RUN_ID": "99",
+                        "NOTIFY_VERSION": "v1.0.0",
+                        "NOTIFY_HARDWARE": hw,
+                    },
+                ),
+            ):
+                payload = notify.make_payload(report, "", "mon")
+                self.assertEqual(expected_label, payload["markdown"]["title"])
+                self.assertTrue(
+                    payload["markdown"]["text"].startswith(f"### {expected_label}\n\n")
+                )
+
     def test_workflow_forwards_targets_json_secret_and_gates_configuration(self):
         workflow_path = (
             Path(__file__).resolve().parents[3]
