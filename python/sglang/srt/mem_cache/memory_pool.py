@@ -63,7 +63,10 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     is_fp8_fnuz,
     saturate_to_fp8_range,
 )
-from sglang.srt.configs.mamba_utils import BaseLinearStateParams
+from sglang.srt.configs.mamba_utils import (
+    BaseLinearStateParams,
+    kda_replayssm_record_dtype,
+)
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
@@ -819,15 +822,19 @@ class MambaPool:
                 num_slots = (
                     spec_state_size + 1 if self.replayssm_request_ring else size + 1
                 )
-                # Decode records and every KDA record follow the SSM dtype
-                # (--mamba-ssm-dtype); the conv state keeps its own dtype. GDN
-                # spec-verify compact d/k records follow the activation dtype.
-                # g stays fp32.
-                ring_dtype = (
-                    conv_dtype
-                    if enable_linear_replayssm_spec and not cache_params.is_kda
-                    else ssm_dtype
-                )
+                # Decode records follow the SSM dtype (--mamba-ssm-dtype); KDA
+                # spec-verify records follow kda_replayssm_record_dtype (the SSM
+                # dtype by default); GDN spec-verify compact d/k records follow
+                # the activation dtype. The conv state keeps its own dtype; g
+                # stays fp32.
+                if not enable_linear_replayssm_spec:
+                    ring_dtype = ssm_dtype
+                elif cache_params.is_kda:
+                    ring_dtype = kda_replayssm_record_dtype(
+                        conv_dtype=conv_dtype, ssm_dtype=ssm_dtype
+                    )
+                else:
+                    ring_dtype = conv_dtype
                 # Fold-every-commit: one verify window, no chunked (d, k)
                 # records. KDA is the exception on both counts: its window
                 # stays L-sized (the fused verify ring-write drops
@@ -888,12 +895,12 @@ class MambaPool:
                             )
                     replayssm_rawv = torch.zeros(
                         size=(num_mamba_layers, num_slots, hv, record_len, v_dim),
-                        dtype=ssm_dtype,
+                        dtype=ring_dtype,
                         device=device,
                     )
                     replayssm_rawk = torch.zeros(
                         size=(num_mamba_layers, num_slots, h_k, record_len, k_dim),
-                        dtype=ssm_dtype,
+                        dtype=ring_dtype,
                         device=device,
                     )
                     replayssm_beta = torch.zeros(

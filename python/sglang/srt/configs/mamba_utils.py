@@ -108,6 +108,16 @@ def mamba2_state_dtype(config=None) -> Mamba2StateDType:
 
 
 @dataclass(kw_only=True, frozen=True)
+def kda_replayssm_record_dtype(
+    *, conv_dtype: torch.dtype, ssm_dtype: torch.dtype
+) -> torch.dtype:
+    """The dtype of KDA's ReplaySSM spec-verify records (raw v/k and the d/k rings): the SSM
+    state dtype, or the conv dtype under SGLANG_OPT_KDA_REPLAYSSM_CONV_DTYPE_RECORDS."""
+    if envs.SGLANG_OPT_KDA_REPLAYSSM_CONV_DTYPE_RECORDS.get():
+        return conv_dtype
+    return ssm_dtype
+
+
 class BaseLinearStateParams(ABC):
     dtype: Mamba2StateDType = field(default_factory=lambda: mamba2_state_dtype(None))
     layers: list[int]
@@ -128,15 +138,17 @@ class BaseLinearStateParams(ABC):
         """ReplaySSM spec-verify scratch bytes across all layers.
 
         GDN keeps compact d/k/g plus low parts for the activation-dtype d/k
-        rings. KDA keeps its raw-input fold window and d/k rings, all in the
-        SSM state dtype (MambaPool), independent of the conv dtype.
+        rings. KDA keeps its raw-input fold window and d/k rings, all in its
+        record dtype (kda_replayssm_record_dtype, as MambaPool allocates them).
         """
         hv, v_dim, k_dim = self.shape.temporal
         h_k = self.shape.num_k_heads_per_tp
         conv_b = self.dtype.conv.itemsize
         fp32_b = 4
         if self.is_kda:
-            ssm_b = self.dtype.temporal.itemsize
+            ssm_b = kda_replayssm_record_dtype(
+                conv_dtype=self.dtype.conv, ssm_dtype=self.dtype.temporal
+            ).itemsize
             per_layer = (
                 hv * record_len * v_dim * ssm_b  # rawv
                 + h_k * record_len * k_dim * ssm_b  # rawk

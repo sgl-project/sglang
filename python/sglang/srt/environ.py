@@ -2080,6 +2080,9 @@ class Envs:
     # ===================================================================
     SGLANG_MAMBA_CONV_DTYPE = EnvStr("bfloat16")
     SGLANG_MAMBA_SSM_DTYPE = EnvStr(None)
+    # KDA ReplaySSM spec-verify records (raw v/k, d/k rings) in the conv dtype instead of
+    # the SSM state dtype; the SSM state keeps --mamba-ssm-dtype.
+    SGLANG_OPT_KDA_REPLAYSSM_CONV_DTYPE_RECORDS = EnvBool(False)
     # Kill-switch for the fused per-slot conv clear/copy kernel (MambaPool);
     # falls back to the per-conv-type Python loop.
     SGLANG_DISABLE_FUSED_MAMBA_SLOT_OPS = EnvBool(False)
