@@ -41,8 +41,9 @@ def _row_stats_kernel(
         mask = offs < end
         x = tl.load(base + offs, mask=mask, other=-float("inf")).to(tl.float32) / temp
         m_new = tl.maximum(m, tl.max(x, axis=0))
-        e = tl.where(mask, tl.exp(x - m_new), 0.0)
-        z = z * tl.exp(m - m_new) + tl.sum(e, axis=0)
+        e = tl.where(mask & (x > -float("inf")), tl.exp(x - m_new), 0.0)
+        scale = tl.where(m > -float("inf"), tl.exp(m - m_new), 0.0)
+        z = z * scale + tl.sum(e, axis=0)
         m = m_new
     tl.store(stats_ptr + (row * SPLITS + s) * 2, m)
     tl.store(stats_ptr + (row * SPLITS + s) * 2 + 1, z)
@@ -55,7 +56,7 @@ def _row_norm(stats_ptr, row, SPLITS: tl.constexpr):
     ms = tl.load(stats_ptr + (row * SPLITS + offs) * 2)
     zs = tl.load(stats_ptr + (row * SPLITS + offs) * 2 + 1)
     M = tl.max(ms, axis=0)
-    Z = tl.sum(zs * tl.exp(ms - M), axis=0)
+    Z = tl.sum(tl.where(ms > -float("inf"), zs * tl.exp(ms - M), 0.0), axis=0)
     return M, Z
 
 
@@ -90,7 +91,7 @@ def _accept_kernel(
             )
             / temp
         )
-        p = tl.exp(x - M) / Z
+        p = tl.where((x > -float("inf")) & (Z > 0.0), tl.exp(x - M) / Z, 0.0)
         q = tl.load(
             draft_ptr + pid * stride_dp_b + cur_row * stride_dp_s + tok * stride_dp_v
         )
@@ -127,7 +128,7 @@ def _residual_vals(
         ).to(tl.float32)
         / temp
     )
-    p = tl.where(mask, tl.exp(x - M) / Z, 0.0)
+    p = tl.where(mask & (x > -float("inf")) & (Z > 0.0), tl.exp(x - M) / Z, 0.0)
     q = tl.load(
         draft_ptr + pid * stride_dp_b + drow * stride_dp_s + offs * stride_dp_v,
         mask=mask & (all_accepted == 0),

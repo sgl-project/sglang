@@ -14,11 +14,21 @@ _BLOCK_SIZE = 8192
 _HISTORY_BLOCK_SIZE = 1024
 _CLEAR_BLOCK_SIZE = 1024
 _MAX_FAST_TOP_K = 8192
+_FULL_SORT_CHUNK_ROWS = 256
 _UINT32_SCALE = tl.constexpr(float(1 << 32))
 
 
 def watermark_selector_num_splits(vocab_size: int) -> int:
     return triton.cdiv(vocab_size, _BLOCK_SIZE)
+
+
+def watermark_full_sort_chunk_rows(draft_token_num: int | None = None) -> int:
+    if draft_token_num is None or draft_token_num <= 1:
+        return _FULL_SORT_CHUNK_ROWS
+    return max(
+        draft_token_num,
+        (_FULL_SORT_CHUNK_ROWS // draft_token_num) * draft_token_num,
+    )
 
 
 def can_use_finite_topk_watermark(max_top_k: int | None, vocab_size: int) -> bool:
@@ -206,10 +216,12 @@ def _select_topk_watermark_token(
         -float("inf"),
     )
     max_score = tl.max(scores, axis=0)
+    has_candidate = max_score != -float("inf")
     token_id = tl.min(tl.where(scores == max_score, token_ids, 0x7FFFFFFF), axis=0).to(
         tl.int32
     )
-    return token_id, below_probability_threshold
+    token_id = tl.where(has_candidate, token_id, 0).to(tl.int32)
+    return token_id, below_probability_threshold & has_candidate
 
 
 @triton.jit
@@ -218,20 +230,22 @@ def _force_selected_token(
     row,
     token_id,
     eligible,
+    logits_row_stride,
     vocab_size: tl.constexpr,
     CLEAR_BLOCK_SIZE: tl.constexpr,
 ):
+    row_base = row * logits_row_stride
     clear_start = 0
     while clear_start < vocab_size:
         offsets = clear_start + tl.arange(0, CLEAR_BLOCK_SIZE)
         tl.store(
-            logits + row * vocab_size + offsets,
+            logits + row_base + offsets,
             -float("inf"),
             mask=eligible & (offsets < vocab_size),
         )
         clear_start += CLEAR_BLOCK_SIZE
     tl.debug_barrier()
-    tl.store(logits + row * vocab_size + token_id, 0.0, mask=eligible)
+    tl.store(logits + row_base + token_id, 0.0, mask=eligible)
 
 
 @triton.jit
@@ -249,6 +263,7 @@ def _watermark_force_topk_kernel(
     mixing_thresholds,
     max_probability_threshold,
     output_token_ids,
+    logits_row_stride,
     vocab_size: tl.constexpr,
     candidate_count,
     BLOCK_K: tl.constexpr,
@@ -287,6 +302,7 @@ def _watermark_force_topk_kernel(
         row,
         token_id,
         row_eligible,
+        logits_row_stride,
         vocab_size,
         CLEAR_BLOCK_SIZE,
     )
@@ -387,6 +403,7 @@ def _watermark_force_topk_with_state_kernel(
     output_context_hashes,
     output_eligible,
     output_token_ids,
+    logits_row_stride,
     context_window: tl.constexpr,
     max_contexts_per_req: tl.constexpr,
     vocab_size: tl.constexpr,
@@ -465,6 +482,7 @@ def _watermark_force_topk_with_state_kernel(
         row,
         token_id,
         eligible,
+        logits_row_stride,
         vocab_size,
         CLEAR_BLOCK_SIZE,
     )
@@ -599,7 +617,6 @@ def _speculative_context_eligible_kernel(
 ):
     row = tl.program_id(0)
     request_row = row // draft_token_num
-    draft_position = row % draft_token_num
     pool_index = tl.load(req_pool_indices + request_row).to(tl.int64)
     context_hash = tl.load(context_hashes + row).to(tl.int32)
     count = tl.load(num_watermarked_contexts + pool_index)
@@ -624,12 +641,80 @@ def _speculative_context_eligible_kernel(
         )
         repeated |= tl.sum((previous_hashes == context_hash) & history_mask, axis=0) > 0
         history_offset += HISTORY_BLOCK_SIZE
-    for prior_position in range(draft_token_num):
-        prior_hash = tl.load(
-            context_hashes + request_row * draft_token_num + prior_position
-        ).to(tl.int32)
-        repeated |= (prior_position < draft_position) & (prior_hash == context_hash)
     tl.store(output_eligible + row, eligible & ~repeated)
+
+
+@triton.jit
+def _admit_speculative_contexts_kernel(
+    num_watermarked_contexts,
+    req_pool_indices,
+    context_hashes,
+    eligible,
+    custom_mask,
+    positions,
+    draft_token_num,
+    max_contexts_per_req: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+    HAS_TREE_MASK: tl.constexpr,
+    FULL_MASK: tl.constexpr,
+):
+    request_row = tl.program_id(0).to(tl.int64)
+    pool_index = tl.load(req_pool_indices + request_row).to(tl.int64)
+    base_count = tl.load(num_watermarked_contexts + pool_index)
+    base_offset = request_row * draft_token_num
+    offsets = tl.arange(0, BLOCK_W)
+    in_bounds = offsets < draft_token_num
+    all_hashes = tl.load(
+        context_hashes + base_offset + offsets,
+        mask=in_bounds,
+        other=0,
+    ).to(tl.int32)
+    mask_col_base = tl.full((), 0, tl.int64)
+    mask_row_stride = tl.full((), draft_token_num, tl.int64)
+    if HAS_TREE_MASK:
+        if FULL_MASK:
+            prefix_length = tl.load(positions + base_offset).to(tl.int64)
+            request_offset = tl.full((), 0, tl.int64)
+            prior_request = 0
+            while prior_request < request_row:
+                prior_prefix_length = tl.load(
+                    positions + prior_request * draft_token_num
+                ).to(tl.int64)
+                request_offset += draft_token_num * (
+                    prior_prefix_length + draft_token_num
+                )
+                prior_request += 1
+            mask_col_base = request_offset + prefix_length
+            mask_row_stride = prefix_length + draft_token_num
+        else:
+            mask_col_base = request_row * draft_token_num * draft_token_num
+            mask_row_stride = tl.full((), draft_token_num, tl.int64)
+    admitted_mask = tl.zeros([BLOCK_W], dtype=tl.int1)
+    for pos in range(draft_token_num):
+        row_eligible = tl.load(eligible + base_offset + pos).to(tl.int1)
+        cur_hash = tl.load(context_hashes + base_offset + pos).to(tl.int32)
+        repeated = (
+            tl.sum(
+                tl.where(admitted_mask & (all_hashes == cur_hash), 1, 0),
+                axis=0,
+            )
+            > 0
+        )
+        if HAS_TREE_MASK:
+            mask_row_offset = mask_col_base + pos * mask_row_stride
+            ancestors = tl.load(
+                custom_mask + mask_row_offset + offsets,
+                mask=offsets < pos,
+                other=False,
+            ).to(tl.int1)
+            path_used = base_count + tl.sum(
+                tl.where(admitted_mask & ancestors, 1, 0), axis=0
+            )
+        else:
+            path_used = base_count + tl.sum(tl.where(admitted_mask, 1, 0), axis=0)
+        admitted = row_eligible & (~repeated) & (path_used < max_contexts_per_req)
+        tl.store(eligible + base_offset + pos, admitted)
+        admitted_mask = admitted_mask | (admitted & (offsets == pos))
 
 
 @triton.jit
@@ -716,6 +801,7 @@ def _watermark_force_partial_argmax_kernel(
     mixing_thresholds,
     partial_scores,
     partial_token_ids,
+    logits_row_stride,
     vocab_size: tl.constexpr,
     num_splits: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
@@ -786,7 +872,7 @@ def _watermark_force_partial_argmax_kernel(
     tl.store(partial_scores + output_offset, local_score)
     tl.store(partial_token_ids + output_offset, local_token.to(tl.int32))
     tl.store(
-        logits + row * vocab_size + ranks,
+        logits + row * logits_row_stride + ranks,
         -float("inf"),
         mask=row_eligible & in_bounds,
     )
@@ -799,6 +885,7 @@ def _watermark_finalize_and_write_kernel(
     partial_scores,
     partial_token_ids,
     output_token_ids,
+    logits_row_stride,
     vocab_size: tl.constexpr,
     num_splits: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
@@ -812,15 +899,16 @@ def _watermark_finalize_and_write_kernel(
         other=-float("inf"),
     )
     max_score = tl.max(scores, axis=0)
+    has_candidate = max_score != -float("inf")
     token_ids = tl.load(
         partial_token_ids + row * num_splits + offsets, mask=mask, other=-1
     )
     token_id = tl.min(
         tl.where(mask & (scores == max_score), token_ids, 0x7FFFFFFF), axis=0
     )
-    token_id = tl.where(max_score == -float("inf"), 0, token_id)
-    row_eligible = tl.load(eligible + row)
-    tl.store(logits + row * vocab_size + token_id, 0.0, mask=row_eligible)
+    token_id = tl.where(has_candidate, token_id, 0)
+    row_eligible = tl.load(eligible + row) & has_candidate
+    tl.store(logits + row * logits_row_stride + token_id, 0.0, mask=row_eligible)
     tl.store(output_token_ids + row, tl.where(row_eligible, token_id, -1))
 
 
@@ -1009,6 +1097,78 @@ def _topk_probabilities(
     return topk_probabilities, topk_token_ids
 
 
+def admit_speculative_watermark_contexts_triton(
+    num_watermarked_contexts: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    context_hashes: torch.Tensor,
+    eligible: torch.Tensor,
+    draft_token_num: int,
+    max_contexts_per_req: int,
+    *,
+    custom_mask: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
+    full_mask: bool = False,
+) -> torch.Tensor:
+    batch_size = req_pool_indices.shape[0]
+    eligible = eligible.contiguous()
+    if batch_size == 0 or draft_token_num == 0:
+        return eligible
+    context_hashes = context_hashes.contiguous()
+    has_tree_mask = custom_mask is not None
+    if has_tree_mask:
+        custom_mask = custom_mask.contiguous()
+        if full_mask:
+            assert positions is not None
+            positions = positions.contiguous()
+        else:
+            positions = req_pool_indices
+    else:
+        custom_mask = eligible
+        positions = req_pool_indices
+    block_w = max(16, triton.next_power_of_2(draft_token_num))
+    _admit_speculative_contexts_kernel[(batch_size,)](
+        num_watermarked_contexts,
+        req_pool_indices,
+        context_hashes,
+        eligible,
+        custom_mask,
+        positions,
+        draft_token_num,
+        max_contexts_per_req=max_contexts_per_req,
+        BLOCK_W=block_w,
+        HAS_TREE_MASK=has_tree_mask,
+        FULL_MASK=has_tree_mask and full_mask,
+        num_warps=1,
+    )
+    return eligible
+
+
+def _below_probability_threshold_sorted(
+    sorted_probabilities: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    min_ps: torch.Tensor,
+    max_probability: float,
+    *,
+    cumulative_probabilities: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if cumulative_probabilities is None:
+        cumulative_probabilities = torch.cumsum(sorted_probabilities, dim=-1)
+    ranks = torch.arange(
+        sorted_probabilities.shape[1], device=sorted_probabilities.device
+    ).view(1, -1)
+    keep = (
+        (sorted_probabilities > 0.0)
+        & (ranks < top_ks.view(-1, 1))
+        & ((cumulative_probabilities - sorted_probabilities) <= top_ps.view(-1, 1))
+        & (sorted_probabilities >= sorted_probabilities[:, :1] * min_ps.view(-1, 1))
+    )
+    candidate_mass = torch.where(keep, sorted_probabilities, 0.0).sum(dim=-1)
+    return (candidate_mass > 0.0) & (
+        sorted_probabilities[:, 0] / candidate_mass <= max_probability
+    )
+
+
 def force_speculative_watermark_tokens_triton(
     logits: torch.Tensor,
     context_hashes: torch.Tensor,
@@ -1024,9 +1184,18 @@ def force_speculative_watermark_tokens_triton(
     max_top_k: int,
     output_token_ids: torch.Tensor,
     max_probability: float = 1.0,
+    *,
+    req_pool_indices: torch.Tensor | None = None,
+    num_watermarked_contexts: torch.Tensor | None = None,
+    max_contexts_per_req: int | None = None,
+    custom_mask: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
+    full_mask: bool = False,
 ) -> torch.Tensor:
     batch_size = temperatures.shape[0]
     num_rows, vocab_size = logits.shape
+    if logits.stride(-1) != 1:
+        raise ValueError("watermark forcing requires unit column stride")
     if num_rows != batch_size * draft_token_num:
         raise ValueError("speculative watermark rows do not match the batch layout")
     if not can_use_finite_topk_watermark(max_top_k, vocab_size):
@@ -1043,35 +1212,120 @@ def force_speculative_watermark_tokens_triton(
     output_token_ids = output_token_ids[:num_rows]
     if num_rows == 0:
         return output_token_ids
-    probabilities = torch.softmax(
-        logits.view(batch_size, draft_token_num, vocab_size)
-        / temperatures.view(batch_size, 1, 1),
-        dim=-1,
-    ).view(num_rows, vocab_size)
-    topk_probabilities, topk_token_ids = _topk_probabilities(probabilities, max_top_k)
-    _watermark_force_topk_kernel[(num_rows,)](
-        logits,
-        topk_probabilities,
-        topk_token_ids,
-        context_hashes,
-        eligible,
-        top_ks,
-        top_ps,
-        min_ps,
-        keys,
-        keys_b,
-        mixing_thresholds,
-        max_probability,
-        output_token_ids,
-        vocab_size=vocab_size,
-        candidate_count=max_top_k,
-        BLOCK_K=triton.next_power_of_2(max_top_k),
-        CLEAR_BLOCK_SIZE=_CLEAR_BLOCK_SIZE,
-        DUAL_KEY=dual_key,
-        APPLY_ENTROPY_GATE=max_probability < 1.0,
-        ROWS_PER_CONFIG=draft_token_num,
-        num_warps=8,
-    )
+    chunk_rows = watermark_full_sort_chunk_rows(draft_token_num)
+    if req_pool_indices is not None:
+        assert num_watermarked_contexts is not None
+        assert max_contexts_per_req is not None
+    full_mask_ends_host = None
+    flat_custom_mask = None
+    flat_positions = None
+    if num_rows > chunk_rows and custom_mask is not None:
+        flat_custom_mask = custom_mask.reshape(-1)
+        if full_mask:
+            assert positions is not None
+            flat_positions = positions.reshape(-1)[:num_rows]
+            prefix_lens = flat_positions.view(batch_size, draft_token_num)[:, 0].to(
+                torch.int64
+            )
+            full_mask_ends_host = torch.cumsum(
+                draft_token_num * (prefix_lens + draft_token_num), dim=0
+            ).tolist()
+
+    for start in range(0, num_rows, chunk_rows):
+        end = min(start + chunk_rows, num_rows)
+        chunk_len = end - start
+        req_start = start // draft_token_num
+        req_end = end // draft_token_num
+        chunk_reqs = req_end - req_start
+        chunk_logits = logits[start:end]
+        chunk_hashes = context_hashes[start:end]
+        chunk_top_ks = top_ks[req_start:req_end]
+        chunk_top_ps = top_ps[req_start:req_end]
+        chunk_min_ps = min_ps[req_start:req_end]
+        chunk_keys = keys[req_start:req_end]
+        chunk_keys_b = keys_b[req_start:req_end]
+        chunk_mixing = mixing_thresholds[req_start:req_end]
+        chunk_out = output_token_ids[start:end]
+
+        probabilities = torch.softmax(
+            chunk_logits.unflatten(0, (chunk_reqs, draft_token_num))
+            / temperatures[req_start:req_end].view(chunk_reqs, 1, 1),
+            dim=-1,
+        ).reshape(chunk_len, vocab_size)
+        topk_probabilities, topk_token_ids = _topk_probabilities(
+            probabilities, max_top_k
+        )
+        del probabilities
+        has_candidate = torch.isfinite(topk_probabilities[:, 0]) & (
+            topk_probabilities[:, 0] > 0.0
+        )
+        row_eligible = eligible[start:end] & has_candidate
+        if max_probability < 1.0:
+            row_eligible = row_eligible & _below_probability_threshold_sorted(
+                topk_probabilities,
+                chunk_top_ks.repeat_interleave(draft_token_num),
+                chunk_top_ps.repeat_interleave(draft_token_num),
+                chunk_min_ps.repeat_interleave(draft_token_num),
+                max_probability,
+            )
+        if req_pool_indices is not None:
+            if custom_mask is None:
+                chunk_custom_mask = None
+                chunk_positions = None
+            elif num_rows <= chunk_rows:
+                chunk_custom_mask = custom_mask
+                chunk_positions = positions
+            elif full_mask:
+                assert full_mask_ends_host is not None
+                assert flat_custom_mask is not None
+                assert flat_positions is not None
+                mask_start = 0 if req_start == 0 else full_mask_ends_host[req_start - 1]
+                mask_end = full_mask_ends_host[req_end - 1]
+                chunk_custom_mask = flat_custom_mask[mask_start:mask_end]
+                chunk_positions = flat_positions[start:end]
+            else:
+                assert flat_custom_mask is not None
+                stride = draft_token_num * draft_token_num
+                chunk_custom_mask = flat_custom_mask[
+                    req_start * stride : req_end * stride
+                ]
+                chunk_positions = None
+            row_eligible = admit_speculative_watermark_contexts_triton(
+                num_watermarked_contexts,
+                req_pool_indices[req_start:req_end],
+                chunk_hashes,
+                row_eligible,
+                draft_token_num,
+                max_contexts_per_req,
+                custom_mask=chunk_custom_mask,
+                positions=chunk_positions,
+                full_mask=full_mask,
+            )
+        _watermark_force_topk_kernel[(chunk_len,)](
+            chunk_logits,
+            topk_probabilities,
+            topk_token_ids,
+            chunk_hashes,
+            row_eligible,
+            chunk_top_ks,
+            chunk_top_ps,
+            chunk_min_ps,
+            chunk_keys,
+            chunk_keys_b,
+            chunk_mixing,
+            max_probability,
+            chunk_out,
+            chunk_logits.stride(0),
+            vocab_size=vocab_size,
+            candidate_count=max_top_k,
+            BLOCK_K=triton.next_power_of_2(max_top_k),
+            CLEAR_BLOCK_SIZE=_CLEAR_BLOCK_SIZE,
+            DUAL_KEY=dual_key,
+            APPLY_ENTROPY_GATE=False,
+            ROWS_PER_CONFIG=draft_token_num,
+            num_warps=8,
+        )
+        del topk_probabilities, topk_token_ids
     return output_token_ids
 
 
@@ -1099,6 +1353,8 @@ def force_watermark_tokens_with_state_triton(
     max_probability: float = 1.0,
 ) -> None:
     batch_size, vocab_size = logits.shape
+    if logits.stride(-1) != 1:
+        raise ValueError("watermark forcing requires unit column stride")
     if batch_size == 0:
         return
     if not can_use_finite_topk_watermark(max_top_k, vocab_size):
@@ -1136,6 +1392,7 @@ def force_watermark_tokens_with_state_triton(
         output_context_hashes,
         output_eligible,
         output_token_ids,
+        logits.stride(0),
         context_window=token_history.shape[1],
         max_contexts_per_req=watermarked_context_hashes.shape[1],
         vocab_size=vocab_size,
@@ -1166,7 +1423,14 @@ def force_watermark_tokens_triton(
     partial_token_ids: torch.Tensor | None = None,
     output_token_ids: torch.Tensor | None = None,
     max_probability: float = 1.0,
+    draft_token_num: int | None = None,
+    req_pool_indices: torch.Tensor | None = None,
+    num_watermarked_contexts: torch.Tensor | None = None,
+    max_contexts_per_req: int | None = None,
+    tree_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if logits.stride(-1) != 1:
+        raise ValueError("watermark forcing requires unit column stride")
     if (keys_b is None) != (mixing_thresholds is None):
         raise ValueError(
             "dual-key watermark selection requires both key B and mixing thresholds"
@@ -1188,96 +1452,191 @@ def force_watermark_tokens_triton(
     if batch_size == 0:
         return output_token_ids
 
-    probabilities = torch.softmax(logits / temperatures, dim=-1)
+    if draft_token_num is not None:
+        if batch_size % draft_token_num != 0:
+            raise ValueError("speculative watermark rows do not match the batch layout")
+        assert req_pool_indices is not None
+        assert num_watermarked_contexts is not None
+        assert max_contexts_per_req is not None
+
+    chunk_rows = watermark_full_sort_chunk_rows(draft_token_num)
     if can_use_finite_topk_watermark(max_top_k, vocab_size):
-        topk_probabilities, topk_token_ids = _topk_probabilities(
-            probabilities, max_top_k
-        )
-        _watermark_force_topk_kernel[(batch_size,)](
-            logits,
-            topk_probabilities,
-            topk_token_ids,
-            context_hashes,
-            eligible,
-            top_ks,
-            top_ps,
-            min_ps,
-            keys,
-            keys_b,
-            mixing_thresholds,
-            max_probability,
-            output_token_ids,
-            vocab_size=vocab_size,
-            candidate_count=max_top_k,
-            BLOCK_K=triton.next_power_of_2(max_top_k),
-            CLEAR_BLOCK_SIZE=_CLEAR_BLOCK_SIZE,
-            DUAL_KEY=dual_key,
-            APPLY_ENTROPY_GATE=max_probability < 1.0,
-            ROWS_PER_CONFIG=1,
-            num_warps=8,
-        )
+        for start in range(0, batch_size, chunk_rows):
+            end = min(start + chunk_rows, batch_size)
+            chunk_len = end - start
+            chunk_logits = logits[start:end]
+            chunk_hashes = context_hashes[start:end]
+            chunk_top_ks = top_ks[start:end]
+            chunk_top_ps = top_ps[start:end]
+            chunk_min_ps = min_ps[start:end]
+            chunk_keys = keys[start:end]
+            chunk_keys_b = keys_b[start:end]
+            chunk_mixing = mixing_thresholds[start:end]
+            chunk_out = output_token_ids[start:end]
+
+            probabilities = torch.softmax(
+                chunk_logits / temperatures[start:end], dim=-1
+            )
+            topk_probabilities, topk_token_ids = _topk_probabilities(
+                probabilities, max_top_k
+            )
+            del probabilities
+            row_eligible = eligible[start:end]
+            apply_entropy_gate = max_probability < 1.0
+            if draft_token_num is not None:
+                has_candidate = torch.isfinite(topk_probabilities[:, 0]) & (
+                    topk_probabilities[:, 0] > 0.0
+                )
+                row_eligible = row_eligible & has_candidate
+                if max_probability < 1.0:
+                    row_eligible = row_eligible & _below_probability_threshold_sorted(
+                        topk_probabilities,
+                        chunk_top_ks,
+                        chunk_top_ps,
+                        chunk_min_ps,
+                        max_probability,
+                    )
+                    apply_entropy_gate = False
+                req_start = start // draft_token_num
+                req_end = end // draft_token_num
+                chunk_tree_mask = (
+                    None if tree_mask is None else tree_mask[req_start:req_end]
+                )
+                row_eligible = admit_speculative_watermark_contexts_triton(
+                    num_watermarked_contexts,
+                    req_pool_indices[req_start:req_end],
+                    chunk_hashes,
+                    row_eligible,
+                    draft_token_num,
+                    max_contexts_per_req,
+                    custom_mask=chunk_tree_mask,
+                )
+            _watermark_force_topk_kernel[(chunk_len,)](
+                chunk_logits,
+                topk_probabilities,
+                topk_token_ids,
+                chunk_hashes,
+                row_eligible,
+                chunk_top_ks,
+                chunk_top_ps,
+                chunk_min_ps,
+                chunk_keys,
+                chunk_keys_b,
+                chunk_mixing,
+                max_probability,
+                chunk_out,
+                chunk_logits.stride(0),
+                vocab_size=vocab_size,
+                candidate_count=max_top_k,
+                BLOCK_K=triton.next_power_of_2(max_top_k),
+                CLEAR_BLOCK_SIZE=_CLEAR_BLOCK_SIZE,
+                DUAL_KEY=dual_key,
+                APPLY_ENTROPY_GATE=apply_entropy_gate,
+                ROWS_PER_CONFIG=1,
+                num_warps=8,
+            )
+            del topk_probabilities, topk_token_ids
         return output_token_ids
 
-    sorted_probabilities, sorted_token_ids = probabilities.sort(dim=-1, descending=True)
-    cumulative_probabilities = torch.cumsum(sorted_probabilities, dim=-1)
-    if max_probability < 1.0:
-        ranks = torch.arange(vocab_size, device=logits.device).view(1, -1)
-        keep = ranks < top_ks.view(-1, 1)
-        keep &= (cumulative_probabilities - sorted_probabilities) <= top_ps.view(-1, 1)
-        keep &= sorted_probabilities >= (
-            sorted_probabilities[:, :1] * min_ps.view(-1, 1)
-        )
-        candidate_mass = torch.where(keep, sorted_probabilities, 0.0).sum(dim=-1)
-        eligible &= sorted_probabilities[:, 0] / candidate_mass <= max_probability
-
     num_splits = watermark_selector_num_splits(vocab_size)
-    partial_size = batch_size * num_splits
+    max_chunk_partial_size = min(batch_size, chunk_rows) * num_splits
     if partial_scores is None:
         partial_scores = torch.empty(
-            partial_size, dtype=torch.float32, device=logits.device
+            max_chunk_partial_size, dtype=torch.float32, device=logits.device
         )
-    elif partial_scores.numel() < partial_size:
+    elif partial_scores.numel() < max_chunk_partial_size:
         raise ValueError("partial score buffer is smaller than the watermark grid")
-    else:
-        partial_scores = partial_scores[:partial_size]
     if partial_token_ids is None:
         partial_token_ids = torch.empty(
-            partial_size, dtype=torch.int32, device=logits.device
+            max_chunk_partial_size, dtype=torch.int32, device=logits.device
         )
-    elif partial_token_ids.numel() < partial_size:
+    elif partial_token_ids.numel() < max_chunk_partial_size:
         raise ValueError("partial token buffer is smaller than the watermark grid")
-    else:
-        partial_token_ids = partial_token_ids[:partial_size]
-    _watermark_force_partial_argmax_kernel[(batch_size, num_splits)](
-        logits,
-        sorted_probabilities,
-        sorted_token_ids,
-        cumulative_probabilities,
-        context_hashes,
-        eligible,
-        top_ks,
-        top_ps,
-        min_ps,
-        keys,
-        keys_b,
-        mixing_thresholds,
-        partial_scores,
-        partial_token_ids,
-        vocab_size=vocab_size,
-        num_splits=num_splits,
-        BLOCK_SIZE=_BLOCK_SIZE,
-        DUAL_KEY=dual_key,
-        num_warps=8,
-    )
-    _watermark_finalize_and_write_kernel[(batch_size,)](
-        logits,
-        eligible,
-        partial_scores,
-        partial_token_ids,
-        output_token_ids,
-        vocab_size=vocab_size,
-        num_splits=num_splits,
-        BLOCK_SIZE=triton.next_power_of_2(num_splits),
-        num_warps=1,
-    )
+
+    for start in range(0, batch_size, chunk_rows):
+        end = min(start + chunk_rows, batch_size)
+        chunk_len = end - start
+        chunk_logits = logits[start:end]
+        chunk_hashes = context_hashes[start:end]
+        chunk_top_ks = top_ks[start:end]
+        chunk_top_ps = top_ps[start:end]
+        chunk_min_ps = min_ps[start:end]
+        chunk_keys = keys[start:end]
+        chunk_keys_b = keys_b[start:end]
+        chunk_mixing = mixing_thresholds[start:end]
+        chunk_out = output_token_ids[start:end]
+
+        probabilities = torch.softmax(chunk_logits / temperatures[start:end], dim=-1)
+        sorted_probabilities, sorted_token_ids = probabilities.sort(
+            dim=-1, descending=True
+        )
+        del probabilities
+        cumulative_probabilities = torch.cumsum(sorted_probabilities, dim=-1)
+        has_candidate = torch.isfinite(sorted_probabilities[:, 0]) & (
+            sorted_probabilities[:, 0] > 0.0
+        )
+        row_eligible = eligible[start:end] & has_candidate
+        if max_probability < 1.0:
+            row_eligible = row_eligible & _below_probability_threshold_sorted(
+                sorted_probabilities,
+                chunk_top_ks,
+                chunk_top_ps,
+                chunk_min_ps,
+                max_probability,
+                cumulative_probabilities=cumulative_probabilities,
+            )
+        if draft_token_num is not None:
+            req_start = start // draft_token_num
+            req_end = end // draft_token_num
+            chunk_tree_mask = (
+                None if tree_mask is None else tree_mask[req_start:req_end]
+            )
+            row_eligible = admit_speculative_watermark_contexts_triton(
+                num_watermarked_contexts,
+                req_pool_indices[req_start:req_end],
+                chunk_hashes,
+                row_eligible,
+                draft_token_num,
+                max_contexts_per_req,
+                custom_mask=chunk_tree_mask,
+            )
+
+        chunk_partial_size = chunk_len * num_splits
+        chunk_partial_scores = partial_scores[:chunk_partial_size]
+        chunk_partial_token_ids = partial_token_ids[:chunk_partial_size]
+        _watermark_force_partial_argmax_kernel[(chunk_len, num_splits)](
+            chunk_logits,
+            sorted_probabilities,
+            sorted_token_ids,
+            cumulative_probabilities,
+            chunk_hashes,
+            row_eligible,
+            chunk_top_ks,
+            chunk_top_ps,
+            chunk_min_ps,
+            chunk_keys,
+            chunk_keys_b,
+            chunk_mixing,
+            chunk_partial_scores,
+            chunk_partial_token_ids,
+            chunk_logits.stride(0),
+            vocab_size=vocab_size,
+            num_splits=num_splits,
+            BLOCK_SIZE=_BLOCK_SIZE,
+            DUAL_KEY=dual_key,
+            num_warps=8,
+        )
+        _watermark_finalize_and_write_kernel[(chunk_len,)](
+            chunk_logits,
+            row_eligible,
+            chunk_partial_scores,
+            chunk_partial_token_ids,
+            chunk_out,
+            chunk_logits.stride(0),
+            vocab_size=vocab_size,
+            num_splits=num_splits,
+            BLOCK_SIZE=triton.next_power_of_2(num_splits),
+            num_warps=1,
+        )
+        del sorted_probabilities, sorted_token_ids, cumulative_probabilities
     return output_token_ids

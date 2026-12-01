@@ -340,8 +340,11 @@ A detector written from scratch instead of reusing this package must implement t
 | EAGLE and EAGLE3 speculative decoding | Verified | Tree nodes use their own ancestor-derived contexts. |
 | NEXTN speculative decoding | Verified | NEXTN resolves to the EAGLE verification path. |
 | DSPARK speculative decoding | Verified | Verify rows form a linear chain; each row's context is the committed tail followed by the earlier draft tokens. On a forced row, DSPARK's rejection-sampling accept, with or without block verification, emits exactly the watermarked token. |
+| DFLASH speculative decoding | Verified | Verify rows form a linear chain; each row's context is the committed tail followed by the earlier draft tokens. On a forced row, strict target-only verification and DFLASH's shared rejection-sampling accept paths emit exactly the watermarked token. Requires strict acceptance thresholds (`1.0`). |
 | Pipeline-parallel speculative decoding | Rejected | Startup validation fails closed. |
 | Other speculative algorithms | Rejected | Startup validation fails closed. |
+| Relaxed DFLASH accept thresholds (`!= 1.0`) | Rejected | Startup validation and runtime threshold updates fail closed. |
+| Simulated speculative acceptance (`SGLANG_SIMULATE_ACC_LEN > 0`) | Rejected | Startup validation fails closed. |
 | `--speculative-use-rejection-sampling` | Rejected | Startup validation fails closed. |
 | Custom logit processors | Rejected | Startup validation fails closed because processor ordering is not defined. |
 | Token-oracle sampling backend | Rejected | Startup validation fails closed because oracle-selected tokens bypass the watermark selector. |
@@ -351,7 +354,7 @@ A detector written from scratch instead of reusing this package must implement t
 | Embedded Rust API server | Rejected | Startup validation fails closed. |
 | Non-CUDA devices | Rejected | Startup validation fails closed. |
 
-In speculative decoding, verification clones the target logits before forcing, so target-model log-probability computation still sees the pre-watermark distribution. Each draft node gets its own context, rebuilt from its ancestors in the verify tree. Repeated-context admission is conservative across the whole tree: once a context hash appears in an earlier row, later rows with the same hash are not forced, even on sibling branches. This keeps duplicate entries out of the history, but reconvergent wide trees may carry less signal.
+In speculative decoding, verification clones the target logits before forcing when log probabilities are requested, so target-model log-probability computation still sees the pre-watermark distribution. Each draft node gets its own context, rebuilt from its ancestors in the verify tree. Repeated-context admission is conservative across the whole tree: once a context hash is admitted on an earlier row, later rows with the same hash are not forced, even on sibling branches. This keeps duplicate entries out of the history, but reconvergent wide trees may carry less signal.
 
 ## Limitations and performance
 

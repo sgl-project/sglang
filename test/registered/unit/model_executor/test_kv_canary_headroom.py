@@ -9,6 +9,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     CudaGraphConfig,
     PhaseConfig,
 )
+from sglang.srt.model_executor.model_runner import SamplingPrewarmResult
 from sglang.srt.model_executor.model_runner_components import kv_pool_runtime
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.runtime_context import get_context, get_parallel
@@ -57,7 +58,9 @@ class TestCanaryHeadroom(CustomTestCase):
             mem_fraction_static=0.875,
             max_running_requests=16 if eager_gap else None,
             model_config=SimpleNamespace(is_multimodal=False),
-            sampling_prewarm_result=SimpleNamespace(sampling_headroom_bytes=6 * _GIB),
+            sampling_prewarm_result=SamplingPrewarmResult(
+                sampling_headroom_bytes=6 * _GIB
+            ),
             canary_manager=target,
             kv_cache_configurator=Mock(),
             max_total_num_tokens=1_000_000,

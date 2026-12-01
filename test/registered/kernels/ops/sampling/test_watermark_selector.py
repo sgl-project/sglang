@@ -368,5 +368,309 @@ def test_fused_context_state_matches_torch():
             )
 
 
+@pytest.mark.parametrize("max_top_k", [8, None])
+def test_strided_padded_logits_do_not_overwrite_neighbor_rows(max_top_k):
+    vocab_size = 100
+    padded_vocab = 128
+    generator = torch.Generator(device="cuda").manual_seed(23)
+    storage = torch.randn((3, padded_vocab), generator=generator, device="cuda")
+    original_storage = storage.clone()
+    logits = storage[:, :vocab_size]
+    assert not logits.is_contiguous()
+    assert logits.stride(0) == padded_vocab
+
+    temperatures = torch.ones((3, 1), device="cuda")
+    top_ks = torch.full((3,), max_top_k or vocab_size, dtype=torch.int32, device="cuda")
+    top_ps = torch.ones(3, device="cuda")
+    min_ps = torch.zeros(3, device="cuda")
+    context_hashes = torch.tensor([11, 22, 33], dtype=torch.int64, device="cuda")
+    keys = torch.full((3,), 0x0123456789ABCDEF, dtype=torch.int64, device="cuda")
+    eligible = torch.tensor([True, False, True], device="cuda")
+
+    contiguous_logits = logits.clone()
+    expected = force_watermark_tokens_triton(
+        contiguous_logits,
+        context_hashes,
+        eligible,
+        temperatures,
+        top_ks,
+        top_ps,
+        min_ps,
+        keys,
+        max_top_k=max_top_k,
+    )
+    actual = force_watermark_tokens_triton(
+        logits,
+        context_hashes,
+        eligible,
+        temperatures,
+        top_ks,
+        top_ps,
+        min_ps,
+        keys,
+        max_top_k=max_top_k,
+    )
+
+    assert torch.equal(actual, expected)
+    assert torch.equal(logits, contiguous_logits)
+    # Disabled middle row and padded tail columns stay untouched.
+    assert torch.equal(logits[1], original_storage[1, :vocab_size])
+    assert torch.equal(storage[:, vocab_size:], original_storage[:, vocab_size:])
+
+
+@pytest.mark.parametrize("max_top_k", [8, None])
+def test_empty_support_all_neginf_does_not_force_token_zero(max_top_k):
+    vocab_size = 64
+    logits = torch.full((2, vocab_size), -torch.inf, dtype=torch.float32, device="cuda")
+    logits[1] = torch.linspace(-1.0, 1.0, vocab_size, device="cuda")
+    original_row0 = logits[0].clone()
+    temperatures = torch.ones((2, 1), device="cuda")
+    top_ks = torch.full((2,), max_top_k or vocab_size, dtype=torch.int32, device="cuda")
+    top_ps = torch.ones(2, device="cuda")
+    min_ps = torch.zeros(2, device="cuda")
+    context_hashes = torch.tensor([101, 202], dtype=torch.int64, device="cuda")
+    keys = torch.full((2,), 0x0123456789ABCDEF, dtype=torch.int64, device="cuda")
+    eligible = torch.tensor([True, True], device="cuda")
+
+    selected = force_watermark_tokens_triton(
+        logits,
+        context_hashes,
+        eligible,
+        temperatures,
+        top_ks,
+        top_ps,
+        min_ps,
+        keys,
+        max_top_k=max_top_k,
+    )
+
+    assert selected[0].item() == -1
+    assert torch.equal(logits[0], original_row0)
+    assert selected[1].item() >= 0
+    assert torch.isfinite(logits[1]).nonzero().item() == selected[1].item()
+
+
+def test_dspark_split_accept_emits_forced_watermark_token():
+    from sglang.kernels.ops.speculative.dspark.dspark_accept_split import (
+        chain_speculative_sampling_split,
+    )
+
+    vocab_size = 512
+    forced_0, forced_1 = 17, 305
+    logits = torch.full((4, vocab_size), -torch.inf, dtype=torch.float32, device="cuda")
+    logits[0, forced_0] = 0.0
+    logits[1, forced_1] = 0.0
+    logits[2, 5] = 0.0
+    logits[3, 6] = 0.0
+
+    candidates = torch.tensor(
+        [[11, forced_0, (forced_1 + 1) % vocab_size, 7]],
+        dtype=torch.int64,
+        device="cuda",
+    )
+    retrieve_index = torch.arange(4, dtype=torch.int32, device="cuda").view(1, 4)
+    predicts = torch.full((4,), -1, dtype=torch.int32, device="cuda")
+    accept_index = torch.full((1, 4), -1, dtype=torch.int32, device="cuda")
+    accept_token_num = torch.zeros(1, dtype=torch.int32, device="cuda")
+    draft_probs = torch.full(
+        (1, 3, vocab_size), 1.0 / vocab_size, dtype=torch.float32, device="cuda"
+    )
+    chain_speculative_sampling_split(
+        predicts=predicts,
+        accept_index=accept_index,
+        accept_token_num=accept_token_num,
+        candidates=candidates,
+        retrive_index=retrieve_index,
+        uniform_samples=torch.full((1, 3), 0.5, dtype=torch.float32, device="cuda"),
+        uniform_samples_for_final_sampling=torch.full(
+            (1,), 0.5, dtype=torch.float32, device="cuda"
+        ),
+        target_logits=logits,
+        temperatures=torch.ones((1, 1), dtype=torch.float32, device="cuda"),
+        draft_probs=draft_probs,
+    )
+    assert accept_token_num.tolist() == [1]
+    assert predicts[0].item() == forced_0
+    assert predicts[1].item() == forced_1
+
+
+@pytest.mark.parametrize("max_top_k", [8, None])
+def test_chunked_batch_exceeding_chunk_rows_matches_cpu_reference(max_top_k):
+    from sglang.kernels.ops.sampling.textseal_selector import (
+        watermark_full_sort_chunk_rows,
+    )
+
+    draft_token_num = 4
+    chunk_rows = watermark_full_sort_chunk_rows(draft_token_num)
+    num_reqs = (chunk_rows // draft_token_num) + 3
+    num_rows = num_reqs * draft_token_num
+    vocab_size = 64
+    padded_vocab = 80
+    gen = torch.Generator(device="cuda").manual_seed(123)
+    storage = torch.randn((num_rows, padded_vocab), generator=gen, device="cuda")
+    logits = storage[:, :vocab_size]
+    logits_ref = logits.cpu().clone()
+    pad_before = storage[:, vocab_size:].clone()
+
+    temperatures = torch.ones((num_rows, 1), device="cuda")
+    top_ks = torch.full(
+        (num_rows,), max_top_k or vocab_size, dtype=torch.int32, device="cuda"
+    )
+    top_ps = torch.full((num_rows,), 0.95, device="cuda")
+    min_ps = torch.zeros(num_rows, device="cuda")
+    context_hashes = torch.arange(100, 100 + num_rows, dtype=torch.int64, device="cuda")
+    keys = torch.full((num_rows,), 0x0123456789ABCDEF, dtype=torch.int64, device="cuda")
+    eligible = torch.ones(num_rows, dtype=torch.bool, device="cuda")
+    req_pool_indices = torch.arange(num_reqs, dtype=torch.int32, device="cuda")
+    num_watermarked_contexts = torch.zeros(num_reqs, dtype=torch.int32, device="cuda")
+    tree_mask = (
+        torch.tril(
+            torch.ones(
+                (draft_token_num, draft_token_num), dtype=torch.bool, device="cuda"
+            )
+        )
+        .unsqueeze(0)
+        .expand(num_reqs, -1, -1)
+        .contiguous()
+    )
+
+    selected = force_watermark_tokens_triton(
+        logits,
+        context_hashes,
+        eligible,
+        temperatures,
+        top_ks,
+        top_ps,
+        min_ps,
+        keys,
+        max_top_k=max_top_k,
+        max_probability=0.99,
+        draft_token_num=draft_token_num,
+        req_pool_indices=req_pool_indices,
+        num_watermarked_contexts=num_watermarked_contexts,
+        max_contexts_per_req=2,
+        tree_mask=tree_mask,
+    )
+
+    # First 2 rows of each 4-row request are admitted; trailing 2 stay untouched.
+    selected_2d = selected.view(num_reqs, draft_token_num).cpu()
+    assert (selected_2d[:, :2] >= 0).all()
+    assert (selected_2d[:, 2:] == -1).all()
+    assert torch.equal(storage[:, vocab_size:], pad_before)
+
+    expected_probs = _truncate_probabilities(
+        logits_ref,
+        temperatures.cpu(),
+        top_ks.cpu(),
+        top_ps.cpu(),
+        min_ps.cpu(),
+    )
+    expected_ids = select_watermark_tokens_torch(
+        expected_probs, context_hashes.cpu(), keys.cpu()
+    ).view(num_reqs, draft_token_num)
+    assert torch.equal(selected_2d[:, :2], expected_ids[:, :2])
+
+
+@pytest.mark.parametrize("full_mask", [False, True])
+def test_chunked_speculative_fast_topk_matches_cpu_reference(full_mask):
+    from sglang.kernels.ops.sampling.textseal_selector import (
+        force_speculative_watermark_tokens_triton,
+        watermark_full_sort_chunk_rows,
+    )
+
+    draft_token_num = 4
+    chunk_rows = watermark_full_sort_chunk_rows(draft_token_num)
+    num_reqs = (chunk_rows // draft_token_num) + 3
+    num_rows = num_reqs * draft_token_num
+    vocab_size = 64
+    max_top_k = 8
+    gen = torch.Generator(device="cuda").manual_seed(321)
+    logits = torch.randn((num_rows, vocab_size), generator=gen, device="cuda")
+    logits_ref = logits.cpu().clone()
+
+    temperatures = torch.ones((num_reqs, 1), device="cuda")
+    top_ks = torch.full((num_reqs,), max_top_k, dtype=torch.int32, device="cuda")
+    top_ps = torch.full((num_reqs,), 0.95, device="cuda")
+    min_ps = torch.zeros(num_reqs, device="cuda")
+    context_hashes = torch.arange(500, 500 + num_rows, dtype=torch.int64, device="cuda")
+    keys = torch.full((num_reqs,), 0x0123456789ABCDEF, dtype=torch.int64, device="cuda")
+    eligible = torch.ones(num_rows, dtype=torch.bool, device="cuda")
+    req_pool_indices = torch.arange(num_reqs, dtype=torch.int32, device="cuda")
+    num_watermarked_contexts = torch.zeros(num_reqs, dtype=torch.int32, device="cuda")
+    out_ids = torch.full((num_rows,), -1, dtype=torch.int32, device="cuda")
+
+    # Branching tree: root 0 -> siblings 1 and 2, plus child 3 under 1.
+    # With max_contexts_per_req=2, sibling branches (0,1) and (0,2) both fit
+    # while grandchild 3 exceeds path budget 2 (admitted: 0, 1, 2; rejected: 3).
+    base_tree = torch.tensor(
+        [
+            [True, False, False, False],
+            [True, True, False, False],
+            [True, False, True, False],
+            [True, True, False, True],
+        ],
+        dtype=torch.bool,
+        device="cuda",
+    )
+    if full_mask:
+        prefix_lens = [3 + (r % 5) for r in range(num_reqs)]
+        positions = torch.cat(
+            [
+                torch.arange(p, p + draft_token_num, dtype=torch.int64, device="cuda")
+                for p in prefix_lens
+            ]
+        )
+        mask_parts = []
+        for p in prefix_lens:
+            prefix_part = torch.ones(
+                (draft_token_num, p), dtype=torch.bool, device="cuda"
+            )
+            mask_parts.append(torch.cat([prefix_part, base_tree], dim=1).reshape(-1))
+        custom_mask = torch.cat(mask_parts)
+    else:
+        positions = None
+        custom_mask = base_tree.unsqueeze(0).expand(num_reqs, -1, -1).reshape(-1)
+
+    selected = force_speculative_watermark_tokens_triton(
+        logits,
+        context_hashes,
+        eligible,
+        temperatures,
+        top_ks,
+        top_ps,
+        min_ps,
+        keys,
+        None,
+        None,
+        draft_token_num,
+        max_top_k,
+        out_ids,
+        max_probability=0.99,
+        req_pool_indices=req_pool_indices,
+        num_watermarked_contexts=num_watermarked_contexts,
+        max_contexts_per_req=2,
+        custom_mask=custom_mask,
+        positions=positions,
+        full_mask=full_mask,
+    )
+
+    selected_2d = selected.view(num_reqs, draft_token_num).cpu()
+    assert (selected_2d[:, :3] >= 0).all()
+    assert (selected_2d[:, 3] == -1).all()
+    expected_probs = _truncate_probabilities(
+        logits_ref,
+        temperatures.cpu().repeat_interleave(draft_token_num, dim=0),
+        top_ks.cpu().repeat_interleave(draft_token_num),
+        top_ps.cpu().repeat_interleave(draft_token_num),
+        min_ps.cpu().repeat_interleave(draft_token_num),
+    )
+    expected_ids = select_watermark_tokens_torch(
+        expected_probs,
+        context_hashes.cpu(),
+        keys.cpu().repeat_interleave(draft_token_num),
+    ).view(num_reqs, draft_token_num)
+    assert torch.equal(selected_2d[:, :3], expected_ids[:, :3])
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
