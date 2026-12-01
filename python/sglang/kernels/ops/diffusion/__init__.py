@@ -494,7 +494,7 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         "diffusion.silu_mul",
         KernelBackend.TRITON,
         "activation.silu_mul_bitexact:fused_silu_mul_bitexact",
-        _CUDA,
+        _CUDA_OR_HIP,
     ),
     (
         "diffusion.silu_temporal_pad",
