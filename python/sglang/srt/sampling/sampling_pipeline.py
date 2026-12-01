@@ -23,11 +23,9 @@ per-request state, so each commits the sampled tokens or the verify's
 and the grammar mask.
 
 Each entry probes the model's logits for NaN before the stages, where no mask
-can hide a NaN yet: decode in `SamplingPipeline.sample`, verify (a vocab shard
-included) first in `VerifyStep.adjust`, which also probes them for inf. The
-sanitize, which heals NaN and inf only under SGLANG_SANITIZE_NAN_LOGITS, ends
-the stages on every path; in that mode the `sanitize` fact turns off the fast
-paths that skip the stages.
+can hide a NaN yet. The sanitize (SGLANG_SANITIZE_NAN_LOGITS) ends the stages on
+every path; in that mode the `sanitize` fact turns off the fast paths that skip
+them.
 """
 
 from __future__ import annotations
@@ -326,13 +324,10 @@ class VerifyStep(msgspec.Struct, frozen=True):
         verify_input: Optional[EagleVerifyInput] = None,
         positions: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, SamplingBatchInfo]:
-        """The logits and sampling info the worker's accept reads: the stages'
-        output when a stage edits the logits (full logits, a vocab shard
-        gathered first), else the model's logits (possibly a shard) and the
-        batch's sampling info. Call after the target verify launches, so the
-        host work on `host_tree` overlaps the forward. `draft_tokens` is
-        [bs, width]. A tree verify passes `verify_input`; a block verify passes
-        `positions` where a watermark may run (it reads them)."""
+        """The logits and sampling info for the worker's accept: the stages'
+        output when a stage edits the logits, else the model's logits (possibly
+        a vocab shard) and the batch's info. Call after the target forward
+        launches, so the host work on `host_tree` overlaps it."""
         maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
         batch = self.batch
         grammar_mask = row_prefixes = None
@@ -364,9 +359,9 @@ class VerifyStep(msgspec.Struct, frozen=True):
         self, accept: _Accept, *, logits_output: LogitsProcessorOutput
     ) -> _Accept:
         """Cut each request whose custom logit processor reads no row prefix to
-        its first token (into a new accept), then commit the accept to the
-        penalty and watermark state and write its logprobs into
-        `logits_output`; returns the accept it committed."""
+        its first token (into a new accept), commit the accept to the penalty
+        and watermark state, and write its logprobs; returns the accept it
+        committed."""
         batch = self.batch
         info = batch.sampling_info
         if self.facts.custom_logit_processor:
@@ -393,16 +388,13 @@ class VerifyStep(msgspec.Struct, frozen=True):
         positions: Optional[torch.Tensor] = None,
         verify_input: Optional[EagleVerifyInput] = None,
     ) -> Tuple[torch.Tensor, SamplingBatchInfo]:
-        """The stages over a verify's logits, in sampling's order (see
-        `_adjust_before_watermark` for the rows); returns the logits and the
-        sampling info to accept with. The watermark may replace the logits with
-        a watermarked copy, keeping the unwatermarked ones for the logprobs (the
-        custom logit processor then runs on both, as in sampling), and its
-        request-filtered rows accept with top_p=1 and min_p=0. `draft_tokens` is
-        [bs, width]. A block verify passes `positions` [bs, width], read by the
-        watermark; a tree verify passes `verify_input` instead: the penalty
-        walks its `retrieve_next_token` / `retrieve_next_sibling`, and the
-        watermark reads its flat draft tokens, positions, and custom mask."""
+        """The stages over a verify's logits, in sampling's order. The watermark
+        may return a watermarked copy and keep the unwatermarked logits for the
+        logprobs (the custom logit processor edits both); its request-filtered
+        rows accept with top_p=1 and min_p=0. `draft_tokens` is [bs, width]. A
+        tree verify passes `verify_input` (the penalty walks its links; the watermark
+        reads its draft tokens, positions, and custom mask); a block verify
+        passes `positions` for the watermark."""
         batch = self.batch
         sampling_info = batch.sampling_info
         _adjust_before_watermark(
