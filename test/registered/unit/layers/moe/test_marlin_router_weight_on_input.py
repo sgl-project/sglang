@@ -45,10 +45,15 @@ def _runner_config() -> MoeRunnerConfig:
 
 
 def _dispatch_output(num_tokens: int = 2):
+    # Nonzero inputs and a router weight other than 1, so a caller that also
+    # scales the input or the output by the weight changes what the tests see.
+    generator = torch.Generator().manual_seed(0)
     return SimpleNamespace(
-        hidden_states=torch.zeros(num_tokens, 256, dtype=torch.bfloat16),
+        hidden_states=torch.randn(num_tokens, 256, generator=generator).to(
+            torch.bfloat16
+        ),
         topk_output=SimpleNamespace(
-            topk_weights=torch.ones(num_tokens, 1),
+            topk_weights=torch.full((num_tokens, 1), 0.5),
             topk_ids=torch.zeros(num_tokens, 1, dtype=torch.int32),
             router_logits=torch.zeros(num_tokens, 4),
         ),
@@ -56,9 +61,13 @@ def _dispatch_output(num_tokens: int = 2):
 
 
 def _fake_fused_marlin_moe(seen: dict):
+    """Records the call and returns its input unchanged, so the caller's output
+    equals its input only if the caller leaves the router weight to the kernel."""
+
     def fake(*args, **kwargs):
         seen.update(kwargs)
-        return kwargs.get("hidden_states", args[0] if args else None)
+        seen["args"] = args
+        return kwargs.get("hidden_states", args[0] if args else None).clone()
 
     return fake
 
@@ -204,6 +213,7 @@ class TestMarlinRouterWeightOnInput(CustomTestCase):
             w2_g_idx_sort_indices=None,
             weight_bits=4,
         )
+        dispatch_output = _dispatch_output()
         with (
             mock.patch.object(
                 fused_marlin_moe, "fused_marlin_moe", _fake_fused_marlin_moe(seen)
@@ -212,10 +222,16 @@ class TestMarlinRouterWeightOnInput(CustomTestCase):
                 "sglang.srt.layers.quantization.marlin_utils.marlin_make_workspace"
             ),
         ):
-            fused_experts_none_to_marlin(
-                _dispatch_output(), quant_info, _runner_config()
+            combine_input = fused_experts_none_to_marlin(
+                dispatch_output, quant_info, _runner_config()
             )
         self.assertIs(seen["apply_router_weight_on_input"], True)
+        torch.testing.assert_close(
+            seen["topk_weights"].float(), torch.full((2, 1), 0.5)
+        )
+        self.assertTrue(
+            torch.equal(combine_input.hidden_states, dispatch_output.hidden_states)
+        )
 
     def test_compressed_tensors_wna16_passes_the_flag(self):
         """This scheme calls fused_marlin_moe directly, not through the runner."""
@@ -249,8 +265,12 @@ class TestMarlinRouterWeightOnInput(CustomTestCase):
         with mock.patch.object(
             fused_marlin_moe, "fused_marlin_moe", _fake_fused_marlin_moe(seen)
         ):
-            method.apply_weights(layer, dispatch_output)
+            combine_input = method.apply_weights(layer, dispatch_output)
         self.assertIs(seen["apply_router_weight_on_input"], True)
+        torch.testing.assert_close(seen["args"][6].float(), torch.full((2, 1), 0.5))
+        self.assertTrue(
+            torch.equal(combine_input.hidden_states, dispatch_output.hidden_states)
+        )
 
     def test_marlin_gemm_reads_float32_top_k_weights(self):
         """The kernel reads the top-k weights as a flat float32 array whatever
