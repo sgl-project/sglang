@@ -1036,7 +1036,7 @@ class _DispatchMetadata:
         return None
 
     @staticmethod
-    def get_prefill_mqa_inputs(layer_id, positions):
+    def get_prefill_mqa_inputs(layer_id, positions, query_sequence_ids=None):
         return (
             torch.zeros(1, 1, 128),
             torch.zeros(1, dtype=torch.int32),

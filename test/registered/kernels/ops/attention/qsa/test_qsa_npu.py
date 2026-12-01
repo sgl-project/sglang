@@ -89,22 +89,8 @@ def test_qsa_tp_prefill_selection_matches_unsharded(monkeypatch):
     lengths = positions.new_tensor([rows])
     q = torch.ones(rows, 4, 128, dtype=torch.bfloat16, device="npu")
     keys = _index_keys(rows // 4)
-    indexer = SimpleNamespace(
-        layer_id=0, token_topk=2048, block_topk=512, compress_ratio=4
-    )
+    indexer = SimpleNamespace(token_topk=2048, block_topk=512, compress_ratio=4)
     indexer.select_prefill_tokens = partial(QSAIndexer.select_prefill_tokens, indexer)
-
-    def mqa_inputs(layer_id, query_positions, query_sequence_ids):
-        return (
-            keys,
-            torch.zeros_like(query_positions),
-            (query_positions + 1) // 4,
-            lengths,
-        )
-
-    metadata = SimpleNamespace(
-        get_token_to_batch_idx=lambda: request_ids, get_prefill_mqa_inputs=mqa_inputs
-    )
     full_blocks = indexer.select_prefill_tokens(
         q,
         keys,
@@ -123,8 +109,19 @@ def test_qsa_tp_prefill_selection_matches_unsharded(monkeypatch):
         return full_blocks[4096:7168]
 
     monkeypatch.setattr(qsa_indexer, "qsa_all_to_all", exchange)
-    actual = QSAIndexer.select_prefill_tokens_tp(
-        indexer, q[layout.indexer_slice], positions, metadata, layout
+    local = layout.indexer_slice
+    local_positions = positions[local]
+    local_blocks = indexer.select_prefill_tokens(
+        q[local],
+        keys,
+        request_ids[local],
+        (local_positions + 1) // 4,
+        local_positions,
+        lengths.expand(local_positions.numel()),
+        defer_expansion=True,
+    )
+    actual = QSAIndexer._exchange_prefill_blocks(
+        indexer, local_blocks, positions, request_ids, lengths, layout
     )
     expected = kernel.torch_expand_qsa_block_indices(
         full_blocks[4096:].cpu(),
