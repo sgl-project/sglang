@@ -38,20 +38,20 @@ class TestFakeKVSender(unittest.TestCase):
         """Push the armed deadline `by` seconds past the timeout."""
         sender.waiting_since -= sender.waiting_timeout + by
 
-    def test_zero_page_last_chunk_still_sends(self):
-        """A zero-page last chunk must not be gated out: skipping it leaves the
+    def test_zero_page_last_send_still_goes_out(self):
+        """A zero-page last send must not be gated out: skipping it leaves the
         sender in WaitingForInput forever and pins the prefill inflight queue."""
-        self.assertTrue(self.sender.should_send_kv_chunk(0, last_chunk=True))
-        self.assertFalse(self.sender.should_send_kv_chunk(0, last_chunk=False))
-        self.assertTrue(self.sender.should_send_kv_chunk(3, last_chunk=False))
+        self.assertTrue(self.sender.should_send_kv(0, last=True))
+        self.assertFalse(self.sender.should_send_kv(0, last=False))
+        self.assertTrue(self.sender.should_send_kv(3, last=False))
 
     def test_fully_cached_request_concludes(self):
-        """Regression: a request whose last chunk carries no pages still reaches
+        """Regression: a request whose last send carries no pages still reaches
         a terminal poll state instead of accumulating in the inflight queue."""
         self.sender.init(0, 0)
         page_indices = np.array([], dtype=np.int32)
-        # Mirrors the send_kv_chunk gate in SchedulerDisaggregationPrefillMixin.
-        if self.sender.should_send_kv_chunk(len(page_indices), True):
+        # Mirrors the send_kv gate in SchedulerDisaggregationPrefillMixin.
+        if self.sender.should_send_kv(len(page_indices), last=True):
             self.sender.send(page_indices)
         self.assertEqual(self.sender.poll(), KVPoll.Success)
 
@@ -72,7 +72,7 @@ class TestFakeKVSender(unittest.TestCase):
         self.assertEqual(sender.poll(), KVPoll.Failed)
 
     def test_queue_and_prefill_time_is_not_charged_to_the_deadline(self):
-        """The scheduler stops polling between init() and the last chunk, so the
+        """The scheduler stops polling between init() and the last send, so the
         deadline starts at the first poll. Arming it at init() instead would fail
         a healthy request that merely queued for longer than the timeout."""
         self.sender.init(1, 0)

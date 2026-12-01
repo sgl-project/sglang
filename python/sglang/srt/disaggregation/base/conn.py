@@ -239,7 +239,7 @@ class BaseKVSender(ABC):
         """Optional page-aligned limit for one scheduler KV send."""
         return None
 
-    def should_send_kv_chunk(self, num_pages: int, last_chunk: bool) -> bool:
+    def should_send_kv(self, num_pages: int, last: bool) -> bool:
         return num_pages > 0
 
     @abstractmethod

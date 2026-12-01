@@ -2561,8 +2561,8 @@ class CommonKVSender(BaseKVSender):
                 return self.kv_mgr._dcp_pack_max_tokens
         return None
 
-    def should_send_kv_chunk(self, num_pages: int, last_chunk: bool) -> bool:
-        return num_pages > 0 or last_chunk
+    def should_send_kv(self, num_pages: int, last: bool) -> bool:
+        return num_pages > 0 or last
 
     def get_transfer_metric(self) -> KVTransferMetric:
         total_bytes = self._transfer_num_kv_indices * self.kv_mgr.kv_item_lens_sum
@@ -2619,7 +2619,7 @@ class CommonKVSender(BaseKVSender):
                 shard_rank=self.kv_mgr.kv_shard_rank,
                 shard_size=self.kv_mgr.kv_shard_size,
             )
-            # Like the scheduler, skip a non-final chunk with nothing to send.
+            # Like the scheduler, skip a chunk that is not the last and has nothing to send.
             if len(kv_indices) == 0 and not is_last_chunk:
                 return kv_indices, index_slice, is_last_chunk, True
         elif (

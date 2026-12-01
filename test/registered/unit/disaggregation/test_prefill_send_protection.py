@@ -65,8 +65,8 @@ class _Sender:
     def get_max_transfer_tokens(self):
         return None
 
-    def should_send_kv_chunk(self, num_pages, last_chunk):
-        return num_pages > 0 or last_chunk
+    def should_send_kv(self, num_pages, last):
+        return num_pages > 0 or last
 
     def send(self, page_indices, state_indices=None, num_kv_tokens=None):
         pages = np.asarray(page_indices).reshape(-1).tolist()
@@ -196,7 +196,7 @@ def _drive(
             scheduler.process_prefill_chunk(last_batch=None, running_batch=running)
         else:
             scheduler.checkpoint_disagg_prefill(req)
-            scheduler.send_kv_chunk(req, last_chunk=True)
+            scheduler.send_kv(req, last=True)
         steps.append(
             SimpleNamespace(
                 freed=set(allocator.freed),
@@ -290,7 +290,7 @@ class TestPrefillSendProtection(CustomTestCase):
                 )
 
     def test_send_boundaries(self):
-        # end, final, sharing, skip_insert, protected, start, staging, expected
+        # end, last, sharing, skip_insert, protected, start, staging, expected
         cases = [
             (None, False, True, False, 11, 0, False, 8),
             (20, False, True, False, 11, 0, False, 8),
@@ -305,10 +305,10 @@ class TestPrefillSendProtection(CustomTestCase):
             (None, False, True, False, 7, 4, True, 4),
             (31, True, True, False, 0, 4, True, 31),
         ]
-        for end, final, sharing, skip, protected, start, staging, expected in cases:
+        for end, last, sharing, skip, protected, start, staging, expected in cases:
             with (
                 self.subTest(
-                    case=(end, final, sharing, skip, protected, start, staging)
+                    case=(end, last, sharing, skip, protected, start, staging)
                 ),
                 get_context().override_server_args(page_size=4, chunked_prefill_size=8),
             ):
@@ -332,7 +332,7 @@ class TestPrefillSendProtection(CustomTestCase):
                     SimpleNamespace(req_to_token=torch.arange(32).reshape(1, -1)),
                 )
                 scheduler.enable_staging = staging
-                scheduler.send_kv_chunk(req, last_chunk=final, end_idx=end)
+                scheduler.send_kv(req, last=last, end_idx=end)
                 self.assertEqual(req.start_send_idx, expected)
                 pages = [p for send in sender.sends for p in send]
                 self.assertEqual(pages, list(range(start // 4, (expected + 3) // 4)))
