@@ -35,8 +35,6 @@ concurrency:
 jobs:
   # Like the other AMD PR workflows, every test job needs `run-ci` on a non-draft
   # PR. Without it the gate passes with opted-in=false and the test jobs skip.
-  # A `labeled` run tests only for the label just added, or for everything
-  # when that label is `run-ci`; any other label would rerun the GPU jobs.
   call-gate:
     uses: ./.github/workflows/pr-gate.yml
     secrets: inherit
@@ -69,6 +67,9 @@ jobs:
               - "scripts/ci/amd/amd_ci_install_dependency.sh"
               - ".github/workflows/pr-test-amd-mori.yml"
 
+  # In each test job below, a `labeled` run tests only for the label just
+  # added, or for everything when that label is `run-ci`; any other label
+  # would rerun the GPU jobs.
   mori-gemm-ar:
     needs: [call-gate, check-changes]
     if: |
