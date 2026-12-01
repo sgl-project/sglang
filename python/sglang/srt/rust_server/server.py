@@ -30,11 +30,7 @@ import psutil
 
 from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
 from sglang.srt.environ import envs
-from sglang.srt.managers.io_struct import (
-    GenerateReqInput,
-    ShutdownReq,
-    TokenizedGenerateReqInput,
-)
+from sglang.srt.managers.io_struct import GenerateReqInput, ShutdownReq
 from sglang.srt.managers.scheduler_components.dp_attn import DRAIN_STATE_NO_LISTENER
 from sglang.srt.managers.utils import (
     MsgpackDecodeError,

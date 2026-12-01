@@ -46,15 +46,16 @@ pub(super) struct RetirementRegistry {
 
 #[derive(Default)]
 struct Operations {
-    entries: HashMap<String, Operation>,
+    entries: HashMap<Arc<str>, Operation>,
     // Insertion order is deadline order. Replays never refresh a deadline.
-    expirations: VecDeque<(Instant, String)>,
+    expirations: VecDeque<(Instant, Arc<str>)>,
 }
 
 impl Operations {
-    fn insert(&mut self, key: String, op: Operation) {
+    fn insert(&mut self, key: &str, op: Operation) {
+        let key: Arc<str> = key.into();
         self.expirations
-            .push_back((op.created + RETENTION, key.clone()));
+            .push_back((op.created + RETENTION, Arc::clone(&key)));
         self.entries.insert(key, op);
     }
 
@@ -140,12 +141,8 @@ impl CoreHandle {
                         let (tx, rx) = watch::channel(None);
                         let outcome = Arc::new(tx);
                         let created = Instant::now();
-                        // Server-minted id, distinct from the client key and from Python
-                        // HTTP receipt operations sharing the scheduler registry.
-                        let scheduler_cancellation_id = format!("rust-{}", Rid::new().as_str());
-                        let request_instance_id = captured.as_str().to_owned();
                         ops.insert(
-                            cancellation_id.to_owned(),
+                            cancellation_id,
                             Operation {
                                 public_rid: public_rid.to_owned(),
                                 created,
@@ -168,6 +165,10 @@ impl CoreHandle {
                                 true
                             });
                         } else {
+                            // Keep the scheduler's key distinct from both the
+                            // client key and Python HTTP receipt operations.
+                            let scheduler_cancellation_id = format!("rust-{}", Rid::new().as_str());
+                            let request_instance_id = captured.as_str().to_owned();
                             self.spawn_retirement(
                                 captured,
                                 scheduler_cancellation_id,
@@ -197,7 +198,7 @@ impl CoreHandle {
                         // can observe the operation, even if the hook blocks.
                         let (tx, rx) = watch::channel(Some(Err(err)));
                         ops.insert(
-                            cancellation_id.to_owned(),
+                            cancellation_id,
                             Operation {
                                 public_rid: public_rid.to_owned(),
                                 created: Instant::now(),
@@ -564,7 +565,7 @@ mod tests {
         let created = Instant::now();
         let mut ops = Operations::default();
         ops.insert(
-            "op".into(),
+            "op",
             Operation {
                 public_rid: "request".into(),
                 created,

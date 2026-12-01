@@ -1,6 +1,7 @@
 """A native Abort round trip through the real Rust and Python scheduler codecs."""
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -8,7 +9,7 @@ from pathlib import Path
 
 import grpc
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
-from sglang.srt.utils import kill_process_tree
+
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import (
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
@@ -18,9 +19,10 @@ from sglang.test.test_utils import (
     find_available_port,
     is_rust_server_built,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=45, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=80, stage="extra-a", runner_config="1-gpu-small")
 
 
 def _native_messages():
@@ -58,23 +60,34 @@ def _native_messages():
 
 
 @unittest.skipUnless(is_rust_server_built(), "embedded Rust server extension not built")
+@unittest.skipUnless(shutil.which("protoc"), "protoc not installed")
 class TestNativeCancellationRetirement(CustomTestCase):
-    def test_wait_for_retirement_crosses_the_scheduler_ipc(self):
-        messages = _native_messages()
-        grpc_port = find_available_port(30001)
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.messages = _native_messages()
+        cls.grpc_port = find_available_port(30001)
         engine = popen_launch_server(
             DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
             DEFAULT_URL_FOR_TEST,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-            other_args=["--grpc-port", str(grpc_port), "--mem-fraction-static", "0.6"],
+            other_args=[
+                "--grpc-port",
+                str(cls.grpc_port),
+                "--mem-fraction-static",
+                "0.6",
+            ],
             env={
                 **os.environ,
                 "SGLANG_RUST_SERVER": "1",
                 "SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS": "1",
             },
         )
-        self.addCleanup(kill_process_tree, engine.pid)
-        with grpc.insecure_channel(f"127.0.0.1:{grpc_port}") as channel:
+        cls.addClassCleanup(terminate_and_kill_process_tree, engine)
+
+    def test_wait_for_retirement_crosses_the_scheduler_ipc(self):
+        messages = self.messages
+        with grpc.insecure_channel(f"127.0.0.1:{self.grpc_port}") as channel:
             service = "/sglang.api.v1.SglangService"
             generate = channel.unary_stream(
                 f"{service}/Generate",

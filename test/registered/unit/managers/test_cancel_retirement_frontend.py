@@ -179,6 +179,35 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(retired.json()["status"], "retired")
         await self._no_request()
 
+    async def test_dispatch_failure_binds_unknown_receipt(self):
+        self._state()
+
+        def enqueue(req):
+            if req.cancellation_id == "raise":
+                raise OSError("enqueue failed")
+            loop = asyncio.get_running_loop()
+            pending = loop.create_future()
+            if req.cancellation_id == "failed-future":
+                loop.call_soon(pending.set_exception, OSError("enqueue failed"))
+            else:
+                loop.call_soon(pending.cancel)
+            return pending
+
+        with patch.object(
+            self.tm, "_dispatch_to_scheduler", side_effect=enqueue
+        ) as send:
+            for key in ("raise", "failed-future", "cancelled-future"):
+                with self.subTest(cancellation_id=key):
+                    answer = await self._cancel(key, timeout=1)
+                    self.assertEqual(answer.status_code, 409)
+                    self.assertEqual(answer.json()["status"], "unknown")
+                    self.assertEqual(
+                        answer.json()["reason"],
+                        "Cancellation dispatch failed; retirement is unknown",
+                    )
+                    self.assertEqual((await self._cancel(key)).json(), answer.json())
+            self.assertEqual(send.call_count, 3)
+
     async def test_reused_rid_does_not_rebind_retry_or_accept_old_receipt(self):
         self._state()
         self.assertEqual((await self._cancel("old-operation")).status_code, 202)
