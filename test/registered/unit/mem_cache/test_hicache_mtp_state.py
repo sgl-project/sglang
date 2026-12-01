@@ -67,81 +67,63 @@ def _dsv4_pool_stub(swa_row_bytes):
     return pool
 
 
-@pytest.mark.parametrize(
-    "draft_row_bytes, expected_mode",
-    [
-        (544 * 128, spec.HiCacheDraftMode.PACKED),
-        # A V4 DSpark draft under a V4.1 target keeps 608 B rows.
-        (608 * 128, spec.HiCacheDraftMode.SIDECAR),
-    ],
-)
-def test_dspark_draft_swa_rows_decide_the_hicache_layout(
-    monkeypatch, draft_row_bytes, expected_mode
-):
-    target_pool = _dsv4_pool_stub(544 * 128)
-    draft_pool = _dsv4_pool_stub(draft_row_bytes)
-    monkeypatch.setattr(spec, "_can_pack_hicache_mtp", lambda *_: True)
-    monkeypatch.setattr(
-        spec,
-        "get_memory",
-        lambda: SimpleNamespace(
-            enable_hierarchical_cache=True,
-            enable_unified_cache_external_linker=False,
-        ),
+def _dspark_algorithm():
+    return SimpleNamespace(
+        is_eagle=lambda: False,
+        is_eagle3=lambda: False,
+        is_dspark=lambda: True,
     )
-    target = SimpleNamespace(spec_algorithm=None, token_to_kv_pool=target_pool)
-    runner = SimpleNamespace(
-        model_config=SimpleNamespace(num_nextn_predict_layers=0),
+
+
+def _dspark_runner(draft_pool):
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            num_nextn_predict_layers=0,
+            hf_config=object(),
+        ),
         token_to_kv_pool=draft_pool,
         runner_ids=SimpleNamespace(is_fused_draft=False),
     )
-    worker = SimpleNamespace(
-        target_worker=SimpleNamespace(model_runner=target),
-        _draft_model_runners=lambda: (runner,),
+
+
+@pytest.mark.parametrize(
+    "draft_row_bytes, expected",
+    [
+        (544 * 128, True),
+        # A V4 DSpark draft under a V4.1 target keeps 608 B rows.
+        (608 * 128, False),
+    ],
+)
+def test_dspark_draft_swa_rows_decide_pack_eligibility(
+    monkeypatch, draft_row_bytes, expected
+):
+    monkeypatch.setattr(spec, "uses_compressed_kv_attention", lambda _: True)
+    target_pool = _dsv4_pool_stub(544 * 128)
+    draft_pool = _dsv4_pool_stub(draft_row_bytes)
+
+    eligible = spec._can_pack_hicache_mtp(
+        _dspark_algorithm(),
+        (_dspark_runner(draft_pool),),
+        target_pool=target_pool,
+        uses_host_pool=True,
     )
 
-    plan = spec.BaseSpecWorker._build_hicache_draft_plan(worker)
-
-    assert plan.mode == expected_mode
-    if expected_mode == spec.HiCacheDraftMode.PACKED:
-        assert target.mtp_draft_device_pools == (draft_pool,)
-    else:
-        assert plan.device_pools == (draft_pool,)
-        assert target.mtp_draft_device_pools == ()
+    assert eligible is expected
 
 
 def test_linker_only_keeps_packed_for_differing_draft_rows(monkeypatch):
+    monkeypatch.setattr(spec, "uses_compressed_kv_attention", lambda _: True)
     target_pool = _dsv4_pool_stub(544 * 128)
     draft_pool = _dsv4_pool_stub(608 * 128)
-    monkeypatch.setattr(spec, "_can_pack_hicache_mtp", lambda *_: True)
-    monkeypatch.setattr(
-        spec,
-        "get_memory",
-        lambda: SimpleNamespace(
-            enable_hierarchical_cache=False,
-            enable_unified_cache_external_linker=True,
-        ),
-    )
-    monkeypatch.setattr(
-        spec,
-        "get_disagg",
-        lambda: SimpleNamespace(disaggregation_decode_retraction_backup=None),
-    )
-    target = SimpleNamespace(spec_algorithm=None, token_to_kv_pool=target_pool)
-    runner = SimpleNamespace(
-        model_config=SimpleNamespace(num_nextn_predict_layers=0),
-        token_to_kv_pool=draft_pool,
-        runner_ids=SimpleNamespace(is_fused_draft=False),
-    )
-    worker = SimpleNamespace(
-        target_worker=SimpleNamespace(model_runner=target),
-        _draft_model_runners=lambda: (runner,),
+
+    eligible = spec._can_pack_hicache_mtp(
+        _dspark_algorithm(),
+        (_dspark_runner(draft_pool),),
+        target_pool=target_pool,
+        uses_host_pool=False,
     )
 
-    plan = spec.BaseSpecWorker._build_hicache_draft_plan(worker)
-
-    assert plan.mode == spec.HiCacheDraftMode.PACKED
-    assert target.mtp_draft_device_pools == (draft_pool,)
+    assert eligible is True
 
 
 @pytest.mark.parametrize("missing_target", [False, True])

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Optional
@@ -623,19 +622,6 @@ def _dsv4_full_page_bytes(buffers: list[torch.Tensor]) -> int:
     return buffers[0][0].numel() * buffers[0].element_size()
 
 
-def _check_dsv4_draft_swa_row_bytes(
-    draft_buffers: Sequence[torch.Tensor], target_page_bytes: int
-) -> None:
-    """Packed draft rows share the target pool's host item_bytes."""
-    for buffer in draft_buffers:
-        draft_page_bytes = buffer[0].numel() * buffer.element_size()
-        if draft_page_bytes != target_page_bytes:
-            raise ValueError(
-                "packed DSV4 draft SWA rows do not match the target's "
-                f"{target_page_bytes} B pages: {tuple(buffer.shape)}"
-            )
-
-
 def _dsv4_low_ratio_regions(
     kvcache: Any, infos: dict[PoolName, DevicePoolInfo], page_size: int
 ) -> list[tuple[PoolName, Any, list, dict[int, int]]]:
@@ -893,9 +879,6 @@ def build_deepseek_v4_hicache_stack(
             draft_swa = _dsv4_pool_infos(pool).get(PoolName.SWA)
             if draft_swa is None:
                 raise ValueError("Packed DSV4 draft requires paged SWA storage")
-            _check_dsv4_draft_swa_row_bytes(
-                draft_swa.buffer_info.buffers, swa_info.page_bytes
-            )
             mtp_swa_device_buffers.extend(draft_swa.buffer_info.buffers)
         # Map the SWA layers alone; the MLA layers own no SWA buffer.
         swa_layer_mapping = with_packed_draft_layer_mapping(

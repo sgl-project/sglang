@@ -50,6 +50,9 @@ class HiCacheDraftPlan:
 def _can_pack_hicache_mtp(
     spec_algorithm: SpeculativeAlgorithm,
     draft_runners: tuple[ModelRunner, ...],
+    *,
+    target_pool,
+    uses_host_pool: bool,
 ) -> bool:
     is_nextn_mtp = (
         spec_algorithm.is_eagle()
@@ -62,7 +65,15 @@ def _can_pack_hicache_mtp(
         spec_algorithm.is_dspark()
         and uses_compressed_kv_attention(draft_runners[0].model_config.hf_config)
     )
-    return is_nextn_mtp or is_dspark_compressed_kv
+    if not (is_nextn_mtp or is_dspark_compressed_kv):
+        return False
+    if not uses_host_pool:
+        return True
+    draft_pools = tuple(runner.token_to_kv_pool for runner in draft_runners)
+    if _packed_swa_rows_match_target(target_pool, draft_pools):
+        return True
+    logger.info("HiCache draft SWA page size differs from target; using DRAFT_SWA.")
+    return False
 
 
 def _packed_swa_rows_match_target(target_pool, draft_pools) -> bool:
@@ -358,18 +369,12 @@ class BaseSpecWorker(ABC):
             return HiCacheDraftPlan(
                 mode=HiCacheDraftMode.FUSED, device_pools=draft_pools
             )
-        pack_eligible = _can_pack_hicache_mtp(spec_algorithm, draft_runners)
-        if (
-            pack_eligible
-            and uses_host_pool
-            and not _packed_swa_rows_match_target(
-                target_model_runner.token_to_kv_pool, draft_pools
-            )
-        ):
-            logger.info(
-                "HiCache draft SWA page size differs from target; using DRAFT_SWA."
-            )
-            pack_eligible = False
+        pack_eligible = _can_pack_hicache_mtp(
+            spec_algorithm,
+            draft_runners,
+            target_pool=target_model_runner.token_to_kv_pool,
+            uses_host_pool=uses_host_pool,
+        )
         if pack_eligible:
             _check_hicache_draft_dcp_layout(HiCacheDraftMode.PACKED, draft_pools)
             target_model_runner.mtp_draft_device_pools = draft_pools
