@@ -197,7 +197,8 @@ def _worker() -> int:
 
 def _tp_worker() -> int:
     """One rank: a row-parallel layer's all-reduce folded into the Z-Image norm
-    kernel against the all-reduce followed by the unfused kernels."""
+    kernel, Qwen-Image-2.1's gate and MiniMax-H3's gate kernels, against the
+    all-reduce followed by the unfused kernels."""
     import torch.distributed as dist
 
     from sglang.multimodal_gen.runtime.distributed.parallel_state import (
@@ -209,9 +210,19 @@ def _tp_worker() -> int:
     torch.set_grad_enabled(False)  # as when serving; the staged GEMM needs it
     maybe_init_distributed_environment_and_model_parallel(tp_size=_WORLD, sp_size=1)
 
-    from sglang.kernels.ops.diffusion import residual_gate_add
+    from sglang.kernels.kda_kernels.residual_gate_add_jit import _route
+    from sglang.kernels.ops.diffusion import (
+        can_use_indexed_gate_rmsnorm_scale_shift,
+        indexed_gate_bf16,
+        indexed_gate_bf16_,
+        indexed_gate_rmsnorm_scale_shift_,
+        residual_gate_add,
+        rmsnorm_tanh_residual,
+    )
+    from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
     from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_partial import (
         TP_PEER_PARTIALS,
+        row_parallel_deferred,
     )
     from sglang.multimodal_gen.runtime.layers.linear import RowParallelLinear
     from sglang.multimodal_gen.runtime.models.dits.qwen_image21 import (
@@ -219,7 +230,6 @@ def _tp_worker() -> int:
     )
     from sglang.multimodal_gen.runtime.models.dits.zimage import (
         ZImageRMSNorm,
-        zimage_peer_partial_rmsnorm_tanh_mul_add,
         zimage_rmsnorm_scale,
         zimage_rmsnorm_tanh_mul_add,
     )
@@ -261,16 +271,19 @@ def _tp_worker() -> int:
                 x_ref = zimage_rmsnorm_tanh_mul_add(reduced, gate, residual, norm)
                 z_ref = zimage_rmsnorm_scale(x_ref, scale, scale_norm)
 
-                x = zimage_peer_partial_rmsnorm_tanh_mul_add(
-                    layer, hidden, gate, residual, norm
-                )
-                pair = zimage_peer_partial_rmsnorm_tanh_mul_add(
-                    layer, hidden, gate, residual, norm, scale, scale_norm
-                )
                 where = f"dim={dim} batch={batch} tokens={tokens} bias={bias}"
-                if x is None or pair is None:
+                partial = row_parallel_deferred(layer, hidden, residual)
+                if not isinstance(partial, PartialSum):
                     failures.append(f"declined {where}")
                     continue
+                weight = norm.weight.data.contiguous()
+                if rmsnorm_tanh_residual(partial, gate, residual, weight, 1e-5) is None:
+                    failures.append(f"norm kernel rejected the partials {where}")
+                x = zimage_rmsnorm_tanh_mul_add(partial, gate, residual, norm)
+                partial = row_parallel_deferred(layer, hidden, residual)
+                pair = zimage_rmsnorm_tanh_mul_add(
+                    partial, gate, residual, norm, True, scale, scale_norm
+                )
                 if not torch.equal(raw(x), raw(x_ref)):
                     failures.append(f"residual {where}")
                 if not torch.equal(raw(pair[0]), raw(x_ref)):
@@ -285,8 +298,70 @@ def _tp_worker() -> int:
                 gated = projected_residual_gate_add(layer, hidden, residual, tanh_gate)
                 if TP_PEER_PARTIALS.calls == calls:
                     failures.append(f"gate declined {where}")
+                if _route(residual, partial.mine, tanh_gate, partial.theirs) is None:
+                    failures.append(f"gate kernel rejected the partials {where}")
                 if not torch.equal(raw(gated), raw(gated_ref)):
                     failures.append(f"gate {where}")
+
+    # MiniMax-H3: out_proj -> gate + norm2 modulation, fc2 -> gate, per-token
+    # rows of small AdaLN tables picked by index; H3's 5376-wide rows (three
+    # 2048-column tiles, the last one masked) and a narrower power of two
+    for dim, tokens in ((5376, 4133), (5376, 77), (1024, 2048)):
+        shared = torch.Generator(device="cuda").manual_seed(11)
+        mine = torch.Generator(device="cuda").manual_seed(200 + rank)
+
+        def randn(*shape, generator):
+            return torch.randn(
+                *shape, dtype=torch.bfloat16, device="cuda", generator=generator
+            )
+
+        layer = RowParallelLinear(2048, dim, bias=False, input_is_parallel=True)
+        layer.weight.data = randn(dim, 1024, generator=mine) / 32
+        tables = 6
+        gate = randn(tables, dim, generator=shared)
+        # shift and scale as the chunk views of one [tables, 2 * dim] tensor
+        shift, scale = (0.1 * randn(tables, 2 * dim, generator=shared)).chunk(2, -1)
+        weight = 1 + 0.1 * randn(dim, generator=shared)
+        indices = torch.randint(
+            0, tables, (tokens,), device="cuda", generator=shared
+        ).to(torch.int64)
+        for _ in range(3):
+            hidden = randn(tokens, 1024, generator=mine)
+            residual = randn(tokens, dim, generator=shared)
+            reduced, _ = layer(hidden)
+            where = f"h3 dim={dim} tokens={tokens}"
+
+            x_ref = indexed_gate_bf16_(residual.clone(), gate, reduced, indices)
+            partial = row_parallel_deferred(layer, hidden, residual)
+            if not isinstance(partial, PartialSum):
+                failures.append(f"declined {where}")
+                continue
+            x = indexed_gate_bf16_(residual.clone(), gate, partial, indices)
+            if not torch.equal(raw(x), raw(x_ref)):
+                failures.append(f"gate {where}")
+            # out of place, as with Cache-DiT attached
+            if not torch.equal(
+                raw(indexed_gate_bf16(residual, gate, partial, indices)), raw(x_ref)
+            ):
+                failures.append(f"gate out of place {where}")
+
+            x_ref = residual.clone()
+            y_ref = indexed_gate_rmsnorm_scale_shift_(
+                x_ref, gate, reduced, weight, shift, scale, indices, 1e-6
+            )
+            partial = row_parallel_deferred(layer, hidden, residual)
+            if not can_use_indexed_gate_rmsnorm_scale_shift(
+                residual, gate, partial, weight, shift, scale, indices
+            ):
+                failures.append(f"gate + norm2 operands rejected {where}")
+            x = residual.clone()
+            y = indexed_gate_rmsnorm_scale_shift_(
+                x, gate, partial, weight, shift, scale, indices, 1e-6
+            )
+            if not torch.equal(raw(x), raw(x_ref)):
+                failures.append(f"gate + norm2 residual {where}")
+            if not torch.equal(raw(y), raw(y_ref)):
+                failures.append(f"gate + norm2 modulation {where}")
 
     # both arms taking the all-reduce would pass while testing nothing
     if not TP_PEER_PARTIALS.inited or not TP_PEER_PARTIALS.calls:
@@ -334,9 +409,9 @@ class TestIpcA2ATwoGpu(CustomTestCase):
             text=True,
             timeout=1200,
         )
-        print(proc.stdout[-4000:])
+        print(proc.stdout if proc.returncode else proc.stdout[-4000:])
         if proc.returncode != 0:
-            print(proc.stderr[-4000:], file=sys.stderr)
+            print(proc.stderr, file=sys.stderr)
         self.assertEqual(proc.returncode, 0, "IPC all-to-all diverged from NCCL")
         self.assertIn("IPC_A2A_PARITY PASS", proc.stdout)
 
@@ -359,9 +434,9 @@ class TestIpcA2ATwoGpu(CustomTestCase):
             text=True,
             timeout=1200,
         )
-        print(proc.stdout[-4000:])
+        print(proc.stdout if proc.returncode else proc.stdout[-4000:])
         if proc.returncode != 0:
-            print(proc.stderr[-4000:], file=sys.stderr)
+            print(proc.stderr, file=sys.stderr)
         self.assertEqual(proc.returncode, 0, "peer partials diverged from all-reduce")
         self.assertIn("TP_PEER_PARTIALS_PARITY PASS", proc.stdout)
 
