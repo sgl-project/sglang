@@ -131,11 +131,12 @@ def _drive(
     )
 
     def insert(tokens):
-        indices = allocator.alloc(len(tokens))
-        result = cache.insert(
-            InsertParams(key=RadixKey(array("q", tokens)), value=indices)
+        # The cache frees the duplicate prefix of the inserted value itself.
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", tokens)), value=allocator.alloc(len(tokens))
+            )
         )
-        allocator.free(indices[: result.prefix_len])
 
     prefix = list(range(1, 5))
     old_suffix = list(range(100, 116))
