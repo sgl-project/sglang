@@ -87,6 +87,13 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     draft_folds_static_commit,
     target_model_type,
 )
+from sglang.srt.speculative.dspark_components.dspark_verify_width import (
+    VerifyWidthController,
+    narrow_verify_window,
+    parse_verify_widths,
+    use_verify_width_runtime,
+    verify_width_unsupported_reason,
+)
 from sglang.srt.speculative.online_acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
@@ -618,6 +625,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 self.draft_model.prune_to_ctx_kv_injection()
 
         self._bind_runtime()
+        self._verify_width = self._maybe_build_verify_width_controller()
 
     def _bind_runtime(self) -> None:
         """Before either graph captures: a megakernel runtime's graph runners replace
@@ -647,6 +655,75 @@ class DSparkWorkerV2(BaseSpecWorker):
 
     def _on_prefill_target_hidden(self, batch, target_hidden):
         pass
+
+    def _maybe_build_verify_width_controller(self) -> Optional[VerifyWidthController]:
+        widths = parse_verify_widths(
+            envs.SGLANG_DSPARK_VERIFY_WIDTHS.get(),
+            full_width=self.verify_num_draft_tokens,
+        )
+        if not widths:
+            return None
+        unsupported = verify_width_unsupported_reason(
+            mode_value=self._verify_planner.mode_value,
+            attn_dp_enabled=get_parallel().attn_dp_enabled,
+            pp_size=get_parallel().pp_size,
+            target_is_mambaish=(
+                mambaish_config(self.target_worker.model_runner.model_config)
+                is not None
+            ),
+            simulate_acc_len=self._simulate_acc_len,
+            defers_draft_kv=self._deferred_draft_kv is not None,
+            debug_observers=bool(
+                envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.get()
+                or envs.SGLANG_DSPARK_DEBUG_DUMP.get()
+                or envs.SGLANG_DSPARK_STS_COLLECT_PATH.get()
+                or envs.SGLANG_DSPARK_BLOCK_ACCEPT_ESTIMATE_PATH.get()
+            ),
+            megakernel_runtime=self._runtime is not None,
+        )
+        if unsupported:
+            raise ValueError(f"SGLANG_DSPARK_VERIFY_WIDTHS: {unsupported}.")
+        return VerifyWidthController(
+            widths=widths,
+            full_width=self.verify_num_draft_tokens,
+            forced_width=envs.SGLANG_DSPARK_FORCE_VERIFY_WIDTH.get(),
+            max_bs=envs.SGLANG_DSPARK_VERIFY_WIDTH_MAX_BS.get(),
+        )
+
+    def _make_width_epilogue(self, width: int, max_bs: int) -> DsparkVerifyEpilogue:
+        """An extra width's epilogue: the full width's settings, its own buffers, and
+        the full width's FutureMap relay."""
+        relay = self._verify_epilogue.future_relay
+        if relay is None and self._verify_epilogue_kwargs["post_fold"]:
+            # A second relay would replace the one the FutureMap adopted.
+            raise RuntimeError(
+                "SGLANG_DSPARK_VERIFY_WIDTHS: the full-width verify graphs did not "
+                "build the FutureMap relay before the extra widths."
+            )
+        epilogue = DsparkVerifyEpilogue(
+            max_bs=max_bs,
+            verify_num_draft_tokens=width,
+            **self._verify_epilogue_kwargs,
+        )
+        epilogue.future_relay = relay
+        return epilogue
+
+    def _select_verify_width(self, batch: ScheduleBatch, bs: int):
+        """Logprob, sampling-mask, sampled and logit-editing steps (grammar,
+        watermark, penalties, logit bias) keep the full width: they read full-width
+        verify rows."""
+        if self._verify_width is None:
+            return self.verify_num_draft_tokens, None
+        sampling_info = batch.sampling_info
+        eligible = not batch.return_logprob and (
+            sampling_info is None
+            or (
+                sampling_info.facts.all_greedy
+                and sampling_info.sampling_mask_batch_indices is None
+                and not sampling_info.facts.edits_logits
+            )
+        )
+        return self._verify_width.select(bs=bs, eligible=eligible)
 
     def _build_acceptance_estimator(self) -> Optional[OnlineAcceptanceEstimator]:
         if (
@@ -797,6 +874,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
             if deferred_draft_kv is not None:
                 deferred_draft_kv.disarm()
+        if self._verify_width is not None:
+            self._verify_width.build_runtimes(
+                model_runner=self.target_worker.model_runner,
+                capture_graphs=self._decode_graph_allowed,
+                full_epilogue=self._verify_epilogue,
+                make_epilogue=self._make_width_epilogue,
+            )
 
     def _maybe_build_draft_sampler(self):
         return maybe_build_draft_sampler(
@@ -1146,6 +1230,12 @@ class DSparkWorkerV2(BaseSpecWorker):
             bonus=draft_input.bonus_tokens.view(-1) if anchor_ids is not None else None,
             anchor_ids=anchor_ids,
         )
+        verify_width, width_runtime = self._select_verify_width(batch, bs)
+        step_window = (
+            verify_window
+            if width_runtime is None
+            else narrow_verify_window(verify_window, verify_width)
+        )
         if self._verify_inputs_ready is not None:
             # The verify's inputs are final here; the early metadata waits for this.
             self._verify_inputs_ready.record()
@@ -1185,11 +1275,14 @@ class DSparkWorkerV2(BaseSpecWorker):
                 anchor_prepared=anchor_ids is not None,
             )
         if self._verify_inputs_ready is not None:
-            self._stage_target_verify_metadata(
-                batch=batch,
-                verify_window=verify_window,
-                seq_lens_cpu=window_seq_lens_cpu,
-            )
+            with use_verify_width_runtime(
+                self.target_worker.model_runner, width_runtime
+            ):
+                self._stage_target_verify_metadata(
+                    batch=batch,
+                    verify_window=step_window,
+                    seq_lens_cpu=window_seq_lens_cpu,
+                )
         draft_block_ids = proposal.draft_block_ids
         draft_block = proposal.draft_block
         draft_tokens = draft_block.draft_tokens
@@ -1262,6 +1355,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                         else simulate_bonus_sampling_info.temperatures[:bs]
                     ),
                 )
+        step_epilogue = (
+            self._verify_epilogue if width_runtime is None else width_runtime.epilogue
+        )
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
                 target_verify, hidden_strided = self._verify_executor.run_compact(
@@ -1276,20 +1372,24 @@ class DSparkWorkerV2(BaseSpecWorker):
                 )
             else:
                 if (
-                    self._verify_epilogue is not None
+                    step_epilogue is not None
                     and self._verify_planner.mode_value == "static"
                 ):
-                    self._verify_epilogue.begin_static_step(bs, fold_eligible)
-                target_verify = self._verify_executor.run_non_compact(
-                    batch=batch,
-                    draft_input=draft_input,
-                    verify_ids_2d=verify_ids_2d,
-                    verify_window=verify_window,
-                )
+                    step_epilogue.begin_static_step(bs, fold_eligible)
+                with use_verify_width_runtime(
+                    self.target_worker.model_runner, width_runtime
+                ):
+                    target_verify = self._verify_executor.run_non_compact(
+                        batch=batch,
+                        draft_input=draft_input,
+                        verify_ids_2d=verify_ids_2d,
+                        verify_window=step_window,
+                        verify_width=verify_width,
+                    )
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
-        epilogue = self._verify_executor.verify_epilogue
+        epilogue = step_epilogue
         folded_accept = (
             fold_eligible
             and can_run_cuda_graph
@@ -1343,6 +1443,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 prefix_lens=prefix_lens,
                 draft_tokens=draft_tokens,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+                verify_width=verify_width,
+                epilogue=step_epilogue,
             )
         accept = verify.commit(accept, logits_output=logits_output)
         if batch.hisparse_coordinator is not None:
@@ -1373,7 +1475,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             sampling_info,
             next_token_logits=logits_output.next_token_logits,
             draft_input=draft_input,
-            draft_token_num=self.verify_num_draft_tokens,
+            draft_token_num=verify_width,
             bs=bs,
             greedy_mask=draft_block.greedy_mask,
         )
@@ -1411,7 +1513,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     batch=batch,
                     layout=layout,
                     hidden_strided=hidden_strided,
-                    verify_window=verify_window,
+                    verify_window=step_window,
                     logits_output=logits_output,
                     commit_lens=accept.accept_lens,
                     bs=bs,
@@ -1455,14 +1557,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             next_token_ids=accept.tokens.reshape(-1),
             accept_lens=accept.accept_lens,
             block_accept_lens=self._block_accept_lens(
-                accept=accept, folded_accept=graph_accept, bs=bs
+                accept=accept, folded_accept=graph_accept, bs=bs, epilogue=epilogue
             ),
             cap_lens=(
                 layout.verify_lens.to(torch.int32) if layout is not None else None
             ),
             can_run_cuda_graph=can_run_cuda_graph,
             next_draft_input=next_draft_input,
-            speculative_num_draft_tokens=int(self.verify_num_draft_tokens),
+            speculative_num_draft_tokens=int(verify_width),
             new_seq_lens=accept.new_seq_lens,
         )
 
@@ -1523,10 +1625,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "Simulated acceptance drawn ahead of the draft launch (first step)."
             )
 
-    def _block_accept_lens(self, *, accept, folded_accept: bool, bs: int):
+    def _block_accept_lens(self, *, accept, folded_accept: bool, bs: int, epilogue):
         in_graph = (
-            self._verify_epilogue.read_block_accept_lens(bs)
-            if folded_accept and self._verify_epilogue is not None
+            epilogue.read_block_accept_lens(bs)
+            if folded_accept and epilogue is not None
             else None
         )
         if in_graph is not None:
