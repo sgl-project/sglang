@@ -87,6 +87,24 @@ def _default_quantized_attention_backend(
     return AttentionBackendEnum.FA
 
 
+def _transformer_replicated_load_group(
+    server_args: ServerArgs,
+    *,
+    use_fsdp: bool,
+    gguf_file: str | None,
+    direct_gpu_weight_loading: bool,
+    checkpoint_load_device: torch.device,
+):
+    if (
+        use_fsdp
+        or server_args.ep_size > 1
+        or gguf_file is not None
+        or direct_gpu_weight_loading
+    ):
+        return None
+    return replicated_load_group(server_args, checkpoint_load_device)
+
+
 def _warn_if_expected_param_dtype_missing(
     model: torch.nn.Module, expected_dtype: torch.dtype | None
 ) -> None:
@@ -566,12 +584,12 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
             )
 
         # every rank loads this DiT whole from the same safetensors files
-        replicated_group = (
-            None
-            if use_fsdp or quant_spec.gguf_file is not None or direct_gpu_weight_loading
-            else replicated_load_group(
-                component_server_args, weight_load_plan.checkpoint_load_device
-            )
+        replicated_group = _transformer_replicated_load_group(
+            component_server_args,
+            use_fsdp=use_fsdp,
+            gguf_file=quant_spec.gguf_file,
+            direct_gpu_weight_loading=direct_gpu_weight_loading,
+            checkpoint_load_device=weight_load_plan.checkpoint_load_device,
         )
         quantized_attn_backend = _default_quantized_attention_backend(
             quant_spec, component_server_args

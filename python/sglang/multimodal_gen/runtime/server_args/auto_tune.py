@@ -35,6 +35,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.model_overlay import resolve_model_overlay
 from sglang.multimodal_gen.runtime.utils.precision import (
     resolve_component_precision,
+    resolve_component_precision_override,
     resolve_precision,
 )
 
@@ -47,6 +48,16 @@ logger = init_logger(__name__)
 AUTO_DIT_MAX_DEVICE_FRACTION = 0.8
 # auto keeps every component resident once the least-free GPU holds all weights this many times
 AUTO_ALL_RESIDENT_WEIGHT_MULTIPLE = 2
+
+
+def _resolve_all_resident_component_precision(args: ServerArgs, name: str):
+    if is_dit_component_name(name):
+        return (
+            resolve_component_precision_override(args, name)
+            or resolve_component_precision_override(args, "dit")
+            or resolve_component_precision(args, name)
+        )
+    return resolve_component_precision(args, name)
 
 
 def _uses_svdquant(nunchaku_config) -> bool:
@@ -942,7 +953,7 @@ class ServerArgsAutoTuner:
             if name in unloaded:
                 continue
             # loaded in the component's configured precision, else as stored
-            dtype = resolve_component_precision(args, name)
+            dtype = _resolve_all_resident_component_precision(args, name)
             nbytes = num_params * dtype.itemsize if dtype is not None else stored_bytes
             weight_bytes += (
                 nbytes * self._dit_share_per_gpu()
@@ -955,7 +966,7 @@ class ServerArgsAutoTuner:
                 return False
             num_params, stored_bytes = transformer_size
             for name in extra_dits:
-                dtype = resolve_component_precision(args, name)
+                dtype = _resolve_all_resident_component_precision(args, name)
                 nbytes = (
                     num_params * dtype.itemsize if dtype is not None else stored_bytes
                 )
@@ -1114,7 +1125,7 @@ class ServerArgsAutoTuner:
             name_suffixes=tp_suffixes,
         )
         if tp_sharded is None:
-            return share
+            tp_sharded = 0
         # Keep non-TP, non-EP parameters replicated on every rank
         replicated = max(0, total - routed - tp_sharded)
         return (replicated + tp_sharded / tp_size + routed / ep_size) / total

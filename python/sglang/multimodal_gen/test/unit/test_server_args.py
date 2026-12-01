@@ -2971,17 +2971,31 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 self.assertNotIn("dit", args.layerwise_offload_components or [])
 
     def test_auto_sizes_an_expert_parallel_dit_by_its_local_experts(self):
-        cfg = LingBotVideoMoEPipelineConfig()
-        deployment = cfg.get_model_deployment_config()
+        weights = {
+            "blocks.0.ffn.experts.w1": 28_991_000_000,
+            "blocks.0.attn.to_q.weight": 200_000_000,
+            "blocks.0.attn.to_q.bias": 5_000_000,
+            "blocks.0.attn.to_k.weight": 200_000_000,
+            "blocks.0.attn.to_k.bias": 5_000_000,
+            "blocks.0.attn.to_v.weight": 200_000_000,
+            "blocks.0.attn.to_v.bias": 5_000_000,
+            "blocks.0.attn.to_out.weight": 190_000_000,
+            "blocks.0.ffn.router.weight": 289_000_000,
+        }
 
-        def params(*_args, name_suffixes=None, **_kwargs):
-            if name_suffixes is None:
-                return 30_085_000_000
-            if name_suffixes == deployment.expert_parallel_param_suffixes:
-                return 28_991_000_000
-            if name_suffixes == deployment.tensor_parallel_param_suffixes:
-                return 805_000_000
-            return 0
+        def make_params(fail_tp=False):
+            def params(*_args, name_suffixes=None, **_kwargs):
+                if name_suffixes is None:
+                    return sum(weights.values())
+                if fail_tp and ".attn.to_q.weight" in name_suffixes:
+                    return None
+                return sum(
+                    count
+                    for name, count in weights.items()
+                    if name.endswith(name_suffixes)
+                )
+
+            return params
 
         sizes = {
             "transformer": (30_085_000_000, 60_170_000_000),
@@ -2991,38 +3005,72 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
         for (
             available_gb,
             tp_size,
+            ep_size,
             checkpoint_sizes,
             pipeline_class_name,
+            component_precisions,
+            fail_tp,
             streams,
             dit_offload,
         ) in (
-            (30, 1, None, None, True, None),
-            (50, 1, None, None, False, None),
-            (79, 1, sizes, None, False, False),
-            (79, 1, sizes, "LingBotVideoRefinerPipeline", False, True),
-            (140, 1, sizes, "LingBotVideoRefinerPipeline", False, False),
-            (35.2, 2, None, None, True, None),
-            (24, 2, None, None, True, None),
+            (30, 1, 2, None, None, {}, False, True, None),
+            (50, 1, 2, None, None, {}, False, False, None),
+            (79, 1, 2, sizes, None, {}, False, False, False),
+            (79, 1, 2, sizes, None, {"dit": "fp32"}, False, False, True),
+            (
+                79,
+                1,
+                2,
+                sizes,
+                None,
+                {"transformer": "fp16", "dit": "fp32"},
+                False,
+                False,
+                False,
+            ),
+            (79, 1, 2, sizes, "LingBotVideoRefinerPipeline", {}, False, False, True),
+            (140, 1, 2, sizes, "LingBotVideoRefinerPipeline", {}, False, False, False),
+            (
+                140,
+                1,
+                2,
+                sizes,
+                "LingBotVideoRefinerPipeline",
+                {"dit": "fp32"},
+                False,
+                False,
+                True,
+            ),
+            (35.2, 2, 2, None, None, {}, False, True, None),
+            (35.45, 2, 2, None, None, {}, False, False, None),
+            (25, 4, 2, None, None, {}, True, True, None),
+            (50, 2, 1, None, None, {}, True, True, None),
+            (24, 2, 2, None, None, {}, False, True, None),
         ):
             with self.subTest(
                 available_gb=available_gb,
                 tp_size=tp_size,
+                ep_size=ep_size,
                 pipeline_class_name=pipeline_class_name,
+                component_precisions=component_precisions,
+                fail_tp=fail_tp,
             ):
                 kwargs = {
                     "model_path": "robbyant/lingbot-video-moe-30b-a3b",
                     "performance_mode": "auto",
-                    "num_gpus": 2 * tp_size,
+                    "num_gpus": ep_size * tp_size,
                     "tp_size": tp_size,
-                    "ulysses_degree": 2,
-                    "ep_size": 2,
+                    "ep_size": ep_size,
+                    "component_precisions": component_precisions,
                 }
+                if ep_size > 1:
+                    kwargs["ulysses_degree"] = ep_size
                 if pipeline_class_name is not None:
                     kwargs["pipeline_class_name"] = pipeline_class_name
                 args = self._from_dict_with_pipeline_config(
                     LingBotVideoMoEPipelineConfig(),
                     available_memory_gb=available_gb,
-                    dit_parameter_count=Mock(side_effect=params),
+                    dit_parameter_count=Mock(side_effect=make_params(fail_tp)),
                     checkpoint_sizes=checkpoint_sizes,
                     kwargs=kwargs,
                 )

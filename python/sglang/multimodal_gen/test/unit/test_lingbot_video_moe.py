@@ -38,6 +38,9 @@ from sglang.multimodal_gen.runtime.layers.moe import (
     MoeExpertParallelInfo,
     resolve_moe_expert_parallel,
 )
+from sglang.multimodal_gen.runtime.loader.component_loaders import (
+    transformer_loader,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
 )
@@ -752,6 +755,31 @@ def test_expert_parallel_shards_tile_the_dense_checkpoint():
                             ep_info=_ep_info(ep_size, rank, num_experts),
                         )
                     )
+
+    sentinel_group = object()
+    with patch.object(
+        transformer_loader, "replicated_load_group", return_value=sentinel_group
+    ):
+        assert (
+            transformer_loader._transformer_replicated_load_group(
+                SimpleNamespace(ep_size=1),
+                use_fsdp=False,
+                gguf_file=None,
+                direct_gpu_weight_loading=False,
+                checkpoint_load_device=torch.device("cuda", 0),
+            )
+            is sentinel_group
+        )
+        assert (
+            transformer_loader._transformer_replicated_load_group(
+                SimpleNamespace(ep_size=2),
+                use_fsdp=False,
+                gguf_file=None,
+                direct_gpu_weight_loading=False,
+                checkpoint_load_device=torch.device("cuda", 0),
+            )
+            is None
+        )
 
 
 def test_lingbot_uses_model_level_sequence_sharding():
