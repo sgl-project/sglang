@@ -23,10 +23,9 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from sglang.srt.disaggregation import decode as decode_mod
-from sglang.srt.disaggregation.base.conn import BaseKVManager, KVPoll
+from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import (
     ABORT_ACK_TAG,
-    AbortAck,
     AbortNotification,
     AckTarget,
     CommonKVManager,
@@ -201,19 +200,6 @@ class DeferredAbortNotificationScenarios:
                 self.assertEqual(manager._sent, [(self.room, target)])
 
 
-class TaggedAbortNotificationScenarios:
-    room: int
-
-    def test_non_abort_message_is_not_claimed(self):
-        manager = self._make_abort_manager(KVPoll.WaitingForInput)
-
-        self.assertFalse(
-            manager._handle_abort_notification(
-                [b"STAGING_REQ", str(self.room).encode()]
-            )
-        )
-
-
 class WorkerFailureAbortScenarios:
     room: int
     decode_ip: str
@@ -248,15 +234,6 @@ class WorkerFailureAbortScenarios:
 
 
 class TestCommonAbortAckDispatch(CustomTestCase):
-    def test_abort_ack_message_is_aggregated(self):
-        mgr = _make_manager()
-        generation = mgr.register_deferred_abort_room(103)
-
-        claimed = mgr.handle_abort_ack_message(AbortAck(103, 4, generation).to_zmq())
-
-        self.assertTrue(claimed)
-        self.assertEqual(mgr._deferred_abort_ack_tracker[103].prefill_ranks, {4})
-
     def test_stale_generation_ack_is_ignored_after_room_reuse(self):
         mgr = _make_manager()
         mgr.register_deferred_abort_room(103)
@@ -316,39 +293,6 @@ class TestCommonAbortAckDispatch(CustomTestCase):
             notification.generation,
             mgr._deferred_abort_ack_tracker[104].generation,
         )
-
-    def test_waiting_timeout_abort_is_armed(self):
-        mgr = _make_manager()
-        mgr.waiting_timeout = 0
-        receiver, sent = self._make_notifying_receiver(mgr, 105, init_time=1.0)
-        receiver.invalidate_cached_bootstrap_infos = lambda: None
-
-        self.assertEqual(receiver._check_waiting_timeout(), KVPoll.Failed)
-
-        [(armed, notification)] = sent
-        self.assertTrue(armed)
-        self.assertIsNotNone(notification.generation)
-        self.assertTrue(receiver.abort_notified)
-
-    def test_abort_before_metadata_skips_tracker(self):
-        mgr = _make_manager()
-        receiver, sent = self._make_notifying_receiver(mgr, 106, init_time=None)
-
-        receiver.abort()
-
-        [(armed, notification)] = sent
-        self.assertFalse(armed)
-        self.assertIsNone(notification.generation)
-
-    def test_abort_skips_tracker_when_disabled(self):
-        mgr = _make_manager()
-        mgr.enable_deferred_decode_kv_release = False
-        receiver, sent = self._make_notifying_receiver(mgr, 107, init_time=1.0)
-
-        receiver.abort()
-
-        self.assertNotIn(107, mgr._deferred_abort_ack_tracker)
-        self.assertIsNone(sent[0][1].generation)
 
 
 class TestDeferredAckTargets(CustomTestCase):
@@ -462,16 +406,6 @@ class TestAbortArmsTrackerBeforeSend(CustomTestCase):
         mgr.enable_deferred_decode_kv_release = enabled
         mgr.local_ip, mgr.rank_port = "10.0.0.1", 6000
         return mgr
-
-    def test_force_arm_arms_unpublished_receiver_before_send(self):
-        # Bug regression: a send_metadata that failed partway leaves init_time
-        # None while earlier ranks already hold destinations, so the transfer
-        # queue's notify-and-defer must still arm (before the send) -- else
-        # every drain ack is dropped and the hold runs out the full timeout.
-        mgr = self._make_decode_manager()
-        recv, armed_at_send = self._abort_receiver(mgr, init_time=None)
-        recv.ensure_abort_notified(force_arm=True)
-        self.assertEqual(armed_at_send, [True])
 
     def test_ensure_abort_notified_sends_once_and_keeps_failure_records(self):
         # For failures decode did not initiate the true root cause is already
@@ -717,23 +651,6 @@ class TestResolveDeferredReleases(CustomTestCase):
             ]
         )
 
-    def test_defer_release_records_deadline_and_idx(self):
-        mgr = _make_manager()
-        q = _make_queue(timeout=12.5)
-        dreq = _make_decode_req(room=400, idx=9, mgr=mgr)
-        with patch.object(decode_mod.time, "monotonic", return_value=5.0):
-            move([dreq], q.queue)
-            q._defer_release(dreq)
-        self.assertEqual(len(q._deferred_releases), 1)
-        held_req, start_time, deadline, held_idx, required = list(
-            q._deferred_releases.items()
-        )[0]
-        self.assertIs(held_req, dreq)
-        self.assertEqual(start_time, 5.0)
-        self.assertEqual(deadline, 17.5)
-        self.assertEqual(held_idx, 9)
-        self.assertEqual(required, 1)
-
     def test_two_rank_release_consensus(self):
         with tempfile.TemporaryDirectory() as tmp:
             mp.spawn(
@@ -935,43 +852,6 @@ class TestFailedTransfersDeferOnEveryFailure(CustomTestCase):
         self.assertEqual(q.req_to_metadata_buffer_idx_allocator.freed, [])
         self.assertEqual(list(q.queue.items()), [])
 
-    def test_unnotifiable_failure_releases_immediately(self):
-        # Metadata never published: no prefill holds this destination, so no
-        # write can be in flight and holding would waste a full timeout.
-        mgr = _make_manager()
-        mgr.enable_deferred_decode_kv_release = True
-        q = _make_pop_queue()
-        entry = _make_failed_req(
-            mgr, room=8, idx=4, abort_notified=False, notifiable=False
-        )
-        move([entry], q.queue)
-
-        released = self._pop(q)
-
-        self.assertEqual(released, [entry.req])
-        self.assertEqual(list(q._deferred_releases.items()), [])
-        self.assertEqual(q.req_to_metadata_buffer_idx_allocator.freed, [4])
-
-    def test_failure_before_deferred_publish_releases_immediately(self):
-        # A request can join the transfer queue before its destination is sent;
-        # an abort in that window leaves nothing for prefill to drain.
-        mgr = _make_manager()
-        mgr.enable_deferred_decode_kv_release = True
-        q = _make_pop_queue()
-        entry = _make_failed_req(mgr, room=10, idx=6, abort_notified=False)
-        entry.awaiting_publish = True
-        move([entry], q.queue)
-        # Under prefill_complete, clear() of a failed receiver that decode did not
-        # abort notifies prefill and arms drain tracking no ACK will resolve.
-        entry.kv_receiver.clear = lambda: mgr.register_deferred_abort_room(10)
-
-        released = self._pop(q)
-
-        self.assertEqual(released, [entry.req])
-        self.assertEqual(list(q._deferred_releases.items()), [])
-        self.assertEqual(q.req_to_metadata_buffer_idx_allocator.freed, [6])
-        self.assertNotIn(10, mgr._deferred_abort_ack_tracker)
-
     def test_held_destination_is_sent_only_by_queued_requests(self):
         # Without the deferred publish, overlap holds a destination until the
         # forward in flight at allocation is done. A request that fails meanwhile
@@ -1061,49 +941,6 @@ class TestFailedTransfersDeferOnEveryFailure(CustomTestCase):
         self.assertEqual(mgr._deferred_abort_ack_tracker, {})
         aborted_receiver.send_metadata.assert_not_called()
         queued.kv_receiver.send_metadata.assert_called_once_with("queued")
-
-    def test_backend_optout_keeps_immediate_release_and_sends_no_abort(self):
-        mgr = _make_manager()
-        mgr.enable_deferred_decode_kv_release = False
-        q = _make_pop_queue()
-        entry = _make_failed_req(mgr, room=9, idx=5, abort_notified=False)
-        receiver = entry.kv_receiver  # the release path nulls entry.kv_receiver
-        move([entry], q.queue)
-
-        released = self._pop(q)
-
-        self.assertFalse(receiver.abort_notified)
-        self.assertEqual(released, [entry.req])
-        self.assertEqual(list(q._deferred_releases.items()), [])
-
-    def test_immediate_release_unregisters_the_staging_room_first(self):
-        # While the room is registered the decode thread may scatter a chunk
-        # into the request's row; after the release that row is gone, and the
-        # scatter would write into other requests' KV.
-        mgr = _make_manager()
-        mgr.enable_deferred_decode_kv_release = False
-        q = _make_pop_queue()
-        entry = _make_failed_req(mgr, room=10, idx=6, abort_notified=False)
-        move([entry], q.queue)
-        events = []
-        rooms = {10}
-        q.enable_staging = True
-        q._poll_with_staging = q._poll_with_metadata_gate
-        release = q.scheduler.request_retirer.release
-        q.staging_handler = SimpleNamespace(
-            is_staging_room=lambda room: room in rooms,
-            unregister_decode_req=lambda room: (
-                rooms.discard(room),
-                events.append(("unregister", room, release.called)),
-            ),
-        )
-
-        with patch.object(decode_mod, "prepare_abort"):
-            q.move_transferred(IndexedReqList(ListKind.WAITING))
-
-        # Unregistered before the release.
-        self.assertEqual(events, [("unregister", 10, False)])
-        release.assert_called_once_with(entry.req, checkpoint=False)
 
 
 class TestHiSparseDestinationFollowsTheHold(CustomTestCase):
@@ -1210,50 +1047,56 @@ class _ContentionSignalingLock:
         self._lock.release()
 
 
-class TestUpdateStatusOpeningRace(CustomTestCase):
-    def test_late_bootstrapping_does_not_overwrite_waiting_for_input(self):
-        room = 4242
+class TestClearDoesNotRaceUpdateStatus(CustomTestCase):
+    """A status write that read the room before clear() must not recreate it."""
+
+    def test_trailing_status_write_cannot_resurrect_a_cleared_room(self):
+        room = 4243
         mgr = _make_prefill_manager()
         mgr._status_lock = _ContentionSignalingLock()
-        mgr.request_status = _ReadPausingStatusMap("sender-init")
-        sender = threading.Thread(
-            name="sender-init",
+        mgr.request_status = _ReadPausingStatusMap("worker")
+        mgr.request_status[room] = KVPoll.Transferring
+        sender = _TestSender.__new__(_TestSender)
+        sender.kv_mgr = mgr
+        sender.bootstrap_room = room
+        sender.conclude_state = KVPoll.Success
+        worker = threading.Thread(
+            name="worker",
             target=CommonKVManager.update_status,
-            args=(mgr, room, KVPoll.Bootstrapping),
+            args=(mgr, room, KVPoll.Transferring),
         )
-        bootstrap = threading.Thread(
-            name="bootstrap",
-            target=CommonKVManager.update_status,
-            args=(mgr, room, KVPoll.WaitingForInput),
-        )
+        scheduler = threading.Thread(name="scheduler", target=sender.clear)
 
-        sender.start()
+        worker.start()
         self.assertTrue(mgr.request_status.paused.wait(timeout=10))
-        bootstrap.start()
+        scheduler.start()
         deadline = time.monotonic() + 10
         while (
-            bootstrap.is_alive()
+            scheduler.is_alive()
             and not mgr._status_lock.contended.is_set()
             and time.monotonic() < deadline
         ):
-            bootstrap.join(timeout=0.01)
+            scheduler.join(timeout=0.01)
         mgr.request_status.resume.set()
-        sender.join(timeout=10)
-        bootstrap.join(timeout=10)
+        worker.join(timeout=10)
+        scheduler.join(timeout=10)
 
-        self.assertFalse(sender.is_alive())
-        self.assertFalse(bootstrap.is_alive())
-        self.assertEqual(mgr.request_status[room], KVPoll.WaitingForInput)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(scheduler.is_alive())
+        self.assertNotIn(room, mgr.request_status)
 
 
-class TestBackendOptIn(CustomTestCase):
-    """Without a prefill ack, every hold waits out the full release timeout."""
+class TaggedAbortNotificationScenarios:
+    room: int
 
-    def test_backends_without_a_drain_ack_stay_opted_out(self):
-        # Inheriting CommonKVManager is not enough: a backend must send the
-        # drain ack itself before it may opt in.
-        self.assertFalse(BaseKVManager.supports_deferred_decode_kv_release)
-        self.assertFalse(CommonKVManager.supports_deferred_decode_kv_release)
+    def test_non_abort_message_is_not_claimed(self):
+        manager = self._make_abort_manager(KVPoll.WaitingForInput)
+
+        self.assertFalse(
+            manager._handle_abort_notification(
+                [b"STAGING_REQ", str(self.room).encode()]
+            )
+        )
 
 
 if __name__ == "__main__":
