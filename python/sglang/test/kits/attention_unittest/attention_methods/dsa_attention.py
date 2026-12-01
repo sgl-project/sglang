@@ -1802,7 +1802,6 @@ def run_dsa_forward(
     )
     q, _, _ = module.project_qkv(input_hidden)
     _, k, v = module.project_qkv(kv_hidden)
-    backend = fixture.backend
     attn_output = module.attn(q, k, v, batch, save_kv_cache=False)
     attn_output = attn_output.reshape(-1, case.num_heads * module.head_dim)
     return module.o_proj(attn_output)
