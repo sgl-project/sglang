@@ -35,6 +35,7 @@ class TestFlashInferCudaGraphMetadataReuse(CustomTestCase):
                 backend = FlashInferAttnBackend.__new__(FlashInferAttnBackend)
                 backend.decode_cuda_graph_metadata = {}
                 backend.prefill_cuda_graph_metadata = {}
+                backend.dllm_graph_ragged_wrappers = []
                 backend.draft_extend_cuda_graph_metadata = {}
                 backend.num_wrappers = 1
                 backend.max_kv_len = 4
@@ -70,6 +71,7 @@ class TestFlashInferCudaGraphMetadataReuse(CustomTestCase):
             with self.subTest(use_paged=use_paged):
                 backend = FlashInferAttnBackend.__new__(FlashInferAttnBackend)
                 backend.prefill_cuda_graph_metadata = {}
+                backend.dllm_graph_ragged_wrappers = []
                 backend.use_paged = use_paged
                 backend._create_prefill_wrappers = lambda bs, use_custom_mask=False: [
                     object()
