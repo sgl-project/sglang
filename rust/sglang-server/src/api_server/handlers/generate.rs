@@ -2,6 +2,7 @@
 //! stream adapters consume, and the per-call lifetime that owns cancellation.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -24,6 +25,16 @@ use crate::api_server::core::{
 };
 
 impl CoreHandle {
+    pub(crate) fn enable_request_journal(&self) {
+        self.inner
+            .generations
+            .0
+            .lock()
+            .unwrap()
+            .journal
+            .get_or_insert_with(Journal::default);
+    }
+
     pub(crate) async fn generate(
         &self,
         request: GenerateRequest,
@@ -506,6 +517,12 @@ impl CoreCall {
         )
     }
 
+    pub(crate) fn track_stream_disconnect(&mut self, timed_out: &Arc<AtomicBool>) {
+        if let Some(generation) = &mut self.runtime.generation {
+            generation.stream_timed_out = Some(Arc::clone(timed_out));
+        }
+    }
+
     /// ID that adapters should return to their client.
     pub(crate) fn public_id(&self) -> &str {
         self.runtime.rid.client_facing()
@@ -604,6 +621,12 @@ impl CoreCall {
 
 impl Drop for CoreCall {
     fn drop(&mut self) {
+        if self.events_finished
+            && let Some(generation) = &mut self.runtime.generation
+        {
+            // A runtime terminal (including a truncated response) is not a client disconnect.
+            generation.stream_timed_out = None;
+        }
         if let Some(metrics) = &self.metrics {
             metrics.call_dropped();
         }
@@ -659,7 +682,7 @@ type Entries = HashMap<String, HashMap<Rid, Entry>>;
 #[derive(Default)]
 struct GenerationRegistry {
     abortable: Entries,
-    journal: Journal,
+    journal: Option<Journal>,
 }
 
 /// How an explicit cancellation ends the calls it selects.
@@ -716,7 +739,10 @@ impl Generations {
         let admission = RequestAdmission::pending();
         let (cancelled, cancellation) = oneshot::channel();
         let mut registry = self.0.lock().unwrap();
-        let execution = registry.journal.register(rid.client_facing());
+        let execution = registry
+            .journal
+            .as_mut()
+            .and_then(|j| j.register(rid.client_facing()));
         registry
             .abortable
             .entry(rid.client_facing().into())
@@ -733,6 +759,7 @@ impl Generations {
             rid,
             admission,
             execution,
+            stream_timed_out: None,
             cancellation,
             observed: None,
             abort_all: false,
@@ -813,10 +840,8 @@ impl Generations {
                 entries.remove(rid.client_facing());
             }
         }
-        if let Some(execution) = execution {
-            registry
-                .journal
-                .finish(rid.client_facing(), execution, outcome);
+        if let (Some(execution), Some(journal)) = (execution, &mut registry.journal) {
+            journal.finish(rid.client_facing(), execution, outcome);
         }
     }
 
@@ -826,7 +851,13 @@ impl Generations {
         after: Option<u64>,
         limit: usize,
     ) -> Result<request_journal::Snapshot, request_journal::ReadError> {
-        self.0.lock().unwrap().journal.snapshot(rids, after, limit)
+        self.0
+            .lock()
+            .unwrap()
+            .journal
+            .as_ref()
+            .ok_or(request_journal::ReadError::Disabled)?
+            .snapshot(rids, after, limit)
     }
 }
 
@@ -837,6 +868,7 @@ pub(super) struct Generation {
     rid: Rid,
     pub(super) admission: RequestAdmission,
     execution: Option<u64>,
+    stream_timed_out: Option<Arc<AtomicBool>>,
     cancellation: oneshot::Receiver<(Cancellation, bool)>,
     /// The cancellation once observed. Preparation, submission and the
     /// response stream may each observe it, and a oneshot receiver must not
@@ -891,7 +923,12 @@ impl Generation {
 impl Drop for Generation {
     fn drop(&mut self) {
         if self.armed {
-            let outcome = if self.try_cancelled().is_some() {
+            let outcome = if self.try_cancelled().is_some()
+                || self
+                    .stream_timed_out
+                    .as_ref()
+                    .is_some_and(|timed_out| !timed_out.load(Ordering::Relaxed))
+            {
                 Outcome::Cancelled
             } else {
                 Outcome::Failed
@@ -981,6 +1018,21 @@ mod tests {
     use crate::tokenizer_manager::wiring::TmEvent;
     use bytes::Bytes;
     use std::time::Duration;
+
+    #[test]
+    fn disabled_journal_preserves_abort_registration_without_recording_executions() {
+        let registry = Generations::default();
+        let (abort_tx, _) = flume::unbounded();
+        let generation = registry.register(Rid::from_client("untracked"), abort_tx);
+        assert!(generation.execution.is_none());
+        assert!(!registry.is_empty());
+        drop(generation);
+        assert!(registry.is_empty());
+        assert_eq!(
+            registry.snapshot(&[], None, 1).unwrap_err(),
+            request_journal::ReadError::Disabled
+        );
+    }
 
     #[test]
     fn scheduler_status_is_classified_once_for_non_http_adapters() {

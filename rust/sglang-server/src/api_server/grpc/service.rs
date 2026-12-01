@@ -72,6 +72,12 @@ impl GrpcService {
         server_args: Arc<ServerArgs>,
         hicache_manager: Arc<HiCacheManager>,
     ) -> Self {
+        let request_status_key = std::env::var("SGLANG_GRPC_ADMIN_API_KEY")
+            .ok()
+            .filter(|k| !k.is_empty());
+        if request_status_key.is_some() {
+            core.enable_request_journal();
+        }
         Self {
             core,
             config: AdapterConfig {
@@ -85,9 +91,7 @@ impl GrpcService {
                 generation_policy: server_args.as_ref().into(),
             },
             hicache_manager,
-            request_status_key: std::env::var("SGLANG_GRPC_ADMIN_API_KEY")
-                .ok()
-                .filter(|value| !value.is_empty()),
+            request_status_key,
             chat_formatter: load_chat_support(&server_args),
             server_args,
         }
@@ -100,6 +104,7 @@ impl GrpcService {
         incremental_streaming_output: bool,
         response_timeout: Duration,
     ) -> Self {
+        core.enable_request_journal();
         // With an admin key, so the HiCache tests reach the scheduler.
         let args = ServerArgs {
             api_keys: crate::message::config::ApiKeys::new(None, Some("sk-admin".into())),
@@ -257,6 +262,7 @@ impl SglangService for GrpcService {
                 stream,
                 incremental: self.config.incremental_streaming_output,
                 with_index: is_batch,
+                track_disconnect: self.request_status_key.is_some(),
                 response_timeout: self.config.response_timeout,
                 created_at,
             },
@@ -339,6 +345,9 @@ impl SglangService for GrpcService {
             .request_status(request.into_inner())
             .map(Response::new)
             .map_err(|error| match error {
+                RequestStatusError::Disabled => {
+                    Status::failed_precondition("request journal is disabled")
+                }
                 RequestStatusError::Invalid(message) => Status::invalid_argument(message),
                 RequestStatusError::InstanceChanged => Status::failed_precondition(
                     "engine instance changed; reconcile from a new snapshot",
@@ -1839,6 +1848,12 @@ mod tests {
     #[tokio::test]
     async fn stream_drop_aborts_admitted_request() {
         let harness = Harness::new(1, false, Duration::from_secs(1));
+        let cursor = harness
+            .service
+            .core
+            .request_status(Default::default())
+            .unwrap()
+            .next_cursor;
         let mut stream = harness
             .service
             .generate(Request::new(ids_request(&[1], Some("cancel-me"))))
@@ -1853,6 +1868,16 @@ mod tests {
             .unwrap();
         assert!(stream.next().await.unwrap().is_ok());
         drop(stream);
+        let replay = harness
+            .service
+            .core
+            .request_status(api::GetRequestStatusRequest {
+                after: cursor,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(replay.terminal.len(), 1);
+        assert_eq!(replay.terminal[0].outcome, "cancelled");
         let abort = harness.abort_rx.recv_async().await.unwrap();
         assert_eq!(abort.rid().client_facing(), "cancel-me");
         assert!(harness.abort_rx.try_recv().is_err());
@@ -1905,6 +1930,12 @@ mod tests {
     #[tokio::test]
     async fn per_chunk_timeout_after_progress_returns_deadline_exceeded_and_aborts() {
         let harness = Harness::new(1, false, Duration::from_millis(10));
+        let cursor = harness
+            .service
+            .core
+            .request_status(Default::default())
+            .unwrap()
+            .next_cursor;
         let mut stream = harness
             .service
             .generate(Request::new(ids_request(&[1], Some("too-slow"))))
@@ -1922,6 +1953,16 @@ mod tests {
         let error = stream.next().await.unwrap().unwrap_err();
         assert_eq!(error.code(), Code::DeadlineExceeded);
         drop(stream);
+        let replay = harness
+            .service
+            .core
+            .request_status(api::GetRequestStatusRequest {
+                after: cursor,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(replay.terminal.len(), 1);
+        assert_eq!(replay.terminal[0].outcome, "failed");
         let abort = harness.abort_rx.recv_async().await.unwrap();
         assert_eq!(abort.rid().client_facing(), "too-slow");
     }

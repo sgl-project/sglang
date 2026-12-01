@@ -7,6 +7,7 @@ use super::request_journal::{MAX_PAGE_SIZE, MAX_RID_BYTES, Outcome, ReadError};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RequestStatusError {
+    Disabled,
     Invalid(&'static str),
     InstanceChanged,
     Expired,
@@ -57,6 +58,7 @@ impl CoreHandle {
             .generations
             .snapshot(&request.rids, after, limit)
             .map_err(|error| match error {
+                ReadError::Disabled => RequestStatusError::Disabled,
                 ReadError::Expired => RequestStatusError::Expired,
                 ReadError::Future => RequestStatusError::Invalid("cursor is ahead of the journal"),
                 ReadError::TooManyActive => RequestStatusError::TooManyActive,

@@ -31,6 +31,7 @@ pub(super) struct Terminal {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ReadError {
+    Disabled,
     Expired,
     Future,
     TooManyActive,
