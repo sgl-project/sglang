@@ -160,7 +160,7 @@ class TestDecodeRows(CustomTestCase):
 
     def test_each_launch_gets_its_own_penalties(self):
         """PenaltyRows caches its launch's penalties from the counts then."""
-        self.pool.penalty_status_pool = SimpleNamespace(kinds=[1])
+        self.pool.penalty_state_pool = SimpleNamespace(kinds=[1])
         self.reqs[1].penalty_index = 0
         self.pool.write([self.reqs[1]])
         batch = _batch(self.reqs)

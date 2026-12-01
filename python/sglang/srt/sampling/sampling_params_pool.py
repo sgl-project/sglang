@@ -23,7 +23,7 @@ import torch
 
 from sglang.srt.runtime_context import get_exec, get_spec
 from sglang.srt.sampling.logit_bias import LogitBiasRows, LogitBiasStore
-from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatusPool
+from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatePool
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.watermarking.runtime import (
@@ -152,7 +152,7 @@ class SamplingParamsPool:
         self.table = SamplingParamsTable(num_rows, device)
         self.logit_bias_store = LogitBiasStore(num_rows, device)
         # The pool the table's penalty indices point into.
-        self.penalty_status_pool = PenaltyStatusPool(vocab_size, device)
+        self.penalty_state_pool = PenaltyStatePool(vocab_size, device)
         self.top_ks_host = np.full(num_rows, TOP_K_ALL, dtype=np.int64)
         self.uses_top_p_host = np.zeros(num_rows, dtype=bool)
         self.uses_min_p_host = np.zeros(num_rows, dtype=bool)
@@ -161,13 +161,13 @@ class SamplingParamsPool:
         self.watermark_candidates_host = np.zeros(num_rows, dtype=bool)
 
     def admit(self, reqs: Sequence[Req]) -> None:
-        self.penalty_status_pool.alloc(reqs)
-        self.penalty_status_pool.reset_history(reqs)
+        self.penalty_state_pool.alloc(reqs)
+        self.penalty_state_pool.reset_history(reqs)
         self.write(reqs)
 
     def release(self, req: Req) -> None:
         """Free the penalty index `admit` gave an ended request."""
-        self.penalty_status_pool.free(req)
+        self.penalty_state_pool.free(req)
 
     def write(self, reqs: Sequence[Req]) -> None:
         """Fill each request's entry; runs after its penalty index is allocated."""
@@ -250,7 +250,7 @@ class SamplingParamsPool:
             ),
             sampling_seeds=seeds,
             penalties=PenaltyRows.build(
-                self.penalty_status_pool,
+                self.penalty_state_pool,
                 values[self.table.PENALTY_INDEX],
                 self.penalty_indices_host[slots],
             ),

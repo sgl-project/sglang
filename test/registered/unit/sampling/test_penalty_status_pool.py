@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import torch
 
-from sglang.srt.sampling.penalties import PenaltyStatusPool
+from sglang.srt.sampling.penalties import PenaltyStatePool
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.sampling_test_utils import build_penalty_rows
@@ -29,7 +29,7 @@ def _req(num, output_ids=(), **sampling_params):
 
 
 def _pool():
-    return PenaltyStatusPool(VOCAB_SIZE, DEVICE)
+    return PenaltyStatePool(VOCAB_SIZE, DEVICE)
 
 
 def _admit(pool, req):

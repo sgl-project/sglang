@@ -9,7 +9,7 @@ from sglang.srt.sampling.custom_logit_processor import (
     ROW_PREFIX_KEY,
     CustomLogitProcessor,
 )
-from sglang.srt.sampling.penalties import PenaltyStatusPool
+from sglang.srt.sampling.penalties import PenaltyStatePool
 from sglang.srt.sampling.sampling_batch_info import (
     ProcessorRows,
     SamplingBatchInfo,
@@ -39,7 +39,7 @@ def _step(num_reqs):
         )
         for _ in range(num_reqs)
     ]
-    pool = PenaltyStatusPool(VOCAB_SIZE, "cpu")
+    pool = PenaltyStatePool(VOCAB_SIZE, "cpu")
     pool.alloc(reqs)
     pool.reset_history(reqs)
     return build_penalty_rows(reqs, pool)

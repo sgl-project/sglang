@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from sglang.srt.sampling import penalties
-from sglang.srt.sampling.penalties import PenaltyStatusPool
+from sglang.srt.sampling.penalties import PenaltyStatePool
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_pipeline import _adjust_before_watermark
@@ -107,7 +107,7 @@ def _decode_one_token_at_a_time(logits_row, req, path, device):
     """`logits_row` as non-spec decoding penalizes it after `req`'s output and `path`,
     one committed token per step."""
     decoded = SimpleNamespace(**{**vars(req), "penalty_index": None, "output_ids": []})
-    pool = PenaltyStatusPool(VOCAB_SIZE, device)
+    pool = PenaltyStatePool(VOCAB_SIZE, device)
     pool.alloc([decoded])
     pool.reset_history([decoded])
     for token in req.output_ids + path:
@@ -149,7 +149,7 @@ def _expected(logits, reqs, tokens, parents, device):
 def _setup(device, dtype, width, tree, seed, reqs=None):
     rng = random.Random(seed)
     reqs = reqs or _requests()
-    pool = PenaltyStatusPool(VOCAB_SIZE, device)
+    pool = PenaltyStatePool(VOCAB_SIZE, device)
     pool.alloc(reqs)
     pool.reset_history(reqs)
     step = build_penalty_rows(reqs, pool)
@@ -235,7 +235,7 @@ def test_commit_kernel_matches_torch_fallback(token_dtype) -> None:
     pools = {}
     for device in ("cpu", "cuda"):
         reqs = _requests()
-        pool = PenaltyStatusPool(VOCAB_SIZE, device)
+        pool = PenaltyStatePool(VOCAB_SIZE, device)
         pool.alloc(reqs)
         pool.reset_history(reqs)
         pools[device] = (pool, reqs)

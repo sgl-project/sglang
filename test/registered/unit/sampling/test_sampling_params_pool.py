@@ -271,7 +271,7 @@ class TestPenaltyIndices(_PoolTestCase):
         pool = SamplingParamsPool(
             num_rows=NUM_ROWS, vocab_size=VOCAB_SIZE, device=DEVICE
         )
-        pool.penalty_status_pool = SimpleNamespace(kinds=[1, 0, 0, 4])
+        pool.penalty_state_pool = SimpleNamespace(kinds=[1, 0, 0, 4])
         pool.write(
             [_req(1), _req(2, penalty_index=3), _req(4), _req(5, penalty_index=0)]
         )
@@ -297,7 +297,7 @@ class TestSlotLifecycle(_PoolTestCase):
         pool.write([req])
         req.kv.req_pool_idx = 6
         pool.write([req])
-        pool.penalty_status_pool = SimpleNamespace(kinds=[0, 0, 1])
+        pool.penalty_state_pool = SimpleNamespace(kinds=[0, 0, 1])
 
         rows = _gather(pool, [6])
 
@@ -314,7 +314,7 @@ class TestSlotLifecycle(_PoolTestCase):
         )
         pool.write([_req(3, seed=5, top_k=50, penalty_index=1)])
         pool.write([_req(3, top_k=1, filler_seed=11)])
-        pool.penalty_status_pool = SimpleNamespace(kinds=[0, 1])
+        pool.penalty_state_pool = SimpleNamespace(kinds=[0, 1])
 
         rows = _gather(pool, [3])
 

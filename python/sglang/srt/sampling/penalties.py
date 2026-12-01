@@ -121,7 +121,7 @@ def _grown(table: torch.Tensor, shape: Tuple[int, ...], fill) -> torch.Tensor:
     return out
 
 
-class PenaltyStatusPool:
+class PenaltyStatePool:
     def __init__(self, vocab_size: int, device):
         self.vocab_size = vocab_size
         self.device = device
@@ -358,7 +358,7 @@ class _StepParams(NamedTuple):
 
 @dataclasses.dataclass
 class PenaltyRows:
-    pool: PenaltyStatusPool
+    pool: PenaltyStatePool
     batch_size: int
     batch_indices: torch.Tensor
     penalty_indices: torch.Tensor
@@ -370,7 +370,7 @@ class PenaltyRows:
     @classmethod
     def build(
         cls,
-        pool: PenaltyStatusPool,
+        pool: PenaltyStatePool,
         penalty_indices: torch.Tensor,
         penalty_indices_host: np.ndarray,
     ) -> Optional[PenaltyRows]:

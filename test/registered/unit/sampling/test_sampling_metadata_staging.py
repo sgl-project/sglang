@@ -13,7 +13,7 @@ from sglang.srt.sampling.logit_bias import (
     LogitBiasStore,
     apply_logit_bias,
 )
-from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatusPool
+from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatePool
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import (
     register_amd_ci,
@@ -66,7 +66,7 @@ class _H2DCopies(TorchDispatchMode):
 
 
 def _admitted_pool(reqs, device):
-    pool = PenaltyStatusPool(VOCAB_SIZE, device)
+    pool = PenaltyStatePool(VOCAB_SIZE, device)
     pool.alloc(reqs)
     pool.reset_history(reqs)
     return pool
