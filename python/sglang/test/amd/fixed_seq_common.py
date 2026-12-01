@@ -4,7 +4,7 @@ Each recipe is one model as its owner serves it, in its own file
 ``test/registered/amd/perf/mi35x/test_<model>_fixed_seq_mi35x.py`` with its own
 suite and its own leg in ``nightly-benchmark-amd.yml``. A recipe is split into
 server cells: one server configuration (flags and env) and the points measured
-on it. A run measures one cell, FIXED_SEQ_CELL (``tp2-c16``, ``1k1k-tp4-dp4``,
+on it. A run measures one cell, FIXED_SEQ_CELL (``tp2-c16``, ``tp4-c64``,
 ...):
 
 1. start the server with the cell's flags and env;
@@ -50,8 +50,7 @@ GSM8K_EXAMPLES = 200
 # After a point fails, how long the server gets to answer /health again (its
 # backlog of aborted requests drains first) before the sweep stops.
 HEALTH_RECOVERY_TIMEOUT = 600
-# Thinking off keeps the answer inside the smallest cell's context (DSV4 1K/1K:
-# 2304 tokens) and the gate to a few minutes.
+# Thinking off keeps the gate to a few minutes.
 GSM8K_MAX_TOKENS = 1024
 
 
@@ -63,8 +62,7 @@ class Workload(msgspec.Struct, frozen=True):
     range_ratio: float
 
 
-# The owners' client settings: the DSV4 1K/8K sweep's for 1K/1K and 8K/1K, the
-# DSV4 70K sweep's for 70K/300.
+# Client settings from the model owners' sweep scripts.
 WORKLOAD_1K1K = Workload(
     isl=1024, osl=1024, prompts_per_conc=10, warmups_per_conc=2, range_ratio=0.8
 )
