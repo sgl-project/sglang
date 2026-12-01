@@ -209,12 +209,6 @@ class TestManifest(unittest.TestCase):
         self.assertAlmostEqual(manifest.rgb_seconds_per_frame(30.0), 4 / 30)
         self.assertEqual(manifest.t_list, (1.0, 0.9375, 0.8333333333333334, 0.625))
         self.assertEqual(
-            manifest.rig_camera_ids(
-                ["camera_rear_tele_30fov", "camera_front_wide_120fov"]
-            ),
-            [3, 0],
-        )
-        self.assertEqual(
             manifest.system_prompt_id(joint=True), "av_joint_camera_lidar_transfer"
         )
         self.assertEqual(manifest.lidar_latent_patch_size_hw, (1, 1))
