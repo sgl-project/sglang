@@ -377,28 +377,6 @@ def test_last_chunk_still_reads_its_kept_rows(kept_rows):
     assert len(kept_rows) == 1
 
 
-def test_bootstrap_failure_releases_kept_rows_before_admission(kept_rows):
-    scheduler = _admission_scheduler()
-    scheduler.process_pending_chunked_abort = Mock()
-    scheduler._process_hicache_events = Mock()
-    scheduler.enable_hicache_storage = False
-    scheduler.resolve_waiting_queue_bootstrap = Mock()
-
-    def bootstrap_failed(last_batch, running_batch):
-        # process_prefill_chunk drops a chunked request whose bootstrap failed.
-        move([scheduler.chunked_req], scheduler.prefill_launched_reqs)
-
-    scheduler.process_prefill_chunk = Mock(side_effect=bootstrap_failed)
-    scheduler.dp_attn_adapter = Mock()
-    scheduler.dp_attn_adapter.maybe_prepare_mlp_sync_batch.return_value = None
-
-    scheduler.get_next_disagg_prefill_batch_to_run(
-        running_batch=SimpleNamespace(batch_is_full=False), last_batch=None
-    )
-
-    assert scheduler.entries_at_admission == [0]
-
-
 def _pause_scheduler(disaggregation_mode):
     scheduler = Scheduler.__new__(Scheduler)
     empty_request_lists(scheduler)

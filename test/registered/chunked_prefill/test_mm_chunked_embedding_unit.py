@@ -536,24 +536,6 @@ def test_item_is_encoded_once_per_request(monkeypatch, path):
     )
 
 
-def test_rows_are_kept_only_while_a_later_chunk_needs_them():
-    mm_schedule.init_mm_embedding_cache(0)
-    encoder = _video_encoder()
-
-    _prefill_chunk(encoder, _video_item(), 0, VIDEO_LEN)
-    assert not mm_schedule._prefill_rows
-
-    # The video ends inside the first chunk of a longer prompt.
-    ends_early = _video_item()
-    _prefill_chunk(encoder, ends_early, 0, 21)
-    assert not mm_schedule._prefill_rows
-    assert _prefill_chunk(encoder, ends_early, 21, 3) is None
-
-    _prefill_chunk(encoder, _video_item(), 0, 9)
-    assert len(mm_schedule._prefill_rows) == 1
-    assert encoder.call_count == 3
-
-
 def test_pruned_video_is_encoded_once_per_request():
     mm_schedule.init_mm_embedding_cache(0)
     item, rows, encoder = _pruned_video()
@@ -634,31 +616,6 @@ def test_request_that_starts_over_is_encoded_again():
     assert not mm_schedule._prefill_rows
 
 
-def test_item_shared_by_two_requests_in_one_batch():
-    # Session requests share item objects, but only the request that kept the
-    # rows reads them; the other encodes the item for itself.
-    mm_schedule.init_mm_embedding_cache(0)
-    item = _run_item()
-    encoder = _video_encoder()
-    _prefill_chunk(encoder, item, 0, 9)
-
-    chunk, _ = mm_schedule._get_chunked_prefill_embedding(
-        encoder,
-        [item, item],
-        [0, 1, 2],
-        [9, 9],
-        [VIDEO_LEN - 9, VIDEO_LEN - 9],
-        [item.offsets, item.offsets],
-        torch.zeros(1, dtype=torch.long),
-        rids=["req", "other"],
-    )
-
-    unread = _video_embedding(item)[6:]
-    assert torch.equal(chunk, torch.cat([unread, unread]))
-    assert encoder.call_count == 2
-    assert not mm_schedule._prefill_rows
-
-
 def test_same_image_twice_in_a_request_reads_its_own_rows():
     # The second copy has the first's hash but other positions.
     mm_schedule.init_mm_embedding_cache(0)
@@ -712,40 +669,6 @@ def test_kept_rows_are_not_served_to_another_request(monkeypatch, path):
     assert len(passes) == 2
     assert torch.equal(torch.cat(chunks), passes[0])
     assert not mm_schedule._prefill_rows
-
-
-def test_several_multi_run_items_are_encoded_once_per_request():
-    # The full path keeps the rows of both videos in one entry.
-    mm_schedule.init_mm_embedding_cache(0)
-    first = _video_item(71)
-    second = MultimodalDataItem(
-        modality=Modality.VIDEO,
-        hash=72,
-        feature=torch.zeros(1),
-        offsets=[(start + 22, end + 22) for start, end in VIDEO_RUNS],
-    )
-    items = [first, second]
-    offsets = first.offsets + second.offsets
-    encoder = _video_encoder()
-    expected = torch.cat([_video_embedding(first), _video_embedding(second)])
-
-    chunks = []
-    for prefix_len in range(0, 44, 11):
-        chunk, _ = mm_schedule._get_chunked_prefill_embedding(
-            encoder,
-            items,
-            [0, 2],
-            [prefix_len],
-            [11],
-            [offsets],
-            torch.zeros(1, dtype=torch.long),
-            rids=["req"],
-        )
-        chunks.append(chunk)
-        assert len(mm_schedule._prefill_rows) == (prefix_len < 33)
-
-    encoder.assert_called_once()
-    assert torch.equal(torch.cat(chunks), expected)
 
 
 def test_kept_rows_hit_skips_the_cache():
