@@ -72,6 +72,36 @@ class _OtherParameter(nn.Parameter):
     pass
 
 
+class _AnsweringParameter(nn.Parameter):
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        return super().__torch_function__(func, types, args, kwargs or {})
+
+
+class _ShapedParameter(nn.Parameter):
+    @property
+    def shape(self):
+        return torch.Size([4])
+
+
+class _ShapedTensor(torch.Tensor):
+    @property
+    def shape(self):
+        return torch.Size([4])
+
+
+class _MixedParameter(nn.Parameter, _ShapedTensor):
+    """A base after Parameter in the MRO answers for shape."""
+
+
+class _OwnMeta(type(nn.Parameter)):
+    pass
+
+
+class _MetaParameter(nn.Parameter, metaclass=_OwnMeta):
+    pass
+
+
 class _Numbers(list):
     __slots__ = ("scale",)
 
@@ -539,11 +569,49 @@ class TestValidator(CustomTestCase):
         for expected, makers in cases.items():
             for make in makers:
                 self._undescribed(_side(_held(make)), f"::held {expected}")
-        # A class of its own could answer for the tensor.
-        other = _side(_held(lambda: _OtherParameter(torch.ones(1))))
-        self._undescribed(
-            other, "held is a ", "_OtherParameter, a tensor class that is not described"
-        )
+        # A class with a torch function or a tensor attribute of its own could
+        # answer for the tensor.
+        for cls in (
+            _AnsweringParameter,
+            _ShapedParameter,
+            _MixedParameter,
+            _MetaParameter,
+        ):
+            with self.subTest(cls=cls.__name__):
+                other = _side(_held(lambda: cls(torch.ones(1))))
+                self._undescribed(
+                    other,
+                    "held is a ",
+                    f"{cls.__name__}, a tensor class that is not described",
+                )
+
+    def test_a_parameter_subclass_is_compared_with_its_class_and_fields(self):
+        # SGLang's ModelWeightParameter and friends: Parameters with fields.
+        def make(output_dim):
+            def load(model):
+                weight = _OtherParameter(torch.arange(4.0))
+                weight.output_dim = output_dim
+                model.weight = weight
+                return {"0": _raw(weight)}
+
+            return load
+
+        owner = _side(make(0))
+        self._same(owner, _side(make(0)))
+        self._differs(owner, _side(make(1)), "output_dim")
+        # Pickling an instance (an engine sends tensors to other processes)
+        # caches __slotnames__ on its class and on torch.Tensor.
+        _OtherParameter(torch.ones(1)).__reduce_ex__(2)
+        torch.ones(1).__reduce_ex__(2)
+        self.assertIn("__slotnames__", vars(_OtherParameter))
+        self._same(owner, _side(make(0)))
+
+        def plain(model):
+            model.weight = nn.Parameter(torch.arange(4.0))
+            model.weight.output_dim = 0
+            return {"0": _raw(model.weight)}
+
+        self._differs(owner, _side(plain), "_OtherParameter")
 
     def test_a_published_storage_must_be_a_run_of_bytes(self):
         def side(publish, view=lambda base: base):
@@ -651,6 +719,27 @@ class TestValidator(CustomTestCase):
             _side(_held(lambda: torch.zeros(4)[0:2])),
             _side(_held(lambda: torch.zeros(4)[2:4])),
             "::held: offset is 0 on the owner, 8 here",
+        )
+
+    def test_a_tuple_has_no_identity_but_its_members_do(self):
+        # DeepSeek-V4.1 holds its mHC weight parts in an attribute and inside
+        # each hyper-connection; an install rebuilds the tuple around the same
+        # tensors.
+        def shared():
+            parts = (torch.ones(2), torch.zeros(2))
+            return [parts, ("hc", parts)]
+
+        def rebuilt():
+            parts = (torch.ones(2), torch.zeros(2))
+            return [parts, ("hc", (parts[0], parts[1]))]
+
+        def other_member():
+            parts = (torch.ones(2), torch.zeros(2))
+            return [parts, ("hc", (parts[0], torch.zeros(2)))]
+
+        self._same(_side(_held(shared)), _side(_held(rebuilt)))
+        self._differs(
+            _side(_held(shared)), _side(_held(other_member)), "::held[1][1][1]"
         )
 
     def test_what_objects_and_containers_hold_is_walked(self):

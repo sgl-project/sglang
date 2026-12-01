@@ -167,6 +167,55 @@ _EXACT = {
     )
     for cls in classes
 }
+
+
+def _reads_as_a_parameter(cls: type) -> bool:
+    """A Parameter subclass that only adds fields and methods of its own, such
+    as SGLang's ModelWeightParameter: it keeps Parameter's metaclass, and no
+    class it inherits beyond torch's own redefines anything torch.Tensor has
+    (shape, dtype, data_ptr, torch function, ...), so its class cannot answer
+    for the tensor. It is described as a tensor, with its class name and its
+    fields."""
+    # Parameter's own metaclass first: another one could answer for the
+    # class, its MRO included.
+    if type(cls) is not type(nn.Parameter) or not issubclass(cls, nn.Parameter):
+        return False
+    for klass in cls.__mro__:
+        if klass in _TORCH_TENSOR_CLASSES:
+            continue
+        if type(klass) not in (type, type(nn.Parameter)):
+            return False
+        for name in vars(klass):
+            if name not in _OWN_CLASS_NAMES and hasattr(torch.Tensor, name):
+                return False
+    return True
+
+
+_TORCH_TENSOR_CLASSES = frozenset((*torch.Tensor.__mro__, nn.Parameter))
+
+
+# What every class defines for itself, which says nothing about its instances'
+# data: a constructor, a docstring, the interpreter's bookkeeping. Pickling an
+# instance caches __slotnames__ on its class, and on torch.Tensor too.
+_OWN_CLASS_NAMES = frozenset(
+    {
+        "__slotnames__",
+        "__module__",
+        "__qualname__",
+        "__doc__",
+        "__dict__",
+        "__weakref__",
+        "__init__",
+        "__new__",
+        "__annotations__",
+        "__firstlineno__",
+        "__static_attributes__",
+        "__orig_bases__",
+        "__parameters__",
+    }
+)
+
+
 # A class that is none of those is described by the first of these it inherits.
 _BASES = (
     (nn.Module, "module"),
@@ -801,8 +850,14 @@ class _Walk:
             if plain and not split:
                 self._leaf(path, encoded)
                 return
-            # A plain container is a value: it has no identity here.
-            if not plain and self._seen(value, path, "same as"):
+            # A plain container is a value: it has no identity here. Neither
+            # has a tuple, which cannot change: one tuple in two places and two
+            # equal tuples are the same model. Its members keep theirs.
+            if (
+                not plain
+                and type(value) is not tuple
+                and self._seen(value, path, "same as")
+            ):
                 return
             if depth >= _MAX_DEPTH:
                 raise _Unsupported(f"is nested deeper than {_MAX_DEPTH}")
@@ -859,10 +914,15 @@ class _Walk:
         elif category == "tensor":
             self._tensor(value, path, depth)
         elif category == "other tensor":
-            if budget.final:
-                name = _type_name(type(value))
-                raise _Unsupported(f"is a {name}, a tensor class that is not described")
-            self._held(value, path, depth)
+            if _reads_as_a_parameter(type(value)):
+                self._tensor(value, path, depth)
+            else:
+                if budget.final:
+                    name = _type_name(type(value))
+                    raise _Unsupported(
+                        f"is a {name}, a tensor class that is not described"
+                    )
+                self._held(value, path, depth)
         elif category in ("list", "tuple", "other list", "other tuple"):
             members = _members(value, budget)
             self._shape(path, [_kind(value, category), len(members)], plain)
