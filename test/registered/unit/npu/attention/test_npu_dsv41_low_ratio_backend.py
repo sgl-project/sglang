@@ -640,29 +640,51 @@ class TestCompact1d(unittest.TestCase):
 
 
 class TestWindowIndices(unittest.TestCase):
-    def test_request_window_prefill_layout_checks_counts_and_floors(self):
+    @staticmethod
+    def _request_window(dtype):
+        spec = NPURequestWindowSpec.create(
+            num_slots=4,
+            layers=1,
+            page_size=4,
+            capacity=16,
+            workspace_rows=128,
+            row_dim=4,
+            row_dtype=dtype,
+        )
+        state = torch.empty((1, spec.state_rows, 4), dtype=dtype)
+        workspace = torch.empty((spec.workspace_rows, 4), dtype=dtype)
+        state.view(torch.uint8).zero_()
+        workspace.view(torch.uint8).zero_()
+        window = NPURequestWindow(
+            spec,
+            state=state,
+            workspace=workspace,
+            tags=torch.full((1, spec.tag_rows), -1, dtype=torch.int64),
+        )
+        return window
+
+    def test_causal_window_is_left_clamped_and_none_padded(self):
+        backend = _low_ratio_backend(window=4)
+        batch = _batch(
+            positions=[0, 1, 5],
+            out_cache_loc=[0, 0, 0],
+            seq_lens=[1, 2, 6],
+            batch_size=3,
+        )
+        indices, lengths = backend._dsv41_window_indices(batch)
+        self.assertEqual(indices.shape, (3, 1, 4))
+        self.assertEqual(indices.dtype, torch.int32)
+        # position 0 -> [0, -1, -1, -1]; position 1 -> [0, 1, -1, -1];
+        # position 5 -> [2, 3, 4, 5].
+        self.assertEqual(
+            indices[:, 0, :].tolist(), [[0, -1, -1, -1], [0, 1, -1, -1], [2, 3, 4, 5]]
+        )
+        self.assertEqual(lengths[:, 0].tolist(), [1, 2, 4])
+
         slots = torch.tensor([1, 2, 3])
         positions = torch.cat((torch.arange(3, 5), torch.arange(30, 50)))
         for dtype in (torch.bfloat16, torch.float8_e4m3fn):
-            spec = NPURequestWindowSpec.create(
-                num_slots=4,
-                layers=1,
-                page_size=4,
-                capacity=16,
-                workspace_rows=128,
-                row_dim=4,
-                row_dtype=dtype,
-            )
-            state = torch.empty((1, spec.state_rows, 4), dtype=dtype)
-            workspace = torch.empty((spec.workspace_rows, 4), dtype=dtype)
-            state.view(torch.uint8).zero_()
-            workspace.view(torch.uint8).zero_()
-            window = NPURequestWindow(
-                spec,
-                state=state,
-                workspace=workspace,
-                tags=torch.full((1, spec.tag_rows), -1, dtype=torch.int64),
-            )
+            window = self._request_window(dtype)
             for counts in ([2, 20, 0], [2, 0, 20]):
                 for floors in ((0, 0), (2, 29), (5, 35)):
                     with self.subTest(dtype=dtype, counts=counts, floors=floors):
@@ -688,7 +710,7 @@ class TestWindowIndices(unittest.TestCase):
                         self.assertEqual(layout.commit_dst.unique().numel(), 18)
                         valid = layout.history_valid
                         src = layout.history_src[valid]
-                        byte_state = state.view(torch.uint8)[0]
+                        byte_state = window.state.view(torch.uint8)[0]
                         width = byte_state.shape[-1]
                         history = (
                             layout.history_pos[valid].byte()[:, None].expand(-1, width)
@@ -715,6 +737,31 @@ class TestWindowIndices(unittest.TestCase):
                             )
                         )
 
+        for bad_counts in ([2, 19, 0], [2, 21, 0]):
+            with (
+                self.subTest(counts=bad_counts),
+                self.assertRaisesRegex(ValueError, "rows for"),
+            ):
+                window.build_layout(
+                    slots, positions, extend_lens_cpu=bad_counts, window=8
+                )
+        with self.assertRaisesRegex(ValueError, "request slots"):
+            window.build_layout(
+                slots[:2], positions, extend_lens_cpu=[2, 20, 0], window=8
+            )
+
+    def test_buffers_are_reused_when_the_row_count_matches(self):
+        backend = _low_ratio_backend(window=4)
+        batch = _batch(
+            positions=[0, 1], out_cache_loc=[0, 0], seq_lens=[1, 2], batch_size=2
+        )
+        first, lengths_first = backend._dsv41_window_indices(batch)
+        second, lengths_second = backend._dsv41_window_indices(batch)
+        self.assertIs(first, second)
+        self.assertIs(lengths_first, lengths_second)
+
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            window = self._request_window(dtype)
             counts = [3, 3, 3]
             live = torch.tensor([True] * 3 + [False] * 6)
             layout = window.build_layout(
@@ -840,47 +887,6 @@ class TestWindowIndices(unittest.TestCase):
                 )
                 with self.assertRaisesRegex(ValueError, "geometry"):
                     graph_layout.copy_(incompatible)
-
-        for bad_counts in ([2, 19, 0], [2, 21, 0]):
-            with (
-                self.subTest(counts=bad_counts),
-                self.assertRaisesRegex(ValueError, "rows for"),
-            ):
-                window.build_layout(
-                    slots, positions, extend_lens_cpu=bad_counts, window=8
-                )
-        with self.assertRaisesRegex(ValueError, "request slots"):
-            window.build_layout(
-                slots[:2], positions, extend_lens_cpu=[2, 20, 0], window=8
-            )
-
-    def test_causal_window_is_left_clamped_and_none_padded(self):
-        backend = _low_ratio_backend(window=4)
-        batch = _batch(
-            positions=[0, 1, 5],
-            out_cache_loc=[0, 0, 0],
-            seq_lens=[1, 2, 6],
-            batch_size=3,
-        )
-        indices, lengths = backend._dsv41_window_indices(batch)
-        self.assertEqual(indices.shape, (3, 1, 4))
-        self.assertEqual(indices.dtype, torch.int32)
-        # position 0 -> [0, -1, -1, -1]; position 1 -> [0, 1, -1, -1];
-        # position 5 -> [2, 3, 4, 5].
-        self.assertEqual(
-            indices[:, 0, :].tolist(), [[0, -1, -1, -1], [0, 1, -1, -1], [2, 3, 4, 5]]
-        )
-        self.assertEqual(lengths[:, 0].tolist(), [1, 2, 4])
-
-    def test_buffers_are_reused_when_the_row_count_matches(self):
-        backend = _low_ratio_backend(window=4)
-        batch = _batch(
-            positions=[0, 1], out_cache_loc=[0, 0], seq_lens=[1, 2], batch_size=2
-        )
-        first, lengths_first = backend._dsv41_window_indices(batch)
-        second, lengths_second = backend._dsv41_window_indices(batch)
-        self.assertIs(first, second)
-        self.assertIs(lengths_first, lengths_second)
 
 
 class TestCompressedTopkLength(unittest.TestCase):
@@ -2230,7 +2236,6 @@ class TestV41PoolWriteDispatch(unittest.TestCase):
             layout=NPUDSV4KVLayout.V41_SWA_FP8,
         )
 
-    def test_fused_swa_writer_routes_dead_rows_by_storage(self):
         for storage in ("paged", "draft_ring", "workspace"):
             with self.subTest(storage=storage):
                 buffer = torch.full((3, 4, 1, 4), 7, dtype=torch.bfloat16)
