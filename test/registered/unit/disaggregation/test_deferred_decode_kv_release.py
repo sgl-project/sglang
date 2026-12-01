@@ -579,6 +579,11 @@ def _run_as_single_rank(test: unittest.TestCase) -> None:
     world_size = patch.object(dist, "get_world_size", return_value=1)
     world_size.start()
     test.addCleanup(world_size.stop)
+    parallel = patch.object(
+        decode_mod, "get_parallel", return_value=SimpleNamespace(dcp_size=1)
+    )
+    parallel.start()
+    test.addCleanup(parallel.stop)
 
 
 class TestResolveDeferredReleases(CustomTestCase):
