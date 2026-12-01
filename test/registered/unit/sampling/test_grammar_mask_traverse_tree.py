@@ -61,7 +61,7 @@ class TestTraverseTreePassesIntsToGrammar(unittest.TestCase):
         for idx in fill_calls:
             self.assertIsInstance(idx, int)
 
-    def test_linear_chain_stops_at_grammar_reject(self):
+    def test_block_stops_at_grammar_reject(self):
         rnt, rns, draft_tokens = self._block(torch.tensor([[100, 5, 7, 9]]))
         bitmask = torch.full((4, 4), -1, dtype=torch.int32)
         # Disallow token 7 (node 2) in its parent's row.

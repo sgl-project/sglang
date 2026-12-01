@@ -790,10 +790,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._use_triton_compact_rebuild = supports_gpu_triton
         self._accept_bonus_buffer_cap: int = 0
         self._accept_bonus_buffer_slot: int = 0
-        self._accept_len_buf: Optional[torch.Tensor] = None
-        self._commit_lens_bufs: List[torch.Tensor] = []
-        self._bonus_id_bufs: List[torch.Tensor] = []
-        self._out_tokens_bufs: List[torch.Tensor] = []
+        self._num_correct_drafts_buf: Optional[torch.Tensor] = None
+        self._accept_lens_bufs: List[torch.Tensor] = []
+        self._bonus_tokens_bufs: List[torch.Tensor] = []
+        self._accept_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
         self._sharded_greedy_logits = (
             is_hip() and envs.SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS.get()
@@ -1966,7 +1966,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         draft_probs = buffer[:bs]
         try:
             draft_probs.scatter_(-1, candidate_ids, q_rows.float())
-            accept_len, bonus, cap_trim_lens = accept_sampling(
+            num_correct_drafts, bonus_tokens, cap_trim_lens = accept_sampling(
                 candidates=candidates,
                 target_logits=next_token_logits,
                 draft_probs=draft_probs,
@@ -1982,7 +1982,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             # buffer the next draft step overwrites. In finally because the next
             # call scatters different ids and reads q across the whole vocabulary.
             draft_probs.scatter_(-1, candidate_ids, 0.0)
-        return accept_len.to(torch.int32), bonus.to(torch.int64), cap_trim_lens
+        return (
+            num_correct_drafts.to(torch.int32),
+            bonus_tokens.to(torch.int64),
+            cap_trim_lens,
+        )
 
     def _greedy_sample_from_quantized_head(
         self,
@@ -2781,15 +2785,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         device = self.device
         block_size = int(self.block_size)
-        self._accept_len_buf = torch.empty((new_cap,), dtype=torch.int32, device=device)
-        self._commit_lens_bufs = [
+        self._num_correct_drafts_buf = torch.empty(
+            (new_cap,), dtype=torch.int32, device=device
+        )
+        self._accept_lens_bufs = [
             torch.empty((new_cap,), dtype=torch.int32, device=device) for _ in range(2)
         ]
         # int64 keeps the downstream .to(torch.int64) a no-op.
-        self._bonus_id_bufs = [
+        self._bonus_tokens_bufs = [
             torch.empty((new_cap,), dtype=torch.int64, device=device) for _ in range(2)
         ]
-        self._out_tokens_bufs = [
+        self._accept_tokens_bufs = [
             torch.empty((new_cap, block_size), dtype=torch.int64, device=device)
             for _ in range(2)
         ]
@@ -2808,14 +2814,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         torch.Tensor,
     ]:
         self._ensure_accept_bonus_buffers(bs)
-        assert self._accept_len_buf is not None
+        assert self._num_correct_drafts_buf is not None
         slot = self._accept_bonus_buffer_slot
         self._accept_bonus_buffer_slot = (slot + 1) % 2
         return (
-            self._accept_len_buf[:bs],
-            self._commit_lens_bufs[slot][:bs],
-            self._bonus_id_bufs[slot][:bs],
-            self._out_tokens_bufs[slot][:bs],
+            self._num_correct_drafts_buf[:bs],
+            self._accept_lens_bufs[slot][:bs],
+            self._bonus_tokens_bufs[slot][:bs],
+            self._accept_tokens_bufs[slot][:bs],
             self._new_seq_lens_bufs[slot][:bs],
         )
 

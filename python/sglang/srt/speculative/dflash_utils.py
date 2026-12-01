@@ -961,10 +961,10 @@ def apply_dflash_simulated_acceptance(
     real_draft_tokens = simulate_acc_token_mode == "real-draft-token"
 
     # sample_simulated_acc_len clamps to [1, block_size].
-    forced_commit_len = sample_simulated_acc_len(
+    forced_num_accept_tokens = sample_simulated_acc_len(
         simulate_acc_len, simulate_acc_method, block_size, generator=generator
     )
-    forced_accept_len = forced_commit_len - 1
+    forced_num_correct_drafts = forced_num_accept_tokens - 1
 
     target_bonus_tokens = None
     if real_draft_tokens and target_predict is None:
@@ -972,16 +972,18 @@ def apply_dflash_simulated_acceptance(
         # argmax; only the forced row of each request is read.
         vocab_size = next_token_logits.shape[-1]
         target_bonus_tokens = sampling_argmax(
-            next_token_logits.view(bs, block_size, vocab_size)[:, forced_accept_len]
+            next_token_logits.view(bs, block_size, vocab_size)[
+                :, forced_num_correct_drafts
+            ]
         )
     elif real_draft_tokens:
-        target_bonus_tokens = target_predict[:, forced_accept_len]
+        target_bonus_tokens = target_predict[:, forced_num_correct_drafts]
 
     if _is_cuda and candidates.is_cuda:
         dflash_simulated_accept(
             candidates=candidates,
             target_bonus_tokens=target_bonus_tokens,
-            forced_num_accept_tokens=forced_commit_len,
+            forced_num_accept_tokens=forced_num_accept_tokens,
             num_correct_drafts_out=num_correct_drafts,
             num_accept_tokens_out=accept_lens,
             bonus_tokens_out=bonus_tokens,
@@ -992,8 +994,8 @@ def apply_dflash_simulated_acceptance(
         )
         return new_seq_lens
 
-    num_correct_drafts.fill_(forced_accept_len)
-    accept_lens.fill_(forced_commit_len)
+    num_correct_drafts.fill_(forced_num_correct_drafts)
+    accept_lens.fill_(forced_num_accept_tokens)
 
     if not real_draft_tokens:
         bonus_tokens.fill_(fixed_token_id)
@@ -1001,10 +1003,12 @@ def apply_dflash_simulated_acceptance(
         return None
 
     accept_tokens.zero_()
-    if forced_accept_len > 0:
-        accept_tokens[:, :forced_accept_len].copy_(candidates[:, 1:forced_commit_len])
+    if forced_num_correct_drafts > 0:
+        accept_tokens[:, :forced_num_correct_drafts].copy_(
+            candidates[:, 1:forced_num_accept_tokens]
+        )
     bonus_tokens.copy_(target_bonus_tokens.to(dtype=bonus_tokens.dtype))
-    accept_tokens[:, forced_accept_len].copy_(
+    accept_tokens[:, forced_num_correct_drafts].copy_(
         bonus_tokens.to(dtype=accept_tokens.dtype)
     )
     return None

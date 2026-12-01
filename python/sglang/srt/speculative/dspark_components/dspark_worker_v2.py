@@ -1119,9 +1119,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         verify = self.target_worker.model_runner.sampling_pipeline.plan_verify(
             batch, watermark_full_mask=False
         )
-        # Simulated acceptance overrides num_correct_drafts; the bonus is drawn at that row
-        # with the request's sampling params. SGLANG_SIMULATE_ACC_GREEDY also runs the
-        # draft and accept greedy, on a greedy stand-in for the batch's info.
+        # Simulated acceptance overrides num_correct_drafts; the bonus is drawn at that
+        # row with the request's sampling params. SGLANG_SIMULATE_ACC_GREEDY also runs
+        # the draft and accept greedy, on a greedy stand-in for the batch's info.
         simulate_bonus_sampling_info = None
         if (
             self._simulated_num_correct_drafts is not None

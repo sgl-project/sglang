@@ -84,26 +84,26 @@ def _default_params(capacity: int, device) -> torch.Tensor:
 class PenaltyTables(NamedTuple):
     """One row, or one `params` column, per penalty index."""
 
-    counts: torch.Tensor  # [num_indices, vocab] int32 output-token counts
-    lens: torch.Tensor  # [num_indices] int32 output lengths
-    params: torch.Tensor  # [4, num_indices] int32
-    # [num_indices, k] int64, padded with vocab_size; empty unless min_new_tokens > 0.
+    counts: torch.Tensor  # [capacity, vocab] int32 output-token counts
+    lens: torch.Tensor  # [capacity] int32 output lengths
+    params: torch.Tensor  # [4, capacity] int32
+    # [capacity, k] int64, padded with vocab_size; empty unless min_new_tokens > 0.
     stop_token_ids: torch.Tensor
 
     @property
-    def frequency(self) -> torch.Tensor:  # [num_indices] fp32
+    def frequency(self) -> torch.Tensor:  # [capacity] fp32
         return self.params.view(torch.float32)[_FREQUENCY_ROW]
 
     @property
-    def presence(self) -> torch.Tensor:  # [num_indices] fp32
+    def presence(self) -> torch.Tensor:  # [capacity] fp32
         return self.params.view(torch.float32)[_PRESENCE_ROW]
 
     @property
-    def repetition(self) -> torch.Tensor:  # [num_indices] fp32
+    def repetition(self) -> torch.Tensor:  # [capacity] fp32
         return self.params.view(torch.float32)[_REPETITION_ROW]
 
     @property
-    def min_new_tokens(self) -> torch.Tensor:  # [num_indices] int32
+    def min_new_tokens(self) -> torch.Tensor:  # [capacity] int32
         return self.params[_MIN_NEW_TOKENS_ROW]
 
 

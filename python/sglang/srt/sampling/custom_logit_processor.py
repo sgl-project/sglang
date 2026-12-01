@@ -575,7 +575,7 @@ def apply_custom_logit_processor(
     )
     params = sampling_info.custom_params
     for entry in sampling_info.custom_logit_processors:
-        rows_host, indices = entry.rows_host, entry.rows
+        rows_host, logit_rows = entry.rows_host, entry.rows
         first_row_only = (
             row_prefixes is not None and not entry.processor.supports_row_prefix
         )
@@ -606,14 +606,14 @@ def apply_custom_logit_processor(
                 logits.copy_(result)
         else:
             if first_row_only:
-                indices = indices * rows_per_request
+                logit_rows = logit_rows * rows_per_request
             elif token_offsets is not None:
-                indices = (
-                    indices[:, None] * rows_per_request + token_offsets
+                logit_rows = (
+                    logit_rows[:, None] * rows_per_request + token_offsets
                 ).flatten()
-            selected = logits.index_select(0, indices)
+            selected = logits.index_select(0, logit_rows)
             result = entry.processor(selected, custom_params)
-            logits.index_copy_(0, indices, result.to(logits.dtype))
+            logits.index_copy_(0, logit_rows, result.to(logits.dtype))
 
         logger.debug(
             f"Custom logit processor {entry.processor.__class__.__name__} is applied."
