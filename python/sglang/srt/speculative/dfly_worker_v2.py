@@ -306,7 +306,7 @@ class DFlyWorkerV2(BaseSpecWorker):
             verify.adjust(next_token_logits, candidates)
         if (
             sampling_info is not None
-            and not sampling_info.is_all_greedy
+            and not sampling_info.facts.all_greedy
             and is_dflash_sampling_verify_available()
         ):
             num_correct_drafts, bonus = (
