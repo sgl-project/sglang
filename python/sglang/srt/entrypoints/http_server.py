@@ -206,6 +206,7 @@ from sglang.srt.observability.trace import (
 )
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.template_manager import TemplateManager
+from sglang.srt.plugins import load_plugins
 from sglang.srt.sampling.watermarking.redaction import redact_watermark_secrets
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils import (
@@ -260,8 +261,9 @@ async def init_multi_tokenizer() -> ServerArgs:
     Initialization function for multi-process tokenizer mode.
     It read args information from shm and inits tokenizer manager for current process.
     """
-    # Workers do not re-run the launcher module, which applies these filters.
+    # Fresh HTTP workers do not re-run the launcher module.
     suppress_noisy_warnings()
+    load_plugins()
 
     # Read configuration from shared memory
     main_pid = get_main_process_id()
