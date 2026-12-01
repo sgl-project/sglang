@@ -1,18 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 import math
-from collections import OrderedDict
+import os
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 from PIL import Image
 
 from sglang.multimodal_gen.runtime.cache.conditioning import (
     cached_encoder_call,
+    cached_vae_call,
     use_gpu_conditioning_hash,
 )
 from sglang.multimodal_gen.runtime.distributed import (
     get_local_torch_device,
     get_sp_group,
     get_tp_group,
+    get_world_size,
     model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
@@ -20,6 +23,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
     ComponentUse,
 )
 from sglang.multimodal_gen.runtime.models.dits.qwen_image21 import build_layout
+from sglang.multimodal_gen.runtime.models.encoders.text_encoder_graphs import (
+    TextEncoderGraphs,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.comfyui_mode import (
     get_or_create_run_state,
 )
@@ -58,6 +64,15 @@ def reference_size(width, height, area=1024 * 1024):
 
 
 class QwenImage21InputValidationStage(InputValidationStage):
+    def _load_condition_images(self, paths):
+        if len(paths) < 2 or not all(
+            not path.endswith(".mp4") and os.path.isfile(path) for path in paths
+        ):
+            return super()._load_condition_images(paths)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            return list(pool.map(self.load_condition_image, paths))
+
     def load_condition_image(self, image):
         return load_image(image, convert_method=lambda image: image.convert("RGBA"))
 
@@ -98,83 +113,6 @@ class QwenImage21InputValidationStage(InputValidationStage):
         # the preset or explicit sigma grid determines the denoising step count
         batch.num_inference_steps = len(batch.sigmas)
         return batch
-
-
-class TextEncoderGraphs:
-    """CUDA graphs of the text-only encoder forward, one per prompt length.
-
-    The eager forward launches ~2600 small kernels and is host-bound; a replay
-    runs the same kernels, so the output is bit-identical. A length is captured
-    on its second request; moved or replaced weights drop every graph.
-    """
-
-    max_graphs = 8
-
-    def __init__(self):
-        self.graphs = OrderedDict()
-        self.seen = set()
-        self.weights = None
-        self.pool = None
-        self.disabled = False
-
-    def __call__(self, encoder, inputs, run):
-        ids = inputs["input_ids"]
-        if (
-            self.disabled
-            or ids.shape[0] != 1
-            or "pixel_values" in inputs
-            or not all(torch.is_tensor(v) and v.is_cuda for v in inputs.values())
-            or torch.compiler.is_compiling()
-            or torch.cuda.is_current_stream_capturing()
-            or (model_parallel_is_initialized() and get_tp_group().world_size > 1)
-        ):
-            return run(inputs)
-        tensors = [*encoder.parameters(), *encoder.buffers()]
-        if not all(t.is_cuda for t in tensors):
-            return run(inputs)
-        # graphs read weights by address; offload, reload or replacement moves them
-        weights = tuple(t.data_ptr() for t in tensors)
-        if weights != self.weights:
-            self.graphs.clear()
-            self.seen.clear()
-            self.weights = weights
-        key = ids.shape[1]
-        entry = self.graphs.get(key)
-        if entry is None:
-            if key not in self.seen:
-                self.seen.add(key)
-                return run(inputs)
-            try:
-                entry = self._capture(inputs, run)
-            except Exception as e:
-                logger.warning("Text encoder CUDA graph disabled: %s", e)
-                self.disabled = True
-                return run(inputs)
-            self.graphs[key] = entry
-            if len(self.graphs) > self.max_graphs:
-                self.graphs.popitem(last=False)
-        self.graphs.move_to_end(key)
-        graph, static_inputs, output = entry
-        for name, tensor in static_inputs.items():
-            tensor.copy_(inputs[name])
-        graph.replay()
-        return output
-
-    def _capture(self, inputs, run):
-        static_inputs = {name: tensor.clone() for name, tensor in inputs.items()}
-        # the side-stream warmup settles lazy allocations before capture
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            run(static_inputs)
-        torch.cuda.current_stream().wait_stream(stream)
-        if self.pool is None:
-            self.pool = torch.cuda.graph_pool_handle()
-        graph = torch.cuda.CUDAGraph()
-        # thread_local: an async output-save thread may use CUDA during capture
-        with torch.cuda.graph(graph, pool=self.pool, capture_error_mode="thread_local"):
-            output = run(static_inputs)
-        return graph, static_inputs, output
 
 
 class QwenImage21EncodingStage(PipelineStage):
@@ -274,6 +212,23 @@ class QwenImage21EncodingStage(PipelineStage):
         ids = inputs.input_ids[0, valid][self.drop_idx :]
         return collapse_image_slots(hidden, ids, self.image_token_id)
 
+    @staticmethod
+    def _reference_mode(vae, image, device, gpu_hash):
+        def encode():
+            pixels = torch.frombuffer(
+                bytearray(image.tobytes()), dtype=torch.uint8
+            ).reshape(image.height, image.width, len(image.getbands()))
+            # Preserve the batch stride used by the reference cuDNN convolution.
+            pixels = pixels[None].permute(0, 3, 1, 2).unsqueeze(2).float() / 255.0
+            pixels = (2 * pixels - 1).to(device=device, dtype=torch.bfloat16)
+            with use_gpu_conditioning_hash(enabled=gpu_hash):
+                return vae.encode(pixels).mode()
+
+        # A local hit must never skip an encode collective on a sharded VAE.
+        if model_parallel_is_initialized() and get_world_size() > 1:
+            return encode()
+        return cached_vae_call(vae, "qwen21_reference_mode", (image, device), encode)
+
     def forward(self, batch, server_args):
         config = server_args.pipeline_config
         ac = config.vae_config.arch_config
@@ -303,16 +258,7 @@ class QwenImage21EncodingStage(PipelineStage):
             ) as vae:
                 vae.use_tiling = config.vae_tiling
                 for image in resized:
-                    pixels = torch.frombuffer(
-                        bytearray(image.tobytes()), dtype=torch.uint8
-                    ).reshape(image.height, image.width, ac.in_channels)
-                    # preserve the reference's batch stride for identical cuDNN convolution rounding
-                    pixels = (
-                        pixels[None].permute(0, 3, 1, 2).unsqueeze(2).float() / 255.0
-                    )
-                    pixels = (2 * pixels - 1).to(device=device, dtype=torch.bfloat16)
-                    with use_gpu_conditioning_hash(enabled=len(resized) > 1):
-                        latent = vae.encode(pixels).mode()
+                    latent = self._reference_mode(vae, image, device, len(resized) > 1)
                     stats_key = (latent.dtype, latent.device)
                     if stats_key not in self.latent_stats:
                         self.latent_stats[stats_key] = tuple(

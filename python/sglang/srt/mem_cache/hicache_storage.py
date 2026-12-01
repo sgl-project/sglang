@@ -100,6 +100,23 @@ class HiCacheStorageExtraInfo:
     # Page hashes preceding the call's keys, from the sequence start;
     # prefix_keys + keys is one contiguous chain for KV batches and sidecars.
     prefix_keys: Optional[List[str]] = None
+    # Free-form per-call metadata. If the backend's consumes_kv_hints() is True,
+    # lookups (batch_exists, batch_exists_v2) and reads (batch_get_v1,
+    # batch_get_v2) for a request whose kv_hints has actions also carry:
+    #   "kv_hints": the request's KvHintsEnvelope (a msgspec Struct). It is
+    #       caller-supplied and unauthenticated; validate it before acting on it.
+    #   "storage_key_to_event_hash": only for a request with cache_salt or
+    #       extra_key. Maps each storage key to its KV event block ID, as
+    #       unsigned 64-bit (events carry the same value as signed int64), in
+    #       this rank's event format whether or not it publishes events. An
+    #       empty map means the prefix could not be verified, so treat those
+    #       pages as unbound. Without the map, the ID is int(storage_key[:16], 16).
+    # Legacy batch_get() takes no extra_info, so a "dynamic" backend needs
+    # extra_config interface_v1=1 for its primary KV reads to carry hints.
+    # With --hicache-host-memory-mode buffer_only and PP > 1, prefetch reads use
+    # PP0's entries, kept only where the local backend also opts in. Lookups
+    # and other prefetches decide on each rank.
+    # Decode-side lookups carry request_id "__storage_hit_query__".
     extra_info: Optional[dict] = None
 
 
@@ -383,6 +400,36 @@ class HiCacheStorage(ABC):
     It abstracts the underlying storage mechanism, allowing different implementations to be used.
     """
 
+    def consumes_kv_hints(self) -> bool:
+        """Whether lookups and reads should carry request kv_hints in extra_info.
+
+        Off by default: binding storage keys to event IDs rehashes the
+        request's prefix on the scheduler. Legacy batch_get() never carries
+        them; see HiCacheStorageExtraInfo.extra_info. Keep the answer the
+        same on every PP rank: buffer_only PP prefetch tickets carry PP0's
+        hint metadata, so a later stage that opts in alone gets none there.
+        """
+        return False
+
+    # A backend that keys objects by its own rank (not by the shared object)
+    # must back up on every rank, even where is_storage_writer elects one
+    # writer for rank-replicated KV such as MLA.
+    requires_rank_local_backup = False
+    # Where HiCache does elect one writer, the backend keys MHA draft and
+    # draft-SWA pools by rank, so every rank backs them up (see
+    # HybridCacheController.should_backup).
+    rank_keyed_mha_drafts = False
+
+    def get_kv_hint_source(self) -> Optional[dict]:
+        """Describe this rank's backend-owned router source, without starting IO.
+
+        Describes configured addresses, not socket readiness or residency.
+        Return None without one; only the owner rank of a shared source
+        reports it. Keys: "dp_rank" (int), "capabilities" (list of str, e.g.
+        "router_hint") and "source_control_endpoint" ("tcp://host:port").
+        """
+        return None
+
     # todo, the page size of storage backend does not have to be the same as the same as host memory pool
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         self.mem_pool_host = mem_pool_host
@@ -565,6 +612,9 @@ class HiCacheStorage(ABC):
     def clear(self) -> None:
         pass
 
+    def close(self) -> None:
+        pass
+
     def get_stats(self):
         return None
 
@@ -665,6 +715,20 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
                 logger.debug(f"Inject failure in {func_name}")
                 return True
         return False
+
+    def consumes_kv_hints(self) -> bool:
+        return self._backend.consumes_kv_hints()
+
+    @property
+    def requires_rank_local_backup(self) -> bool:
+        return self._backend.requires_rank_local_backup
+
+    @property
+    def rank_keyed_mha_drafts(self) -> bool:
+        return self._backend.rank_keyed_mha_drafts
+
+    def get_kv_hint_source(self) -> Optional[dict]:
+        return self._backend.get_kv_hint_source()
 
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         self._backend.register_mem_pool_host(mem_pool_host)
@@ -1358,3 +1422,30 @@ class HiCacheFile(HiCacheStorage):
         except Exception as e:
             logger.error(f"Failed to clear HiCacheFile storage: {e}")
             return False
+
+
+class HiCacheEngramStorage(ABC):
+    """Storage for one immutable Engram byte-row table.
+
+    This is independent of the KV page/key interface. Models own row IDs,
+    dtypes, scales and collectives; the backend owns the table and its transfers.
+    Initialize after weight loading and warm up lookup before graph capture.
+    """
+
+    @abstractmethod
+    def initialize(self, rows: torch.Tensor) -> None:
+        """Copy a CPU uint8 [num_rows, row_bytes] matrix into owned storage."""
+
+    @abstractmethod
+    def lookup(self, ids: torch.Tensor) -> torch.Tensor:
+        """Return uint8 [*ids.shape, row_bytes] on the IDs' device.
+
+        IDs are int32/int64 table-local rows; -1 produces a zero row. CPU lookup
+        is synchronous; CUDA lookup is ordered on the caller's current stream
+        and supports graph replay after warmup. The caller orders cross-stream
+        consumers and keeps the table alive until GPU work and graphs finish.
+        """
+
+    @abstractmethod
+    def close(self) -> None:
+        """Release storage after all lookups and captured graphs have finished."""
