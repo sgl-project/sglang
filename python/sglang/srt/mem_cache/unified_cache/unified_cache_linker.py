@@ -61,7 +61,7 @@ from sglang.srt.utils import get_device_module
 
 if TYPE_CHECKING:
     from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
