@@ -17,6 +17,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel, publish, reset_context
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.scheduler_test_utils import FakeReq
 from sglang.test.test_utils import CustomTestCase
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -98,9 +99,7 @@ class TestDSparkRuntime(CustomTestCase):
         with self.assertRaisesRegex(TypeError, "gamma"):
             mod.DSparkBinding(worker, frozenset({"gamma"})).pull("gamma")
         with self.assertRaises(AttributeError):
-            mod.DSparkBinding(_Worker(), frozenset({"mask_token_id"})).pull(
-                "mask_token_id"
-            )
+            mod.DSparkBinding(_Worker(), frozenset({"draft_model"})).pull("draft_model")
         for attrs in ({"bindings": {"unknown"}}, {"guards": {"unknown": True}}):
             runtime = type("UnknownDeclaration", (FakeDSparkRuntime,), attrs)
             with (
@@ -149,24 +148,43 @@ class TestDSparkRuntime(CustomTestCase):
         self.assertIs(bound.pull("simulated_correct_len"), scalar)
         self.assertIs(bound.pull("simulated_acc_len_rng"), rng)
 
-    def test_declined_round_keeps_pending_draft_forward_phase_available(self):
+    def test_declined_round_flushes_only_live_pending_kv_before_eager_forward(self):
         from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
         from sglang.srt.speculative.dspark_components import dspark_worker_v2
+        from sglang.srt.speculative.dspark_components.dspark_draft import (
+            DraftBlockProposer,
+        )
 
-        before_forward = Mock()
+        kept, removed, retracted = [FakeReq(retraction_count=0) for _ in range(3)]
+        pending = [(req, req.retraction_count) for req in (kept, removed, retracted)]
+        kv = torch.zeros(3, dtype=torch.int64)
+        retracted.retraction_count += 1
+
+        def before_forward(*, graph_bs, reqs):
+            # Pending writes belong to the previous plugin round; eager stock
+            # must flush them before reading KV, excluding released/reused rows.
+            if graph_bs is None:
+                for row, (req, generation) in enumerate(pending):
+                    if req in reqs and req.retraction_count == generation:
+                        kv[row] = 17 + row
+                pending.clear()
+
         runtime = type(
             "PendingDraftRuntime",
             (FakeDSparkRuntime,),
             {"before_draft_forward": staticmethod(before_forward)},
         )
         dispatch = self._bind(runtime=runtime)
-        self.assertIs(dispatch.before_draft_forward, before_forward)
-        reqs = [object(), object()]
+        draft_input = DFlashDraftInputV2.create_idle_input(device="cpu")
+        draft_input.bonus_tokens = torch.tensor([1, 2])
         batch = _batch(
             return_logprob=True,
-            spec_info=DFlashDraftInputV2.create_idle_input(device="cpu"),
-            reqs=reqs,
+            spec_info=draft_input,
+            reqs=[retracted, kept],
+            req_pool_indices=torch.tensor([2, 0]),
             seq_lens_cpu=None,
+            is_extend_in_batch=False,
+            dp_spec_prefill_coordination_applied=False,
         )
         worker = self._worker(dispatch)
         worker._prepare_inputs_once = False
@@ -182,20 +200,39 @@ class TestDSparkRuntime(CustomTestCase):
         class DraftReached(Exception):
             pass
 
-        def propose(**kwargs):
-            self.assertIs(kwargs["before_forward"], before_forward)
-            kwargs["before_forward"](graph_bs=None, reqs=kwargs["batch"].reqs)
+        def forward(forward_batch):
+            self.assertEqual(kv.tolist(), [17, 0, 0])
+            self.assertEqual(pending, [])
             raise DraftReached
 
-        worker._proposer = SimpleNamespace(propose=propose)
+        proposer = object.__new__(DraftBlockProposer)
+        proposer.gamma, proposer.query_token_num = 4, 5
+        proposer.sample_from_anchor = False
+        proposer.draft_model = SimpleNamespace(embed_tokens=torch.nn.Embedding(16, 3))
+        proposer.draft_model_runner = SimpleNamespace(
+            device="cpu",
+            attn_backend=SimpleNamespace(needs_cpu_seq_lens=False),
+            decode_cuda_graph_runner=None,
+            runner_ids=object(),
+            forward=forward,
+        )
+        proposer._draft_sampler = None
+        proposer._draft_block_ids_buf = proposer._num_token_non_padded = None
+        proposer._mask_token_id, proposer._draft_block_spec_info = 0, None
+        proposer._dp_moe_sync = False
+        worker._proposer = proposer
+        window = SimpleNamespace(
+            positions_2d=torch.arange(10).view(2, 5),
+            verify_cache_loc_2d=torch.arange(10).view(2, 5),
+            iteration_ids=SimpleNamespace(bind=lambda *a, **kw: None),
+        )
         with (
             patch.object(torch.Tensor, "record_stream"),
             patch.object(torch, "get_device_module"),
-            patch.object(dspark_worker_v2, "alloc_verify_window"),
+            patch.object(dspark_worker_v2, "alloc_verify_window", return_value=window),
             self.assertRaises(DraftReached),
         ):
             worker._forward_decode(batch, on_publish=None)
-        before_forward.assert_called_once_with(graph_bs=None, reqs=reqs)
 
     def test_offer_and_build_admission_disagreement_fail_at_setup_on_every_rank(self):
         for rank in (0, 1):
@@ -247,7 +284,7 @@ class TestDSparkRuntime(CustomTestCase):
                     self.assertIs(dispatch.decode_round(_batch()), result)
                     self.assertIsNone(dispatch.decode_round(_batch(serve=False)))
 
-    def test_capture_replay_commit_join_then_pure_decline(self):
+    def test_capture_replay_join_then_pure_decline(self):
         key = mod.GraphKey(1, "target_verify", 2, "static")
         dispatch = self._bind(
             built=SimpleNamespace(
@@ -278,9 +315,6 @@ class TestDSparkRuntime(CustomTestCase):
         worker = self._worker(dispatch)
         self.assertIs(worker.forward_batch_generation(batch), result)
         self.assertTrue(runtime.pending)
-        self.assertEqual(runtime.events.count("commit"), 1)
-        with self.assertRaisesRegex(RuntimeError, "commit"):
-            runtime.graphs.commit(key, hidden, lambda: runtime.events.append("commit"))
         stock_result = GenerationBatchResult()
         worker._decode_idle_result = Mock(
             side_effect=lambda **kwargs: runtime.events.append("stock") or stock_result
@@ -291,7 +325,6 @@ class TestDSparkRuntime(CustomTestCase):
         dispatch.finish_previous_round()
         self.assertFalse(runtime.pending)
         self.assertEqual(runtime.events.count("join"), 1)
-        self.assertEqual(runtime.events.count("commit"), 1)
         self.assertEqual(runtime.events[-2:], ["join", "stock"])
 
     def test_same_scheduler_facts_agree_despite_rank_local_state_and_tensors(self):

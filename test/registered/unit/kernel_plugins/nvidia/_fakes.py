@@ -176,9 +176,6 @@ class FakeDSparkRuntime:
             return None
         self.binding.start_round()
         self.graphs.replay(batch.graph_key, batch.hidden)
-        self.graphs.commit(
-            batch.graph_key, batch.hidden, lambda: self.events.append("commit")
-        )
         self.pending = True
         return batch.result
 
