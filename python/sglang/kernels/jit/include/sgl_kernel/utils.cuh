@@ -41,9 +41,10 @@ using CUresult = MUresult;
 using CUstream = MUstream;
 using cudaLaunchAttribute = musaLaunchAttribute;
 using cudaLaunchConfig_t = musaLaunchConfig_t;
-#ifndef CUDA_SUCCESS
-inline constexpr auto CUDA_SUCCESS = MUSA_SUCCESS;
+#ifdef CUDA_SUCCESS
+#undef CUDA_SUCCESS
 #endif
+#define CUDA_SUCCESS MUSA_SUCCESS
 #define cuGetErrorName muGetErrorName
 #define cuGetErrorString muGetErrorString
 #define CUDA_ERROR_INVALID_VALUE MUSA_ERROR_INVALID_VALUE
