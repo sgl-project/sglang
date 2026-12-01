@@ -549,11 +549,9 @@ class SchedulerWeightUpdaterManager:
 
         if GPU_MEMORY_TYPE_WEIGHTS in tags:
             self._assert_weight_cache_inactive("release_memory_occupation")
-            # Every runner's model: a draft's buffers live in the same weights region.
-            self.stashed_model_static_state = [
-                (runner.model, _export_static_state(runner.model))
-                for _, runner in self._select_runners()
-            ]
+            self.stashed_model_static_state = _export_static_state(
+                self.tp_worker.model_runner.model
+            )
             control_request_barrier()
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
             self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
@@ -585,8 +583,10 @@ class SchedulerWeightUpdaterManager:
             self._assert_weight_cache_inactive("resume_memory_occupation")
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_WEIGHTS)
             control_request_barrier()
-            for model, state in self.stashed_model_static_state:
-                _import_static_state(model, state)
+            _import_static_state(
+                self.tp_worker.model_runner.model,
+                self.stashed_model_static_state,
+            )
             del self.stashed_model_static_state
             self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
 
@@ -672,11 +672,9 @@ def _is_later_dp_replica() -> bool:
 
 
 def _export_static_state(model):
-    # In host memory: a device copy would hold back part of what the release frees.
     return dict(
         buffers=[
-            (name, buffer.detach().to("cpu", copy=True))
-            for name, buffer in model.named_buffers()
+            (name, buffer.detach().clone()) for name, buffer in model.named_buffers()
         ]
     )
 

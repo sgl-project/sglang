@@ -12,11 +12,10 @@ from torch import nn
 from sglang.kernels.ops.moe import muse_spark_nvfp4_w4a16_moe as kernels
 from sglang.srt import runtime_context
 from sglang.srt.layers.muse_spark import muse_spark_nvfp4_moe
-from sglang.srt.managers.io_struct import (
-    ReleaseMemoryOccupationReqInput,
-    ResumeMemoryOccupationReqInput,
+from sglang.srt.managers.scheduler_components.weight_updater import (
+    _export_static_state,
+    _import_static_state,
 )
-from sglang.srt.managers.scheduler_components import weight_updater
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     maybe_precompile_model_kernels_after_loading,
 )
@@ -167,68 +166,19 @@ class TestFusedW4A16Runtime(CustomTestCase):
     def test_many_fused_layers_size_the_workspace_once_after_loading(self):
         self._check(3)
 
-    def test_resume_restores_the_workspace_contents_for_target_and_draft(self):
-        """A resumed weights region keeps its addresses but not its contents: the
-        counters, split table and TMA descriptors must come back with the buffers of
-        whichever model registered them, a standalone draft included."""
-        self._load(2)  # self.model: the only model with fused layers
+    def test_resume_restores_the_workspace_contents(self):
+        """A resumed region keeps its addresses but not its contents: the counters,
+        split table and TMA descriptors must come back with the model's buffers."""
+        self._load(2)
         state = kernels.runtime_state(torch.device("cpu"))
         expected = {name: t.clone() for name, t in state.items()}
-        target = SimpleNamespace(model=nn.Module())
-
-        def pause(tag):
-            for t in state.values():
-                t.fill_(7)  # the resumed memory holds anything
-
-        for target_runners, draft_runners in (
-            ([("target", SimpleNamespace(model=self.model))], []),
-            ([("target", target)], [("draft", SimpleNamespace(model=self.model))]),
-        ):
-            group = SimpleNamespace(tp_group=SimpleNamespace(cpu_group=None))
-            with (
-                self.subTest(draft_only=bool(draft_runners)),
-                patch.object(weight_updater, "get_parallel", return_value=group),
-                patch.object(
-                    weight_updater,
-                    "get_model",
-                    return_value=SimpleNamespace(weight_cache_mode="off"),
-                ),
-                patch.object(weight_updater, "control_request_barrier"),
-                patch.object(
-                    weight_updater,
-                    "control_request_all_gather_object",
-                    side_effect=lambda obj: [obj],
-                ),
-                patch.object(
-                    torch,
-                    "get_device_module",
-                    return_value=SimpleNamespace(synchronize=lambda: None),
-                ),
-            ):
-                manager = weight_updater.SchedulerWeightUpdaterManager(
-                    tp_worker=SimpleNamespace(
-                        model_runner=target_runners[0][1],
-                        weight_update_runners=lambda r=target_runners: r,
-                    ),
-                    draft_worker=SimpleNamespace(
-                        weight_update_runners=lambda r=draft_runners: r
-                    ),
-                    memory_saver_adapter=SimpleNamespace(
-                        pause=pause, resume=lambda tag: None
-                    ),
-                    flush_cache=lambda **_: True,
-                    is_fully_idle=lambda **_: True,
-                )
-                tags = ["weights"]
-                manager.release_memory_occupation(
-                    ReleaseMemoryOccupationReqInput(tags=tags)
-                )
-                manager.resume_memory_occupation(
-                    ResumeMemoryOccupationReqInput(tags=tags)
-                )
-                for name, t in state.items():
-                    self.assertTrue(torch.equal(t, expected[name]), name)
-                    self.assertTrue(t._skip_weight_check)  # updated by the kernels
+        stash = _export_static_state(self.model)  # release_memory_occupation
+        for t in state.values():
+            t.fill_(7)  # the resumed memory holds anything
+        _import_static_state(self.model, stash)  # resume_memory_occupation
+        for name, t in state.items():
+            self.assertTrue(torch.equal(t, expected[name]), name)
+            self.assertTrue(t._skip_weight_check)  # updated by the kernels
 
 
 if __name__ == "__main__":

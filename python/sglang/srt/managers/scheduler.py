@@ -261,7 +261,6 @@ from sglang.srt.managers.schedule_policy import (
     PrefillAdder,
     SchedulePolicy,
     mamba_prefill_chunk_grid,
-    uses_exact_chunk_fill,
 )
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -284,9 +283,6 @@ from sglang.srt.managers.scheduler_components.gc_freezer import GCFreezer
 from sglang.srt.managers.scheduler_components.idle_sleeper import (
     IdleSleeper,
     RustServerIdleSleeper,
-)
-from sglang.srt.managers.scheduler_components.input_logprob_chunk_cap import (
-    InputLogprobChunkCap,
 )
 from sglang.srt.managers.scheduler_components.internal_state import (
     SchedulerInternalStateController,
@@ -413,10 +409,7 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
-from sglang.srt.speculative.dflash_utils import (
-    mixed_decode_tokens_per_request,
-    validate_dflash_request,
-)
+from sglang.srt.speculative.dflash_utils import validate_dflash_request
 from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
 )
@@ -784,16 +777,6 @@ class Scheduler(
         self.init_dsa_kpool_truncation_align()
         self.init_mamba_truncation_align()
         self.check_truncation_align_fits_chunk()
-        if self.disaggregation_mode != DisaggregationMode.DECODE:
-            InputLogprobChunkCap.check_fits_alignment(
-                chunked_prefill_size=self.chunked_prefill_size,
-                page_size=self.page_size,
-                truncation_align_size=self.truncation_align_size,
-                exact_chunk_fill=uses_exact_chunk_fill(
-                    self.tree_cache, self.dllm_config
-                ),
-                tree_cache=self.tree_cache,
-            )
 
         self.init_weight_updater()
 
@@ -4816,14 +4799,8 @@ class Scheduler(
             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
-        logprob_cap = InputLogprobChunkCap.for_batch(chunked_prefill_size)
         max_prefill_tokens = self.max_prefill_tokens
-        num_mixed_decode_tokens = (
-            running_bs
-            * mixed_decode_tokens_per_request(is_dflash=self.spec_algorithm.is_dflash())
-            if self.is_mixed_chunk
-            else 0
-        )
+        num_mixed_decode_tokens = running_bs if self.is_mixed_chunk else 0
         token_budget = self.policy.prefill_token_budget(
             page_size=self.page_size, align=self.truncation_align_size
         )
@@ -4873,7 +4850,7 @@ class Scheduler(
                 self.page_size,
                 processed_tokens=self.processed_tokens_counter,
             )
-            if logprob_cap.add_chunked_req(adder, resumed_req) is None:
+            if adder.add_chunked_req(resumed_req) is None:
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
 
@@ -5029,8 +5006,7 @@ class Scheduler(
                     if bounded_active:
                         self.policy.mark_admission_skipped(req)
                     continue
-            res = logprob_cap.add_one_req(
-                adder,
+            res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
@@ -5651,10 +5627,6 @@ class Scheduler(
                                 fwd_kwargs["grammar_barrier"] = (
                                     self._advance_pending_grammar
                                 )
-                            if self.future_map.deferred_tails is not None:
-                                fwd_kwargs["bind_tails"] = partial(
-                                    self.future_map.bind_tails, batch
-                                )
 
                         if input_ids_from_graph:
                             fwd_kwargs["input_ids_from_graph"] = True
@@ -5699,7 +5671,6 @@ class Scheduler(
                                 self._copy_result_to_cpu(batch_result, batch)
                         else:
                             batch_result.future_indices = future_indices
-                    self.future_map.finish_deferred_tails(batch)
 
                 # Next-iter input_ids relayed via future_map.
                 batch.input_ids = None

@@ -472,7 +472,6 @@ export const config = {
         "--port {{PORT}}",
         "--speculative-algorithm DFLASH",
         "--speculative-draft-model-path {{DRAFT_MODEL_ID}}",
-        "--enable-mixed-chunk",
         "--enable-hierarchical-cache",
         "--hicache-size 200",
         "--reasoning-parser muse",

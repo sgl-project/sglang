@@ -60,17 +60,6 @@ class Schedule(msgspec.Struct):
         Optional[int],
         "The maximum number of tokens in a chunk for the chunked prefill. Setting this to -1 means disabling chunked prefill.",
     ] = None
-    input_logprob_max_chunk_tokens: A[
-        int,
-        Arg(
-            help="(Resolved) Chunk tokens per prefill batch for requests returning "
-            "input logprobs, whose fp32 full-vocab logits run outside the prefill "
-            "graph; 0 is no cap. Set to 16384 by Muse Spark on SM90 with its Hopper "
-            "kernels (SGLANG_MUSE_SPARK_HOPPER_KERNELS).",
-            no_cli=True,
-            resolvable=True,
-        ),
-    ] = 0
     prefill_decode_interval: A[
         Optional[int],
         Arg(

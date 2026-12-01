@@ -338,63 +338,39 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                     ).speculative_draft_attention_backend
                 )
 
-    def test_hopper_path_switches_follow_the_kill_switch(self):
-        """Mixed verify, the DFLASH draft fast path, the small-M GEMV and the
-        input-logprob chunk cap are resolved only for Muse Spark on SM90 with its
-        Hopper kernels on; every other server keeps no cap."""
-        switches = (
-            "speculative_dflash_mixed_verify",
-            "speculative_dflash_draft_fast_path",
-            "hopper_bf16_small_m_gemv",
-        )
+    def test_hopper_env_defaults_follow_the_kill_switch(self):
+        """The Hopper path's environment defaults apply only to Muse Spark on SM90
+        with its Hopper kernels on."""
         for options, kernels, expected in (
             ({"platform": "hopper"}, True, True),
             ({"platform": "hopper"}, False, False),
             ({"platform": "blackwell"}, True, False),
             ({"platform": "hopper", "arch": "LlamaForCausalLM"}, True, False),
         ):
+            env = {}
             with (
                 self.subTest(options=options, kernels=kernels),
+                patch.dict(os.environ),
                 envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.override(kernels),
             ):
-                cfg = self.resolve(**options)
+                os.environ.pop("SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH", None)
+                self.resolve(env_out=env, **options)
                 self.assertEqual(
-                    [getattr(cfg, name) for name in switches], [expected] * 3
+                    "SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH" in env, expected
                 )
-                self.assertEqual(
-                    cfg.input_logprob_max_chunk_tokens, 16384 if expected else 0
-                )
-                self.assertIs(cfg.speculative_dflash_tree_verify, expected)
 
     def test_deterministic_inference_keeps_the_stock_hopper_path(self):
         """The Hopper kernels choose kernels and KV splits by batch shape, so
         deterministic inference (also implied by an RL on-policy target) turns
-        the whole Hopper path off, the kernels' environment switch included."""
-        switches = (
-            "speculative_dflash_mixed_verify",
-            "speculative_dflash_draft_fast_path",
-            "hopper_bf16_small_m_gemv",
-            "speculative_dflash_tree_verify",
-        )
+        the whole Hopper path off."""
         for options in (
             {"enable_deterministic_inference": True},
             {"rl_on_policy_target": "fsdp"},
         ):
             env = {}
             with self.subTest(options=options):
-                cfg = self.resolve(platform="hopper", env_out=env, **options)
-                self.assertEqual([getattr(cfg, n) for n in switches], [False] * 4)
-                self.assertEqual(cfg.input_logprob_max_chunk_tokens, 0)
+                self.resolve(platform="hopper", env_out=env, **options)
                 self.assertEqual(env["SGLANG_MUSE_SPARK_HOPPER_KERNELS"], "False")
-
-    def test_tree_verify_has_its_own_switch(self):
-        """SGLANG_ENABLE_MUSE_SPARK_TREE_VERIFY=0 turns token-tree verify off alone;
-        the other Hopper switches stay resolved."""
-        with envs.SGLANG_ENABLE_MUSE_SPARK_TREE_VERIFY.override(False):
-            cfg = self.resolve(platform="hopper")
-        self.assertFalse(cfg.speculative_dflash_tree_verify)
-        self.assertTrue(cfg.speculative_dflash_mixed_verify)
-        self.assertTrue(cfg.hopper_bf16_small_m_gemv)
 
     def test_minimal_local_recipe_resolves_through_the_full_pipeline(self):
         """Omitted flags must reach later validators for both ModelOpt formats."""

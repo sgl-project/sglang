@@ -1,5 +1,5 @@
-// Adapted from https://github.com/gauravjain14/muse-okc-submissions (muse_moe_w4a16, Apache-2.0) and modified in SGLang;
-// its NOTICE and the changes made here are in THIRD_PARTY_NOTICES in this directory.
+// Adapted from https://github.com/gauravjain14/muse-okc-submissions (muse_moe_w4a16, Apache-2.0)
+// and modified in SGLang; its NOTICE and the changes made here are in THIRD_PARTY_NOTICES in this directory.
 // SM90 Muse Spark MoE, <= 2048 tokens: NVFP4 experts x BF16 rows, SwiGLU, post-expert RMSNorm and top-k sum. One CTA
 // per SM: warps 0-7 MMA, warp 8 fills the ring, 9-11 gather x / signal / epilogue; CTAs only wait on claimed work.
 #include "ptx.cuh"

@@ -20,7 +20,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.dflash import DFlashDraftModel, _resolve_fast_path
+from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.srt.models.dspark import DSparkDraftMixin
 from sglang.srt.models.minimax_m3 import MiniMaxM3Attention, MiniMaxM3DecoderLayer
 from sglang.srt.speculative.dflash_utils import (
@@ -103,7 +103,6 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
 
     def __init__(self, config, quant_config=None, prefix=""):
         nn.Module.__init__(self)
-        _resolve_fast_path()
         self.config = config
         self.is_nemotron_35_draft = False
         self.embed_tokens = None

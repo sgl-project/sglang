@@ -757,20 +757,16 @@ This cookbook provides deployment recipes for the Muse Spark Open 816B-A42B chec
 
 ### H200 configuration
 
-NVFP4 runs on one 8x H200 node. Hopper has no TRT-LLM FP4 MoE, so the recipe selects `--moe-runner-backend marlin`; on SM90, Muse Spark NVFP4 then runs fused W4A16 experts instead of Marlin, fused FP8-KV attention, DFlash token-tree verify, its own prefill sequence parallelism and small-M GEMVs. They keep the stock precision; only the fp32 accumulation order may differ. The BF16 checkpoint does not fit on one node, so it runs TP16/EP16 across two nodes; replace `<node-rank>` and `<node0-ip>` for each node. The `--enable-layernorm-sp` prefill sequence parallel and MegaMoE need SM100 kernels and are unavailable on H200.
+NVFP4 runs on one 8x H200 node. Hopper has no TRT-LLM FP4 MoE, so the recipe selects `--moe-runner-backend marlin`; on SM90, Muse Spark NVFP4 then runs fused W4A16 experts instead of Marlin, fused FP8-KV attention and its own prefill sequence parallelism. They keep the stock precision; only the fp32 accumulation order may differ. The BF16 checkpoint does not fit on one node, so it runs TP16/EP16 across two nodes; replace `<node-rank>` and `<node0-ip>` for each node. The `--enable-layernorm-sp` prefill sequence parallel and MegaMoE need SM100 kernels and are unavailable on H200.
 
-`SGLANG_MUSE_SPARK_HOPPER_KERNELS=0` turns the Hopper kernels off, together with the small-M BF16 GEMVs, DFlash mixed verify, the DFlash draft fast path and the 16384-token prefill chunk cap for requests returning input logprobs that come with them. `--enable-deterministic-inference` sets it to 0, since these kernels are not batch-invariant. With them on (the default), Muse Spark also sets these on SM90 unless they are already set:
+`SGLANG_MUSE_SPARK_HOPPER_KERNELS=0` turns the Hopper kernels off. `--enable-deterministic-inference` sets it to 0, since these kernels are not batch-invariant. With them on (the default), Muse Spark also sets these on SM90 unless they are already set:
 
 | Variable | Value |
 |---|---|
 | `SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH` | `1` |
 | `NCCL_CUMEM_ENABLE` (single node, TP > 1) | `1` |
 
-DFlash mixed verify runs draft verification inside the prefill forward and needs `--enable-mixed-chunk`, which the H200 NVFP4 recipe sets.
-
-DFlash token-tree verify applies to greedy requests without logprobs: each step verifies an 8-node tree of draft tokens instead of a chain. It costs the tree build and a K/V row copy per layer on every such step. `SGLANG_ENABLE_MUSE_SPARK_TREE_VERIFY=0` turns it off alone and keeps the other Hopper kernels; `/server_info` reports it as `speculative_dflash_tree_verify`.
-
-The Hopper kernels were tuned and validated on H200 only. The small-M BF16 GEMV tables depend on its memory bandwidth, so on other SM90 parts (H100, H20, GH200) that GEMV keeps the stock path.
+The Hopper kernels were tuned and validated on H200 only.
 
 ### Xeon CPU service configuration
 

@@ -1,5 +1,5 @@
 """Hopper-only Muse Spark paths: the gate shared by every one of them, the fused attention
-(chain / tree verify, extend / mixed, the SP o_proj push) and TP row-split pooler projections."""
+(DFlash verify, extend / mixed, the SP o_proj push) and TP row-split pooler projections."""
 
 import functools
 from typing import Optional
@@ -153,10 +153,6 @@ def _fa3_ok(module, backend) -> bool:
     )
 
 
-def verify_max_batch(module, backend) -> int:
-    return verify_sm90.MAX_BATCH if _fa3_ok(module, backend) else 0
-
-
 def run_attention(
     module,
     qkv: torch.Tensor,
@@ -166,35 +162,17 @@ def run_attention(
     last_only=False,
 ) -> Optional[torch.Tensor]:
     if is_cp_active(forward_batch):
-        # Mixed verify never runs under context parallelism
-        # (`DFlashWorkerV2._runs_mixed_verify`), so no token tree reaches here.
-        if forward_batch.mixed_verify_tree is not None:
-            _tree_uncovered()
         return None
     if not forward_batch.forward_mode.is_target_verify():
-        out = run_prefill_attention(
+        return run_prefill_attention(
             module, qkv, positions, forward_batch, push, last_only
         )
-        if out is None and forward_batch.mixed_verify_tree is not None:
-            _tree_uncovered()
-        return out
     from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 
     spec = forward_batch.spec_info
     if not isinstance(spec, DFlashVerifyInput) or spec.ragged_verify_layout is not None:
         return None
-    tree = (spec.tree_anc, spec.tree_depth)
-    out = _run_verify_attention(module, qkv, forward_batch, tree)
-    if out is None and tree[0] is not None:
-        _tree_uncovered()
-    return out
-
-
-def _tree_uncovered():
-    # stock attention has no tree mask; trees only reach batches tree_verify_max_batch() admits
-    raise RuntimeError(
-        "fused tree verify: this layer / batch is not covered by the verify kernel"
-    )
+    return _run_verify_attention(module, qkv, forward_batch)
 
 
 def _fa3_metadata(module):
@@ -226,7 +204,7 @@ def _paged_kv(module, backend, md, forward_batch):
     )
 
 
-def _run_verify_attention(module, qkv, forward_batch, tree) -> Optional[torch.Tensor]:
+def _run_verify_attention(module, qkv, forward_batch) -> Optional[torch.Tensor]:
     backend, md = _fa3_metadata(module)
     if md is None:
         return None
@@ -246,7 +224,7 @@ def _run_verify_attention(module, qkv, forward_batch, tree) -> Optional[torch.Te
         v_cache,
         page_table,
         module._fused_cfg,
-        tree,
+        (None, None),
     )
     return out.view(tokens, -1)
 
@@ -316,56 +294,6 @@ def _run_pfa(module, qkv, positions, out, a, push=None, last_only=False) -> None
         out[n:].zero_()
 
 
-def _run_mixed_verify(
-    module, qkv, positions, out, a, forward_batch, push=None, last_only=False
-) -> bool:
-    page_table, cache_loc, k_cache, v_cache, cache_seqlens, cu_seqlens_q, ext, seq = a
-    tails, tree = forward_batch.mixed_verify_rows or 0, forward_batch.mixed_verify_tree
-    rows = len(ext) - tails
-    if rows < 0 or tails > verify_sm90.MAX_BATCH or any(e != 8 for e in ext[rows:]):
-        if tree is not None:
-            _tree_uncovered()
-        return False
-    n, t = sum(ext[:rows]), 8 * tails
-    o = rows if last_only else n
-    if n:
-        _run_pfa(
-            module,
-            qkv[:n],
-            positions[:n],
-            out[:o],
-            (
-                page_table[:rows],
-                cache_loc[:n],
-                k_cache,
-                v_cache,
-                cache_seqlens[:rows],
-                cu_seqlens_q[: rows + 1],
-                ext[:rows],
-                seq[:rows],
-            ),
-            push,
-            last_only,
-        )
-    elif push:
-        module.o_proj._sp_a2a_push.push_rows(push, t, push[5] - t)
-    verify_sm90.verify_attention(
-        qkv[n : n + t].view(tails, 8, -1),
-        cache_seqlens[rows:],
-        cache_loc[n : n + t],
-        k_cache,
-        v_cache,
-        page_table[rows:],
-        module._fused_cfg,
-        tree or (None, None),
-        out[o : o + t].view(tails, 8, -1),
-        push and push[:4] + (n,),
-    )
-    if not push and o + t < out.shape[0]:
-        out[o + t :].zero_()
-    return True
-
-
 @eager_on_graph
 def _eager_prefill_attention(module, qkv, positions, out, push=None) -> None:
     from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
@@ -377,10 +305,6 @@ def _eager_prefill_attention(module, qkv, positions, out, push=None) -> None:
         raise RuntimeError(
             "fused prefill attention: batch not covered inside a prefill graph"
         )
-    if forward_batch.mixed_verify_rows and _run_mixed_verify(
-        module, qkv, positions, out, a, forward_batch, push
-    ):
-        return
     _run_pfa(module, qkv, positions, out, a, push)
 
 
@@ -414,25 +338,16 @@ def run_prefill_attention(
     a = _prefill_args(module, forward_batch)
     if a is None:
         return None
-    tails, (ext, seq) = forward_batch.mixed_verify_rows or 0, a[6:]
-    out = qkv.new_empty(
-        (len(ext) + 7 * tails if last_only else qkv.shape[0], module.q_size)
-    )
+    ext, seq = a[6:]
+    out = qkv.new_empty((len(ext) if last_only else qkv.shape[0], module.q_size))
     if _capturing():
         _eager_prefill_attention(module, qkv, positions, out, push)
         return out
-    if tails and _run_mixed_verify(
-        module, qkv, positions, out, a, forward_batch, push, last_only
-    ):
-        return out
     window, n = module._fused_cfg["window"], sum(ext)
     kv = [min(k, window + e) if window else k for e, k in zip(ext, seq)]
-    if (
-        not 0 < n <= qkv.shape[0]
-        or sum(e * k for e, k in zip(ext, kv)) < PREFILL_MIN_MEAN_EXTEND * sum(kv)
-        or last_only
-        and tails
-    ):
+    if not 0 < n <= qkv.shape[0] or sum(
+        e * k for e, k in zip(ext, kv)
+    ) < PREFILL_MIN_MEAN_EXTEND * sum(kv):
         return None
     _run_pfa(module, qkv, positions, out, a, push, last_only)
     return out

@@ -59,10 +59,10 @@ DEVI void pair_sync(u32 b, u32 ph, u32 rk) {
   asm volatile("mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%0];" ::"r"(mapa(b, rk ^ 1)) : "memory");
   mbar_wait(b, ph);
 }
-#define OPS64                                                                                                          \
-  OPS32                                                                                                                \
-      ",%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%" \
-      "59,%60,%61,%62,%63"
+#define OPS64                                                                                                      \
+  OPS32                                                                                                            \
+  ",%32,%33,%34,%35,%36,%37,%38,%39,%40,%41,%42,%43,%44,%45,%46,%47,%48,%49,%50,%51,%52,%53,%54,%55,%56,%57,%58,%" \
+  "59,%60,%61,%62,%63"
 DEVI void wg_qks(float (&s)[64], u64 da, u64 d, int acc) {
   asm volatile("{ .reg .pred p; setp.ne.b32 p, %64, 0; wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 {" OPS64
                "},"

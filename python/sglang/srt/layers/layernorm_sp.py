@@ -426,7 +426,6 @@ def column_parallel_g_matmul(
                 [linear.weight.t()],
                 gather_dim=0,
                 group_name=group_name,
-                return_A=False,
             )
             return mm_outputs[0][:num_tokens]
     push = getattr(linear, "_sp_ag_push", None)

@@ -794,13 +794,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         self.raw_num_tokens = 0
         self.raw_bs = 0
-        self.raw_logits_rows = 0
 
     def cuda_graph_output_capacity_rows(self, output: Any) -> Optional[int]:
-        from sglang.srt.layers.layernorm_sp import stack_rows
+        from sglang.srt.layers.layernorm_sp import layernorm_sp_enabled, stack_rows
 
         rows = _max_leading_rows(output)
-        if rows is None:
+        if rows is None or not layernorm_sp_enabled():
             return None
         # An SP bucket returns its shard's rows, one at or under
         # --layernorm-sp-min-tokens all of its tokens.
@@ -2158,8 +2157,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         bs = forward_batch.batch_size
         self.raw_bs = bs
-        row_index = forward_batch.extend_logits_row_index
-        self.raw_logits_rows = bs if row_index is None else row_index.numel()
 
         self.buffer_registry.fill_from(
             forward_batch,
@@ -2293,9 +2290,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             multi_item_delimiter_indices=forward_batch.multi_item_delimiter_indices,
             extend_num_tokens=forward_batch.extend_num_tokens,
             extend_input_logprob_token_ids_gpu=forward_batch.extend_input_logprob_token_ids_gpu,
-            extend_logits_row_index=forward_batch.extend_logits_row_index,
-            mixed_verify_rows=forward_batch.mixed_verify_rows,
-            mixed_verify_tree=forward_batch.mixed_verify_tree,
             positions=positions,
             global_num_tokens_gpu=forward_batch.global_num_tokens_gpu,
             global_num_tokens_for_logprob_gpu=forward_batch.global_num_tokens_for_logprob_gpu,
@@ -2591,9 +2585,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             and output.mm_input_embeds is not None
         ):
             mm_input_embeds = output.mm_input_embeds[: self.raw_num_tokens]
-        logits_rows = (
-            self.raw_logits_rows if self._is_full_backend else self.raw_num_tokens
-        )
+        logits_rows = self.raw_bs if self._is_full_backend else self.raw_num_tokens
         return LogitsProcessorOutput(
             next_token_logits=(
                 output.next_token_logits[:logits_rows]

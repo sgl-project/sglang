@@ -600,10 +600,5 @@ POSITIONAL_FIELD_ORDER = (
     "_moe_runner_backend_explicitly_set",
     "_speculative_moe_runner_backend_explicitly_set",
     "speculative_dfly_block_size",
-    "speculative_dflash_mixed_verify",
-    "speculative_dflash_draft_fast_path",
-    "hopper_bf16_small_m_gemv",
-    "input_logprob_max_chunk_tokens",
-    "speculative_dflash_tree_verify",
 )
 # fmt: on

@@ -552,7 +552,10 @@ DEVI void vs(const AP& p) {
     vs<C, T>(p);                                                             \
   }
 VS_INST(8, 5)
-VS_INST(6, 6) VS_INST(5, 7) VS_INST(4, 9) VS_INST(3, 11)
+VS_INST(6, 6)
+VS_INST(5, 7)
+VS_INST(4, 9)
+VS_INST(3, 11)
 // VF (full layers): stream-K over request units (past + NEWW + OVH); CTA c's part of b -> slot c + b. Stage s:
 // loaders arrive lb, V^T warps wait lb / arrive fb, both head warpgroups wait fb / arrive eb, loaders wait eb.
 #define NEWW 512
@@ -561,7 +564,7 @@ VS_INST(6, 6) VS_INST(5, 7) VS_INST(4, 9) VS_INST(3, 11)
 #define PIN32(a)               \
   for (int x = 0; x < 32; ++x) \
   asm volatile("" : "+f"(a[x])::"memory")
-    DEVI int units_scan(const AP& p, int lane, int s, int& u) {
+DEVI int units_scan(const AP& p, int lane, int s, int& u) {
   u = lane < p.B ? s + NEWW + OVH : 0;
   return wscan(u, lane);
 }

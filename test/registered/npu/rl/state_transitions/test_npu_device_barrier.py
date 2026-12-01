@@ -68,13 +68,9 @@ _TP_GROUP = SimpleNamespace(cpu_group=object())
 
 
 def _make_manager(events):
-    runner = SimpleNamespace(model=object())
     with get_parallel().override(tp_group=_TP_GROUP, tp_rank=0, tp_size=1):
         return SchedulerWeightUpdaterManager(
-            tp_worker=SimpleNamespace(
-                model_runner=runner,
-                weight_update_runners=lambda: [("target", runner)],
-            ),
+            tp_worker=SimpleNamespace(model_runner=SimpleNamespace(model=object())),
             draft_worker=None,
             memory_saver_adapter=SimpleNamespace(
                 pause=lambda tag: events.append(("pause", tag)),
@@ -128,7 +124,6 @@ class TestNpuDeviceBarrier(CustomTestCase):
         events = []
         manager = _make_manager(events)
         manager.offload_tags = {"weights"}
-        manager.stashed_model_static_state = [(object(), None)]
 
         with (
             patch.object(

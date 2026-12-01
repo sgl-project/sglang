@@ -31,17 +31,6 @@ MUSE_SPARK_ENV_DEFAULTS = (
 # see "H200 configuration" in docs/cookbook/autoregressive/Meta/MuseSparkOpen.mdx.
 MUSE_SPARK_SM90_ENV_DEFAULTS = ((envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH, True),)
 
-# The Hopper serving path's resolved switches; they have no CLI, so the kill switch
-# above is their only control (tree verify also has its own environment switch).
-MUSE_SPARK_SM90_RESOLVED = dict(
-    speculative_dflash_mixed_verify=True,
-    speculative_dflash_draft_fast_path=True,
-    hopper_bf16_small_m_gemv=True,
-    # Input-logprob chunks run the logits tail eagerly with fp32 full-vocab
-    # logits per row; the stock chunk length bounds that memory.
-    input_logprob_max_chunk_tokens=16384,
-)
-
 
 def _muse_spark_arch_of(hf_config: Any) -> str | None:
     architectures = getattr(hf_config, "architectures", None) or []
@@ -83,8 +72,8 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         and deterministic
         and envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.get()
     ):
-        # The Hopper path picks kernels, KV splits, tree vs chain and mixed verify
-        # by batch shape, so a request's output would depend on its batch.
+        # The Hopper path picks kernels and KV splits by batch shape, so a
+        # request's output would depend on its batch.
         envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.set(False)
         logger.warning(
             "Set SGLANG_MUSE_SPARK_HOPPER_KERNELS=0 because deterministic inference "
@@ -98,13 +87,6 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
         if not field.is_set():
             field.set(value)
             applied.append(f"{field.name}={value}")
-    if sm90:
-        resolved = dict(
-            MUSE_SPARK_SM90_RESOLVED,
-            speculative_dflash_tree_verify=envs.SGLANG_ENABLE_MUSE_SPARK_TREE_VERIFY.get(),
-        )
-        declare_resolution(server_args, "muse_spark_hopper_path", **resolved)
-        applied += [f"{k}={v}" for k, v in resolved.items()]
     if (
         sm90
         and cfg.nnodes == 1
