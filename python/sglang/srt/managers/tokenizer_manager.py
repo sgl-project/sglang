@@ -1568,11 +1568,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 preserve_last_token_id=self._embedding_preserve_last_token_id,
             )
             if token_type_ids is not None:
-                # The model adds one type embedding per token. A trailing
-                # separator moved into the last slot keeps its own type id.
+                # The model adds one type embedding per token. The last slot
+                # holds the trailing separator, so it takes that token's type id.
                 last_type_id = token_type_ids[-1]
                 del token_type_ids[len(truncated) :]
-                if truncated and truncated[-1] != input_ids[len(truncated) - 1]:
+                preserved_id = self._embedding_preserve_last_token_id
+                if truncated and input_ids[-1] == preserved_id:
                     token_type_ids[-1] = last_type_id
             input_ids[:] = truncated
 

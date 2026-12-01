@@ -141,7 +141,12 @@ class TestSamplingParamsTruncation(CustomTestCase):
         long = ([0] + [5] * 298 + [2], [0] * 10 + [1] * 290)
         # The query alone is over the limit: the cut falls inside it.
         long_query = ([0] + [5] * 298 + [2], [0] * 200 + [1] * 100)
-        pairs = (short, long, long_query)
+        # The cut lands exactly on the query's own separator.
+        cut_on_query_sep = (
+            [0] + [5] * 92 + [2] + [5] * 205 + [2],
+            [0] * 94 + [1] * 206,
+        )
+        pairs = (short, long, long_query, cut_on_query_sep)
         req = EmbeddingReqInput(
             text=[["a query", "a document"]] * len(pairs),
             is_cross_encoder_request=True,
@@ -168,11 +173,16 @@ class TestSamplingParamsTruncation(CustomTestCase):
                     (call.args[2], call.args[5])
                     for call in manager._create_tokenized_object.call_args_list
                 ]
-                self.assertEqual([len(ids) for ids, _ in sent], [20, 94, 94])
+                self.assertEqual([len(ids) for ids, _ in sent], [20, 94, 94, 94])
                 self.assertEqual(
                     [type_ids for _, type_ids in sent],
-                    # The trailing [SEP] moved into the last slot keeps type 1.
-                    [short[1], [0] * 10 + [1] * 84, [0] * 93 + [1]],
+                    # The last slot holds the trailing [SEP] and keeps its type 1.
+                    [
+                        short[1],
+                        [0] * 10 + [1] * 84,
+                        [0] * 93 + [1],
+                        [0] * 93 + [1],
+                    ],
                 )
 
     def test_truncated_prompt_keeps_its_reserved_tokens(self):
