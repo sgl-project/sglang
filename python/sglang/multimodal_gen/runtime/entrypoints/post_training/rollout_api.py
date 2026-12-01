@@ -571,6 +571,8 @@ def _build_sampling_kwargs(request: RolloutRequest) -> dict:
         return_trajectory_decoded=False,
     )
     if request.extra_sampling_params:
+        # Applied last: clients older than a named field still send it here, so a repeated key
+        # replaces the named value without an error (except `rollout`).
         sampling_kwargs.update(request.extra_sampling_params)
         sampling_kwargs["rollout"] = request.rollout
     return {k: v for k, v in sampling_kwargs.items() if v is not None}

@@ -61,6 +61,12 @@ class ResumeMemoryOccupationReqInput:
 
 
 class RolloutRequest(BaseModel):
+    # A client sends each value in one place, decided by the class that defines its field, not by
+    # how many models read it:
+    #   - the base SamplingParams, or the rollout API itself: a named field below, forwarded in
+    #     rollout_api._build_sampling_kwargs;
+    #   - only the served model's SamplingParams subclass: a key of extra_sampling_params.
+
     # Reject an unnamed key: pydantic's default drops it and the rollout runs on the default.
     model_config = ConfigDict(extra="forbid")
 
@@ -116,6 +122,8 @@ class RolloutRequest(BaseModel):
     # suppress verbose per-request logging (also gates peak_memory_mb collection)
     suppress_logs: bool = False
 
+    # Fields only the model's SamplingParams subclass defines, e.g. {"generate_audio": True}.
+    # A key the sampling params do not accept is answered 400.
     extra_sampling_params: Optional[dict[str, Any]] = None
 
 
