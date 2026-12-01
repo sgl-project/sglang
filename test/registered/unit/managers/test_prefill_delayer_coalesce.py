@@ -116,8 +116,16 @@ class TestPrefillDelayerCoalesce(CustomTestCase):
         self.assertEqual((allow, reason), (False, "fill_wait"))
 
 
-A = CoalesceParams(dp_size=2, chunk=16384, interval=10, stall_ticks=3, ttft_ticks=8,
-                   fill_chunk=8192, hi_tokens=24576, wait_ms=2000)
+A = CoalesceParams(
+    dp_size=2,
+    chunk=16384,
+    interval=10,
+    stall_ticks=3,
+    ttft_ticks=8,
+    fill_chunk=8192,
+    hi_tokens=24576,
+    wait_ms=2000,
+)
 
 
 def budget(reason="fill", backlog=(8192, 8192), wait_ms=(0, 0), params=A):
@@ -144,7 +152,9 @@ class TestPrefillAdaptiveBudget(CustomTestCase):
 
     def test_off_keeps_chunk(self):
         self.assertEqual(budget(params=P), 16384)
-        self.assertEqual(budget(wait_ms=(10**6, 0), params=dataclasses.replace(A, wait_ms=0)), 8192)
+        self.assertEqual(
+            budget(wait_ms=(10**6, 0), params=dataclasses.replace(A, wait_ms=0)), 8192
+        )
 
 
 if __name__ == "__main__":
