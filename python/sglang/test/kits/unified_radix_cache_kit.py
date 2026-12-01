@@ -33,6 +33,7 @@ class UnifiedRadixTreeTestMixin:
 
     gsm8k_threshold: float = 0.93
     num_gsm8k_questions: int = 200
+    gsm8k_max_new_tokens: int = 16000
 
     def test_gsm8k(self):
         """Few-shot GSM8K math reasoning accuracy."""
@@ -43,7 +44,7 @@ class UnifiedRadixTreeTestMixin:
             num_shots=10,
             data_path=None,
             num_questions=self.num_gsm8k_questions,
-            max_new_tokens=16000,
+            max_new_tokens=self.gsm8k_max_new_tokens,
             parallel=128,
             host=url.hostname,
             port=int(url.port),
