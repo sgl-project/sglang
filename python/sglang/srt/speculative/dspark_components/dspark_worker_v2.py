@@ -814,6 +814,18 @@ class DSparkWorkerV2(BaseSpecWorker):
         if self._deferred_draft_kv is not None:
             self._deferred_draft_kv.disarm()
 
+    @property
+    def before_kv_release(self):
+        if self._dspark_runtime is not None:
+            return self._dspark_runtime.finish_previous_round
+        return None
+
+    @property
+    def future_relay(self):
+        if self._dspark_runtime is not None:
+            return self._dspark_runtime.binding.future_relay
+        return None
+
     def set_dspark_forced_budget_frac(self, frac: Optional[float]) -> None:
         if not self._hosts_draft:
             return

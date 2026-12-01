@@ -398,6 +398,8 @@ class FutureMap:
             self._adopt_relay(_offered_relay)
 
     def _adopt_relay(self, relay: FutureRelayBuffers) -> None:
+        if self._relay is not None:
+            self._relay.adopted = False
         if _DEBUG_ASSERT:
             relay.new_seq_lens.fill_(-1)
             relay.output_tokens.fill_(-1)

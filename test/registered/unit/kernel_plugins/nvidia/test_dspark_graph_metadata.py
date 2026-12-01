@@ -19,6 +19,7 @@ from sglang.srt.model_executor.runner import decode_cuda_graph_runner as mod
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
+from sglang.srt.model_executor.runner.early_verify_metadata import STAGED_SLOTS
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -73,11 +74,15 @@ class TestDSparkGraphMetadata(CustomTestCase):
             spec_algorithm=SimpleNamespace(is_dflash_family=lambda: False),
         )
         runner.captured_req_width = 1
+        runner.capture_bs = [2, 4]
+        runner.buffer_registry = object()
+        runner.buffers = object()
         runner.ragged_verify_mode = False
         runner.pp_size = 1
         runner.dllm_uses_input_embeds = False
         runner.uocr_graph_io = None
         batch = SimpleNamespace(
+            batch_size=2,
             lora_ids=None,
             input_ids=torch.arange(2),
             positions=torch.arange(2),
@@ -194,6 +199,96 @@ class TestDSparkGraphMetadata(CustomTestCase):
         owners.replay(runner._dspark_graph_key(first), hidden)
         with self.assertRaisesRegex(RuntimeError, "already replayed"):
             owners.validate_replay(runner._dspark_graph_key(first), hidden)
+
+    def test_input_reservations_are_fixed_before_sharing_and_are_role_specific(self):
+        runner, owners, _, _, _ = self._runner(plugin=True)
+        runner._wants_early_verify_metadata = lambda: False
+        owners.reserve_inputs("target", STAGED_SLOTS)
+        self.assertEqual(runner._private_graph_input_slots(), STAGED_SLOTS)
+        with self.assertRaisesRegex(RuntimeError, "sharing is already fixed"):
+            owners.reserve_inputs("target", frozenset({"input_ids"}))
+        runner.model_runner.is_draft_worker = True
+        self.assertEqual(runner._private_graph_input_slots(), frozenset())
+        runner.model_runner.dspark_graph_owners = None
+        runner._wants_early_verify_metadata = lambda: True
+        self.assertEqual(runner._private_graph_input_slots(), STAGED_SLOTS)
+
+    def test_adapter_can_record_read_completion_and_install_tail_metadata(self):
+        runner, _, metadata, events, backend = self._runner(plugin=True)
+        old_tail = backend.tail_forward_metadata = object()
+        snapshot = object()
+        record_done = runner._record_in_graph_metadata_prep_done = Mock()
+
+        def record(phase, stock):
+            phase.runner.record_metadata_done()
+            backend.tail_forward_metadata = old_tail
+            phase.install_metadata(snapshot)
+            self.assertIs(backend.tail_forward_metadata, old_tail)
+            phase.install_metadata(snapshot, tail_metadata=None)
+
+        metadata.record = record
+        self._capture(runner)
+        self.assertEqual(record_done.call_count, 2)
+        self.assertIs(backend.forward_metadata, snapshot)
+        self.assertIsNone(backend.tail_forward_metadata)
+
+    def test_plugin_replay_prepares_metadata_after_the_single_input_fill(self):
+        runner, owners, metadata, events, capture_backend = self._runner(plugin=True)
+        key, _ = self._capture(runner)
+        owners.active_owner = "plugin"
+        events.clear()
+        runner.capture_forward_mode = ForwardMode.TARGET_VERIFY
+        runner.require_mlp_tp_gather = False
+        runner._restage_skip = runner._skips_prefilled_inputs = False
+        runner.enable_two_batch_overlap = False
+        runner._early_verify_metadata = None
+        runner._draft_metadata_glue = runner._target_metadata_glue = False
+        runner.model_runner.hisparse_coordinator = None
+        runner.deepep_adapter.replay = Mock()
+        runner._validate_capture_hidden_mode = Mock()
+        runner._resolve_lora_variant = lambda batch: None
+        runner._resolve_attention_variant = lambda batch, bs: None
+        runner._resolve_logits_variant = lambda batch, **kw: None
+        runner._set_dp_real_num_tokens = Mock()
+        runner._global_num_tokens_for_graph = lambda tokens: [tokens]
+        runner.seq_len_fill_value = 0
+        runner.is_encoder_decoder = False
+        runner.buffer_registry = SimpleNamespace(
+            fill_from=lambda *a, **kw: events.append("fill")
+        )
+        runner._init_replay_attn_metadata = lambda *a, **kw: events.append("metadata")
+        batch = SimpleNamespace(
+            batch_size=2,
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            needs_forward_metadata_init=lambda: True,
+            input_embeds=None,
+        )
+        views = []
+
+        def prepare(phase, stock):
+            self.assertIs(phase.backend, capture_backend)
+            self.assertIs(phase.runner.buffer_registry, runner.buffer_registry)
+            self.assertIs(phase.runner.buffers, runner.buffers)
+            self.assertEqual(phase.runner.capture_bs, (2, 4))
+            self.assertEqual((phase.runner.raw_bs, phase.runner.padded_bs), (2, 2))
+            events.append("admission")
+
+            def metadata_after_fill():
+                views.append(phase.runner.build_replay_view())
+                phase.runner.prepare_metadata()
+
+            return GraphReplayPreparation(prepare_metadata=metadata_after_fill)
+
+        metadata.replay_prepare = prepare
+        marker = object()
+        with patch.object(
+            mod, "build_replay_fb_view", return_value=marker
+        ) as build_view:
+            runner.load_batch(batch)
+        self.assertEqual(events, ["admission", "fill", "metadata"])
+        self.assertEqual(views, [marker])
+        self.assertEqual(build_view.call_args.kwargs["bs"], 2)
+        self.assertIs(build_view.call_args.kwargs["buffers"], runner.buffers)
 
     def test_execute_records_only_successful_replay_and_refuses_a_second_launch(self):
         for fails in (False, True):

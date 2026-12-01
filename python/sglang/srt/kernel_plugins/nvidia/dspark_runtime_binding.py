@@ -17,6 +17,8 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_agree,
     megakernel_enabled,
 )
+from sglang.srt.managers.overlap_utils import FutureRelayBuffers
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
@@ -27,6 +29,53 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+ADMISSION_FEATURES = frozenset(
+    {
+        "mixed_sampling",
+        "truncation",
+        "logits_processing",
+        "grammar",
+        "seeded",
+        "logprobs",
+        "sampling_masks",
+        "coordination",
+    }
+)
+
+
+class DSparkAdmission(msgspec.Struct, frozen=True):
+    """Rank-agreed build capabilities; only scheduler facts decide each round."""
+
+    batch_sizes: frozenset[int] = frozenset()
+    sampled_batch_sizes: frozenset[int] = frozenset()
+    features: frozenset[str] = frozenset()
+    require_cuda_graph: bool = False
+
+    def admits(self, batch: ScheduleBatch, *, coordinated: bool = False) -> bool:
+        if batch.forward_mode != ForwardMode.DECODE:
+            return False
+        facts = batch.sampling_info.facts
+        sizes = self.batch_sizes if facts.all_greedy else self.sampled_batch_sizes
+        if batch.batch_size() not in sizes:
+            return False
+        if self.require_cuda_graph and not batch.can_run_decode_cuda_graph:
+            return False
+        needed = (
+            ("mixed_sampling", facts.any_greedy and not facts.all_greedy),
+            ("truncation", facts.truncates and not facts.all_greedy),
+            ("logits_processing", facts.edits_logits),
+            ("grammar", batch.has_grammar),
+            ("seeded", facts.seeded),
+            ("logprobs", batch.return_logprob),
+            (
+                "sampling_masks",
+                batch.sampling_info.sampling_mask_batch_indices is not None,
+            ),
+            ("coordination", coordinated),
+        )
+        return all(not active or name in self.features for name, active in needed)
+
+
 class GraphKey(msgspec.Struct, frozen=True):
     runner: int
     role: str
@@ -34,17 +83,33 @@ class GraphKey(msgspec.Struct, frozen=True):
     variant: str = ""
 
 
+class GraphMetadataView(msgspec.Struct, frozen=True):
+    buffer_registry: Any
+    buffers: Any
+    capture_bs: tuple[int, ...]
+    captured_req_width: int
+    raw_bs: int
+    padded_bs: int
+    attention_variant: Optional[str]
+    glue_key: Hashable
+    build_replay_view: Callable[[], Any]
+    prepare_metadata: Callable[[], None]
+    record_metadata_done: Callable[[], None]
+
+
 class GraphMetadataPhase(msgspec.Struct, frozen=True):
     key: GraphKey
     backend: Any
     forward_batch: Any
-    install_metadata: Callable[[Any], None]
+    install_metadata: Callable[..., None]
+    runner: Optional[GraphMetadataView] = None
 
 
 class GraphReplayPreparation(msgspec.Struct, frozen=True):
     skip_slots: frozenset[str] = frozenset()
     metadata_ready: bool = False
     early_staged: bool = False
+    prepare_metadata: Optional[Callable[[], None]] = None
 
 
 class GraphMetadataPhaseAdapter:
@@ -105,6 +170,20 @@ class GraphOwnerRegistry:
         self._committed: set[GraphKey] = set()
         self._stock_tails: dict[str, Callable] = {}
         self._factories: dict[str, Callable[[GraphKey], Optional[GraphOwner]]] = {}
+        self._private_inputs: dict[str, frozenset[str]] = {}
+        self._input_roles: set[str] = set()
+
+    def reserve_inputs(self, role: str, slots: frozenset[str]) -> None:
+        if role in self._input_roles:
+            raise RuntimeError("DSpark graph input sharing is already fixed")
+        self._private_inputs[role] = self._private_inputs.get(role, frozenset()) | slots
+
+    def private_input_slots(self, role: str) -> frozenset[str]:
+        slots = self._private_inputs.get(role, frozenset())
+        if role not in self._input_roles and self._agree is not None:
+            self._agree((role, sorted(slots)), what="DSPARK private graph inputs")
+        self._input_roles.add(role)
+        return slots
 
     def set_owner_factory(
         self, role: str, factory: Callable[[GraphKey], Optional[GraphOwner]]
@@ -220,6 +299,7 @@ class GraphOwnerRegistry:
 class DSparkRuntime(Protocol):
     bindings: ClassVar[frozenset[str]]
     guards: ClassVar[Mapping[str, Any]]
+    admission: DSparkAdmission
 
     def __init__(self, binding: DSparkBinding, built: Any) -> None: ...
 
@@ -235,9 +315,11 @@ class DSparkRuntime(Protocol):
         grammar_barrier: Optional[Callable[[], Any]],
         coordination_plan: Any = None,
     ) -> Optional[GenerationBatchResult]:
-        """Call binding.start_round before any effect; None is a clean decline."""
+        """An admitted round must start explicitly and return its completed result."""
 
-    def finish_previous_round(self) -> None: ...
+    def finish_previous_round(self) -> None:
+        """Join owned writes on the caller's stream before KV reuse or a new round."""
+        ...
 
     def reset_cache(self) -> None: ...
 
@@ -264,6 +346,8 @@ BINDINGS: dict[str, WorkerMember] = {
     "tp_sync": WorkerMember("_tp_sync", object),
     "draft_context": WorkerMember("_draft_context", Callable),
     "propose": WorkerMember("_proposer.propose", Callable),
+    "draft_block_ids_view": WorkerMember("_proposer.draft_block_ids_view", Callable),
+    "draft_sampler": WorkerMember("_draft_sampler", object),
     "run_target_non_compact": WorkerMember(
         "_verify_executor.run_non_compact", Callable
     ),
@@ -280,6 +364,8 @@ BINDINGS: dict[str, WorkerMember] = {
     "observe_acceptance": WorkerMember("_observe_acceptance", Callable),
     "need_mamba_verify_commit": WorkerMember("_need_mamba_verify_commit", bool),
     "graph_owners": WorkerMember(None, GraphOwnerRegistry),
+    "relay_lease": WorkerMember(None, Callable),
+    "publish_acceptance": WorkerMember(None, Callable),
 }
 
 GUARDS: dict[str, Callable[[DSparkWorkerV2], Any]] = {}
@@ -293,16 +379,23 @@ class DSparkBinding:
             raise RuntimeError(f"{FLAG}: the DSPARK binding has no name {unknown}")
         self._worker = worker
         self._names = names
-        self.graph_owners = GraphOwnerRegistry(self.start_round, agree=megakernel_agree)
+        self.graph_owners = GraphOwnerRegistry(
+            self._require_started, agree=megakernel_agree
+        )
         self._in_round = False
         self._started = False
+        self.future_relay: Optional[FutureRelayBuffers] = None
 
     def pull(self, name: str) -> Any:
         if name not in self._names:
             raise KeyError(f"the DSPARK runtime pulls {name!r} without declaring it")
         member = BINDINGS[name]
         if member.attr is None:
-            value = self.graph_owners
+            value = {
+                "graph_owners": self.graph_owners,
+                "relay_lease": self._lease_relay,
+                "publish_acceptance": self._publish_acceptance,
+            }[name]
         else:
             first, *rest = member.attr.split(".")
             value = object.__getattribute__(self._worker, first)
@@ -312,24 +405,72 @@ class DSparkBinding:
             raise TypeError(
                 f"DSPARK binding {name!r} is {type(value).__name__}, not {member.type}"
             )
-        if member.type is Callable and name != "draft_context":
+        if (
+            member.attr is not None
+            and member.type is Callable
+            and name != "draft_context"
+        ):
 
             @wraps(value)
             def phase(*args, **kwargs):
-                self.start_round()
+                self._require_started()
                 return value(*args, **kwargs)
 
             return phase
         return value
 
+    def _lease_relay(self) -> FutureRelayBuffers:
+        if self._in_round or self.graph_owners._selected:
+            raise RuntimeError("DSpark relay must be leased before graph capture")
+        if self.future_relay is None:
+            self.future_relay = FutureRelayBuffers(
+                req_pool_size=self._worker.model_runner.req_to_token_pool.req_to_token.shape[
+                    0
+                ],
+                device=self._worker.device,
+            )
+        return self.future_relay
+
+    def _publish_acceptance(
+        self,
+        new_seq_lens,
+        *,
+        on_publish,
+        bonus_tokens=None,
+        confidence=None,
+        relayed: bool = False,
+    ) -> None:
+        self._require_started()
+        relay = self.future_relay
+        if relayed:
+            if relay is None or not relay.adopted:
+                raise RuntimeError("DSpark publication requires an adopted relay lease")
+        if relay is not None:
+            relay.published_seq_lens = new_seq_lens if relayed else None
+            relay.published_bonus = bonus_tokens if relayed else None
+        if on_publish is not None:
+            if confidence is None:
+                on_publish(new_seq_lens)
+            else:
+                on_publish(new_seq_lens, confidence=confidence)
+
+    def _clear_publication(self) -> None:
+        if self.future_relay is not None:
+            self.future_relay.published_seq_lens = None
+            self.future_relay.published_bonus = None
+
     def start_round(self) -> None:
-        """Admission is collective; a declining peer meets this at dispatch exit."""
+        """Start an already admitted round without a collective or device readback."""
         if not self._in_round:
             raise RuntimeError("DSpark round effects require decode_round dispatch")
-        if not self._started:
-            megakernel_agree(True, what="DSPARK round decision")
-            self._started = True
-            self.graph_owners.active_owner = "plugin"
+        self._started = True
+        self.graph_owners.active_owner = "plugin"
+
+    def _require_started(self) -> None:
+        if not self._in_round or not self._started:
+            raise RuntimeError(
+                "DSpark round effects require explicit start_round admission"
+            )
 
 
 class DSparkDispatch:
@@ -339,6 +480,14 @@ class DSparkDispatch:
         self.runtime = runtime
         self.binding = binding
         self.graph_owners = binding.graph_owners
+        admission = getattr(runtime, "admission", DSparkAdmission())
+        if not isinstance(admission, DSparkAdmission):
+            raise TypeError("DSpark admission must be a DSparkAdmission")
+        self.admission = msgspec.convert(
+            msgspec.structs.asdict(admission), type=DSparkAdmission
+        )
+        if unknown := self.admission.features - ADMISSION_FEATURES:
+            raise ValueError(f"Unknown DSpark admission features: {sorted(unknown)}")
         self._decline_logged = False
 
     def capture_draft_graphs(
@@ -357,6 +506,12 @@ class DSparkDispatch:
         coordination_plan: Any = None,
     ) -> Optional[GenerationBatchResult]:
         self.graph_owners.begin_round()
+        self.binding._clear_publication()
+        if not self.admission.admits(batch, coordinated=coordination_plan is not None):
+            if not self._decline_logged and get_parallel().tp_rank == 0:
+                logger.info("%s: DSpark runtime declined; the round runs stock", FLAG)
+                self._decline_logged = True
+            return None
         self.binding._in_round = True
         self.binding._started = False
         try:
@@ -367,16 +522,7 @@ class DSparkDispatch:
                 coordination_plan=coordination_plan,
             )
             if result is None:
-                if self.binding._started:
-                    raise RuntimeError(
-                        "DSPARK runtime declined after starting the round"
-                    )
-                megakernel_agree(False, what="DSPARK round decision")
-                if not self._decline_logged and get_parallel().tp_rank == 0:
-                    logger.info(
-                        "%s: DSpark runtime declined; the round runs stock", FLAG
-                    )
-                    self._decline_logged = True
+                raise RuntimeError("DSPARK runtime declined an admitted round")
             elif not self.binding._started:
                 raise RuntimeError("DSPARK runtime returned a round without admission")
             return result
@@ -391,6 +537,7 @@ class DSparkDispatch:
         self.finish_previous_round()
         self.runtime.reset_cache()
         self.graph_owners.reset()
+        self.binding._clear_publication()
 
 
 def bind_dspark_runtime(
@@ -408,6 +555,9 @@ def bind_dspark_runtime(
         )
     if not path:
         return None
+    megakernel_agree(get_parallel().attn_dp_enabled, what="DSPARK attention DP")
+    if get_parallel().attn_dp_enabled:
+        return None
     runtime_cls = pkgutil.resolve_name(path)
     binding = DSparkBinding(worker, frozenset(runtime_cls.bindings))
     if unknown := sorted(runtime_cls.guards.keys() - GUARDS.keys()):
@@ -416,4 +566,6 @@ def bind_dspark_runtime(
     megakernel_agree(list(actual.items()), what="DSPARK guard values")
     if actual != dict(runtime_cls.guards):
         return None
-    return DSparkDispatch(runtime_cls(binding, built), binding)
+    dispatch = DSparkDispatch(runtime_cls(binding, built), binding)
+    megakernel_agree(dispatch.admission, what="DSPARK admission")
+    return dispatch

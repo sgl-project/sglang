@@ -1871,6 +1871,9 @@ class Scheduler(
             needs_cpu_seq_lens=needs_cpu_seq_lens,
             needs_confidence_relay=needs_confidence_relay,
         )
+        relay = getattr(self.draft_worker, "future_relay", None)
+        if relay is not None:
+            self.future_map._adopt_relay(relay)
 
         self._confidence_budget_prepare = None
         if (
@@ -3097,6 +3100,9 @@ class Scheduler(
             sampling_params_pool=self.sampling_params_pool,
             send_abort_output=self.send_abort_output,
             stream_output=self.output_streamer.stream_output,
+            before_kv_release=getattr(
+                getattr(self, "draft_worker", None), "before_kv_release", None
+            ),
         )
 
     def maybe_wire_uniboost_gamma_ada(self) -> None:
@@ -6590,6 +6596,9 @@ class Scheduler(
         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
         # After the PP vote, every stage must enter reset on the same iteration.
         if pp_all_idle or self.is_fully_idle(ignore_waiting=self.pause_state.paused):
+            fence = getattr(self.draft_worker, "before_kv_release", None)
+            if fence is not None:
+                fence()
             self.cur_batch_for_debug = None
             self.last_batch = None
             if self.uocr_runtime is not None:

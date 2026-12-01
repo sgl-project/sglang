@@ -1,6 +1,7 @@
 """CPU contracts for the DSpark round, capture owners, and stock fallback."""
 
 import ast
+import itertools
 import sys
 import unittest
 from pathlib import Path
@@ -11,9 +12,11 @@ import torch
 
 from sglang.srt.kernel_plugins.nvidia import binding
 from sglang.srt.kernel_plugins.nvidia import dspark_runtime_binding as mod
+from sglang.srt.managers.overlap_utils import FutureMap, RelayPayload
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel, publish, reset_context
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -22,6 +25,24 @@ import _fakes  # noqa: E402
 from _fakes import FakeDSparkRuntime, Lm, server_args  # noqa: E402
 
 register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
+
+
+def _batch(*, serve=True, **kwargs):
+    batch = SimpleNamespace(
+        serve=serve,
+        forward_mode=ForwardMode.DECODE if serve else ForwardMode.IDLE,
+        sampling_info=SimpleNamespace(
+            facts=SamplingFacts.from_top_ks(1, 1, need_top_p=False, need_min_p=False),
+            sampling_mask_batch_indices=None,
+        ),
+        seq_lens=torch.tensor([7, 11]),
+        can_run_decode_cuda_graph=True,
+        has_grammar=False,
+        return_logprob=False,
+    )
+    batch.__dict__.update(kwargs)
+    batch.batch_size = lambda: len(batch.seq_lens)
+    return batch
 
 
 class _Worker:
@@ -123,7 +144,7 @@ class TestDSparkRuntime(CustomTestCase):
         }
         self.assertEqual(missing, {})
 
-    def test_offer_and_admission_disagreement_fail_on_every_rank(self):
+    def test_offer_and_build_admission_disagreement_fail_at_setup_on_every_rank(self):
         for rank in (0, 1):
             with (
                 self.subTest(rank=rank),
@@ -132,25 +153,84 @@ class TestDSparkRuntime(CustomTestCase):
                 self.assertRaisesRegex(RuntimeError, "differ"),
             ):
                 self._bind()
-        dispatch = self._bind()
         for rank in (0, 1):
-            for serve in (False, True):
-                with (
-                    self.subTest(rank=rank, serve=serve),
-                    get_parallel().override(tp_rank=rank),
-                    patch.object(binding, "_gather_tp", return_value=[True, False]),
-                    self.assertRaisesRegex(RuntimeError, "differ"),
-                ):
-                    dispatch.decode_round(
-                        SimpleNamespace(serve=serve),
-                        on_publish=None,
-                        grammar_barrier=None,
-                    )
-        self.assertEqual(dispatch.runtime.events, [])
+            with (
+                self.subTest(rank=rank),
+                get_parallel().override(tp_rank=rank),
+                patch.object(
+                    binding,
+                    "_gather_tp",
+                    side_effect=lambda x, **kw: (
+                        [x, mod.DSparkAdmission()]
+                        if isinstance(x, mod.DSparkAdmission)
+                        else [x, x]
+                    ),
+                ),
+                self.assertRaisesRegex(RuntimeError, "admission.*differ"),
+            ):
+                self._bind()
+
+    def test_attention_dp_declines_at_setup_before_runtime_construction(self):
+        with get_parallel().override(attn_dp_enabled=True):
+            self.assertIsNone(self._bind())
+
+    def test_missing_admission_keeps_the_always_decline_skeleton_stock(self):
+        class Skeleton(FakeDSparkRuntime):
+            def __init__(self, binding, built):
+                self.decode_round = Mock(side_effect=AssertionError("must stay stock"))
+
+        dispatch = self._bind(runtime=Skeleton)
+        self.assertIsNone(dispatch.decode_round(_batch()))
+        dispatch.runtime.decode_round.assert_not_called()
+
+    def test_rounds_never_collect_or_read_device_values(self):
+        result = GenerationBatchResult()
+
+        class LocalRound(FakeDSparkRuntime):
+            def decode_round(self, batch, **kwargs):
+                self.binding.start_round()
+                self.events.append("round")
+                return result
+
+        dispatch = self._bind(runtime=LocalRound)
+        with (
+            patch.object(
+                mod, "megakernel_agree", side_effect=AssertionError("collective")
+            ),
+            patch.object(
+                binding, "_gather_tp", side_effect=AssertionError("collective")
+            ),
+            patch.object(torch.Tensor, "item", side_effect=AssertionError("readback")),
+            patch.object(torch.Tensor, "cpu", side_effect=AssertionError("readback")),
+        ):
+            for rank in (0, 1, 2, 3):
+                with get_parallel().override(tp_rank=rank):
+                    self.assertIs(dispatch.decode_round(_batch()), result)
+                    self.assertIsNone(dispatch.decode_round(_batch(serve=False)))
+        self.assertEqual(dispatch.runtime.events, ["round"] * 4)
+
+    def test_admitted_runtime_cannot_decline_even_before_start(self):
+        class LocalDecline(FakeDSparkRuntime):
+            def decode_round(self, batch, **kwargs):
+                return None
+
+        with self.assertRaisesRegex(RuntimeError, "declined an admitted round"):
+            self._bind(runtime=LocalDecline).decode_round(_batch())
+
+    def test_returned_result_requires_start_and_start_requires_dispatch(self):
+        class NoStart(FakeDSparkRuntime):
+            def decode_round(self, batch, **kwargs):
+                return GenerationBatchResult()
+
+        dispatch = self._bind(runtime=NoStart)
+        with self.assertRaisesRegex(RuntimeError, "without admission"):
+            dispatch.decode_round(_batch())
+        with self.assertRaisesRegex(RuntimeError, "require decode_round"):
+            dispatch.binding.start_round()
 
     def test_decline_has_no_rng_draw_mutation_or_launch(self):
         dispatch = self._bind()
-        batch = SimpleNamespace(serve=False, seq_lens=torch.tensor([7, 11]))
+        batch = _batch(serve=False)
         rng = torch.random.get_rng_state().clone()
         seq_lens = batch.seq_lens.clone()
         publish_result, barrier = Mock(), Mock()
@@ -178,10 +258,10 @@ class TestDSparkRuntime(CustomTestCase):
 
         dispatch = self._bind(runtime=LaunchThenDecline)
         with self.assertRaisesRegex(RuntimeError, "declin|None"):
-            dispatch.decode_round(None, on_publish=None, grammar_barrier=None)
+            dispatch.decode_round(_batch(), on_publish=None, grammar_barrier=None)
         self.assertEqual(launches, ["launch"])
 
-    def test_stock_phase_call_requires_admission_but_a_pull_does_not(self):
+    def test_stock_phase_call_requires_explicit_admission_but_a_pull_does_not(self):
         class StockPhase(FakeDSparkRuntime):
             bindings = FakeDSparkRuntime.bindings | {"propose"}
 
@@ -194,11 +274,11 @@ class TestDSparkRuntime(CustomTestCase):
         worker = _Worker()
         worker._proposer = SimpleNamespace(propose=Mock())
         dispatch = self._bind(runtime=StockPhase, worker=worker)
-        self.assertIsNone(dispatch.decode_round(SimpleNamespace(serve=False)))
+        self.assertIsNone(dispatch.decode_round(_batch(serve=False)))
         worker._proposer.propose.assert_not_called()
-        with self.assertRaisesRegex(RuntimeError, "declined"):
-            dispatch.decode_round(SimpleNamespace(serve=True))
-        worker._proposer.propose.assert_called_once()
+        with self.assertRaisesRegex(RuntimeError, "explicit start_round"):
+            dispatch.decode_round(_batch())
+        worker._proposer.propose.assert_not_called()
 
     def test_capture_replay_commit_join_then_pure_decline(self):
         key = mod.GraphKey(1, "target_verify", 2, "static")
@@ -221,12 +301,10 @@ class TestDSparkRuntime(CustomTestCase):
 
         dispatch.capture_draft_graphs(capture_stock, capture_decode_cuda_graph=True)
         result = GenerationBatchResult(next_token_ids=torch.tensor([3, 5]))
-        batch = SimpleNamespace(
-            serve=True,
+        batch = _batch(
             graph_key=key,
             hidden=hidden,
             result=result,
-            forward_mode=ForwardMode.IDLE,
             is_extend_in_batch=False,
             spec_info=None,
         )
@@ -240,6 +318,7 @@ class TestDSparkRuntime(CustomTestCase):
             side_effect=lambda **kwargs: runtime.events.append("stock") or stock_result
         )
         batch.serve = False
+        batch.forward_mode = ForwardMode.IDLE
         self.assertIs(worker.forward_batch_generation(batch), stock_result)
         worker._decode_idle_result.assert_called_once_with(on_publish=None)
         worker._observers.note_idle_decode_step.assert_called_once_with()
@@ -281,7 +360,7 @@ class TestDSparkRuntime(CustomTestCase):
 
         worker = self._worker(self._bind(runtime=Coordinated))
         plan = object()
-        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        batch = _batch()
         self.assertIs(
             worker._forward_dp_spec_prefill_coordination(batch, plan, None, None, None),
             result,
@@ -299,6 +378,218 @@ class TestDSparkRuntime(CustomTestCase):
         dispatch.runtime.pending = True
         dispatch.reset_cache()
         self.assertEqual(dispatch.runtime.events[-2:], ["join", "reset"])
+
+    def test_relay_lease_is_explicit_and_publication_scatter_is_consumed_once(self):
+        class RelayRound(FakeDSparkRuntime):
+            bindings = FakeDSparkRuntime.bindings | {
+                "relay_lease",
+                "publish_acceptance",
+            }
+
+            def __init__(self, binding, built):
+                super().__init__(binding, built)
+                self.relay = binding.pull("relay_lease")()
+                self.publish = binding.pull("publish_acceptance")
+
+            def decode_round(self, batch, *, on_publish, **kwargs):
+                self.binding.start_round()
+                self.publish(
+                    batch.new_seq_lens,
+                    on_publish=on_publish,
+                    bonus_tokens=batch.bonus,
+                    confidence=batch.confidence,
+                    relayed=batch.relayed,
+                )
+                return GenerationBatchResult()
+
+        worker = _Worker()
+        worker.model_runner = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros(5, 1))
+        )
+        dispatch = self._bind(runtime=RelayRound, worker=worker)
+        relay = dispatch.runtime.relay
+        self.assertIs(dispatch.binding.pull("relay_lease")(), relay)
+        batch = _batch(
+            new_seq_lens=torch.tensor([8, 12]),
+            bonus=torch.tensor([3, 4]),
+            confidence=None,
+            relayed=True,
+        )
+        with self.assertRaisesRegex(RuntimeError, "adopted relay"):
+            dispatch.decode_round(batch)
+        future = object.__new__(FutureMap)
+        future.device = "cpu"
+        future.spec_algo = SimpleNamespace(
+            is_some=lambda: False, is_ngram=lambda: False
+        )
+        future._relay = None
+        future.needs_confidence_relay = False
+        future._adopt_relay(relay)
+        indices = torch.tensor([1, 3])
+        relay.new_seq_lens.fill_(19)
+        relay.output_tokens.fill_(29)
+        dispatch.decode_round(
+            batch, on_publish=lambda seq: future.publish(indices, seq)
+        )
+        self.assertIsNone(relay.published_seq_lens)
+        self.assertIs(relay.published_bonus, batch.bonus)
+        self.assertEqual(relay.new_seq_lens[indices].tolist(), [19, 19])
+        future._maybe_init_forward_bufs = Mock()
+        future._maybe_init_dsa_topk_indices_buf = Mock()
+        future.need_topk = future.need_hidden_states = False
+        future.draft_probs_buf = future.dsa_topk_indices_buf = None
+        future._stash(indices, RelayPayload(bonus_tokens=batch.bonus))
+        self.assertIsNone(relay.published_bonus)
+        self.assertEqual(relay.output_tokens[indices].tolist(), [29, 29])
+        # The next ordinary publication must scatter, even with the same tensors.
+        future.publish(indices, batch.new_seq_lens)
+        future._stash(indices, RelayPayload(bonus_tokens=batch.bonus))
+        self.assertEqual(relay.new_seq_lens[indices].tolist(), [8, 12])
+        self.assertEqual(relay.output_tokens[indices].tolist(), [3, 4])
+        relay.published_seq_lens, relay.published_bonus = (
+            batch.new_seq_lens,
+            batch.bonus,
+        )
+        self.assertIsNone(dispatch.decode_round(_batch(serve=False)))
+        self.assertIsNone(relay.published_seq_lens)
+        self.assertIsNone(relay.published_bonus)
+        batch.relayed = False
+        relay.new_seq_lens.fill_(19)
+        dispatch.decode_round(
+            batch, on_publish=lambda seq: future.publish(indices, seq)
+        )
+        self.assertEqual(relay.new_seq_lens[indices].tolist(), [8, 12])
+        key = mod.GraphKey(1, "target", 2)
+        dispatch.graph_owners.select(key)
+        with self.assertRaisesRegex(RuntimeError, "before graph capture"):
+            dispatch.binding.pull("relay_lease")()
+        dispatch.reset_cache()
+        self.assertIsNone(relay.published_bonus)
+
+    def test_plugin_fence_and_lease_are_exposed_to_the_scheduler_only_with_an_offer(
+        self,
+    ):
+        dispatch = self._bind()
+        worker = self._worker(dispatch)
+        dispatch.runtime.pending = True
+        worker.before_kv_release()
+        self.assertEqual(dispatch.runtime.events, ["join"])
+        self.assertIsNone(worker.future_relay)
+        worker._dspark_runtime = None
+        self.assertIsNone(worker.before_kv_release)
+        self.assertIsNone(worker.future_relay)
+
+
+class TestDSparkAdmission(CustomTestCase):
+    def test_each_feature_requires_an_explicit_build_capability(self):
+        cases = {
+            "mixed_sampling": dict(facts=SamplingFacts(any_greedy=True)),
+            "truncation": dict(facts=SamplingFacts(need_top_p=True)),
+            "logits_processing": dict(facts=SamplingFacts(penalties=True)),
+            "grammar": dict(has_grammar=True),
+            "seeded": dict(facts=SamplingFacts(seeded=True)),
+            "logprobs": dict(return_logprob=True),
+            "sampling_masks": dict(mask=torch.tensor([0])),
+            "coordination": dict(coordinated=True),
+        }
+        for name, args in cases.items():
+            with self.subTest(feature=name):
+                batch = _batch()
+                batch.sampling_info.facts = args.get("facts", SamplingFacts())
+                batch.sampling_info.sampling_mask_batch_indices = args.get("mask")
+                batch.has_grammar = args.get("has_grammar", False)
+                batch.return_logprob = args.get("return_logprob", False)
+                policy = mod.DSparkAdmission(sampled_batch_sizes=frozenset({2}))
+                self.assertFalse(
+                    policy.admits(batch, coordinated=args.get("coordinated", False))
+                )
+                policy = mod.DSparkAdmission(
+                    sampled_batch_sizes=frozenset({2}), features=frozenset({name})
+                )
+                self.assertTrue(
+                    policy.admits(batch, coordinated=args.get("coordinated", False))
+                )
+
+    def test_same_scheduler_facts_agree_despite_rank_local_state_and_tensors(self):
+        policies = [
+            mod.DSparkAdmission(batch_sizes=frozenset({2, 4})),
+            mod.DSparkAdmission(
+                batch_sizes=frozenset({2, 4}),
+                sampled_batch_sizes=frozenset({2}),
+                features=mod.ADMISSION_FEATURES,
+                require_cuda_graph=True,
+            ),
+        ]
+        for (
+            policy,
+            bs,
+            mode,
+            graph,
+            greedy,
+            mixed,
+            adjusted,
+            logprobs,
+        ) in itertools.product(
+            policies,
+            (1, 2, 4),
+            (ForwardMode.DECODE, ForwardMode.IDLE, ForwardMode.EXTEND),
+            (False, True),
+            (False, True),
+            (False, True),
+            (False, True),
+            (False, True),
+        ):
+            decisions = []
+            for rank in range(4):
+                batch = _batch(
+                    seq_lens=torch.full((bs,), rank * 17),
+                    forward_mode=mode,
+                    can_run_decode_cuda_graph=graph,
+                    return_logprob=logprobs,
+                    rank=rank,
+                    pending=bool(rank % 2),
+                )
+                batch.sampling_info.facts = SamplingFacts(
+                    all_greedy=greedy,
+                    any_greedy=greedy or mixed,
+                    penalties=adjusted,
+                )
+                decisions.append(policy.admits(batch))
+            self.assertEqual(decisions, [decisions[0]] * 4)
+            expected = (
+                mode == ForwardMode.DECODE
+                and bs in (policy.batch_sizes if greedy else policy.sampled_batch_sizes)
+                and (not policy.require_cuda_graph or graph)
+                and (greedy or not mixed or "mixed_sampling" in policy.features)
+                and (not adjusted or "logits_processing" in policy.features)
+                and (not logprobs or "logprobs" in policy.features)
+            )
+            self.assertEqual(decisions[0], expected)
+
+    def test_admission_is_frozen_and_rejects_unknown_capabilities(self):
+        policy = mod.DSparkAdmission()
+        with self.assertRaises(AttributeError):
+            policy.require_cuda_graph = True
+        for value, error in (
+            (object(), TypeError),
+            (mod.DSparkAdmission(features=frozenset({"typo"})), ValueError),
+        ):
+            with self.subTest(value=value), self.assertRaises(error):
+                mod.DSparkDispatch(
+                    SimpleNamespace(admission=value),
+                    mod.DSparkBinding(_Worker(), frozenset()),
+                )
+
+    def test_dispatch_copies_mutable_build_sets_before_agreement(self):
+        sizes = {2}
+        offered = mod.DSparkAdmission(batch_sizes=sizes)
+        dispatch = mod.DSparkDispatch(
+            SimpleNamespace(admission=offered),
+            mod.DSparkBinding(_Worker(), frozenset()),
+        )
+        sizes.add(4)
+        self.assertEqual(dispatch.admission.batch_sizes, frozenset({2}))
+        self.assertIsInstance(dispatch.admission.batch_sizes, frozenset)
 
 
 class TestDSparkGraphOwners(CustomTestCase):

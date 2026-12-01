@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, call, patch
 import msgspec
 import torch
 
+from sglang.kernels.ops.attention.clamp_position import ClampPositionOp
 from sglang.kernels.plugin_kernels.nvidia import spec
 from sglang.kernels.plugin_kernels.nvidia.spec import Step
 from sglang.srt.environ import envs
@@ -301,12 +302,16 @@ def _decode_forward_batch(committed, seq_lens):
             get_cuda_graph_seq_len_fill_value=lambda: 1,
         ),
     )
-    return ForwardBatch.init_new(
-        batch,
-        runner,
-        capture_hidden_mode=CaptureHiddenMode.NULL,
-        return_hidden_states_before_norm=False,
-    )
+    with patch(
+        "sglang.srt.model_executor.forward_batch_info.clamp_position",
+        new=ClampPositionOp().forward_native,
+    ):
+        return ForwardBatch.init_new(
+            batch,
+            runner,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            return_hidden_states_before_norm=False,
+        )
 
 
 def _leaves(hint):

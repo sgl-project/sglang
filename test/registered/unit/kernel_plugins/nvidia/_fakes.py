@@ -145,11 +145,15 @@ class FakeDSparkRuntime:
 
     def __init__(self, binding, built):
         from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import (
+            DSparkAdmission,
             GraphMetadataPhaseAdapter,
             GraphOwner,
         )
 
         self.binding, self.built = binding, built
+        self.admission = DSparkAdmission(
+            batch_sizes=frozenset({2}), features=frozenset({"coordination"})
+        )
         self.graphs = binding.pull("graph_owners")
         self.events = []
         self.pending = False
