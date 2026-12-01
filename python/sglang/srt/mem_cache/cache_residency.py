@@ -8,6 +8,7 @@ built with ``cache_residency_features`` (see rust_tree_core/__init__.py).
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections import Counter, OrderedDict
 from typing import TYPE_CHECKING, Callable, Optional, Sequence
@@ -23,6 +24,23 @@ logger = logging.getLogger(__name__)
 # counts of an hour-long agentic replay (~20k sessions per worker).
 _MAX_SESSIONS = 1 << 17
 _MAX_NODES_PER_SESSION = 256
+# A child session whose FIRST prompt is shorter than this many tokens is taken for a
+# sub-agent, and the node each of its requests ends on is ranked host evict-first as soon as that
+# request is released, not only once the parent sends its next request (by when LRU has often
+# evicted it already). Long first prompts are mostly flat-async
+# chains, which live as long as a main session and keep the old rule. A later match clears the
+# mark. Input length only, known at the child's first request. 0 = off.
+_S6_SUBAGENT_FIRST_PROMPT_MAX = int(
+    os.environ.get("SGLANG_S6_SUBAGENT_FIRST_PROMPT_MAX", "0")
+)
+# With > 0, such a sub-agent is marked only once it has had no request
+# in flight and no release for this many seconds, so its short-gap next turn keeps its
+# path. Due marks are applied in on_admit: the scheduler matches (and so unmarks) every
+# waiting request before any admission evicts, so a turn that already arrived keeps its
+# path. Time-based: meant for single-rank workers. 0 = mark at every release (S6 F2).
+_S12_SUBAGENT_IDLE_MARK_S = float(
+    os.environ.get("SGLANG_S12_SUBAGENT_IDLE_MARK_S", "0")
+)
 
 
 class CacheResidency:
@@ -136,8 +154,13 @@ class SubagentEvictFirstTracker:
         self._inflight: Counter[str] = Counter()
         self._children: OrderedDict[str, set[str]] = OrderedDict()
         self._nodes: OrderedDict[str, list[int]] = OrderedDict()
+        self._s6_first_len: OrderedDict[str, int] = OrderedDict()
+        self._idle_due: OrderedDict[str, float] = OrderedDict()  # session -> due
+        self._clock = time.monotonic
 
     def on_admit(self, req: Req) -> None:
+        if self._idle_due:
+            self._mark_idle_children()
         session = req.session_id
         if session is None or req.rid in self._admitted:
             return
@@ -158,6 +181,8 @@ class SubagentEvictFirstTracker:
                 children = set()
                 _put_bounded(self._children, parent, children)
             children.add(session)
+            if _S6_SUBAGENT_FIRST_PROMPT_MAX > 0 and session not in self._s6_first_len:
+                _put_bounded(self._s6_first_len, session, len(req.origin_input_ids))
         self._demote_finished_children(session)
 
     def on_release(self, req: Req) -> None:
@@ -175,6 +200,42 @@ class SubagentEvictFirstTracker:
             _put_bounded(self._nodes, session, nodes)
         nodes.append(req.last_node)
         del nodes[:-_MAX_NODES_PER_SESSION]
+        first_len = self._s6_first_len.get(session)
+        if first_len is not None and first_len < _S6_SUBAGENT_FIRST_PROMPT_MAX:
+            if _S12_SUBAGENT_IDLE_MARK_S > 0:
+                self._idle_due.pop(session, None)
+                self._idle_due[session] = self._clock() + _S12_SUBAGENT_IDLE_MARK_S
+                return
+            marked = self._mark([req.last_node])
+            self._counts["s6_release_marks"] += 1
+            self._counts["s6_release_nodes_marked"] += marked
+
+    def _mark_idle_children(self) -> None:
+        # Due times are release time + a constant, so the table is in due order.
+        now = self._clock()
+        node_ids: list[int] = []
+        while self._idle_due:
+            session, due = next(iter(self._idle_due.items()))
+            if due > now:
+                break
+            del self._idle_due[session]
+            if self._inflight[session] > 0:
+                self._counts["s12_idle_busy"] += 1
+                continue
+            nodes = self._nodes.pop(session, ())
+            node_ids.extend(nodes)
+            self._counts["s12_idle_children"] += 1
+        if not node_ids:
+            return
+        marked = self._mark(node_ids)
+        self._counts["s12_idle_nodes_marked"] += marked
+        self._note_once(
+            "s12_idle_mark",
+            "SGLANG_S12_SUBAGENT_IDLE_MARK_S: first idle sub-agents ranked host "
+            "evict-first (%d nodes marked, idle >= %.0f s)",
+            marked,
+            _S12_SUBAGENT_IDLE_MARK_S,
+        )
 
     def _demote_finished_children(self, parent: str) -> None:
         children = self._children.get(parent)

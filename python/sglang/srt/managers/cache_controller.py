@@ -16,6 +16,7 @@ limitations under the License.
 
 import logging
 import os
+from collections import deque
 import threading
 import time
 from dataclasses import dataclass
@@ -111,6 +112,69 @@ def _note_load_back_host_time(seconds: float, num_tokens: int) -> None:
             stats[0],
         )
         stats[0], stats[1], stats[2] = 0, 0.0, 0.0
+
+
+# Default off: SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE. A write-back copy reads rows the radix tree
+# got at an insert; only forwards already enqueued on the forward stream at that insert can still
+# write them. The copy waits on an event recorded there at the latest insert (note_release) instead
+# of on the whole stream, so it overlaps forwards launched after it. Before the first insert, or
+# for a controller no radix cache marks, the stock fence.
+_HICACHE_WRITE_BACK_RELEASE_FENCE = _env_flag("SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE")
+# A post-verify commit (late join) writes only running requests' Mamba state; a copy of these
+# token-indexed pools reads none of it.
+_RELEASE_FENCE_TOKEN_POOLS = (PoolName.KV, PoolName.INDEXER)
+# [copies whose release event had completed at submit, still pending, whole-stream fence, releases,
+#  copies that skipped the post-verify late-join wait]
+_release_fence_stats = [0, 0, 0, 0, 0]
+_RELEASE_FENCE_REPORT_EVERY = 64
+# Default off: SGLANG_S11_WRITE_BACK_INDEX_STREAM (with the release fence). The copy's start event
+# and index preparation (merge, host-index move) go to the engine's index stream, which waits only
+# on the producers of the victims' device values (tagged in components/full.py), so the copy is
+# no longer queued behind the schedule stream, itself behind the in-flight forward.
+_S11_INDEX_STREAM = _env_flag("SGLANG_S11_WRITE_BACK_INDEX_STREAM")
+# [copies on the index stream, of them waiting on a value producer, fell back: untagged value,
+#  fell back: no release event / other pools]
+_s11_stats = [0, 0, 0, 0]
+# Bench only, unsafe in general: treat untagged values (the Rust tree core's, which carry no
+# producer tag) as ready. Prices the upper bound; SGLANG_S11_VERIFY=N checks the first N copies.
+_S11_ORACLE = _env_flag("SGLANG_S11_ORACLE_VALUES_READY")
+_S11_VERIFY = [int(os.environ.get("SGLANG_S11_VERIFY", "0") or 0), 0, 0, 0]  # left, done, idx bad, kv bad
+
+
+def _note_s11(kind: int) -> None:
+    stats = _s11_stats
+    stats[kind] += 1
+    total = stats[0] + stats[2] + stats[3]
+    if total == 1 or total % _RELEASE_FENCE_REPORT_EVERY == 0:
+        logger.info(
+            "SGLANG_S11_WRITE_BACK_INDEX_STREAM: %d write-back copies: %d prepared on the index "
+            "stream (%d waited on a value producer), %d stock (untagged value), %d stock (no "
+            "release event or other pools)",
+            total,
+            stats[0],
+            stats[1],
+            stats[2],
+            stats[3],
+        )
+
+
+def _note_release_fence(kind: int, pool_transfers=None) -> None:
+    stats = _release_fence_stats
+    stats[kind] += 1
+    copies = stats[0] + stats[1] + stats[2]
+    if kind < 3 and (copies == 1 or copies % _RELEASE_FENCE_REPORT_EVERY == 0):
+        logger.info(
+            "SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE: %d write-back copies: %d behind a completed "
+            "release event, %d behind a pending one, %d behind the forward stream, %d without the "
+            "post-verify wait; %d releases%s",
+            copies,
+            stats[0],
+            stats[1],
+            stats[2],
+            stats[4],
+            stats[3],
+            "" if not pool_transfers else f" (pools {[t.name for t in pool_transfers]})",
+        )
 
 
 def _stage_pinned(host_indices: torch.Tensor, device) -> bool:
@@ -521,6 +585,20 @@ class HiCacheController:
         # write D2H behind in-flight forwards (see start_loading, start_writing).
         self.load_fence_stream = None
         self.write_fence_stream = None
+        # SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE: the forward stream at the latest release.
+        self.release_fence = (
+            _HICACHE_WRITE_BACK_RELEASE_FENCE
+            and write_policy == "write_back"
+            and io_backend == "kernel"
+        )
+        self._release_event: Optional[torch.cuda.Event] = None
+        self._s11_index_stream: Optional[bool] = None if _S11_INDEX_STREAM else False
+        # Rust tree core: (node id -> its Full value's epoch, current epoch); marks are
+        # (epoch, event recorded on the caller's stream once the epoch read that), in order.
+        self.s11_wants_epochs = _S11_INDEX_STREAM
+        self._s11_epochs = None
+        self._s11_marks: deque = deque()
+        self._s11_done_epoch = 0
         self.ack_write_queue: List[HiCacheAck] = []
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
@@ -1119,8 +1197,20 @@ class HiCacheController:
         self.start_writing()
         return host_indices
 
+    def note_release(self) -> None:
+        """SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE: rows the radix tree gets now are written
+        only by forwards already enqueued on the forward stream; mark that point."""
+        if self.write_fence_stream is None:
+            return
+        event = torch.cuda.Event()
+        event.record(self.write_fence_stream)
+        self._release_event = event
+        _note_release_fence(3)
+
     def start_writing(self) -> None:
         if len(self.write_queue) == 0:
+            return
+        if self._s11_index_stream is not False and self._start_writing_on_index_stream():
             return
 
         op = CacheOperation.merge_ops(self.write_queue)
@@ -1132,18 +1222,221 @@ class HiCacheController:
             # scheduling a finished request is cached while the next forward
             # writes its last token, and an evicted SWA page can belong to an
             # unfinished checkpoint. Later forwards still overlap with the copy.
-            self.l2_transfer_engine.device_to_host_stream.wait_stream(
-                self.write_fence_stream
-            )
+            release_event = self._release_event
+            if release_event is not None:
+                self.l2_transfer_engine.device_to_host_stream.wait_event(release_event)
+                _note_release_fence(0 if release_event.query() else 1, pool_transfers)
+            else:
+                self.l2_transfer_engine.device_to_host_stream.wait_stream(
+                    self.write_fence_stream
+                )
+                if self.release_fence:
+                    _note_release_fence(2)
+        else:
+            release_event = None
         # A backup may read state a late-joined post-verify commit still writes.
-        post_verify_late_join.wait(
-            "hicache_write", stream=self.l2_transfer_engine.device_to_host_stream
-        )
+        if release_event is not None and all(
+            t.name in _RELEASE_FENCE_TOKEN_POOLS for t in pool_transfers or ()
+        ):
+            _note_release_fence(4)
+        else:
+            post_verify_late_join.wait(
+                "hicache_write", stream=self.l2_transfer_engine.device_to_host_stream
+            )
 
         completion = self.l2_transfer_engine.submit_device_to_host(
             self._l2_transfers(host_indices, device_indices, pool_transfers)
         )
+        self._enqueue_write_ack(op, completion)
 
+    def _s11_static_ok(self) -> bool:
+        """Index preparation reads only the victims' values: no id translation through a table
+        the schedule stream may update, no shared host layout, no shard ownership split."""
+        from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
+
+        if not (self.release_fence and self.io_backend == "kernel"):
+            return False
+        if getattr(self, "is_kv_sharded", False):
+            return False
+        entries = getattr(self.mem_pool_host, "entries", None)
+        if entries is None:
+            return not uses_shared_host_layout(self.mem_pool_host)
+        return all(
+            e.device_translate is None and not uses_shared_host_layout(e.host_pool)
+            for e in entries
+        )
+
+    def s11_step(self, tree_core) -> None:
+        """Once per scheduler step (check_hicache_events): bind the tree core's value epochs,
+        then mark the current (schedule) stream if tree values were made since the last mark."""
+        if self._s11_epochs is None:
+            binding = getattr(tree_core, "_binding", None)
+            per_node = getattr(binding, "device_value_epoch", None)
+            now = getattr(binding, "device_value_epoch_now", None)
+            self._s11_epochs = (per_node, now) if per_node and now else False
+            logger.info(
+                "SGLANG_S11_WRITE_BACK_INDEX_STREAM: tree value epochs %s",
+                "bound (Rust tree core)" if self._s11_epochs else "unavailable",
+            )
+        if self._s11_epochs:
+            self._s11_mark()
+
+    def _s11_mark(self) -> torch.cuda.Event:
+        now = self._s11_epochs[1]()
+        marks = self._s11_marks
+        if marks and marks[-1][0] >= now:
+            return marks[-1][1]
+        event = torch.cuda.Event()
+        event.record()
+        marks.append((now, event))
+        return event
+
+    def _s11_epoch_wait(self, epoch: int):
+        """None when every value up to ``epoch`` exists on the device, else the mark's event
+        that covers it (tree values are made on the caller's stream, which the marks follow)."""
+        marks = self._s11_marks
+        while marks and marks[0][1].query():
+            self._s11_done_epoch = marks.popleft()[0]
+        if epoch <= self._s11_done_epoch:
+            return None
+        for mark_epoch, event in marks:
+            if mark_epoch >= epoch:
+                return event
+        return self._s11_mark()
+
+    def _start_writing_on_index_stream(self) -> bool:
+        """SGLANG_S11_WRITE_BACK_INDEX_STREAM: submit the queued write-back with its index
+        preparation and start event on the engine's index stream. The index stream waits on the
+        producer event of every device value the ops read; the copy waits on the release event
+        (the forward-stream writers) as under the release fence. False, with nothing done, when
+        a value's producer is unknown or the copy needs the stock fences."""
+        if self._s11_index_stream is None:
+            self._s11_index_stream = self._s11_static_ok()
+            logger.info(
+                "SGLANG_S11_WRITE_BACK_INDEX_STREAM: %s",
+                "on" if self._s11_index_stream else "off (needs the release fence, kernel "
+                "I/O, untranslated device ids and unshared host layouts)",
+            )
+            if not self._s11_index_stream:
+                return False
+        from sglang.srt.mem_cache.unified_cache.components import full as _full
+
+        value_wait = getattr(_full, "s11_value_wait", None)
+
+        release_event = self._release_event
+        ops = list(self.write_queue)
+        if self.write_fence_stream is None or release_event is None or any(
+            t.name not in _RELEASE_FENCE_TOKEN_POOLS
+            for op in ops
+            for t in op.pool_transfers or ()
+        ):
+            _note_s11(3)
+            return False
+        waits, inputs = {}, {}
+        epochs = self._s11_epochs
+        for op in ops:
+            if epochs:
+                for node_id in op.node_ids:
+                    try:
+                        epoch = epochs[0](node_id) if node_id >= 0 else 0
+                    except KeyError:  # no longer a live node: producer unknown
+                        epoch = 0
+                    wait = self._s11_epoch_wait(epoch) if epoch > 0 else False
+                    if wait is False and not _S11_ORACLE:
+                        _note_s11(2)
+                        return False
+                    if wait:
+                        waits[id(wait)] = wait
+            for t in (
+                op.device_indices,
+                op.host_indices,
+                *(x.device_indices for x in op.pool_transfers or ()),
+                *(x.host_indices for x in op.pool_transfers or ()),
+            ):
+                if t is None or not t.is_cuda or id(t) in inputs:
+                    continue
+                inputs[id(t)] = t
+                if t.numel() == 0 or epochs:
+                    continue
+                wait = False if value_wait is None else value_wait(t)
+                if wait is False and _S11_ORACLE:
+                    wait = None
+                if wait is False:
+                    _note_s11(2)
+                    return False
+                if wait is not None:
+                    waits[id(wait)] = wait
+        engine = self.l2_transfer_engine
+        index_stream = engine.index_stream
+        for event in waits.values():
+            index_stream.wait_event(event)
+        verify = _S11_VERIFY[0] > 0
+        if verify:
+            _S11_VERIFY[0] -= 1
+            stock_seen = [t.clone() for t in inputs.values()]
+        with device_module.stream(index_stream):
+            # The values are the tree's; they are read here and freed on demote.
+            for t in inputs.values():
+                t.record_stream(index_stream)
+            if verify:
+                index_seen = [t.clone() for t in inputs.values()]
+            op = CacheOperation.merge_ops(ops)
+            host_indices, device_indices, pool_transfers = self._move_write_operation(op)
+            self.write_queue.clear()
+            engine.device_to_host_stream.wait_event(release_event)
+            _note_release_fence(0 if release_event.query() else 1, pool_transfers)
+            _note_release_fence(4)
+            completion = engine.submit_device_to_host(
+                self._l2_transfers(host_indices, device_indices, pool_transfers)
+            )
+        if waits:
+            _s11_stats[1] += 1
+        _note_s11(0)
+        if verify:
+            self._s11_verify(stock_seen, index_seen, host_indices, device_indices, completion)
+        self._enqueue_write_ack(op, completion)
+        return True
+
+    def _s11_verify(self, stock_seen, index_seen, host_indices, device_indices, completion):
+        """SGLANG_S11_VERIFY (debug, host-synchronizing): the index stream read the same index
+        values the stock (caller-stream) order reads, and the anchor KV rows that landed on the
+        host equal the device rows read in the stock order."""
+        anchor = getattr(self.mem_pool_host, "anchor_entry", None)
+        host_pool = anchor.host_pool if anchor is not None else self.mem_pool_host
+        dev_bufs = (*getattr(host_pool, "device_k_buffers", ()), *getattr(host_pool, "device_v_buffers", ()))
+        host_refs = getattr(host_pool, "host_kv_data_refs", ())
+        # The merged indices were produced on the index stream.
+        torch.cuda.current_stream().wait_stream(self.l2_transfer_engine.index_stream)
+        dev_rows = device_indices.to(torch.int64)
+        ref = [b[dev_rows].clone() for b in dev_bufs] if len(dev_bufs) == len(host_refs) else []
+        torch.cuda.current_stream().synchronize()
+        completion.finish_event.synchronize()
+        idx_bad = sum(not torch.equal(a, b) for a, b in zip(stock_seen, index_seen))
+        h = host_indices.to("cpu", torch.int64)
+        kv_bad, kv_bytes = 0, 0
+        for r, href in zip(ref, host_refs):
+            got = href[h].contiguous().view(torch.uint8).reshape(len(h), -1)
+            want = r.cpu().contiguous().view(torch.uint8).reshape(len(h), -1)
+            kv_bytes += want.numel()
+            kv_bad += int((got != want).any(dim=1).sum()) if got.shape == want.shape else len(h)
+        v = _S11_VERIFY
+        if v[1] == 0 and ref:
+            logger.info(
+                "SGLANG_S11_VERIFY layout: device %s %s, host %s %s",
+                tuple(dev_bufs[0].shape), dev_bufs[0].dtype, tuple(host_refs[0].shape), host_refs[0].dtype,
+            )
+        v[1] += 1
+        v[2] += int(idx_bad > 0)
+        v[3] += int(kv_bad > 0)
+        logger.info(
+            "SGLANG_S11_VERIFY copy %d: %d index tensors, %d differ from the stock-order read; "
+            "anchor KV %d rows x %d layer views (%d bytes): %d rows differ%s; totals: %d copies, "
+            "%d with index diffs, %d with KV diffs",
+            v[1], len(stock_seen), idx_bad, len(h), len(ref), kv_bytes, kv_bad,
+            "" if ref else " (no per-layer views to compare)", v[1], v[2], v[3],
+        )
+
+    def _enqueue_write_ack(self, op: CacheOperation, completion) -> None:
         self.mem_pool_device_allocator.set_hicache_transfer_done_event(
             (id(self), "write"), completion.finish_event
         )

@@ -6,6 +6,7 @@ use std::collections::hash_map::{DefaultHasher, RandomState};
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hashbrown::hash_map::Entry;
 use hashbrown::{Equivalent, HashMap as HashBrownMap};
@@ -594,6 +595,14 @@ impl<K: ChildKeyType> Node<K> {
             slot.tier()
         );
         state.value = Some(value);
+        if !slot.is_host() {
+            state.epoch = DEVICE_VALUE_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+        }
+    }
+
+    /// The `DEVICE_VALUE_EPOCH` at which the component's device value was set.
+    pub fn device_value_epoch(&self, component_type: ComponentType) -> u64 {
+        self.state_(ValueSlotIdx::device(component_type)).epoch
     }
 
     /// Take the slot's value, leaving it value-less; panics if no value is set
@@ -728,6 +737,11 @@ impl ValueSlotIdx {
     }
 }
 
+/// Bumped for every device value a node takes. A device value is made by a stream-ordered copy
+/// on the caller's current CUDA stream, so an event recorded there once the epoch reads `e`
+/// covers every value with epoch <= `e` (the write-back copy waits on exactly those).
+pub static DEVICE_VALUE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 /// Per-(component × tier) node state: the KV-index `value` (held opaquely)
 /// and the in-flight `lock_ref`.
 #[derive(Default)]
@@ -736,6 +750,8 @@ pub struct ValueState {
     pub value: Option<Tensor>,
     /// In-flight request refcount; a host slot's own `lock_ref` IS the host lock.
     pub lock_ref: u32,
+    /// `DEVICE_VALUE_EPOCH` when a device slot took its value (0 for host slots).
+    pub epoch: u64,
 }
 
 // Tree-core runtime errors.

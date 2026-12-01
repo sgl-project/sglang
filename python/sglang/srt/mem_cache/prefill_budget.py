@@ -19,10 +19,59 @@ Selection checks do not mutate cache state. Shared-pool load preparation
 realizes the selected reservation before a host transfer pins device rows.
 """
 
+import logging
+import os
 from typing import Optional
 
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.kv.alloc.interim import ChainAdmissionRules
+
+logger = logging.getLogger(__name__)
+
+
+def _env_on(name: str) -> bool:
+    return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+# SGLANG_S8_CHUNK_PAGE_ALIGN (default off): a continuation chunk cut short by the
+# memory budget ends on a page. A cut off the page, and so off the QSA compress
+# group (page = 16 groups), leaves the next chunk a misaligned prefix, which the
+# QSA extend write plan asserts on (qwen_sparse_attn_backend._qsa_build_write_plan).
+_ALIGN_MEMORY_CUT = _env_on("SGLANG_S8_CHUNK_PAGE_ALIGN")
+# SGLANG_S8_CHUNK_CUT_LOG (default off): log every memory-limited continuation cut.
+_LOG_MEMORY_CUT = _env_on("SGLANG_S8_CHUNK_CUT_LOG")
+# SGLANG_S8_CHUNK_CUT_TEST_OFF_GROUP (test only, default off): with the align off,
+# move a memory-limited cut that lands on a 4-token group one token earlier, to
+# reproduce the misaligned-prefix failure without waiting for a random cut.
+_TEST_OFF_GROUP = _env_on("SGLANG_S8_CHUNK_CUT_TEST_OFF_GROUP")
+_cut_counts = {"cuts": 0, "unaligned": 0, "rounded_up": 0}
+
+
+def _memory_cut(available: int, chunk_limit: int, page_size: int) -> int:
+    """`available` (< chunk_limit) bounds a continuation chunk: floor it to a page,
+    or take one page when less than one remains. The paged allocator already
+    holds the whole last page of the stock cut, so neither takes more pages."""
+    if _TEST_OFF_GROUP and not _ALIGN_MEMORY_CUT and available > 1 and available % 4 == 0:
+        available -= 1
+    stock = available
+    if _ALIGN_MEMORY_CUT:
+        available = min(chunk_limit, max(available // page_size, 1) * page_size)
+    if _LOG_MEMORY_CUT:
+        _cut_counts["cuts"] += 1
+        _cut_counts["unaligned"] += int(stock % page_size != 0)
+        _cut_counts["rounded_up"] += int(available > stock)
+        logger.info(
+            "S8 memory-limited chunk cut: chunk_limit=%d remaining=%d -> %d "
+            "(aligned=%s; cuts=%d unaligned_stock=%d rounded_up=%d)",
+            chunk_limit,
+            stock,
+            available,
+            _ALIGN_MEMORY_CUT,
+            _cut_counts["cuts"],
+            _cut_counts["unaligned"],
+            _cut_counts["rounded_up"],
+        )
+    return available
 
 
 def estimate_swa_kv_tokens(
@@ -151,6 +200,8 @@ class PrefillBudget:
 
     def available_chunk_tokens(self, chunk_limit: int) -> int | None:
         available = min(chunk_limit, int(self.remaining_total))
+        if 0 < available < chunk_limit:
+            available = _memory_cut(available, chunk_limit, self.page_size)
         # Single-pool continuation must make progress to release its KV.
         return available if available > 0 else chunk_limit
 
@@ -286,6 +337,8 @@ class SWAPrefillBudget(PrefillBudget):
         available = min(chunk_limit, int(self.remaining_total))
         if not self.req_ring:
             available = min(available, int(self.remaining_swa) - self.page_size)
+        if 0 < available < chunk_limit:
+            available = _memory_cut(available, chunk_limit, self.page_size)
         return available if available > 0 else None
 
     def can_allocate_prefill(
