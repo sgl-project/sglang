@@ -321,13 +321,13 @@ def _make_spec(shard_rank=0, max_prefix_groups=64, chunk_pages=32):
     )
 
 
-def _make_allocator(pages_per_rank=32, need_sort=False):
+def _make_allocator(pages_per_rank=32, need_sort=False, device="cpu"):
     return PageInterleavePoolAllocator(
         size=pages_per_rank * PS,  # physical token slots of one rank
         physical_page_size=PS,
         shard_size=N,
         dtype=torch.bfloat16,
-        device="cpu",
+        device=device,
         kvcache=None,
         need_sort=need_sort,
     )
@@ -645,6 +645,163 @@ class TestClassedAllocator(CustomTestCase):
         self.assertEqual(len(torch.unique(free_pages)), free_pages.numel())
         alloc.debug_check_classes()
 
+    def test_slot_table_always_returns_ascending_pages_across_churn(self):
+        """Direct-mapped slot_table returns each class's smallest free physical
+        pages in ascending order across arbitrary out-of-order frees, without
+        requiring a separate staged list or merge_and_sort_free pass."""
+        for need_sort in (False, True):
+            with self.subTest(need_sort=need_sort):
+                alloc = _make_allocator(pages_per_rank=8, need_sort=need_sort)
+                full = _alloc_extend(alloc, 0, 8 * N * PS, rotation_base=0)
+                # Free non-contiguous slices in reverse order.
+                alloc.free_segment(full[5 * N * PS : 7 * N * PS], start_pos=5 * N * PS)
+                alloc.free_segment(full[1 * N * PS : 3 * N * PS], start_pos=1 * N * PS)
+                reused = _alloc_extend(alloc, 0, 4 * N * PS, rotation_base=0)
+                reused_pages = reused[::PS] // PS
+                for r in range(N):
+                    cls_local_pages = reused_pages[r::N] // N
+                    self.assertTrue(
+                        torch.equal(cls_local_pages, torch.tensor([2, 3, 6, 7]))
+                    )
+                alloc.free_segment(reused, start_pos=0)
+                alloc.free_segment(full[: 1 * N * PS], start_pos=0)
+                alloc.free_segment(full[3 * N * PS : 5 * N * PS], start_pos=3 * N * PS)
+                alloc.free_segment(full[7 * N * PS :], start_pos=7 * N * PS)
+                alloc.debug_check_classes()
+                self.assertEqual(alloc.class_free_page_counts(), [8] * N)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA sync debug mode")
+    def test_cuda_full_alloc_and_free_segment_cycle_has_zero_host_sync(self):
+        """Sustained alloc_extend + single/grouped free_segment churn runs on
+        CUDA with zero host syncs on whole rotations, and reconciles M % N
+        remainders only when the conservative floor actually runs dry."""
+        for need_sort in (False, True):
+            with self.subTest(need_sort=need_sort):
+                alloc = _make_allocator(
+                    pages_per_rank=16, need_sort=need_sort, device="cuda"
+                )
+                # Warm up the reusable pinned plan buffer capacity once.
+                warm = _alloc_extend(alloc, 0, 16 * N * PS, rotation_base=0)
+                alloc.free_segment(warm, start_pos=0)
+                torch.cuda.synchronize()
+
+                with unittest.mock.patch(
+                    "torch.unique", side_effect=AssertionError("deduped")
+                ):
+                    # 100 full churn steps with whole rotations: strictly 0 syncs.
+                    for step in range(100):
+                        torch.cuda.synchronize()
+                        torch.cuda.set_sync_debug_mode("error")
+                        try:
+                            row_a = _alloc_extend(
+                                alloc, 0, 3 * N * PS, rotation_base=step % N
+                            )
+                            alloc.free_segment(row_a, start_pos=0)
+
+                            row_b = _alloc_extend(
+                                alloc, 0, 2 * N * PS, rotation_base=(step + 1) % N
+                            )
+                            alloc.free_group_begin()
+                            alloc.free_segments(
+                                [
+                                    (row_b[: N * PS], 0),
+                                    (row_b[N * PS :], N * PS),
+                                ]
+                            )
+                            alloc.free_group_end()
+                        finally:
+                            torch.cuda.set_sync_debug_mode("default")
+
+                    # Sub-rotation tails (M % N == 1): 40 steps stay sync-free on
+                    # a 16-page/rank pool, and 100 steps reconcile only once.
+                    with unittest.mock.patch.object(
+                        alloc, "_reconcile_counts", wraps=alloc._reconcile_counts
+                    ) as spy:
+                        for step in range(40):
+                            torch.cuda.synchronize()
+                            torch.cuda.set_sync_debug_mode("error")
+                            try:
+                                row = _alloc_extend(
+                                    alloc, 0, N * PS + 5, rotation_base=step % N
+                                )
+                                alloc.free_segment(row, start_pos=0)
+                            finally:
+                                torch.cuda.set_sync_debug_mode("default")
+                        self.assertEqual(spy.call_count, 0)
+                        for step in range(40, 100):
+                            row = _alloc_extend(
+                                alloc, 0, N * PS + 5, rotation_base=step % N
+                            )
+                            alloc.free_segment(row, start_pos=0)
+                        self.assertEqual(spy.call_count, 1)
+
+                torch.cuda.synchronize()
+                alloc.debug_check_classes()
+                self.assertEqual(alloc.class_free_page_counts(), [16] * N)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_cuda_lazy_remainder_reconcile_and_conservation(self):
+        """Sub-shard-size frees stay sync-free on CUDA, keep aggregate_free_size
+        exact, skip reconciliation when even the remainder upper bound cannot
+        fit, and reconcile once through the pinned host buffer when needed."""
+        alloc = _make_allocator(pages_per_rank=4, need_sort=True, device="cuda")
+        full = _alloc_extend(alloc, 0, 4 * N * PS, rotation_base=0)
+        torch.cuda.synchronize()
+
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            # Free 3 pages (< N=4): q=0, rem=3. Floor stays 0; aggregate is exact.
+            alloc.free_segment(full[: 3 * PS], start_pos=0)
+            self.assertEqual(alloc.available_size(), 0)
+            self.assertEqual(alloc.aggregate_free_size(), 3 * PS)
+
+            # Asking for 2 pages per class (8 pages) exceeds the 1-page-per-class
+            # remainder upper bound: must defer without syncing or mutating bases.
+            bases = [None]
+            self.assertIsNone(_alloc_extend_batch(alloc, [0], [2 * N * PS], bases))
+            self.assertEqual(bases, [None])
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+
+        # Asking for the 3 freed pages triggers one pinned reconciliation and succeeds.
+        reused = _alloc_extend(alloc, 0, 3 * PS, rotation_base=0)
+        self.assertIsNotNone(reused)
+        alloc.free_segment(reused, start_pos=0)
+        alloc.free_segment(full[3 * PS :], start_pos=3 * PS)
+        alloc.debug_check_classes()
+        self.assertEqual(alloc.class_free_page_counts(), [4] * N)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_cuda_evict_to_free_tokens_reconciles_single_page_victims(self):
+        """When every cached victim is shorter than N pages (q=0),
+        evict_to_free_tokens reconciles after the sync-free walk so tight-class
+        capacity freed by 1-page victims is never stranded."""
+        allocator = _make_allocator(pages_per_rank=2, need_sort=True, device="cuda")
+        tree = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                req_to_token_pool=ReqToTokenPool(
+                    size=8,
+                    row_width=128,
+                    device="cuda",
+                    enable_memory_saver=False,
+                ),
+                token_to_kv_pool_allocator=allocator,
+                page_size=PS,
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+                tree_core_backend="python",
+            )
+        )
+        # Drain class 0 completely: one active page + one cached 1-page victim.
+        _alloc_extend(allocator, 0, PS, rotation_base=0)
+        victim = _alloc_extend(allocator, 0, PS, rotation_base=0)
+        _insert(tree, [42] * PS, rotation_base=0, value=victim)
+        self.assertEqual(allocator.available_size(), 0)
+
+        allocator.evict_to_free_tokens(tree, N * PS)
+        self.assertEqual(allocator.available_size(), N * PS)
+        allocator.debug_check_classes()
+
 
 class TestEvictUntilAllocatable(CustomTestCase):
     """The evict-then-allocate contract under min-class accounting: one
@@ -866,6 +1023,46 @@ class TestUnifiedRotationBase(_TreeCoreBackendCase):
         self.assertEqual(tree.rotation_base_of(res.last_device_node), 2)
         self.assertIsNone(tree.rotation_base_of(None))
         self.assertIsNone(tree.rotation_base_of(tree.tree_core.root_node_handle()))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA sync debug mode")
+    def test_radix_evict_and_duplicate_free_cuda_zero_host_sync(self):
+        """Both Python and Rust UnifiedTreeCore free duplicate prefix pages and
+        evicted nodes without any host sync or cache-interface changes."""
+        from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+
+        allocator = _make_allocator(pages_per_rank=8, need_sort=True, device="cuda")
+        tree = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                req_to_token_pool=ReqToTokenPool(
+                    size=8,
+                    row_width=256,
+                    device="cuda",
+                    enable_memory_saver=False,
+                ),
+                token_to_kv_pool_allocator=allocator,
+                page_size=PS,
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+                tree_core_backend=self.tree_core_backend,
+            )
+        )
+        prefix_locs = _alloc_extend(allocator, 0, 2 * PS, rotation_base=1)
+        dup_and_tail = _alloc_extend(allocator, 0, 4 * PS, rotation_base=1)
+        _insert(tree, list(range(2 * PS)), rotation_base=1, value=prefix_locs)
+        torch.cuda.synchronize()
+
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            # Duplicate 2-page prefix freed during insert; 2-page tail cached.
+            _insert(tree, list(range(4 * PS)), rotation_base=1, value=dup_and_tail)
+            # Tree eviction releases all 4 cached pages without a host sync.
+            tree.evict(EvictParams(num_tokens=4 * PS))
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+
+        torch.cuda.synchronize()
+        allocator.debug_check_classes()
+        self.assertEqual(allocator.class_free_page_counts(), [8] * N)
 
 
 class _GraftReq:
@@ -1684,6 +1881,52 @@ class TestOwnerMatchedLoadBack(CustomTestCase):
         device = HybridCacheController.load(controller, host_indices=host)
         self.assertEqual(_page_classes(device), _page_classes(host))
         self.assertEqual(len(controller.load_queue), 1)
+
+    def test_alloc_cyclic_rejects_partial_page(self):
+        alloc = _make_allocator()
+        for bad_size in (0, PS - 1, PS + 1):
+            with self.subTest(need_size=bad_size), self.assertRaises(AssertionError):
+                alloc.alloc_cyclic(start_class=1, need_size=bad_size)
+
+    def test_controller_load_rolls_back_sync_free_when_extra_pool_fails(self):
+        host = _host_pool(0).alloc(5 * PS, start_owner=3)
+        extra = [PoolTransfer(name=PoolName.INDEXER, host_indices=host)]
+        devices = ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)
+        for dev in devices:
+            for need_sort in (False, True):
+                with self.subTest(device=dev, need_sort=need_sort):
+                    alloc = _make_allocator(need_sort=need_sort, device=dev)
+                    before_counts = alloc.class_free_page_counts()
+                    controller = SimpleNamespace(
+                        mem_pool_device_allocator=alloc,
+                        kv_storage=None,
+                        device=dev,
+                        load_queue=[],
+                        _resolve_device_transfers=lambda *args, **kwargs: None,
+                    )
+                    if dev == "cuda":
+                        torch.cuda.synchronize()
+                    with unittest.mock.patch(
+                        "torch.unique", side_effect=AssertionError("deduped")
+                    ):
+                        if dev == "cuda":
+                            orig_free_segment = alloc.free_segment
+
+                            def checked_free_segment(*args, **kwargs):
+                                torch.cuda.set_sync_debug_mode("error")
+                                try:
+                                    return orig_free_segment(*args, **kwargs)
+                                finally:
+                                    torch.cuda.set_sync_debug_mode("default")
+
+                            alloc.free_segment = checked_free_segment
+                        out = HybridCacheController.load(
+                            controller, host_indices=host, extra_pools=extra
+                        )
+                    self.assertIsNone(out)
+                    self.assertEqual(controller.load_queue, [])
+                    self.assertEqual(alloc.class_free_page_counts(), before_counts)
+                    alloc.debug_check_classes()
 
 
 @parameterized_class(("tree_core_backend",), [("python",), ("rust",)])

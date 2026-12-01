@@ -1300,7 +1300,7 @@ class HybridCacheController(BaseHiCacheController):
                     _, give_back = self.kv_storage.owner_load_alloc()
                     give_back(device_indices)
                 else:
-                    full_allocator.free(device_indices)
+                    full_allocator.free_segment(device_indices, start_pos=0)
             return None
 
         self.load_queue.append(

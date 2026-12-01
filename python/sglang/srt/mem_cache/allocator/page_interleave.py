@@ -14,32 +14,24 @@
 
 """Allocator for logical-page KV sharding (see mem_cache/page_interleave.py).
 
-Rotated owner-classed page allocation:
-physical pages are handed out one at a time from N mirrored per-rank class
-free lists. Logical page ``l = loc // ps`` is owned by rank ``l % N`` and is
-that rank's local physical page ``l // N``, so class ``r``'s free list IS
-rank ``r``'s free pages. Ownership is derived from ``loc`` everywhere (write
-filter, gather plan, scratch translation, P/D send filter), which makes any
-class choice correct; balance is pure policy:
+Rotated owner-classed page allocation over a single direct-mapped slot table:
+logical page ``l = loc // ps`` is owned by rank ``r = l % N`` at that rank's
+local physical page ``p = l // N``, so ``l = p * N + r`` is directly the flat
+index of ``slot_table[p, r]`` (shape ``(pages_per_rank + 1, N)``). Free slots
+hold their own logical page id ``l``; allocated slots (and reserved row 0) hold
+``_FREE_SENTINEL = INT64_MAX``.
 
-- ``class(position-page P of a chain) = (b + P) % N`` where ``b`` is the
-  chain's rotation base — a new chain draws ``b`` from the least-full class,
-  an extension continues from the phase recorded on ``req.last_node``
-  (``TreeNode.rotation_base``). Within one cached prefix the owners are
-  exactly cyclic, so per-rank page counts differ by <= 1 and the prefix
-  gather stays a regular padded allgather.
-
-Every list, cursor decision, and pop is a pure function of the mirrored
-alloc/free stream, so the state is byte-identical across shard-group ranks
-by construction (SPMD, no consensus protocol). A freed page is immediately
-reusable: nothing strands a page until its whole logical group is free.
-
-``available_size`` reports the MIN-CLASS capacity floor
-(``N * min_r free_pages(r) * ps``): in-flight P/D transfers lock tree nodes,
-so an aggregate gate could admit a request whose tight class has nothing
-evictable — fail-loud where min-class admission defers. Rotation plus
-least-full seeding keeps the classes near-balanced, so the floor tracks the
-aggregate within the bounded skew.
+- ``free_segment`` scatters ``l`` back to ``slot_table.view(-1)[l]`` in one
+  fixed-shape device op — no ``torch.unique``, no per-class bucketing or
+  ``.tolist()`` D2H sync, and every column stays intrinsically sorted in
+  ascending physical-page order without a separate staging list or sort pass.
+- ``alloc_extend`` selects the smallest ``max_k`` free pages per column via
+  ``torch.topk(..., largest=False)`` and marks popped slots with
+  ``_FREE_SENTINEL``.
+- Host admission tracks a mirrored conservative per-class floor (crediting
+  ``M // N`` pages per class on each ``M``-page segment) and reconciles exact
+  column counts through a ``(N,)`` pinned buffer only when a draw runs short on
+  the floor while unattributed ``M % N`` remainders can cover the gap.
 """
 
 from __future__ import annotations
@@ -55,6 +47,8 @@ from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import KVCache
 
+_FREE_SENTINEL = torch.iinfo(torch.int64).max
+
 
 class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
     """Classed paged allocator over the shard-widened logical index space.
@@ -66,7 +60,6 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
     physical slots; per-rank HBM is unchanged.
     """
 
-    # Its per-owner free lists bypass the paged allocator's staged-page guard.
     supports_reuse_guard = False
 
     def __init__(
@@ -81,8 +74,7 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         shard_spec=None,
     ):
         assert shard_size > 1, "PageInterleavePoolAllocator requires shard_size > 1"
-        # Set before super().__init__: the base constructor calls clear(),
-        # which builds the class lists from these.
+        # Set before super().__init__: the base constructor calls clear().
         self.physical_page_size = physical_page_size
         self.shard_size = shard_size
         # PageShardSpec (None only in unit tests): carries the assembly
@@ -100,26 +92,28 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
     def clear(self):
         # Logical pages l ∈ [0, shard_size) are reserved — physical page 0 of
         # every rank (loc ∈ [0, shard_size * ps) is the padded/trash range).
-        # Class r's free list holds the allocatable logical pages with
-        # l % shard_size == r, ascending — exactly rank r's free physical
-        # pages 1..pages_per_rank at local page l // shard_size.
-        pages_per_rank = self.num_pages // self.shard_size
-        self.class_free_pages: List[torch.Tensor] = [
-            torch.arange(1, pages_per_rank + 1, dtype=torch.int64, device=self.device)
-            * self.shard_size
-            + r
-            for r in range(self.shard_size)
-        ]
-        # need_sort only: freed pages per class, staged unsorted until an
-        # alloc runs short (merge_and_sort_free), with host-side counts.
-        self.class_staged_pages: List[List[torch.Tensor]] = [
-            [] for _ in range(self.shard_size)
-        ]
-        self.class_num_staged_pages: List[int] = [0] * self.shard_size
+        # Column r of slot_table holds rank r's physical pages 1..pages_per_rank
+        # at row p = l // shard_size, with flat index p * shard_size + r == l.
+        shard_size = self.shard_size
+        pages_per_rank = self.num_pages // shard_size
+        self._is_cuda = torch.device(self.device).type == "cuda"
+
+        self.slot_table = torch.arange(
+            (pages_per_rank + 1) * shard_size,
+            dtype=torch.int64,
+            device=self.device,
+        ).view(pages_per_rank + 1, shard_size)
+        self.slot_table[0, :] = _FREE_SENTINEL
+
+        # Mirrored host accounting (SPMD-identical across shard ranks).
+        self._floor_avail: List[int] = [pages_per_rank] * shard_size
+        self._unattributed_rem: int = 0
+        self._rem_segments: int = 0
+
         # None: free right away. A list: hold frees until free_group_end().
         self.free_group = None
-        # Grouped free_segment() page ids, released at free_group_end().
-        self.free_page_ids_group = []
+        self.free_page_ids_group: List[torch.Tensor] = []
+
         # Neutralize the base single-list attributes: every consumer of this
         # allocator must go through the classed API (or fail loud on None),
         # never a stale flat free list.
@@ -127,51 +121,89 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         self.release_pages = None
         self.staged_pages = None
         self.num_staged_pages = 0
-        # Reusable pinned host buffer for the alloc_extend plan; the event
-        # guards reuse until the previous H2D copy has completed.
+
+        # Pinned (shard_size,) host buffer for on-shortfall remainder
+        # reconciliation, and reusable pinned buffer for the alloc_extend plan.
+        self._reconcile_host: Optional[torch.Tensor] = (
+            torch.empty((shard_size,), dtype=torch.int64, pin_memory=True)
+            if self._is_cuda
+            else None
+        )
         self._plan_host: Optional[torch.Tensor] = None
         self._plan_copied = None
 
+    @property
+    def class_free_pages(self) -> List[torch.Tensor]:
+        """Sorted free logical page ids per owner class (inspection / tests)."""
+        return [
+            self.slot_table[:, r][self.slot_table[:, r] < _FREE_SENTINEL]
+            for r in range(self.shard_size)
+        ]
+
     # ---- classed accounting ---------------------------------------------------
 
+    def _reconcile_counts(self) -> None:
+        """Read exact per-column free counts into the ``(shard_size,)`` pinned
+        host buffer when unattributed ``M % N`` remainders are needed."""
+        counts_gpu = (self.slot_table < _FREE_SENTINEL).sum(dim=0)
+        if self._is_cuda:
+            self._reconcile_host.copy_(counts_gpu, non_blocking=False)
+            self._floor_avail = self._reconcile_host.tolist()
+        else:
+            self._floor_avail = counts_gpu.tolist()
+        self._unattributed_rem = 0
+        self._rem_segments = 0
+
     def class_free_page_counts(self) -> List[int]:
-        """Free pages per class (free + staged) — the per-class watermarks
-        exported at the scheduler invariant-checker seam."""
-        return [
-            len(free) + staged
-            for free, staged in zip(self.class_free_pages, self.class_num_staged_pages)
-        ]
+        """Exact free pages per class — exported at the scheduler
+        invariant-checker seam and unit tests."""
+        if self._unattributed_rem > 0:
+            self._reconcile_counts()
+        return list(self._floor_avail)
 
     def available_size(self) -> int:
         # Min-class capacity floor: a K-page request needs up to
         # ceil(K / N) pages of EACH class (cyclic draws), so admission must
-        # gate on the tightest class, not the aggregate — the aggregate can
-        # be large while one class is fully protected by locked chains.
-        return self.shard_size * self.page_size * min(self.class_free_page_counts())
+        # gate on the tightest class, not the aggregate.
+        return self.shard_size * self.page_size * min(self._floor_avail)
 
     def aggregate_free_size(self) -> int:
         """Total free logical slots across all classes — the accounting
         identity's `available` term (the invariant checker); NOT an admission
-        gate (see available_size)."""
-        return self.page_size * sum(self.class_free_page_counts())
+        gate (see available_size). Exact without a device sync."""
+        return self.page_size * (sum(self._floor_avail) + self._unattributed_rem)
 
     def least_full_class(self) -> int:
         """Rotation base for a new chain: the class with the most free pages,
-        ties broken by the lowest class id. A pure function of the mirrored
-        class fills (SPMD-safe). Least-full seeding self-corrects the
-        per-chain <= 1-page remainders instead of letting them drift."""
-        counts = self.class_free_page_counts()
+        ties broken by the lowest class id (SPMD-safe)."""
+        counts = self._floor_avail
         return max(range(self.shard_size), key=lambda r: (counts[r], -r))
 
+    def evict_to_free_tokens(self, tree_cache, num_tokens: int) -> bool | None:
+        from sglang.srt.mem_cache.common import _evict_until_allocatable
+        from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+
+        if tree_cache is None or not tree_cache.supports_prefix_sharing():
+            return
+        if self.available_size() >= num_tokens:
+            return
+        tree_cache.evict_for_alloc(KVDemand(full_tokens=num_tokens))
+        _evict_until_allocatable(tree_cache, self, num_tokens)
+        if self.available_size() < num_tokens and self._rem_segments > 0:
+            upper_avail = (
+                self.shard_size
+                * self.page_size
+                * (min(self._floor_avail) + self._rem_segments)
+            )
+            if upper_avail >= num_tokens:
+                self._reconcile_counts()
+                if self.available_size() < num_tokens:
+                    _evict_until_allocatable(tree_cache, self, num_tokens)
+
     def merge_and_sort_free(self):
-        for r in range(self.shard_size):
-            if self.class_staged_pages[r]:
-                merged = torch.cat(
-                    (self.class_free_pages[r], *self.class_staged_pages[r])
-                )
-                self.class_free_pages[r], _ = torch.sort(merged)
-                self.class_staged_pages[r] = []
-                self.class_num_staged_pages[r] = 0
+        # slot_table keeps each column's free pages ordered by physical page id
+        # at all times, so no separate staging or sort pass is required.
+        return
 
     # ---- alloc / free -----------------------------------------------------------
 
@@ -212,17 +244,8 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         the pops of earlier requests in the same batch, keeping the balance
         policy exact at bs > 1 — and the caller reads the resolved values
         back to stamp the requests for the radix insert.
-
-        Sync-free: per-class pop counts are closed-form from the host
-        lengths and the host rotation bases (the reason the base is host
-        metadata on radix nodes rather than derived from device locs).
-        Returns None when some needed class cannot supply its pages — the
-        caller's admission gate (min-class available_size + the N*ps
-        per-request reserve) makes that unreachable outside true OOM.
         """
         ps, shard_size = self.page_size, self.shard_size
-        # Host lengths as Python ints: per-element tensor indexing costs a
-        # dispatch per read, several reads per request.
         prefix_list = _host_int_list(prefix_lens_cpu)
         seq_list = _host_int_list(seq_lens_cpu)
         bs = len(prefix_list)
@@ -230,83 +253,83 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
             "sharded alloc_extend needs one rotation base slot per request "
             "(alloc_paged_token_slots_extend derives them from req.last_node)"
         )
-
-        # Pass 1 (host, mirrored): resolve draw-at-turn bases and check the
-        # per-class supply against simulated fills, so the batch either
-        # commits whole or defers whole.
-        sim_counts = self.class_free_page_counts()
-        start_classes: List[int] = []
-        new_pages_list: List[int] = []
-        for i in range(bs):
-            prefix_len = prefix_list[i]
-            seq_len = seq_list[i]
-            assert prefix_len % ps == 0, (
-                f"sharded extends start page-aligned (the radix-tree match "
-                f"quantum and the chunk flooring guarantee it), got "
-                f"prefix_len={prefix_len}, page_size={ps}"
-            )
-            new_pages = -(-seq_len // ps) - prefix_len // ps
-            assert new_pages > 0
-            if rotation_bases[i] is None:
-                # New chain: least-full over the simulated fills (mirrored).
-                rotation_bases[i] = max(
-                    range(shard_size), key=lambda r: (sim_counts[r], -r)
-                )
-            start_class = (rotation_bases[i] + prefix_len // ps) % shard_size
-            start_classes.append(start_class)
-            new_pages_list.append(new_pages)
-            for c, need in enumerate(
-                self._class_counts(start_class, new_pages, shard_size)
-            ):
-                sim_counts[c] -= need
-            if self.debug_mode and prefix_len > 0:
-                # Owner congruence of the prefix end: the host-tracked phase
-                # must agree with the loc-derived owner (one D2H sync, debug
-                # only). A mismatch means a stale rotation base — the pool's
-                # plan would translate into the wrong rank's scratch block.
-                actual = int(last_loc[i].item()) // ps % shard_size
-                expected = (start_class - 1) % shard_size
-                assert actual == expected, (
-                    f"rotation base out of sync with the prefix locs (req "
-                    f"{i}): owner of the last prefix page is {actual}, host "
-                    f"phase says {expected}"
-                )
         assert extend_num_tokens == sum(seq_list) - sum(prefix_list)
+
+        # Pass 1 (host, mirrored): simulate against the conservative floor;
+        # reconcile unattributed M % N remainders only if the floor runs short
+        # and the remainders can cover the shortfall.
+        for _ in range(2):
+            sim_counts = list(self._floor_avail)
+            resolved_bases = list(rotation_bases)
+            start_classes: List[int] = []
+            new_pages_list: List[int] = []
+            for i in range(bs):
+                prefix_len = prefix_list[i]
+                seq_len = seq_list[i]
+                assert prefix_len % ps == 0, (
+                    f"sharded extends start page-aligned (the radix-tree match "
+                    f"quantum and the chunk flooring guarantee it), got "
+                    f"prefix_len={prefix_len}, page_size={ps}"
+                )
+                new_pages = -(-seq_len // ps) - prefix_len // ps
+                assert new_pages > 0
+                if resolved_bases[i] is None:
+                    resolved_bases[i] = max(
+                        range(shard_size), key=lambda r: (sim_counts[r], -r)
+                    )
+                start_class = (resolved_bases[i] + prefix_len // ps) % shard_size
+                start_classes.append(start_class)
+                new_pages_list.append(new_pages)
+                for c, need in enumerate(
+                    self._class_counts(start_class, new_pages, shard_size)
+                ):
+                    sim_counts[c] -= need
+                if self.debug_mode and prefix_len > 0:
+                    actual = int(last_loc[i].item()) // ps % shard_size
+                    expected = (start_class - 1) % shard_size
+                    assert actual == expected, (
+                        f"rotation base out of sync with the prefix locs (req "
+                        f"{i}): owner of the last prefix page is {actual}, host "
+                        f"phase says {expected}"
+                    )
+            if (
+                min(sim_counts) < 0
+                and self._rem_segments > 0
+                and min(sim_counts) + self._rem_segments >= 0
+            ):
+                self._reconcile_counts()
+                continue
+            break
+
         if min(sim_counts) < 0:
             return None
-        # Under need_sort the pops slice class_free_pages only; merge the
-        # staged pages in whenever any class's free list alone is shorter
-        # than its total need (= total count - simulated remainder).
-        needs = [
-            total - remaining
-            for total, remaining in zip(self.class_free_page_counts(), sim_counts)
-        ]
-        if self.need_sort and any(
-            needs[c] > len(self.class_free_pages[c]) for c in range(shard_size)
-        ):
-            self.merge_and_sort_free()
+        rotation_bases[:] = resolved_bases
 
-        # Pass 2: commit the pops with a batch-size-independent number of
-        # device ops. Each class pops its whole-batch need once, and a host
-        # plan maps every output row to a (popped page, in-page offset) pair.
-        # Request i's position-page j draws class c = (start_i + j) % N and
-        # takes that class's (j // N)-th pop for the request, after the pops
-        # of earlier requests in the batch.
+        # Pass 2: select the smallest free pages per column via topk and mark
+        # popped slots with _FREE_SENTINEL in one H2D plan upload.
         per_req_counts = [
             self._class_counts(start_classes[i], new_pages_list[i], shard_size)
             for i in range(bs)
         ]
         totals = [sum(cnt[c] for cnt in per_req_counts) for c in range(shard_size)]
+        max_k = max(totals)
+        total_new_pages = sum(totals)
         class_base = np.zeros(shard_size, dtype=np.int64)
         np.cumsum(totals[:-1], out=class_base[1:])
-        popped = []
-        for c in range(shard_size):
-            if totals[c]:
-                popped.append(self.class_free_pages[c][: totals[c]])
-                self.class_free_pages[c] = self.class_free_pages[c][totals[c] :]
+        totals_arr = np.asarray(totals, dtype=np.int64)
+        pop_cls = np.repeat(np.arange(shard_size, dtype=np.int64), totals_arr)
+        pop_rank = np.arange(total_new_pages, dtype=np.int64) - np.repeat(
+            class_base, totals_arr
+        )
 
-        plan = self._plan_buffer(extend_num_tokens)
-        slot, offset = plan.numpy()
+        p1 = total_new_pages
+        p2 = p1 + extend_num_tokens
+        buf = self._plan_buffer(p2 + extend_num_tokens)
+        arr = buf.numpy()
+        arr[:p1] = pop_rank * shard_size + pop_cls
+        slot = arr[p1:p2]
+        offset = arr[p2:]
+
         consumed = np.zeros(shard_size, dtype=np.int64)
         row = 0
         for i in range(bs):
@@ -320,45 +343,57 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
             offset[row : row + extend_len] = t % ps
             row += extend_len
 
-        if plan.is_pinned():
-            # A pinned source keeps the copy ordered on the current stream
-            # without a host sync; the event guards the buffer's reuse.
-            plan = plan.to(self.device, non_blocking=True)
+        if buf.is_pinned():
+            gpu_buf = buf.to(self.device, non_blocking=True)
             self._plan_copied.record()
         else:
-            plan = plan.to(self.device)
-        pool = torch.cat(popped) if len(popped) > 1 else popped[0]
-        out_indices = pool[plan[0]] * ps + plan[1]
+            gpu_buf = buf.to(self.device)
 
+        pick_idx_gpu = gpu_buf[:p1]
+        slot_gpu = gpu_buf[p1:p2]
+        offset_gpu = gpu_buf[p2:]
+
+        picked = torch.topk(
+            self.slot_table, k=max_k, dim=0, largest=False, sorted=True
+        ).values.reshape(-1)
+        pool = picked[pick_idx_gpu]
+        self.slot_table.view(-1).index_fill_(0, pool, _FREE_SENTINEL)
+
+        for c in range(shard_size):
+            self._floor_avail[c] -= totals[c]
+
+        out_indices = pool[slot_gpu] * ps + offset_gpu
         if self.debug_mode:
+            assert bool((pool < _FREE_SENTINEL).all())
             assert len(torch.unique(out_indices)) == len(out_indices)
+            self.debug_check_classes()
         return out_indices
 
-    def _plan_buffer(self, num_tokens: int) -> torch.Tensor:
-        """A contiguous (2, num_tokens) int64 host buffer for the plan.
+    def _plan_buffer(self, num_int64: int) -> torch.Tensor:
+        """A contiguous 1D ``int64`` host buffer of length ``num_int64``.
 
-        On CUDA it views a reused pinned buffer instead of pinning a fresh copy
+        On CUDA it slices a reused pinned buffer instead of pinning a fresh copy
         per call. The buffer is reused only once its previous copy completed;
-        otherwise this call takes a new one rather than wait on a stream that
-        may be queued behind a forward.
+        otherwise this call allocates a new one rather than wait on a stream
+        that may be queued behind a forward.
         """
-        if torch.device(self.device).type != "cuda":
-            return torch.empty((2, num_tokens), dtype=torch.int64)
+        if not self._is_cuda:
+            return torch.empty((num_int64,), dtype=torch.int64)
         host = self._plan_host
-        if (
-            host is None
-            or host.numel() < 2 * num_tokens
-            or not self._plan_copied.query()
-        ):
-            capacity = max(2 * num_tokens, 0 if host is None else host.numel())
+        if host is None or host.numel() < num_int64 or not self._plan_copied.query():
+            capacity = max(num_int64, 0 if host is None else host.numel())
             host = torch.empty((capacity,), dtype=torch.int64, pin_memory=True)
             self._plan_host = host
             self._plan_copied = torch.cuda.Event()
-        return host[: 2 * num_tokens].view(2, num_tokens)
+        return host[:num_int64]
 
     def alloc_cyclic(self, start_class: int, need_size: int) -> Optional[torch.Tensor]:
         """One chain's whole pages at a fixed rotation: owners cycle from
         ``start_class`` (taken mod N). HiCache copies keep their pages' owners."""
+        assert need_size > 0 and need_size % self.page_size == 0, (
+            f"alloc_cyclic allocates whole pages (page_size={self.page_size}), "
+            f"got need_size={need_size}"
+        )
         lens = torch.tensor([0, need_size], dtype=torch.int64)
         return self.alloc_extend(
             prefix_lens=lens[:1],
@@ -381,29 +416,55 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
             "(logical-page KV sharding runs on prefill nodes only)"
         )
 
+    def _return_segments(self, parts: List[torch.Tensor]) -> None:
+        pages = torch.cat(parts) if len(parts) > 1 else parts[0]
+        if self.debug_mode:
+            assert len(torch.unique(pages)) == len(pages), "double free in segments"
+            assert bool((self.slot_table.view(-1)[pages] == _FREE_SENTINEL).all()), (
+                "double free: page already free"
+            )
+        self.slot_table.view(-1).scatter_(0, pages, pages)
+        if not self._is_cuda:
+            self._reconcile_counts()
+        else:
+            shard_size = self.shard_size
+            for p in parts:
+                q, rem = divmod(p.numel(), shard_size)
+                if q:
+                    for r in range(shard_size):
+                        self._floor_avail[r] += q
+                if rem:
+                    self._unattributed_rem += rem
+                    self._rem_segments += 1
+        if self.debug_mode:
+            self.debug_check_classes()
+
     def free(self, free_index: torch.Tensor):
         if free_index.numel() == 0:
             return
 
         if self.free_group is not None:
-            # Match the base allocator's ownership contract: callers may
-            # overwrite req_to_token views before free_group_end consumes the
-            # deferred indices.
             self.free_group.append(self._copy_for_free_group(free_index))
             return
 
-        # The tree quantum is the physical page, so every free covers whole
-        # pages (any partial in-page coverage means the rest of that page
-        # belongs to the same free).
-        self._free_pages(torch.unique(free_index.long() // self.page_size))
+        pages = free_index.long() // self.page_size
+        if self.debug_mode:
+            pages = torch.unique(pages)
+            assert bool((self.slot_table.view(-1)[pages] == _FREE_SENTINEL).all()), (
+                "double free: page already free"
+            )
+        self.slot_table.view(-1).scatter_(0, pages, pages)
+        self._reconcile_counts()
+        if self.debug_mode:
+            self.debug_check_classes()
 
     def free_segment(self, free_index: torch.Tensor, *, start_pos: int):
-        """Fixed-shape free of ``kv_row[start_pos : start_pos + n]``.
+        """Sync-free fixed-shape free of ``kv_row[start_pos : start_pos + n]``.
 
-        A page's tokens sit consecutively in the row and the start is
-        page-aligned, so ``free_index[::ps]`` hits each page once: no
-        ``torch.unique``. Contract (base): a page is freed by only one call
-        per group.
+        ``free_index[::ps] // ps`` extracts distinct page ids without
+        ``torch.unique`` and scatters each page ``l`` back to its direct-mapped
+        coordinate ``slot_table.view(-1)[l]`` without reading owner counts back
+        to the host.
         """
         if free_index.numel() == 0:
             return
@@ -419,57 +480,38 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         if self.free_group is not None:
             self.free_page_ids_group.append(page_ids)
             return
-        self._free_pages(page_ids)
+        self._return_segments([page_ids])
 
     def free_group_end(self):
         pending, self.free_group = self.free_group, None
         page_ids, self.free_page_ids_group = self.free_page_ids_group, []
         if pending:
             merged = torch.cat(pending) if len(pending) > 1 else pending[0]
-            page_ids.append(torch.unique(merged.long() // self.page_size))
-        if page_ids:
-            # Like the paged base: free() ids are deduped, segment ids are
-            # stride samples, and the segment contract frees a page once per
-            # group, so the union is distinct. One release covers the group.
-            self._free_pages(torch.cat(page_ids) if len(page_ids) > 1 else page_ids[0])
-
-    def _free_pages(self, pages: torch.Tensor) -> None:
-        """Return distinct logical pages to their owner classes.
-
-        A freed page is immediately reusable — nothing strands.
-        """
-        owners = pages % self.shard_size
-        # One host sync for all classes (boolean-mask selection syncs once per
-        # class). The stable sort keeps each class in input order, as the
-        # masks did.
-        counts = (
-            torch.zeros(self.shard_size, dtype=torch.int64, device=pages.device)
-            .scatter_add_(0, owners, torch.ones_like(owners))
-            .tolist()
-        )
-        grouped = torch.split(pages[torch.argsort(owners, stable=True)], counts)
-        for r, freed in enumerate(grouped):
-            if counts[r] == 0:
-                continue
-            if self.need_sort:
-                # Stage the split view; merge_and_sort_free concatenates.
-                self.class_staged_pages[r].append(freed)
-                self.class_num_staged_pages[r] += counts[r]
+            raw_pages = merged.long() // self.page_size
+            if self.debug_mode:
+                raw_pages = torch.unique(raw_pages)
+                all_p = torch.cat((*page_ids, raw_pages)) if page_ids else raw_pages
+                assert len(torch.unique(all_p)) == len(all_p), "double free in group"
+                assert bool(
+                    (self.slot_table.view(-1)[all_p] == _FREE_SENTINEL).all()
+                ), "double free: page already free"
             else:
-                self.class_free_pages[r] = torch.cat((freed, self.class_free_pages[r]))
-
-        if self.debug_mode:
-            self.debug_check_classes()
+                all_p = torch.cat((*page_ids, raw_pages)) if page_ids else raw_pages
+            self.slot_table.view(-1).scatter_(0, all_p, all_p)
+            self._reconcile_counts()
+            if self.debug_mode:
+                self.debug_check_classes()
+            return
+        if page_ids:
+            self._return_segments(page_ids)
 
     def _release_page_ids(self, *page_ids: torch.Tensor):
         raise NotImplementedError(
-            "PageInterleavePoolAllocator keeps free pages in per-owner class "
-            "lists; a caller reaching the stock free_pages list would leak them"
+            "PageInterleavePoolAllocator keeps free pages in slot_table; "
+            "a caller reaching the stock free_pages list would leak them"
         )
 
     def _debug_check_no_duplicate_pages(self):
-        # The base sweep concatenates the neutralized flat lists; the classed
-        # census is the equivalent check here.
         self.debug_check_classes()
 
     # ---- state / debug ----------------------------------------------------------
@@ -480,25 +522,32 @@ class PageInterleavePoolAllocator(PagedTokenToKVPoolAllocator):
         )
 
     def get_all_free_pages(self) -> torch.Tensor:
-        """All free logical page ids across classes (free + staged) — for
-        the scheduler invariant checker's use-after-free / double-free sweep
-        (page unit = the physical page = self.page_size). The paged base
-        reads the flat lists this allocator neutralizes, so the classed
-        census is the override."""
-        staged = [
-            pages for class_pages in self.class_staged_pages for pages in class_pages
-        ]
-        return torch.cat(self.class_free_pages + staged)
+        """All free logical page ids across classes — for the scheduler
+        invariant checker's use-after-free / double-free sweep."""
+        return self.slot_table[self.slot_table < _FREE_SENTINEL]
 
     def debug_check_classes(self):
+        assert bool((self.slot_table[0] == _FREE_SENTINEL).all()), (
+            "reserved row 0 modified"
+        )
+        actual = (self.slot_table < _FREE_SENTINEL).sum(dim=0).cpu().tolist()
         for r in range(self.shard_size):
-            merged = torch.cat((self.class_free_pages[r], *self.class_staged_pages[r]))
-            assert bool((merged % self.shard_size == r).all()), (
+            col = self.slot_table[:, r]
+            valid = col[col < _FREE_SENTINEL]
+            assert bool((valid % self.shard_size == r).all()), (
                 f"page of another owner leaked into class {r}"
             )
-            assert len(torch.unique(merged)) == len(merged), (
+            assert len(torch.unique(valid)) == len(valid), (
                 f"double free: duplicate pages in class {r}"
             )
+            assert self._floor_avail[r] <= actual[r], (
+                f"class {r} conservative floor {self._floor_avail[r]} > "
+                f"actual free {actual[r]}"
+            )
+        assert sum(actual) == sum(self._floor_avail) + self._unattributed_rem, (
+            f"aggregate free pages {sum(actual)} != "
+            f"floor sum {sum(self._floor_avail)} + rem {self._unattributed_rem}"
+        )
 
 
 def _host_int_list(values) -> List[int]:
