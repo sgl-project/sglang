@@ -1699,7 +1699,20 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         if resolve_flashinfer_sparse() is None:
             return "it needs a compute-capability-10.x GPU and flashinfer.attention.prims_ts"
-        page_size = self._fused_kv_storage_of(self.token_to_kv_pool).page_size
+        storage = self._fused_kv_storage_of(self.token_to_kv_pool)
+        # Unwritten open-block slots reach P@V with zero weight, so must be finite;
+        # these two modes back pool memory without filling it.
+        if storage.post_capture_active:
+            return (
+                "post-capture KV sizing (SGLANG_ENABLE_POST_CAPTURE_KV_SIZING) backs "
+                "the KV pool without zero-filling it"
+            )
+        if storage.memory_saver_adapter.enabled:
+            return (
+                "--enable-memory-saver re-backs the KV pool on resume without "
+                "zero-filling it"
+            )
+        page_size = storage.page_size
         if not flashinfer_sparse_supports(
             compress_ratio=self.compress_ratio,
             block_topk=self.qsa_profile.block_topk,

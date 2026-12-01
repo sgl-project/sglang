@@ -20,9 +20,13 @@ route; an FP8 query would change the numerics of the default path.
 
 The kernel loads each selected block whole, so the open block's slots past the
 sequence length reach the P@V product with zero weight and must hold finite
-values (the prims-ts contract asks the KV writer for zero fill). SGLang's pools
-start zero-initialized and are only ever overwritten with K/V, which satisfies
-this without a per-step fill; the default path's gather zero-fills instead.
+values (the prims-ts contract asks the KV writer for zero fill). A pool allocated
+up front is zero-filled and only ever overwritten with K/V, which satisfies this
+without a per-step fill; the default path's gather zero-fills instead. Memory
+mapped without a fill does not, so the backend keeps the default path under
+post-capture KV sizing (``SGLANG_ENABLE_POST_CAPTURE_KV_SIZING``) and
+``--enable-memory-saver``. Under PD the last prefix page arrives whole from the
+prefill node, whose pool needs the same zero fill; the decode node cannot check it.
 
 The wrapper plans capacity per batch size and binds the live tensor ABI on its
 first eager run; SGLang's CUDA-graph capture is preceded by two eager warmups,

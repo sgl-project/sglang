@@ -253,7 +253,7 @@ def test_graph_padding_rows_stay_finite():
     )
 
 
-def backend_step(seed, graph_metadata=False, **server_args):
+def backend_step(seed, graph_metadata=False, pool_kwargs=None, **server_args):
     """One decode step through ``QwenSparseAttnBackend``.
 
     The backend's constructor runs over a real BF16 MHA pool under the published
@@ -279,9 +279,12 @@ def backend_step(seed, graph_metadata=False, **server_args):
         layer_num=1,
         device="cuda",
         enable_memory_saver=False,
+        **(pool_kwargs or {}),
     )
-    pool.get_key_buffer(0).copy_(k)
-    pool.get_value_buffer(0).copy_(v)
+    # A post-capture pool is only a reservation until finalize backs it.
+    if not pool.post_capture_active:
+        pool.get_key_buffer(0).copy_(k)
+        pool.get_value_buffer(0).copy_(v)
     runner = SimpleNamespace(
         token_to_kv_pool=pool,
         req_to_token_pool=SimpleNamespace(req_to_token=req_to_token, row_width=LENGTH),
@@ -357,6 +360,17 @@ def test_backend_keeps_default_path(server_args, width):
     indices = torch.full((len(LENS), width), -1, device="cuda", dtype=torch.int32)
     assert backend._try_flashinfer_sparse_decode(**step, indices=indices) is None
     assert torch.equal(pool.get_key_buffer(0), stored)
+
+
+@needs_sparse
+def test_backend_declines_pool_backed_without_zero_fill():
+    """The kernel reads the open block's unwritten slots, so a pool whose memory is
+    mapped without a fill (post-capture KV sizing) keeps the default path."""
+    backend, _, step, blocks, _ = backend_step(
+        7, pool_kwargs=dict(post_capture_active=True), **OPT_IN
+    )
+    assert backend._try_flashinfer_sparse_decode(**step, indices=blocks) is None
+    assert backend._flashinfer_sparse is None
 
 
 if __name__ == "__main__":
