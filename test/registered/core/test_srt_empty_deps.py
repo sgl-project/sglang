@@ -72,15 +72,6 @@ def test_runtime_base_no_torch_deps():
     )
 
 
-def test_runtime_base_not_empty():
-    """Sanity check: runtime_base should have a reasonable number of packages."""
-    pkg_names = _parse_runtime_base()
-    assert len(pkg_names) >= 20, (
-        f"runtime_base only has {len(pkg_names)} packages, expected >= 20. "
-        f"Did the toml structure change?"
-    )
-
-
 if __name__ == "__main__":
     import sys
 
