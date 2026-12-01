@@ -36,6 +36,7 @@ from sglang.srt.observability.metrics_collector import (
     SchedulerStats,
     compute_routing_key_stats,
 )
+from sglang.srt.observability.model_perf_estimator import ModelPerfEstimator
 from sglang.srt.observability.scheduler_stage_metrics import (
     SchedulerStageMetricsRecorder,
 )
@@ -43,6 +44,7 @@ from sglang.srt.runtime_context import (
     exports_expert_balancedness_to_prometheus,
     get_context,
     get_disagg,
+    get_model,
     get_observability,
     get_parallel,
     get_spec,
@@ -314,6 +316,7 @@ class SchedulerMetricsReporter:
         self.kv_transfer_latency_ms: float = 0.0
 
         self.enable_mfu_metrics = False
+        self._model_perf: Optional[ModelPerfEstimator] = None
         self.decode_log_interval = get_observability().decode_log_interval
 
         if self.enable_metrics:
@@ -567,6 +570,15 @@ class SchedulerMetricsReporter:
 
     def _init_estimated_perf_constants(self) -> None:
         model_config = self.scheduler.model_config
+        # MoE / MLA models get a model-aware estimate (active experts, low-rank
+        # attention, quantized weight bytes); others keep the dense one below.
+        self._model_perf = ModelPerfEstimator.from_model_config(
+            model_config,
+            get_parallel().tp_size,
+            kv_cache_dtype=getattr(get_model(), "kv_cache_dtype", None),
+        )
+        if self._model_perf is not None:
+            return
         hf_text_config = model_config.hf_text_config
 
         hidden_size = float(model_config.hidden_size)
@@ -652,6 +664,10 @@ class SchedulerMetricsReporter:
     def _estimate_prefill_perf(self, batch) -> Tuple[float, float, float]:
         if batch is None or batch.extend_lens is None:
             return 0.0, 0.0, 0.0
+        if self._model_perf is not None:
+            return self._model_perf.estimate_prefill(
+                batch.extend_lens, batch.prefix_lens
+            )
         tokens = max(0, int(sum(batch.extend_lens)))
         if tokens == 0:
             return 0.0, 0.0, 0.0
@@ -684,6 +700,16 @@ class SchedulerMetricsReporter:
         tokens = max(0, int(num_tokens))
         if tokens == 0:
             return 0.0, 0.0, 0.0
+        if self._model_perf is not None:
+            # A speculative verify step runs every draft token, accepted or not.
+            tokens_per_req = 1
+            if batch.spec_algorithm is not None and not batch.spec_algorithm.is_none():
+                tokens_per_req = get_spec().speculative_num_draft_tokens or 1
+            if batch.seq_lens_cpu is not None:
+                seq_lens = batch.seq_lens_cpu.tolist()
+            else:
+                seq_lens = [req.seqlen for req in batch.reqs]
+            return self._model_perf.estimate_decode(seq_lens, tokens_per_req)
 
         total_context = float(_decode_total_seq_lens(batch))
         flops = (
