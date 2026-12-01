@@ -2,8 +2,8 @@ from types import SimpleNamespace
 
 import torch
 
-from sglang.srt.speculative.dfly_utils import VLDFlyRequestState
-from sglang.srt.speculative.dfly_worker_v2 import VLDFlyExecution
+from sglang.srt.speculative.hy4_dfly_utils import VLDFlyRequestState
+from sglang.srt.speculative.hy4_dfly_worker_v2 import VLDFlyExecution
 
 
 def dfly_plan_fixture(

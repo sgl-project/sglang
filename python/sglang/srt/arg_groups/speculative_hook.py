@@ -482,7 +482,12 @@ def _dfly_block_size_from_checkpoint(cfg) -> Optional[int]:
     return None
 
 
-def _handle_hy4_flash_dfly(server_args: ServerArgs) -> None:
+def _handle_dfly(server_args: ServerArgs) -> None:
+    from sglang.srt.speculative.dfly_validation import dfly_targets_hy4_flash
+
+    if not dfly_targets_hy4_flash(model_config_of(server_args).hf_config.architectures):
+        _handle_hy4_dfly(server_args)
+        return
     cfg = resolving_view(server_args)
     if not cfg.device.startswith("cuda"):
         raise ValueError("DFLY speculative decoding requires CUDA.")
@@ -561,6 +566,11 @@ def _handle_uno(server_args: ServerArgs) -> None:
         raise ValueError(
             "UNO does not support --enable-strict-thinking because it requires "
             "grammar decoding."
+        )
+    if envs.SGLANG_SANITIZE_NAN_LOGITS.get():
+        raise ValueError(
+            "UNO does not support SGLANG_SANITIZE_NAN_LOGITS because it runs no "
+            "sampling stage."
         )
 
     verify_width = cfg.speculative_num_draft_tokens
@@ -1227,15 +1237,6 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
         "_resolve_dflash_draft_kv_ring",
         speculative_dflash_draft_kv_ring=True,
     )
-
-
-def _handle_dfly(server_args: ServerArgs) -> None:
-    from sglang.srt.speculative.dfly_validation import dfly_targets_hy4_flash
-
-    if dfly_targets_hy4_flash(model_config_of(server_args).hf_config.architectures):
-        _handle_hy4_flash_dfly(server_args)
-    else:
-        _handle_hy4_dfly(server_args)
 
 
 def _handle_hy4_dfly(server_args: ServerArgs) -> None:

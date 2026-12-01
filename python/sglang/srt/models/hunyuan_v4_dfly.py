@@ -69,7 +69,7 @@ from sglang.srt.models.hunyuan_v4 import (
 )
 from sglang.srt.models.hunyuan_v4_vl import HYV4VLForConditionalGeneration
 from sglang.srt.runtime_context import get_parallel, get_spec
-from sglang.srt.speculative.dfly_utils import (
+from sglang.srt.speculative.hy4_dfly_utils import (
     dfly_full_width_lengths,
     dfly_sparse_attention_metadata,
 )

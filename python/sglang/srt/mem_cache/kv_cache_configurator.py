@@ -3075,8 +3075,8 @@ class KVCacheConfigurator:
             return 0
         from sglang.srt.configs.hy_v4 import HYV4VLConfig
         from sglang.srt.configs.hy_v4_dfly import resolve_hyv4_dfly_spec
-        from sglang.srt.speculative.dfly_utils import vl_dfly_buffer_bytes
         from sglang.srt.speculative.dfly_validation import dfly_targets_hy4_flash
+        from sglang.srt.speculative.hy4_dfly_utils import vl_dfly_buffer_bytes
 
         hf_config = self.model_config.hf_config
         if dfly_targets_hy4_flash(hf_config.architectures):

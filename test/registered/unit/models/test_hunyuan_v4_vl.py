@@ -137,13 +137,18 @@ from sglang.srt.runtime_context import (
     use_context,
 )
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative import base_spec_worker, dfly_worker_v2
+from sglang.srt.speculative import base_spec_worker, hy4_dfly_worker_v2
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import commit_accept
-from sglang.srt.speculative.dfly_flash_worker_v2 import DFlyFlashWorkerV2
-from sglang.srt.speculative.dfly_utils import (
+from sglang.srt.speculative.dfly_validation import (
+    dfly_targets_hy4_flash,
+    validate_dfly_request,
+)
+from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
+from sglang.srt.speculative.draft_worker_common import make_draft_block_spec_info
+from sglang.srt.speculative.hy4_dfly_utils import (
     DFLY_DISCARD_SLOT,
     DFlyProducerCapture,
     VLDFlyRequestState,
@@ -157,16 +162,11 @@ from sglang.srt.speculative.dfly_utils import (
     plan_dfly_block,
     split_dfly_drafts_for_verify,
 )
-from sglang.srt.speculative.dfly_validation import (
-    dfly_targets_hy4_flash,
-    validate_dfly_request,
-)
-from sglang.srt.speculative.dfly_worker_v2 import (
-    DFlyWorkerV2,
+from sglang.srt.speculative.hy4_dfly_worker_v2 import (
+    HY4DFlyWorkerV2,
     _attach_topk_capture,
     _make_draft_input,
 )
-from sglang.srt.speculative.draft_worker_common import make_draft_block_spec_info
 from sglang.srt.speculative.pp_draft_embedding import (
     SAFETENSORS_INDEX_NAME,
     resolve_draft_embed_and_head,
@@ -4142,7 +4142,7 @@ def test_dfly_autotune_dummy_verify_runs_the_target_alone(
     ]
     req_to_token = torch.arange(3 * 32, dtype=torch.int32).view(3, 32)
 
-    worker = object.__new__(DFlyWorkerV2)
+    worker = object.__new__(HY4DFlyWorkerV2)
     worker.draft_model, worker.spec = draft, draft.spec
     worker._state = state
     worker._draft_topk_planes = dfly_draft_topk_planes(draft.spec.target_index_layers)
@@ -4668,9 +4668,9 @@ def _dfly_decode_steps(
         torch.tensor([0, width - 1, 0, 0, 2]), width
     )
     monkeypatch.setattr(DFlashVerifyInput, "prepare_for_verify", prepare_for_verify)
-    monkeypatch.setattr(dfly_worker_v2, "assign_extend_cache_locs_func", cache_locs)
+    monkeypatch.setattr(hy4_dfly_worker_v2, "assign_extend_cache_locs_func", cache_locs)
 
-    worker = object.__new__(DFlyWorkerV2)
+    worker = object.__new__(HY4DFlyWorkerV2)
     BaseSpecWorker.__init__(worker)
     target_worker = TargetWorker()
     worker._target_worker = target_worker
@@ -4854,7 +4854,7 @@ def test_dfly_prefill_publishes_state_before_overlap_filter_and_merge():
         req_to_token=torch.zeros(4, 32, dtype=torch.int32),
         req_generation=torch.zeros(4, dtype=torch.int64),
     )
-    worker = object.__new__(DFlyWorkerV2)
+    worker = object.__new__(HY4DFlyWorkerV2)
     BaseSpecWorker.__init__(worker)
     worker.device = "cpu"
     worker.model_runner = SimpleNamespace(req_to_token_pool=pool)
@@ -4986,7 +4986,7 @@ def test_dfly_overlap_verify_without_cpu_sequence_lengths(has_reserved_lengths):
         lora_manager=None,
         decode_cuda_graph_runner=None,
     )
-    worker = object.__new__(DFlyWorkerV2)
+    worker = object.__new__(HY4DFlyWorkerV2)
     BaseSpecWorker.__init__(worker)
     worker.device, worker.block_size, worker._max_context_len = "cpu", 3, 32
     worker._target_worker = SimpleNamespace(model_runner=runner)
@@ -5155,11 +5155,11 @@ def test_dfly_kv_budget_charges_the_buffers_the_worker_allocates(tmp_path, monke
         charged = configurator._hyv4_dfly_buffer_bytes()
 
     spec = resolve_hyv4_dfly_spec(text)
-    monkeypatch.setattr(dfly_worker_v2, "_attach_topk_capture", lambda **_: None)
+    monkeypatch.setattr(hy4_dfly_worker_v2, "_attach_topk_capture", lambda **_: None)
     pool = SimpleNamespace(
         req_to_token=torch.zeros(max_running_requests + 1, 4, dtype=torch.int32)
     )
-    worker = object.__new__(DFlyWorkerV2)
+    worker = object.__new__(HY4DFlyWorkerV2)
     worker._draft_worker = SimpleNamespace(alloc_memory_pool=lambda **_: None)
     worker._target_model = SimpleNamespace(config=text)
     worker.spec, worker.block_size = spec, spec.query_width
@@ -5236,7 +5236,7 @@ def test_dfly_target_prefill_runs_the_sparse_mla_path(single_rank, monkeypatch):
         _install_capture_hooks=lambda: None,
         model_runner=SimpleNamespace(attn_backend=backend),
     )
-    DFlyWorkerV2.init_attention_backends(worker)
+    HY4DFlyWorkerV2.init_attention_backends(worker)
     DeepseekSparseAttnBackend.set_dsa_prefill_impl(backend, batch)
     assert not backend.use_mha
     assert backend.dsa_prefill_impl == "flashmla_sparse"
@@ -5405,7 +5405,7 @@ def test_dfly_server_args_resolve_the_bundled_draft(tmp_path):
     assert resolution_result(overridden, "speculative_num_draft_tokens") == 4
     algo = SpeculativeAlgorithm.from_string("dfly")
     assert algo.is_dfly() and not algo.is_dflash_family()
-    assert algo.create_worker(server_args) is DFlyWorkerV2
+    assert algo.create_worker(server_args) is HY4DFlyWorkerV2
     decode_graphed = CudaGraphConfig(
         decode=PhaseConfig(backend=Backend.FULL),
         prefill=PhaseConfig(backend=Backend.DISABLED),
@@ -5463,7 +5463,7 @@ def test_dfly_on_a_flash_target_resolves_the_flash_hook_worker_and_request_contr
     handle_speculative_decoding(flash_args)
     assert resolution_result(flash_args, "speculative_num_draft_tokens") == 5
     algo = SpeculativeAlgorithm.from_string("dfly")
-    assert algo.create_worker(flash_args) is DFlyFlashWorkerV2
+    assert algo.create_worker(flash_args) is DFlyWorkerV2
     assert resolution_result(flash_args, "disable_overlap_schedule") is False
 
     vl_args = _dfly_server_args(_dfly_model_path(tmp_path))
@@ -5928,7 +5928,9 @@ def interpreted_dfly(monkeypatch):
     ):
         kernel = getattr(module, name)
         monkeypatch.setattr(module, name, InterpretedFunction(kernel.fn))
-    monkeypatch.setattr(dfly_worker_v2, "can_fuse_dfly_inputs", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        hy4_dfly_worker_v2, "can_fuse_dfly_inputs", lambda *a, **kw: True
+    )
 
 
 @pytest.mark.parametrize(
@@ -6062,7 +6064,7 @@ def test_dfly_fused_plan_preserves_id_spaces_and_fixed_buffers(
         execution._fuse_inputs = False
         expected = execution.plan(**batch)
         # The eager oracle also writes the shared sparse buffer.
-        expected = dfly_worker_v2.VLDFlyDraftInputs(
+        expected = hy4_dfly_worker_v2.VLDFlyDraftInputs(
             block=expected.block,
             target_hidden=expected.target_hidden,
             topk_indices=tuple(t.clone() for t in expected.topk_indices),
@@ -6091,9 +6093,13 @@ def test_dfly_fused_plan_preserves_verify_candidates(
     restoration and target KV bytes through the complete CPU decode harness."""
     target, draft = _dfly_parity_models()
     common = dict(target=target, draft=draft, physical=physical)
-    monkeypatch.setattr(dfly_worker_v2, "can_fuse_dfly_inputs", lambda *a, **kw: False)
+    monkeypatch.setattr(
+        hy4_dfly_worker_v2, "can_fuse_dfly_inputs", lambda *a, **kw: False
+    )
     eager = _dfly_decode_steps(monkeypatch, **common, draft_in_target=False)
-    monkeypatch.setattr(dfly_worker_v2, "can_fuse_dfly_inputs", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        hy4_dfly_worker_v2, "can_fuse_dfly_inputs", lambda *a, **kw: True
+    )
     fused = _dfly_decode_steps(monkeypatch, **common, draft_in_target=True)
     _assert_same_steps(eager, fused)
 

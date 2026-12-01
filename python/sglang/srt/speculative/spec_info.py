@@ -37,9 +37,9 @@ class SpeculativeAlgorithm(Enum):
     """
 
     DFLASH = auto()
-    DFLY = auto()
     UNO = auto()
     DSPARK = auto()
+    DFLY = auto()
     EAGLE = auto()
     EAGLE3 = auto()
     FROZEN_KV_MTP = auto()
@@ -118,9 +118,6 @@ class SpeculativeAlgorithm(Enum):
     def is_dflash(self) -> bool:
         return self == SpeculativeAlgorithm.DFLASH
 
-    def is_dfly(self) -> bool:
-        return self == SpeculativeAlgorithm.DFLY
-
     def is_uno(self) -> bool:
         return self == SpeculativeAlgorithm.UNO
 
@@ -129,6 +126,9 @@ class SpeculativeAlgorithm(Enum):
 
     def is_dflash_family(self) -> bool:
         return self.is_dflash() or self.is_dspark()
+
+    def is_dfly(self) -> bool:
+        return self == SpeculativeAlgorithm.DFLY
 
     def uses_block_verify(self) -> bool:
         return self.is_dflash_family() or self.is_dfly()
@@ -348,14 +348,12 @@ class SpeculativeAlgorithm(Enum):
             if dfly_targets_hy4_flash(
                 model_config_of(server_args).hf_config.architectures
             ):
-                from sglang.srt.speculative.dfly_flash_worker_v2 import (
-                    DFlyFlashWorkerV2,
-                )
+                from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
 
-                return DFlyFlashWorkerV2
-            from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
+                return DFlyWorkerV2
+            from sglang.srt.speculative.hy4_dfly_worker_v2 import HY4DFlyWorkerV2
 
-            return DFlyWorkerV2
+            return HY4DFlyWorkerV2
 
         if self.is_uno():
             from sglang.srt.speculative.uno_worker_v2 import UnoWorkerV2
