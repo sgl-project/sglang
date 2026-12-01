@@ -117,6 +117,7 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_model,
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
     mamba_cache_chunk_size,
@@ -4074,6 +4075,15 @@ def calculate_mla_kv_cache_dim(
         ) or uses_raw_fp8_dsa_kv_layout(get_exec().kernel.dsa_decode_backend)
 
     if uses_raw_fp8_kv_layout:
+        return kv_cache_dim
+
+    if (
+        current_platform.is_sail()
+        and get_platform().device_sm == 89
+        and get_exec().kernel.dsa_prefill_backend
+        == get_exec().kernel.dsa_decode_backend
+        == "flashmla_sparse_q8"
+    ):
         return kv_cache_dim
 
     # On HIP, TileLang and AITER DSA kernels consume the raw MLA KV layout:

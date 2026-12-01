@@ -8,6 +8,11 @@ Exported symbols
 get_mla_metadata
 flash_mla_with_kvcache
 flash_mla_sparse_fwd
+flash_mla_sparse_quantized_fwd
+flash_mla_sparse_quantized_decode_fwd
+validate_sail_flashmla_sparse_q8
+forward_sail_flashmla_sparse_q8_prefill
+forward_sail_flashmla_sparse_q8_decode
 """
 
 from __future__ import annotations
@@ -312,3 +317,191 @@ def flash_mla_mega_decode(
         rms_norm_eps=rms_norm_eps,
         **_SAIL_MEGA_FIXED_PARAMS,
     )
+
+
+def flash_mla_sparse_quantized_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    d_v: int = 512,
+    attn_sink: Optional[torch.Tensor] = None,
+    topk_length: Optional[torch.Tensor] = None,
+    *,
+    compute_aux: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Native PPU quantized sparse attention (E4M3 Q/KV/P, base-2 LSE)."""
+    if _import_error is not None:
+        raise _IMPORT_ERROR from _import_error
+    return _flashmla.flash_mla_sparse_quantized_fwd(
+        q,
+        kv,
+        indices,
+        sm_scale,
+        quantization=_flashmla.QuantizedAttentionConfig(q_scale=1.0, kv_scale=1.0),
+        d_v=d_v,
+        attn_sink=attn_sink,
+        topk_length=topk_length,
+        out=None,
+        compute_aux=compute_aux,
+    )
+
+
+def flash_mla_sparse_quantized_decode_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    d_v: int = 512,
+    attn_sink: Optional[torch.Tensor] = None,
+    topk_length: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Native PPU split-KV quantized sparse decode (width <= 2048, base-2 LSE)."""
+    if _import_error is not None:
+        raise _IMPORT_ERROR from _import_error
+    return _flashmla.flash_mla_sparse_quantized_decode_fwd(
+        q,
+        kv,
+        indices,
+        sm_scale,
+        quantization=_flashmla.QuantizedAttentionConfig(q_scale=1.0, kv_scale=1.0),
+        d_v=d_v,
+        attn_sink=attn_sink,
+        topk_length=topk_length,
+        out=None,
+    )
+
+
+def validate_sail_flashmla_sparse_q8(
+    *,
+    prefill_impl: str,
+    decode_impl: str,
+    kv_cache_dtype: torch.dtype,
+    kv_cache_store_fp8: bool,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    device_capability: tuple[int, int],
+    dsa_index_topk: int = 2048,
+    dsa_index_kpool: int = 1,
+    replicated_dcp: bool = False,
+    hisparse_enabled: bool = False,
+    mixed_chunk_enabled: bool = False,
+) -> None:
+    """Validate SAIL PPU SM89 flashmla_sparse_q8 prefill and decode configs."""
+    if device_capability != (8, 9):
+        raise ValueError(
+            f"PPU flashmla_sparse_q8 requires SM89, got {device_capability}."
+        )
+    if kv_lora_rank != 512 or qk_rope_head_dim not in (0, 64):
+        raise ValueError(
+            "PPU flashmla_sparse_q8 requires kv_lora_rank=512 and "
+            f"qk_rope_head_dim in (0, 64); got ({kv_lora_rank}, {qk_rope_head_dim})."
+        )
+    if replicated_dcp:
+        raise ValueError(
+            "PPU flashmla_sparse_q8 does not support replicated-index DCP."
+        )
+    if hisparse_enabled:
+        raise ValueError("PPU flashmla_sparse_q8 does not support HiSparse.")
+    if dsa_index_topk <= 0 or dsa_index_topk % 64 != 0:
+        raise ValueError(
+            "PPU flashmla_sparse_q8 requires dsa_index_topk to be a positive "
+            f"multiple of 64; got {dsa_index_topk}."
+        )
+    if _import_error is not None:
+        raise _IMPORT_ERROR from _import_error
+    required = ["flash_mla_sparse_quantized_fwd", "QuantizedAttentionConfig"]
+    if decode_impl == "flashmla_sparse_q8":
+        required.append("flash_mla_sparse_quantized_decode_fwd")
+    missing = [n for n in required if not callable(getattr(_flashmla, n, None))]
+    if missing:
+        raise RuntimeError(
+            f"PPU flashmla_sparse_q8 requires flash_mla exports: {', '.join(missing)}."
+        )
+
+    if prefill_impl == "flashmla_sparse_q8":
+        if kv_cache_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+            raise ValueError(
+                "PPU --dsa-prefill-backend flashmla_sparse_q8 requires bfloat16 or "
+                f"fp8_e4m3 KV cache; got {kv_cache_dtype}."
+            )
+        if mixed_chunk_enabled:
+            raise ValueError(
+                "PPU --dsa-prefill-backend flashmla_sparse_q8 does not support "
+                "--enable-mixed-chunk."
+            )
+
+    if decode_impl == "flashmla_sparse_q8":
+        if kv_cache_dtype != torch.float8_e4m3fn or kv_cache_store_fp8:
+            raise ValueError(
+                "PPU --dsa-decode-backend flashmla_sparse_q8 requires a raw fp8_e4m3 "
+                f"KV cache; got dtype={kv_cache_dtype}, packed={kv_cache_store_fp8}."
+            )
+        if dsa_index_kpool > 1 or dsa_index_topk > 2048:
+            raise ValueError(
+                "PPU --dsa-decode-backend flashmla_sparse_q8 requires "
+                f"dsa_index_kpool=1 and dsa_index_topk<=2048; got kpool={dsa_index_kpool}, "
+                f"topk={dsa_index_topk}."
+            )
+
+
+def forward_sail_flashmla_sparse_q8_prefill(
+    q_all: torch.Tensor,
+    kv_cache: torch.Tensor,
+    page_table_1: torch.Tensor,
+    *,
+    kv_dim: int,
+    sm_scale: float,
+    v_head_dim: int,
+    topk_length: Optional[torch.Tensor] = None,
+    attn_sink: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Run native PPU SM89 quantized sparse prefill over BF16 or raw FP8 KV."""
+    o, _, _ = flash_mla_sparse_quantized_fwd(
+        q=q_all.to(torch.float8_e4m3fn).contiguous(),
+        kv=kv_cache.view(-1, 1, kv_dim).contiguous(),
+        indices=page_table_1.contiguous().unsqueeze(1),
+        sm_scale=sm_scale,
+        d_v=v_head_dim,
+        attn_sink=attn_sink,
+        topk_length=topk_length,
+        compute_aux=False,
+    )
+    return o
+
+
+def forward_sail_flashmla_sparse_q8_decode(
+    q_all: torch.Tensor,
+    kv_cache: torch.Tensor,
+    page_table_1: torch.Tensor,
+    *,
+    kv_dim: int,
+    sm_scale: float,
+    v_head_dim: int,
+    topk_length: Optional[torch.Tensor] = None,
+    q_graph_buf: Optional[torch.Tensor] = None,
+    dcp_partial: bool = False,
+    attn_sink: Optional[torch.Tensor] = None,
+):
+    """Run native PPU SM89 split-KV quantized sparse decode/verify over raw FP8 KV."""
+    rows = q_all.shape[0]
+    if (
+        q_graph_buf is not None
+        and rows <= q_graph_buf.shape[0]
+        and q_all.shape[1:] == q_graph_buf.shape[1:]
+    ):
+        q_fp8 = q_graph_buf[:rows]
+        q_fp8.copy_(q_all)
+    else:
+        q_fp8 = q_all.to(torch.float8_e4m3fn).contiguous()
+
+    o, lse = flash_mla_sparse_quantized_decode_fwd(
+        q=q_fp8,
+        kv=kv_cache.view(-1, 1, kv_dim),
+        indices=page_table_1.contiguous().unsqueeze(1),
+        sm_scale=sm_scale,
+        d_v=v_head_dim,
+        attn_sink=attn_sink,
+        topk_length=topk_length,
+    )
+    return (o, lse) if dcp_partial else o

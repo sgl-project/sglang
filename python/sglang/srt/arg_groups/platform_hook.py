@@ -391,6 +391,13 @@ def _sail_flashmla_fp8_kv_cache_fallback(view: Any) -> dict:
         "fp8_e5m2",
     ):
         return {}
+    if (
+        get_platform().device_sm == 89
+        and view.kv_cache_dtype == "fp8_e4m3"
+        and attention_backends_of(view) == ("dsa", "dsa")
+        and view.dsa_prefill_backend == view.dsa_decode_backend == "flashmla_sparse_q8"
+    ):
+        return {}
 
     prefill_backend, decode_backend = attention_backends_of(view)
     incompatible = []
