@@ -143,6 +143,7 @@ from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
@@ -242,6 +243,7 @@ from sglang.srt.managers.prefill_delayer import (
     PrefillDelayerSinglePassExecutor,
     RecentPrefillBatchSizeTracker,
 )
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     MultimodalInputs,
@@ -249,7 +251,6 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.managers.schedule_batch import (
     NextBatchPlan,
-    Req,
     ScheduleBatch,
     retract_all,
     schedule_batch_field_names,
@@ -405,7 +406,6 @@ from sglang.srt.rust_server.server import (
     drain_notify_name,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.sampling_pipeline import VerifyRoute
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -1025,6 +1025,9 @@ class Scheduler(
             )
             if think_end_ids:
                 self.model_config.think_end_ids = think_end_ids
+                self.model_config.think_end_lookahead_id = (
+                    reasoning_parser.detector.get_think_end_lookahead_id(self.tokenizer)
+                )
                 self.model_config.self_opened_think_start_ids = (
                     reasoning_parser.detector.get_self_opened_think_start_token_ids(
                         self.tokenizer
@@ -1032,9 +1035,10 @@ class Scheduler(
                 )
             else:
                 logger.warning(
-                    "Reasoning parser think_end_token %r could not be encoded; "
-                    "grammar-gated reasoning is disabled.",
+                    "Reasoning parser think_end_token %r (tool_start_token %r) has "
+                    "no usable token ids; grammar-gated reasoning is disabled.",
                     reasoning_parser.detector.think_end_token,
+                    reasoning_parser.detector.tool_start_token,
                 )
 
             selectable_tokens = getattr(
@@ -2366,7 +2370,10 @@ class Scheduler(
                 return True
 
         # The next batch's grammar bitmask needs this result's FSM advance.
-        return last_batch.grammar_needs_sync()
+        return (
+            last_batch.grammar_needs_sync()
+            or last_batch.custom_logit_processor_needs_sync()
+        )
 
     def _advance_pending_grammar(self):
         """Grammar barrier (spec-v2 overlap): advance the FSM over any not-yet
@@ -3634,12 +3641,13 @@ class Scheduler(
             )
             return
 
-        if self.spec_algorithm.is_dflash_family():
+        if self.spec_algorithm.uses_block_verify():
             error_msg = validate_dflash_request(
                 req,
                 self.enable_overlap,
                 bound_runtime=isinstance(self.draft_worker, BaseSpecWorker)
                 and self.draft_worker.has_bound_runtime,
+                supports_grammar=not self.spec_algorithm.is_dfly(),
             )
             if error_msg is not None:
                 req.set_finish_with_abort(error_msg)
@@ -5514,6 +5522,22 @@ class Scheduler(
         self._on_step_forward_recorded(forward_done)
         return forward_done
 
+    def _set_sampling_step_state(self, batch: ScheduleBatch) -> None:
+        if batch.forward_mode.is_decode():
+            if batch.decode_rows is None or not batch.decode_rows.matches(batch):
+                batch.decode_rows = DecodeRows.build(batch, self.sampling_params_pool)
+            rows = batch.decode_rows.sampling_rows.for_another_launch()
+        else:
+            # A beam tail's member rows follow the requests' rows; they take no params.
+            num_reqs = len(batch.reqs)
+            rows = self.sampling_params_pool.gather(
+                batch.req_pool_indices[:num_reqs],
+                batch.req_pool_indices_cpu[:num_reqs],
+            )
+        batch.sampling_info.set_step_state(
+            batch.reqs, rows, num_prefill_rows=batch.num_prefill_rows()
+        )
+
     @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
     def run_batch(
         self,
@@ -5546,15 +5570,7 @@ class Scheduler(
 
         # Run forward
         if self.is_generation:
-            # A beam tail's member rows follow the requests' rows; they take no params.
-            num_reqs = len(batch.reqs)
-            batch.sampling_info.set_rows(
-                self.sampling_params_pool.gather(
-                    batch.req_pool_indices[:num_reqs],
-                    batch.req_pool_indices_cpu[:num_reqs],
-                )
-            )
-            batch.sampling_info.set_step_state(batch.reqs)
+            self._set_sampling_step_state(batch)
             if self.enable_overlap:
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).
@@ -5679,15 +5695,6 @@ class Scheduler(
                             eagle_prepare_for_verify,
                         )
 
-                        # PP speculative decoding refuses the watermark, so
-                        # only the route is needed, not a bound verify step.
-                        sampling_info = batch.sampling_info
-                        verify_route = VerifyRoute.derive(
-                            sampling_info,
-                            has_grammar=batch.has_grammar,
-                            has_watermark=sampling_info is not None
-                            and sampling_info.watermark is not None,
-                        )
                         # Isolation is load-bearing: eagle_prepare_for_verify
                         # mutates SB fields (forward_mode -> TARGET_VERIFY,
                         # input_ids, out_cache_loc); without the restore the
@@ -5700,7 +5707,6 @@ class Scheduler(
                                     self.req_to_token_pool,
                                     batch,
                                     self.tp_worker,
-                                    route=verify_route,
                                 )
                             )
                             batch_result = self.tp_worker.forward_batch_generation(

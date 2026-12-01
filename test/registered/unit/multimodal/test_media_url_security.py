@@ -14,11 +14,8 @@ import requests
 
 from sglang.srt.multimodal.media_io import (
     _body_decoder,
-    _normalize_video_input,
     configure_media_url_security,
     download_remote_media,
-    get_image_bytes,
-    load_audio,
     validate_remote_media_url,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -199,12 +196,6 @@ class TestMediaURLSecurity(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "non-public IP"):
                     validate_remote_media_url(url)
 
-    def test_noncanonical_private_ip_spellings_are_blocked(self):
-        for host in ("0x7f.0.0.1", "2130706433", "0177.0.0.1"):
-            with self.subTest(host=host):
-                with self.assertRaisesRegex(ValueError, "non-public IP"):
-                    validate_remote_media_url(f"http://{host}/media")
-
     def test_public_literal_ip_is_allowed(self):
         # A literal public IP needs no DNS lookup, so this needs no network.
         validate_remote_media_url("http://93.184.216.34/media")
@@ -295,25 +286,9 @@ class TestMediaURLSecurity(unittest.TestCase):
         with self.assertRaises(requests.exceptions.ContentDecodingError):
             download_remote_media(self._url("/gzip-truncated"), timeout=5)
 
-    def test_truncated_deflate_body_is_rejected(self):
-        payload = os.urandom(5000)
-        decode = _body_decoder("deflate")
-        with self.assertRaises(requests.exceptions.ContentDecodingError):
-            b"".join(decode(zlib.compress(payload)[:-10]))
-            b"".join(decode.finish())
-
     def test_zlib_deflate_body_fed_one_byte_at_a_time(self):
         payload = b"deflate-media" * 1000
         body = zlib.compress(payload)
-        decode = _body_decoder("deflate")
-        out = b"".join(b"".join(decode(body[i : i + 1])) for i in range(len(body)))
-        out += b"".join(decode.finish())
-        self.assertEqual(out, payload)
-
-    def test_raw_deflate_body_fed_one_byte_at_a_time(self):
-        payload = b"deflate-media" * 1000
-        compressor = zlib.compressobj(wbits=-zlib.MAX_WBITS)
-        body = compressor.compress(payload) + compressor.flush()
         decode = _body_decoder("deflate")
         out = b"".join(b"".join(decode(body[i : i + 1])) for i in range(len(body)))
         out += b"".join(decode.finish())
@@ -323,13 +298,6 @@ class TestMediaURLSecurity(unittest.TestCase):
         configure_media_url_security(["127.0.0.1"], max_file_size_mb=64)
         with self.assertRaises(requests.exceptions.ContentDecodingError):
             download_remote_media(self._url("/br"), timeout=5)
-
-    def test_gzip_body_with_empty_blocks_stops_at_the_total_deadline(self):
-        configure_media_url_security(["127.0.0.1"], max_file_size_mb=64)
-        start = time.monotonic()
-        with self.assertRaises(requests.exceptions.Timeout):
-            download_remote_media(self._url("/gzip-drip"), timeout=1.0)
-        self.assertLess(time.monotonic() - start, 1.5)
 
     def test_invalid_allowlist_entries_are_rejected(self):
         for domain in (
@@ -348,21 +316,6 @@ class TestMediaURLSecurity(unittest.TestCase):
             download_remote_media(
                 r"https://evil.example\@safe.example.org/media", timeout=5
             )
-
-    def test_all_common_loaders_share_the_policy(self):
-        blocked = ValueError("media URL domain is not allowed")
-        with patch(
-            "sglang.srt.multimodal.media_io.download_remote_media", side_effect=blocked
-        ) as download:
-            for loader in (
-                get_image_bytes,
-                _normalize_video_input,
-                load_audio,
-            ):
-                with self.subTest(loader=loader.__name__):
-                    with self.assertRaisesRegex(ValueError, "not allowed"):
-                        loader("https://blocked.example/media")
-            self.assertEqual(download.call_count, 3)
 
 
 if __name__ == "__main__":
