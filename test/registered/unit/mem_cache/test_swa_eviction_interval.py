@@ -7,7 +7,8 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import MoeA2ABackend
-from sglang.srt.managers.schedule_batch import ReqKvInfo, ScheduleBatch
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.forward_mode import ForwardMode
