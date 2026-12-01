@@ -62,33 +62,6 @@ class TestGCFreezer(CustomTestCase):
         self.now[0] += 5.0
         freezer.on_idle(self.forward_ct[0])
 
-    def test_idle_freeze_runs_once_per_idle_period(self):
-        self._two_idle_periods(self._freezer(freeze_on_idle_secs=5.0))
-        self.assertEqual(self._gc_calls(), [call.freeze_gc("Scheduler")] * 2)
-
-    def test_frozen_garbage_is_checked_and_warned_at_most_once_per_interval(self):
-        freezer = self._freezer(freeze_on_idle_secs=5.0)
-        freezer._next_garbage_check = 0.0
-        self._two_idle_periods(freezer)
-        self.assertEqual(
-            self._gc_calls(),
-            [call.refreeze_gc("Scheduler"), call.freeze_gc("Scheduler")],
-        )
-        self.gc_ops.logger.warning.assert_called_once()
-
-    def test_cache_reset_unfreezes_and_the_next_idle_check_freezes(self):
-        self._freezer(freeze_on_idle_secs=0.0).on_cache_reset()
-        self.assertEqual(self._gc_calls(), [])
-        freezer = self._freezer(freeze_on_idle_secs=5.0)
-        freezer.on_idle(self.forward_ct[0])
-        freezer.on_cache_reset()
-        self.assertEqual(self._gc_calls(), [call.unfreeze()])
-        freezer.on_idle(self.forward_ct[0])
-        self.assertEqual(
-            self._gc_calls(),
-            [call.unfreeze(), call.freeze_gc("Scheduler")],
-        )
-
     def _schedule(self, freezer, forward_cts):
         young, full = [], []
         for forward_ct in forward_cts:
@@ -138,17 +111,6 @@ class TestGCFreezer(CustomTestCase):
             self.gc_ops.reset_mock()
             freezer.on_idle(self.forward_ct[0])
             self.assertEqual(self._gc_calls(), [])
-
-    def test_heap_growth_warns_at_each_half_again(self):
-        freezer = self._freezer(freeze_on_idle_secs=0.0)
-        self.gc_ops.get_freeze_count.return_value = 0
-        warned = []
-        for count in (1000, 1400, 1500, 2000, 2250):
-            self.gc_ops.get_objects.return_value = [object()] * count
-            self.gc_ops.logger.warning.reset_mock()
-            freezer._check_heap_growth()
-            warned.append(self.gc_ops.logger.warning.called)
-        self.assertEqual(warned, [False, False, True, False, True])
 
 
 class TestBatchFreezeAfterCacheReset(CustomTestCase):

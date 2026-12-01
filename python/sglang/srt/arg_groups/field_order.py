@@ -599,6 +599,8 @@ POSITIONAL_FIELD_ORDER = (
     "allow_private_media_hosts",
     "_moe_runner_backend_explicitly_set",
     "_speculative_moe_runner_backend_explicitly_set",
+    "speculative_dfly_block_size",
+    "disable_mamba_decode_tracking",
     "gc_freeze_after_batches",
     "gc_freeze_every_batches",
 )
