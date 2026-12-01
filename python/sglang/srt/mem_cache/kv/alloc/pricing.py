@@ -80,24 +80,6 @@ class ChainSnapshot(msgspec.Struct, frozen=True, gc=False):
     def band(self, name: str) -> BandSnapshot:
         return self.bands[self.positions[name]]
 
-    def high_frontier_below(self, name: str) -> int:
-        """High byte frontier of the nearest opaque band below; 0 if none."""
-        bands = self.bands
-        for i in range(self.positions[name] - 1, -1, -1):
-            band = bands[i]
-            if not band.transparent:
-                return band.high_byte
-        return 0
-
-    def low_frontier_above(self, name: str) -> int:
-        """Low byte frontier of the nearest opaque band above; the top if none."""
-        bands = self.bands
-        for i in range(self.positions[name] + 1, len(bands)):
-            band = bands[i]
-            if not band.transparent:
-                return band.low_byte
-        return self.total_bytes
-
 
 def snapshot_band(band: Band) -> BandSnapshot:
     floats = band.grow_direction == "float"
