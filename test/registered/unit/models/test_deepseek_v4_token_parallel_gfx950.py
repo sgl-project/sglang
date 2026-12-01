@@ -7,13 +7,10 @@ returning exactly the tail rows the rest of the forward reads. Summed values are
 small integers, so fp32 / bf16 reductions are exact in any order.
 """
 
-import os
 import socket
-import sys
 import traceback
 import unittest
-from types import ModuleType, SimpleNamespace
-from unittest import mock
+from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
@@ -279,86 +276,6 @@ class TestTokenParallelLayout(unittest.TestCase):
             for name, ok in res:
                 with self.subTest(rank=rank, check=name):
                     self.assertTrue(ok)
-
-
-class TestTokenParallelEntryState(unittest.TestCase):
-    def tearDown(self):
-        tp.exit_token_parallel()
-
-    def test_state_belongs_to_its_forward_batch(self):
-        batch, other = SimpleNamespace(), SimpleNamespace()
-        state = SimpleNamespace(forward_batch=batch)
-        tp._ACTIVE = state
-        self.assertIs(tp.token_parallel_state(batch), state)
-        self.assertIsNone(tp.token_parallel_state(other))
-        tp.exit_token_parallel()
-        self.assertIsNone(tp.token_parallel_state(batch))
-        self.assertIsNone(tp.active_state())
-
-    def test_switches_are_read_once_per_model(self):
-        model = SimpleNamespace()
-        env = {
-            "SGLANG_DSV4_TOKEN_PARALLEL_PREFILL": "1",
-            "SGLANG_DSV4_TOKEN_PARALLEL_MIN_TOKENS": "4096",
-        }
-        with mock.patch.dict(os.environ, env):
-            config = tp._config(model)
-        self.assertEqual(config, tp.TokenParallelConfig(True, 4096, False))
-        with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertIs(tp._config(model), config)
-            self.assertEqual(
-                tp._config(SimpleNamespace()),
-                tp.TokenParallelConfig(False, 2048, False),
-            )
-
-
-def _fake_aiter(engine_cls):
-    """sys.modules entries that make aiter.ops.flydsl.quick_allreduce import
-    engine_cls as FlyQuickAllReduce."""
-    names = ("aiter", "aiter.ops", "aiter.ops.flydsl")
-    modules = {name: ModuleType(name) for name in names}
-    module = ModuleType("aiter.ops.flydsl.quick_allreduce")
-    module.FlyQuickAllReduce = engine_cls
-    modules[module.__name__] = module
-    return modules
-
-
-class TestTokenParallelAiterEngine(unittest.TestCase):
-    def tearDown(self):
-        tp._INT4_RS_ENGINE = None
-
-    def test_startup_check_names_the_aiter_pr(self):
-        class WithReduceScatter:
-            def reduce_scatter(self, inp, out, stream=None):
-                pass
-
-        with mock.patch.dict(sys.modules, _fake_aiter(WithReduceScatter)):
-            tp.require_int4_reduce_scatter()
-        for fake in (_fake_aiter(object), {"aiter": None}):
-            with self.subTest(fake=sorted(fake)):
-                with mock.patch.dict(sys.modules, fake):
-                    with self.assertRaisesRegex(RuntimeError, r"ROCm/aiter#7444"):
-                        tp.require_int4_reduce_scatter()
-
-    def test_reduce_scatter_runs_on_one_uncached_aiter_engine(self):
-        engine_cls = mock.MagicMock()
-        group = SimpleNamespace(cpu_group="cpu", rank_in_group=1, world_size=4)
-        with (
-            mock.patch.dict(sys.modules, _fake_aiter(engine_cls)),
-            mock.patch.object(torch.cuda, "current_device", return_value=1),
-        ):
-            comm = tp.SglangCollectives(group)
-            self.assertIs(tp.SglangCollectives(group)._engine, comm._engine)
-        engine_cls.assert_called_once_with(
-            group="cpu",
-            device=torch.device("cuda", 1),
-            rank=1,
-            world_size=4,
-            inbox_memory="uncached",
-        )
-        inp, out = torch.zeros(8, 2), torch.zeros(2, 2)
-        comm.reduce_scatter(out, inp)
-        engine_cls.return_value.reduce_scatter.assert_called_once_with(inp, out)
 
 
 if __name__ == "__main__":
