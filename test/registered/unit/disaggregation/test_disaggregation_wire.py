@@ -3047,24 +3047,33 @@ class TestMetadataGateDroppedAuxRow(CustomTestCase):
 
 
 class TestMoriDroppedAuxRow(CustomTestCase):
-    def test_dropped_row_fails_the_room_with_its_marker_row(self):
-        """A room with a dropped row fails when its marker row arrives, and
-        gets a marker even if that row is the one dropped, so the metadata
-        gate neither waits forever nor frees a slot with a marker in flight."""
+    def test_dropped_row_fails_the_room_and_late_rows_keep_to_owned_slots(self):
+        """A dropped row fails its room and writes its marker at once, so the
+        metadata gate never waits on rows that may not come. A row lands while
+        its room holds the slot, even a failed room's, and never after the room
+        is cleared, as the slot may belong to another request by then."""
         stub = mori_stub()
         if stub is not None:
             stub.start()
             self.addCleanup(stub.stop)
         from sglang.srt.disaggregation.mori.conn import MoriKVManager
 
-        rows, markers = (ctypes.c_uint64 * 2)(), (ctypes.c_uint64 * 2)()
+        config = get_context().override_server_args(
+            disaggregation_enable_kv_checksum=False
+        )
+        config.install()
+        self.addCleanup(config.restore)
+        rows, markers = (ctypes.c_uint64 * 3)(), (ctypes.c_uint64 * 3)()
         manager = MoriKVManager.__new__(MoriKVManager)
         manager.kv_args = SimpleNamespace(
             aux_data_ptrs=[ctypes.addressof(rows), ctypes.addressof(markers)],
             aux_item_lens=[8, 8],
         )
-        manager._aux_marker_index = 1
-        manager.request_status = {7: KVPoll.Success, 9: KVPoll.Success}
+        manager.request_status = {
+            7: KVPoll.Success,
+            11: KVPoll.Success,
+            13: KVPoll.Failed,
+        }
         manager.failure_records = {}
         manager.failure_lock = threading.Lock()
         manager._status_lock = threading.Lock()
@@ -3083,11 +3092,12 @@ class TestMoriDroppedAuxRow(CustomTestCase):
             )
 
         receive(7, 0, 0, b"\x01" * 16)
-        self.assertEqual(manager.request_status[7], KVPoll.Success)
-        receive(7, 1, 0, struct.pack("Q", 7))
-        receive(9, 1, 1, b"\x01" * 16)
-        self.assertEqual(manager.request_status, {7: KVPoll.Failed, 9: KVPoll.Failed})
-        self.assertEqual(list(markers), [7, 9])
+        self.assertEqual(manager.request_status[7], KVPoll.Failed)
+        receive(11, 1, 1, struct.pack("Q", 11))
+        # Room 9 was cleared and slot 1 now belongs to room 11.
+        receive(9, 1, 1, struct.pack("Q", 9))
+        receive(13, 1, 2, struct.pack("Q", 13))
+        self.assertEqual(list(markers), [7, 11, 13])
 
 
 if __name__ == "__main__":

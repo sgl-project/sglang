@@ -392,9 +392,6 @@ class MoriKVManager(CommonKVManager):
         is_mla_backend: Optional[bool] = False,
     ):
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
-        # The room marker is the last non-checksum metadata row; see
-        # MetadataBuffers.get_buf_infos.
-        self._aux_marker_index = len(self._required_aux_item_lens()) - 1
         self.init_engine()
         self._local_keys = BufferKeys.for_buffers(
             self.kv_args.kv_data_ptrs,
@@ -1963,39 +1960,30 @@ class MoriKVManager(CommonKVManager):
             logger.error(f"AUX_DATA length mismatch for bootstrap_room {room}")
             return
 
-        # A room's rows arrive in buffer order, its marker last. If an earlier
-        # row was dropped, fail the room before its marker lands.
-        if buffer_index == self._aux_marker_index and room in self.failure_records:
-            self._fail_room_and_write_marker(room, aux_index)
-            return
         try:
-            AuxDataCodec.deserialize_data_to_buffer(
-                self.kv_args, buffer_index, aux_index, data
-            )
+            with self._status_lock:
+                # clear() removes the room under this lock, before the scheduler
+                # can hand its slot to another request: a late row stops here.
+                if room not in self.request_status:
+                    return
+                AuxDataCodec.deserialize_data_to_buffer(
+                    self.kv_args, buffer_index, aux_index, data
+                )
         except ValueError as exc:
             logger.error(f"Dropped AUX_DATA for bootstrap_room {room}: {exc}")
             # The row stays unwritten: fail the room, or the decode commits it.
-            if room in self.request_status:
-                self.record_failure(room, f"AUX_DATA rejected: {exc}")
-                if buffer_index == self._aux_marker_index:
-                    self._fail_room_and_write_marker(room, aux_index)
-                elif buffer_index > self._aux_marker_index:
-                    self.update_status(room, KVPoll.Failed)
-            return
-
-    def _fail_room_and_write_marker(self, room: int, aux_index: int) -> None:
-        """Fail the room, then write its marker so the metadata gate stops
-        waiting. Failing first keeps the gate from committing the room; the
-        status lock keeps the write off a slot that clear() has released."""
-        self.update_status(room, KVPoll.Failed)
-        with self._status_lock:
-            if room in self.request_status:
-                AuxDataCodec.deserialize_data_to_buffer(
-                    self.kv_args,
-                    self._aux_marker_index,
-                    aux_index,
-                    struct.pack("Q", room),
-                )
+            self.record_failure(room, f"AUX_DATA rejected: {exc}")
+            self.update_status(room, KVPoll.Failed)
+            with self._status_lock:
+                if room in self.request_status:
+                    # The marker row may never come: write it so the metadata
+                    # gate stops waiting and fails the room.
+                    AuxDataCodec.deserialize_data_to_buffer(
+                        self.kv_args,
+                        len(self._required_aux_item_lens()) - 1,
+                        aux_index,
+                        struct.pack("Q", room),
+                    )
 
     def _submit_kv_transfer(
         self,
