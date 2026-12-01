@@ -285,6 +285,77 @@ def admission_worker(rank, path):
         dist.destroy_process_group()
 
 
+class _FakeFoundry:
+    """SAVE records the resolved pool config; LOAD replays it."""
+
+    def __init__(self, replayed=None):
+        self.replayed = replayed
+        self.recorded = None
+
+    def replay_saved_memory_pool_config(self):
+        return self.replayed
+
+    def record_memory_pool_config(self, config):
+        self.recorded = config
+
+
+class TestPersistedUnifiedSizing(CustomTestCase):
+    def _resolve(self, foundry, budget_bytes):
+        from unittest import mock
+
+        from sglang.srt.mem_cache import kv_cache_configurator as module
+        from sglang.srt.runtime_context import get_exec, get_memory, get_schedule
+
+        cfg = _small_configurator(1)
+        cfg.is_draft_worker = False
+        with (
+            get_memory().override(enable_unified_memory=True),
+            get_schedule().override(
+                page_size=4,
+                max_running_requests=8,
+                max_total_tokens=None,
+                mamba_full_memory_ratio=1 / 9,
+                disable_overlap_schedule=True,
+            ),
+            get_exec().mamba.override(enable_mamba_extra_buffer=False),
+            mock.patch.object(module, "get_foundry_adapter", return_value=foundry),
+            mock.patch.object(
+                module.KVCacheConfigurator,
+                "_profile_available_bytes",
+                lambda self, pre_model_load_memory: budget_bytes,
+            ),
+        ):
+            return cfg, cfg._resolve_memory_pool_config(pre_model_load_memory=0)
+
+    def test_load_rebuilds_the_saved_storage_plan(self):
+        """LOAD profiles a different budget than SAVE; the pools must still be
+        built from the plan sized with SAVE's budget."""
+        from sglang.test.unified_allocator_fixtures import setup_allocator_context
+
+        setup_allocator_context()
+        save = _FakeFoundry()
+        save_cfg, saved = self._resolve(save, 1 << 20)
+        self.assertIs(save.recorded, saved)
+        self.assertEqual(saved.unified_budget_bytes, 1 << 20)
+
+        load_cfg, loaded = self._resolve(_FakeFoundry(replayed=saved), 3 << 18)
+        self.assertIs(loaded, saved)
+        self.assertEqual(load_cfg._unified_sized, save_cfg._unified_sized)
+
+    def test_load_refuses_a_config_the_saved_budget_does_not_give(self):
+        import dataclasses
+
+        from sglang.test.unified_allocator_fixtures import setup_allocator_context
+
+        setup_allocator_context()
+        _, saved = self._resolve(_FakeFoundry(), 1 << 20)
+        mismatched = dataclasses.replace(
+            saved, max_total_num_tokens=saved.max_total_num_tokens - 4
+        )
+        with self.assertRaisesRegex(RuntimeError, "differs from the saved config"):
+            self._resolve(_FakeFoundry(replayed=mismatched), 1 << 20)
+
+
 class TestPipelineAdmission(CustomTestCase):
     def test_single_stage_token_limit_sizes_the_arena_after_resize(self):
         """A token limit sizes the shared arena, as it sizes separate pools;
