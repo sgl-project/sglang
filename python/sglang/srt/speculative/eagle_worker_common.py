@@ -17,7 +17,7 @@ from sglang.kernels.ops.speculative.eagle import (
 from sglang.kernels.ops.speculative.spec_tree import TreeMaskMode
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
-    default_speculative_runtime_hooks,
+    STOCK_SPECULATIVE_RUNTIME_HOOKS,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -26,6 +26,10 @@ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMod
 from sglang.srt.runtime_context import mamba_track_grid
 from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
+from sglang.srt.speculative.eagle_post_verify_graphs import (
+    EaglePostVerifyGraphs,
+    PostVerifyGraphAccept,
+)
 from sglang.srt.speculative.eagle_utils import (
     build_tree_kernel_efficient,
     eagle_prepare_for_verify,
@@ -44,9 +48,6 @@ from sglang.srt.utils.device import is_npu
 
 _is_cpu = is_cpu()
 _is_npu = is_npu()
-
-
-STOCK_SPECULATIVE_RUNTIME_HOOKS = default_speculative_runtime_hooks()
 
 
 _SHARDED_VERIFY_TARGET_MODEL_CLASSES = frozenset(
@@ -94,15 +95,6 @@ def bind_eagle_runtime_hooks(
             is not STOCK_SPECULATIVE_RUNTIME_HOOKS.local_keys
         )
     return hooks
-
-
-class PostVerifyGraphAccept(VerifyAccept, frozen=True, kw_only=True):
-    """A tree accept the post-verify graphs made, with the commit outputs they
-    also computed."""
-
-    new_seq_lens: torch.Tensor
-    bonus_tokens: torch.Tensor
-    prepared_draft_extend_inputs: Optional[tuple]
 
 
 def accept_draft_tree(
@@ -167,7 +159,6 @@ if TYPE_CHECKING:
         EAGLEDraftCudaGraphRunner,
     )
     from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
-    from sglang.srt.speculative.eagle_post_verify_graphs import EaglePostVerifyGraphs
 
 
 def check_draft_branch_tail_copy(token_to_kv_pool, topk: int, page_size: int) -> None:
