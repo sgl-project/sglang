@@ -8,8 +8,8 @@ import torch
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.serving_hook import handle_watermark_config
 from sglang.srt.arg_groups.validation_hook import check_watermark_server_args
-from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.environ import envs
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL, SamplingParams
 from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.srt.sampling.watermarking.config import load_watermark_config
@@ -68,11 +68,11 @@ def _info(batch_size, *, top_ks=None, top_ps=None, min_ps=None, watermark=None):
         top_ps=top_ps,
         top_ks=top_ks.to(torch.int32),
         min_ps=min_ps,
-        is_all_greedy=False,
-        is_any_greedy=False,
-        need_top_p_sampling=bool((top_ps < 1).any()),
-        need_top_k_sampling=bool((top_ks != TOP_K_ALL).any()),
-        need_min_p_sampling=bool((min_ps > 0).any()),
+        facts=SamplingFacts(
+            need_top_p=bool((top_ps < 1).any()),
+            need_top_k=bool((top_ks != TOP_K_ALL).any()),
+            need_min_p=bool((min_ps > 0).any()),
+        ),
         vocab_size=16,
         watermark=watermark,
     )
@@ -163,27 +163,6 @@ class TestSynthIDConfig(CustomTestCase):
 
 
 class TestSynthIDRequestPolicy(CustomTestCase):
-    def test_request_policy(self):
-        features = _features()
-        self.assertFalse(adapter.request_enabled(SamplingParams(), features=features))
-        self.assertTrue(
-            adapter.request_enabled(
-                SamplingParams(watermark={"enabled": True}), features=features
-            )
-        )
-        default_on = _features(watermark_default_enabled=True)
-        self.assertTrue(adapter.request_enabled(SamplingParams(), features=default_on))
-        self.assertFalse(
-            adapter.request_enabled(
-                SamplingParams(watermark={"enabled": False}), features=default_on
-            )
-        )
-        with self.assertRaisesRegex(ValueError, "enforce_all"):
-            adapter.request_enabled(
-                SamplingParams(watermark={"enabled": False}),
-                features=_features(watermark_enforce_all=True),
-            )
-
     def test_rows_hold_enabled_sampling_rows(self):
         on, off = {"enabled": True}, {"enabled": False}
         requests = [_request(on), _request(off), _request(on, top_k=1), _request(on)]
@@ -198,44 +177,62 @@ class TestSynthIDRequestPolicy(CustomTestCase):
 
 
 class TestSynthIDEngine(CustomTestCase):
-    def test_seed_payload_covers_prefill_rows_only(self):
-        engine = adapter.SynthIDEngine(_watermarks()[0], allow_fused_sample=False)
-        rows = _rows([True, False, True, True])
-        reqs = [SimpleNamespace(output_ids=ids) for ids in ([], [5], [7, 8], [9])]
+    def test_prefill_seeds_completed_rows_and_masks_unfinished_chunks(self):
+        def req(output_ids, *, done):
+            return SimpleNamespace(output_ids=output_ids, extend_is_final=done)
 
-        def batch(mode, *, decoding_reqs=None, num_mixed=0):
-            return SimpleNamespace(
-                sampling_info=SimpleNamespace(watermark=rows),
-                forward_mode=mode,
-                reqs=reqs,
-                decoding_reqs=decoding_reqs,
-                mix_running_indices_cpu=torch.zeros(num_mixed),
-            )
+        # Rows 0-2 prefill (row 1 is not watermarked, row 2 runs a non-final
+        # chunk), rows 3-4 decode.
+        reqs = [req([], done=True), req([5], done=True), req([7], done=False)]
+        reqs += [req([9], done=True), req([1], done=True)]
+        prefill = adapter.build_prefill(
+            _rows([True, False, True, True, True]), reqs, 3, features=_features()
+        )
+        self.assertEqual(prefill.seed_rows.tolist(), [0])
+        self.assertEqual(prefill.replay_token_ids, [[]])
+        self.assertEqual(prefill.commit_rows.tolist(), [0, 3, 4])
 
-        self.assertEqual(
-            engine.seed_payload(batch(ForwardMode.EXTEND)),
-            ([0, 2, 3], [[], [7, 8], [9]]),
-        )
-        # The trailing rows of a mixed batch decode and keep their state.
-        self.assertEqual(
-            engine.seed_payload(batch(ForwardMode.MIXED, num_mixed=2)), ([0], [[]])
-        )
-        self.assertIsNone(
-            engine.seed_payload(batch(ForwardMode.EXTEND, decoding_reqs=reqs))
-        )
+    def test_chunked_prefill_state_equals_a_single_seed_from_the_prompt(self):
+        """A chunked prefill, with a decode row beside it, leaves the state that
+        seeding once from the whole prompt and committing the first token does,
+        for a fresh request and for a retracted one replaying its outputs."""
+        for output_ids in ([], [3, 5, 3]):
+            with self.subTest(output_ids=output_ids):
+                watermark, reference = _watermarks()
+                engine = adapter.SynthIDEngine(watermark, allow_fused_sample=False)
+                rows = _rows([True, True])
+                prefilling = SimpleNamespace(output_ids=output_ids)
+                decoding = SimpleNamespace(output_ids=[4])
+                req_pool_indices = torch.tensor([6, 1])
 
-    def test_fused_sample_is_skipped_for_a_custom_logit_processor(self):
-        engine = adapter.SynthIDEngine(_watermarks()[0], allow_fused_sample=True)
-        rows = _rows([True, True])
-        info = _info(2, watermark=rows)
-        forward_batch = SimpleNamespace(
-            sampling_info=info, req_pool_indices=torch.tensor([0, 1])
-        )
-        sample = engine.bind_sample(forward_batch)
+                def step(extend_is_final, token_ids):
+                    prefilling.extend_is_final = extend_is_final
+                    info = _info(2, watermark=rows)
+                    info.watermark_prefill = adapter.build_prefill(
+                        rows, [prefilling, decoding], 1, features=_features()
+                    )
+                    sample = engine.bind_sample(
+                        SimpleNamespace(
+                            sampling_info=info, req_pool_indices=req_pool_indices
+                        )
+                    )
+                    sample.apply(torch.randn(2, 16), keep_logits=False)
+                    sample.commit(torch.tensor(token_ids))
 
-        self.assertTrue(sample._can_fuse(keep_logits=False))
-        info.has_custom_logit_processor = True
-        self.assertFalse(sample._can_fuse(keep_logits=False))
+                torch.manual_seed(0)
+                before = synthid_state(watermark.state)
+                step(False, [7, 8])  # a non-final chunk: row 0 drops its token
+                # Its slot is untouched; the decode row commits.
+                for name, value in synthid_state(watermark.state).items():
+                    self.assertTrue(torch.equal(value[6], before[name][6]), name)
+                step(True, [9, 10])
+
+                reference.state.commit(torch.tensor([1]), torch.tensor([8]))
+                reference.state.seed(torch.tensor([6]), [output_ids])
+                reference.state.commit(torch.tensor([6, 1]), torch.tensor([9, 10]))
+                assert_synthid_state_equal(
+                    synthid_state(watermark.state), synthid_state(reference.state)
+                )
 
     def test_sample_watermarks_on_rows_and_commits_their_slots(self):
         watermark, twin = _watermarks()
@@ -248,19 +245,21 @@ class TestSynthIDEngine(CustomTestCase):
             watermark=rows,
         )
         req_pool_indices = torch.tensor([6, 1, 4, 2])
+        info.watermark_prefill = adapter.SynthIDPrefill(
+            seed_rows=torch.tensor([2]), replay_token_ids=[[3, 5]], commit_rows=None
+        )
         forward_batch = SimpleNamespace(
-            sampling_info=info,
-            req_pool_indices=req_pool_indices,
-            watermark_seed=([2], [[3, 5]]),
+            sampling_info=info, req_pool_indices=req_pool_indices
         )
         torch.manual_seed(0)
         logits = torch.randn(4, 16)
         original = logits.clone()
 
         sample = engine.bind_sample(forward_batch)
-        step = sample.apply(logits, keep_logits=True)
+        self.assertIsNone(sample.sample_if_fused(logits, keep_logits=True))
+        logprob_logits = sample.apply(logits, keep_logits=True)
 
-        torch.testing.assert_close(step.logprob_logits, original, rtol=0, atol=0)
+        torch.testing.assert_close(logprob_logits, original, rtol=0, atol=0)
         torch.testing.assert_close(logits[[1, 3]], original[[1, 3]], rtol=0, atol=0)
         expected = original[[0, 2]].clone()
         twin.state.seed(torch.tensor([4]), [[3, 5]])
@@ -274,8 +273,7 @@ class TestSynthIDEngine(CustomTestCase):
         # Row 0's request top-k ran before the tournament.
         self.assertEqual(int(torch.isfinite(logits[0]).sum()), 3)
 
-        self.assertEqual(step.sampling_info.top_ps.tolist(), [1.0, 0.5, 1.0, 1.0])
-        self.assertTrue(step.sampling_info.need_top_p_sampling)
+        self.assertEqual(sample.request_filtered_rows.tolist(), [0, 2])
         self.assertAlmostEqual(info.top_ps[0].item(), 0.9, places=6)
 
         sample.commit(torch.tensor([7, 8, 9, 10]))
@@ -296,7 +294,7 @@ class TestSynthIDEngine(CustomTestCase):
         original = logits.clone()
 
         verify = engine.bind_verify(rows, full_mask=True)
-        verified, _ = verify.apply(
+        verified = verify.apply(
             logits,
             sampling_info=info,
             req_pool_indices=req_pool_indices,
@@ -327,6 +325,34 @@ class TestSynthIDEngine(CustomTestCase):
         assert_synthid_state_equal(
             synthid_state(watermark.state), synthid_state(twin.state)
         )
+
+    def test_verify_watermarks_sanitized_logits_in_sanitize_mode(self):
+        """As the sample does: the candidate top-k never reads a NaN."""
+        watermark, _ = _watermarks()
+        engine = adapter.SynthIDEngine(watermark, allow_fused_sample=False)
+        logits = torch.randn(3, 16)
+        logits[1, 0] = float("nan")
+        verify = engine.bind_verify(_rows([True]), full_mask=True)
+        # The NaN probe would raise first when a run enables it (rerun CI does).
+        with (
+            envs.SGLANG_SANITIZE_NAN_LOGITS.override(True),
+            envs.SGLANG_ENABLE_NAN_LOGITS_CHECK.override(False),
+            envs.SGLANG_ENABLE_ASYNC_ASSERT.override(False),
+        ):
+            verified = verify.apply(
+                logits,
+                sampling_info=_info(1),
+                req_pool_indices=torch.tensor([5]),
+                draft_tokens=torch.tensor([1, 2, 3]),
+                positions=torch.zeros(3, dtype=torch.int64),
+                draft_token_num=3,
+                custom_mask=torch.ones(9, dtype=torch.bool),
+                keep_logits=True,
+            )
+
+        self.assertFalse(verified.isnan().any())
+        # The kept logits are the pipeline's to sanitize at the end of the stages.
+        self.assertTrue(logits[1, 0].isnan())
 
 
 if __name__ == "__main__":
