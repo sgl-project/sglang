@@ -4704,7 +4704,10 @@ class DeepseekV4Model(nn.Module):
                 blocks=blocks,
                 compress_lens=tensors["pp_candidate_compress_lens"],
                 page_table=expand_index_page_table(
-                    core.page_table, pool.page_size, index_page_size
+                    core.page_table,
+                    full_page_size=pool.page_size,
+                    compress_ratio=1,
+                    index_page_size=index_page_size,
                 ),
                 page_size=index_page_size,
                 request_ids=tensors["pp_candidate_request_ids"],
