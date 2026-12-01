@@ -20,8 +20,6 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use sglang_mm::common::fetch::{ByteBudget, MediaPolicy, fetch_with_policy};
-#[cfg(test)]
-use sglang_mm::driver::MAX_REQUEST_BYTES;
 use tokio::sync::Semaphore;
 
 use crate::api_server::core::metrics::observe_fetch_slot_wait;
@@ -257,6 +255,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use sglang_mm::driver::MAX_REQUEST_BYTES;
+
     use super::*;
 
     fn fixture_policy() -> MediaPolicy {
@@ -778,7 +778,6 @@ mod tests {
             // The response never ends. Buffering the entire body before
             // checking the limit would hang until the test's deadline.
             std::future::pending::<()>().await;
-            drop(stream);
         });
         let mut requests = [GenerateRequest {
             mm: Some(Box::new(MmData {

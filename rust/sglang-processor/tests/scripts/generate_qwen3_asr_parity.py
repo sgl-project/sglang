@@ -20,6 +20,9 @@ SAMPLES = 16_001
 FRAMES_IN_FIXTURE = 104
 CHECKPOINT = "Qwen/Qwen3-ASR-0.6B"
 REVISION = "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
+PROCESSOR_CONFIG_SHA256 = (
+    "45e120a4eda2c20c5d7f2ea9354e63536bf35e27aa573fb7cdf78017b378770d"
+)
 
 
 def main() -> None:
@@ -35,6 +38,11 @@ def main() -> None:
         help="Directory containing the pinned processor's preprocessor_config.json",
     )
     args = parser.parse_args()
+    if args.local_processor is not None:
+        config = args.local_processor / "preprocessor_config.json"
+        digest = hashlib.sha256(config.read_bytes()).hexdigest()
+        if digest != PROCESSOR_CONFIG_SHA256:
+            parser.error(f"{config} does not match {CHECKPOINT} at {REVISION}")
     output = args.output_dir
     output.mkdir(parents=True, exist_ok=True)
 
