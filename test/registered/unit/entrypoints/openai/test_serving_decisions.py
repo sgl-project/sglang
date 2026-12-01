@@ -184,6 +184,7 @@ class ScoringManager(TokenizerManagerScoreMixin):
         logits = torch.randn(len(tokenizer), generator=generator, dtype=torch.float64)
         self.logprobs = torch.log_softmax(logits * 4, dim=0)
         self.requests = []
+        self.cached_tokens = None
         self.served_model_name = "served-model"
 
     def config_value(self, name):
@@ -193,9 +194,13 @@ class ScoringManager(TokenizerManagerScoreMixin):
         self.requests.append(request)
         request.normalize_batch_and_arguments()
         results = []
-        for ids, labels in zip(request.input_ids, request.token_ids_logprob):
+        for index, (ids, labels) in enumerate(
+            zip(request.input_ids, request.token_ids_logprob)
+        ):
             logprobs = [(self.logprobs[token].item(), token, None) for token in labels]
             meta = {"prompt_tokens": len(ids), "output_token_ids_logprobs": [logprobs]}
+            if self.cached_tokens is not None:
+                meta["cached_tokens"] = self.cached_tokens[index]
             results.append({"meta_info": meta})
         yield results
 
@@ -223,6 +228,82 @@ PROMPT_FIXTURES = {
         ],
     },
 }
+
+
+class ScoreCachedTokensTest(unittest.TestCase):
+    """ScoreResult carries cached_tokens across multi-item and embedding paths."""
+
+    def test_cached_tokens_propagate_across_score_result_paths(self):
+        from sglang.srt.managers.tokenizer_manager_score_mixin import ScoreResult
+
+        self.assertEqual(ScoreResult([[1.0]], 5, None, [[0.0]]).cached_tokens, 0)
+
+        gen_manager = TokenizerManagerScoreMixin()
+        gen_manager.is_generation = True
+        multi_item = gen_manager._process_multi_item_scoring_results(
+            results={
+                "meta_info": {
+                    "id": "multi-item",
+                    "prompt_tokens": 50,
+                    "cached_tokens": 25,
+                    "input_token_ids_logprobs": [
+                        [(0.0, 1, None), (0.0, 2, None)],
+                        [(0.0, 1, None), (0.0, 2, None)],
+                    ],
+                }
+            },
+            items=["item"],
+            label_token_ids=[[1, 2]],
+            apply_softmax=False,
+        )
+        self.assertEqual(multi_item.cached_tokens, 25)
+
+        ext_gen = gen_manager._process_multi_item_extraction_results(
+            results={
+                "meta_info": {
+                    "id": "ext-gen",
+                    "prompt_tokens": 60,
+                    "cached_tokens": 30,
+                    "input_token_ids_logprobs": [[(0.0, 1, None), (0.0, 2, None)]],
+                }
+            },
+            per_item_anchor_counts=[1],
+            apply_softmax=False,
+            label_token_ids=[[1, 2]],
+        )
+        self.assertEqual(ext_gen.cached_tokens, 30)
+
+        emb_manager = TokenizerManagerScoreMixin()
+        emb_manager.is_generation = False
+        ext_emb = emb_manager._process_multi_item_extraction_results(
+            results={
+                "embedding": [[0.2, 0.8]],
+                "meta_info": {
+                    "id": "ext-emb",
+                    "prompt_tokens": 20,
+                    "cached_tokens": 14,
+                },
+            },
+            per_item_anchor_counts=[1],
+            apply_softmax=False,
+        )
+        self.assertEqual(ext_emb.cached_tokens, 14)
+
+        single_emb = emb_manager._process_single_item_scoring_results(
+            results=[
+                {
+                    "embedding": [0.3, 0.7],
+                    "meta_info": {"prompt_tokens": 20, "cached_tokens": 4},
+                },
+                {
+                    "embedding": [0.6, 0.4],
+                    "meta_info": {"prompt_tokens": 20, "cached_tokens": 6},
+                },
+            ],
+            label_token_ids=None,
+            apply_softmax=False,
+        )
+        self.assertEqual(single_emb.cached_tokens, 10)
 
 
 class TestDecisions(unittest.IsolatedAsyncioTestCase):
@@ -590,6 +671,74 @@ class TestDecisions(unittest.IsolatedAsyncioTestCase):
             [answers[q]["label_token_ids"] for q in ("team", "urgent")],
             scored.token_ids_logprob,
         )
+
+    async def test_cache_salt_is_forwarded_and_unknown_fields_are_refused(self):
+        from pydantic import ValidationError
+
+        questions = {
+            "delivered": _question("yes_no"),
+            "urgent": _question("yes_no"),
+        }
+        salted = _request(
+            "The parcel was left at the front door.",
+            questions,
+            cache_salt="org-1234",
+        )
+        unsalted = _request("The parcel was left at the front door.", questions)
+        self.assertEqual(salted.cache_salt, "org-1234")
+        self.assertIsNone(unsalted.cache_salt)
+        with self.assertRaises(ValidationError):
+            _request("x", {"delivered": _question("yes_no")}, not_a_real_field=1)
+
+        manager = ScoringManager(self.tokenizer)
+        handler = _handler(manager)
+        salted_response = await handler.handle_request(salted, None)
+        unsalted_response = await handler.handle_request(unsalted, None)
+        self.assertEqual(salted_response.status_code, 200)
+        self.assertEqual(unsalted_response.status_code, 200)
+        self.assertEqual(manager.requests[0].cache_salt, ["org-1234", "org-1234"])
+        self.assertIsNone(manager.requests[1].cache_salt)
+
+        non_gen = ScoringManager(self.tokenizer, is_generation=False)
+        with self.assertRaises(ValueError):
+            await non_gen.score_request(
+                query="q",
+                items=["a"],
+                cache_salt="org-1234",
+            )
+
+    async def test_usage_reports_cached_tokens_only_with_cache_report(self):
+        questions = {
+            "delivered": _question("yes_no"),
+            "urgent": _question("yes_no"),
+        }
+        request = _request("The parcel was left at the front door.", questions)
+        cases = (
+            ("report on with hits", True, [0, 32], 32),
+            ("report on without meta key", True, None, 0),
+            ("report off", False, [0, 32], None),
+        )
+        for label, enable_cache_report, cached_tokens, expected_cached in cases:
+            with self.subTest(label):
+                manager = ScoringManager(
+                    self.tokenizer, enable_cache_report=enable_cache_report
+                )
+                manager.cached_tokens = cached_tokens
+                response = await _handler(manager).handle_request(request, None)
+                self.assertEqual(response.status_code, 200)
+                usage = json.loads(response.body)["usage"]
+                self.assertEqual(usage["completion_tokens"], 0)
+                self.assertEqual(usage["total_tokens"], usage["prompt_tokens"])
+                self.assertEqual(
+                    usage["completion_tokens_details"], {"reasoning_tokens": 0}
+                )
+                if expected_cached is None:
+                    self.assertNotIn("prompt_tokens_details", usage)
+                else:
+                    self.assertEqual(
+                        usage["prompt_tokens_details"],
+                        {"cached_tokens": expected_cached},
+                    )
 
     async def test_refusals_name_the_question_and_skip_scoring(self):
         request = _request("s", {"first": _question("choice", {"a": None, "b": None})})
@@ -1412,74 +1561,3 @@ class TestSystemOne(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class CacheSaltAndUsageTest(unittest.TestCase):
-    """cache_salt on the request, and the cached count on the answer."""
-
-    def test_cache_salt_is_accepted(self):
-        # A gateway that isolates tenants sends cache_salt on every route. The
-        # request model forbade it, so those requests were refused with 400
-        # extra_forbidden even when the body was otherwise valid.
-        request = _request(
-            "The parcel was left at the front door.",
-            {"delivered": _question("yes_no")},
-            cache_salt="org-1234",
-        )
-
-        self.assertEqual(request.cache_salt, "org-1234")
-
-    def test_cache_salt_defaults_to_none(self):
-        request = _request("x", {"delivered": _question("yes_no")})
-
-        self.assertIsNone(request.cache_salt)
-
-    def test_an_unknown_field_is_still_refused(self):
-        # The route still forbids extras: only cache_salt was added.
-        with self.assertRaises(ValidationError):
-            _request(
-                "x",
-                {"delivered": _question("yes_no")},
-                not_a_real_field=1,
-            )
-
-
-class ScoreCachedTokensTest(unittest.TestCase):
-    """The scorer carries the prefix-cache hits out with the token count."""
-
-    @staticmethod
-    def _result(prompt_tokens, cached_tokens=None):
-        meta = {"id": "r", "prompt_tokens": prompt_tokens}
-        if cached_tokens is not None:
-            meta["cached_tokens"] = cached_tokens
-        return {
-            "meta_info": {
-                **meta,
-                "output_token_ids_logprobs": [[(0.0, 1, None), (0.0, 2, None)]],
-            }
-        }
-
-    def _score(self, results):
-        manager = TokenizerManagerScoreMixin()
-        manager.is_generation = True
-        return manager._process_single_item_scoring_results(
-            results=results,
-            label_token_ids=[[1, 2] for _ in results],
-            apply_softmax=False,
-        )
-
-    def test_cached_tokens_are_summed_over_the_questions(self):
-        # Every question is its own sequence over the same input, so the second
-        # and later ones hit the prefix cache. Reporting only prompt_tokens
-        # bills a cached token at the full rate.
-        result = self._score([self._result(40, 0), self._result(40, 32)])
-
-        self.assertEqual(result.prompt_tokens, 80)
-        self.assertEqual(result.cached_tokens, 32)
-
-    def test_a_scheduler_that_reports_no_cache_reads_zero(self):
-        # Without --enable-cache-report the field is absent, not zero-valued.
-        result = self._score([self._result(40), self._result(40)])
-
-        self.assertEqual(result.prompt_tokens, 80)
-        self.assertEqual(result.cached_tokens, 0)

@@ -35,15 +35,13 @@ PooledHiddenStateOutput: TypeAlias = Union[
 class ScoreResult:
     scores: ScoreOutput
     prompt_tokens: int = 0
-    # Prefix-cache hits over the same prompts, summed like prompt_tokens. The
-    # scheduler only reports it with --enable-cache-report, so 0 means either
-    # no hit or no reporting; the caller decides whether to surface it.
-    cached_tokens: int = 0
     # Pre-head CPU tensors parallel to scores; kept as tensors so in-process
     # consumers avoid a .tolist() round-trip (the HTTP path converts before JSON).
     pooled_hidden_states: Optional[PooledHiddenStateOutput] = None
     # uncalibrated full-vocabulary logprobs, in each item's candidate order
     token_logprobs: Optional[List[List[float]]] = None
+    # Summed prefix-cache hit tokens across scored prompts (0 when omitted by meta_info).
+    cached_tokens: int = 0
 
 
 class TokenizerManagerScoreMixin:
@@ -947,6 +945,8 @@ class TokenizerManagerScoreMixin:
             raise ValueError(
                 "return_token_logprobs is only supported for CausalLM models"
             )
+        if cache_salt is not None and not is_generation:
+            raise ValueError("cache_salt is only supported for CausalLM models")
 
         if is_generation and label_token_ids is None:
             raise ValueError(
