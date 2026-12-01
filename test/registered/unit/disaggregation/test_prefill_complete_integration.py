@@ -195,6 +195,7 @@ class TestAllocationIntegration(CustomTestCase):
                 kv_cache_dtype=None,
                 follow_bootstrap_room=True,
                 decode_allocation_policy=policy,
+                bootstrap_fan_in=True,
                 target_tp_rank=0,
                 target_tp_ranks=[0],
                 target_cp_ranks=[0],
@@ -343,6 +344,16 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertIn(
             "at least the prefill attention TP", self.decode.failure_records[1]
         )
+        setup.assert_not_called()
+
+    def test_peer_without_bootstrap_fan_in_fails_request(self):
+        """A prefill that predates fan-in admits one decode rank and fails the rest."""
+        receiver = self.receiver(fan_in=2)
+        self.decode.prefill_info_table[receiver.bootstrap_addr].bootstrap_fan_in = False
+        with patch.object(receiver, "_setup_bootstrap_infos") as setup:
+            CommonKVReceiver.init(receiver, 0)
+        self.assertEqual(receiver.conclude_state, KVPoll.Failed)
+        self.assertIn("bootstrap fan-in", self.decode.failure_records[1])
         setup.assert_not_called()
 
     def test_scheduler_does_not_reserve_request_rows_for_unready_prefill(self):

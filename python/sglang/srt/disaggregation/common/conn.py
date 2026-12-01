@@ -146,6 +146,9 @@ class PrefillServerInfo:
     # Each pipeline stage's entries, by stage, when the stages differ.
     state_wires: Optional[List[Optional[List[List[Optional[str]]]]]] = None
     decode_allocation_policy: str = "early"
+    # The prefill's bootstrap table admits every decode rank of a request;
+    # a prefill that predates fan-in answers False.
+    bootstrap_fan_in: bool = False
     # Each prefill shard-group rank owns a subset of logical KV pages.
     enable_kv_cache_sharding: bool = False
     stores_to_linker: bool = False
@@ -1928,6 +1931,7 @@ class CommonKVManager(BaseKVManager):
         payload["decode_allocation_policy"] = (
             get_disagg().disaggregation_decode_allocation_policy
         )
+        payload["bootstrap_fan_in"] = True
         # Only a peer with state entries states them, so a payload without any
         # is the one a peer that predates them sends.
         wire = state_wire(self.kv_args)
@@ -2937,6 +2941,16 @@ class CommonKVReceiver(BaseKVReceiver):
                 "prefill_complete requires decode attention TP of at least the "
                 "prefill attention TP for MLA models"
             )
+        elif (
+            policy == "prefill_complete"
+            and info.required_dst_info_num > 1
+            and not info.bootstrap_fan_in
+        ):
+            reason = (
+                "prefill_complete needs bootstrap fan-in on the prefill when "
+                "several decode attention-TP ranks pull from one prefill rank; "
+                "upgrade the prefill or match its attention TP"
+            )
         if reason is not None:
             self.kv_mgr.record_failure(self.bootstrap_room, reason)
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
@@ -3442,6 +3456,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.stores_to_linker: Optional[bool] = None
         self.prefill_http_port: Optional[int] = None
         self.decode_allocation_policy = "early"
+        self.bootstrap_fan_in = False
         self.prefill_port_table: Dict[
             int, Dict[int, Dict[int, Dict[int, PrefillRankInfo]]]
         ] = {}
@@ -3554,6 +3569,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         if self.spec_kv_layout is None:
             self.spec_kv_layout = spec_kv_layout
         self.decode_allocation_policy = policy
+        self.bootstrap_fan_in = bool(data.get("bootstrap_fan_in", False))
         rank_state_wire = data.get("state_wire")
         if (
             pp_rank in self.state_wire_by_stage
@@ -3681,6 +3697,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 stores_to_linker=bool(self.stores_to_linker),
                 prefill_http_port=self.prefill_http_port,
                 decode_allocation_policy=self.decode_allocation_policy,
+                bootstrap_fan_in=self.bootstrap_fan_in,
             )
             payload = dataclasses.asdict(info)
             if info.dsv41_spec_layout is None:
