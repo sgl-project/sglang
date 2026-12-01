@@ -448,9 +448,7 @@ def _run_flashinfer_w4afp8(
         use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
         tune_max_num_tokens=_cutlass_moe_tune_max_num_tokens(x.shape[0]),
     )
-    if runner_config.routed_scaling_factor is not None:
-        output.mul_(runner_config.routed_scaling_factor)
-    return output
+    return _maybe_apply_routed_scaling_factor(output, quant_info, runner_config)
 
 
 @register_fused_func("none", "flashinfer_cutlass")
