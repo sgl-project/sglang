@@ -183,7 +183,7 @@ _is_npu = is_npu()
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
@@ -355,6 +355,7 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
         mamba_envelope_layout: bool = False,
         enable_linear_replayssm_spec: bool = False,
         allocate_intermediate_ssm: bool = True,
+        enable_linear_lossless_verify: bool = False,
         short_conv_layer_ids: Optional[List[int]] = None,
         short_conv_state_shape: Optional[Tuple[int, int]] = None,
         ngram_context_len: int = 0,
@@ -420,6 +421,7 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
             mamba_envelope_layout=mamba_envelope_layout,
             enable_linear_replayssm_spec=enable_linear_replayssm_spec,
             allocate_intermediate_ssm=allocate_intermediate_ssm,
+            enable_linear_lossless_verify=enable_linear_lossless_verify,
             short_conv_layer_ids=short_conv_layer_ids,
             short_conv_state_shape=short_conv_state_shape,
             replayssm_request_ring=replayssm_request_ring,
@@ -2050,6 +2052,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         for decode_req in failed_reqs:
             self.scheduler.request_retirer.release(decode_req.req, checkpoint=False)
+            if self.kv_manager.enable_deferred_decode_kv_release:
+                self.kv_manager.clear_deferred_abort_state(
+                    decode_req.req.bootstrap_room
+                )
 
         move(preallocated_reqs, dst)
         self.note_destinations_queued(len(preallocated_reqs))
@@ -4283,6 +4289,9 @@ class SchedulerDisaggregationDecodeMixin:
             batch.seq_lens.record_stream(self.forward_stream)
         else:
             batch.process_prebuilt(self.future_map)
+        if self.spec_algorithm.is_ngram() and self.draft_worker is not None:
+            # No extend ran here, so the decode corpus has none of the prompt yet.
+            self.draft_worker.insert_prompt_tails(batch)
         return batch
 
     def _nonblocking_admit_in_scope(self: Scheduler, batch: ScheduleBatch) -> bool:
@@ -4475,10 +4484,8 @@ class SchedulerDisaggregationDecodeMixin:
 
         # construct fake completed prefill
         new_batch.prepare_for_prebuilt()
-        self.sampler_params_pool.write(new_batch.reqs)
         # Replays the prefill node's output token into the penalty history.
-        self.penalty_status_pool.alloc(new_batch.reqs)
-        self.penalty_status_pool.reset_history(new_batch.reqs)
+        self.sampling_params_pool.admit(new_batch.reqs)
         return new_batch
 
     def _start_host_restores(self: Scheduler) -> None:

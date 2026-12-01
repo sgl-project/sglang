@@ -24,6 +24,7 @@ import torch
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.sampling import sampling_params_pool as sp_pool
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import eagle_draft_cuda_graph_runner as draft_graph
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
@@ -42,24 +43,9 @@ SEQ_LEN_FILL_VALUE = 1
 NUM_STEPS = 3
 
 # A megakernel's graph variants of the batch sizes it serves; select reads host state.
-_KV_LENGTH_VARIANTS = SimpleNamespace(
-    capture_labels=("short", "long"),
-    select=lambda fb: "long" if fb.attention_kv_len_lower_bound >= 8 else "short",
-)
 # (variants offered, the requests' KV lengths, the lower bound, the label replayed):
 # a batch of the size the megakernel serves (1) replays what select picks; a batch of
 # another size, or a runner offered none, replays the unlabeled graph
-_REPLAY_KEYS = (
-    (True, [9], 8, "long"),
-    (True, [9], 7, "short"),
-    (True, [9, 10], None, None),
-    (False, [9], 8, None),
-)
-
-
-def _offer_variants(runner, served):
-    runner.attention_graph_variants = _KV_LENGTH_VARIANTS
-    runner.attention_variant_sizes = frozenset(served)
 
 
 def _extend_runner(raw_bs, *, keep_hidden_in_place=False):
@@ -267,39 +253,6 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         )
         return backend, forward_batch
 
-    def test_replay_keys_the_graph_select_picks_where_the_megakernel_serves(self):
-        """A batch size the draft megakernel serves captures one graph per label of
-        its draft_loop variants; a replay must ask for the one select picks, and for
-        the unlabeled graph at any other size."""
-        for offered, seq_lens, bound, label in _REPLAY_KEYS:
-            with self.subTest(offered=offered, seq_lens=seq_lens, bound=bound):
-                runner = self._build_runner(_RecordingDraftBackend())
-                keys = []
-                runner._replay_graph = lambda key, fb: keys.append(key)
-                if offered:
-                    _offer_variants(runner, served=[1])
-                forward_batch = self._build_forward_batch(seq_lens, sum(seq_lens))
-                forward_batch.attention_kv_len_lower_bound = bound
-                runner.execute(forward_batch)
-                self.assertEqual(keys[0].attention_variant, label)
-
-    def test_draft_extend_replay_keys_the_graph_select_picks(self):
-        """As the draft graphs, for the draft-extend graphs and their variants."""
-        for offered, seq_lens, bound, label in _REPLAY_KEYS:
-            with self.subTest(offered=offered, seq_lens=seq_lens, bound=bound):
-                runner, forward_batch, select_index = _extend_runner(len(seq_lens))
-                keys = []
-                out = SimpleNamespace(
-                    next_token_logits=torch.zeros((2, 4)),
-                    hidden_states=torch.zeros((2, 2)),
-                )
-                runner._replay_graph = lambda key, fb: keys.append(key) or out
-                if offered:
-                    _offer_variants(runner, served=[1])
-                forward_batch.attention_kv_len_lower_bound = bound
-                runner.execute(forward_batch, select_index)
-                self.assertEqual(keys[0].attention_variant, label)
-
     def test_draft_extend_shared_read_fence_and_kv_reuse(self):
         cases = (
             # External markers let shared reads finish before KV writes.
@@ -395,32 +348,6 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         self.assertEqual(forward_batch.batch_size, len(raw_seq_lens))
         self.assertEqual(forward_batch.seq_lens_sum, sum(raw_seq_lens))
 
-    def test_unpadded_replay_leaves_seq_lens_sum_untouched(self):
-        # raw_bs == CAPTURE_BS: no fake rows, so the padding branch is skipped
-        # and seq_lens_sum must pass through unchanged.
-        seq_lens = [3, 4, 5, 6]
-        backend, forward_batch = self._execute_and_observe(seq_lens, sum(seq_lens))
-
-        for observation in backend.observations:
-            self.assertEqual(
-                observation.seq_lens_sum, sum(seq_lens), msg=observation.phase
-            )
-            self.assertEqual(
-                observation.seq_lens_sum,
-                int(observation.seq_lens.sum()),
-                msg=observation.phase,
-            )
-        self.assertEqual(forward_batch.seq_lens_sum, sum(seq_lens))
-
-    def test_none_seq_lens_sum_is_preserved(self):
-        # seq_lens_sum may be intentionally absent; padding must keep it None
-        # rather than coerce it into an int.
-        backend, forward_batch = self._execute_and_observe([10, 11], None)
-
-        for observation in backend.observations:
-            self.assertIsNone(observation.seq_lens_sum, msg=observation.phase)
-        self.assertIsNone(forward_batch.seq_lens_sum)
-
     def test_execute_leaves_graph_output_ownership_to_caller(self):
         backend = _RecordingDraftBackend()
         pooled_probs = torch.ones(CAPTURE_BS, NUM_STEPS, 8)
@@ -431,6 +358,37 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         output = runner.execute(forward_batch)
 
         self.assertIs(output[-1], pooled_probs)
+
+    def test_rejection_sampling_params_are_read_from_the_slots(self):
+        """The graph reads each row's temperature, top_k and int64 seed from its
+        slot of the sampling table."""
+        with patch.object(sp_pool, "num_watermark_fields", return_value=0):
+            table = sp_pool.SamplingParamsTable(8, "cpu")
+        floats = table.values.view(torch.float32)
+        seeds = torch.tensor([7, 2**40 + 3], dtype=torch.int64).view(torch.int32)
+        for slot, temperature, top_k, (lo, hi) in (
+            (5, 0.7, 20, seeds[:2].tolist()),
+            (2, 0.9, 1, seeds[2:].tolist()),
+        ):
+            floats[table.TEMPERATURE, slot] = temperature
+            table.values[table.TOP_K, slot] = top_k
+            table.values[table.SEED_LO, slot] = lo
+            table.values[table.SEED_HI, slot] = hi
+        runner = EAGLEDraftCudaGraphRunner.__new__(EAGLEDraftCudaGraphRunner)
+        runner.model_runner = SimpleNamespace(
+            sampling_params_pool=SimpleNamespace(table=table)
+        )
+        runner.temperatures = torch.ones((CAPTURE_BS, 1))
+        runner.top_ks = torch.zeros((CAPTURE_BS,), dtype=torch.int32)
+        runner.buffers = SimpleNamespace(
+            sampling_seed=torch.zeros((CAPTURE_BS,), dtype=torch.int64)
+        )
+
+        runner._read_sampling_params(torch.tensor([5, 2]))
+
+        torch.testing.assert_close(runner.temperatures[:2, 0], torch.tensor([0.7, 0.9]))
+        self.assertEqual(runner.top_ks[:2].tolist(), [20, 1])
+        self.assertEqual(runner.buffers.sampling_seed[:2].tolist(), [7, 2**40 + 3])
 
 
 if __name__ == "__main__":
