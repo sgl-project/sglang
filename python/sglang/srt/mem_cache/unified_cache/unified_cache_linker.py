@@ -423,12 +423,13 @@ class UnifiedCacheLinkerWrapper:
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
         restorable = self.cache_linker.lookup(rid=req.rid, transfers=lookup_transfers)
-        hit_pages = self._sync_restorable_prefix(
+        hit_pages, longest_pages = self._sync_restorable_prefix(
             restorable, num_pages=len(tail_hashes), device_hit_pages=0
         )
-        hit_pages = self._sync_leased_prefix(
-            rid=req.rid, hashes=tail_hashes, restorable=restorable, pages=hit_pages
-        )
+        if 0 < hit_pages < longest_pages:
+            hit_pages = self._sync_leased_prefix(
+                rid=req.rid, hashes=tail_hashes, restorable=restorable, pages=hit_pages
+            )
         self._record_lookup(len(tail_hashes) * page, hit_pages * page)
         if hit_pages == 0:
             return result
@@ -496,7 +497,7 @@ class UnifiedCacheLinkerWrapper:
             if self.metrics is not None:
                 self.metrics.increment_linker_failures("lookup")
             restorable = []
-        pages = self._sync_restorable_prefix(
+        pages, _ = self._sync_restorable_prefix(
             restorable, num_pages=len(hashes), device_hit_pages=0
         )
         self._record_lookup(len(hashes) * page, pages * page)
@@ -679,32 +680,34 @@ class UnifiedCacheLinkerWrapper:
 
     def _sync_restorable_prefix(
         self, restorable: list[int], *, num_pages: int, device_hit_pages: int
-    ) -> int:
+    ) -> tuple[int, int]:
         """Intersect the per-rank sets of restorable prefix lengths and return the
-        longest one, or 0 when the ranks share none beyond the device prefix.
+        longest one, or 0 when the ranks share none beyond the device prefix,
+        together with the longest prefix any rank can restore.
 
         A rank's set is sparse, so reducing per-rank maxima could land on a
         length that only some ranks can restore. On a 0/1 mask MIN is AND, which
         makes the reduction an intersection.
         """
-        mask = torch.zeros(num_pages + 1, dtype=torch.int)
+        mask = torch.zeros(num_pages + 2, dtype=torch.int)
         # A lookup reports up to one candidate per page; a per-element tensor
         # store costs microseconds each on the scheduler's critical path.
         valid = [pages for pages in restorable if device_hit_pages < pages <= num_pages]
         if valid:
             mask[torch.tensor(valid, dtype=torch.long)] = 1
+        # The trailing slot carries num_pages minus this rank's longest prefix.
+        mask[-1] = num_pages - max(valid, default=0)
         self.cache._all_reduce_attn_groups(mask, torch.distributed.ReduceOp.MIN)
-        common = mask.nonzero()
+        longest_pages = num_pages - int(mask[-1].item())
+        common = mask[:-1].nonzero()
         if common.numel() == 0:
-            return 0
-        return int(common[-1].item())
+            return 0, longest_pages
+        return int(common[-1].item()), longest_pages
 
     def _sync_leased_prefix(
         self, *, rid: str, hashes: list[str], restorable: list[int], pages: int
     ) -> int:
         """The agreed ``pages`` if every rank holds it leased, else 0."""
-        if pages == 0:
-            return 0
         leased = torch.tensor(
             self._lease_agreed_prefix(
                 rid=rid, hashes=hashes, restorable=restorable, pages=pages
