@@ -389,7 +389,7 @@ C10_HOST_DEVICE constexpr auto FP8_E4M3_MAX = std::numeric_limits<FP8_TYPE>::max
 #endif  // HIP_FP8_TYPE_FNUZ
 #endif  // USE_ROCM
 
-#ifdef USE_ROCM
+#if WARP_SIZE == 64
 #define FULL_MASK 0xffffffffffffffffULL
 #else
 #define FULL_MASK 0xffffffffu
