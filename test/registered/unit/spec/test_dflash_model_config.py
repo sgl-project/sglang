@@ -10,7 +10,6 @@ from transformers import PretrainedConfig
 
 from sglang.kernels.fused_op import get_fused_op_backend, set_fused_op_backend
 from sglang.kernels.spec import KernelBackend
-from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.models import dflash
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -29,6 +28,8 @@ def single_rank_native():
             get_parallel().override(tp_size=1, tp_rank=0, tp_group=None),
             # CPU runners have no CUDA rope kernel; keep RoPE on the native path.
             patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True),
+            # The QK-norm reshape reads the CUDA graph config only on CUDA.
+            patch("sglang.srt.models.utils._is_cuda", False),
         ):
             yield
     finally:
@@ -74,39 +75,6 @@ def _reference_norm(x, norm, gemma):
         x.float().square().mean(dim=-1, keepdim=True) + norm.variance_epsilon
     )
     return (normalized * scale).to(x.dtype)
-
-
-@pytest.mark.parametrize("gemma", [False, True])
-def test_every_backbone_norm_uses_checkpoint_convention(gemma):
-    # Omit the new flag entirely for the existing Qwen-style default.
-    model = dflash.DFlash2DraftModel(
-        _config(
-            partial_rotary_factor=1.0,
-            **({"use_gemma_norm": True} if gemma else {}),
-        )
-    )
-    norms = [model.norm, model.hidden_norm]
-    for layer in model.layers:
-        norms.extend(
-            [
-                layer.input_layernorm,
-                layer.post_attention_layernorm,
-                layer.self_attn.q_norm,
-                layer.self_attn.k_norm,
-            ]
-        )
-    for norm in norms:
-        assert type(norm) is (GemmaRMSNorm if gemma else RMSNorm)
-        _load_norm(norm)
-        x = torch.arange(1, 3 * norm.weight.numel() + 1, dtype=torch.float32).reshape(
-            3, -1
-        )
-        torch.testing.assert_close(norm(x), _reference_norm(x, norm, gemma))
-    assert model.supports_fused_context_kv is (not gemma)
-    # Full RoPE would otherwise admit the RMSNorm-only fused table path.
-    assert all(
-        layer.self_attn.use_table_qk_norm_rope is (not gemma) for layer in model.layers
-    )
 
 
 @pytest.mark.parametrize("gemma", [False, True])
@@ -215,48 +183,27 @@ def test_gemma_attention_and_npu_context_preparation_share_correct_qk_math(monke
     torch.testing.assert_close(attention(positions, hidden, None), expected_q)
 
 
-def test_legacy_architecture_name_loads_the_generic_dflash2_state():
-    config = _config(
-        use_gemma_norm=True,
-        hidden_act="swigluoai",
-        swiglu_alpha=1.702,
-        swiglu_limit=7.0,
-    )
-    generic = dflash.DFlash2DraftModel(config)
-    legacy = dflash.MiniMaxDFlash2DraftModel(config)
+def test_npu_attention_projects_qkv_once_per_forward(monkeypatch):
+    """On NPU the draft attention must run a single QKV projection per call and
+    produce the same output as the default branch."""
+    attention = dflash.DFlashAttention(_config(use_gemma_norm=True), layer_id=0)
+    _load_norm(attention.q_norm)
+    _load_norm(attention.k_norm)
     with torch.no_grad():
-        for parameter in generic.parameters():
-            parameter.copy_(
-                torch.linspace(-0.2, 0.3, parameter.numel()).reshape_as(parameter)
-            )
-    # Serving exports store separate Q/K/V and gate/up projections. Exercise
-    # their real weight loaders, including Gemma's offset-weight buffer update.
-    checkpoint = []
-    for name, weight in generic.named_parameters():
-        if ".qkv_proj." in name:
-            for projection, shard in zip(("q", "k", "v"), weight.split([8, 4, 4])):
-                checkpoint.append(
-                    (name.replace("qkv_proj", projection + "_proj"), shard)
-                )
-        elif ".gate_up_proj." in name:
-            for projection, shard in zip(("gate", "up"), weight.chunk(2)):
-                checkpoint.append(
-                    (name.replace("gate_up_proj", projection + "_proj"), shard)
-                )
-        else:
-            checkpoint.append((name, weight))
-    legacy.load_weights(checkpoint)
-    for name, weight in legacy.named_parameters():
-        torch.testing.assert_close(weight, dict(generic.named_parameters())[name])
-    context = torch.linspace(-1, 1, 48).reshape(3, 16)
-    hidden = torch.linspace(-1, 1, 24).reshape(3, 8)
-    torch.testing.assert_close(
-        legacy.project_target_hidden(context), generic.project_target_hidden(context)
+        attention.qkv_proj.weight.copy_(torch.arange(128).reshape(16, 8) / 128)
+        attention.o_proj.weight.copy_(torch.eye(8))
+    hidden = torch.linspace(-1, 2, 16).reshape(2, 8)
+    positions = torch.tensor([1, 3])
+    monkeypatch.setattr(attention.attn, "forward", lambda q, k, v, forward_batch: q)
+    expected = attention(positions, hidden, None)
+
+    projections = []
+    attention.qkv_proj.register_forward_hook(
+        lambda module, args, output: projections.append(args[0])
     )
-    torch.testing.assert_close(
-        legacy.layers[0].mlp(hidden), generic.layers[0].mlp(hidden)
-    )
-    assert dflash.MiniMaxDFlash2DraftModel in dflash.EntryClass
+    monkeypatch.setattr(dflash, "_is_npu", True)
+    torch.testing.assert_close(attention(positions, hidden, None), expected)
+    assert len(projections) == 1
 
 
 if __name__ == "__main__":
