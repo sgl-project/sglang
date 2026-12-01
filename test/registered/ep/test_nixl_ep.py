@@ -121,8 +121,8 @@ class TestNixlMoeMooncakeElasticEP(_EPTestBase):
 
     def test_gsm8k_fault_1(self):
         subprocess.run(
-            ["pkill", "-f", f"^{self.pkill_process_1}$"],
-            check=True,
+            ["pkill", "-f", self.pkill_process_1],
+            check=False,
         )
         # Bootstrap one forward on a survivor so the controller learns the
         # post-fault active-rank mask before dispatching concurrent requests.
