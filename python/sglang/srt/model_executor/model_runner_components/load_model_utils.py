@@ -40,6 +40,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_observability,
     get_parallel,
+    get_serving,
     get_spec,
 )
 from sglang.srt.utils.device import is_npu
@@ -393,6 +394,17 @@ def prepare_model_config_for_construction(
                 check_file_backend_supported(
                     torch.cuda.current_device() if torch.cuda.is_available() else 0
                 )
+    # An Engram hasher builds its token map from the tokenizer, which the
+    # checkpoint does not name: the model is identified with it.
+    if getattr(model_config.hf_text_config, "engram_layer_ids", None):
+        tokenizer_path = get_serving().tokenizer_path
+        if tokenizer_path and os.path.isdir(tokenizer_path):
+            tokenizer_path = os.path.realpath(tokenizer_path)
+        model_config.hf_text_config.engram_tokenizer = [
+            tokenizer_path,
+            get_model().revision,
+            get_serving().tokenizer_mode,
+        ]
 
 
 def load_model_with_memory_saver(

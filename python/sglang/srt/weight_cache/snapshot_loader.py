@@ -275,7 +275,8 @@ def pre_load_check(
     group: Optional[GroupCoordinator],
     settings: Optional[SnapshotSettings] = None,
 ) -> Optional[SnapshotManifest]:
-    """Look up and preflight a hit, then vote before fetching or loading raw.
+    """Look up and vote, then preflight a hit and vote, before fetching or
+    loading raw.
 
     After it returns, every rank loads the same snapshot version, or every rank
     loads raw. An owner publishes under the identity built here. ``group`` is
@@ -319,8 +320,6 @@ def pre_load_check(
                 )
             if manifest.policy_digest != SNAPSHOT_POLICY_DIGEST:
                 raise ValueError("Snapshot was published under another snapshot policy")
-            if isinstance(loader, SnapshotLoader):
-                loader._preflight(model_config=model_config, manifest=manifest)
         version = manifest.version if manifest is not None else None
         # Ranks that differ in ballot revision, policy or decision (a refused
         # rank next to an eligible miss would publish where its peer does not)
@@ -337,7 +336,16 @@ def pre_load_check(
         )
     except Exception as e:  # every rank must learn it before any rank moves on
         error = repr(e)
+    # Every rank agrees on the lookup before any rank builds the reader's
+    # skeleton: a model's constructor may run collectives, which a rank that
+    # missed would never join.
     _vote_or_close(loader=loader, group=group, ballot=Ballot(error=error, agree=agree))
+    if manifest is not None and isinstance(loader, SnapshotLoader):
+        try:
+            loader._preflight(model_config=model_config, manifest=manifest)
+        except Exception as e:
+            error = repr(e)
+        _vote_or_close(loader=loader, group=group, ballot=Ballot(error=error))
     if error is None and isinstance(loader, SnapshotLoader):
         loader._prepared_spec = spec
         loader._publish_rejection = raw_only  # a raw-only owner cannot publish

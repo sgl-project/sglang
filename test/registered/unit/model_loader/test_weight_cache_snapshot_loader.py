@@ -637,6 +637,9 @@ class TestSnapshotLoader(CustomTestCase):
         def install(*, skeleton, manifest, storages, dry_run=False):
             self.assertTrue(skeleton.proj.weight.is_meta)
             if dry_run:
+                # Every rank agreed on the lookup before any builds a skeleton,
+                # whose constructor may run collectives.
+                self.assertEqual(len(self.vote.calls), 1)
                 self.assertEqual(self.transport.fetches, 0)
                 self.assertTrue(storages["proj"].is_meta)
                 self.assertEqual(
@@ -646,7 +649,7 @@ class TestSnapshotLoader(CustomTestCase):
                 if preflight_error is not None:
                     raise preflight_error
                 return skeleton
-            self.assertEqual(len(self.vote.calls), 1)
+            self.assertEqual(len(self.vote.calls), 2)  # the lookup, the preflight
             self.assertFalse(storages["proj"].is_meta)
             skeleton.proj.weight = nn.Parameter(
                 storages["proj"].view(torch.float32).reshape(2, 2)
@@ -685,7 +688,7 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertIs(model, self.preflight_skeleton)
         self.assertFalse(model.post_processed)
         self.assertFalse(model.proj.quant_method.processed)
-        self.assertEqual(len(self.vote.calls), 2)
+        self.assertEqual(len(self.vote.calls), 3)  # lookup, preflight, load
         self.source.close()
         self.assertFalse(self.transport.closed)
         torch.testing.assert_close(model.proj.weight, torch.zeros(2, 2))
@@ -772,7 +775,7 @@ class TestSnapshotLoader(CustomTestCase):
             self._read(attestation_error=ValueError("attestation format 9"))
         build.assert_not_called()  # stopped before the skeleton was built
         self.assertEqual(self.transport.fetches, 0)
-        self.assertEqual(len(self.vote.calls), 1)
+        self.assertEqual(len(self.vote.calls), 2)  # lookup, preflight
 
     def test_reader_preflight_failure_votes_before_fetch(self):
         for failures, error in (
@@ -782,7 +785,9 @@ class TestSnapshotLoader(CustomTestCase):
             with self.subTest(failures=failures):
                 with self.assertRaisesRegex(RuntimeError, error):
                     self._read(**failures)
-                self.assertEqual(len(self.vote.calls), 1)
+                # A failed preflight votes after the lookup's vote.
+                votes = 1 if "failing_vote" in failures else 2
+                self.assertEqual(len(self.vote.calls), votes)
                 self.assertEqual(self.transport.fetches, 0)
                 self.assertTrue(self.transport.closed)
                 with self.assertRaisesRegex(RuntimeError, "pre_load_check"):
@@ -805,7 +810,7 @@ class TestSnapshotLoader(CustomTestCase):
             self.assertRaisesRegex(RuntimeError, "allocate accelerator memory"),
         ):
             self._read()
-        self.assertEqual(len(self.vote.calls), 1)
+        self.assertEqual(len(self.vote.calls), 2)  # lookup, preflight
         self.assertEqual(self.transport.fetches, 0)
         self.assertTrue(self.transport.closed)
 
@@ -814,12 +819,12 @@ class TestSnapshotLoader(CustomTestCase):
             ({"fetch_error": RuntimeError("fetch")}, "fetch", False),
             ({"install_error": RuntimeError("install")}, "install", True),
             ({"validate_error": RuntimeError("validate")}, "validate", True),
-            ({"failing_vote": 2}, "vote 2", True),
+            ({"failing_vote": 3}, "vote 3", True),
         ):
             with self.subTest(failures=failures):
                 with self.assertRaisesRegex(RuntimeError, error):
                     self._read(**failures)
-                self.assertEqual(len(self.vote.calls), 2)
+                self.assertEqual(len(self.vote.calls), 3)  # lookup, preflight, load
                 if failures.get("failing_vote") is None:
                     self.assertIn(error, self.vote.calls[-1].error)
                 self.source.close()
