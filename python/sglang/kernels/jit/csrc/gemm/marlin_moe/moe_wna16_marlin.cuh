@@ -737,7 +737,8 @@ void marlin_mm(
     const void* scale2_host,
     const void* expert_slot,
     int host_ids_start,
-    const void* missing_expert_count) {
+    const void* missing_expert_count,
+    bool single_token) {
 #else
     bool is_zp_float) {
 #endif
@@ -871,6 +872,20 @@ void marlin_mm(
   thread_k = thread_tfg.thread_k;
   thread_n = thread_tfg.thread_n;
   int blocks = sms * exec_cfg.blocks_per_sm;
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+  // To reduce global memory writes, round up the number of tiles given to each thread block so that it cleanly
+  // divides the number of tiles per column slice (at most 16).
+  if (single_token) {
+    const int column_tiles = prob_k / thread_k;
+    const int tiles = column_tiles * (prob_n / thread_n) * prob_m * top_k;
+    for (int per_block = div_ceil(tiles, blocks); per_block <= 16 && per_block <= column_tiles; per_block++) {
+      if (column_tiles % per_block == 0) {
+        blocks = tiles / per_block;
+        break;
+      }
+    }
+  }
+#endif
   if (exec_cfg.blocks_per_sm > 1) max_shared_mem = max_shared_mem / exec_cfg.blocks_per_sm - kSharedMemoryLaunchReserve;
 
   int thread_k_blocks = thread_k / 16;
@@ -1260,6 +1275,10 @@ void moe_wna16_marlin_gemm(
 
   // Early return for zero-size M (moved after all validation)
   if (size_m == 0) return;
+#ifdef SGL_MARLIN_MOE_HOST_COPY
+  // Use special tiling when the input is just one token
+  const bool single_token = topk_weights.dim() == 2 && topk_weights.size(0) == 1;
+#endif
 
   device::marlin_moe::
       marlin_mm<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
@@ -1308,7 +1327,8 @@ void moe_wna16_marlin_gemm(
           reinterpret_cast<const void*>(scale2_host),
           reinterpret_cast<const void*>(expert_slot),
           static_cast<int>(host_ids_start),
-          reinterpret_cast<const void*>(missing_expert_count));
+          reinterpret_cast<const void*>(missing_expert_count),
+          single_token);
 #else
           is_zp_float);
 #endif
