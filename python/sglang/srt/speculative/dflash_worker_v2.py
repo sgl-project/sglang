@@ -1,4 +1,3 @@
-import collections
 import logging
 import math
 import os
@@ -176,9 +175,6 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.dflash_mla_ctx import MlaContextKV
 
 logger = logging.getLogger(__name__)
-
-# pinned sources of in-flight non_blocking H2D copies (SGLANG_ROCM_NO_EXTEND_SYNC)
-_PINNED_KEEPALIVE = collections.deque(maxlen=64)
 
 _FusedKVMaterializeHelper = None
 
@@ -3558,26 +3554,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Materialize prompt tokens into the draft KV cache immediately. This is required
             # for radix cache safety (the scheduler may update radix after prefill returns).
             device = next_token_ids.device
-            if envs.SGLANG_ROCM_NO_EXTEND_SYNC.get():
-                # pinned + non_blocking: a pageable H2D copy would block the host
-                # until the GPU drains, desynchronizing TP ranks at every extend
-                pinned = (
-                    torch.tensor(batch.extend_lens, dtype=torch.int32, pin_memory=True),
-                    torch.tensor(batch.prefix_lens, dtype=torch.int32, pin_memory=True),
-                )
-                # keep the pinned sources alive until their async copies have run
-                _PINNED_KEEPALIVE.append(pinned)
-                ctx_lens = pinned[0].to(device, non_blocking=True)
-                draft_seq_lens = pinned[1].to(device, non_blocking=True)
-            else:
-                # Enqueue metadata copies without waiting for the target prefill's
-                # outstanding GPU work; the same stream orders their consumers.
-                ctx_lens = async_h2d(
-                    batch.extend_lens, dtype=torch.int32, device=device
-                )
-                draft_seq_lens = async_h2d(
-                    batch.prefix_lens, dtype=torch.int32, device=device
-                )
+            # Enqueue metadata copies without waiting for the target prefill's
+            # outstanding GPU work; the same stream orders their consumers.
+            ctx_lens = async_h2d(batch.extend_lens, dtype=torch.int32, device=device)
+            draft_seq_lens = async_h2d(
+                batch.prefix_lens, dtype=torch.int32, device=device
+            )
 
             if batch.out_cache_loc is None:
                 raise RuntimeError(
