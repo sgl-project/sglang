@@ -618,7 +618,7 @@ FROM scratch AS mega_source_1
 # from the fork, at the commit in docker/mega-release-ref.txt. The release
 # workflows' SGL_NVIDIA_MEGA_REF / SGL_NVIDIA_MEGA_COMMIT (Mega main) are ignored.
 ARG SGL_NVIDIA_MEGA_REPO="https://github.com/nvpohanh/sgl-nvidia-mega.git"
-ARG K31PRO_AGENTX_MEGA_COMMIT=087e5e853621e1d474f2024a08a2f3bef8bf27d5
+ARG K31PRO_AGENTX_MEGA_COMMIT=2439cee03076ed8a78390ed0c879c12c5d2f15d1
 ADD --keep-git-dir=true ${SGL_NVIDIA_MEGA_REPO}#${K31PRO_AGENTX_MEGA_COMMIT} /src/
 
 FROM mega_source_${ENABLE_SGL_NVIDIA_MEGA} AS mega_source
