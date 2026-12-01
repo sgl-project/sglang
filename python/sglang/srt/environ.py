@@ -960,6 +960,9 @@ class Envs:
     # Enable deferred decode pre-allocation and non-blocking admission under
     # overlap scheduling independently of SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.
     SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT = EnvBool(False)
+    # Capture a seedless ("no_dsa_seed") EAGLE draft CUDA graph variant so newly
+    # admitted disaggregated decode batches without step-0 DSA seeds avoid eager fallback.
+    SGLANG_EAGLE_DRAFT_NOSEED_CUDA_GRAPH = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
