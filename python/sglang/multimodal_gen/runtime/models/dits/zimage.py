@@ -1455,6 +1455,47 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         return self._pin_for_active_capture(unified)
 
     @staticmethod
+    def _build_unified_shard(
+        x: torch.Tensor,
+        cap_feats: torch.Tensor,
+        *,
+        ulysses_size: int,
+        rank: int,
+        group,
+    ) -> torch.Tensor:
+        """This rank's shard of ``cat([all ranks' x], cap_feats)`` split into
+        ``ulysses_size`` equal parts, the inverse of ``_take_image_shard``.
+
+        Shard r starts ``r * cap_per_rank`` rows into this rank's image rows and
+        continues into the first ``(r + 1) * cap_per_rank`` rows of rank r + 1,
+        or into the caption on the last rank. Only those leading rows move.
+        """
+        image_local_len = x.shape[1]
+        cap_per_rank = cap_feats.shape[1] // ulysses_size
+        if ulysses_size * cap_per_rank > image_local_len:
+            gathered = [torch.empty_like(x) for _ in range(ulysses_size)]
+            torch.distributed.all_gather(gathered, x.contiguous(), group=group)
+            unified = torch.cat([*gathered, cap_feats], dim=1)
+            return unified.chunk(ulysses_size, dim=1)[rank].contiguous()
+
+        send_len = rank * cap_per_rank
+        recv_len = (rank + 1) * cap_per_rank if rank + 1 < ulysses_size else 0
+        input_splits = [0] * ulysses_size
+        output_splits = [0] * ulysses_size
+        if send_len:
+            input_splits[rank - 1] = send_len
+        if recv_len:
+            output_splits[rank + 1] = recv_len
+
+        send = x[:, :send_len].transpose(0, 1).contiguous()
+        recv = send.new_empty((recv_len, *send.shape[1:]))
+        torch.distributed.all_to_all_single(
+            recv, send, output_splits, input_splits, group=group
+        )
+        tail = recv.transpose(0, 1) if recv_len else cap_feats
+        return torch.cat([x[:, send_len:], tail], dim=1)
+
+    @staticmethod
     def _take_image_shard(
         unified: torch.Tensor,
         *,
@@ -1848,10 +1889,9 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         else:
             rank = get_ulysses_parallel_rank()
             group = get_sp_group().ulysses_group
-            gathered = [torch.empty_like(x) for _ in range(ulysses_size)]
-            torch.distributed.all_gather(gathered, x.contiguous(), group=group)
-            unified = torch.cat([*gathered, cap_feats], dim=1)
-            unified = unified.chunk(ulysses_size, dim=1)[rank].contiguous()
+            unified = self._build_unified_shard(
+                x, cap_feats, ulysses_size=ulysses_size, rank=rank, group=group
+            )
             sources = (*x_freqs_cis, *cap_freqs_cis)
             layout = (ulysses_size, rank, x.shape, cap_seq_len, group)
             cached_freqs = self._sharded_unified_freqs
