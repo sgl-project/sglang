@@ -47,6 +47,9 @@ class TestPlatformDispatch(unittest.TestCase):
                 return_value=SimpleNamespace(attn_dp_size=1),
             ),
             patch.object(deepseek_v4, "get_attn_backend", return_value=object()),
+            patch.object(
+                deepseek_v4, "get_token_to_kv_pool", return_value=SimpleNamespace()
+            ),
             patch.object(deepseek_v4, "check_cuda_graph_backend", return_value=False),
             patch.object(
                 deepseek_v4,

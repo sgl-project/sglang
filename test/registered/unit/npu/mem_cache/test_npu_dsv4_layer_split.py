@@ -1,25 +1,53 @@
 """CPU unit tests for the NPU DSV4 cache layer-split pool."""
 
 import contextlib
+import importlib.machinery
+import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.hardware_backend.npu.dsv4.dsv4_cache_layer_split import (
+from sglang.test.ci.ci_register import register_npu_ci
+
+register_npu_ci(est_time=9, suite="extra-a-test-npu")
+
+_NPU_STUB_PREFIXES = ("torch_npu", "sgl_kernel_npu")
+
+
+class _NpuStubLoader:
+    def create_module(self, spec):
+        module = MagicMock()
+        module.__spec__ = spec
+        module.__path__ = []
+        return module
+
+    def exec_module(self, module) -> None:
+        pass
+
+
+class _NpuStubFinder:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.startswith(_NPU_STUB_PREFIXES):
+            return importlib.machinery.ModuleSpec(fullname, _NpuStubLoader())
+        return None
+
+
+sys.meta_path.append(_NpuStubFinder())
+
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_cache_layer_split import (  # noqa: E402
     KIND_C4,
     KIND_C128,
     KIND_INDEX,
     KIND_SWA,
     LayerSplitDSV4NPUTokenToKVPool,
 )
-from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
-from sglang.srt.layers.cp.utils import get_layer_shard_range
-from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
-
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (  # noqa: E402
+    NPUDSV4KVLayout,
+)
+from sglang.srt.layers.cp.utils import get_layer_shard_range  # noqa: E402
+from sglang.test.test_utils import CustomTestCase  # noqa: E402
 
 POOL = LayerSplitDSV4NPUTokenToKVPool
 
