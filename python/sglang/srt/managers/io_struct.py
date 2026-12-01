@@ -22,7 +22,6 @@ instead, such as sglang.srt.utils.common.
 
 from __future__ import annotations
 
-import copy
 import logging
 import pickle
 import uuid
@@ -981,9 +980,7 @@ class GenerateReqInput:
         elif not isinstance(self.token_ids_logprob, list):
             self.token_ids_logprob = [[self.token_ids_logprob] for _ in range(num)]
         elif not isinstance(self.token_ids_logprob[0], list):
-            self.token_ids_logprob = [
-                copy.deepcopy(self.token_ids_logprob) for _ in range(num)
-            ]
+            self.token_ids_logprob = [self.token_ids_logprob.copy() for _ in range(num)]
         elif self.parallel_sample_num > 1:
             raise ValueError(
                 "Cannot use list token_ids_logprob with parallel_sample_num > 1"

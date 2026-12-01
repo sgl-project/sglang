@@ -1237,18 +1237,22 @@ class TestGenerateReqInputNormalization(CustomTestCase):
         self.assertEqual(req.token_ids_logprob, [7, 8, 9])
 
         # Test batch with scalar values
+        token_ids = [7, 8, 9]
         req = GenerateReqInput(
             text=["Hello", "World"],
             return_logprob=True,
             logprob_start_len=10,
             top_logprobs_num=5,
-            token_ids_logprob=[7, 8, 9],
+            token_ids_logprob=token_ids,
         )
         req.normalize_batch_and_arguments()
         self.assertEqual(req.return_logprob, [True, True])
         self.assertEqual(req.logprob_start_len, [10, 10])
         self.assertEqual(req.top_logprobs_num, [5, 5])
         self.assertEqual(req.token_ids_logprob, [[7, 8, 9], [7, 8, 9]])
+        req.token_ids_logprob[0].append(10)
+        self.assertEqual(req.token_ids_logprob[1], [7, 8, 9])
+        self.assertEqual(token_ids, [7, 8, 9])
 
         # Test batch with list values
         req = GenerateReqInput(
