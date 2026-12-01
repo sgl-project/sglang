@@ -1011,6 +1011,11 @@ class Envs:
     SGLANG_HICACHE_HOST_PARALLEL_ALLOC_THREADS = EnvInt(0)
     SGLANG_TEST_HICACHE_BACKEND_RANDOM_DELAY = EnvFloat(None)
     SGLANG_TEST_HICACHE_BACKEND_RANDOM_FAILURE = EnvFloat(None)
+    # NextN MTP draft placement in HiCache: auto keeps the upstream choice,
+    # packed shares the target page, sidecar keeps a separate draft pool.
+    SGLANG_HICACHE_DRAFT_MODE = EnvStr("auto")
+    # Deprecated alias for SGLANG_HICACHE_DRAFT_MODE=sidecar.
+    SGLANG_HICACHE_DISABLE_PACKED_MTP = EnvBool(False)
 
     # ===================================================================
     # KV-transfer staging and Mooncake transport
