@@ -1809,6 +1809,10 @@ class Envs:
     SGLANG_USE_QUACK_SWIGLU_GEMM = EnvBool(False)
     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
     SGLANG_MOE_PADDING = EnvBool(False)
+    # DWDP weight prefetch copy backend: "tma" (SM90+ TMA bulk, default), "vector", or "ce".
+    SGLANG_DWDP_COPY_MODE = EnvStr("tma")
+    # SM CTA budget for dwdp_fabric_gather (SM TMA / vectorized NVLink fabric gather).
+    SGLANG_DWDP_GATHER_CTAS = EnvInt(32)
 
     # ===================================================================
     # Logits and log-probability processing

@@ -5,11 +5,11 @@ from __future__ import annotations
 
 import bisect
 import logging
-import os
 from typing import Dict, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.dwdp.layout import PeerRanges
 from sglang.srt.layers.moe.dwdp.weight_buffer import WeightBuffer
 
@@ -20,8 +20,8 @@ _MAX_GATHER_OPS = 128
 
 def _resolve_gather_config(num_ops: int, all_16b_aligned: bool):
     """Pick DWDP transfer backend: SM TMA gather (default on SM90+), vector, or CE."""
-    req = os.environ.get("SGLANG_DWDP_COPY_MODE", "tma").strip().lower()
-    ctas = int(os.environ.get("SGLANG_DWDP_GATHER_CTAS", "32"))
+    req = envs.SGLANG_DWDP_COPY_MODE.get().strip().lower()
+    ctas = envs.SGLANG_DWDP_GATHER_CTAS.get()
     if req == "ce" or num_ops == 0 or num_ops > _MAX_GATHER_OPS or not all_16b_aligned:
         return None, ctas
     try:
