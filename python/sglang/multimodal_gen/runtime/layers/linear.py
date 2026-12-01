@@ -4,7 +4,7 @@
 # Adapted from vllm: https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/model_executor/layers/linear.py
 
 from abc import abstractmethod
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 
 import torch
@@ -435,8 +435,16 @@ def _can_transpose_weight(layer: LinearBase) -> bool:
 
 
 def _set_weight_transposed(layer: LinearBase, *, transposed: bool) -> None:
+    weight = layer.weight
     with torch.no_grad():
-        layer.weight.data = layer.weight.data.t().contiguous()
+        swapped = weight.data.t().contiguous()
+        if weight.data.is_contiguous():
+            # Write through the existing storage so the parameter keeps its
+            # address for code that recorded it (captured graphs, kernels).
+            weight.data = weight.data.view(swapped.shape)
+            weight.data.copy_(swapped)
+        else:
+            weight.data = swapped
     layer.weight_transposed = transposed
 
 
@@ -463,6 +471,27 @@ def restore_linear_weight_layout(layer: LinearBase) -> None:
     """Store the weight of ``layer`` as [out, in] again."""
     if layer.weight_transposed:
         _set_weight_transposed(layer, transposed=False)
+
+
+def iter_checkpoint_layout_tensors(
+    model: torch.nn.Module,
+    named_tensors: Iterable[tuple[str, torch.Tensor]],
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Yield ``named_tensors`` of ``model`` with each linear weight as [out, in].
+
+    ``named_tensors`` are (name, tensor) pairs with names relative to ``model``.
+    A weight stored as [in, out] is yielded as a contiguous [out, in] copy, so
+    hashes match the checkpoint tensors. The parameters of ``model`` do not change.
+    """
+    transposed_names = {
+        f"{name}.weight" if name else "weight"
+        for name, module in model.named_modules()
+        if isinstance(module, LinearBase) and module.weight_transposed
+    }
+    for name, tensor in named_tensors:
+        if name in transposed_names:
+            tensor = tensor.detach().t().contiguous()
+        yield name, tensor
 
 
 @contextmanager

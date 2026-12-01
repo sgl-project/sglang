@@ -15,12 +15,16 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    iter_checkpoint_layout_tensors,
     linear_weight_in_out,
     linear_weight_out_in,
+    restore_linear_weight_layout,
+    standard_linear_weight_layout,
     transpose_linear_weights,
 )
 from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
 from sglang.multimodal_gen.runtime.loader.component_loaders import transformer_loader
+from sglang.multimodal_gen.runtime.loader.weight_utils import compute_weights_checksum
 from sglang.multimodal_gen.runtime.models.dits.flux import FluxTransformer2DModel
 from sglang.multimodal_gen.runtime.models.dits.flux_2 import Flux2Transformer2DModel
 from sglang.multimodal_gen.runtime.models.dits.qwen_image import (
@@ -30,6 +34,10 @@ from sglang.multimodal_gen.runtime.models.dits.qwen_image21 import (
     QwenImage21Transformer2DModel,
 )
 from sglang.multimodal_gen.runtime.models.dits.zimage import ZImageTransformer2DModel
+from sglang.multimodal_gen.runtime.post_training.tensor_update_checker import (
+    TensorUpdateChecker,
+    build_named_tensor_sha256,
+)
 from sglang.multimodal_gen.runtime.post_training.weights_updater import (
     _load_weights_into_module,
 )
@@ -120,6 +128,79 @@ def test_a_weight_update_writes_the_checkpoint_layout():
     assert torch.equal(linear_weight_out_in(model.column), new_weight)
     x = torch.randn(4, 12)
     torch.testing.assert_close(model.column(x)[0], F.linear(x, new_weight))
+
+
+def test_the_layout_changes_keep_the_weight_addresses():
+    model = _model()
+    weights = {name: layer.weight.clone() for name, layer in model.named_children()}
+    pointers = {name: layer.weight.data_ptr() for name, layer in model.named_children()}
+
+    transpose_linear_weights(model)
+    for name, layer in model.named_children():
+        assert layer.weight.data_ptr() == pointers[name]
+        assert torch.equal(layer.weight, weights[name].t())
+
+    with standard_linear_weight_layout(model):
+        for name, layer in model.named_children():
+            assert not layer.weight_transposed
+            assert layer.weight.data_ptr() == pointers[name]
+            assert torch.equal(layer.weight, weights[name])
+
+    for name, layer in model.named_children():
+        assert layer.weight_transposed
+        assert layer.weight.data_ptr() == pointers[name]
+        assert torch.equal(layer.weight, weights[name].t())
+
+    restore_linear_weight_layout(model.column)
+    assert model.column.weight.data_ptr() == pointers["column"]
+    assert torch.equal(model.column.weight, weights["column"])
+
+
+def test_a_non_contiguous_weight_is_transposed_into_new_storage():
+    model = _model()
+    weight = model.column.weight.clone()
+    model.column.weight.data = weight.t().contiguous().t()
+
+    transpose_linear_weights(model)
+
+    assert model.column.weight_transposed
+    assert model.column.weight.is_contiguous()
+    assert torch.equal(linear_weight_out_in(model.column), weight)
+
+
+def test_the_checksum_sees_the_checkpoint_layout():
+    model = _model()
+    expected = compute_weights_checksum(model.named_parameters())
+    transpose_linear_weights(model)
+    pointers = {name: p.data_ptr() for name, p in model.named_parameters()}
+
+    actual = compute_weights_checksum(
+        iter_checkpoint_layout_tensors(model, model.named_parameters())
+    )
+
+    assert actual == expected
+    for name, layer in model.named_children():
+        assert layer.weight_transposed
+        assert layer.weight.data_ptr() == pointers[f"{name}.weight"]
+
+
+def test_the_tensor_update_checker_compares_the_checkpoint_layout():
+    model = _model()
+    expected = build_named_tensor_sha256(
+        (name, tensor.clone()) for name, tensor in model.named_parameters()
+    )
+    transpose_linear_weights(model)
+    pointers = {name: p.data_ptr() for name, p in model.named_parameters()}
+    checker = TensorUpdateChecker(SimpleNamespace(get_module=lambda name: model))
+
+    success, message = checker.verify(
+        target_module="transformer", expected_named_tensors_sha256=expected
+    )
+
+    assert success, message
+    for name, layer in model.named_children():
+        assert layer.weight_transposed
+        assert layer.weight.data_ptr() == pointers[f"{name}.weight"]
 
 
 def test_wrapping_a_lora_restores_the_standard_layout():
