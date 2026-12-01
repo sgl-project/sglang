@@ -6,7 +6,6 @@
 import atexit
 import io
 import json
-import mmap
 import os
 import queue
 import struct
@@ -56,48 +55,22 @@ _MAX_CACHED_CUDA_VIDEO_BUFFER_BYTES = 1024 * 1024 * 1024
 _MAX_CUDA_VIDEO_CONVERSION_CHUNK_BYTES = 128 * 1024 * 1024
 _MAX_PARALLEL_CUDA_VIDEO_SAVES = 2
 _cuda_video_buffer_cache_lock = threading.Lock()
-_cached_cuda_video_buffer: "_CudaMemfdVideoBuffer | None" = None
+_cached_cuda_video_buffer: "_CudaPinnedVideoBuffer | None" = None
 
 
-class _CudaMemfdVideoBuffer:
-    """CUDA-registered memfd mapping that stages raw frames for ffmpeg."""
+class _CudaPinnedVideoBuffer:
+    """Pinned host buffer that stages raw frames for ffmpeg."""
 
     def __init__(self, shape: tuple[int, ...]):
         self.shape = shape
         self.nbytes = int(np.prod(shape, dtype=np.int64))
-        self.fd = -1
-        self.mapping: mmap.mmap | None = None
-        self.array: np.ndarray | None = None
-        self.tensor: torch.Tensor | None = None
-        self._registered = False
-
-        try:
-            self.fd = os.memfd_create(
-                "sglang-video-frames",
-                flags=getattr(os, "MFD_CLOEXEC", 0),
-            )
-            os.ftruncate(self.fd, self.nbytes)
-            self.mapping = mmap.mmap(
-                self.fd,
-                self.nbytes,
-                flags=mmap.MAP_SHARED,
-                prot=mmap.PROT_READ | mmap.PROT_WRITE,
-            )
-            self.array = np.ndarray(shape, dtype=np.uint8, buffer=self.mapping)
-            error = torch.cuda.cudart().cudaHostRegister(
-                self.array.ctypes.data,
-                self.nbytes,
-                0,
-            )
-            if error != 0:
-                raise RuntimeError(f"cudaHostRegister failed: {error}")
-            self._registered = True
-            self.tensor = torch.from_numpy(self.array)
-            if not self.tensor.is_pinned():
-                raise RuntimeError("CUDA-registered memfd is not pinned")
-        except Exception:
+        self.tensor: torch.Tensor | None = torch.empty(
+            shape, dtype=torch.uint8, pin_memory=True
+        )
+        if not self.tensor.is_pinned():
             self.close()
-            raise
+            raise RuntimeError("Allocated host video buffer is not pinned")
+        self.array: np.ndarray | None = self.tensor.numpy()
 
     def view(self, shape: tuple[int, ...]) -> tuple[np.ndarray, torch.Tensor]:
         """The first bytes as ``shape``, an array and a pinned tensor."""
@@ -108,27 +81,15 @@ class _CudaMemfdVideoBuffer:
         )
 
     def close(self) -> None:
-        if self._registered and self.array is not None:
-            try:
-                torch.cuda.cudart().cudaHostUnregister(self.array.ctypes.data)
-            except Exception:
-                pass
-            self._registered = False
-        self.tensor = None
         self.array = None
-        if self.mapping is not None:
-            self.mapping.close()
-            self.mapping = None
-        if self.fd >= 0:
-            os.close(self.fd)
-            self.fd = -1
+        self.tensor = None
 
 
 @contextmanager
 def _acquire_cuda_video_buffer(shape: tuple[int, ...]):
     """A staging buffer as ``(array, pinned tensor)`` views of ``shape``. The
-    cached one serves every request it is large enough for: registering a new
-    one with CUDA costs ~20 ms on B300 at each change of frame size."""
+    cached one serves every request it is large enough for: allocating and
+    pinning a new host buffer costs ~20 ms on B300 at each change of frame size."""
     global _cached_cuda_video_buffer
 
     buffer = None
@@ -145,7 +106,7 @@ def _acquire_cuda_video_buffer(shape: tuple[int, ...]):
         stale_buffer.close()
 
     if buffer is None:
-        buffer = _CudaMemfdVideoBuffer(shape)
+        buffer = _CudaPinnedVideoBuffer(shape)
 
     try:
         yield buffer.view(shape)
@@ -429,7 +390,7 @@ class CudaVideoEncoder:
     """Encode [3, T, H, W] CUDA frames in [0, 1] to an MP4 as they arrive.
 
     ``write`` only queues the uint8 conversion on the current stream; a writer
-    thread stages each chunk in registered host memory and pipes it to ffmpeg,
+    thread stages each chunk in pinned host memory and pipes it to ffmpeg,
     so a caller that produces frames in pieces keeps its own GPU work going.
     """
 
@@ -456,7 +417,7 @@ class CudaVideoEncoder:
         elsewhere: the writer thread then calls it and starts ffmpeg once it
         returns, and the frames written until then wait in the queue.
         """
-        if not hasattr(os, "memfd_create") or device.type != "cuda":
+        if device.type != "cuda":
             return None
         if os.path.splitext(save_file_path)[1].lower() != ".mp4":
             return None
@@ -700,7 +661,7 @@ def _try_save_cuda_video_direct(
     output_compression: Optional[int],
     x264_preset: Optional[str] = None,
 ) -> bool:
-    """Stream CUDA RGB chunks to ffmpeg through a registered memfd."""
+    """Stream CUDA RGB chunks to ffmpeg through a pinned host buffer."""
     video, audio = _split_sample_audio(sample)
     if not (
         isinstance(video, torch.Tensor)

@@ -248,6 +248,37 @@ class TestStreamedEncode(CustomTestCase):
             self.assertEqual(rows.data_ptr(), address)
         utils._close_cached_cuda_video_buffer()
 
+    def test_cuda_video_encoder_works_without_memfd_create(self):
+        import os
+
+        from sglang.multimodal_gen.runtime.entrypoints import utils
+
+        video = self._video(64, 96)
+        utils._close_cached_cuda_video_buffer()
+        had_memfd = hasattr(os, "memfd_create")
+        orig_memfd = getattr(os, "memfd_create", None)
+        try:
+            if had_memfd:
+                delattr(os, "memfd_create")
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp, "no_memfd.mp4")
+                encoder = CudaVideoEncoder.open(
+                    str(path),
+                    device=video.device,
+                    height=64,
+                    width=96,
+                    fps=FPS,
+                    num_frames=video.shape[1],
+                )
+                self.assertIsNotNone(encoder)
+                encoder.write(video)
+                encoder.close()
+                self.assertTrue(path.exists() and path.stat().st_size > 0)
+        finally:
+            if had_memfd:
+                os.memfd_create = orig_memfd
+            utils._close_cached_cuda_video_buffer()
+
     def test_a_failed_encode_leaves_no_file(self):
         video = self._video(64, 96)
         with tempfile.TemporaryDirectory() as tmp:
