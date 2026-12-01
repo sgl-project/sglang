@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import msgspec
 import torch
 
+import sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller as hybrid_cc_module
 from sglang.srt.disaggregation.kv_events import (
     AllBlocksCleared,
     BlockRemoved,
@@ -355,6 +356,70 @@ class TestKvEventMetadataPlumbing(CustomTestCase):
         self.assertEqual(backend.pending_kv_events(), 0)
         self.assertEqual(backend.take_kv_events(), [])
         self.assertIsNone(backend.get_kv_hint_source())
+
+    def test_storage_hit_query_reuses_published_span_keys_only_when_complete(self):
+        """A publishing backend's kv_event_metadata is keyed by the span's storage
+        chain, so the hit query reads those keys instead of hashing again. A
+        partial map (an unverified prefix) or none must hash, or the query would
+        look up keys of the wrong pages."""
+        for metadata, hashed in (
+            ({"a": stored(), "b": stored()}, False),
+            ({"a": stored()}, True),
+            (None, True),
+        ):
+            with self.subTest(metadata=metadata and list(metadata)):
+                ctrl = HybridCacheController.__new__(HybridCacheController)
+                ctrl.page_size = 2
+                ctrl.storage_backend = MagicMock()
+                ctrl.storage_backend.batch_exists.return_value = 2
+                ctrl.storage_stop_event = threading.Event()
+                operation = SimpleNamespace(
+                    token_ids=[1, 2, 3, 4],
+                    last_hash="prior",
+                    prefix_keys=None,
+                    request_id="r-1",
+                    pool_transfers=None,
+                    pool_storage_result=MagicMock(),
+                    assume_stored=False,
+                    kv_event_metadata=metadata,
+                )
+                with (
+                    patch.object(
+                        hybrid_cc_module, "get_thread_caller_info", return_value=None
+                    ),
+                    patch.object(
+                        hybrid_cc_module,
+                        "get_storage_hash_str",
+                        return_value=["h0", "h1"],
+                    ) as hash_chain,
+                ):
+                    hash_value, _ = ctrl._storage_hit_query(operation)
+                expected = ["h0", "h1"] if hashed else ["a", "b"]
+                self.assertEqual(hash_chain.called, hashed)
+                self.assertEqual(hash_value, expected)
+                self.assertEqual(operation.all_hash_values, expected)
+
+    def test_storage_publishing_records_lora_names_on_every_shard(self):
+        """Every shard describes pages for a publishing backend, so each must
+        namespace LoRA pages like the publisher; otherwise the shards' identities
+        differ and the reducer withholds every LoRA page."""
+        from sglang.srt.managers.scheduler import Scheduler
+
+        for storage_publishes, expected in ((True, True), (False, False)):
+            with self.subTest(storage_publishes=storage_publishes):
+                scheduler = SimpleNamespace(
+                    kv_events_publisher=SimpleNamespace(
+                        enable_kv_cache_events=False,
+                        storage_publishes_kv_events=storage_publishes,
+                    ),
+                    tree_cache=SimpleNamespace(supports_prefix_sharing=lambda: True),
+                    kv_event_lora_names=MagicMock(),
+                )
+                request = SimpleNamespace(kv_hints=None)
+                Scheduler._record_kv_event_lora_name(scheduler, request, "adapter")
+                self.assertEqual(
+                    scheduler.kv_event_lora_names.register.called, expected
+                )
 
 
 class TestPrefixCacheHintSources(CustomTestCase):

@@ -111,7 +111,7 @@ def _sync_hicache_ready_counts(rank: int, init_file: str) -> None:
 
 
 def _sync_publishing_row_through_shm(rank: int, init_file: str) -> None:
-    # Its own processes: the per-process exchange cache keeps the first table's width.
+    # Fresh ranks: the per-process exchange cache keeps the first table's width.
     torch.distributed.init_process_group(
         backend="gloo", init_method=Path(init_file).as_uri(), rank=rank, world_size=2
     )
@@ -202,11 +202,10 @@ class TestHiCacheReadyCountsThroughShm(CustomTestCase):
         """A publishing backend's event column widens the dense storage row to 9
         values; the table is sized for it, so the row still skips the gloo reduce."""
         with TemporaryDirectory() as directory:
-            torch.multiprocessing.spawn(
+            fork_ranks(
                 _sync_publishing_row_through_shm,
                 args=(str(Path(directory) / "gloo-init"),),
                 nprocs=2,
-                join=True,
             )
 
 

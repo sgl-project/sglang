@@ -214,16 +214,18 @@ What SGLang reports at startup (`scheduler_infos` of the engine):
   (the configured topic plus `/owner/<sha256 of the owner>`), `block_size`
   and `format`.
 
-Events are single-page `BlockStored`/`BlockRemoved` with `ownership: "kvcr"`
-and medium `CPU_PINNED`, published from KVCR's native residency (not from an
-acknowledged write). A page is stored once every attention TP x CP shard holds
+Events are `BlockStored`/`BlockRemoved` with `ownership: "kvcr"` and medium
+`CPU_PINNED`, published from KVCR's native residency (not from an acknowledged
+write). Each page is decided on its own; like SGLang's other events, the stream
+may combine consecutive pages into one event (a parent-to-child chain of
+stores, or removals). A page is stored once every attention TP x CP shard holds
 it (the writer alone with `share_replicated_kv`) in every pool that must hold
 all pages (trailing SWA/Mamba/state pools are not advertised), and removed as
 soon as any shard drops it. `/flush_cache` leaves KVCR DRAM and these events in
 place: its `AllBlocksCleared` carries no ownership, and Dynamo clears only the
-worker's own residency for it. Event identities
-come from the HiCache tree backups and prefetches that move a page; a page
-resident only through a decode-side offload backup is not advertised.
+worker's own residency for it. Event identities come from the HiCache tree
+backups and prefetches that move a page; a page resident only through a
+decode-side offload backup is not advertised.
 
 End to end with Dynamo: start `python -m dynamo.kv_state_agent` in the
 workers' namespace, then the frontend with the `kvcr` worker-selection policy,
@@ -257,7 +259,10 @@ the backend must be configured at launch (no runtime attach or detach).
 Inventory is process-local and starts empty: each page is announced once, so
 pages stored before the worker attaches to the state agent stay unknown to the
 router, and a dropped event (a ZMQ sequence gap) stops the inventory until the
-worker restarts. Warm KVCR only after the worker is attached.
+worker restarts. Warm KVCR only after the worker is attached. With KVCR 0.2.0,
+a rank whose progress stalls past `operation_timeout_ms` stops serving peers
+until restart (logged as an error), but its residency stays advertised, so the
+router keeps hinting it: restart such a worker.
 
 ## Failure handling
 
@@ -288,6 +293,7 @@ own write is still running past its abandonment deadline exits as well.
 ```bash
 python test/registered/unit/mem_cache/test_kvcr_storage.py -v
 python test/registered/unit/mem_cache/test_kvcr_endpoints.py -v
+python test/registered/unit/mem_cache/test_storage_inventory.py -v
 ```
 
 Most of these CPU tests replace the native transport with a byte-copying fake

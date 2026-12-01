@@ -16,8 +16,9 @@ from sglang.srt.disaggregation.kv_events import (
 # Dynamo's KV state agent accepts exactly this owner name for KVCR residency
 # and fails the whole event source on any other value.
 KVCR_OWNERSHIP = "kvcr"
-# KVCR's local DRAM holds deposits in HiCache-registered pinned host memory.
-# Dynamo maps CPU_PINNED to its HostPinned tier, which KVCR events may use.
+# KVCR's local DRAM tier (its own host allocation). StorageMedium.CPU is
+# "CPU_PINNED" on the wire, which Dynamo maps to HostPinned, a tier it accepts
+# for kvcr ownership.
 KVCR_MEDIUM = StorageMedium.CPU
 
 

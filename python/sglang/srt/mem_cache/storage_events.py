@@ -23,8 +23,9 @@ class StorageEventReducer:
 
     Fails closed: an event it cannot use is dropped, and a page whose shards
     disagree on its identity is withheld (and removed if it was published)
-    until every shard has dropped it. Either is logged, never raised, since
-    this runs on the scheduler thread.
+    until every shard has dropped it. Either is logged, not raised, since this
+    runs on the scheduler thread; only cyclic prefix metadata, which no tree
+    can produce, raises.
     """
 
     def __init__(self, shard_count: int):

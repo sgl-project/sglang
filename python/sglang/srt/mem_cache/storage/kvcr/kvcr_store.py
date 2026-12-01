@@ -343,7 +343,14 @@ class KVCRStore(HiCacheStorage):
                 )
             # The state agent subscribes to the events on this host.
             require_routable_host(self._control[0])
-        self._inventory = KVCRInventory() if self.publishes_kv_events else None
+        # Only shards whose events the reducer joins keep an inventory: with
+        # share_replicated_kv that is the writer alone. Every rank still reports
+        # publishes_kv_events, so all take the same sync and drain path.
+        self._inventory = (
+            KVCRInventory()
+            if self.publishes_kv_events and (not self._shared or self._writer)
+            else None
+        )
         # Each attention TP x CP rank stores its own shard (no PP, no DCP), and a
         # page is advertised once every shard holds it. Shared replicated pools
         # live on the first shard alone; the others are its replicas.
@@ -777,6 +784,8 @@ class KVCRStore(HiCacheStorage):
             # peer, including this replica's other ranks, then misses here.
             # 0.2.0 reports it only as this RuntimeError message (from
             # dangling_ops.check_source_progress); re-check it on a KVCR bump.
+            # With publish_inventory the router keeps hinting this worker's
+            # still-advertised residency, so restart it.
             logger.error("KVCR stopped serving peers until restart: %s", error)
             return
         logger.warning("KVCR resilience event: %s", error)
