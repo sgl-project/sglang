@@ -373,7 +373,24 @@ def rocm_absorb_v_bmm(
                 and _vab.covered(attn_output, attn.w_vc)
             ):
                 # the monokernel's decode-sized batch: one launch, what the bmm writes
-                _vab.mla_v_absorb(attn_output, attn.w_vc, _bmm_buf)
+                _fused_gate = None
+                if (
+                    _is_gfx95_supported
+                    and not _is_block_scale_fp8(attn.o_proj)
+                    and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+                    and not is_kv_b_lora_active(attn)
+                ):
+                    from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import (
+                        consume_mla_output_gate_hip,
+                    )
+
+                    _fused_gate = consume_mla_output_gate_hip(
+                        attn,
+                        tokens=attn_output.shape[0],
+                        heads=attn.num_local_heads,
+                        v_dim=attn.w_vc.shape[2],
+                    )
+                _vab.mla_v_absorb(attn_output, attn.w_vc, _bmm_buf, gate=_fused_gate)
             elif _use_gfx1250_absorb_bmm and _gfx1250_absorb_bmm_ok(
                 x=attn_output, w=attn.w_vc, w_scale=attn.w_scale
             ):

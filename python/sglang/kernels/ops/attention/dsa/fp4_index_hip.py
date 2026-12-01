@@ -29,6 +29,7 @@ SCALE_PAGE_BYTES = PAGE_KEYS * HEAD_DIM // 32
 # a gathered key: 64 payload bytes, then its 4 exponents in chunk order
 ROW_BYTES = HEAD_DIM // 2 + HEAD_DIM // 32
 _Q_HEADS_PER_PROGRAM = 16
+_FRONT_Q_HEADS_PER_PROGRAM = 4
 
 
 @dataclass(frozen=True)
@@ -60,7 +61,9 @@ class Fp4IndexKeys(NamedTuple):
 
 
 @triton.jit
-def _q_fp4_head_gate_kernel(
+def _pack_q_fp4_head_gate_block(
+    t,
+    g,
     Q,
     G,
     QP,
@@ -74,8 +77,7 @@ def _q_fp4_head_gate_kernel(
 ):
     # HB of a token's heads, as quantize_fp4_indexer_row quantizes each of them; the
     # scale tile spans 64 heads and AITER reads the unused slots, which get 0
-    t = tl.program_id(0)
-    h = tl.program_id(1) * HB + tl.arange(0, HB)
+    h = g * HB + tl.arange(0, HB)
     live = h < HEADS
     values = tl.load(
         Q + (t * HEADS + h)[:, None] * 128 + tl.arange(0, 128)[None, :],
@@ -105,6 +107,51 @@ def _q_fp4_head_gate_kernel(
     gate = (gate * GATE_SCALE).to(tl.bfloat16).to(tl.float32)
     tl.store(
         W + t * HEADS + h, (gate * SOFTMAX_SCALE).to(W.dtype.element_ty), mask=live
+    )
+
+
+@triton.jit
+def _quant_store_fp4_index_k_row(values, loc, PAYLOAD, SCALE):
+    v0, v1 = tl.split(tl.reshape(values, (64, 2)))
+    packed, packed_sf = quantize_fp4_indexer_row(
+        values, v0, v1, BLOCK_N=128, GROUP_N=32, RNE=True
+    )
+    page, slot = loc // 64, loc % 64
+    byte = tl.arange(0, 64)
+    tl.store(PAYLOAD + page * 4096 + byte // 16 * 1024 + slot * 16 + byte % 16, packed)
+    chunks = tl.arange(0, 4)
+    tl.store(
+        SCALE + page * 256 + chunks * 64 + slot % 16 * 4 + slot // 16,
+        ((packed_sf >> (8 * chunks)) & 0xFF).to(tl.uint8),
+    )
+
+
+@triton.jit
+def _q_fp4_head_gate_kernel(
+    Q,
+    G,
+    QP,
+    QS,
+    W,
+    HEADS: tl.constexpr,
+    GATE_STRIDE: tl.constexpr,
+    GATE_SCALE: tl.constexpr,
+    SOFTMAX_SCALE: tl.constexpr,
+    HB: tl.constexpr,
+):
+    _pack_q_fp4_head_gate_block(
+        tl.program_id(0),
+        tl.program_id(1),
+        Q,
+        G,
+        QP,
+        QS,
+        W,
+        HEADS,
+        GATE_STRIDE,
+        GATE_SCALE,
+        SOFTMAX_SCALE,
+        HB,
     )
 
 
@@ -154,18 +201,7 @@ def _store_fp4_index_k_kernel(K, LOC, PAYLOAD, SCALE, K_STRIDE: tl.constexpr):
     if loc < 0:
         return
     values = tl.load(K + t * K_STRIDE + tl.arange(0, 128)).to(tl.float32)
-    v0, v1 = tl.split(tl.reshape(values, (64, 2)))
-    packed, packed_sf = quantize_fp4_indexer_row(
-        values, v0, v1, BLOCK_N=128, GROUP_N=32, RNE=True
-    )
-    page, slot = loc // 64, loc % 64
-    byte = tl.arange(0, 64)
-    tl.store(PAYLOAD + page * 4096 + byte // 16 * 1024 + slot * 16 + byte % 16, packed)
-    chunks = tl.arange(0, 4)
-    tl.store(
-        SCALE + page * 256 + chunks * 64 + slot % 16 * 4 + slot // 16,
-        ((packed_sf >> (8 * chunks)) & 0xFF).to(tl.uint8),
-    )
+    _quant_store_fp4_index_k_row(values, loc, PAYLOAD, SCALE)
 
 
 def store_fp4_index_k(
@@ -180,6 +216,173 @@ def store_fp4_index_k(
     tokens = min(key.shape[0], loc.shape[0])
     if tokens:
         _store_fp4_index_k_kernel[(tokens,)](key, loc, payload, scale, key.stride(0))
+
+
+@triton.jit
+def _fp4_k_norm_store_and_q_head_gate_kernel(
+    K,
+    KN_W,
+    KN_B,
+    LOC,
+    K_PAYLOAD,
+    K_SCALE,
+    Q,
+    G,
+    QP,
+    QS,
+    W,
+    Q_TOKENS,
+    K_TOKENS,
+    K_STRIDE: tl.constexpr,
+    KN_EPS,
+    HEADS: tl.constexpr,
+    GATE_STRIDE: tl.constexpr,
+    GATE_SCALE: tl.constexpr,
+    SOFTMAX_SCALE: tl.constexpr,
+    HB: tl.constexpr,
+    Q_GROUPS: tl.constexpr,
+):
+    t = tl.program_id(0)
+    g = tl.program_id(1)
+    if g == Q_GROUPS:
+        if t >= K_TOKENS:
+            return
+        loc = tl.load(LOC + t).to(tl.int64)
+        if loc < 0:
+            return
+        cols = tl.arange(0, 128)
+        # 2D [1, 128] axis=1 reduction matches Fp32LayerNormHip / layernorm_gated tree order.
+        x = tl.load(K + t * K_STRIDE + cols[None, :]).to(tl.float32)
+        mean = tl.sum(x, axis=1) / 128.0
+        xbar = x - mean[:, None]
+        var = tl.sum(xbar * xbar, axis=1) / 128.0
+        rstd = tl.rsqrt(var + KN_EPS)
+        w = tl.load(KN_W + cols).to(tl.float32)
+        b = tl.load(KN_B + cols).to(tl.float32)
+        values = tl.reshape(
+            ((x - mean[:, None]) * rstd[:, None] * w[None, :] + b[None, :])
+            .to(tl.bfloat16)
+            .to(tl.float32),
+            (128,),
+        )
+        _quant_store_fp4_index_k_row(values, loc, K_PAYLOAD, K_SCALE)
+        return
+
+    if t >= Q_TOKENS:
+        return
+    _pack_q_fp4_head_gate_block(
+        t,
+        g,
+        Q,
+        G,
+        QP,
+        QS,
+        W,
+        HEADS,
+        GATE_STRIDE,
+        GATE_SCALE,
+        SOFTMAX_SCALE,
+        HB,
+    )
+
+
+def indexer_fp4_front_prenorm(
+    *,
+    key: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_bias: torch.Tensor,
+    norm_eps: float,
+    k_payload: torch.Tensor,
+    k_scale: torch.Tensor,
+    loc: torch.Tensor,
+    query: torch.Tensor,
+    gate: torch.Tensor,
+    softmax_scale: float,
+) -> tuple[Fp4IndexQuery, torch.Tensor]:
+    """Fused k_norm + MXFP4 index-K store + MXFP4 indexer Q/gate pack in one launch.
+
+    Coverage: gfx950 HIP; BF16 key [Tk, 128], query [Tq, H, 128], gate [Tq, H] with
+    H % 16 == 0 and H <= 64; FP32 affine LayerNorm with bias (length 128); contiguous
+    64-key uint8 page buffers (4096 B payload, 256 B scale); int32/int64 loc (< 0 skips).
+    Single-warp 2D [1, 128] reduction matches Fp32LayerNormHip's single-row decode/verify
+    kernel (rows_per_block=1) bit-for-bit; larger multi-row Fp32LayerNormHip tiles differ
+    only by FP32 non-associativity. Rejects non-contiguous page buffers or mismatched devices.
+    """
+    device = query.device
+    assert (
+        query.is_cuda
+        and key.device == device
+        and norm_weight.device == device
+        and norm_bias.device == device
+        and loc.device == device
+        and k_payload.device == device
+        and k_scale.device == device
+        and gate.device == device
+    )
+    assert key.dtype == torch.bfloat16
+    assert key.ndim == 2 and key.shape[-1] == HEAD_DIM and key.stride(-1) == 1
+    assert (
+        norm_weight.dtype == torch.float32
+        and norm_bias.dtype == torch.float32
+        and norm_weight.shape == (HEAD_DIM,)
+        and norm_bias.shape == (HEAD_DIM,)
+        and norm_weight.is_contiguous()
+        and norm_bias.is_contiguous()
+    )
+    assert (
+        loc.ndim == 1
+        and loc.is_contiguous()
+        and loc.dtype in (torch.int32, torch.int64)
+    )
+    assert k_payload.dtype == k_scale.dtype == torch.uint8
+    assert k_payload.is_contiguous() and k_scale.is_contiguous()
+    assert k_payload.shape[1:] == (PAYLOAD_PAGE_BYTES,) and k_scale.shape[1:] == (
+        SCALE_PAGE_BYTES,
+    )
+    assert query.dtype == torch.bfloat16
+    assert query.ndim == 3 and query.shape[-1] == HEAD_DIM and query.is_contiguous()
+    tokens, heads, _ = query.shape
+    assert heads % 16 == 0 and heads <= 64, (
+        f"{heads} heads: AITER takes 16-head groups up to 64"
+    )
+    assert gate.dtype == torch.bfloat16
+    assert gate.shape == (tokens, heads) and gate.stride(-1) == 1
+    q_payload = torch.empty(
+        (tokens, heads, HEAD_DIM // 2), dtype=torch.uint8, device=device
+    )
+    q_scale = torch.empty((tokens, 1, 4, 16, 4), dtype=torch.uint8, device=device)
+    weights = torch.empty((tokens, heads, 1), dtype=torch.float32, device=device)
+    k_tokens = min(key.shape[0], loc.shape[0])
+    rows = max(tokens, k_tokens)
+    if rows:
+        hb = _FRONT_Q_HEADS_PER_PROGRAM
+        q_groups = 64 // hb
+        grid_y = q_groups + (1 if k_tokens > 0 else 0)
+        _fp4_k_norm_store_and_q_head_gate_kernel[(rows, grid_y)](
+            key,
+            norm_weight,
+            norm_bias,
+            loc,
+            k_payload,
+            k_scale,
+            query,
+            gate,
+            q_payload,
+            q_scale,
+            weights,
+            tokens,
+            k_tokens,
+            key.stride(0),
+            float(norm_eps),
+            heads,
+            gate.stride(0),
+            heads**-0.5,
+            softmax_scale,
+            hb,
+            q_groups,
+            num_warps=1,
+        )
+    return Fp4IndexQuery(q_payload, q_scale), weights
 
 
 @triton.jit

@@ -226,5 +226,217 @@ class TestGfx1250FusedRopeCall(_Gfx1250Case):
             torch.testing.assert_close(table[position], expected(position * inv_freq))
 
 
+class TestKimiK3OutputGateFusionHip(CustomTestCase):
+    """Runtime lifecycle of Kimi-K3 MLA output gate fusion on gfx950."""
+
+    def test_skip_empty_fork_and_single_consume_including_noncontig_gate(self):
+        """_fork_output_gate skips empty stream forks when _mono_pre holds gate;
+        consume_mla_output_gate_hip consumes once, never reruns g_proj on rejection
+        or non-unit inner stride gate output."""
+        from sglang.srt.models.kimi_k3 import KimiK3MLAAttention
+        from sglang.srt.models.kimi_k3_amd.kimi_k3_hip import (
+            consume_mla_output_gate_hip,
+            has_mono_output_gate_hip,
+            mono_output_gate_hip,
+        )
+
+        class _GateStub(KimiK3MLAAttention):
+            def __init__(self, *, o_proj, g_proj, gate_alt_stream, mono_pre=None):
+                torch.nn.Module.__init__(self)
+                self.use_output_gate = True
+                self._gate_hidden_states = None
+                self._gate_computed = None
+                self._gate_pending_stream = None
+                self._gate_alt_stream = gate_alt_stream
+                self._gate_bs_limit = 64
+                self.o_proj = o_proj
+                self.g_proj = g_proj
+                if mono_pre is not None:
+                    self.__dict__["_mono_pre"] = mono_pre
+
+        tokens, heads, v_dim = 8, 12, 128
+        gate = torch.randn(tokens, heads * v_dim, dtype=torch.bfloat16)
+        fake_stream = mock.MagicMock()
+        attn = _GateStub(
+            o_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+            g_proj=None,
+            gate_alt_stream=fake_stream,
+            mono_pre={"gate": gate},
+        )
+        attn._gate_hidden_states = torch.empty(tokens, 7168, dtype=torch.bfloat16)
+
+        with (
+            mock.patch("sglang.srt.models.kimi_k3._is_gfx95", True),
+            mock.patch(
+                "sglang.srt.models.kimi_k3.has_mono_output_gate_hip",
+                has_mono_output_gate_hip,
+                create=True,
+            ),
+            mock.patch(
+                "sglang.srt.models.kimi_k3.mono_output_gate_hip",
+                mono_output_gate_hip,
+                create=True,
+            ),
+            mock.patch(
+                "sglang.srt.models.kimi_k3.get_is_capture_mode", return_value=True
+            ),
+        ):
+            attn._fork_output_gate(attn._gate_hidden_states)
+            self.assertIsNone(attn._gate_pending_stream)
+            self.assertEqual(fake_stream.wait_stream.call_count, 0)
+
+            got = consume_mla_output_gate_hip(
+                attn, tokens=tokens, heads=heads, v_dim=v_dim
+            )
+        self.assertIs(got, gate)
+        self.assertIsNone(attn._gate_hidden_states)
+        self.assertIsNone(
+            consume_mla_output_gate_hip(attn, tokens=tokens, heads=heads, v_dim=v_dim)
+        )
+
+        # Non-unit inner stride from g_proj must be made contiguous and consumed once.
+        noncontig_gate = torch.randn(
+            heads * v_dim, tokens, dtype=torch.bfloat16
+        ).transpose(0, 1)
+        self.assertNotEqual(noncontig_gate.stride(-1), 1)
+        g_proj_calls = []
+
+        def fake_g_proj(hidden):
+            g_proj_calls.append(hidden)
+            return noncontig_gate, None
+
+        fake_g_proj.weight = torch.empty(heads * v_dim, 7168, dtype=torch.bfloat16)
+        attn2 = _GateStub(
+            o_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+            g_proj=fake_g_proj,
+            gate_alt_stream=None,
+        )
+        attn2._gate_hidden_states = torch.empty(tokens, 7168, dtype=torch.bfloat16)
+        got2 = consume_mla_output_gate_hip(
+            attn2, tokens=tokens, heads=heads, v_dim=v_dim
+        )
+        self.assertEqual(len(g_proj_calls), 1)
+        self.assertIsNotNone(got2)
+        self.assertEqual(got2.stride(-1), 1)
+        self.assertTrue(torch.equal(got2, noncontig_gate))
+        self.assertIsNone(attn2._gate_hidden_states)
+
+        # Incompatible g_proj output width must be rejected before invoking g_proj.
+        g_proj_bad = mock.MagicMock()
+        g_proj_bad.weight = torch.empty(heads * v_dim + 16, 7168, dtype=torch.bfloat16)
+        attn3 = _GateStub(
+            o_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+            g_proj=g_proj_bad,
+            gate_alt_stream=None,
+        )
+        attn3._gate_hidden_states = torch.empty(tokens, 7168, dtype=torch.bfloat16)
+        self.assertIsNone(
+            consume_mla_output_gate_hip(attn3, tokens=tokens, heads=heads, v_dim=v_dim)
+        )
+        self.assertEqual(g_proj_bad.call_count, 0)
+        self.assertIsNotNone(attn3._gate_hidden_states)
+
+        # Post-projection rejection (e.g., FP32 gate output despite BF16 weights) must
+        # hand the computed gate to the fallback without calling g_proj a second time.
+        fp32_gate = torch.randn(tokens, heads * v_dim, dtype=torch.float32)
+        fp32_calls = []
+
+        def fake_fp32_g_proj(hidden):
+            fp32_calls.append(hidden)
+            return fp32_gate, None
+
+        fake_fp32_g_proj.weight = torch.empty(heads * v_dim, 7168, dtype=torch.bfloat16)
+        attn4 = _GateStub(
+            o_proj=SimpleNamespace(weight=torch.empty(1, dtype=torch.bfloat16)),
+            g_proj=fake_fp32_g_proj,
+            gate_alt_stream=None,
+        )
+        attn4._gate_hidden_states = torch.empty(tokens, 7168, dtype=torch.bfloat16)
+        self.assertIsNone(
+            consume_mla_output_gate_hip(attn4, tokens=tokens, heads=heads, v_dim=v_dim)
+        )
+        self.assertIs(attn4._compute_output_gate(attn4._gate_hidden_states), fp32_gate)
+        self.assertEqual(len(fp32_calls), 1)
+
+
+class TestFuseFp4IndexFrontGate(CustomTestCase):
+    def test_excludes_layer_split_pool_direct_and_wrapped(self):
+        """fuse_fp4_index_front rejects LayerSplitDSATokenToKVPool directly or inside
+        HybridLinearKVPool, and rejects plain LayerNorm (requires Fp32LayerNormHip)."""
+        from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+        from sglang.srt.layers.layernorm import LayerNorm
+        from sglang.srt.mem_cache.dsa_cache_layer_split import (
+            LayerSplitDSATokenToKVPool,
+        )
+        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        kn = dsa_indexer_hip.Fp32LayerNormHip(128, dtype=torch.float32, eps=1e-6)
+        indexer = SimpleNamespace(
+            fp4_index_k=True,
+            skip_rope=True,
+            bf16_head_gate=True,
+            head_dim=128,
+            block_size=128,
+            k_norm=kn,
+        )
+        fb = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+
+        direct_split = LayerSplitDSATokenToKVPool.__new__(LayerSplitDSATokenToKVPool)
+        direct_split.index_page_size = 64
+
+        wrapped_split = HybridLinearKVPool.__new__(HybridLinearKVPool)
+        wrapped_split.full_kv_pool = direct_split
+        wrapped_split.page_size = 64
+
+        plain_pool = SimpleNamespace(index_page_size=64)
+
+        with mock.patch("sglang.srt.layers.cp.utils.is_cp_active", return_value=False):
+            with mock.patch(
+                "sglang.srt.model_executor.forward_context.get_token_to_kv_pool",
+                return_value=plain_pool,
+            ):
+                self.assertTrue(dsa_indexer_hip.fuse_fp4_index_front(indexer, fb))
+                indexer_plain_ln = SimpleNamespace(
+                    **{
+                        **indexer.__dict__,
+                        "k_norm": LayerNorm(128, dtype=torch.float32),
+                    }
+                )
+                self.assertFalse(
+                    dsa_indexer_hip.fuse_fp4_index_front(indexer_plain_ln, fb)
+                )
+            with mock.patch(
+                "sglang.srt.model_executor.forward_context.get_token_to_kv_pool",
+                return_value=direct_split,
+            ):
+                self.assertFalse(dsa_indexer_hip.fuse_fp4_index_front(indexer, fb))
+            with mock.patch(
+                "sglang.srt.model_executor.forward_context.get_token_to_kv_pool",
+                return_value=wrapped_split,
+            ):
+                self.assertFalse(dsa_indexer_hip.fuse_fp4_index_front(indexer, fb))
+            with (
+                mock.patch(
+                    "sglang.srt.model_executor.forward_context.get_token_to_kv_pool",
+                    return_value=plain_pool,
+                ),
+                mock.patch(
+                    "sglang.kernels.ops.attention.fla.layernorm_gated.calc_rows_per_block",
+                    side_effect=lambda m, _dev: 1 if m <= 512 else 2,
+                ),
+            ):
+                self.assertTrue(
+                    dsa_indexer_hip.fuse_fp4_index_front(
+                        indexer, fb, num_rows=512, device=torch.device("cuda", 0)
+                    )
+                )
+                self.assertFalse(
+                    dsa_indexer_hip.fuse_fp4_index_front(
+                        indexer, fb, num_rows=576, device=torch.device("cuda", 0)
+                    )
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

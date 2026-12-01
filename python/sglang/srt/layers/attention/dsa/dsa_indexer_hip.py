@@ -385,6 +385,95 @@ def store_index_k_prenorm(indexer, forward_batch, layer_id: int, key) -> None:
     )
 
 
+def fp4_index_front_static_ok(indexer) -> bool:
+    """Init-static portion of ``fuse_fp4_index_front`` (model/indexer geometry)."""
+    kn = indexer.k_norm
+    return (
+        indexer.fp4_index_k
+        and indexer.skip_rope
+        and indexer.bf16_head_gate
+        and indexer.head_dim == 128
+        and indexer.block_size == 128
+        and isinstance(kn, Fp32LayerNormHip)
+        and kn.use_bias
+        and kn.elementwise_affine
+        and kn.weight.dtype == torch.float32
+        and kn.bias.dtype == torch.float32
+    )
+
+
+def fuse_fp4_index_front(
+    indexer,
+    forward_batch,
+    *,
+    num_rows: Optional[int] = None,
+    device: Optional[torch.device] = None,
+    static_ok: Optional[bool] = None,
+) -> bool:
+    """Whether the FP4 indexer's k_norm, key store, and query/gate pack run in one launch."""
+    from sglang.kernels.ops.attention.fla.layernorm_gated import calc_rows_per_block
+    from sglang.srt.layers.cp.utils import is_cp_active
+    from sglang.srt.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
+    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+    from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+
+    if static_ok is None:
+        static_ok = fp4_index_front_static_ok(indexer)
+    if not static_ok:
+        return False
+    mode = forward_batch.forward_mode
+    if not (
+        (mode.is_decode_or_idle() or mode.is_target_verify())
+        and not is_cp_active(forward_batch)
+    ):
+        return False
+    if num_rows is not None and num_rows > 0:
+        row_device = device if device is not None else indexer.k_norm.weight.device
+        if row_device.type == "cuda" and calc_rows_per_block(num_rows, row_device) != 1:
+            return False
+    pool = get_token_to_kv_pool()
+    inner_pool = pool.full_kv_pool if isinstance(pool, HybridLinearKVPool) else pool
+    return pool.index_page_size == 64 and not isinstance(
+        inner_pool, LayerSplitDSATokenToKVPool
+    )
+
+
+def fp4_index_front_prenorm(
+    indexer,
+    forward_batch,
+    layer_id: int,
+    key: torch.Tensor,
+    query: torch.Tensor,
+    gate: torch.Tensor,
+) -> Tuple[Any, torch.Tensor]:
+    """Fused k_norm + FP4 index-K store + FP4 indexer Q/gate pack in one launch."""
+    from sglang.kernels.ops.attention.dsa import fp4_index_hip
+    from sglang.srt.layers.attention.dsa.dsa_indexer import _index_k_dcp
+    from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+
+    pool = get_token_to_kv_pool()
+    out_loc = forward_batch.out_cache_loc
+    dcp_size, dcp_rank = _index_k_dcp()
+    if dcp_size > 1:
+        out_loc = dcp_local_store_loc(
+            forward_batch, layer_id, out_loc, dcp_size, dcp_rank
+        )
+    kn = indexer.k_norm
+    k_payload, k_scale = pool.get_index_k_fp4_buffers(layer_id)
+    return fp4_index_hip.indexer_fp4_front_prenorm(
+        key=key,
+        norm_weight=kn.weight,
+        norm_bias=kn.bias,
+        norm_eps=kn.variance_epsilon,
+        k_payload=k_payload,
+        k_scale=k_scale,
+        loc=out_loc.contiguous(),
+        query=query.view(-1, indexer.n_heads, indexer.head_dim),
+        gate=gate,
+        softmax_scale=indexer.softmax_scale,
+    )
+
+
 def fp4_request_rows(
     forward_batch, layer_id: int, block_tables: torch.Tensor, q_offset: int, next_n: int
 ) -> Tuple[torch.Tensor, torch.Tensor]:

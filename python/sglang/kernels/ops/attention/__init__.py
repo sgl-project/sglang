@@ -820,6 +820,14 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
     )
 )
+register_kernel(
+    KernelSpec(
+        op="attention.indexer_fp4_front_prenorm",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.dsa.fp4_index_hip:indexer_fp4_front_prenorm",
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
 
 for _op, _module in (
     ("finish_prefill_indexer_topk", "fp4_indexer"),
