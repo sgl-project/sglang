@@ -19,6 +19,7 @@ from sglang.srt.managers.uniboost_gamma_ada import (
     GAMMA_ADA_REFIT_EVERY,
     GammaAdaController,
 )
+from sglang.srt.runtime_context import get_context
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -274,6 +275,101 @@ class TestUniboostChunkLimit(UniboostTestBase):
         self.assertEqual(
             self.chunk_limit(make_policy(), [FakeReq("short", 1000)]), 8192 - 1008
         )
+
+
+class TestUniboostWithPriority(UniboostTestBase):
+    def make_policy(self, *, low_values_first=False, cache_disabled=True):
+        return SchedulePolicy(
+            "uniboost",
+            FakeTreeCache(disable=cache_disabled),
+            enable_hierarchical_cache=False,
+            enable_priority_scheduling=True,
+            schedule_low_priority_values_first=low_values_first,
+        )
+
+    def make_req(self, rid, prompt_len, *, priority, **kwargs):
+        req = FakeReq(rid, prompt_len, **kwargs)
+        req.priority = priority
+        return req
+
+    def run_pass(self, policy, queue):
+        matched = []
+
+        def fake_match(req, tree_cache, token_ids=None):
+            matched.append(req.rid)
+            req.last_node = object()
+
+        with patch.object(schedule_policy, "match_kv_cache", side_effect=fake_match):
+            queue[:] = policy.calc_priority(queue)
+        return matched
+
+    def test_priority_outranks_boost(self):
+        queue = [
+            self.make_req("low_short", 100, priority=0),
+            self.make_req("high_long", 20000, priority=10),
+            self.make_req("high_short", 100, priority=10),
+        ]
+        self.assertEqual(
+            sorted_rids(self.make_policy(), queue),
+            ["high_short", "high_long", "low_short"],
+        )
+        self.assertEqual(
+            sorted_rids(self.make_policy(low_values_first=True), queue),
+            ["low_short", "high_short", "high_long"],
+        )
+
+    def test_deferred_request_stays_ahead_of_lower_priority(self):
+        # "high_long" shares an uncached prefix led by "high_short": it waits at
+        # the end of its own priority, not behind every low-priority request.
+        lows = [
+            self.make_req(f"low{i}", 1000, priority=0, arrival=101.0 + i)
+            for i in range(UNIBOOST_MATCH_WINDOW_SIZE)
+        ]
+        queue = [
+            self.make_req("high_long", 20000, priority=10, shared_prefix=True),
+            self.make_req("high_short", 1050, priority=10, shared_prefix=True),
+        ] + lows
+        self.run_pass(self.make_policy(cache_disabled=False), queue)
+        self.assertEqual(
+            [r.rid for r in queue[:3]], ["high_short", "high_long", "low0"]
+        )
+
+    def test_shared_prefix_leader_is_highest_priority(self):
+        queue = [
+            self.make_req("low_short", 1050, priority=0, shared_prefix=True),
+            self.make_req("high_long", 20000, priority=10, shared_prefix=True),
+            self.make_req("high_other", 20000, priority=10, arrival=101.0),
+        ]
+        self.run_pass(self.make_policy(cache_disabled=False), queue)
+        self.assertEqual(
+            [r.rid for r in queue], ["high_long", "high_other", "low_short"]
+        )
+
+    def test_chunk_limit_skips_lower_priority_requests(self):
+        chunked = self.make_req("chunked", 0, priority=10)
+        chunked.full_untruncated_fill_ids = list(range(30000))
+        chunked.prefix_len = 0
+        with patch.object(PrefillAdder, "_replay_len", return_value=0):
+            limit = self.make_policy().shortest_prefill_chunk_limit(
+                chunked,
+                [self.make_req("low_short", 1000, priority=0)],
+                8192,
+                16,
+                processed_tokens=0,
+            )
+        self.assertIsNone(limit)
+
+    def test_decode_server_does_not_match(self):
+        """A PD decode server sorts by priority only; matching would overwrite
+        the prefix_len and last_node set at prealloc or retraction."""
+        queue = [
+            self.make_req("low", 100, priority=0),
+            self.make_req("high", 20000, priority=10, arrival=101.0),
+        ]
+        with get_context().override_server_args(disaggregation_mode="decode"):
+            matched = self.run_pass(self.make_policy(cache_disabled=False), queue)
+        self.assertEqual(matched, [])
+        self.assertEqual([r.rid for r in queue], ["high", "low"])
 
 
 if __name__ == "__main__":
