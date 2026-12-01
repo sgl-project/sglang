@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional
 
-from sglang.srt.mem_cache import hicache_fp4_host
+from sglang.srt.mem_cache import hicache_compress, hicache_fp4_host
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -144,8 +144,31 @@ def _resolve_deepseek_v4_layer_mappings(
     )
 
 
-def _mha_host_inputs(pool, drafts=(), fp4_host=False):
+def _mha_host_inputs(pool, drafts=(), fp4_host=False, compress_capacity=None):
     info = pool.get_device_pool_infos()[0].buffer_info
+    if compress_capacity is not None:
+        # SGLANG_HICACHE_COMPRESS: lossless entropy-coded host slots, sized by the caller.
+        from sglang.srt.mem_cache.pool_host.compressed import (
+            CompressedMHATokenToKVPoolHost,
+        )
+
+        return (
+            CompressedMHATokenToKVPoolHost,
+            info,
+            dict(
+                device_capacity_tokens=(
+                    pool.size
+                    if pool.host_capacity_tokens is None
+                    else pool.host_capacity_tokens
+                ),
+                start_layer=pool.start_layer,
+                end_layer=pool.end_layer,
+                draft_buffer_infos=tuple(
+                    draft.get_device_pool_infos()[0].buffer_info for draft in drafts
+                ),
+                host_token_capacity=compress_capacity,
+            ),
+        )
     if fp4_host:
         # SGLANG_HICACHE_FP4_HOST_KV: the host keeps an NVFP4 copy of the FP8 device rows.
         from sglang.srt.mem_cache.pool_host.mha_fp8_nvfp4 import (
@@ -197,6 +220,7 @@ def build_kv_host_pool(
     mtp_draft_device_pools: tuple[Any, ...] = (),
     pool_label: str = "kv",
     fp4_host: bool = False,
+    compress_capacity: Optional[int] = None,
 ):
     if use_mla is None:
         use_mla = is_mla_pool(kv_pool)
@@ -206,7 +230,10 @@ def build_kv_host_pool(
         mha_kwargs = {}
     else:
         kv_host_pool_cls, host_input, mha_kwargs = _mha_host_inputs(
-            kv_pool, mtp_draft_device_pools, fp4_host=fp4_host
+            kv_pool,
+            mtp_draft_device_pools,
+            fp4_host=fp4_host,
+            compress_capacity=compress_capacity,
         )
     if use_mla and override_kv_cache_dim is None:
         # An fp8 DSA store is wider than kv_lora_rank + qk_rope_head_dim. The
@@ -289,6 +316,91 @@ def _split_hicache_size(
         hicache_size * size_bytes / total_device_pool_size
         for size_bytes in device_pool_sizes
     )
+
+
+def _compressed_indexer_host_cls():
+    from sglang.srt.mem_cache.pool_host.compressed import CompressedQSAIndexerPoolHost
+
+    return CompressedQSAIndexerPoolHost
+
+
+def _compressed_host_capacity(
+    *,
+    kv_pool: Any,
+    kv_share_gb: Optional[float],
+    qsa_pools: tuple[Any, ...],
+    use_mla: bool,
+    fp4_host: bool,
+    storage_backend: Optional[str],
+    page_size: int,
+) -> tuple[Optional[int], bool]:
+    """(KV host token capacity, compress the indexer) under SGLANG_HICACHE_COMPRESS, else (None, False).
+
+    The KV + indexer share of --hicache-size holds the compressed KV slots, the indexer slots (or the stock
+    indexer pages) and both spill-tail pools, so the host tier stays within --hicache-size."""
+    if not hicache_compress.KV_ENABLED:
+        return None, False
+    memory = get_memory()
+    reasons = []
+    if use_mla or fp4_host:
+        reasons.append("an MLA or NVFP4-host KV pool")
+    if storage_backend:
+        reasons.append(f"L3 storage ({storage_backend})")
+    if memory.hicache_mem_layout != "page_first":
+        reasons.append(f"layout {memory.hicache_mem_layout}")
+    if memory.hicache_io_backend != "kernel":
+        reasons.append(f"io backend {memory.hicache_io_backend}")
+    if kv_share_gb is None or memory.hicache_size <= 0:
+        reasons.append("no fixed --hicache-size")
+    if reasons:
+        raise ValueError(
+            f"{hicache_compress.ENV} does not support: {', '.join(reasons)}"
+        )
+    item_bytes = 0
+    idx_layers = 0
+    for pool in qsa_pools:
+        for b in pool.qsa_compressed_k_buffer_pool:
+            idx_layers += 1
+            item_bytes = b[0].nbytes * (page_size // pool.qsa_compress_ratio)
+    compress_idx = hicache_compress.IDX_ENABLED and bool(qsa_pools)
+    if compress_idx and (
+        idx_layers != hicache_compress.IDX_LAYERS
+        or item_bytes != hicache_compress.IDX_ITEM
+    ):
+        raise ValueError(
+            f"{hicache_compress.ENV}=kv,idx: the indexer has {idx_layers} layers of "
+            f"{item_bytes} B page rows; the codec is built for "
+            f"{hicache_compress.IDX_LAYERS} x {hicache_compress.IDX_ITEM} B (FP8)"
+        )
+    kv_geom = hicache_compress.kv_geometry()
+    idx_geom = hicache_compress.idx_geometry() if compress_idx else None
+    pages, tails = hicache_compress.size_host_tier(
+        kv_share_gb=kv_share_gb,
+        idx_layers=idx_layers,
+        idx_item=item_bytes,
+        kv_geom=kv_geom,
+        idx_geom=idx_geom,
+        page_size=page_size,
+    )
+    # Stock host bytes per token: K + V of every packed layer (draft included) plus the indexer page rows.
+    stock_bpt = (
+        hicache_compress.KV_BLOCKS * hicache_compress.KV_ROW
+        + idx_layers * item_bytes / page_size
+    )
+    stock_tokens = int(kv_share_gb * 1e9 / stock_bpt)
+    logger.info(
+        "HICACHE_COMPRESS sizing: KV + index share %.2f GB -> %d host pages (%.2fM tokens; stock %.2fM, x%.3f): "
+        "KV slot %d B, indexer %s B, %d spill tails",
+        kv_share_gb,
+        pages,
+        pages * page_size / 1e6,
+        stock_tokens / 1e6,
+        pages * page_size / max(stock_tokens, 1),
+        kv_geom.slot,
+        idx_geom.slot if idx_geom is not None else f"{idx_layers * item_bytes} (stock)",
+        tails,
+    )
+    return pages * page_size, compress_idx
 
 
 def _pinned_mamba_host_gb(hicache_size: float) -> Optional[float]:
@@ -1387,6 +1499,15 @@ def build_hybrid_mamba_stack(
             draft_pools=root.packed_draft_device_pools,
             mamba_pinned=pinned_mamba_gb is not None,
         )
+    compress_capacity, compress_idx = _compressed_host_capacity(
+        kv_pool=kv_pool,
+        kv_share_gb=kv_share,
+        qsa_pools=(qsa_pool, *qsa_draft_pools) if qsa_pool is not None else (),
+        use_mla=use_mla,
+        fp4_host=fp4_host,
+        storage_backend=storage_backend,
+        page_size=params.page_size,
+    )
     kv_host_pool = build_kv_host_pool(
         kv_pool=kv_pool,
         page_size=params.page_size,
@@ -1394,6 +1515,7 @@ def build_hybrid_mamba_stack(
         host_size=kv_host_size,
         mtp_draft_device_pools=root.packed_draft_device_pools,
         fp4_host=fp4_host,
+        compress_capacity=compress_capacity,
     )
     mamba_host_pool = build_mamba_host_pool(
         mamba_pool,
@@ -1427,7 +1549,11 @@ def build_hybrid_mamba_stack(
         entries.append(
             build_pool_entry(
                 name=PoolName.INDEXER,
-                host_pool=QSAIndexerPoolHost(
+                host_pool=(
+                    _compressed_indexer_host_cls()
+                    if compress_idx
+                    else QSAIndexerPoolHost
+                )(
                     qsa_pool,
                     kv_host_pool,
                     allocator_type=_get_allocator_type(),

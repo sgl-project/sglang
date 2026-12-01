@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import abc
 import logging
+import os
 import threading
+import time
 from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
+from pathlib import Path, PurePosixPath
 from typing import Optional, TypeGuard
 
 import torch
@@ -14,7 +17,11 @@ import torch
 from sglang.kernels.ops.kvcache.hicache import (
     can_use_page_unified_write_back_jit_kernel,
 )
-from sglang.srt.mem_cache.host_memory import available_host_memory_bytes
+from sglang.srt.mem_cache.host_memory import (
+    _memory_stat,
+    _unescape_mount_path,
+    available_host_memory_bytes,
+)
 from sglang.srt.mem_cache.pool_host.common import (
     _cuda_host_unregister,
     get_allocator_from_storage,
@@ -28,8 +35,19 @@ logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 
-# Host RAM to leave free when sizing HiCache pools (OS, other processes).
-HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
+# Host RAM to leave free when sizing HiCache pools (OS, other processes, the
+# process's own growth after the pools exist). SGLANG_HICACHE_HOST_MEMORY_RESERVE_GB
+# (GiB, default 10) overrides it for deployments that budget that growth themselves.
+HICACHE_HOST_MEMORY_RESERVE_BYTES: int = int(
+    float(os.environ.get("SGLANG_HICACHE_HOST_MEMORY_RESERVE_GB", "10")) * (1024**3)
+)
+if HICACHE_HOST_MEMORY_RESERVE_BYTES < 0:
+    raise ValueError("SGLANG_HICACHE_HOST_MEMORY_RESERVE_GB must be >= 0")
+# SGLANG_HICACHE_HOST_MEMORY_LOG_S > 0: once the first host pool is booked, log the
+# unreclaimable memory (anon + shmem + kernel) of the cgroup with the tightest
+# memory.max every that many seconds, with its peak and the margin to the limit.
+_HOST_MEMORY_LOG_S = float(os.environ.get("SGLANG_HICACHE_HOST_MEMORY_LOG_S", "0") or 0)
+_host_memory_log_started = False
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
 
@@ -137,6 +155,7 @@ def host_memory_budget_bytes(
     Inside host_memory_budget_scope, requested_bytes is booked against the
     snapshot when it fits; the allowance before booking is returned.
     """
+    _start_host_memory_log()
     available = _host_memory_budget.get()
     if available is not None:
         if requested_bytes <= available:
@@ -148,6 +167,101 @@ def host_memory_budget_bytes(
         - HICACHE_HOST_MEMORY_RESERVE_BYTES
     )
     return free // ranks_per_host()
+
+
+def _tightest_memory_cgroup() -> Optional[tuple[Path, int]]:
+    """(directory, memory.max) of the cgroup v2 ancestor with the smallest limit."""
+    try:
+        membership = None
+        for line in Path("/proc/self/cgroup").read_text().splitlines():
+            hierarchy, controllers, path = line.split(":", 2)
+            if hierarchy == "0" and not controllers:
+                membership = PurePosixPath(path)
+        mounts = Path("/proc/self/mountinfo").read_text().splitlines()
+    except OSError:
+        return None
+    if membership is None:
+        return None
+    for line in mounts:
+        before, after = line.split(" - ", 1)
+        if after.split()[0] != "cgroup2":
+            continue
+        fields = before.split()
+        root = PurePosixPath(_unescape_mount_path(fields[3]))
+        mount = Path(_unescape_mount_path(fields[4]))
+        if membership.is_relative_to(root):
+            directory = mount / membership.relative_to(root)
+        else:
+            directory = mount / membership.relative_to("/")
+        best = None
+        while True:
+            try:
+                value = (directory / "memory.max").read_text().strip()
+            except OSError:
+                value = "max"
+            if value != "max" and (best is None or int(value) < best[1]):
+                best = (directory, int(value))
+            if directory == mount or directory == directory.parent:
+                break
+            directory = directory.parent
+        if best is not None:
+            return best
+    return None
+
+
+def _start_host_memory_log() -> None:
+    global _host_memory_log_started
+    if _HOST_MEMORY_LOG_S <= 0 or _host_memory_log_started:
+        return
+    _host_memory_log_started = True
+    found = _tightest_memory_cgroup()
+    if found is None:
+        logger.warning("HICACHE_MEM: no cgroup v2 memory limit found; log off")
+        return
+    logger.info(
+        "HICACHE_MEM: logging %s (memory.max %.2f GiB) every %.0f s; reserve %.2f GiB",
+        found[0],
+        found[1] / 1024**3,
+        _HOST_MEMORY_LOG_S,
+        HICACHE_HOST_MEMORY_RESERVE_BYTES / 1024**3,
+    )
+    threading.Thread(
+        target=_host_memory_log_loop, args=found, name="hicache-mem-log", daemon=True
+    ).start()
+
+
+def _host_memory_log_loop(directory: Path, limit: int) -> None:
+    gib = 1024**3
+    peak = 0
+    while True:
+        try:
+            stat = _memory_stat(directory)
+            kernel = stat.get("kernel")
+            if kernel is None:
+                kernel = sum(
+                    stat.get(k, 0)
+                    for k in ("kernel_stack", "pagetables", "percpu", "slab_unreclaimable")
+                )
+            held = stat["anon"] + stat["shmem"] + kernel
+            peak = max(peak, held)
+            logger.info(
+                "HICACHE_MEM: anon %.2f shmem %.2f kernel %.2f file %.2f GiB; "
+                "unreclaimable %.2f GiB (peak %.2f), margin %.2f GiB (at peak %.2f) "
+                "to memory.max %.2f GiB",
+                stat["anon"] / gib,
+                stat["shmem"] / gib,
+                kernel / gib,
+                stat.get("file", 0) / gib,
+                held / gib,
+                peak / gib,
+                (limit - held) / gib,
+                (limit - peak) / gib,
+                limit / gib,
+            )
+        except (OSError, ValueError, KeyError) as exc:
+            logger.warning("HICACHE_MEM: log stopped (%s)", exc)
+            return
+        time.sleep(_HOST_MEMORY_LOG_S)
 
 
 def sync_fixed_hicache_size(size: int, host_size: int) -> int:
