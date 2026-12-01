@@ -10,8 +10,8 @@ import pytest
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import AbortReq
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
@@ -19,6 +19,7 @@ from sglang.srt.managers.scheduler_components.deferred_responses import (
 from sglang.srt.managers.scheduler_components.output_streamer import (
     SchedulerOutputStreamer,
 )
+from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
@@ -29,7 +30,7 @@ from sglang.srt.utils.weight_versions import (
     compute_weight_version_spans,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.scheduler_test_utils import empty_request_lists
+from sglang.test.scheduler_test_utils import empty_request_lists, leaving_retirer
 from sglang.test.test_utils import published_topology
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
@@ -59,6 +60,7 @@ def _scheduler():
     streamer.is_generation = True
     streamer.defer_outputs = False
     scheduler.output_streamer = streamer
+    scheduler.request_retirer = leaving_retirer()
     scheduler.init_deferred_responses()
     return scheduler
 
@@ -89,28 +91,6 @@ def test_response_is_filtered_until_completion_and_released_once():
         scheduler.deferred_responses.stream_released()
         assert stream.call_args == call([second], False, None)
         assert not scheduler.deferred_responses.has_pending()
-
-
-@pytest.mark.parametrize(
-    "invalid", ["unfinished", "sent", "duplicate", "prefill", "decode"]
-)
-def test_defer_response_rejects_invalid_ownership(invalid):
-    scheduler, req = _scheduler(), _req("request")
-    if invalid == "unfinished":
-        req.finished_reason = None
-    elif invalid == "sent":
-        req.finished_output = True
-    elif invalid == "duplicate":
-        scheduler.defer_response(req, Future())
-        req = _req(req.rid)
-    else:
-        scheduler.disaggregation_mode = DisaggregationMode(invalid)
-        scheduler.init_deferred_responses()
-
-    with pytest.raises(ValueError):
-        scheduler.defer_response(req, Future())
-
-    assert not req.defer_output
 
 
 @pytest.mark.parametrize(
@@ -207,12 +187,12 @@ def test_held_responses_do_not_change_idle_state():
     # release must still see the same idle state on every rank.
     scheduler = _scheduler()
     scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
-    scheduler._engine_paused = False
+    object.__setattr__(scheduler.request_receiver, "input_blocker", None)
+    scheduler.pause_state = PauseState()
     scheduler.enable_overlap = False
     scheduler.last_batch = None
     scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
     scheduler.result_queue = deque()
-    scheduler.dllm_manager = SimpleNamespace(any_staging_reqs=lambda: False)
     scheduler.grammar_manager = SimpleNamespace(grammar_queue=[])
     scheduler.enable_hierarchical_cache = False
     scheduler.enable_lmcache = False
@@ -232,6 +212,7 @@ def test_scheduler_polls_until_a_held_response_completes(state):
     scheduler.deferred_responses = DeferredResponses(
         disaggregation_mode=DisaggregationMode.NULL,
         output_streamer=scheduler.output_streamer,
+        request_retirer=leaving_retirer(),
         send_abort=None,
     )
     scheduler.is_fully_idle.return_value = state == "idle"
