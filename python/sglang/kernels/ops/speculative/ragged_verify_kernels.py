@@ -22,7 +22,8 @@ def _copy_ragged_verify_rows_kernel(
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    # Feature strides can also exceed the int32 address range.
+    cols = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     if DRAFT_WIDTH:
         # One writer per dense (request, step), including its unused steps.
         req = row // DRAFT_WIDTH

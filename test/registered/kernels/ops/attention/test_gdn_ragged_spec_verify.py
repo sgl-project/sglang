@@ -20,6 +20,7 @@ from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNAttnBackend,
     GDNKernelDispatcher,
 )
+from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
 from sglang.srt.layers.attention.linear.utils import (
     LinearAttnKernelBackend,
     ragged_verify_dense_scatter_indices,
@@ -577,6 +578,81 @@ def test_ragged_conv_layout_copies():
     gathered = gather_ragged_verify_rows(dense.flatten(0, 1), indices)
     assert torch.equal(gathered[:3], packed[:3])
     assert torch.equal(gathered[3:], torch.zeros_like(gathered[3:]))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_gdn_empty_verify_batch():
+    backend = object.__new__(GDNAttnBackend)
+    layer = _make_gdn_layer()
+    mixed_qkv = layer.conv_weights.new_empty((0, layer.conv_dim))
+    gates = mixed_qkv.new_empty((0, layer.num_v_heads))
+    out = backend.forward_extend(layer, None, mixed_qkv, gates, gates)
+    assert out.shape == (1, 0, layer.num_v_heads, layer.head_v_dim)
+    assert out.dtype == mixed_qkv.dtype
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("rows,width", [(0, 513), (3, 0), (3, 513)])
+def test_ragged_layout_empty_and_strided_gather(dtype, rows, width):
+    dense = (
+        torch.arange(width * rows * 4, device="cuda", dtype=torch.float32)
+        .to(dtype)
+        .reshape(width * 2, rows * 2)
+        .transpose(0, 1)[::2, ::2]
+    )
+    indices = torch.tensor([0, -1, rows, -1], device="cuda", dtype=torch.int64)[::2]
+    gathered = gather_ragged_verify_rows(dense, indices)
+    expected = dense.new_zeros((2, width))
+    if rows:
+        expected[0] = dense[0]
+    assert gathered.dtype == dtype
+    assert torch.equal(gathered, expected)
+    assert gather_ragged_verify_rows(dense, indices[:0]).shape == (0, width)
+    starts = torch.zeros(4, device="cuda", dtype=torch.int64)[::2]
+    expanded = expand_ragged_verify_rows(dense[:0], starts, 4)
+    assert expanded.shape == (1, 4, width)
+    assert torch.equal(expanded, torch.zeros_like(expanded))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("backend_cls", [GDNAttnBackend, KDAAttnBackend])
+def test_ragged_indices_graph_shared_across_layers(backend_cls):
+    """Warmup must not leave either backend's shared index cache outside capture."""
+    backend = object.__new__(backend_cls)
+    starts = torch.tensor([0, 2, 2, 5], device="cuda", dtype=torch.int32)
+    backend.forward_metadata = ForwardMetadata(
+        query_start_loc=starts,
+        mamba_cache_indices=torch.arange(3, device="cuda", dtype=torch.int32),
+    )
+    fb = SimpleNamespace(ragged_verify_layout=object())
+
+    def layer_indices():
+        fm = backend.forward_metadata
+        if fm.ragged_dense_token_indices is None:
+            fm.ragged_dense_token_indices = ragged_verify_dense_scatter_indices(
+                query_start_loc=fm.query_start_loc, seq_len=8, draft_token_num=4
+            )
+        return fm.ragged_dense_token_indices
+
+    backend.init_forward_metadata_in_graph(fb)
+    layer_indices()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        backend.init_forward_metadata_in_graph(fb)
+        first = layer_indices()
+        second = layer_indices()
+        outputs = (first.clone(), second.clone())
+    assert first is second
+    for values, expected in (
+        ([0, 2, 2, 5], [0, 1, 8, 9, 10, 12, 12, 12]),
+        ([0, 0, 4, 5], [4, 5, 6, 7, 8, 12, 12, 12]),
+    ):
+        starts.copy_(torch.tensor(values, device="cuda", dtype=torch.int32))
+        graph.replay()
+        for output in outputs:
+            assert output.tolist() == expected
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
