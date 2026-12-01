@@ -1746,6 +1746,17 @@ macro_rules! tree_core_methods {
                 backup.into_py_tagged(py)
             }
 
+            /// The epoch of the node's Full device value (0 when none was recorded).
+            fn device_value_epoch(&self, py: Python<'_>, node_id: NodeId) -> PyResult<u64> {
+                py.detach(|| self.core().device_value_epoch(node_id))
+                    .map_err(node_access_error)
+            }
+
+            /// The epoch of the latest device value any node took.
+            fn device_value_epoch_now(&self) -> u64 {
+                crate::node::DEVICE_VALUE_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+            }
+
             /// Gather a node's device value plus per-component BACKUP_HOST transfers.
             fn build_backup_spec(
                 &self,
@@ -3251,6 +3262,16 @@ macro_rules! tree_core_binding {
                 node_id: NodeId,
             ) -> PyResult<Py<PyAny>> {
                 catch_native_panic(|| self.inner.build_backup_kv_action(py, node_id))
+            }
+
+            /// The epoch of the node's Full device value (0 when none was recorded).
+            fn device_value_epoch(&self, py: Python<'_>, node_id: NodeId) -> PyResult<u64> {
+                catch_native_panic(|| self.inner.device_value_epoch(py, node_id))
+            }
+
+            /// The epoch of the latest device value any node took.
+            fn device_value_epoch_now(&self) -> PyResult<u64> {
+                catch_native_panic(|| Ok(self.inner.device_value_epoch_now()))
             }
 
             /// Gather a node's device value plus per-component BACKUP_HOST transfers.

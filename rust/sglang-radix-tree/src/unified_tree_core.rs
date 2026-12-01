@@ -4384,6 +4384,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok(self.build_backup_spec_(self.arena.node(node_id)))
     }
 
+    /// The epoch of a node's Full device value (`node::DEVICE_VALUE_EPOCH`).
+    pub fn device_value_epoch(&self, node_id: NodeId) -> Result<u64, NodeAccessError> {
+        let node_id = self.arena.resolve(node_id)?;
+        Ok(self.arena.node(node_id).device_value_epoch(FULL))
+    }
+
     /// Gather device value backup spec.
     pub fn build_backup_spec_(
         &self,
