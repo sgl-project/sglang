@@ -1,12 +1,15 @@
 """Bit-exact CUDA coverage for the BF16 prefill indexer score epilogue."""
 
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
 from sglang.kernels.ops.attention.dsv4.index_score_reduce import (
+    _fused_32_heads,
     _reduce_32_heads,
+    fused_head_scores,
     reduce_head_scores,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -164,6 +167,101 @@ class TestReduceHeadScoresCUDA(unittest.TestCase):
         scores = torch.empty(0, 32, 257, device="cuda", dtype=torch.bfloat16)
         weights = torch.empty(0, 32, device="cuda", dtype=torch.bfloat16)
         self._check(scores, weights, launches=False)
+
+
+def _einsum_scores(q, k, weights):
+    return reduce_head_scores(torch.einsum("bhd,nd->bhn", q, k), weights)
+
+
+class TestIndexerScoresDispatch(unittest.TestCase):
+    def test_sm80_takes_fused_scores(self):
+        from sglang.srt.layers.attention.dsv4 import dsv41_sparse
+
+        gen = torch.Generator().manual_seed(0)
+        q = torch.randn(3, 32, 128, generator=gen).bfloat16()
+        k = torch.randn(65, 128, generator=gen).bfloat16()
+        weights = torch.randn(3, 32, generator=gen).bfloat16()
+        scores = dsv41_sparse.DeepseekV41Indexer.scores
+        for device_sm, fused in ((80, True), (90, False), (100, False)):
+            with (
+                self.subTest(device_sm=device_sm),
+                mock.patch.object(
+                    dsv41_sparse,
+                    "get_platform",
+                    return_value=SimpleNamespace(device_sm=device_sm),
+                ),
+                mock.patch.object(
+                    dsv41_sparse, "fused_head_scores", wraps=fused_head_scores
+                ) as call,
+            ):
+                actual = scores(None, q, k, weights)
+            self.assertEqual(call.call_count, int(fused))
+            self.assertTrue(torch.equal(actual, _einsum_scores(q, k, weights)))
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.version.hip is None, "requires NVIDIA CUDA"
+)
+class TestFusedHeadScoresCUDA(unittest.TestCase):
+    def _check(self, q, k, weights, *, launches=True):
+        expected = _einsum_scores(q, k, weights)
+        with mock.patch.object(
+            _fused_32_heads, "run", wraps=_fused_32_heads.run
+        ) as run:
+            actual = fused_head_scores(q, k, weights)
+        self.assertEqual(run.call_count, int(launches))
+        self.assertEqual(actual.dtype, torch.float32)
+        self.assertEqual(actual.shape, expected.shape)
+        if launches and torch.cuda.get_device_capability() != (8, 0):
+            # Bit-exact where it is enabled (SM80); elsewhere the einsum's
+            # GEMM may accumulate in another order.
+            torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+        else:
+            self.assertTrue(
+                torch.equal(actual, expected),
+                f"q={tuple(q.shape)}, k={tuple(k.shape)}, strides={q.stride()}",
+            )
+
+    @staticmethod
+    def _inputs(rows, width, dim, seed):
+        gen = torch.Generator(device="cuda").manual_seed(seed)
+
+        def randn(*shape):
+            return torch.randn(
+                *shape, device="cuda", dtype=torch.bfloat16, generator=gen
+            )
+
+        return randn(rows, 32, dim), randn(width, dim), randn(rows, 32)
+
+    def test_fused_shapes(self):
+        for rows in (1, 3, 16, 17):
+            for width in (2, 3, 63, 64, 65, 257, 2049):
+                for dim in (64, 128):
+                    for seed in (0, 42):
+                        with self.subTest(rows=rows, width=width, dim=dim, seed=seed):
+                            self._check(*self._inputs(rows, width, dim, seed))
+
+    def test_strided_rows(self):
+        q, k, weights = self._inputs(34, 1000, 128, 7)
+        self.assertFalse(q[::2].is_contiguous())
+        self._check(q[::2], k, weights[::2])
+        self._check(q, k[::3], weights)
+
+    def test_fallbacks(self):
+        q, k, weights = self._inputs(3, 257, 128, 1)
+        for name, args in (
+            ("width 0", (q, k[:0], weights)),
+            ("width 1", (q, k[:1], weights)),
+            ("16 heads", (q[:, :16], k, weights[:, :16])),
+            ("float32", (q.float(), k.float(), weights.float())),
+            ("dim 96", (q[..., :96], k[:, :96].contiguous(), weights)),
+        ):
+            with self.subTest(name):
+                self._check(*args, launches=False)
+
+    def test_empty_rows(self):
+        q, k, weights = self._inputs(0, 257, 128, 0)
+        self._check(q, k, weights, launches=False)
 
 
 if __name__ == "__main__":
