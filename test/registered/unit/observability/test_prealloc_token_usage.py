@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
 )
