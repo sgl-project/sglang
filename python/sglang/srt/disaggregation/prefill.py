@@ -53,7 +53,6 @@ from sglang.srt.disaggregation.utils import (
     NetworkTransferWaiter,
     ReqToMetadataIdxAllocator,
     TransferBackend,
-    TransferOutcome,
     answered_by_prefill,
     build_kv_layer_ids,
     build_staging_slot_metadata,
@@ -70,8 +69,8 @@ from sglang.srt.disaggregation.utils import (
     poll_and_all_reduce_attn_cp_tp_group,
     poll_and_all_reduce_prefill_pp,
     poll_and_all_reduce_prefill_pp_sections,
-    poll_transfer_outcomes_attn_cp_tp_group,
-    poll_transfer_outcomes_prefill_pp,
+    poll_and_all_reduce_transfer_release,
+    poll_and_all_reduce_transfer_release_pp,
     prepare_abort,
     record_network_transfer,
     setup_page_row_kv_args,
@@ -1534,7 +1533,7 @@ class SchedulerDisaggregationPrefillMixin:
         if parallel.pp_size > 1:
             # PP0 decides from every stage's status; each stage applies the
             # decision so all stages release the same requests the same way.
-            polls, outcomes = poll_transfer_outcomes_prefill_pp(
+            polls, requested_aborts = poll_and_all_reduce_transfer_release_pp(
                 senders,
                 self.attn_cp_cpu_group,
                 self.attn_tp_cpu_group,
@@ -1551,14 +1550,14 @@ class SchedulerDisaggregationPrefillMixin:
                         # end, transfer latency); PP0 made the decision.
                         sender.poll()
         else:
-            polls, outcomes = poll_transfer_outcomes_attn_cp_tp_group(
+            polls, requested_aborts = poll_and_all_reduce_transfer_release(
                 senders,
                 self.attn_cp_cpu_group,
                 self.attn_tp_cpu_group,
             )
 
         # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
-        for req, poll, outcome in zip(transfer_queue, polls, outcomes):
+        for i, (req, poll) in enumerate(zip(transfer_queue, polls)):
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
                 if self.handle_pending_bootstrap(req, poll):
@@ -1624,7 +1623,7 @@ class SchedulerDisaggregationPrefillMixin:
                 req.time_stats.set_prefill_kv_transfer_finish_time()
             elif poll == KVPoll.Failed:
                 self.handle_inflight_transfer_failure(
-                    req, aborted_by_request=outcome == TransferOutcome.ABORT
+                    req, requested_abort=i in requested_aborts
                 )
                 done_reqs.append(req)
             else:
@@ -1670,48 +1669,43 @@ class SchedulerDisaggregationPrefillMixin:
         return done_reqs
 
     def handle_inflight_transfer_failure(
-        self: Scheduler, req: Req, aborted_by_request: bool = False
+        self: Scheduler, req: Req, requested_abort: bool = False
     ) -> None:
         """Conclude an inflight request whose KV transfer failed."""
         error_message = (
             f"Prefill transfer failed for request rank={get_parallel().tp_rank} "
             f"{req.rid=} {req.bootstrap_room=}"
         )
-        # aborted_by_request is the classification agreed across ranks; this
-        # rank's own exception is only logged, since a rank that succeeded has none.
-        is_aborted_by_request = (
-            isinstance(req.finished_reason, FINISH_ABORT) or aborted_by_request
-        )
+        # requested_abort is agreed across ranks; this rank's own exception is
+        # only logged, since a rank that succeeded locally has none.
+        already_aborted = isinstance(req.finished_reason, FINISH_ABORT)
+        aborted = already_aborted or requested_abort
         exc: Optional[KVTransferError] = None
         try:
             req.disagg_kv_sender.failure_exception()
-        except KVTransferError as e:
-            exc = e
-            error_message += f" with exception {e}"
         except Exception as e:
             error_message += f" with exception {e}"
-        is_propagated = exc is not None and exc.is_from_another_rank
-        # Mute propagated exceptions and requested aborts to avoid noisy logging
-        if is_propagated or is_aborted_by_request:
+            if isinstance(e, KVTransferError):
+                exc = e
+        propagated = exc is not None and exc.is_from_another_rank
+        if propagated or aborted:
             logger.debug(error_message)
         else:
             logger.warning(error_message)
         req.time_stats.trace_ctx.abort(abort_info={"reason": error_message})
-        if not isinstance(req.finished_reason, FINISH_ABORT):
-            if is_aborted_by_request:
-                # This rank's own reason when it recorded one; a rank that
-                # succeeded locally only knows a peer recorded an abort.
-                reason = exc.failure_reason if exc is not None else None
-                prepare_abort(
-                    req,
-                    reason if is_abort_failure_reason(reason) else ABORT_REASON_PEER,
-                )
-            else:
-                prepare_abort(
-                    req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
-                )
+        if not aborted:
+            prepare_abort(
+                req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
+            )
+        elif not already_aborted:
+            # This rank's own reason when it recorded one; a rank that
+            # succeeded locally only knows a peer recorded an abort.
+            reason = exc.failure_reason if exc is not None else None
+            prepare_abort(
+                req, reason if is_abort_failure_reason(reason) else ABORT_REASON_PEER
+            )
         self.request_retirer.release(req, checkpoint=False)
-        if self.metrics_reporter.enable_metrics and not is_aborted_by_request:
+        if self.metrics_reporter.enable_metrics and not aborted:
             self.metrics_collector.increment_transfer_failed_reqs()
 
     def _retire_aborted_prefill_result(self: Scheduler, req: Req) -> bool:

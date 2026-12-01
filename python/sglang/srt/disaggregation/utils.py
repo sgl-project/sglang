@@ -7,12 +7,13 @@ import random
 import time
 from collections import deque
 from contextlib import nullcontext
-from enum import Enum, IntEnum
+from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
     Dict,
+    FrozenSet,
     Iterable,
     List,
     Literal,
@@ -135,15 +136,6 @@ def is_abort_failure_reason(failure_reason: Optional[str]) -> bool:
     return failure_reason in _ABORT_FAILURE_REASONS
 
 
-class TransferOutcome(IntEnum):
-    """Terminal outcome of a prefill KV transfer, derived on every rank from
-    the agreed poll and abort flags (see _all_reduce_transfer_outcomes)."""
-
-    ERROR = 0
-    ABORT = 1
-    SUCCESS = 2
-
-
 def poll_and_all_reduce_prefill_pp(
     pollers: List[CommonKVSender],
     attn_cp_cpu_group: dist.ProcessGroup,
@@ -209,11 +201,10 @@ def _poll_prefill_pp0(
     attn_tp_cpu_group: dist.ProcessGroup,
 ) -> List[int]:
     polls = _poll_with_failure_injection_pp(pollers)
-    polls = _all_reduce_polls(polls, attn_tp_cpu_group)
-    return _all_reduce_polls(polls, attn_cp_cpu_group)
+    return _all_reduce_attn_tp_cp(polls, attn_cp_cpu_group, attn_tp_cpu_group)
 
 
-def poll_transfer_outcomes_prefill_pp(
+def poll_and_all_reduce_transfer_release_pp(
     pollers: List[CommonKVSender],
     attn_cp_cpu_group: dist.ProcessGroup,
     attn_tp_cpu_group: dist.ProcessGroup,
@@ -222,24 +213,14 @@ def poll_transfer_outcomes_prefill_pp(
     pp_size: int,
     pp_poll_send_window: PPSyncSendWindow,
     p2p_tag: P2PTag,
-) -> Tuple[List[int], List[Optional[TransferOutcome]]]:
-    """PP0 decides polls and outcomes for every stage; a transfer concludes
-    only once every stage has."""
+) -> Tuple[List[int], FrozenSet[int]]:
+    """PP0 decides which transfers conclude and which failures are requested
+    aborts; every stage applies that one decision."""
     decision = None
     if pp_rank == 0:
-        polls = _poll_with_failure_injection_pp(pollers, release=True)
-        abort_only = [
-            int(
-                poll != KVPoll.Failed
-                or poller.is_failure_requested_abort_pp_consensus()
-            )
-            for poll, poller in zip(polls, pollers)
-        ]
-        decision = _all_reduce_transfer_outcomes(
-            polls=polls,
-            abort_only=abort_only,
-            attn_cp_cpu_group=attn_cp_cpu_group,
-            attn_tp_cpu_group=attn_tp_cpu_group,
+        local_polls = _poll_with_failure_injection_pp(pollers, release=True)
+        decision = _agree_transfer_release(
+            local_polls, pollers, attn_cp_cpu_group, attn_tp_cpu_group
         )
     return pp_sync_polls(
         decision, pp_group, pp_rank, pp_size, pp_poll_send_window, p2p_tag
@@ -717,47 +698,47 @@ def poll_and_all_reduce_attn_cp_tp_group(
     return _all_reduce_polls(polls, attn_cp_cpu_group)
 
 
-def poll_transfer_outcomes_attn_cp_tp_group(
+def poll_and_all_reduce_transfer_release(
     pollers,
     attn_cp_cpu_group: dist.ProcessGroup,
     attn_tp_cpu_group: dist.ProcessGroup,
-) -> Tuple[List[int], List[Optional[TransferOutcome]]]:
-    """Poll senders and agree on polls and terminal outcomes across attn TP/CP."""
-    polls = _poll_with_failure_injection(pollers)
-    # A rank that succeeded locally has no failure reason and stays neutral.
-    abort_only = [
-        int(poll != KVPoll.Failed or poller.is_failure_requested_abort())
-        for poll, poller in zip(polls, pollers)
-    ]
-    return _all_reduce_transfer_outcomes(
-        polls=polls,
-        abort_only=abort_only,
-        attn_cp_cpu_group=attn_cp_cpu_group,
-        attn_tp_cpu_group=attn_tp_cpu_group,
+) -> Tuple[List[int], FrozenSet[int]]:
+    """Reduced polls, plus the indices of the failed transfers that every attn
+    TP/CP rank saw as a requested abort."""
+    local_polls = _poll_with_failure_injection(pollers)
+    return _agree_transfer_release(
+        local_polls, pollers, attn_cp_cpu_group, attn_tp_cpu_group
     )
 
 
-def _all_reduce_transfer_outcomes(
-    polls: List[int],
-    abort_only: List[int],
+def _agree_transfer_release(
+    local_polls: List[int],
+    pollers,
     attn_cp_cpu_group: dist.ProcessGroup,
     attn_tp_cpu_group: dist.ProcessGroup,
-) -> Tuple[List[int], List[Optional[TransferOutcome]]]:
-    # MIN over both groups: an error on any rank outranks an abort on another.
-    reduced = _all_reduce_polls(polls + abort_only, attn_tp_cpu_group)
-    reduced = _all_reduce_polls(reduced, attn_cp_cpu_group)
-    polls, abort_only = reduced[: len(polls)], reduced[len(polls) :]
-    outcomes: List[Optional[TransferOutcome]] = []
-    for poll, is_abort in zip(polls, abort_only):
-        if poll == KVPoll.Success:
-            outcomes.append(TransferOutcome.SUCCESS)
-        elif poll == KVPoll.Failed:
-            outcomes.append(
-                TransferOutcome.ABORT if is_abort else TransferOutcome.ERROR
-            )
-        else:
-            outcomes.append(None)
-    return polls, outcomes
+) -> Tuple[List[int], FrozenSet[int]]:
+    polls = _all_reduce_attn_tp_cp(local_polls, attn_cp_cpu_group, attn_tp_cpu_group)
+    if KVPoll.Failed not in polls:
+        return polls, frozenset()
+    failed = [i for i, poll in enumerate(polls) if poll == KVPoll.Failed]
+    # A rank whose own poll did not fail holds no reason and stays neutral;
+    # the MIN reduce lets a transfer error on any rank outrank an abort.
+    aborted = [
+        int(local_polls[i] != KVPoll.Failed or pollers[i].failed_by_requested_abort())
+        for i in failed
+    ]
+    aborted = _all_reduce_attn_tp_cp(aborted, attn_cp_cpu_group, attn_tp_cpu_group)
+    return polls, frozenset(i for i, flag in zip(failed, aborted) if flag)
+
+
+def _all_reduce_attn_tp_cp(
+    flags: List[int],
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+) -> List[int]:
+    """MIN over attn TP, then attn CP, so every rank of one DP shard agrees."""
+    flags = _all_reduce_polls(flags, attn_tp_cpu_group)
+    return _all_reduce_polls(flags, attn_cp_cpu_group)
 
 
 def poll_and_all_reduce_with_staging(

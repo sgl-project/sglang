@@ -45,6 +45,7 @@ from sglang.srt.disaggregation.common.bootstrap import (
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
+    ABORT_REASON_DECODE,
     ABORT_REASON_REQUEST,
     MetadataBuffers,
     check_stage_state_wires,
@@ -779,16 +780,21 @@ class CommonKVManager(BaseKVManager):
             self.defer_decode_allocation and bootstrap_room in self._staging_outstanding
         )
 
-    def is_failure_requested_abort_pp_consensus(self, bootstrap_room: int) -> bool:
-        """PP0 only: whether every PP rank that failed the room recorded an abort."""
+    def _failed_by_requested_abort_pp(self, bootstrap_room: int) -> bool:
+        """PP0 only: whether every PP stage that failed the room recorded an abort."""
         # The flag precedes the Failed status on the same ordered channel,
-        # so a Failed rank without a flag failed for another reason.
+        # so a Failed stage without a flag failed for another reason.
         statuses = self.request_status.collect(bootstrap_room)
         aborts = self.request_status.collect(_pp_abort_key(bootstrap_room))
         return all(
             status != KVPoll.Failed or aborted == 1
             for status, aborted in zip(statuses, aborts)
         )
+
+    def _mark_aborted_by_decode(self, bootstrap_room: int) -> None:
+        """Fail the room as a requested abort rather than a transfer error."""
+        self.record_failure(bootstrap_room, ABORT_REASON_DECODE)
+        self.update_status(bootstrap_room, KVPoll.Failed)
 
     def _add_staging_outstanding(
         self, room: int, delta: int, *, if_counted: bool = False
@@ -2867,13 +2873,12 @@ class CommonKVSender(BaseKVSender):
         worker report finds no record and is dropped."""
         self.kv_mgr._forget_sends(self.bootstrap_room)
 
-    def is_failure_requested_abort(self) -> bool:
+    def failed_by_requested_abort(self) -> bool:
+        if isinstance(self.kv_mgr.request_status, PPConsensusStore):
+            return self.kv_mgr._failed_by_requested_abort_pp(self.bootstrap_room)
         with self.kv_mgr.failure_lock:
             reason = self.kv_mgr.failure_records.get(self.bootstrap_room)
         return is_abort_failure_reason(reason)
-
-    def is_failure_requested_abort_pp_consensus(self) -> bool:
-        return self.kv_mgr.is_failure_requested_abort_pp_consensus(self.bootstrap_room)
 
     def abort(self):
         if self.kv_mgr.deferred_bootstrap is not None and not self._owns_bootstrap_room:

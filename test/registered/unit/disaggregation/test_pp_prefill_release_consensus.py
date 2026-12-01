@@ -38,8 +38,7 @@ from sglang.srt.disaggregation.utils import (  # noqa: E402
     ABORT_REASON_REQUEST,
     ReqToMetadataIdxAllocator,
     TransferBackend,
-    TransferOutcome,
-    poll_transfer_outcomes_attn_cp_tp_group,
+    poll_and_all_reduce_transfer_release,
 )
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow  # noqa: E402
 from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E402
@@ -94,13 +93,8 @@ class _Sender:
     def poll_pp_release(self):
         return CommonKVManager.check_status_pp_release(self.kv_mgr, self.bootstrap_room)
 
-    def is_failure_requested_abort(self):
-        return utils.is_abort_failure_reason(
-            self.kv_mgr.failure_records.get(self.bootstrap_room)
-        )
-
-    def is_failure_requested_abort_pp_consensus(self):
-        return CommonKVManager.is_failure_requested_abort_pp_consensus(
+    def failed_by_requested_abort(self):
+        return CommonKVManager._failed_by_requested_abort_pp(
             self.kv_mgr, self.bootstrap_room
         )
 
@@ -407,12 +401,12 @@ class _LocalSender:
     def poll(self):
         return self._poll
 
-    def is_failure_requested_abort(self):
+    def failed_by_requested_abort(self):
         return self._abort
 
 
-class TestTransferOutcomeClassification(CustomTestCase):
-    def test_outcomes_without_pp(self):
+class TestTransferReleaseClassification(CustomTestCase):
+    def test_requested_aborts_without_pp(self):
         senders = [
             _LocalSender(KVPoll.Success),
             _LocalSender(KVPoll.Transferring),
@@ -420,35 +414,35 @@ class TestTransferOutcomeClassification(CustomTestCase):
             _LocalSender(KVPoll.Failed, abort=False),
         ]
         with patch.object(utils, "_all_reduce_polls", lambda polls, group: polls):
-            polls, outcomes = poll_transfer_outcomes_attn_cp_tp_group(
+            polls, requested_aborts = poll_and_all_reduce_transfer_release(
                 senders, None, None
             )
         self.assertEqual(
             polls,
             [KVPoll.Success, KVPoll.Transferring, KVPoll.Failed, KVPoll.Failed],
         )
-        self.assertEqual(
-            outcomes,
-            [
-                TransferOutcome.SUCCESS,
-                None,
-                TransferOutcome.ABORT,
-                TransferOutcome.ERROR,
-            ],
-        )
+        self.assertEqual(requested_aborts, {2})
 
     def test_tp_peer_error_outranks_local_abort(self):
         """A TP peer's transfer error must win over this rank's own abort."""
-
-        def peer_reduce(flags, group):
-            half = len(flags) // 2
-            return flags[:half] + [0] * half
-
-        with patch.object(utils, "_all_reduce_polls", peer_reduce):
-            _, outcomes = poll_transfer_outcomes_attn_cp_tp_group(
+        with patch.object(utils, "_all_reduce_polls", lambda f, group: [0] * len(f)):
+            _, requested_aborts = poll_and_all_reduce_transfer_release(
                 [_LocalSender(KVPoll.Failed, abort=True)], None, None
             )
-        self.assertEqual(outcomes, [TransferOutcome.ERROR])
+        self.assertEqual(requested_aborts, frozenset())
+
+    def test_no_failure_reduces_only_the_polls(self):
+        """A step without a failed transfer must cost exactly main's two poll
+        reductions; the abort reduction only runs once a failure is agreed."""
+        reduce = Mock(side_effect=lambda polls, group: polls)
+        with patch.object(utils, "_all_reduce_polls", reduce):
+            _, requested_aborts = poll_and_all_reduce_transfer_release(
+                [_LocalSender(KVPoll.Success), _LocalSender(KVPoll.Transferring)],
+                None,
+                None,
+            )
+        self.assertEqual(requested_aborts, frozenset())
+        self.assertEqual(reduce.call_count, 2)
 
 
 if __name__ == "__main__":
