@@ -253,6 +253,92 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
             self.assertEqual(confirmed.status_code, 200)
             self.assertEqual(confirmed.json()["status"], "retired")
 
+    async def test_completed_generation_send_skips_enqueue_marker(self):
+        """A send already complete on return needs no enqueue table mutation."""
+        state = self._state()
+        tokenized = TokenizedGenerateReqInput(
+            rid=state.obj.rid,
+            input_text="",
+            input_ids=array("q", [1]),
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            time_stats=APIServerReqTimeStats(),
+        )
+        self.tm.mm_processor = None
+
+        async def prepare_mm(_):
+            return []
+
+        self.tm.cuda_vmm_feature_transport = SimpleNamespace(
+            prepare_for_dispatch_async=prepare_mm,
+            cancel_for_dispatch=Mock(),
+        )
+        self.tm.positional_embeds_transport = SimpleNamespace(
+            prepare_for_dispatch=Mock(return_value=[]),
+            cancel_for_dispatch=Mock(),
+        )
+        loop = asyncio.get_running_loop()
+
+        class NoEnqueueWrites(dict):
+            def __setitem__(self, key, value):
+                raise AssertionError("completed send wrote an enqueue marker")
+
+        self.tm._cancel_retirement_enqueues = NoEnqueueWrites()
+
+        def dispatch(_):
+            future = loop.create_future()
+            future.set_result(None)
+            return future
+
+        with patch.object(self.tm, "_dispatch_to_scheduler", side_effect=dispatch):
+            await self.tm._send_one_request(tokenized)
+        self.assertTrue(state.dispatched)
+
+    async def test_repeated_abort_uses_instance_identity_not_other_states_marks(self):
+        """A later disconnect must not scan or claim another instance's wait."""
+        state = self._state()
+        other = self._state(rid="other", instance="instance-b")
+        self.tm._cancel_retirement_abort_marks["other-wait"] = other
+        self.tm._cancel_retirement_abort_mark_ids["other-wait"] = (
+            other.request_instance_id
+        )
+
+        class NoValueScans(dict):
+            @property
+            def values(self):
+                raise AssertionError("abort must not scan all wait-owned states")
+
+        self.tm._cancel_retirement_abort_marks = NoValueScans(
+            self.tm._cancel_retirement_abort_marks
+        )
+        state.abort_sent = True
+        self.tm.abort_request(state.obj.rid)
+        self.assertNotIn(
+            state.request_instance_id,
+            self.tm._cancel_retirement_deferred_aborts,
+        )
+
+        self.tm._cancel_retirement_abort_marks["current-wait"] = state
+        self.tm._cancel_retirement_abort_mark_ids["current-wait"] = (
+            state.request_instance_id
+        )
+        self.tm.abort_request(state.obj.rid)
+        self.assertIs(
+            self.tm._cancel_retirement_deferred_aborts[state.request_instance_id],
+            state,
+        )
+
+        state.request_instance_id = None
+        self.tm._cancel_retirement_deferred_aborts.pop("ignored", None)
+        self.tm.abort_request(state.obj.rid)
+
     async def test_dispatched_wait_marks_abort_once_and_deduplicates_disconnect(self):
         state = self._state()
         self.tm.enable_metrics = True
