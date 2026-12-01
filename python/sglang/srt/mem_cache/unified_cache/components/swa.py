@@ -767,12 +767,13 @@ class SWAComponent(TreeComponent):
             self._evict_device_cursor = lru.get_lru_no_lock()
 
     def _skip_branch_tails(self) -> None:
-        """Move the cursor past branch tails; reclaim them once nothing else is left."""
+        """Move the cursor past branch tails; reclaim them once no unreferenced window is left."""
         lru = self.tree_core.lru_lists[self.component_type]
         enabled = self.tree_core.enable_session_radix_cache
         while self._evict_device_spares_tails:
             x = self._evict_device_cursor
-            if x is None:
+            # Session-referenced windows still go after every unreferenced one.
+            if x is None or x.component_data[self.component_type].session_ref > 0:
                 self._evict_device_spares_tails = False
                 if self._evict_device_spared_tail:
                     self._restart_device_walk()
