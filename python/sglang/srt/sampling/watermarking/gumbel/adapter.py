@@ -16,9 +16,9 @@ from ..config import (
     WatermarkRequestConfig,
     parse_watermark_key,
 )
-from ..interface import SampleWatermark, VerifyWatermark
+from ..interface import DraftWatermarkCoupler, SampleWatermark, VerifyWatermark
 from .detector import hash_context
-from .state import WatermarkState
+from .state import DraftWatermarkBuffers, WatermarkState
 
 if TYPE_CHECKING:
     from sglang.srt.arg_groups.fields.exec_ import ExecFeatures
@@ -253,6 +253,90 @@ def make_engine(
     return GumbelEngine(state)
 
 
+class GumbelDraftCoupler(DraftWatermarkCoupler):
+    def __init__(
+        self, state: WatermarkState, max_bs: int, *, max_steps: int = 16
+    ) -> None:
+        self.state = state
+        self.buffers: DraftWatermarkBuffers = state.alloc_draft_buffers(
+            max_bs, max_steps=max_steps
+        )
+        self._dirty = False
+        self._last_bs = 0
+
+    def stage(
+        self,
+        req_pool_indices: torch.Tensor,
+        sampling_info: Optional[SamplingBatchInfo],
+    ) -> bool:
+        rows = None if sampling_info is None else sampling_info.watermark
+        bs = req_pool_indices.shape[0]
+        if isinstance(rows, GumbelRows):
+            self.state.stage_draft_buffers(
+                self.buffers,
+                req_pool_indices,
+                sampling_info,
+                rows.keys,
+                rows.context_windows,
+                rows.enabled,
+            )
+            if bs < self._last_bs:
+                self.buffers.active[bs : self._last_bs].zero_()
+            self._last_bs = bs
+            self._dirty = True
+            return True
+        if self._dirty:
+            self.buffers.active.zero_()
+            self._last_bs = 0
+            self._dirty = False
+        return False
+
+    def select_topk1(
+        self,
+        logits: torch.Tensor,
+        *,
+        positions: Optional[torch.Tensor],
+        draft_tokens: Optional[torch.Tensor],
+        draft_token_column: int,
+        step: int,
+        drafted_tokens: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from sglang.kernels.ops.sampling.textseal_selector import (
+            compute_draft_watermark_prefix_triton,
+        )
+        from sglang.kernels.ops.speculative.topk1 import (
+            draft_topk1_watermark_postprocess,
+        )
+
+        bs = logits.shape[0]
+        if drafted_tokens is None:
+            assert step < self.buffers.dtok.shape[1], (
+                f"draft step {step} exceeds dtok width {self.buffers.dtok.shape[1]}"
+            )
+        src_drafted = (
+            drafted_tokens if drafted_tokens is not None else self.buffers.dtok[:bs]
+        )
+        compute_draft_watermark_prefix_triton(
+            self.buffers,
+            src_drafted if step > 0 else None,
+            step,
+            self.buffers.prefix[:bs],
+            bs=bs,
+        )
+        topk_p, topk_index = draft_topk1_watermark_postprocess(
+            logits,
+            positions,
+            draft_tokens,
+            draft_token_column,
+            self.buffers.prefix[:bs],
+            self.buffers.active[:bs],
+            self.buffers.temps[:bs],
+        )
+        if drafted_tokens is None:
+            self.buffers.dtok[:bs, step].copy_(topk_index.reshape(-1))
+        return topk_p, topk_index
+
+
 class GumbelEngine:
     def __init__(self, state: WatermarkState) -> None:
         self.state = state
@@ -269,6 +353,13 @@ class GumbelEngine:
         if rows is None:
             return None
         return GumbelVerify(self.state, rows, full_mask)
+
+    def make_draft_coupler(
+        self, max_bs: int, *, max_steps: int = 16
+    ) -> Optional[GumbelDraftCoupler]:
+        if not self.state.token_ids.is_cuda:
+            return None
+        return GumbelDraftCoupler(self.state, max_bs, max_steps=max_steps)
 
 
 class GumbelSample(SampleWatermark):

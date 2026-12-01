@@ -368,5 +368,203 @@ def test_fused_context_state_matches_torch():
             )
 
 
+def test_unsorted_fast_path_matches_reference_single_and_dual_key():
+    from sglang.kernels.ops.sampling.textseal_selector import (
+        force_watermark_tokens_unsorted_triton,
+    )
+
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    vocab_size = 20000
+    batch_size = 3
+    rows_per_config = 4
+    num_rows = batch_size * rows_per_config
+    logits = (
+        torch.randn((num_rows, vocab_size), generator=generator, device="cuda") * 2.0
+    ).to(torch.bfloat16)
+    logits[1, :100] = -torch.inf
+    logits[4, 15000:] = -torch.inf
+
+    temperatures = torch.tensor([[0.6], [1.0], [1.4]], device="cuda")
+    top_ks = torch.full((batch_size,), vocab_size, dtype=torch.int32, device="cuda")
+    top_ps = torch.ones(batch_size, device="cuda")
+    min_ps = torch.zeros(batch_size, device="cuda")
+    keys = torch.tensor([17, 0x0123456789ABCDEF, -1], dtype=torch.int64, device="cuda")
+    context_hashes = torch.randint(
+        0, 2**32 - 1, (num_rows,), dtype=torch.int64, device="cuda", generator=generator
+    )
+    eligible = torch.tensor(
+        [True, True, False, True, True, False, True, True, True, True, True, False],
+        device="cuda",
+    )
+
+    ref_logits = logits.clone()
+    ref_selected = force_watermark_tokens_triton(
+        ref_logits,
+        context_hashes,
+        eligible,
+        temperatures.repeat_interleave(rows_per_config, dim=0),
+        top_ks.repeat_interleave(rows_per_config),
+        top_ps.repeat_interleave(rows_per_config),
+        min_ps.repeat_interleave(rows_per_config),
+        keys.repeat_interleave(rows_per_config),
+    )
+    fast_logits = logits.clone()
+    fast_selected = force_watermark_tokens_unsorted_triton(
+        fast_logits,
+        context_hashes,
+        eligible,
+        temperatures,
+        keys,
+        rows_per_config=rows_per_config,
+    )
+    assert torch.equal(fast_selected, ref_selected)
+    assert torch.equal(fast_logits, ref_logits)
+
+    keys_b = torch.tensor(
+        [99, 0x1111222233334444, -(2**63)], dtype=torch.int64, device="cuda"
+    )
+    mixing_thresholds = torch.tensor(
+        [1 << 30, 1 << 31, (1 << 32) - 1], dtype=torch.int64, device="cuda"
+    )
+    dual_ref_logits = logits.clone()
+    dual_ref_selected = force_watermark_tokens_triton(
+        dual_ref_logits,
+        context_hashes,
+        eligible,
+        temperatures.repeat_interleave(rows_per_config, dim=0),
+        top_ks.repeat_interleave(rows_per_config),
+        top_ps.repeat_interleave(rows_per_config),
+        min_ps.repeat_interleave(rows_per_config),
+        keys.repeat_interleave(rows_per_config),
+        keys_b.repeat_interleave(rows_per_config),
+        mixing_thresholds.repeat_interleave(rows_per_config),
+    )
+    dual_fast_logits = logits.clone()
+    dual_fast_selected = force_watermark_tokens_unsorted_triton(
+        dual_fast_logits,
+        context_hashes,
+        eligible,
+        temperatures,
+        keys,
+        keys_b,
+        mixing_thresholds,
+        rows_per_config=rows_per_config,
+    )
+    assert torch.equal(dual_fast_selected, dual_ref_selected)
+    assert torch.equal(dual_fast_logits, dual_ref_logits)
+
+
+def test_draft_watermark_coupling_matches_target_selector():
+    from sglang.kernels.ops.speculative.dspark.markov_sample import MarkovSampleStep
+    from sglang.srt.sampling.watermarking.gumbel.adapter import GumbelEngine, GumbelRows
+
+    device = "cuda"
+    vocab_size = 16384
+    state = WatermarkState(
+        max_num_reqs=4,
+        context_window=4,
+        max_contexts_per_req=16,
+        key_b="fedcba9876543210",
+        mixing_probability=0.5,
+        device=device,
+    )
+    req_pool_indices = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+    prompts = [[11, 12, 13, 14], [20, 21], [30, 31, 32, 33]]
+    state.init_from_prompt(req_pool_indices, prompts)
+
+    keys = torch.tensor([101, 202, 303], dtype=torch.int64, device=device)
+    context_windows = torch.tensor([4, 2, 4], dtype=torch.int32, device=device)
+    enabled = torch.tensor([True, True, False], device=device)
+    rows = GumbelRows(
+        keys=keys,
+        context_windows=context_windows,
+        enabled=enabled,
+        candidates_host=[True, True, False],
+    )
+    temps = torch.tensor([[0.8], [1.2], [1.0]], device=device)
+    top_ks = torch.full((3,), vocab_size, dtype=torch.int32, device=device)
+    sampling_info = type(
+        "Info",
+        (),
+        {
+            "temperatures": temps,
+            "top_ks": top_ks,
+            "top_ps": torch.ones(3, device=device),
+            "min_ps": torch.zeros(3, device=device),
+            "watermark": rows,
+        },
+    )()
+
+    coupler = GumbelEngine(state).make_draft_coupler(max_bs=4)
+    assert coupler is not None
+    assert coupler.stage(req_pool_indices, sampling_info)
+
+    gen = torch.Generator(device=device).manual_seed(123)
+    history = [list(p) for p in prompts]
+    for step in range(4):
+        step_logits = torch.randn((3, vocab_size), generator=gen, device=device).to(
+            torch.bfloat16
+        )
+        _, topk_idx = coupler.select_topk1(
+            step_logits,
+            positions=None,
+            draft_tokens=None,
+            draft_token_column=0,
+            step=step,
+        )
+        drafted = topk_idx.reshape(-1)
+        markov_tokens = MarkovSampleStep.execute(
+            base_logits=step_logits,
+            bias=torch.zeros_like(step_logits),
+            temperatures=temps.reshape(-1),
+            key=0,
+            offset=torch.zeros(1, dtype=torch.int64, device=device),
+            step=step,
+            step_dtype=torch.bfloat16,
+            has_sampled_rows=False,
+            wm_prefix=coupler.buffers.prefix[:3],
+            wm_active=coupler.buffers.active[:3],
+        )
+        assert torch.equal(markov_tokens, drafted)
+
+        expected_hashes = torch.tensor(
+            [
+                hash_contexts(
+                    torch.tensor(
+                        [history[r][-int(context_windows[r]) :]],
+                        dtype=torch.int32,
+                        device=device,
+                    ),
+                    torch.tensor(
+                        [min(len(history[r]), int(context_windows[r]))],
+                        dtype=torch.int32,
+                        device=device,
+                    ),
+                )[0].item()
+                for r in range(3)
+            ],
+            dtype=torch.int64,
+            device=device,
+        )
+        keys_b, mixing_thresholds = state._dual_key_rows(req_pool_indices)
+        ref_selected = force_watermark_tokens_triton(
+            step_logits.clone(),
+            expected_hashes,
+            enabled,
+            temps,
+            top_ks,
+            torch.ones(3, device=device),
+            torch.zeros(3, device=device),
+            keys,
+            keys_b,
+            mixing_thresholds,
+        )
+        assert drafted[0].item() == ref_selected[0].item()
+        assert drafted[1].item() == ref_selected[1].item()
+        assert drafted[2].item() == torch.argmax(step_logits[2]).item()
+        for r in range(3):
+            history[r].append(int(drafted[r].item()))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

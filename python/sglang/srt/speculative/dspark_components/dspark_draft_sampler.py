@@ -59,8 +59,10 @@ class DsparkDraftSampler:
         out=None,
         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
         markov_walker: Optional[MarkovWalker] = None,
+        wm_coupler=None,
     ):
         self.model = model
+        self._wm_coupler = wm_coupler
         self.markov_head = model.markov_head
         self.gamma = int(gamma)
         self.sample_from_anchor = bool(model.sample_from_anchor)
@@ -136,7 +138,7 @@ class DsparkDraftSampler:
                 dtype=self.markov_head.step_logits_dtype(torch.bfloat16),
                 device=self.out.device,
             ),
-            specialize=acceptance_estimator is None,
+            specialize=acceptance_estimator is None and wm_coupler is None,
         )
         self._draft_strategy = bound_strategy.strategy
         self.step_logits = bound_strategy.step_logits
@@ -178,8 +180,16 @@ class DsparkDraftSampler:
             )
         return self.step_logits
 
-    def prepare_step(self, *, bs: int, sampling_info) -> None:
+    def prepare_step(
+        self,
+        *,
+        bs: int,
+        sampling_info,
+        req_pool_indices: Optional[torch.Tensor] = None,
+    ) -> None:
         self._force_greedy.set(sampling_info.facts.all_greedy)
+        if self._wm_coupler is not None and req_pool_indices is not None:
+            self._wm_coupler.stage(req_pool_indices[:bs], sampling_info)
 
     def __call__(self, hidden_states, input_ids, req_pool_indices):
         bs = hidden_states.shape[0] // self.query_token_num
@@ -257,6 +267,9 @@ class DsparkDraftSampler:
             else self._step_logits(base_logits)[:bs],
             greedy_draft=self.greedy_draft,
             sharded_accept=self.sharded_accept,
+            wm_buffers=(
+                None if self._wm_coupler is None else self._wm_coupler.buffers
+            ),
         )
         self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))
         return draft_tokens, confidence_features
@@ -283,6 +296,7 @@ def maybe_build_draft_sampler(
     sharded_accept: bool = False,
     out=None,
     acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
+    wm_coupler=None,
 ) -> Optional[DsparkDraftSampler]:
     """Build the graph-folded draft sampler, or None (reason logged) when the
     proposal must stay eager."""
@@ -297,7 +311,7 @@ def maybe_build_draft_sampler(
     if draft_model.markov_head is None:
         return _eager("no markov head")
     markov_walker = None
-    if envs.SGLANG_DSPARK_OPT_INT8_MARKOV_WALK.get():
+    if envs.SGLANG_DSPARK_OPT_INT8_MARKOV_WALK.get() and wm_coupler is None:
         markov_walker = _build_int8_markov_walker(
             draft_model=draft_model,
             gamma=gamma,
@@ -321,6 +335,7 @@ def maybe_build_draft_sampler(
         out=out,
         acceptance_estimator=acceptance_estimator,
         markov_walker=markov_walker,
+        wm_coupler=wm_coupler,
     )
     if tp_rank == 0:
         logger.info(

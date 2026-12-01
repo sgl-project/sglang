@@ -207,6 +207,9 @@ class SynthIDEngine:
             return None
         return SynthIDVerify(self.watermark, rows)
 
+    def make_draft_coupler(self, max_bs: int, *, max_steps: int = 16):
+        return None
+
 
 def _request_filter(
     sampling_info: SamplingBatchInfo, rows: SynthIDRows, *, width: int = 1

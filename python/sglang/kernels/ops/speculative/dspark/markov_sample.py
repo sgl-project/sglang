@@ -11,6 +11,8 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.sampling.murmur_hash import fmix32, murmur3_mix
+from sglang.kernels.ops.sampling.textseal_selector import _log_uniform_from_hash
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
 from sglang.srt.utils import is_hip, is_npu
 
@@ -77,6 +79,9 @@ def _markov_sample_partial_kernel(
     FB=None,
     FOLD: tl.constexpr = False,
     RANK: tl.constexpr = 1,
+    WM_PREFIX=None,
+    WM_ACTIVE=None,
+    HAS_WATERMARK: tl.constexpr = False,
 ):
     row, part = tl.program_id(0), tl.program_id(1)
     i = part * BLOCK + tl.arange(0, BLOCK)
@@ -101,7 +106,10 @@ def _markov_sample_partial_kernel(
     if LIMIT:
         value = tl.where(i + VOCAB_START < vocab_limit, value, -float("inf"))
     if STORE:
-        tl.store(L + row * LS + i, value.to(L.dtype.element_ty), in_shard)
+        stored = value
+        if HAS_WATERMARK:
+            stored = tl.where(tl.load(WM_ACTIVE + row) != 0, -float("inf"), value)
+        tl.store(L + row * LS + i, stored.to(L.dtype.element_ty), in_shard)
     if SELECT:
         _select_block(
             value,
@@ -119,6 +127,9 @@ def _markov_sample_partial_kernel(
             BLOCK,
             SAMPLE,
             PHILOX_ROUNDS,
+            WM_PREFIX,
+            WM_ACTIVE,
+            HAS_WATERMARK,
         )
 
 
@@ -139,29 +150,48 @@ def _select_block(
     BLOCK: tl.constexpr,
     SAMPLE: tl.constexpr,
     PHILOX_ROUNDS: tl.constexpr,
+    WM_PREFIX=None,
+    WM_ACTIVE=None,
+    HAS_WATERMARK: tl.constexpr = False,
 ):
     key = value
-    if SAMPLE:
+    wm_active = False
+    if HAS_WATERMARK:
+        wm_active = tl.load(WM_ACTIVE + row) != 0
+    if HAS_WATERMARK and wm_active:
         temperature = tl.load(T + row)
-    else:
-        temperature = 0.0
-    if temperature != 0.0:
-        # One Philox call yields four words; word k goes to token 4 * q + k.
-        quad = (part * BLOCK + VOCAB_START) // 4 + tl.arange(0, BLOCK // 4)
-        lane = tl.zeros([BLOCK // 4], tl.int64)
-        w0, w1, w2, w3 = tl.philox(
-            KEY,
-            quad.to(tl.uint32),
-            (lane + row).to(tl.uint32),
-            (lane + STEP).to(tl.uint32),
-            ((lane + tl.load(OFFSET)) & 0xFFFFFFFF).to(tl.uint32),
-            PHILOX_ROUNDS,
+        inv_t = tl.where(temperature > 0.0, 1.0 / temperature, 1.0)
+        pref = tl.load(WM_PREFIX + row).to(tl.uint32)
+        tok = (i + VOCAB_START).to(tl.uint32)
+        hashed = fmix32(murmur3_mix(pref, tok) ^ 16)
+        u_log = _log_uniform_from_hash(hashed)
+        key = tl.where(
+            value > -float("inf"),
+            value * inv_t - tl.log(-u_log),
+            -float("inf"),
         )
-        bits = tl.interleave(tl.interleave(w0, w2), tl.interleave(w1, w3))
-        # Small words convert to FP32 exactly, so the winning small noise stays precise.
-        uniform = (bits.to(tl.float32) + 0.5) * _UNIFORM_SCALE
-        exp_noise = -libdevice.log1p(-uniform)
-        key = value / temperature - tl.log(exp_noise)
+    else:
+        if SAMPLE:
+            temperature = tl.load(T + row)
+        else:
+            temperature = 0.0
+        if temperature != 0.0:
+            # One Philox call yields four words; word k goes to token 4 * q + k.
+            quad = (part * BLOCK + VOCAB_START) // 4 + tl.arange(0, BLOCK // 4)
+            lane = tl.zeros([BLOCK // 4], tl.int64)
+            w0, w1, w2, w3 = tl.philox(
+                KEY,
+                quad.to(tl.uint32),
+                (lane + row).to(tl.uint32),
+                (lane + STEP).to(tl.uint32),
+                ((lane + tl.load(OFFSET)) & 0xFFFFFFFF).to(tl.uint32),
+                PHILOX_ROUNDS,
+            )
+            bits = tl.interleave(tl.interleave(w0, w2), tl.interleave(w1, w3))
+            # Small words convert to FP32 exactly, so small noise stays precise.
+            uniform = (bits.to(tl.float32) + 0.5) * _UNIFORM_SCALE
+            exp_noise = -libdevice.log1p(-uniform)
+            key = value / temperature - tl.log(exp_noise)
     nan = valid & (key != key)
     has_nan = tl.sum(nan.to(tl.int32), 0) > 0
     maximum = tl.max(tl.where(valid & ~nan, key, -float("inf")), 0)
@@ -180,6 +210,12 @@ def _markov_sample_finish_kernel(
     PARTS: tl.constexpr,
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
+    L=None,
+    LS=0,
+    VOCAB_START=0,
+    WIDTH=0,
+    WM_ACTIVE=None,
+    STORE_WM_ONEHOT: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     i = tl.arange(0, BLOCK)
@@ -198,6 +234,16 @@ def _markov_sample_finish_kernel(
     wins = tl.where(has_nan, nan, valid & (value == maximum))
     result = tl.min(tl.where(wins, idx, _NO_INDEX), 0)
     tl.store(OUT + row, result.to(tl.int64))
+    if STORE_WM_ONEHOT:
+        local = result - VOCAB_START
+        in_shard = (
+            (tl.load(WM_ACTIVE + row) != 0) & (local >= 0) & (local < WIDTH)
+        )
+        tl.store(
+            L + row.to(tl.int64) * LS + local.to(tl.int64),
+            tl.full((), 0.0, L.dtype.element_ty),
+            mask=in_shard,
+        )
 
 
 @triton.jit
@@ -323,6 +369,8 @@ def _launch_partial(
     vocab_limit=None,
     parts_multiple=1,
     fold=None,
+    wm_prefix=None,
+    wm_active=None,
 ):
     # Returns the [rows, parts * 2] (value, index bits) candidates of each block.
     # fold=(fold weight, fold bias): bias holds the rows' latents and the kernel
@@ -338,6 +386,13 @@ def _launch_partial(
         fold_weight, fold_bias = fold
         fold_args = dict(
             FW=fold_weight, FB=fold_bias, FOLD=True, RANK=fold_weight.shape[1]
+        )
+    wm_args = {}
+    if wm_prefix is not None and wm_active is not None:
+        wm_args = dict(
+            WM_PREFIX=wm_prefix,
+            WM_ACTIVE=wm_active,
+            HAS_WATERMARK=True,
         )
     partial = torch.empty(
         (rows, parts, 2), device=base_logits.device, dtype=torch.float32
@@ -370,6 +425,7 @@ def _launch_partial(
         softcap is not None,
         vocab_limit is not None,
         **fold_args,
+        **wm_args,
         num_warps=4,
     )
     return partial.view(rows, parts * 2)
@@ -657,6 +713,8 @@ class MarkovSampleStep:
         softcap: Optional[float] = None,
         vocab_limit: Optional[int] = None,
         fold: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        wm_prefix: Optional[torch.Tensor] = None,
+        wm_active: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         cls._check(
             base_logits,
@@ -679,6 +737,8 @@ class MarkovSampleStep:
             step=step,
             step_dtype=step_dtype,
             has_sampled_rows=has_sampled_rows,
+            wm_prefix=wm_prefix,
+            wm_active=wm_active,
         )
         if gather_logits is not None and logits_out is not None:
             local = torch.empty(
@@ -693,9 +753,13 @@ class MarkovSampleStep:
                 vocab_start=vocab_start,
                 softcap=softcap,
                 vocab_limit=vocab_limit,
+                wm_prefix=None,
+                wm_active=None,
             )
             full = gather_logits(local)[:, : logits_out.shape[1]]
             gathered = launch(full, None, width=full.shape[1], store=logits_out)
+            out_vocab_start = 0
+            out_width = full.shape[1]
         else:
             # Kept shards on ROCm: candidate rows of 16-byte multiples, which aiter's
             # all-gather requires.
@@ -712,9 +776,25 @@ class MarkovSampleStep:
                 fold=fold,
             )
             gathered = partial if gather is None else gather(partial)
+            out_vocab_start = vocab_start
+            out_width = width
         parts = gathered.shape[1] // 2
         world = gathered.shape[0] // rows
         result = torch.empty(rows, device=base_logits.device, dtype=torch.int64)
+        onehot_args = {}
+        if (
+            logits_out is not None
+            and wm_prefix is not None
+            and wm_active is not None
+        ):
+            onehot_args = dict(
+                L=logits_out,
+                LS=logits_out.stride(0),
+                VOCAB_START=out_vocab_start,
+                WIDTH=out_width,
+                WM_ACTIVE=wm_active,
+                STORE_WM_ONEHOT=True,
+            )
         _markov_sample_finish_kernel[(rows,)](
             gathered,
             result,
@@ -722,6 +802,7 @@ class MarkovSampleStep:
             parts,
             world,
             triton.next_power_of_2(parts * world),
+            **onehot_args,
             num_warps=4,
         )
         return result
@@ -744,6 +825,8 @@ class MarkovSampleStep:
         has_sampled_rows: Optional[bool] = None,
         softcap: Optional[float] = None,
         vocab_limit: Optional[int] = None,
+        wm_prefix: Optional[torch.Tensor] = None,
+        wm_active: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         # None draws the noise for every row: reading the temperatures on the
         # host would break a graph capture.
@@ -779,6 +862,8 @@ class MarkovSampleStep:
                 step_dtype=step_dtype,
                 logits_out=logits_out,
                 has_sampled_rows=has_sampled_rows,
+                wm_prefix=wm_prefix,
+                wm_active=wm_active,
             )
         padded = base_logits.shape[1]
         device = base_logits.device
@@ -805,6 +890,33 @@ class MarkovSampleStep:
             safe_temperatures = torch.where(sampled, temperatures, 1.0)[:, None]
             noised = value / safe_temperatures - torch.log(exp_noise)
             keys = torch.where(sampled[:, None], noised, value)
+        if wm_prefix is not None and wm_active is not None:
+            from sglang.srt.sampling.watermarking.gumbel.algorithm import (
+                _fmix32,
+                _murmur3_mix,
+            )
+
+            active_rows = wm_active.bool()
+            global_toks = (
+                vocab_start + torch.arange(padded, device=device, dtype=torch.int64)
+            )[None, :]
+            pref = wm_prefix.to(torch.int64)[:, None] & 0xFFFFFFFF
+            h = _fmix32(_murmur3_mix(pref, global_toks & 0xFFFFFFFF) ^ 16)
+            high = h >= (1 << 31)
+            low_u = (h.to(torch.float32) + 0.5) * _UNIFORM_SCALE.value
+            high_d = ((0xFFFFFFFF - h).to(torch.float32) + 0.5) * _UNIFORM_SCALE.value
+            u_log = torch.where(high, torch.log1p(-high_d), torch.log(low_u))
+            inv_t = torch.where(
+                temperatures > 0.0,
+                1.0 / temperatures,
+                torch.ones_like(temperatures),
+            )[:, None]
+            wm_keys = torch.where(
+                value > -torch.inf,
+                value * inv_t - torch.log(-u_log),
+                torch.full_like(value, -torch.inf),
+            )
+            keys = torch.where(active_rows[:, None], wm_keys, keys)
         cols = torch.arange(padded, device=device)
         keys = torch.where(cols[None, :] < width, keys, -torch.inf)
 
@@ -832,4 +944,17 @@ class MarkovSampleStep:
         finite = torch.where(valid & ~nan, values, -torch.inf)
         maximum = finite.amax(dim=-1, keepdim=True)
         wins = torch.where(has_nan, nan, valid & (finite == maximum))
-        return torch.where(wins, indices, _NO_INDEX.value).amin(dim=-1)
+        result = torch.where(wins, indices, _NO_INDEX.value).amin(dim=-1)
+        if (
+            logits_out is not None
+            and wm_prefix is not None
+            and wm_active is not None
+        ):
+            active_rows = wm_active.bool()
+            neg_inf = torch.full_like(logits_out, -torch.inf)
+            logits_out.copy_(torch.where(active_rows[:, None], neg_inf, logits_out))
+            local_res = result - vocab_start
+            in_shard = active_rows & (local_res >= 0) & (local_res < width)
+            row_idx = torch.arange(rows, device=device)[in_shard]
+            logits_out[row_idx, local_res[in_shard]] = 0.0
+        return result

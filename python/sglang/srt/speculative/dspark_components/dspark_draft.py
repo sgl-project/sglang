@@ -239,12 +239,15 @@ def _draft_step(
     sharded_accept: bool,
     sm120_fold: Optional[tuple[torch.Tensor, torch.Tensor]],
     last_step: bool,
+    wm_prefix: Optional[torch.Tensor] = None,
+    wm_active: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     activation = markov_head.step_logits_activation
     # The fused kernel has no vocab mask, and softcap rounding can tie its argmax.
     if (
         activation is None
         and logits_out is None
+        and wm_prefix is None
         and len(prev_tokens) == 1
         and markov_head.step_vocab_limit is None
         and markov_head.step_softcap is None
@@ -259,7 +262,7 @@ def _draft_step(
                 w2_weight=w2_weight,
             )
             return tokens, state
-    if sm120_fold is not None:
+    if sm120_fold is not None and wm_prefix is None:
         latent, state = markov_head.step_latent(
             prev_tokens, hidden_states=hidden_states, state=state
         )
@@ -323,6 +326,11 @@ def _draft_step(
         softcap=markov_head.step_softcap,
         vocab_limit=markov_head.step_vocab_limit,
         **({} if fold is None else {"fold": fold}),
+        **(
+            {}
+            if wm_prefix is None
+            else {"wm_prefix": wm_prefix, "wm_active": wm_active}
+        ),
         **sharded,
     )
     return tokens, state
@@ -340,6 +348,7 @@ def draft_markov_block(
     logits_out: Optional[torch.Tensor] = None,
     greedy_draft: bool = False,
     sharded_accept: bool = False,
+    wm_buffers=None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Returns the drafted tokens and the [bs, gamma, width] step logits, written
     to ``logits_out`` or allocated here; width is the vocab, or this rank's vocab
@@ -357,13 +366,21 @@ def draft_markov_block(
     draft_tokens = []
     sm120_fold = (
         markov_head.fold_gemv()
-        if 0 < bs <= FOLD_STREAMED_MAX_ROWS
+        if wm_buffers is None
+        and 0 < bs <= FOLD_STREAMED_MAX_ROWS
         and gamma > 0
         and markov_head.step_logits_activation is None
         and markov_head.vocab_shard is None
         and not sharded_accept
         else None
     )
+    if wm_buffers is not None:
+        assert gamma <= wm_buffers.dtok.shape[1], (
+            f"gamma {gamma} exceeds watermark dtok width {wm_buffers.dtok.shape[1]}"
+        )
+        from sglang.kernels.ops.sampling.textseal_selector import (
+            compute_draft_watermark_prefix_triton,
+        )
     for step in range(gamma):
         step_base = base_logits[:, step]
         step_out = None if greedy_draft else logits_out[:, step]
@@ -378,6 +395,17 @@ def draft_markov_block(
             )
         ):
             sm120_fold = None
+        wm_prefix = wm_active = None
+        if wm_buffers is not None:
+            compute_draft_watermark_prefix_triton(
+                wm_buffers,
+                wm_buffers.dtok[:bs] if step > 0 else None,
+                step,
+                wm_buffers.prefix[:bs],
+                bs=bs,
+            )
+            wm_prefix = wm_buffers.prefix[:bs]
+            wm_active = wm_buffers.active[:bs]
         prev_tokens, state = _draft_step(
             markov_head,
             prev_tokens,
@@ -391,8 +419,12 @@ def draft_markov_block(
             sharded_accept=sharded_accept,
             sm120_fold=sm120_fold,
             last_step=step == gamma - 1,
+            wm_prefix=wm_prefix,
+            wm_active=wm_active,
         )
         prev_tokens = tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, prev_tokens)
+        if wm_buffers is not None:
+            wm_buffers.dtok[:bs, step].copy_(prev_tokens)
         draft_tokens.append(prev_tokens)
     if greedy_draft:
         return torch.stack(draft_tokens, dim=1), None
@@ -412,6 +444,7 @@ def sample_draft_block(
     tp_sync: SpecTpSync,
     greedy_draft: bool,
     sharded_accept: bool = False,
+    wm_buffers=None,
 ) -> DraftBlockResult:
     params = resolve_draft_params(
         sampling_info=sampling_info, bs=base_logits.shape[0], device=device
@@ -426,6 +459,7 @@ def sample_draft_block(
         tp_sync=tp_sync,
         greedy_draft=greedy_draft,
         sharded_accept=sharded_accept,
+        wm_buffers=wm_buffers,
     )
     return DraftBlockResult(
         draft_tokens=draft_tokens,
@@ -457,10 +491,12 @@ class DraftBlockProposer:
         sharded_accept: bool = False,
         dp_moe_sync: bool = False,
         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
+        wm_coupler=None,
     ) -> None:
         self.draft_model = draft_model
         self.draft_model_runner = draft_model_runner
         self._acceptance_estimator = acceptance_estimator
+        self._wm_coupler = wm_coupler
         self.gamma = gamma
         self.sample_from_anchor = bool(draft_model.sample_from_anchor)
         self.query_token_num = self.gamma if self.sample_from_anchor else self.gamma + 1
@@ -510,6 +546,9 @@ class DraftBlockProposer:
 
     def attach_draft_sampler(self, draft_sampler) -> None:
         self._draft_sampler = draft_sampler
+
+    def attach_wm_coupler(self, wm_coupler) -> None:
+        self._wm_coupler = wm_coupler
 
     def _base_logits_context(self):
         return draft_tp_context(self._base_logits_layout)
@@ -585,6 +624,11 @@ class DraftBlockProposer:
                     fwd.raw_hidden
                 )
                 base_logits = base_logits.view(bs, self.gamma, -1)
+            wm_buffers = None
+            if self._wm_coupler is not None and self._wm_coupler.stage(
+                batch.req_pool_indices[:bs], sampling_info
+            ):
+                wm_buffers = self._wm_coupler.buffers
             draft_block = sample_draft_block(
                 base_logits=base_logits,
                 anchor_tokens=draft_block_ids[:, 0],
@@ -596,6 +640,7 @@ class DraftBlockProposer:
                 tp_sync=self._tp_sync,
                 greedy_draft=self._greedy_draft,
                 sharded_accept=self._sharded_accept,
+                wm_buffers=wm_buffers,
             )
             if self._acceptance_estimator is not None:
                 acceptance_features, confidence = self._acceptance_estimator.predict(
@@ -737,7 +782,11 @@ class DraftBlockProposer:
             draft_forward_batch
         )
         if draft_sampler is not None:
-            draft_sampler.prepare_step(bs=bs, sampling_info=sampling_info)
+            draft_sampler.prepare_step(
+                bs=bs,
+                sampling_info=sampling_info,
+                req_pool_indices=batch.req_pool_indices[:bs],
+            )
         deferred_draft_kv = self.deferred_draft_kv
         if deferred_draft_kv is not None:
             deferred_draft_kv.before_draft_forward(

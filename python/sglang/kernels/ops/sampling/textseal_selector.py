@@ -793,6 +793,207 @@ def _watermark_force_partial_argmax_kernel(
 
 
 @triton.jit
+def _watermark_force_unsorted_partial_kernel(
+    logits,
+    context_hashes,
+    eligible,
+    temperatures,
+    keys,
+    keys_b,
+    mixing_thresholds,
+    partial_scores,
+    partial_token_ids,
+    vocab_size: tl.constexpr,
+    num_splits: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    DUAL_KEY: tl.constexpr,
+    ROWS_PER_CONFIG: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    split = tl.program_id(1)
+    output_offset = row * num_splits + split
+    row_eligible = tl.load(eligible + row)
+    if row_eligible:
+        config_row = row // ROWS_PER_CONFIG
+        token_ids = split * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        in_bounds = token_ids < vocab_size
+        raw_logits = tl.load(
+            logits + row * vocab_size + token_ids, mask=in_bounds, other=-float("inf")
+        ).to(tl.float32)
+        temp = tl.load(temperatures + config_row).to(tl.float32)
+        scaled = raw_logits / temp
+        is_candidate = in_bounds & (scaled > -float("inf")) & (scaled == scaled)
+
+        key = tl.load(keys + config_row).to(tl.uint64)
+        context_hash = tl.load(context_hashes + row).to(tl.uint32)
+        if DUAL_KEY:
+            key_b = tl.load(keys_b + config_row).to(tl.uint64)
+            mask_state = tl.full((), 0, tl.uint32)
+            mask_state = murmur3_mix(
+                mask_state, (key & 0xFFFFFFFF).to(tl.uint32)
+            ).to(tl.uint32)
+            mask_state = murmur3_mix(
+                mask_state, ((key >> 32) & 0xFFFFFFFF).to(tl.uint32)
+            ).to(tl.uint32)
+            mask_state = murmur3_mix(
+                mask_state, (key_b & 0xFFFFFFFF).to(tl.uint32)
+            ).to(tl.uint32)
+            mask_state = murmur3_mix(
+                mask_state, ((key_b >> 32) & 0xFFFFFFFF).to(tl.uint32)
+            ).to(tl.uint32)
+            mask_state = murmur3_mix(mask_state, context_hash).to(tl.uint32)
+            use_key_a = fmix32(mask_state ^ 20).to(tl.uint64) < tl.load(
+                mixing_thresholds + config_row
+            ).to(tl.uint64)
+            key = tl.where(use_key_a, key, key_b)
+
+        prefix_state = tl.full((), 0, tl.uint32)
+        prefix_state = murmur3_mix(
+            prefix_state, (key & 0xFFFFFFFF).to(tl.uint32)
+        ).to(tl.uint32)
+        prefix_state = murmur3_mix(
+            prefix_state, ((key >> 32) & 0xFFFFFFFF).to(tl.uint32)
+        ).to(tl.uint32)
+        prefix_state = murmur3_mix(prefix_state, context_hash).to(tl.uint32)
+        hashed = fmix32(murmur3_mix(prefix_state, token_ids.to(tl.uint32)) ^ 16)
+        # argmax_v (log(u_v) / p_v) == argmax_v (logit_v / T - log(-log(u_v))) when
+        # no probability truncation applies, avoiding softmax, sort, and cumsum.
+        scores = tl.where(
+            is_candidate,
+            scaled - tl.log(-_log_uniform_from_hash(hashed)),
+            -float("inf"),
+        )
+        local_score = tl.max(scores, axis=0)
+        local_token = tl.min(
+            tl.where(scores == local_score, token_ids.to(tl.uint32), 0xFFFFFFFF),
+            axis=0,
+        )
+        tl.store(partial_scores + output_offset, local_score)
+        tl.store(partial_token_ids + output_offset, local_token.to(tl.int32))
+        tl.store(
+            logits + row * vocab_size + token_ids,
+            -float("inf"),
+            mask=in_bounds,
+        )
+    else:
+        tl.store(partial_scores + output_offset, -float("inf"))
+        tl.store(partial_token_ids + output_offset, 0)
+
+
+@triton.jit
+def _stage_draft_watermark_kernel(
+    token_history,
+    lengths,
+    write_positions,
+    num_watermarked_contexts,
+    req_pool_indices,
+    context_windows,
+    watermark_enabled,
+    top_ks,
+    keys,
+    keys_b,
+    mixing_thresholds,
+    out_hist,
+    out_len,
+    out_win,
+    out_key,
+    out_key_b,
+    out_mix,
+    out_active,
+    context_window: tl.constexpr,
+    max_contexts_per_req: tl.constexpr,
+    DUAL_KEY: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    pool_index = tl.load(req_pool_indices + row).to(tl.int64)
+    length = tl.load(lengths + pool_index)
+    write_position = tl.load(write_positions + pool_index)
+    req_win = tl.load(context_windows + row)
+    base_len = tl.minimum(length, req_win)
+    start = tl.where(length == context_window, write_position, 0)
+    source_start = length - base_len
+    count = tl.load(num_watermarked_contexts + pool_index)
+    active = (
+        tl.load(watermark_enabled + row)
+        & (tl.load(top_ks + row) > 1)
+        & (base_len > 0)
+        & (count < max_contexts_per_req)
+    )
+    for c in range(context_window):
+        ring_idx = (start + source_start + c) % context_window
+        tok = tl.load(token_history + pool_index * context_window + ring_idx)
+        tl.store(out_hist + row * context_window + c, tok, mask=(c < base_len))
+    tl.store(out_len + row, base_len)
+    tl.store(out_win + row, req_win)
+    tl.store(out_key + row, tl.load(keys + row))
+    if DUAL_KEY:
+        tl.store(out_key_b + row, tl.load(keys_b + row))
+        tl.store(out_mix + row, tl.load(mixing_thresholds + row))
+    tl.store(out_active + row, active.to(tl.uint8))
+
+
+@triton.jit
+def _compute_draft_watermark_prefix_kernel(
+    hist,
+    base_len_ptr,
+    win_ptr,
+    key_ptr,
+    key_b_ptr,
+    mix_ptr,
+    active_ptr,
+    drafted_ptr,
+    drafted_stride,
+    out_prefix,
+    STEP: tl.constexpr,
+    context_window: tl.constexpr,
+    DUAL_KEY: tl.constexpr,
+    HAS_DRAFTED: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if tl.load(active_ptr + row) != 0:
+        base_len = tl.load(base_len_ptr + row)
+        req_win = tl.load(win_ptr + row)
+        total_len = base_len + STEP
+        ctx_len = tl.minimum(total_len, req_win)
+        skip = total_len - ctx_len
+        state = tl.full((), 0, tl.uint32)
+        for c in range(context_window):
+            valid = (c < base_len) & (c >= skip)
+            tok = tl.load(hist + row * context_window + c).to(tl.uint32)
+            mixed = murmur3_mix(state, tok).to(tl.uint32)
+            state = tl.where(valid, mixed, state).to(tl.uint32)
+        if HAS_DRAFTED:
+            for c in range(STEP):
+                valid = (base_len + c) >= skip
+                tok = tl.load(drafted_ptr + row * drafted_stride + c).to(tl.uint32)
+                mixed = murmur3_mix(state, tok).to(tl.uint32)
+                state = tl.where(valid, mixed, state).to(tl.uint32)
+        ctx_hash = fmix32(state ^ (ctx_len * 4).to(tl.uint32)).to(tl.uint32)
+        key = tl.load(key_ptr + row).to(tl.uint64)
+        if DUAL_KEY:
+            key_b = tl.load(key_b_ptr + row).to(tl.uint64)
+            ms = tl.full((), 0, tl.uint32)
+            ms = murmur3_mix(ms, (key & 0xFFFFFFFF).to(tl.uint32)).to(tl.uint32)
+            ms = murmur3_mix(ms, ((key >> 32) & 0xFFFFFFFF).to(tl.uint32)).to(tl.uint32)
+            ms = murmur3_mix(ms, (key_b & 0xFFFFFFFF).to(tl.uint32)).to(tl.uint32)
+            ms = murmur3_mix(ms, ((key_b >> 32) & 0xFFFFFFFF).to(tl.uint32)).to(
+                tl.uint32
+            )
+            ms = murmur3_mix(ms, ctx_hash).to(tl.uint32)
+            use_a = fmix32(ms ^ 20).to(tl.uint64) < tl.load(mix_ptr + row).to(
+                tl.uint64
+            )
+            key = tl.where(use_a, key, key_b)
+        pref = tl.full((), 0, tl.uint32)
+        pref = murmur3_mix(pref, (key & 0xFFFFFFFF).to(tl.uint32)).to(tl.uint32)
+        pref = murmur3_mix(pref, ((key >> 32) & 0xFFFFFFFF).to(tl.uint32)).to(tl.uint32)
+        pref = murmur3_mix(pref, ctx_hash).to(tl.uint32)
+        tl.store(out_prefix + row, pref.to(tl.int32))
+    else:
+        tl.store(out_prefix + row, 0)
+
+
+@triton.jit
 def _watermark_finalize_and_write_kernel(
     logits,
     eligible,
@@ -1147,6 +1348,180 @@ def force_watermark_tokens_with_state_triton(
         APPLY_ENTROPY_GATE=max_probability < 1.0,
         num_warps=8,
     )
+
+
+def stage_draft_watermark_triton(
+    token_history: torch.Tensor,
+    lengths: torch.Tensor,
+    write_positions: torch.Tensor,
+    num_watermarked_contexts: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    context_windows: torch.Tensor,
+    watermark_enabled: torch.Tensor,
+    top_ks: torch.Tensor,
+    keys: torch.Tensor,
+    keys_b: torch.Tensor | None,
+    mixing_thresholds: torch.Tensor | None,
+    out_hist: torch.Tensor,
+    out_len: torch.Tensor,
+    out_win: torch.Tensor,
+    out_key: torch.Tensor,
+    out_key_b: torch.Tensor,
+    out_mix: torch.Tensor,
+    out_active: torch.Tensor,
+    max_contexts_per_req: int,
+) -> None:
+    batch_size = req_pool_indices.shape[0]
+    if batch_size == 0:
+        return
+    dual_key = keys_b is not None
+    keys_b = keys if keys_b is None else keys_b
+    mixing_thresholds = keys if mixing_thresholds is None else mixing_thresholds
+    _stage_draft_watermark_kernel[(batch_size,)](
+        token_history,
+        lengths,
+        write_positions,
+        num_watermarked_contexts,
+        req_pool_indices,
+        context_windows,
+        watermark_enabled,
+        top_ks,
+        keys,
+        keys_b,
+        mixing_thresholds,
+        out_hist,
+        out_len,
+        out_win,
+        out_key,
+        out_key_b,
+        out_mix,
+        out_active,
+        context_window=token_history.shape[1],
+        max_contexts_per_req=max_contexts_per_req,
+        DUAL_KEY=dual_key,
+        num_warps=1,
+    )
+
+
+def compute_draft_watermark_prefix_triton(
+    wm_buffers,
+    drafted_tokens: torch.Tensor | None,
+    step: int,
+    out_prefix: torch.Tensor,
+    bs: int | None = None,
+) -> None:
+    if bs is None:
+        bs = out_prefix.shape[0]
+    if bs == 0:
+        return
+    has_drafted = drafted_tokens is not None and step > 0
+    _compute_draft_watermark_prefix_kernel[(bs,)](
+        wm_buffers.hist,
+        wm_buffers.base_len,
+        wm_buffers.win,
+        wm_buffers.key,
+        wm_buffers.key_b,
+        wm_buffers.mix,
+        wm_buffers.active,
+        drafted_tokens if has_drafted else out_prefix,
+        drafted_tokens.stride(0) if has_drafted else 0,
+        out_prefix,
+        STEP=step,
+        context_window=wm_buffers.hist.shape[1],
+        DUAL_KEY=bool(wm_buffers.dual_key),
+        HAS_DRAFTED=has_drafted,
+        num_warps=1,
+    )
+
+
+def force_watermark_tokens_unsorted_triton(
+    logits: torch.Tensor,
+    context_hashes: torch.Tensor,
+    eligible: torch.Tensor,
+    temperatures: torch.Tensor,
+    keys: torch.Tensor,
+    keys_b: torch.Tensor | None = None,
+    mixing_thresholds: torch.Tensor | None = None,
+    *,
+    rows_per_config: int = 1,
+    partial_scores: torch.Tensor | None = None,
+    partial_token_ids: torch.Tensor | None = None,
+    output_token_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if (keys_b is None) != (mixing_thresholds is None):
+        raise ValueError(
+            "dual-key watermark selection requires both key B and mixing thresholds"
+        )
+    dual_key = keys_b is not None
+    keys_b = keys if keys_b is None else keys_b
+    mixing_thresholds = (
+        context_hashes[: keys.shape[0]]
+        if mixing_thresholds is None
+        else mixing_thresholds
+    )
+    num_rows, vocab_size = logits.shape
+    if num_rows != keys.shape[0] * rows_per_config:
+        raise ValueError("watermark rows do not match the batch layout")
+    if output_token_ids is None:
+        output_token_ids = torch.empty(
+            num_rows, dtype=torch.int32, device=logits.device
+        )
+    elif output_token_ids.numel() < num_rows:
+        raise ValueError("output token buffer is smaller than the watermark batch")
+    else:
+        output_token_ids = output_token_ids[:num_rows]
+    if num_rows == 0:
+        return output_token_ids
+
+    num_splits = watermark_selector_num_splits(vocab_size)
+    partial_size = num_rows * num_splits
+    if partial_scores is None:
+        partial_scores = torch.empty(
+            partial_size, dtype=torch.float32, device=logits.device
+        )
+    elif partial_scores.numel() < partial_size:
+        raise ValueError("partial score buffer is smaller than the watermark grid")
+    else:
+        partial_scores = partial_scores[:partial_size]
+    if partial_token_ids is None:
+        partial_token_ids = torch.empty(
+            partial_size, dtype=torch.int32, device=logits.device
+        )
+    elif partial_token_ids.numel() < partial_size:
+        raise ValueError("partial token buffer is smaller than the watermark grid")
+    else:
+        partial_token_ids = partial_token_ids[:partial_size]
+
+    flat_temperatures = temperatures.reshape(-1)
+    _watermark_force_unsorted_partial_kernel[(num_rows, num_splits)](
+        logits,
+        context_hashes,
+        eligible,
+        flat_temperatures,
+        keys,
+        keys_b,
+        mixing_thresholds,
+        partial_scores,
+        partial_token_ids,
+        vocab_size=vocab_size,
+        num_splits=num_splits,
+        BLOCK_SIZE=_BLOCK_SIZE,
+        DUAL_KEY=dual_key,
+        ROWS_PER_CONFIG=rows_per_config,
+        num_warps=8,
+    )
+    _watermark_finalize_and_write_kernel[(num_rows,)](
+        logits,
+        eligible,
+        partial_scores,
+        partial_token_ids,
+        output_token_ids,
+        vocab_size=vocab_size,
+        num_splits=num_splits,
+        BLOCK_SIZE=triton.next_power_of_2(num_splits),
+        num_warps=1,
+    )
+    return output_token_ids
 
 
 def force_watermark_tokens_triton(

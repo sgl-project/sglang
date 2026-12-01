@@ -193,6 +193,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     draft_runtime: eagle_megakernel.EagleDraftRuntime = (
         eagle_megakernel.STOCK_EAGLE_DRAFT_RUNTIME
     )
+    _wm_coupler = None
 
     def __init__(
         self,
@@ -298,6 +299,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         if not self.target_embed_and_head_shared:
             self._share_target_embed_and_head()
         self._init_draft_probs_vocab_scatter()
+        wm_engine = getattr(self.target_worker.model_runner, "watermark", None)
+        if wm_engine is not None and self.topk == 1 and self.hot_token_id is None:
+            capture_bs, _ = get_batch_sizes_to_capture(self.draft_runner)
+            wm_max_bs = max(
+                req_to_token_pool.size if req_to_token_pool is not None else 1,
+                max(capture_bs, default=1),
+            )
+            self._wm_coupler = wm_engine.make_draft_coupler(
+                wm_max_bs, max_steps=max(16, self.speculative_num_steps)
+            )
         # The draft samples over its own logits: a hot-token map narrows them below the
         # target vocabulary, to widths the fused kernel may not take.
         self.use_fused_draft_sample = (
@@ -800,6 +811,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
 
         with canary_outside_ctx:
+            if (
+                self._wm_coupler is not None
+                and not forward_batch.forward_mode.is_idle()
+            ):
+                self._wm_coupler.stage(batch.req_pool_indices, batch.sampling_info)
             # Run draft
             if can_run_decode_cuda_graph:
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
@@ -914,6 +930,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         captured_fold = fold = forward_batch.draft_step_fold
         if (
             draft_tokens_topk1 is None
+            or self._wm_coupler is not None
             or forward_batch.mm_input_embeds is not None
             or forward_batch.return_logprob
         ):
@@ -992,7 +1009,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     draft_probs_list.append(probs)
                     forward_batch.positions.add_(1)
                 elif self.topk == 1:
-                    if fold is not None:
+                    if self._wm_coupler is not None and draft_tokens_topk1 is not None:
+                        topk_p, topk_index = self._wm_coupler.select_topk1(
+                            logits_output.next_token_logits,
+                            positions=forward_batch.positions,
+                            draft_tokens=draft_tokens_topk1,
+                            draft_token_column=i + 1,
+                            step=i + 1,
+                            drafted_tokens=draft_tokens_topk1,
+                        )
+                    elif fold is not None:
                         topk_p, topk_index = fold.finalize(
                             logits_output.next_token_logits,
                             forward_batch.positions,
@@ -1346,6 +1372,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 positions=batch.seq_lens,
                 fused=self.use_fused_draft_sample,
             )
+        elif (
+            self._wm_coupler is not None
+            and not forward_batch.forward_mode.is_idle()
+            and self._wm_coupler.stage(batch.req_pool_indices, batch.sampling_info)
+        ):
+            topk_p, topk_index = self._wm_coupler.select_topk1(
+                logits_output.next_token_logits,
+                positions=None,
+                draft_tokens=None,
+                draft_token_column=0,
+                step=0,
+            )
         else:
             probs = renorm_draft_probs(
                 logits_output.next_token_logits, batch.sampling_info, False
@@ -1522,6 +1560,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     select_index
                 ]
 
+        wm_active = (
+            self._wm_coupler is not None
+            and not forward_batch.forward_mode.is_idle()
+            and self._wm_coupler.stage(batch.req_pool_indices, batch.sampling_info)
+        )
+
         # The always-present strategy returns captured top-1 or invokes this
         # unchanged selected-row stock sampler.
         def stock_extend_tokens():
@@ -1534,6 +1578,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     positions=batch_result.new_seq_lens,
                     fused=self.use_fused_draft_sample,
                 )
+            if wm_active:
+                ret_topk_p, ret_topk_index = self._wm_coupler.select_topk1(
+                    draft_logits_output.next_token_logits,
+                    positions=None,
+                    draft_tokens=None,
+                    draft_token_column=0,
+                    step=0,
+                )
+                return None, ret_topk_p, ret_topk_index
             if self.topk == 1 and _is_hip:
                 ret_topk_p, ret_topk_index = draft_topk1_argmax_only(
                     draft_logits_output.next_token_logits
@@ -1558,7 +1611,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             runner=self.cuda_graph_runner_for_draft_extend,
             batch=batch,
             stock=stock_extend_tokens,
-            active=can_run_decode_cuda_graph,
+            active=can_run_decode_cuda_graph and not wm_active,
         )
         ret_hidden_states = draft_logits_output.hidden_states
 

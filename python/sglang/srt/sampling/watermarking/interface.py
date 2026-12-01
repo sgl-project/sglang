@@ -104,6 +104,35 @@ class WatermarkPrefill(Protocol):
     """
 
 
+class DraftWatermarkCoupler(Protocol):
+    """Couples speculative draft token selection with the target's watermark."""
+
+    buffers: object
+
+    def stage(
+        self,
+        req_pool_indices: Tensor,
+        sampling_info: Optional[SamplingBatchInfo],
+    ) -> bool:
+        """Stage this step's watermark state into static buffers; returns True
+        when any row in the batch has active watermarking."""
+        ...
+
+    def select_topk1(
+        self,
+        logits: Tensor,
+        *,
+        positions: Optional[Tensor],
+        draft_tokens: Optional[Tensor],
+        draft_token_column: int,
+        step: int,
+        drafted_tokens: Optional[Tensor] = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Select coupled top-k=1 draft tokens for active watermarked rows and
+        greedy argmax for inactive rows."""
+        ...
+
+
 class WatermarkEngine(Protocol):
     """Per-server device state, owned by the target ModelRunner (``model_runner.watermark``)."""
 
@@ -116,6 +145,12 @@ class WatermarkEngine(Protocol):
     ) -> Optional[VerifyWatermark]:
         """The verify's watermark, or None when the batch has no watermark rows."""
         ...
+
+    def make_draft_coupler(
+        self, max_bs: int, *, max_steps: int = 16
+    ) -> Optional[DraftWatermarkCoupler]:
+        """Allocate static draft-coupling buffers, or None if unsupported."""
+        return None
 
 
 class WatermarkAdapter(Protocol):

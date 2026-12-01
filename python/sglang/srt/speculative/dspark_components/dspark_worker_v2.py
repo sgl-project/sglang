@@ -443,6 +443,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "SGLANG_DSPARK_USE_GREEDY_DRAFT does not keep. Unset it, or use a "
                 "draft checkpoint with a confidence head."
             )
+        self._wm_coupler = None
         self._proposer = DraftBlockProposer(
             draft_model=self.draft_model,
             draft_model_runner=self.draft_model_runner,
@@ -694,6 +695,17 @@ class DSparkWorkerV2(BaseSpecWorker):
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             sampling_params_pool=sampling_params_pool,
         )
+        wm_engine = getattr(self.target_worker.model_runner, "watermark", None)
+        if wm_engine is not None and self._acceptance_estimator is None:
+            pool_size = req_to_token_pool.size if req_to_token_pool is not None else 1
+            wm_max_bs = max(
+                max(get_exec().graph.cuda_graph_config.decode.bs, default=1),
+                pool_size,
+            )
+            self._wm_coupler = wm_engine.make_draft_coupler(
+                wm_max_bs, max_steps=max(16, self.gamma)
+            )
+            self._proposer.attach_wm_coupler(self._wm_coupler)
         if self._static_epilogue_needs_draft_fold and not draft_folds_static_commit(
             draft_model=self.draft_model, kv_injector=self._kv_injector
         ):
@@ -784,6 +796,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 else None
             ),
             acceptance_estimator=self._acceptance_estimator,
+            wm_coupler=self._wm_coupler,
         )
 
     def clear_cache_pool(self):

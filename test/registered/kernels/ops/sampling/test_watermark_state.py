@@ -636,5 +636,76 @@ def test_chain_commit_matches_explicit_accept_index():
         )
 
 
+def test_unsorted_force_and_speculative_verify():
+    device = "cuda"
+    vocab_size = 4096
+    state = WatermarkState(
+        max_num_reqs=2,
+        context_window=4,
+        max_contexts_per_req=16,
+        device=device,
+    )
+    req_pool_indices = torch.tensor([0, 1], device=device, dtype=torch.int32)
+    state.init_from_prompt(req_pool_indices, [[10, 11, 12, 13], [20, 21, 22, 23]])
+    sampling_info = SimpleNamespace(
+        temperatures=torch.tensor([[0.9], [1.1]], device=device),
+        top_ks=torch.full((2,), vocab_size, device=device, dtype=torch.int32),
+        top_ps=torch.ones(2, device=device),
+        min_ps=torch.zeros(2, device=device),
+        facts=SamplingFacts(max_top_k=None),
+    )
+    rows = _server_rows(2, 4)
+    logits = torch.randn(
+        (2, vocab_size),
+        generator=torch.Generator(device).manual_seed(11),
+        device=device,
+    )
+    _force(state, logits, req_pool_indices, sampling_info, rows)
+    assert torch.isfinite(logits[0]).sum().item() == 1
+    assert torch.isfinite(logits[1]).sum().item() == 1
+    assert state.num_watermarked_contexts.tolist() == [1, 1]
+
+    # Repeated context is not re-watermarked.
+    logits_repeat = torch.zeros((2, vocab_size), device=device)
+    _force(state, logits_repeat, req_pool_indices, sampling_info, rows)
+    assert torch.equal(logits_repeat, torch.zeros_like(logits_repeat))
+    assert state.num_watermarked_contexts.tolist() == [1, 1]
+
+    # Speculative verify unsorted path (max_top_k=None, dual-key) matches reference.
+    draft_token_num = 4
+    verify_state = WatermarkState(
+        max_num_reqs=2,
+        context_window=4,
+        max_contexts_per_req=16,
+        key_b="fedcba9876543210",
+        mixing_probability=0.5,
+        device=device,
+    )
+    verify_state.init_from_prompt(
+        req_pool_indices, [[10, 11, 12, 13], [20, 21, 22, 23]]
+    )
+    draft_tokens = torch.tensor(
+        [[14, 15, 16, 17], [24, 25, 26, 27]], dtype=torch.int64, device=device
+    )
+    positions = torch.arange(4, 8, device=device).repeat(2, 1)
+    verify_logits = torch.randn(
+        (2 * draft_token_num, vocab_size),
+        generator=torch.Generator(device).manual_seed(19),
+        device=device,
+    )
+    verify = GumbelEngine(verify_state).bind_verify(rows, full_mask=False)
+    out_logits = verify.apply(
+        verify_logits.clone(),
+        sampling_info=sampling_info,
+        req_pool_indices=req_pool_indices,
+        draft_tokens=draft_tokens,
+        positions=positions,
+        draft_token_num=draft_token_num,
+        custom_mask=None,
+        keep_logits=False,
+    )
+    assert (torch.isfinite(out_logits).sum(dim=-1) == 1).all()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
