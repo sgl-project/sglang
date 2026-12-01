@@ -27,8 +27,18 @@ def _beam_overrides(server_args: Any, hf_config: Any) -> dict:
     if is_attention_backend_not_set(cfg) and (
         get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_sm120
     ):
-        logger.info("Use trtllm_mha as default attention backend for Beam")
-        overrides["attention_backend"] = "trtllm_mha"
+        # FMHA-v2 prefill on SM120 cannot read an fp8_e4m3 KV cache
+        # (attention_hook.py rejects it); decode stays on XQA.
+        if get_platform().is_sm120 and cfg.kv_cache_dtype == "fp8_e4m3":
+            logger.info(
+                "Use flashinfer prefill and trtllm_mha decode for Beam "
+                "with an FP8 KV cache on SM120"
+            )
+            overrides["prefill_attention_backend"] = "flashinfer"
+            overrides["decode_attention_backend"] = "trtllm_mha"
+        else:
+            logger.info("Use trtllm_mha as default attention backend for Beam")
+            overrides["attention_backend"] = "trtllm_mha"
     # Select defaults by checkpoint format; explicit runner choices are preserved.
     quantization = cfg.quantization or get_quantization_config(hf_config)
     quant_config = getattr(hf_config, "quantization_config", None) or {}

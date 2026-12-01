@@ -1004,11 +1004,18 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
 
 class TestBeamMoeRunnerDefaults(CustomTestCase):
     @staticmethod
-    def _overrides(*, moe_runner_backend="auto", moe_a2a_backend="none", **platform):
+    def _overrides(
+        *,
+        moe_runner_backend="auto",
+        moe_a2a_backend="none",
+        kv_cache_dtype="auto",
+        **platform,
+    ):
         args = SimpleNamespace(
             attention_backend=None,
             prefill_attention_backend=None,
             decode_attention_backend=None,
+            kv_cache_dtype=kv_cache_dtype,
             quantization=None,
             moe_runner_backend=moe_runner_backend,
             moe_a2a_backend=moe_a2a_backend,
@@ -1045,6 +1052,15 @@ class TestBeamMoeRunnerDefaults(CustomTestCase):
             "moe_runner_backend",
             self._overrides(is_sm100=True, moe_a2a_backend="flashinfer_megamoe"),
         )
+
+    def test_sm120_fp8_kv_cache_prefills_on_flashinfer(self):
+        overrides = self._overrides(is_sm120=True, kv_cache_dtype="fp8_e4m3")
+        self.assertNotIn("attention_backend", overrides)
+        self.assertEqual(overrides["prefill_attention_backend"], "flashinfer")
+        self.assertEqual(overrides["decode_attention_backend"], "trtllm_mha")
+        # Only SM120's FMHA-v2 prefill rejects an FP8 KV cache.
+        overrides = self._overrides(is_sm100=True, kv_cache_dtype="fp8_e4m3")
+        self.assertEqual(overrides["attention_backend"], "trtllm_mha")
 
 
 if __name__ == "__main__":
