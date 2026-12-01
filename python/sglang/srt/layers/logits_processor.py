@@ -247,6 +247,17 @@ class LogitsProcessorOutput:
     # For in-process consumers of this output; not copied into the response path.
     last_hidden_states: Optional[torch.Tensor] = None
 
+    # Shifted post-norm hidden states from the target checkpoint's native MTP
+    # layer on prefill (--enable-return-mtp-hidden-states). Row 0 of each
+    # request is zero; row a >= 1 is MTP(input_ids[a], last_hidden[a - 1]).
+    # For in-process consumers of this output; not copied into the response path.
+    mtp_hidden_states: Optional[torch.Tensor] = None
+
+    # Target hidden states feeding capture-only native MTP when the native MTP
+    # input differs from `last_hidden_states` (e.g., multi-stream HC states on
+    # Qwen4-Exp / DeepSeek-V4). For in-process consumers only.
+    mtp_target_hidden_states: Optional[torch.Tensor] = None
+
     ## Part 2: This part will be assigned in python/sglang/srt/layers/sampler.py::Sampler
     # Log probs of the output tokens. With SGLANG_RETURN_ORIGINAL_LOGPROB set,
     # they are taken before temperature is applied; otherwise after.

@@ -5285,6 +5285,12 @@ class DeepseekV4ForCausalLM(
         )
         if tail is not None:
             output.hidden_states_token_indices = token_indices
+        if (
+            pre_hc_head is not None
+            and get_exec().features.enable_return_mtp_hidden_states
+            and forward_batch.capture_hidden_mode.is_full()
+        ):
+            output.mtp_target_hidden_states = pre_hc_head
         return output
 
     def _setup_fp8_wo_a_scales(self, is_nextn: bool) -> None:

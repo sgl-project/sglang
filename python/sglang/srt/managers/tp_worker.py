@@ -295,6 +295,8 @@ class BaseTpWorker(ABC):
 class TpModelWorker(BaseTpWorker):
     """A tensor parallel model worker."""
 
+    mtp_hidden_capturer = None
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -309,6 +311,7 @@ class TpModelWorker(BaseTpWorker):
         draft_attention_backend: Optional[str] = None,
         random_seed: Optional[int] = None,
         load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+        spec_algorithm_override: Optional[str] = None,
     ):
         # Parse args
         self.server_args = server_args
@@ -317,6 +320,8 @@ class TpModelWorker(BaseTpWorker):
         self.nccl_port = nccl_port
         self.is_draft_worker = is_draft_worker
         self.is_multi_layer_eagle = is_multi_layer_eagle
+        self.spec_algorithm_override = spec_algorithm_override
+        self.mtp_hidden_capturer = None
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         # Draft worker: target's resolved MemoryPoolConfig (forwarded to ModelRunner).
@@ -486,6 +491,11 @@ class TpModelWorker(BaseTpWorker):
     def _init_model_config(self):
         from sglang.srt.configs.model_config import ModelConfig
 
+        extra_kwargs = (
+            {"speculative_algorithm": self.spec_algorithm_override}
+            if self.spec_algorithm_override is not None
+            else {}
+        )
         self.model_config = ModelConfig.from_server_args(
             self.server_args,
             model_path=(
@@ -500,6 +510,7 @@ class TpModelWorker(BaseTpWorker):
             ),
             is_draft_model=self.is_draft_worker,
             context_length=self.context_length,
+            **extra_kwargs,
         )
 
     def _init_model_runner(self):
@@ -518,6 +529,7 @@ class TpModelWorker(BaseTpWorker):
             draft_attention_backend=self.draft_attention_backend,
             draft_model_idx=0 if self.is_multi_layer_eagle else None,
             load_group=self.load_group,
+            spec_algorithm_override=self.spec_algorithm_override,
         )
 
     def _init_multi_layer_eagle_model_runners(self):
@@ -760,6 +772,12 @@ class TpModelWorker(BaseTpWorker):
                 ),
                 kv_weight_version_record=out.kv_weight_version_record,
             )
+            if self.mtp_hidden_capturer is not None and batch is not None:
+                self.mtp_hidden_capturer.capture(
+                    batch,
+                    forward_batch,
+                    logits_output,
+                )
             if (
                 batch is not None
                 and (observer := self.model_runner.forward_observer) is not None

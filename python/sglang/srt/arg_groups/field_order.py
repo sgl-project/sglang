@@ -600,5 +600,6 @@ POSITIONAL_FIELD_ORDER = (
     "_moe_runner_backend_explicitly_set",
     "_speculative_moe_runner_backend_explicitly_set",
     "speculative_dfly_block_size",
+    "enable_return_mtp_hidden_states",
 )
 # fmt: on

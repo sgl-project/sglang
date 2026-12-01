@@ -202,6 +202,15 @@ class ExecFeatures(msgspec.Struct):
         "differ from draft-checkpoint layer ids. Required for DFLASH and DSPARK; "
         "EAGLE3 defaults to the model's EAGLE3 layers.",
     ] = None
+    enable_return_mtp_hidden_states: A[
+        bool,
+        "Capture shifted post-norm hidden states from the target checkpoint's "
+        "native MTP/NextN layer on prefill without running speculative decoding. "
+        "Attaches mtp_hidden_states to LogitsProcessorOutput for in-process "
+        "consumers such as ForwardObserver plugins. Sets "
+        "--return-hidden-states-mode to full when unset. Requires pp_size == 1 "
+        "and --disable-radix-cache.",
+    ] = False
     enable_return_routed_experts: A[
         bool,
         "Enable returning routed experts of each layer with responses. With "
