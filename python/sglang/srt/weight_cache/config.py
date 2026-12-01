@@ -8,6 +8,7 @@ import json
 import os
 from typing import TYPE_CHECKING, Optional
 
+from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.distributed.utils import get_pp_layer_partition
 from sglang.srt.layers import dp_attention
 from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import use_cutedsl_moe_swap_ab
@@ -16,7 +17,11 @@ from sglang.srt.layers.quantization import get_quantization_config
 from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
 from sglang.srt.layers.quantization.fp8_utils import get_fp8_gemm_runner_backend
 from sglang.srt.layers.quantization.unquant import get_bf16_gemm_backend
-from sglang.srt.model_loader.loader import PreshardedModelLoader
+from sglang.srt.model_loader.loader import (
+    DefaultModelLoader,
+    PreshardedModelLoader,
+    RunaiModelStreamerLoader,
+)
 from sglang.srt.model_loader.utils import get_model_architecture
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 
@@ -45,14 +50,15 @@ def _hf_config_hash(hf_config: PretrainedConfig) -> str:
 
 
 def path_checkpoint_id() -> str:
-    """The cache daemon's checkpoint ID: the requested model path and revision.
+    """Encode the requested model path and revision as a JSON pair.
 
     ModelConfig may swap in a base model (Kev adapters), so read the request.
     """
-    path, revision = get_model().model_path, get_model().revision
+    model = get_model()
+    path = model.model_path
     if os.path.isdir(path):
         path = os.path.realpath(path)  # one directory, however it is named
-    return f"{path}@{revision}" if revision else path
+    return json.dumps([path, model.revision], separators=(",", ":"))
 
 
 def weight_files_of(path: str, revision, load_format: str) -> str:
@@ -62,12 +68,17 @@ def weight_files_of(path: str, revision, load_format: str) -> str:
     directory."""
     if not os.path.isdir(path):
         return ""
-    from sglang.srt.configs.load_config import LoadConfig, LoadFormat
-    from sglang.srt.model_loader.loader import DefaultModelLoader
 
-    loader = DefaultModelLoader(LoadConfig(load_format=LoadFormat(load_format)))
+    load_config = LoadConfig(load_format=load_format)
     try:
-        _, files, _ = loader._prepare_weights(path, revision, fall_back_to_pt=True)
+        if load_config.load_format == LoadFormat.RUNAI_STREAMER:
+            _, files = RunaiModelStreamerLoader(load_config)._prepare_weights(
+                path, revision
+            )
+        else:
+            _, files, _ = DefaultModelLoader(load_config)._prepare_weights(
+                path, revision, fall_back_to_pt=True
+            )
     except RuntimeError:  # no weight file of this format here: the load fails
         files = []
     digest = hashlib.sha256(load_format.encode())

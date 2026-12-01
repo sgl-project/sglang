@@ -22,7 +22,7 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     """
 
     # Model config: the checkpoint and how it is read. Equal on every rank.
-    # A content digest or pinned commit; the cache daemon passes path[@revision].
+    # A content digest or pinned commit; the cache daemon encodes [path, revision].
     checkpoint_id: str
     model_arch: str
     # The class the model is built from ("module.QualName"): one model_arch can
