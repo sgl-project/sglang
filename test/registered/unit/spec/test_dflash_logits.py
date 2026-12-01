@@ -805,12 +805,12 @@ def test_sparse_support_samples_even_with_a_resolved_argmax(monkeypatch):
         sparse_support="support",
     )
     assert sparse_calls == ["support"]
-    assert accept.correct_len.tolist() == [1, 1]
+    assert accept.num_correct_drafts.tolist() == [1, 1]
     assert syncs == [worker_mod.SpecTpSyncSite.DFLASH_SELECTOR] * 2
     # Zero trims, like the dense selector accept, so block_accept_lens counts the step.
     assert accept.cap_trim_lens.tolist() == [0, 0]
-    block_accept_lens = accept.correct_len + 1 + accept.cap_trim_lens
-    assert block_accept_lens.tolist() == accept.commit_lens.tolist()
+    block_accept_lens = accept.num_correct_drafts + 1 + accept.cap_trim_lens
+    assert block_accept_lens.tolist() == accept.accept_lens.tolist()
 
 
 if __name__ == "__main__":
