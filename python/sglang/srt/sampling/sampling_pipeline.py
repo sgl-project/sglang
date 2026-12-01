@@ -59,7 +59,7 @@ if TYPE_CHECKING:
         SamplingFacts,
     )
     from sglang.srt.sampling.sampling_observer import SamplingObserver
-    from sglang.srt.sampling.verify_accept import VerifyAccept
+    from sglang.srt.sampling.verify_accept import ChainAccept, VerifyAccept
     from sglang.srt.sampling.watermarking.interface import (
         VerifyWatermark,
         WatermarkEngine,
@@ -420,27 +420,22 @@ class VerifyStep(msgspec.Struct):
         accept_index[:, 1:].index_fill_(0, self.first_row_only_indices, -1)
 
     def restrict_chain_accept_to_first_row(
-        self,
-        *,
-        out_tokens: torch.Tensor,
-        commit_lens: torch.Tensor,
-        bonus: torch.Tensor,
-        prefix_lens: torch.Tensor,
-        new_seq_lens: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        self, accept: ChainAccept, *, prefix_lens: torch.Tensor
+    ) -> None:
         """Cut the chain accept of each request in `first_row_only_indices` to
         its first token (see `restrict_tree_accept_to_first_row`). The accept
-        core's `correct_len` stays whole: the acceptance estimators read it."""
+        core's `correct_len` stays whole: the acceptance estimators read it.
+        Replaces `commit_lens`, `bonus`, and `new_seq_lens` with new tensors:
+        the accept's may be views of static graph or ring buffers."""
         if self.first_row_only_indices is None:
-            return commit_lens, bonus, new_seq_lens
-        first_row_only = torch.zeros_like(commit_lens, dtype=torch.bool)
+            return
+        first_row_only = torch.zeros_like(accept.commit_lens, dtype=torch.bool)
         first_row_only.index_fill_(0, self.first_row_only_indices, True)
-        commit_lens = torch.where(first_row_only, 1, commit_lens)
-        return (
-            commit_lens,
-            torch.where(first_row_only, out_tokens[:, 0].to(bonus.dtype), bonus),
-            prefix_lens + commit_lens.to(prefix_lens.dtype),
+        accept.commit_lens = torch.where(first_row_only, 1, accept.commit_lens)
+        accept.bonus = torch.where(
+            first_row_only, accept.out_tokens[:, 0].to(accept.bonus.dtype), accept.bonus
         )
+        accept.new_seq_lens = prefix_lens + accept.commit_lens.to(prefix_lens.dtype)
 
     def commit(
         self, accept: VerifyAccept, *, logits_output: LogitsProcessorOutput
