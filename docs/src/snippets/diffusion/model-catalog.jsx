@@ -134,10 +134,12 @@ export const DiffusionModelCatalog = ({ category }) => {
         "FireRedTeam/FireRed-Image-Edit-1.0",
         "FireRedTeam/FireRed-Image-Edit-1.1",
       ],
+      cookbook: "/cookbook/diffusion/FireRed/FireRed-Image-Edit",
     },
     {
       name: "JoyAI-Image",
       modelIds: ["jdopensource/JoyAI-Image-Edit-Diffusers"],
+      cookbook: "/cookbook/diffusion/JoyAI-Image/JoyAI-Image-Edit",
     },
     {
       name: "SenseNova-U1.5",
@@ -158,6 +160,7 @@ export const DiffusionModelCatalog = ({ category }) => {
     {
       name: "Hunyuan3D 2",
       modelIds: ["tencent/Hunyuan3D-2"],
+      cookbook: "/cookbook/diffusion/Tencent/Hunyuan3D-2",
     },
   ],
   video: [
@@ -268,6 +271,11 @@ export const DiffusionModelCatalog = ({ category }) => {
       name: "Pika H3 Flex",
       modelIds: ["Pika-Labs/Pika-H3-Flex"],
       cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3#pika-h3-flex-six-step-adapters",
+    },
+    {
+      name: "pi-H3",
+      modelIds: ["Lakonik/pi-H3"],
+      cookbook: "/cookbook/diffusion/MiniMax/MiniMax-H3#pi-h3-2-and-4-step-adapters-decoder-free-video",
     },
     {
       name: "VDN-H3",
@@ -395,6 +403,15 @@ export const DiffusionModelCatalog = ({ category }) => {
       name: "Pi0.5",
       modelIds: ["lerobot/pi05_base", "lerobot/pi05_libero_base"],
       cookbook: "/cookbook/vla/OpenPI/Pi0.5",
+    },
+    {
+      name: "Motubrain 2.0",
+      modelIds: [
+        "GensPI/Motubrain2.0-Base",
+        "GensPI/Motubrain2.0-Distill",
+        "GensPI/Motubrain2.0-Base-AgileX-Piper",
+      ],
+      cookbook: "/cookbook/vla/GensPI/Motubrain-2.0",
     },
   ],
   };

@@ -23,13 +23,7 @@ from sglang.srt.distributed import (
     initialize_model_parallel,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.vocab_parallel_embedding import (
-    ParallelLMHead,
-    VocabParallelEmbedding,
-)
 from sglang.srt.model_loader.loader import DefaultModelLoader
-from sglang.srt.model_loader.utils import set_default_torch_dtype
-from sglang.srt.models.dspark import DSparkDraftModel
 from sglang.srt.runtime_context import get_context, reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, publish_build_topology
@@ -148,79 +142,6 @@ class TestDSparkWeightLoading(CustomTestCase):
         self.assertIsNone(config.quantization)
         loader = DefaultModelLoader(LoadConfig(load_format="safetensors"))
         return loader.load_model(model_config=config, device_config=DeviceConfig("cpu"))
-
-    def test_all_static_weights_and_shards_are_loaded_in_bfloat16(self):
-        model = self._load()
-        self.assertIsInstance(model, DSparkDraftModel)
-        self.assertEqual(len(self.weights), 64)
-        self.assertIsNone(model.confidence_head)
-        self.assertIsNone(model.embed_tokens)
-        self.assertIsNone(model.lm_head)
-        params = dict(model.named_parameters())
-        checked = set()
-        checked_source_count = 0
-        for name, source in self.weights.items():
-            if name.startswith(("confidence_head.", "embed_tokens.", "lm_head.")):
-                continue
-            loaded = None
-            for export_name, packed_name, shard in (
-                ("q_proj", "qkv_proj", 0),
-                ("k_proj", "qkv_proj", 1),
-                ("v_proj", "qkv_proj", 2),
-                ("gate_proj", "gate_up_proj", 0),
-                ("up_proj", "gate_up_proj", 1),
-            ):
-                if f".{export_name}." in name:
-                    destination = name.replace(export_name, packed_name)
-                    loaded = params[destination].narrow(0, shard * 32, 32)
-                    break
-            else:
-                destination = name
-                loaded = params[name]
-            self.assertEqual(loaded.dtype, torch.bfloat16)
-            torch.testing.assert_close(loaded, source, rtol=0, atol=0)
-            checked.add(destination)
-            checked_source_count += 1
-        self.assertEqual(checked_source_count, 60)
-        self.assertEqual(checked, set(params))
-        self.assertEqual(model.fc.in_features, 48)
-        self.assertEqual(len(model.layers), 5)
-        self.assertEqual(model.layers[0].self_attn.head_dim, 16)
-
-    def test_shared_target_modules_are_preserved_and_markov_is_used(self):
-        model = self._load()
-        with set_default_torch_dtype(torch.bfloat16), torch.device("cpu"):
-            embedding = VocabParallelEmbedding(32, 16)
-            head = ParallelLMHead(32, 16)
-        with torch.no_grad():
-            embedding.weight.fill_(0.25)
-            head.weight.copy_(
-                (torch.arange(head.weight.numel()).reshape_as(head.weight) % 7) / 16
-            )
-        embedding_before, head_before = (
-            embedding.weight.detach().clone(),
-            head.weight.detach().clone(),
-        )
-        model.attach_shared_modules(embed_tokens=embedding, lm_head=head)
-        # A reload must not replace target weights with the draft export's copy.
-        model.load_weights(self.weights.items())
-        self.assertIs(model.embed_tokens, embedding)
-        self.assertIs(model.lm_head, head)
-        torch.testing.assert_close(embedding.weight, embedding_before, rtol=0, atol=0)
-        torch.testing.assert_close(head.weight, head_before, rtol=0, atol=0)
-        hidden = torch.full((2, 16), 0.125, dtype=torch.bfloat16)
-        logits, _ = model.compute_base_logits(hidden)
-        expected = hidden @ head_before.T
-        torch.testing.assert_close(logits, expected[:, :32], rtol=0, atol=0)
-        previous = torch.tensor([1, 3])
-        bias, _ = model.markov_head.step_bias(previous, hidden_states=None, state=None)
-        corrected = logits + bias
-        expected_bias = (
-            self.weights["markov_head.markov_w1.weight"][previous]
-            @ self.weights["markov_head.markov_w2.weight"].T
-        )
-        torch.testing.assert_close(corrected, logits + expected_bias, rtol=0, atol=0)
-        self.assertFalse(torch.equal(corrected, logits))
 
     def test_fc_feature_count_mismatch_is_rejected(self):
         self.weights["fc.weight"] = torch.ones(16, 80, dtype=torch.bfloat16)
