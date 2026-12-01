@@ -50,6 +50,9 @@ MAX_ROWS_PER_BLOCK = 4
 # (M < NORM_BIG_ROWS) keep the stock launch. Kill switch:
 # SGLANG_X_GDN_FRONT_DISABLE=1 or SGLANG_X_GDN_FRONT_NORM_DISABLE=1.
 _GDN_FRONT_NORM = _Q38C_EXTEND_PATH
+# SGLANG_GDN_PREFILL_GNORM_CUDA (default off): prefill-sized (M >= NORM_BIG_ROWS) sigmoid-gated RMSNorm of
+# 128-wide heads with a strided [T, H, 128] z as one CUDA launch (gdn_gated_rmsnorm), bit-identical.
+_GNORM_CUDA = os.environ.get("SGLANG_GDN_PREFILL_GNORM_CUDA", "0").strip().lower() in ("1", "true", "on")
 NORM_BIG_ROWS = 32768
 NORM_BIG_CFG = (32, 4)  # (ROWS_PER_BLOCK, num_warps)
 
@@ -590,6 +593,20 @@ def rms_norm_gated(
     weight = weight.contiguous()
     if bias is not None:
         bias = bias.contiguous()
+    if (
+        _GNORM_CUDA
+        and _GDN_FRONT_NORM
+        and is_rms_norm
+        and x.shape[0] >= NORM_BIG_ROWS
+        and not is_batch_invariant_mode_enabled()
+        and z is not None
+        and z.ndim == 3
+    ):
+        from sglang.kernels.ops.attention.fla import gdn_gated_rmsnorm as gnorm
+
+        if gnorm.supported(x, weight, z, bias, eps, group_size, norm_before_gate, activation):
+            # SGLANG_GDN_PREFILL_GNORM_CUDA: bit-identical to the 1-pass launch's prefill config (NORM_BIG_CFG).
+            return gnorm.gated_rmsnorm_sigmoid(x, weight, z, eps).reshape(x_shape_og)
     if _is_npu:
         assert activation == "swish", "NPU only supports swish activation"
     y, mean, rstd = _layer_norm_fwd(

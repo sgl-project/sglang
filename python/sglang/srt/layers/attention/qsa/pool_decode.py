@@ -575,3 +575,244 @@ def qsa_pool_sparse_decode(
             num_warps=2, **gate_kw, **pdl_kw
         )
     return out
+
+
+# ---------------------------------------------------------------------------------------------
+# K14 (SGLANG_K14_MTP_POOL_DECODE, default off): MTP draft decode steps on an FP8 (E4M3) pool
+# with the borrowed draft-extend selection (DeferredMtpSparseIndices), read straight from the
+# pool instead of fused_kv_prepare's packed copy + trtllm decode. Same positions, valid mask and
+# per-row count as fused_kv_prepare(LOOKUP) + trtllm (entries c < count that are not valid are
+# attended as K = V = 0); E4M3 widens to BF16 exactly, BF16 MMA, FP32 online softmax.
+
+
+@triton.jit
+def _k14_lookup_pos(IDX, LREQ, CAPTURED_LEN, LQPOS, row, c, T: tl.constexpr, TAIL: tl.constexpr):
+    req = tl.load(LREQ + row).to(tl.int64)
+    pos = tl.load(IDX + req * T + c, c < T - TAIL, -1)
+    base = tl.load(CAPTURED_LEN + req).to(tl.int64)
+    tail = base + c - (T - TAIL)
+    qpos = tl.load(LQPOS + row).to(tl.int64)
+    return tl.where(c < T - TAIL, pos, tl.where((c < T) & (tail <= qpos), tail, -1)).to(tl.int32)
+
+
+@triton.jit
+def _k14_write_kv_count(
+    K, V, NK, NV, LOC, NK_STRIDE, NV_STRIDE, IDX, LREQ, CAPTURED_LEN, LQPOS, LENGTH, COUNTS,
+    MAP, REQ, SLOTS, MAP_STRIDE,
+    H: tl.constexpr, D: tl.constexpr, T: tl.constexpr, TAIL: tl.constexpr, BT: tl.constexpr,
+    USE_PDL: tl.constexpr, SLOT_TABLE: tl.constexpr, COMPACT: tl.constexpr = False,
+):
+    # COMPACT (draft-extend selected rows): IDX is the rows' own [rows, T] token positions; the slot
+    # table holds exactly the valid tokens (the union path's attended set) and COUNTS their number.
+    # Otherwise (draft decode lookup): fused_kv_prepare(LOOKUP) + trtllm semantics, and the new K/V
+    # of each row is written at LOC here.
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    row = tl.program_id(0)
+    head = tl.program_id(1)
+    d = tl.arange(0, D)
+    slot = tl.load(LOC + row).to(tl.int64)
+    if not COMPACT:
+        k = tl.load(NK + row.to(tl.int64) * NK_STRIDE + head * D + d)
+        v = tl.load(NV + row.to(tl.int64) * NV_STRIDE + head * D + d)
+        tl.store(K + slot * H * D + head * D + d, k, mask=slot != 0)
+        tl.store(V + slot * H * D + head * D + d, v, mask=slot != 0)
+    if head == 0:
+        c = tl.arange(0, BT)
+        if COMPACT:
+            pos = tl.load(IDX + row.to(tl.int64) * T + c, mask=c < T, other=-1)
+        else:
+            pos = _k14_lookup_pos(IDX, LREQ, CAPTURED_LEN, LQPOS, row, c, T, TAIL)
+        length = tl.load(LENGTH + row)
+        ok = (pos >= 0) & (pos < length)
+        req = tl.load(REQ + row).to(tl.int64)
+        if COMPACT:
+            valid = ok & (slot != 0)
+            s = tl.load(MAP + req * MAP_STRIDE + pos, mask=valid, other=0)
+            dst = tl.cumsum(valid.to(tl.int32), 0) - 1
+            tl.store(SLOTS + row.to(tl.int64) * T + dst, s, mask=valid)
+            tl.store(COUNTS + row, tl.sum(valid.to(tl.int32)))
+        else:
+            tl.store(COUNTS + row, tl.sum(ok.to(tl.int32)))
+            if SLOT_TABLE:
+                valid = ok & (slot != 0)
+                s = tl.load(MAP + req * MAP_STRIDE + pos, mask=valid, other=0)
+                tl.store(SLOTS + row.to(tl.int64) * T + c, tl.where(valid, s, -1), mask=c < T)
+
+
+@triton.jit
+def _k14_pool_lookup_splitk(
+    Q, K, V, LOC, MAP, REQ, IDX, LREQ, CAPTURED_LEN, LQPOS, LENGTH, COUNTS, SLOTS,
+    M_OUT, L_OUT, ACC_OUT, qk_scale, Q_STRIDE, MAP_STRIDE,
+    H: tl.constexpr, D: tl.constexpr, GQ: tl.constexpr, GP: tl.constexpr,
+    T: tl.constexpr, TAIL: tl.constexpr, SPLITS: tl.constexpr, CHUNK: tl.constexpr, BN: tl.constexpr,
+    USE_PDL: tl.constexpr, SLOT_TABLE: tl.constexpr,
+):
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+    row = tl.program_id(0)
+    head = tl.program_id(1)
+    split = tl.program_id(2)
+    d = tl.arange(0, D)
+    g = tl.arange(0, GP)
+    active = tl.load(LOC + row) != 0
+    req = tl.load(REQ + row).to(tl.int64)
+    length = tl.load(LENGTH + row)
+    count = tl.load(COUNTS + row)
+    q = tl.load(Q + row.to(tl.int64) * Q_STRIDE + (head * GQ + g)[:, None] * D + d[None, :],
+                mask=(g < GQ)[:, None], other=0.0)
+    m_i = tl.full([GP], float("-inf"), tl.float32)
+    l_i = tl.zeros([GP], tl.float32)
+    acc = tl.zeros([GP, D], tl.float32)
+    start = split * CHUNK
+    end = tl.minimum(start + CHUNK, count)
+    map_base = MAP + req * MAP_STRIDE
+    for off in range(start, end, BN):
+        c = off + tl.arange(0, BN)
+        in_cnt = c < count
+        if SLOT_TABLE:
+            slot = tl.load(SLOTS + row.to(tl.int64) * T + c, mask=in_cnt, other=-1).to(tl.int64)
+            valid = slot >= 0
+        else:
+            pos = _k14_lookup_pos(IDX, LREQ, CAPTURED_LEN, LQPOS, row, c, T, TAIL)
+            valid = (pos >= 0) & (pos < length) & active & in_cnt
+            slot = tl.load(map_base + pos, mask=valid, other=0).to(tl.int64)
+        kvoff = slot[:, None] * (H * D) + head * D + d[None, :]
+        k = tl.load(K + kvoff, mask=valid[:, None], other=0.0).to(tl.bfloat16)
+        v = tl.load(V + kvoff, mask=valid[:, None], other=0.0).to(tl.bfloat16)
+        s = tl.dot(q, tl.trans(k)) * qk_scale
+        s = tl.where(in_cnt[None, :], s, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        alpha = tl.math.exp2(m_i - m_new)
+        p = tl.math.exp2(s - m_new[:, None])
+        l_i = l_i * alpha + tl.sum(p, 1)
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v)
+        m_i = m_new
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+    part = (row * H + head) * SPLITS + split
+    gm = g < GQ
+    tl.store(M_OUT + part * GP + g, m_i, mask=gm)
+    tl.store(L_OUT + part * GP + g, l_i, mask=gm)
+    tl.store(ACC_OUT + part.to(tl.int64) * (GP * D) + g[:, None] * D + d[None, :], acc, mask=gm[:, None])
+
+
+_K14_BUFS = {}
+
+
+def _k14_buffers(device, nparts, gp, dim, rows, t):
+    """Workspace sized once per (device, shape) and reused: CUDA-graph replays keep the
+    pointers they captured."""
+    key = (device.index, nparts, gp, dim, rows)
+    b = _K14_BUFS.get(key)
+    if b is None:
+        b = (torch.empty(nparts * gp, dtype=torch.float32, device=device),
+             torch.empty(nparts * gp, dtype=torch.float32, device=device),
+             torch.empty(nparts * gp * dim, dtype=torch.float32, device=device),
+             torch.empty(rows, dtype=torch.int32, device=device))
+        _K14_BUFS[key] = b
+    skey = ("slots", device.index, rows, t)
+    sl = _K14_BUFS.get(skey)
+    if sl is None:
+        sl = torch.empty(rows * t, dtype=torch.int32, device=device)
+        _K14_BUFS[skey] = sl
+    return b + (sl,)
+
+
+def k14_admits(rows, k_cache, q, width) -> bool:
+    return (
+        width == 1 and 0 < rows and q.dtype == torch.bfloat16
+        and k_cache.dtype == torch.float8_e4m3fn and k_cache.dim() == 3 and k_cache.shape[-1] == 256
+    )
+
+
+def k14_mtp_lookup_pool_decode(
+    q, k_cache, v_cache, k_new, v_new, loc, req_to_token, row_requests, lookup, sequence_lens, scale,
+    out=None, waves=4.0, bn=64, num_warps=4, num_stages=4, pdl=True, slot_table=True,
+):
+    """q [rows, QH*256] or [rows, QH, 256] bf16; k/v_cache [slots, H, 256] e4m3; k/v_new [rows, H, 256]
+    (already e4m3); lookup: DeferredMtpSparseIndices. Returns [rows, QH*256] bf16.
+    Defaults (waves 4, BN 64, 4 stages, slot table) are the fastest measured at 48/64/80 rows (k14/README §4)."""
+    rows = loc.numel()
+    kv_heads, dim = k_cache.shape[1], k_cache.shape[2]
+    q3 = q.reshape(rows, -1, dim)
+    if q3.stride(2) != 1 or q3.stride(1) != dim:
+        q3 = q3.contiguous()
+    qh = q3.shape[1]
+    gq = qh // kv_heads
+    gp = max(16, triton.next_power_of_2(gq))
+    T = lookup.indices.shape[1]
+    assert lookup.indices.stride(0) == T and lookup.indices.stride(1) == 1
+    tail = lookup.tail_width
+    if out is None:
+        out = torch.empty(rows, qh * dim, dtype=q.dtype, device=q.device)
+    splits, chunk, bn = choose_config(rows, kv_heads, T, _num_sms(q.device), waves, bn)
+    nparts = rows * kv_heads * splits
+    m_buf, l_buf, acc_buf, counts, slots = _k14_buffers(q.device, nparts, gp, dim, rows, T)
+    nk = k_new.reshape(rows, kv_heads * dim)
+    nv = v_new.reshape(rows, kv_heads * dim)
+    assert nk.stride(-1) == 1 and nv.stride(-1) == 1 and nk.dtype == k_cache.dtype
+    pdl_kw = {"launch_pdl": True} if pdl else {}
+    _k14_write_kv_count[(rows, kv_heads)](
+        k_cache, v_cache, nk, nv, loc, nk.stride(0), nv.stride(0),
+        lookup.indices, lookup.requests, lookup.captured_len, lookup.positions, sequence_lens, counts,
+        req_to_token, row_requests, slots, req_to_token.stride(0),
+        kv_heads, dim, T, tail, triton.next_power_of_2(T), pdl, slot_table, num_warps=8, **pdl_kw,
+    )
+    _k14_pool_lookup_splitk[(rows, kv_heads, splits)](
+        q3, k_cache, v_cache, loc, req_to_token, row_requests,
+        lookup.indices, lookup.requests, lookup.captured_len, lookup.positions, sequence_lens, counts, slots,
+        m_buf, l_buf, acc_buf, float(scale) * LOG2E, q3.stride(0), req_to_token.stride(0),
+        kv_heads, dim, gq, gp, T, tail, splits, chunk, bn, pdl, slot_table,
+        num_warps=num_warps, num_stages=num_stages, **pdl_kw,
+    )
+    sb = min(16, triton.next_power_of_2(splits))
+    _qsa_pool_merge[(rows * qh,)](
+        m_buf, l_buf, acc_buf, out, out.stride(0), kv_heads, dim, gq, gp, splits, sb, pdl,
+        num_warps=2, **pdl_kw,
+    )
+    return out
+
+
+def k14_selected_rows_attend(
+    q, k_cache, v_cache, loc, req_to_token, row_requests, token_indices, sequence_lens, scale,
+    out=None, waves=4.0, bn=64, num_warps=4, num_stages=4, pdl=True,
+):
+    """Sparse attention of [rows] draft-extend rows (each request's selected row) over exactly their valid
+    selected tokens [rows, T] (the union path's attended set), read from the FP8 pool; the rows' new K/V
+    must already be in the pool. q [rows, QH, 256] bf16. Returns [rows, QH*256]."""
+    rows, T = token_indices.shape
+    kv_heads, dim = k_cache.shape[1], k_cache.shape[2]
+    q3 = q.reshape(rows, -1, dim)
+    if q3.stride(2) != 1 or q3.stride(1) != dim:
+        q3 = q3.contiguous()
+    token_indices = token_indices.to(torch.int32).contiguous()
+    qh = q3.shape[1]
+    gq = qh // kv_heads
+    gp = max(16, triton.next_power_of_2(gq))
+    if out is None:
+        out = torch.empty(rows, qh * dim, dtype=q.dtype, device=q.device)
+    splits, chunk, bn = choose_config(rows, kv_heads, T, _num_sms(q.device), waves, bn)
+    nparts = rows * kv_heads * splits
+    m_buf, l_buf, acc_buf, counts, slots = _k14_buffers(q.device, nparts, gp, dim, rows, T)
+    pdl_kw = {"launch_pdl": True} if pdl else {}
+    _k14_write_kv_count[(rows, 1)](
+        k_cache, v_cache, k_cache, v_cache, loc, 0, 0,
+        token_indices, row_requests, sequence_lens, loc, sequence_lens, counts,
+        req_to_token, row_requests, slots, req_to_token.stride(0),
+        kv_heads, dim, T, 0, triton.next_power_of_2(T), pdl, True, True, num_warps=8, **pdl_kw,
+    )
+    _k14_pool_lookup_splitk[(rows, kv_heads, splits)](
+        q3, k_cache, v_cache, loc, req_to_token, row_requests,
+        token_indices, row_requests, sequence_lens, loc, sequence_lens, counts, slots,
+        m_buf, l_buf, acc_buf, float(scale) * LOG2E, q3.stride(0), req_to_token.stride(0),
+        kv_heads, dim, gq, gp, T, 0, splits, chunk, bn, pdl, True,
+        num_warps=num_warps, num_stages=num_stages, **pdl_kw,
+    )
+    sb = min(16, triton.next_power_of_2(splits))
+    _qsa_pool_merge[(rows * qh,)](
+        m_buf, l_buf, acc_buf, out, out.stride(0), kv_heads, dim, gq, gp, splits, sb, pdl,
+        num_warps=2, **pdl_kw,
+    )
+    return out

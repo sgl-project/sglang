@@ -2,7 +2,8 @@
 # blockscaled_contiguous_grouped_gemm_finalize_fusion.py with FlashInfer #6307 (91b201a670,
 # 'wait for Rubin finalize reductions before shared-buffer reuse') applied as is, and FlashInfer #6950
 # (5240384d8f, 'unfused (deterministic) finalize path for the Rubin CuTe DSL fused MoE') adapted to v0.7.2's
-# epilogue (v0.7.2 has no locality-domain column bound, so the full-tile copy size is kept). BSD-3-Clause.
+# epilogue (v0.7.2 has no locality-domain column bound, so the full-tile copy size is kept). SGLang adds
+# b_rows_shuffled_blk32 (B in trtllm-gen's row order; nvfp4_cute_prefill_trtllm). BSD-3-Clause.
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
@@ -184,6 +185,7 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         topK: int = 1,
         enable_pdl: Optional[bool] = None,
         use_fused_finalize: bool = True,
+        b_rows_shuffled_blk32: bool = False,
     ):
         # flashinfer dispatcher compatibility: the pre-sync kernel took
         # `enable_pdl`; the TRT-LLM version has no PDL path, so the value is
@@ -197,6 +199,9 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         self.raster_along_m = raster_along_m
         self.topK = topK
         self.use_fused_finalize = use_fused_finalize
+        # B (the weights) in trtllm-gen's shuffle_matrix_a row order (epilogue_tile_m 128): B row 32b + 8 * (i % 4)
+        # + i // 4 is output column 32b + i. The epilogue puts the columns back in order; the mainloop is unchanged.
+        self.b_rows_shuffled_blk32 = b_rows_shuffled_blk32
 
         self.use_2cta_instrs = mma_inst_shape[0] == 256
         self.cta_group = tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
@@ -1526,6 +1531,10 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             )
 
             tTR_rC = cute.make_rmem_tensor(tTR_rAcc.shape, self.c_dtype)
+            # Accumulator subtile in output column order (b_rows_shuffled_blk32 only)
+            tTR_rAccN = cute.make_rmem_tensor(tTR_rAcc.shape, self.acc_dtype)
+            if cutlass.const_expr(self.b_rows_shuffled_blk32):
+                assert cute.size(tTR_rAcc) % 32 == 0, "the epilogue subtile must hold whole 32-column blocks"
 
             # Setup smem copy for block reduce
             atom = cute.make_copy_atom(
@@ -1619,7 +1628,12 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
 
                         # For block reduce: retile then load, compute, store
-                        acc_vec = tiled_copy_r2s.retile(tTR_rAcc).load()
+                        if cutlass.const_expr(self.b_rows_shuffled_blk32):
+                            for i in cutlass.range_constexpr(cute.size(tTR_rAcc)):
+                                tTR_rAccN[i] = tTR_rAcc[i - i % 32 + 8 * (i % 4) + (i % 32) // 4]
+                            acc_vec = tiled_copy_r2s.retile(tTR_rAccN).load()
+                        else:
+                            acc_vec = tiled_copy_r2s.retile(tTR_rAcc).load()
                         acc_vec_final = (alpha_val_iter * acc_vec).to(self.c_dtype)
                         tRS_rC.store(acc_vec_final)
                         if is_valid_row:

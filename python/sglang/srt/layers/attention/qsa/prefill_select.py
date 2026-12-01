@@ -24,8 +24,8 @@ the stock one:
 
 The logits workspace keeps stock's 128 MiB budget unless
 ``SGLANG_QSA_PREFILL_FAST_SELECT_LOGITS_MB`` raises it. Anything this path does
-not cover (fp8 index, no scale fold, batch-invariant mode, other shapes, no
-TileLang) returns False and the stock code runs.
+not cover (fp8 index unless SGLANG_QSA_K10_FP8_FAST=1, no scale fold,
+batch-invariant mode, other shapes, no TileLang) returns False and the stock code runs.
 """
 
 from __future__ import annotations
@@ -95,6 +95,23 @@ _topk_checked = [0]
 _HALF_MAX_KEYS = _env_int("SGLANG_QSA_PREFILL_FAST_SELECT_HALF_MAX_KEYS", 57344)
 # CTAs of the scorer resident per SM (for the key-split sizing).
 _SCORER_CTAS_PER_SM = _env_int("SGLANG_QSA_PREFILL_FAST_SELECT_SCORER_CTAS_PER_SM", 1)
+# prefill_stream_topk.py (TokenSpeed's CuTe stream top-k, smallest-index ties): the
+# same selected set without the logits workspace, on calls wider than 4096 keys with
+# at least _STREAM_MIN_ROWS rows (on VR200 it lost at 2,048 rows and won from 4,096,
+# one CTA per 8 rows). Default off.
+_STREAM_TOPK = os.environ.get("SGLANG_QSA_PREFILL_STREAM_TOPK", "0").strip() == "1"
+_STREAM_MIN_ROWS = _env_int("SGLANG_QSA_PREFILL_STREAM_TOPK_MIN_ROWS", 4096)
+_STREAM_MIN_KEYS = 4097  # narrower calls take the kernels below (upstream's dense/small paths)
+
+# SGLANG_QSA_K10_FP8_FAST=1 (default off): an fp8 index (--qsa-indexer-dtype fp8_e4m3, q and
+# keys both e4m3) takes this path too, scoring with e4m3 GEMMs as the stock fp8 kernels do.
+_FP8_FAST = os.environ.get("SGLANG_QSA_K10_FP8_FAST", "0").strip() == "1"
+# K46: _expand_into on _k46_expand_kernel (several rows per program, one block-row load); integer only,
+# bitwise to the stock expand. Default off.
+_K46_EXPAND = os.environ.get("SGLANG_K46_EXPAND", "0").strip() == "1"
+_K46_EXPAND_ROWS = _env_int("SGLANG_K46_EXPAND_ROWS", 1)
+_K46_EXPAND_WARPS = _env_int("SGLANG_K46_EXPAND_WARPS", 2)
+_TILELANG_DTYPE = {torch.bfloat16: "bfloat16", torch.float8_e4m3fn: "float8_e4m3fn"}
 
 _STOCK_TILE = 64  # stock relative scorer's block_n: the written coverage unit
 _BLOCK_Q = 32  # rows per CTA (128 // 4 index heads), as stock
@@ -282,7 +299,8 @@ def _skip_reason(indexer, q, compressed_keys, max_row_keys) -> Optional[str]:
         return "batch-invariant mode"
     if compressed_keys.shape[0] == 0:
         return "no compressed keys"
-    if q.dtype != torch.bfloat16 or compressed_keys.dtype != torch.bfloat16:
+    fp8 = _FP8_FAST and q.dtype == compressed_keys.dtype == torch.float8_e4m3fn
+    if not fp8 and (q.dtype != torch.bfloat16 or compressed_keys.dtype != torch.bfloat16):
         return f"index dtype q={q.dtype} k={compressed_keys.dtype} (bf16 only)"
     if q.ndim != 3 or q.shape[1] * _BLOCK_Q != 128 or q.shape[2] != 128:
         return f"q shape {tuple(q.shape)} (4 heads x 128 only)"
@@ -305,8 +323,8 @@ def _log_on_once(device_index: int) -> None:
     block_n, threads, stages, policy, waves = CONFIG
     logger.info(
         "QSA prefill fast select: on (scorer block_n=%d threads=%d stages=%d "
-        "policy=%s waves=%d ctas_per_sm=%d; top-k %s, slots=%d; logits budget %d MiB) "
-        "(SGLANG_ENABLE_QSA_PREFILL_FAST_SELECT)",
+        "policy=%s waves=%d ctas_per_sm=%d; top-k %s, slots=%d; logits budget %d MiB; "
+        "fp8 index %s) (SGLANG_ENABLE_QSA_PREFILL_FAST_SELECT)",
         block_n,
         threads,
         stages,
@@ -316,6 +334,7 @@ def _log_on_once(device_index: int) -> None:
         _TOPK_IMPL,
         _topk_slots(device_index),
         _LOGITS_BUDGET_BYTES >> 20,
+        "on" if _FP8_FAST else "off",
     )
 
 
@@ -336,6 +355,7 @@ def score_chunk(q_rows, keys_2d, logits, starts, ends, width, config=None):
         num_stages=stages,
         threads=threads,
         policy=policy,
+        dtype=_TILELANG_DTYPE[q_rows.dtype],
     )(
         q_rows.reshape(-1, head_dim),
         keys_2d,
@@ -375,6 +395,13 @@ def select_prefill_fast(
     _log_on_once(device_index)
     rows = q.shape[0]
     width = max(int(max_row_keys), 1)
+    if _STREAM_TOPK:
+        _stream_warmup_once(device_index, q.dtype)
+        if _select_stream(
+            indexer, q, compressed_keys, row_starts, row_ends, query_positions,
+            sequence_lengths_for_rows, width, output,
+        ):
+            return True
     chunk = plan_chunk_rows(
         rows,
         width,
@@ -412,6 +439,63 @@ def select_prefill_fast(
         indexer.token_topk,
     )
     return True
+
+
+def _select_stream(indexer, q, compressed_keys, row_starts, row_ends, query_positions,
+                   sequence_lengths, width, output) -> bool:
+    """prefill_stream_topk's top-512 block sets, expanded as stock. False (nothing
+    touched) when the call is outside its range."""
+    from sglang.srt.layers.attention.qsa import kernel as qsa_kernel
+    from sglang.srt.layers.attention.qsa import prefill_stream_topk as stream
+
+    rows = q.shape[0]
+    capacity = -(-width // 64) * 64  # upstream's page-table capacity
+    q = q.contiguous()
+    if (
+        rows < _STREAM_MIN_ROWS
+        or width < _STREAM_MIN_KEYS
+        or not stream.supported(q, compressed_keys, capacity)
+    ):
+        return False
+    _log_stream_once(rows, width, q.dtype)
+    starts = row_starts.to(dtype=torch.int32).contiguous()
+    complete = (row_ends.to(dtype=torch.int32) - starts).contiguous()
+    block_indices = stream.select_blocks(q, compressed_keys, starts, complete, capacity)
+    _expand_into(
+        qsa_kernel,
+        block_indices,
+        query_positions,
+        sequence_lengths,
+        output,
+        indexer.compress_ratio,
+        indexer.token_topk,
+    )
+    return True
+
+
+@functools.lru_cache(maxsize=None)
+def _stream_warmup_once(device_index: int, dtype: torch.dtype) -> None:
+    # Compile on the first (usually short warmup) prefill, not the first long one.
+    from sglang.srt.layers.attention.qsa import prefill_stream_topk as stream
+
+    stream.warmup(torch.device("cuda", device_index), dtype=dtype)
+
+
+_stream_logged = [False]
+
+
+def _log_stream_once(rows: int, width: int, dtype) -> None:
+    if _stream_logged[0]:
+        return
+    _stream_logged[0] = True
+    logger.info(
+        "QSA prefill stream top-k: on (prefill_stream_topk.py, min_rows=%d), first call "
+        "rows=%d width=%d dtype=%s (SGLANG_QSA_PREFILL_STREAM_TOPK)",
+        _STREAM_MIN_ROWS,
+        rows,
+        width,
+        dtype,
+    )
 
 
 class _ChunkWork:
@@ -573,6 +657,20 @@ def _expand_into(qsa_kernel, block_indices, query_positions, sequence_lengths, o
     rows, block_topk = block_indices.shape
     final_topk = token_topk + compress_ratio - 1
     assert output.shape == (rows, final_topk) and output.stride(1) == 1
+    if _K46_EXPAND and _k46_expand_supported(block_topk, compress_ratio, token_topk) and block_indices.stride(1) == 1:
+        if rows:
+            _k46_expand_kernel[(triton.cdiv(rows, _K46_EXPAND_ROWS),)](
+                block_indices,
+                query_positions.to(device=block_indices.device).contiguous(),
+                sequence_lengths.to(device=block_indices.device).contiguous(),
+                output, rows, block_indices.stride(0), output.stride(0),
+                BLOCK_TOPK=block_topk, COMPRESS_RATIO=compress_ratio, TOKEN_TOPK=token_topk,
+                FINAL_TOPK=final_topk, ROWS_PER_PROG=_K46_EXPAND_ROWS,
+                TAIL_BLOCK=triton.next_power_of_2(compress_ratio - 1),
+                num_warps=_K46_EXPAND_WARPS,
+                launch_pdl=qsa_kernel._PDL_SMALL, PDL_SMALL=qsa_kernel._PDL_SMALL,
+            )
+        return
     qsa_kernel._expand_qsa_block_indices_kernel[(rows,)](
         block_indices,
         query_positions.to(device=block_indices.device).contiguous(),
@@ -589,3 +687,56 @@ def _expand_into(qsa_kernel, block_indices, query_positions, sequence_lengths, o
         launch_pdl=qsa_kernel._PDL_SMALL,
         PDL_SMALL=qsa_kernel._PDL_SMALL,
     )
+
+
+# ---- K46 expand (bench source: k46/bench/k46_kern.py) ----
+import triton  # noqa: E402
+import triton.language as tl  # noqa: E402
+
+
+@triton.jit
+def _k46_expand_kernel(
+    block_indices, query_positions, sequence_lengths, output, rows,
+    block_stride, output_stride,
+    BLOCK_TOPK: tl.constexpr, COMPRESS_RATIO: tl.constexpr, TOKEN_TOPK: tl.constexpr, FINAL_TOPK: tl.constexpr,
+    ROWS_PER_PROG: tl.constexpr, TAIL_BLOCK: tl.constexpr, PDL_SMALL: tl.constexpr = False,
+):
+    if PDL_SMALL:
+        tl.extra.cuda.gdc_wait()
+    bcols = tl.arange(0, BLOCK_TOPK)
+    offs = tl.arange(0, COMPRESS_RATIO)
+    cols2d = bcols[:, None] * COMPRESS_RATIO + offs[None, :]
+    tcols = TOKEN_TOPK + tl.arange(0, TAIL_BLOCK)
+    for i in tl.static_range(ROWS_PER_PROG):
+        row = tl.program_id(0) * ROWS_PER_PROG + i
+        if row < rows:
+            sequence_length = tl.load(sequence_lengths + row)
+            blocks = tl.load(block_indices + row * block_stride + bcols)
+            valid_block_count = tl.sum((blocks >= 0).to(tl.int32), axis=0)
+            valid_token_count = tl.minimum(valid_block_count * COMPRESS_RATIO, TOKEN_TOPK)
+            blocks2d = blocks[:, None] + offs[None, :] * 0
+            expanded = blocks2d * COMPRESS_RATIO + offs[None, :]
+            expanded_valid = (cols2d < TOKEN_TOPK) & (blocks2d >= 0) & (expanded >= 0) & (expanded < sequence_length)
+            query_position = tl.load(query_positions + row)
+            visible_tokens = query_position + 1
+            tail_start = (visible_tokens // COMPRESS_RATIO) * COMPRESS_RATIO
+            tail_count = visible_tokens - tail_start
+            tail_offset = cols2d - valid_token_count
+            tail = tail_start + tail_offset
+            tail_valid = ((tail_offset >= 0) & (tail_offset < COMPRESS_RATIO - 1) & (tail_offset < tail_count)
+                          & (tail < sequence_length))
+            result = tl.where(expanded_valid & (cols2d < valid_token_count), expanded, tl.where(tail_valid, tail, -1))
+            tl.store(output + row * output_stride + cols2d, result)
+            # columns TOKEN_TOPK .. FINAL_TOPK-1: no expanded block reaches them (stock loads -1 there)
+            tail_offset2 = tcols - valid_token_count
+            tail2 = tail_start + tail_offset2
+            tail_valid2 = ((tail_offset2 >= 0) & (tail_offset2 < COMPRESS_RATIO - 1) & (tail_offset2 < tail_count)
+                           & (tail2 < sequence_length))
+            tl.store(output + row * output_stride + tcols, tl.where(tail_valid2, tail2, -1), mask=tcols < FINAL_TOPK)
+    if PDL_SMALL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def _k46_expand_supported(block_topk, compress_ratio, token_topk):
+    return (block_topk & (block_topk - 1)) == 0 and (compress_ratio & (compress_ratio - 1)) == 0 \
+        and token_topk == block_topk * compress_ratio and compress_ratio >= 2

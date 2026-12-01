@@ -27,6 +27,21 @@ if MODE not in _MODES:
 _CHECK_CALLS = int(os.environ.get("SGLANG_QSA_VERIFY_TOPK_CHECK_CALLS", "0") or 0)
 _TOPK = 512
 _state = {"logged": set(), "checked": 0}
+# K21 (SGLANG_QSA_K21_TOPK_ZERO_STARTS=1, default off): verify rows start at column 0; take the row starts from a
+# zero buffer kept per device instead of a torch.zeros per call (a ~1 us memset node per layer in the graph).
+_ZERO_STARTS = os.environ.get("SGLANG_QSA_K21_TOPK_ZERO_STARTS", "0").strip() == "1"
+_zeros: dict = {}
+
+
+def _row_starts(rows: int, device: torch.device) -> torch.Tensor:
+    if not _ZERO_STARTS:
+        return torch.zeros(rows, dtype=torch.int32, device=device)
+    buf = _zeros.get(device)
+    if buf is None or buf.numel() < rows:
+        # first reached by the eager warmup before graph capture; never written
+        buf = torch.zeros(max(rows, 4096), dtype=torch.int32, device=device)
+        _zeros[device] = buf
+    return buf[:rows]
 
 
 @functools.lru_cache(maxsize=None)
@@ -34,11 +49,19 @@ def _num_sms(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
+# Past one row per SM: "half" (default) or "onepass" (SGLANG_QSA_K6_VERIFY_TOPK_WIDE=onepass), the prefill
+# select's one-pass top-k with the same winners; on real verify logits (K6, VR200) onepass took 21.6 / 24.3 / 24.1 us
+# against half's 23.6 / 25.5 / 26.3 us at 244 / 320 / 384 rows.
+_WIDE = os.environ.get("SGLANG_QSA_K6_VERIFY_TOPK_WIDE", "").strip().lower() or "half"
+if _WIDE not in ("half", "onepass"):
+    raise ValueError(f"SGLANG_QSA_K6_VERIFY_TOPK_WIDE must be half or onepass, got {_WIDE!r}")
+
+
 def _impl_for(rows: int, device: torch.device) -> str:
     # VR200 (212 SMs), [rows, 65536] logits, 8K-65K keys per row: 1024 threads are faster up to
     # 192 rows (15.9 vs 19.1-19.8 us), 512 threads from 228 rows (21.5-22.3 vs 25.1-25.4 us).
     index = device.index if device.index is not None else torch.cuda.current_device()
-    return "sampled" if rows <= _num_sms(index) else "half"
+    return "sampled" if rows <= _num_sms(index) else _WIDE
 
 
 def _log_once(rows: int, impl: str) -> None:
@@ -73,7 +96,7 @@ def select(logits: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
     impl = _impl_for(rows, logits.device)
     _log_once(rows, impl)
     indices = logits.new_empty((rows, _TOPK), dtype=torch.int32)
-    starts = torch.zeros(rows, dtype=torch.int32, device=logits.device)
+    starts = _row_starts(rows, logits.device)
     _topk_launcher(impl)(logits, starts, indices, lengths)
     if _CHECK_CALLS:
         _check(logits, lengths, indices)

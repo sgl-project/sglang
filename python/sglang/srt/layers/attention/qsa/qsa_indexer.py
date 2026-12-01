@@ -56,6 +56,24 @@ QSA_PREFILL_TOPK_BRIDGE_DIRECT = os.environ.get(
 ).strip().lower() in ("1", "true", "yes", "on")
 _PREFILL_TOPK_OUT: list = [None]
 
+# K46 (SGLANG_K46_QSA_ROPE_NOSYNC, default off): target prefill (extend, not draft extend / verify) skips
+# project_qk's `_ensure_cos_sin_cache_length(int(positions.max().item()))` -- a device->host sync in every QSA layer --
+# when the RoPE cache already has >= context_length rows: every prefill position is < context_length, so the stock
+# call returns without touching the cache. Same cache, same kernels: bitwise.
+_K46_ROPE_NOSYNC = os.environ.get("SGLANG_K46_QSA_ROPE_NOSYNC", "0").strip() == "1"
+_K46_ROPE_LOGGED = [False]
+
+
+@functools.lru_cache(maxsize=1)
+def _k46_context_length():
+    try:
+        from sglang.srt.runtime_context import get_server_args
+
+        value = get_server_args().context_length
+        return int(value) if value else None
+    except Exception:  # noqa: BLE001 - no server args in this process: keep the stock sync
+        return None
+
 
 class prefill_topk_output:
     """Offer ``buffer`` (int32 [>= rows, token_topk + compress_ratio - 1], unit last stride) to the
@@ -1189,9 +1207,28 @@ class QSAIndexer(MultiPlatformOp):
         if is_decode_like and indexer_metadata.is_cuda_graph and not _qpf_enabled():
             self._qpf_observe(forward_batch, indexer_metadata, hidden_states.shape[0], "FALLBACK", "qpf_disabled")
         if q is None:
+            k46_ensure = True
+            if (
+                _K46_ROPE_NOSYNC
+                and not is_decode_like
+                and forward_mode.is_extend()
+                and not getattr(forward_mode, "is_draft_extend", lambda: False)()
+                and not is_target_verify
+            ):
+                ctx = _k46_context_length()
+                cache = getattr(self.rotary_emb, "cos_sin_cache", None)
+                if ctx is not None and cache is not None and int(cache.shape[0]) >= ctx:
+                    k46_ensure = False
+                    if not _K46_ROPE_LOGGED[0]:
+                        _K46_ROPE_LOGGED[0] = True
+                        logger.info(
+                            "K46 QSA prefill RoPE-cache sync skipped: cache rows %d >= context_length %d",
+                            int(cache.shape[0]), ctx,
+                        )
             q, token_k, state_stored = self.project_qk(
                 hidden_states,
                 positions,
+                ensure_cos_sin_cache=k46_ensure,
                 pool=indexer_metadata.token_to_kv_pool,
                 cache_loc=state_slots,
                 q_heads_padded=(
