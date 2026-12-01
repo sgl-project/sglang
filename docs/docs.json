@@ -1754,6 +1754,13 @@
                     ]
                   },
                   {
+                    "group": "GensPI",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/vla/GensPI/Motubrain-2.0"
+                    ]
+                  },
+                  {
                     "group": "OpenPI",
                     "pages": [
                       "cookbook/vla/OpenPI/Pi0.5"
