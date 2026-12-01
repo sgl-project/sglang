@@ -22,7 +22,7 @@ from sglang.srt.sampling.custom_logit_processor import (
     Qwen3ThinkingBudgetLogitProcessor,
 )
 from sglang.srt.sampling.sampling_batch_info import (
-    ProcessorEntry,
+    ProcessorRows,
     SamplingBatchInfo,
     SamplingFacts,
 )
@@ -218,8 +218,8 @@ class TestSamplingMaskCapture(CustomTestCase):
                     ),
                     vocab_size=5,
                     custom_params=[{"token_ids": [2]}, None],
-                    custom_logit_processor={
-                        0: ProcessorEntry(
+                    custom_logit_processors={
+                        0: ProcessorRows(
                             processor=DisallowedTokensLogitsProcessor(),
                             rows=[0],
                             indices=torch.tensor([0], device="cuda"),

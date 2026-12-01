@@ -586,7 +586,7 @@ class TestStepBuilds(CustomTestCase):
         info = _make_info()
         info.set_launch_state([req], _rows(), num_prefill_rows=0)
         self.assertFalse(info.facts.custom_logit_processor)
-        self.assertIsNone(info.custom_logit_processor)
+        self.assertIsNone(info.custom_logit_processors)
 
     def test_custom_logit_processor_grouping(self):
         """Test deserialization and grouping of custom logit processors."""
@@ -604,10 +604,10 @@ class TestStepBuilds(CustomTestCase):
         info.set_launch_state([req1, req2], _rows(), num_prefill_rows=0)
 
         self.assertTrue(info.facts.custom_logit_processor)
-        self.assertIsNotNone(info.custom_logit_processor)
-        self.assertEqual(len(info.custom_logit_processor), 1)
-        key = list(info.custom_logit_processor.keys())[0]
-        entry = info.custom_logit_processor[key]
+        self.assertIsNotNone(info.custom_logit_processors)
+        self.assertEqual(len(info.custom_logit_processors), 1)
+        key = list(info.custom_logit_processors.keys())[0]
+        entry = info.custom_logit_processors[key]
         self.assertIsInstance(entry.processor, DisallowedTokensLogitsProcessor)
         self.assertEqual(entry.rows, [0])
         self.assertEqual(entry.indices.tolist(), entry.rows)

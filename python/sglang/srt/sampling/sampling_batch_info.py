@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass
-class ProcessorEntry:
+class ProcessorRows:
     """A custom logit processor and the batch rows it applies to."""
 
     processor: CustomLogitProcessor
@@ -126,7 +126,7 @@ class SamplingBatchInfo:
     # The step's grammar objects, None when no request has one (see grammar_mask.py).
     grammars: Optional[List[Optional[BaseGrammarObject]]] = None
     custom_params: Optional[List[Optional[Dict[str, Any]]]] = None
-    custom_logit_processor: Optional[Dict[int, ProcessorEntry]] = None
+    custom_logit_processors: Optional[Dict[int, ProcessorRows]] = None
     # The watermark rows' seeds and unfinished prefill chunks (see
     # `WatermarkPrefill`), None when no row seeds and every row commits.
     watermark_prefill: Optional[WatermarkPrefill] = None
@@ -190,8 +190,8 @@ class SamplingBatchInfo:
                 if r.custom_logit_processor is not None:
                     rows_by_processor.setdefault(r.custom_logit_processor, []).append(i)
             self.custom_params = [r.sampling_params.custom_params for r in reqs]
-            self.custom_logit_processor = {
-                hash(processor_str): ProcessorEntry(
+            self.custom_logit_processors = {
+                hash(processor_str): ProcessorRows(
                     processor=CustomLogitProcessor.from_str(processor_str),
                     rows=rows,
                     indices=async_h2d(rows, dtype=torch.long, device=self.device),
@@ -200,7 +200,7 @@ class SamplingBatchInfo:
             }
         else:
             self.custom_params = None
-            self.custom_logit_processor = None
+            self.custom_logit_processors = None
 
         self.watermark_prefill = (
             build_watermark_prefill(self.watermark, reqs, num_prefill_rows)

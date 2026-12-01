@@ -13,7 +13,7 @@ from sglang.srt.sampling.custom_logit_processor import (
     CustomLogitProcessor,
 )
 from sglang.srt.sampling.sampling_batch_info import (
-    ProcessorEntry,
+    ProcessorRows,
     SamplingBatchInfo,
     SamplingFacts,
 )
@@ -92,8 +92,8 @@ def _sampling_info(processor, *, greedy, device):
             all_greedy=greedy, any_greedy=greedy, custom_logit_processor=True
         ),
         custom_params=[{"__req__": req}, None],
-        custom_logit_processor={
-            0: ProcessorEntry(
+        custom_logit_processors={
+            0: ProcessorRows(
                 processor=processor,
                 rows=[0],
                 indices=torch.tensor([0], device=device),

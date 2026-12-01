@@ -574,7 +574,7 @@ def apply_custom_logit_processor(
         else torch.arange(rows_per_request, device=sampling_info.device)
     )
     params = sampling_info.custom_params
-    for entry in sampling_info.custom_logit_processor.values():
+    for entry in sampling_info.custom_logit_processors.values():
         rows, indices = entry.rows, entry.indices
         first_row_only = (
             row_prefixes is not None and not entry.processor.supports_row_prefix
@@ -623,7 +623,7 @@ def first_row_only_indices(
 ) -> Optional[torch.Tensor]:
     indices = [
         entry.indices
-        for entry in sampling_info.custom_logit_processor.values()
+        for entry in sampling_info.custom_logit_processors.values()
         if not entry.processor.supports_row_prefix
     ]
     return torch.cat(indices) if indices else None

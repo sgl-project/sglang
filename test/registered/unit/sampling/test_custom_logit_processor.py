@@ -31,7 +31,7 @@ from sglang.srt.sampling.custom_logit_processor import (
     apply_custom_logit_processor,
 )
 from sglang.srt.sampling.sampling_batch_info import (
-    ProcessorEntry,
+    ProcessorRows,
     SamplingBatchInfo,
     SamplingFacts,
 )
@@ -72,8 +72,8 @@ class TestApplyCustomLogitProcessor(CustomTestCase):
             vocab_size=4,
             facts=SamplingFacts(custom_logit_processor=True),
             custom_params=params,
-            custom_logit_processor={
-                0: ProcessorEntry(
+            custom_logit_processors={
+                0: ProcessorRows(
                     processor=processor, rows=[0, 2], indices=torch.tensor([0, 2])
                 )
             },

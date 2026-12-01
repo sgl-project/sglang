@@ -11,7 +11,7 @@ from sglang.srt.sampling.custom_logit_processor import (
 )
 from sglang.srt.sampling.penalties import PenaltyStatusPool
 from sglang.srt.sampling.sampling_batch_info import (
-    ProcessorEntry,
+    ProcessorRows,
     SamplingBatchInfo,
     SamplingFacts,
 )
@@ -148,8 +148,8 @@ class TestVerifyPenaltyPaths(CustomTestCase):
             all_greedy=True, any_greedy=True, grammar=True, custom_logit_processor=True
         )
         info.custom_params = [{"req": 0}, {"req": 1}]
-        info.custom_logit_processor = {
-            0: ProcessorEntry(processor=_Record(), rows=[1], indices=torch.tensor([1]))
+        info.custom_logit_processors = {
+            0: ProcessorRows(processor=_Record(), rows=[1], indices=torch.tensor([1]))
         }
         verify_input = SimpleNamespace(
             draft_token_num=width,
