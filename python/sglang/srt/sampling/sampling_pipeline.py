@@ -2,7 +2,7 @@
 speculative target verify:
 
     penalty -> grammar mask -> logit_bias -> watermark -> custom logit processor
-    -> sanitize (decode only) -> sampler or accept core -> commit
+    -> sanitize -> sampler or accept core -> commit
 
 Two entries run it:
 
@@ -22,6 +22,12 @@ that read each row's draft prefix. Penalty and watermark keep
 per-request state, so each commits the sampled tokens or the verify's
 `VerifyAccept`. A `SamplingObserver` sees the decode logits between the penalty
 and the grammar mask.
+
+Each entry probes the model's logits for NaN before the stages, where no mask
+can hide a NaN yet: decode in `SamplingPipeline.sample`, verify (a vocab shard
+included) in `VerifyStep.build_row_inputs`. The sanitize, which heals NaN and
+inf only under SGLANG_SANITIZE_NAN_LOGITS, ends the stages on every path; in
+that mode the `sanitize` fact turns off the fast paths that skip the stages.
 """
 
 from __future__ import annotations
@@ -53,7 +59,7 @@ if TYPE_CHECKING:
         SamplingFacts,
     )
     from sglang.srt.sampling.sampling_observer import SamplingObserver
-    from sglang.srt.sampling.verify_accept import VerifyAccept
+    from sglang.srt.sampling.verify_accept import ChainAccept, VerifyAccept
     from sglang.srt.sampling.watermarking.interface import (
         VerifyWatermark,
         WatermarkEngine,
@@ -81,6 +87,7 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         logits; they replace the stages after the watermark.
         """
         sampling_info = forward_batch.sampling_info
+        maybe_detect_nan(logits_output.next_token_logits, "sampler: model logits")
         if observer is not None and not observer.is_active(sampling_info):
             observer = None
         observer_state = _adjust_before_watermark(
@@ -112,9 +119,6 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
             next_token_ids = graph_token_ids
 
         if next_token_ids is None:
-            maybe_detect_nan(
-                logits_output.next_token_logits, "sampler: next_token_logits"
-            )
             _adjust_after_watermark(
                 logits_output.next_token_logits,
                 sampler_info,
@@ -237,9 +241,7 @@ def _adjust_after_watermark(
     logprob_logits: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     _custom_logit_processor_stage(logits, sampling_info, logprob_logits=logprob_logits)
-    sanitize_nan_logits(logits, "sampler: next_token_logits")
-    if logprob_logits is not None:
-        sanitize_nan_logits(logprob_logits, "sampler: next_token_logits")
+    _sanitize_stage(logits, logprob_logits=logprob_logits)
     return logits
 
 
@@ -284,6 +286,15 @@ def _custom_logit_processor_stage(
         )
 
 
+def _sanitize_stage(
+    logits: torch.Tensor, *, logprob_logits: Optional[torch.Tensor]
+) -> None:
+    """The last stage, in place, on the logits the sampler or accept core reads."""
+    sanitize_nan_logits(logits, "sampling: logits after the stages")
+    if logprob_logits is not None:
+        sanitize_nan_logits(logprob_logits, "sampling: logprob logits after the stages")
+
+
 class VerifyStep(msgspec.Struct):
     """One target verify's sampling state, from `SamplingPipeline.plan_verify`:
     the facts its fast paths read, the bound watermark, and what the stages read
@@ -309,7 +320,9 @@ class VerifyStep(msgspec.Struct):
         logits_output: LogitsProcessorOutput,
         barrier: Optional[Callable[[], None]],
     ) -> None:
-        """Call after the target verify launches, so host work overlaps the forward."""
+        """Call after the target verify launches, so host work overlaps the forward.
+        It also probes the target's logits for NaN."""
+        maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
         if tree is None:
             return
         # Lazy: spec_utils imports the scheduler stack.
@@ -389,6 +402,9 @@ class VerifyStep(msgspec.Struct):
                 rows_per_request=draft_tokens.shape[1],
                 row_prefixes=self.row_prefixes,
             )
+        _sanitize_stage(
+            verify_logits, logprob_logits=None if verify_logits is logits else logits
+        )
         return verify_logits, sampling_info
 
     def restrict_tree_accept_to_first_row(
@@ -404,27 +420,22 @@ class VerifyStep(msgspec.Struct):
         accept_index[:, 1:].index_fill_(0, self.first_row_only_indices, -1)
 
     def restrict_chain_accept_to_first_row(
-        self,
-        *,
-        out_tokens: torch.Tensor,
-        commit_lens: torch.Tensor,
-        bonus: torch.Tensor,
-        prefix_lens: torch.Tensor,
-        new_seq_lens: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        self, accept: ChainAccept, *, prefix_lens: torch.Tensor
+    ) -> None:
         """Cut the chain accept of each request in `first_row_only_indices` to
         its first token (see `restrict_tree_accept_to_first_row`). The accept
-        core's `correct_len` stays whole: the acceptance estimators read it."""
+        core's `correct_len` stays whole: the acceptance estimators read it.
+        Replaces `commit_lens`, `bonus`, and `new_seq_lens` with new tensors:
+        the accept's may be views of static graph or ring buffers."""
         if self.first_row_only_indices is None:
-            return commit_lens, bonus, new_seq_lens
-        first_row_only = torch.zeros_like(commit_lens, dtype=torch.bool)
+            return
+        first_row_only = torch.zeros_like(accept.commit_lens, dtype=torch.bool)
         first_row_only.index_fill_(0, self.first_row_only_indices, True)
-        commit_lens = torch.where(first_row_only, 1, commit_lens)
-        return (
-            commit_lens,
-            torch.where(first_row_only, out_tokens[:, 0].to(bonus.dtype), bonus),
-            prefix_lens + commit_lens.to(prefix_lens.dtype),
+        accept.commit_lens = torch.where(first_row_only, 1, accept.commit_lens)
+        accept.bonus = torch.where(
+            first_row_only, accept.out_tokens[:, 0].to(accept.bonus.dtype), accept.bonus
         )
+        accept.new_seq_lens = prefix_lens + accept.commit_lens.to(prefix_lens.dtype)
 
     def commit(
         self, accept: VerifyAccept, *, logits_output: LogitsProcessorOutput

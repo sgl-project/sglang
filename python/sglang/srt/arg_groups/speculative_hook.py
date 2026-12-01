@@ -626,6 +626,11 @@ def _handle_uno(server_args: ServerArgs) -> None:
             "UNO does not support --enable-strict-thinking because it requires "
             "grammar decoding."
         )
+    if envs.SGLANG_SANITIZE_NAN_LOGITS.get():
+        raise ValueError(
+            "UNO does not support SGLANG_SANITIZE_NAN_LOGITS because it runs no "
+            "sampling stage."
+        )
 
     verify_width = cfg.speculative_num_draft_tokens
     if verify_width is None or int(verify_width) < 1:
