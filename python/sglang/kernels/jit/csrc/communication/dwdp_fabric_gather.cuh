@@ -122,8 +122,7 @@ __global__ void dwdp_fabric_gather_tma_kernel(const __grid_constant__ DwdpGather
     const uint64_t chunk = t - params.prefix_tiles[op];
     const uint64_t byte_off = chunk * kDwdpTmaTileBytes;
     const uint64_t rem = params.num_bytes[op] - byte_off;
-    const uint32_t bytes =
-        rem < kDwdpTmaTileBytes ? static_cast<uint32_t>(rem) : kDwdpTmaTileBytes;
+    const uint32_t bytes = rem < kDwdpTmaTileBytes ? static_cast<uint32_t>(rem) : kDwdpTmaTileBytes;
 
     if (issued >= kDwdpTmaStages) {
       device::ptx::dwdp_bulk_wait_group_read<kDwdpTmaStages - kDwdpTmaLoadAhead>();
@@ -144,8 +143,7 @@ __global__ void dwdp_fabric_gather_tma_kernel(const __grid_constant__ DwdpGather
       const uint32_t phase = static_cast<uint32_t>((stored / kDwdpTmaStages) & 1ULL);
       device::ptx::mbar_wait_parity(&bars[ss], phase);
       const uint8_t* st_ptr = smem_raw + static_cast<size_t>(ss) * kDwdpTmaTileBytes;
-      device::ptx::dwdp_bulk_s2g(
-          reinterpret_cast<void*>(ring_dst[ss]), st_ptr, ring_bytes[ss]);
+      device::ptx::dwdp_bulk_s2g(reinterpret_cast<void*>(ring_dst[ss]), st_ptr, ring_bytes[ss]);
       device::ptx::dwdp_bulk_commit_group();
       ++stored;
     }
@@ -156,8 +154,7 @@ __global__ void dwdp_fabric_gather_tma_kernel(const __grid_constant__ DwdpGather
     const uint32_t phase = static_cast<uint32_t>((stored / kDwdpTmaStages) & 1ULL);
     device::ptx::mbar_wait_parity(&bars[ss], phase);
     const uint8_t* st_ptr = smem_raw + static_cast<size_t>(ss) * kDwdpTmaTileBytes;
-    device::ptx::dwdp_bulk_s2g(
-        reinterpret_cast<void*>(ring_dst[ss]), st_ptr, ring_bytes[ss]);
+    device::ptx::dwdp_bulk_s2g(reinterpret_cast<void*>(ring_dst[ss]), st_ptr, ring_bytes[ss]);
     device::ptx::dwdp_bulk_commit_group();
     ++stored;
   }
@@ -198,13 +195,10 @@ __global__ void dwdp_fabric_gather_vec_kernel(const __grid_constant__ DwdpGather
     const uint64_t chunk = t - params.prefix_tiles[op];
     const uint64_t byte_off = chunk * kDwdpTmaTileBytes;
     const uint64_t rem = params.num_bytes[op] - byte_off;
-    const uint32_t bytes =
-        rem < kDwdpTmaTileBytes ? static_cast<uint32_t>(rem) : kDwdpTmaTileBytes;
+    const uint32_t bytes = rem < kDwdpTmaTileBytes ? static_cast<uint32_t>(rem) : kDwdpTmaTileBytes;
 
-    const auto* __restrict__ src =
-        reinterpret_cast<const uint32_t*>(params.src_ptrs[op] + byte_off);
-    auto* __restrict__ dst =
-        reinterpret_cast<uint32_t*>(params.dst_ptrs[op] + byte_off);
+    const auto* __restrict__ src = reinterpret_cast<const uint32_t*>(params.src_ptrs[op] + byte_off);
+    auto* __restrict__ dst = reinterpret_cast<uint32_t*>(params.dst_ptrs[op] + byte_off);
 
     const uint32_t n_vecs = bytes / kVecBytes;
     uint32_t vi = threadIdx.x;
@@ -299,21 +293,18 @@ void dwdp_fabric_gather(
 #if SGL_ARCH_HOPPER_OR_GREATER
     constexpr uint32_t kSmemBytes = kDwdpTmaStages * kDwdpTmaTileBytes;
     runtime::set_max_dynamic_smem_per_device<dwdp_fabric_gather_tma_kernel>(dev, kSmemBytes);
-    LaunchKernel(static_cast<uint32_t>(num_ctas), 32, stream, kSmemBytes)(
-        dwdp_fabric_gather_tma_kernel, params);
+    LaunchKernel(static_cast<uint32_t>(num_ctas), 32, stream, kSmemBytes)(dwdp_fabric_gather_tma_kernel, params);
 #else
     Panic("dwdp_fabric_gather TMA mode requires SM90+");
 #endif
   } else {
 #if SGL_ARCH_BLACKWELL_OR_GREATER
     if (all_32b) {
-      LaunchKernel(static_cast<uint32_t>(num_ctas), 256, stream)(
-          dwdp_fabric_gather_vec_kernel<32>, params);
+      LaunchKernel(static_cast<uint32_t>(num_ctas), 256, stream)(dwdp_fabric_gather_vec_kernel<32>, params);
       return;
     }
 #endif
-    LaunchKernel(static_cast<uint32_t>(num_ctas), 256, stream)(
-        dwdp_fabric_gather_vec_kernel<16>, params);
+    LaunchKernel(static_cast<uint32_t>(num_ctas), 256, stream)(dwdp_fabric_gather_vec_kernel<16>, params);
   }
 }
 

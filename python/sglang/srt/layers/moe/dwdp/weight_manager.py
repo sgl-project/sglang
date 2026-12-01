@@ -192,6 +192,7 @@ class DWDPWeightManager:
             return
 
         from cuda.bindings import driver as drv
+
         from sglang.srt.utils.cuda_vmm_utils import check_drv
 
         n_streams = len(streams)
