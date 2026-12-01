@@ -263,12 +263,15 @@ class _GroupCfg:
             setattr(self, k, v)
 
 
-def _create_group(cfg, disabled=False):
+def _create_group(cfg, disabled=False, hicache=True):
     new_group = mock.MagicMock(return_value="async-group")
     with (
         mock.patch(
             "sglang.srt.mem_cache.unified_radix_cache.get_memory",
-            return_value=SimpleNamespace(disable_hicache_async_ready_sync=disabled),
+            return_value=SimpleNamespace(
+                disable_hicache_async_ready_sync=disabled,
+                enable_hierarchical_cache=hicache,
+            ),
         ),
         mock.patch.object(
             torch.distributed, "get_world_size", lambda group: group.size
@@ -282,19 +285,26 @@ def _create_group(cfg, disabled=False):
 
 
 @pytest.mark.parametrize(
-    "overrides, disabled",
+    "overrides, disabled, hicache",
     [
-        pytest.param({}, True, id="disabled"),
-        pytest.param({"cache_controller": None}, False, id="no-host-cache"),
-        pytest.param({"pp_size": 2}, False, id="pipeline-parallel"),
-        pytest.param({"enable_storage": True}, False, id="storage-at-startup"),
-        pytest.param({"host_memory_mode": "buffer_only"}, False, id="buffer-only"),
-        pytest.param({"attn_cp_group": _SizedGroup(2)}, False, id="attention-cp"),
-        pytest.param({"attn_tp_group": _SizedGroup(1)}, False, id="single-attn-rank"),
+        pytest.param({}, True, True, id="disabled"),
+        pytest.param({}, False, False, id="hicache-off-decode-host-pool"),
+        pytest.param({"cache_controller": None}, False, True, id="no-host-cache"),
+        pytest.param({"pp_size": 2}, False, True, id="pipeline-parallel"),
+        pytest.param({"enable_storage": True}, False, True, id="storage-at-startup"),
+        pytest.param(
+            {"host_memory_mode": "buffer_only"}, False, True, id="buffer-only"
+        ),
+        pytest.param({"attn_cp_group": _SizedGroup(2)}, False, True, id="attention-cp"),
+        pytest.param(
+            {"attn_tp_group": _SizedGroup(1)}, False, True, id="single-attn-rank"
+        ),
     ],
 )
-def test_ineligible_setups_keep_sync_path(overrides, disabled):
-    group, new_group = _create_group(_GroupCfg(**overrides), disabled=disabled)
+def test_ineligible_setups_keep_sync_path(overrides, disabled, hicache):
+    group, new_group = _create_group(
+        _GroupCfg(**overrides), disabled=disabled, hicache=hicache
+    )
     assert group is None
     new_group.assert_not_called()
 

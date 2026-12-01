@@ -4745,7 +4745,13 @@ class UnifiedRadixCache(BasePrefixCache):
     def _create_async_ready_sync_group(
         self,
     ) -> Optional[torch.distributed.ProcessGroup]:
-        if get_memory().disable_hicache_async_ready_sync:
+        memory = get_memory()
+        # init_hicache also runs for the PD decode retraction host pool without
+        # HiCache, where check_hicache_events is never called.
+        if (
+            memory.disable_hicache_async_ready_sync
+            or not memory.enable_hierarchical_cache
+        ):
             return None
         cp = self.attn_cp_group
         group = self.attn_tp_group if self.attn_tp_group is not None else self.tp_group

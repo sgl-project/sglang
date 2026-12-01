@@ -71,6 +71,8 @@ def _staged_fixture(full_match=2):
     )
     cache.host_memory_mode = "buffer_only"
     cache.linker = None
+    cache._async_ready_sync_group = None
+    cache._async_ready_sync_pending = None
     # The one window slot, by the sub-pool name its hits go by.
     cache.__dict__["_window_slot_sub_pools"] = {ComponentType.SWA: "swa"}
     cache.storage_prefetch_retries = StoragePrefetchRetries()
