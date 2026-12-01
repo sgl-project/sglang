@@ -37,6 +37,8 @@ _STAGES = int(os.environ.get("SGLANG_QSA_PREFILL_SCORER_TC_STAGES", "2"))
 _WARPS = int(os.environ.get("SGLANG_QSA_PREFILL_SCORER_TC_WARPS", "4"))
 _CTAS_PER_SM = int(os.environ.get("SGLANG_QSA_PREFILL_SCORER_TC_CTAS_PER_SM", "2"))
 _CHECK_CALLS = int(os.environ.get("SGLANG_QSA_PREFILL_SCORER_TC_CHECK_CALLS", "0"))
+# SGLANG_QSA_K10_FP8_FAST=1: e4m3 q and keys too (tl.dot on e4m3 operands, fp32 accumulation).
+_FP8_FAST = _env_flag("SGLANG_QSA_K10_FP8_FAST")
 _BLOCK_Q = 32  # stock's rows per block (128 // 4 index heads)
 _STOCK_TILE = 64  # stock's key tile: the written coverage unit
 _state = {"checked": 0}
@@ -122,8 +124,10 @@ def applies(q_rows: torch.Tensor, keys_2d: torch.Tensor) -> bool:
         ENABLED
         and q_rows.is_cuda
         and torch.cuda.get_device_capability(q_rows.device)[0] == 10
-        and q_rows.dtype == torch.bfloat16
-        and keys_2d.dtype == torch.bfloat16
+        and (
+            q_rows.dtype == keys_2d.dtype == torch.bfloat16
+            or (_FP8_FAST and q_rows.dtype == keys_2d.dtype == torch.float8_e4m3fn)
+        )
         and q_rows.dim() == 3
         and tuple(q_rows.shape[1:]) == (4, 128)
         and q_rows.shape[0] % _BLOCK_Q == 0

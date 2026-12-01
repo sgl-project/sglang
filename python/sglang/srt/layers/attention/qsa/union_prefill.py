@@ -70,6 +70,10 @@ CHECK_CALLS = _env_int("SGLANG_QSA_UNION_PREFILL_CHECK_CALLS", 0)
 # Lazy max threshold (log2): 0 rescales O whenever a row's max grows, so the row's largest P is exactly 1
 # before the BF16 rounding, as in the stock kernel; FlashAttention-4 uses 8, which is cheaper but less exact.
 RESCALE_LOG2 = float(os.environ.get("SGLANG_QSA_UNION_PREFILL_RESCALE_LOG2", "0") or 0)
+# union_prefill_rowtile.py (TensorRT-LLM's persistent row-tile CuTe pass) attends over the same
+# build_unions lists in place of the Gluon kernel below; the same softmax, another schedule (not
+# bitwise). Default off.
+ROWTILE = _env_flag("SGLANG_QSA_UNION_PREFILL_ROWTILE")
 _HEAD_DIM = 256
 _BM = 128
 _BN = 128
@@ -516,8 +520,24 @@ def union_prefill(q, packed_k, packed_v, indices, cu_q, cu_k, kv_lens, scale, *,
     tok, mask, meta, nt = build_unions(
         indices, cu_q, kv_lens, cu_k, groups=groups, rows=rows, kv_max=kv_max, oob=packed_k.shape[0]
     )
+    if ROWTILE:
+        from sglang.srt.layers.attention.qsa import union_prefill_rowtile as rowtile
+
+        if rowtile.applies(q, packed_k, packed_v, out, rows):
+            _log_rowtile_once()
+            return rowtile.attend(q, packed_k, packed_v, tok, mask, meta, nt, scale, groups=groups, rows=rows,
+                                  rescale=RESCALE_LOG2 if rescale is None else float(rescale), out=out)
+        _fallback("row-tile layout")
     return attend(q, packed_k, packed_v, tok, mask, meta, nt, scale, groups=groups, rows=rows, stages=stages,
                   rescale=rescale, out=out)
+
+
+def _log_rowtile_once() -> None:
+    if _state.get("rowtile_logged"):
+        return
+    _state["rowtile_logged"] = True
+    logger.info("QSA union prefill: row-tile pass on (union_prefill_rowtile.py, rescale_log2=%g) "
+                "(SGLANG_QSA_UNION_PREFILL_ROWTILE)", RESCALE_LOG2)
 
 
 def log_once(q, packed_k, indices) -> None:

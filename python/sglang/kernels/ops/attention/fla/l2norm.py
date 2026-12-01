@@ -22,6 +22,8 @@ BT_LIST = [8, 16, 32, 64, 128]
 # programs changes. SGLANG_X_GDN_FRONT_DISABLE=1 (or ..._L2NORM_DISABLE=1)
 # restores the stock launch and the separate q / k launches.
 _GDN_FRONT_L2NORM = _Q38C_EXTEND_PATH
+# SGLANG_GDN_PREFILL_CONV_V2=l2: the extend conv normalizes q / k itself (see causal_conv1d_triton).
+_CONV_V2_L2 = os.environ.get("SGLANG_GDN_PREFILL_CONV_V2", "0").strip().lower() == "l2"
 L2NORM_BIG_ROWS = 16384
 L2NORM_BIG_CFG = (64, 8)  # (BT, num_warps)
 
@@ -315,6 +317,12 @@ if _Q38C_EXTEND_PATH:
         H_V = v.shape[1]
         if D > 512:
             raise ValueError(f"GDN fused prepare supports head dim <= 512, got {D}")
+        if _CONV_V2_L2:
+            from sglang.kernels.ops.mamba.gdn_prefill_conv_strip_v2 import take_l2_fused
+
+            if take_l2_fused(q, k, eps) and v.is_contiguous():
+                # SGLANG_GDN_PREFILL_CONV_V2=l2: the conv launch already wrote l2norm_fwd's q / k.
+                return q, k, v
         if q.is_contiguous() and k.is_contiguous() and v.is_contiguous():
             # gdn_front: q and k produced as adjacent planes of one buffer (see
             # causal_conv1d_fn_split_qkv) are normalized by a single launch.

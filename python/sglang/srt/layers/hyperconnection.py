@@ -46,6 +46,29 @@ _KS_BOUNDARY_MAX_ROWS = (
 )
 _KS_BOUNDARY_FLAGS = int(os.environ.get("SGLANG_HC_BOUNDARY_KS_FLAGS", "3"))
 _KS_BOUNDARY_BUILT: list = []
+# Prefill write-back plus the next read's mix without the [rows, 10240] normalized copy (kernels/ops/gemm/hc_rstd:
+# TRT-LLM's rstd pipeline, three launches) from SGLANG_HC_RSTD_PREFILL_MIN_ROWS rows (at least the extend boundary's
+# minimum); 0 (default) keeps hc_combine_extend and the torch.compile mix. The combined streams keep their bits; the
+# mixed input and next gate totals differ in K order and the gate's tanh.approx sigmoid (Q2).
+_HC_RSTD_MIN_ROWS = (
+    int(os.environ.get("SGLANG_HC_RSTD_PREFILL_MIN_ROWS", "0")) if _Q38C_EXTEND_PATH else 0
+)
+_HC_RSTD_BUILT: list = []
+_HC_RSTD_LOGGED: list = []
+
+
+def _hc_rstd_ready() -> bool:
+    """Import the rstd pipeline once per process; a failure keeps hc_combine_extend and the mix."""
+    if not _HC_RSTD_BUILT:
+        try:
+            from sglang.kernels.ops.gemm.hc_rstd import warmup
+
+            warmup()
+            _HC_RSTD_BUILT.append(True)
+        except Exception as e:  # keep the stored-normalized path
+            logger.warning("hc_rstd unavailable (%s); hc_combine_extend + mix", e)
+            _HC_RSTD_BUILT.append(False)
+    return _HC_RSTD_BUILT[0]
 
 
 def _hc_boundary_ks_ready() -> bool:
@@ -260,6 +283,10 @@ class GatedResidual(HyperConnectionBase):
     _premixed: Optional[tuple[torch.Tensor, torch.Tensor]] = None
     # Largest write-back row count this module may run as a one-launch boundary, in either role; 0 = never.
     _ks_boundary_max_rows: int = 0
+    # Whether this module may take part in the prefill rstd boundary (either role), and its weights in that
+    # pipeline's layouts (built on first use as the next read, outside graph capture).
+    _rstd_ok: bool = False
+    _rstd_site = None
 
     # Import-time selection keeps the disabled entry and launch body stock.
     if _Q38C_EXTEND_PATH:
@@ -419,6 +446,21 @@ class GatedResidual(HyperConnectionBase):
                 and _hc_boundary_ks_ready()
             ):
                 self._ks_boundary_max_rows = _KS_BOUNDARY_MAX_ROWS
+            if (
+                _HC_RSTD_MIN_ROWS > 0
+                and get_parallel().tp_size == 1
+                and use_mix
+                and self.hc_count == 4
+                and self.hidden_size == 2560
+                and config.hc_lowrank == 320
+                and config.hc_per_branch_norm
+                and config.params_dtype == torch.bfloat16
+                and (self._ext_ok or not use_combine)
+                and torch.cuda.is_available()
+                and torch.cuda.get_device_capability()[0] == 10
+                and _hc_rstd_ready()
+            ):
+                self._rstd_ok = True
 
             def _mix_compute(
                 hyper_input_normed: torch.Tensor,
@@ -860,6 +902,69 @@ class GatedResidual(HyperConnectionBase):
         next_mix._premixed = (normalized, mixed)
         return combined, normalized, next_partials
 
+    def _rstd_admits(
+        self,
+        block_output: torch.Tensor,
+        residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
+        next_norm: GroupedGemmaRMSNorm,
+        next_inject_weight: Optional[torch.Tensor],
+        next_mix: "GatedResidual",
+    ) -> bool:
+        """Whether this write-back and next_mix's read run as the prefill rstd boundary: the extend boundary's rows
+        and [rows, hc] gate totals, next_mix's own norm and gate, contiguous rows, next_mix's weights prepared or
+        preparable (not under graph capture)."""
+        hyper_input, hyper_input_normed, partials = residuals
+        return (
+            self._rstd_ok
+            and next_mix._rstd_ok
+            and block_output.shape[0] >= _HC_RSTD_MIN_ROWS
+            and partials is not None
+            and partials.dim() == 2
+            and next_norm is next_mix.hc_norm
+            and next_inject_weight is not None
+            and next_inject_weight is next_mix.block_inject_weight.weight
+            and block_output.dtype == torch.bfloat16
+            and self._ext_rows(block_output, hyper_input, hyper_input_normed, partials)
+            and block_output.is_contiguous()
+            and hyper_input.is_contiguous()
+            and partials.is_contiguous()
+            and (next_mix._rstd_site is not None or not torch.cuda.is_current_stream_capturing())
+        )
+
+    def _combine_mix_rstd(
+        self,
+        block_output: torch.Tensor,
+        residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
+        next_norm: GroupedGemmaRMSNorm,
+        next_mix: "GatedResidual",
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The write-back and next_mix's read without the normalized copy; next_mix.mix() returns the stashed
+        mixed input, and next_mix's write-back reads the returned gate totals."""
+        from sglang.kernels.ops.gemm.hc_rstd import prefill_boundary, prepare_site
+
+        hyper_input, _, partials = residuals
+        if next_mix._rstd_site is None:
+            next_mix._rstd_site = prepare_site(
+                next_mix.input_mix_weight_down.weight.data,
+                next_mix.block_inject_weight.weight.data,
+                next_mix.input_mix_weight_up.weight.data,
+                next_mix.hc_norm.weight.data,
+            )
+        combined, next_partials, mixed = prefill_boundary(
+            block_output, hyper_input, partials, next_mix._rstd_site, next_norm.variance_epsilon
+        )
+        if not _HC_RSTD_LOGGED:
+            _HC_RSTD_LOGGED.append(True)
+            logger.info(
+                "HC prefill rstd boundary on: rows >= %d (first rows=%d): combine + rstd, on-chip normalized "
+                "first projection, up GEMM with gated-mean epilogue",
+                _HC_RSTD_MIN_ROWS, block_output.shape[0],
+            )
+        # A zero-size stand-in carries the hand-off; nothing reads the normalized streams after it.
+        normalized = hyper_input.new_empty((0,))
+        next_mix._premixed = (normalized, mixed)
+        return combined, normalized, next_partials
+
     def mix(
         self,
         hyper_input: torch.Tensor,
@@ -1034,6 +1139,13 @@ class GatedResidual(HyperConnectionBase):
                 return self._combine_mix_ks(
                     block_output, residuals, next_norm, next_inject_weight, next_mix
                 )
+            if (
+                _HC_RSTD_MIN_ROWS
+                and next_mix is not None
+                and next_norm is not None
+                and self._rstd_admits(block_output, residuals, next_norm, next_inject_weight, next_mix)
+            ):
+                return self._combine_mix_rstd(block_output, residuals, next_norm, next_mix)
             if self._ext_rows(block_output, hyper_input, hyper_input_normed, partials):
                 return self._combine_extend(
                     block_output, residuals, next_norm, next_inject_weight

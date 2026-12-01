@@ -13,6 +13,8 @@ fp4_quantize; see the kernel header. Adapted from the Kimi-K3 fused routing
 
 from __future__ import annotations
 
+import os
+
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
@@ -64,12 +66,34 @@ def _jit_module() -> Module:
     )
 
 
+# K13: SGLANG_Q38_ROUTING_WIDE_MIN_ROWS = N (0 = off) routes N..512 rows with a 16 x 1024 routing cluster: one row
+# per warp up to 512 rows (16 x 512 gives warp 0 two rows above 256). Same kernel source and template, same outputs.
+_WIDE_MIN_ROWS = int(os.environ.get("SGLANG_Q38_ROUTING_WIDE_MIN_ROWS", "0"))
+
+
+@cache_once
+def _jit_module_wide() -> Module:
+    args = make_cpp_args(is_arch_support_pdl())
+    return load_jit(
+        "q38_fused_routing_c16t1024",
+        *args,
+        cuda_files=["moe/q38_fused_routing.cuh"],
+        cuda_wrappers=[
+            ("run", f"Q38FusedRoutingKernel<{args}, 16, 1024>::run"),
+            ("cluster_ctas", f"Q38FusedRoutingKernel<{args}, 16, 1024>::cluster_ctas"),
+        ],
+        extra_cuda_cflags=["-O3", "--use_fast_math"],
+    )
+
+
 @cache_once
 def available() -> bool:
     import logging
 
     try:
         _jit_module()
+        if _WIDE_MIN_ROWS:
+            _jit_module_wide().cluster_ctas()  # build and probe before any graph capture
         return True
     except Exception as e:  # pragma: no cover - toolchain dependent
         logging.getLogger(__name__).warning(
@@ -148,7 +172,12 @@ def fused_routing(
         cta_idx_xy_to_mn_limit=i32(num_ctas),
         num_non_exiting_ctas=i32(1),
     )
-    _jit_module().run(
+    mod = (
+        _jit_module_wide()
+        if _WIDE_MIN_ROWS and M >= _WIDE_MIN_ROWS and int(_jit_module_wide().cluster_ctas()) == 16
+        else _jit_module()
+    )
+    mod.run(
         router_logits,
         x,
         global_scale.reshape(1),
@@ -166,3 +195,95 @@ def fused_routing(
         int(tile_tokens),
     )
     return FusedRouting(ids, metadata)
+
+
+# K39 (SGLANG_K39_MOE_DIE_LOCAL): the 33-512 row cluster kernel also emits the trtllm-gen metadata split by expert
+# half (experts 0-255 / 256-511, local ids, each half its own permuted row space) for two die-local DA bodies, and one
+# combined expanded->permuted map whose half-1 rows are offset by h1_row_offset. Separate JIT module (own .cuh).
+@cache_once
+def _jit_module_k39(wide: bool) -> Module:
+    args = make_cpp_args(is_arch_support_pdl())
+    shape = ", 16, 1024" if wide else ""
+    return load_jit(
+        "q38_fused_routing_k39" + ("_c16t1024" if wide else ""),
+        *args,
+        cuda_files=["moe/q38_fused_routing_k39.cuh"],
+        cuda_wrappers=[
+            ("run", f"Q38FusedRoutingK39Kernel<{args}{shape}>::run"),
+            ("cluster_ctas", f"Q38FusedRoutingK39Kernel<{args}{shape}>::cluster_ctas"),
+        ],
+        extra_cuda_cflags=["-O3", "--use_fast_math"],
+    )
+
+
+def split_metadata_slot(M: int, tile_tokens: int, device, weights: torch.Tensor, e2p=None):
+    from flashinfer.fused_moe.core import TrtllmMoERoutingMetadataSlot
+
+    num_ctas = max_num_ctas(M, tile_tokens)
+
+    def i32(*shape):
+        return torch.empty(shape, dtype=torch.int32, device=device)
+
+    return TrtllmMoERoutingMetadataSlot(
+        tile_n=tile_tokens,
+        total_num_padded_tokens=i32(1),
+        expanded_idx_to_permuted_idx=i32(M * TOP_K) if e2p is None else e2p,
+        permuted_idx_to_token_idx=i32(num_ctas * tile_tokens + 1),
+        expert_weights=weights,
+        expert_count_histogram=i32(2 * NUM_EXPERTS),
+        num_tokens_per_expert=i32(NUM_EXPERTS),
+        cta_idx_xy_to_batch_idx=i32(num_ctas),
+        cta_idx_xy_to_mn_limit=i32(num_ctas),
+        num_non_exiting_ctas=i32(1),
+    )
+
+
+def fused_routing_split(
+    router_logits: torch.Tensor,
+    x: torch.Tensor,
+    global_scale: torch.Tensor,
+    *,
+    x_fp4: torch.Tensor,
+    x_sf: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    tile_tokens: int,
+    h1_row_offset: int,
+    md0,
+    md1,
+) -> None:
+    """Fills x_fp4 / x_sf / ids / weights and the two halves' metadata (from split_metadata_pair). 33-512 rows;
+    caller checked covered(). md0.expanded_idx_to_permuted_idx is the combined map (half-1 rows + h1_row_offset)."""
+    M = x.shape[0]
+    assert MAX_TOKENS < M <= MAX_ROWS
+    wide = bool(_WIDE_MIN_ROWS and M >= _WIDE_MIN_ROWS and int(_jit_module_wide().cluster_ctas()) == 16)
+    _jit_module_k39(wide).run(
+        router_logits,
+        x,
+        global_scale.reshape(1),
+        x_fp4,
+        x_sf.view(torch.uint8),
+        ids,
+        weights,
+        md0.expanded_idx_to_permuted_idx,
+        md0.permuted_idx_to_token_idx,
+        md0.cta_idx_xy_to_batch_idx,
+        md0.cta_idx_xy_to_mn_limit,
+        md0.num_non_exiting_ctas,
+        md0.total_num_padded_tokens,
+        md0.num_tokens_per_expert,
+        int(tile_tokens),
+        md1.permuted_idx_to_token_idx,
+        md1.cta_idx_xy_to_batch_idx,
+        md1.cta_idx_xy_to_mn_limit,
+        md1.num_non_exiting_ctas,
+        md1.total_num_padded_tokens,
+        md1.num_tokens_per_expert,
+        int(h1_row_offset),
+    )
+
+
+def split_metadata_pair(M: int, tile_tokens: int, device, weights: torch.Tensor):
+    """Metadata for the two expert halves; both name the one combined expanded->permuted map."""
+    md0 = split_metadata_slot(M, tile_tokens, device, weights)
+    return md0, split_metadata_slot(M, tile_tokens, device, weights, md0.expanded_idx_to_permuted_idx)

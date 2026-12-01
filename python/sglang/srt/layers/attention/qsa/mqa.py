@@ -1644,9 +1644,21 @@ if _QSA_GROUPED4_VERIFY_PIPELINE_STAGES < 0:
         "SGLANG_QSA_GROUPED4_VERIFY_PIPELINE_STAGES must be 0 (off) or a positive "
         f"stage count, got {_QSA_GROUPED4_VERIFY_PIPELINE_STAGES}"
     )
-# Validated bit-identical up to 576 rows (144 requests); larger batches keep the
-# stock path.
-_QSA_GROUPED4_VERIFY_MAX_ROWS = 576
+# The grouped4 kernels' grid is (requests, CTAs per request) and no tile, buffer or index depends
+# on the row count. K21: logits bit-identical to the per-row kernel up to 1024 rows (256 requests),
+# bf16 and fp8; larger batches keep the stock path. The verify path also needs
+# SGLANG_QSA_GROUPED_SCORE_MAX_REQUESTS (env) at or above the request count.
+_QSA_GROUPED4_VERIFY_MAX_ROWS = int(os.environ.get("SGLANG_QSA_GROUPED4_VERIFY_MAX_ROWS", "") or 1024)
+# SGLANG_QSA_K10_FP8_FAST=1 (default off): with --qsa-indexer-dtype fp8_e4m3 the grouped4
+# verify / draft-extend scorer also takes fp8 operands (the same e4m3 GEMM as the stock
+# fp8 kernels it replaces); without it fp8 falls back to the per-group v7 kernel.
+QSA_K10_FP8_FAST = os.environ.get("SGLANG_QSA_K10_FP8_FAST", "0").strip() == "1"
+# CTAs per request of the fp8 grouped4 pipe/chain kernel (0: the bf16 setting). Same logits for
+# any value (each tile's GEMM and epilogue are unchanged).
+_QSA_K10_FP8_CHAIN_CTAS = int(os.environ.get("SGLANG_QSA_K10_FP8_CHAIN_CTAS", "0") or 0)
+# SGLANG_QSA_K21_VSCORE=1 (default off): the fp8 grouped4 verify / draft-extend scorer runs
+# verify_score_k21.py's CuTe DSL tcgen05 kernel instead of the TileLang pipe kernel.
+_QSA_K21_VSCORE = os.environ.get("SGLANG_QSA_K21_VSCORE", "0").strip() == "1"
 
 
 @functools.lru_cache(maxsize=None)
@@ -1750,8 +1762,11 @@ def _grouped4_verify_applies(
         and kernel_heads == 8
         and head_dim == 128
         and page_size == 16
-        # Validated on the BF16 index cache only.
-        and scoring_dtype == torch.bfloat16
+        # Validated on the BF16 index cache; fp8 under SGLANG_QSA_K10_FP8_FAST.
+        and (
+            scoring_dtype == torch.bfloat16
+            or (QSA_K10_FP8_FAST and scoring_dtype == torch.float8_e4m3fn)
+        )
         and not is_hip()
         and device.type == "cuda"
         and torch.cuda.get_device_capability(device) == (10, 7)
@@ -1871,27 +1886,36 @@ def tilelang_qsa_mqa_decode(
     )
     if grouped4_only and not grouped4:
         rows_per_group = 1
+    if grouped4 and _QSA_K21_VSCORE and scoring_dtype == torch.float8_e4m3fn:
+        from sglang.srt.layers.attention.qsa import verify_score_k21
+
+        if verify_score_k21.applies(q_kernel, k_cache, rows_per_group, page_size):
+            return verify_score_k21.score(
+                q_kernel, k_cache, page_table, context_lens, logits,
+                float(score_scale or math.sqrt(head_dim)), min_scored_len,
+            )
     v2 = None if grouped4 else _v2_config(rows, rows_per_group, q.device)
+    chain_ctas = _QSA_GROUPED4_VERIFY_CHAIN_CTAS
+    if scoring_dtype == torch.float8_e4m3fn and _QSA_K10_FP8_CHAIN_CTAS > 0:
+        chain_ctas = _QSA_K10_FP8_CHAIN_CTAS
     if grouped4 and _QSA_GROUPED4_VERIFY_CHAIN and _QSA_GROUPED4_VERIFY_PIPELINE_STAGES:
-        _log_grouped4_pipe_once(
-            rows, _QSA_GROUPED4_VERIFY_CHAIN_CTAS, _QSA_GROUPED4_VERIFY_PIPELINE_STAGES
-        )
+        _log_grouped4_pipe_once(rows, chain_ctas, _QSA_GROUPED4_VERIFY_PIPELINE_STAGES)
         kernel = _tilelang_qsa_mqa_decode_grouped4_pipe_kernel(
             heads=kernel_heads,
             head_dim=head_dim,
             page_size=page_size,
-            ctas_per_row=_QSA_GROUPED4_VERIFY_CHAIN_CTAS,
+            ctas_per_row=chain_ctas,
             min_scored_len=min_scored_len,
             num_stages=_QSA_GROUPED4_VERIFY_PIPELINE_STAGES,
             dtype=_TILELANG_DTYPES[scoring_dtype],
         )
     elif grouped4 and _QSA_GROUPED4_VERIFY_CHAIN:
-        _log_grouped4_once("grouped4_chain", rows, _QSA_GROUPED4_VERIFY_CHAIN_CTAS)
+        _log_grouped4_once("grouped4_chain", rows, chain_ctas)
         kernel = _tilelang_qsa_mqa_decode_grouped4_chain_kernel(
             heads=kernel_heads,
             head_dim=head_dim,
             page_size=page_size,
-            ctas_per_row=_QSA_GROUPED4_VERIFY_CHAIN_CTAS,
+            ctas_per_row=chain_ctas,
             min_scored_len=min_scored_len,
             dtype=_TILELANG_DTYPES[scoring_dtype],
         )

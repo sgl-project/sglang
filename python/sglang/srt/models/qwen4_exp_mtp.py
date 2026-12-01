@@ -12,7 +12,7 @@ from transformers import PretrainedConfig
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.layernorm import GemmaRMSNorm
-from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -183,7 +183,11 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             # Mirror LogitsProcessor: the graph path selects rows via
             # spec_info.select_index and the worker no longer re-indexes them.
             select_index = forward_batch.spec_info.select_index
-            if select_index is not None and not getattr(forward_batch, "_q38_full_tail", False):
+            if (
+                select_index is not None
+                and not getattr(forward_batch, "_q38_full_tail", False)
+                and not getattr(forward_batch, "_k14_pruned", False)
+            ):
                 hc_hidden_states = hc_hidden_states[select_index]
         elif (
             forward_batch.extend_seq_lens is not None
@@ -214,6 +218,8 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             if not forward_batch.forward_mode.is_idle():
                 hidden_states = self._mtp_input_fusion(input_embeds, hidden_states)
 
+            forward_batch._k14_pruned = False
+            forward_batch._k14_attn_selected = False
             with get_global_expert_distribution_recorder().disable_this_region():
                 model_output = self.model(
                     input_ids,
@@ -228,8 +234,13 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             else:
                 hidden_states = model_output
 
+        logits_metadata = forward_batch
+        if getattr(forward_batch, "_k14_pruned", False):
+            # The layer already kept the select_index rows (SGLANG_K14_DRAFT_EXTEND_PRUNE).
+            logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
+            logits_metadata.draft_extend_select_index = None
         logits_output = self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
+            input_ids, hidden_states, self.lm_head, logits_metadata
         )
         self._set_hc_logits_hidden_states(
             logits_output, hc_hidden_states, forward_batch

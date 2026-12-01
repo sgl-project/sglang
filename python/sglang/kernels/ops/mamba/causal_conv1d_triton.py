@@ -1437,6 +1437,13 @@ _PREFILL_CONV_RETILE = _parse_prefill_conv_retile(
 )
 _prefill_conv_retile_logged: set = set()
 
+# SGLANG_GDN_PREFILL_CONV_V2 (default off; needs SGLANG_GDN_PREFILL_CONV_RETILE): "1" the v2 strip kernel
+# (bit-identical, fewer instructions), "l2" v2 with q / k L2-normalized in the same launch; the FlashInfer
+# prepare then skips its l2norm for exactly that output (gdn_prefill_conv_strip_v2.take_l2_fused).
+_PREFILL_CONV_V2 = os.environ.get("SGLANG_GDN_PREFILL_CONV_V2", "0").strip().lower()
+if _PREFILL_CONV_V2 not in ("0", "", "1", "l2"):
+    raise ValueError(f"SGLANG_GDN_PREFILL_CONV_V2 must be 0, 1 or l2, got {_PREFILL_CONV_V2!r}")
+
 
 def _log_prefill_conv_retile_once(key: str, message: str, *args) -> None:
     if key in _prefill_conv_retile_logged:
@@ -1454,6 +1461,10 @@ def warmup_prefill_conv_strip() -> None:
     from sglang.kernels.ops.mamba import gdn_prefill_conv_strip as strip
 
     try:
+        if _PREFILL_CONV_V2 in ("1", "l2"):
+            from sglang.kernels.ops.mamba import gdn_prefill_conv_strip_v2 as strip
+            strip.warmup(cfg.threads, cfg.tokens, cfg.unroll, l2=_PREFILL_CONV_V2 == "l2")
+            return
         strip.warmup(cfg.threads, cfg.tokens, cfg.unroll)
     except Exception as e:
         logger.warning("SGLANG_GDN_PREFILL_CONV_RETILE unavailable (%s); Triton launch kept", e)
@@ -1506,6 +1517,21 @@ def _prefill_conv_strip(
         "min_tokens=%d, first tokens=%d seqs=%d",
         cfg.tokens, cfg.threads, cfg.unroll, cfg.min_tokens, total, len(seq_lens_cpu),
     )
+    if _PREFILL_CONV_V2 in ("1", "l2") and (_PREFILL_CONV_V2 == "1" or (q_dim == k_dim and q_dim % 256 == 0)):
+        from sglang.kernels.ops.mamba import gdn_prefill_conv_strip_v2 as strip2
+
+        l2 = _PREFILL_CONV_V2 == "l2"
+        _log_prefill_conv_retile_once(
+            "v2", "SGLANG_GDN_PREFILL_CONV_V2 on: v2 strip conv%s", " + fused q/k l2norm" if l2 else ""
+        )
+        out = strip2.conv_split_qkv(
+            x, weight, bias, conv_states, query_start_loc, max(seq_lens_cpu), q_dim, k_dim,
+            cache_indices, has_initial_state, activation is not None, kwargs.get("pad_slot_id", PAD_SLOT_ID),
+            cfg.threads, cfg.tokens, cfg.unroll, l2_eps=(strip2.L2_EPS if l2 else None),
+        )
+        if l2:
+            strip2.mark_l2_fused(out, total, q_dim)
+        return out
     return strip.conv_split_qkv(
         x,
         weight,

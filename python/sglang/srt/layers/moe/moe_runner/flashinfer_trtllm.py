@@ -884,6 +884,49 @@ def _run_fp8_per_tensor_scale_moe(
     return output
 
 
+# K46 (SGLANG_K46_MTP_FP8_TACTIC="tile_n,config", default off): the DeepSeek-FP8 block-scale MoE (the MTP layer's)
+# runs that FlashInfer tactic at >= SGLANG_K46_MTP_FP8_MIN_TOKENS tokens (default 16000, the 16K draft-extend
+# bucket) instead of the untuned default; any other size, or a tactic not valid there, keeps the tuner's choice.
+# Every valid tactic at 4K-16K tokens was bit-equal to the default.
+_K46_MTP_FP8_TACTIC = os.environ.get("SGLANG_K46_MTP_FP8_TACTIC", "").strip()
+_K46_MTP_FP8_MIN_TOKENS = int(os.environ.get("SGLANG_K46_MTP_FP8_MIN_TOKENS", "16000"))
+_K46_FP8_OP = "flashinfer::trtllm_fp8_block_scale_moe"
+_K46_HOOK = [False]
+
+
+def _k46_install_fp8_tactic() -> None:
+    if _K46_HOOK[0] or not _K46_MTP_FP8_TACTIC:
+        return
+    _K46_HOOK[0] = True
+    import flashinfer.autotuner as fi_autotuner
+
+    want = tuple(int(v) for v in _K46_MTP_FP8_TACTIC.split(","))
+    original = fi_autotuner.AutoTuner.choose_one
+    logged = set()
+
+    def choose_one(self, custom_op, runners, tuning_config, inputs, **kwargs):
+        if custom_op == _K46_FP8_OP and len(runners) == 1:
+            try:
+                tokens = int(inputs[4].shape[0])  # MoeRunnerInputs order: hidden_states is index 4
+            except Exception:  # noqa: BLE001 - unknown layout: keep the tuner's choice
+                tokens = -1
+            if tokens >= _K46_MTP_FP8_MIN_TOKENS:
+                for tactic in runners[0].get_valid_tactics(inputs, None):
+                    try:
+                        same = tuple(int(v) for v in tactic) == want
+                    except TypeError:
+                        same = False
+                    if same:
+                        if tokens not in logged:
+                            logged.add(tokens)
+                            logger.info("K46 MTP FP8 MoE tactic %s at %d tokens", want, tokens)
+                        return runners[0], tactic
+        return original(self, custom_op, runners, tuning_config, inputs, **kwargs)
+
+    fi_autotuner.AutoTuner.choose_one = choose_one
+    logger.info("K46 MTP FP8 MoE tactic pin on: %s at >= %d tokens", want, _K46_MTP_FP8_MIN_TOKENS)
+
+
 def fused_experts_none_to_flashinfer_trtllm_fp8(
     dispatch_output: StandardDispatchOutput | FlashinferDispatchOutput,
     quant_info: FlashInferTrtllmFp8MoeQuantInfo,
@@ -898,6 +941,9 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
     from sglang.srt.layers.moe.topk import TopKOutputChecker
     from sglang.srt.layers.moe.utils import RoutingMethodType
+
+    if _K46_MTP_FP8_TACTIC:
+        _k46_install_fp8_tactic()
 
     _SUPPORTED_FP8_ACTIVATIONS = {"silu", "relu2"}
     assert runner_config.activation in _SUPPORTED_FP8_ACTIVATIONS, (
@@ -1405,6 +1451,9 @@ class FlashInferTrtllmFp4MoeQuantInfo(MoeQuantInfo):
     # nvfp4_cute_prefill.CutePrefillWeights when the layer's experts are in the CuTe-DSL layout
     # (SGLANG_QWEN_MOE_PREFILL_CUTE_RUBIN); the trtllm-gen fields then hold no trtllm-gen weights.
     cute_prefill: Optional[NamedTuple] = None
+    # nvfp4_cute_prefill_trtllm.TrtllmLayoutPrefillWeights: CuTe-DSL prefill on these trtllm-gen weights
+    # (SGLANG_QWEN_MOE_PREFILL_CUTE_TRTLLM)
+    cute_prefill_trtllm: Optional[NamedTuple] = None
 
 
 def quantize_hidden_states_fp4(
@@ -1500,6 +1549,17 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
         return StandardCombineInput(
             hidden_states=run_routed_experts(dispatch_output, quant_info)
         )
+    if quant_info.cute_prefill_trtllm is not None:
+        from sglang.srt.layers.moe.moe_runner import nvfp4_cute_prefill_trtllm
+
+        if nvfp4_cute_prefill_trtllm.wants(
+            quant_info.cute_prefill_trtllm, dispatch_output
+        ):
+            return StandardCombineInput(
+                hidden_states=nvfp4_cute_prefill_trtllm.run_routed_experts(
+                    dispatch_output, quant_info, quant_info.cute_prefill_trtllm
+                )
+            )
 
     hidden_states = dispatch_output.hidden_states
     topk_output = dispatch_output.topk_output

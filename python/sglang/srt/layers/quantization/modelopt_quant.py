@@ -2469,6 +2469,15 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 is_gated=layer.moe_runner_config.is_gated,
             ),
         )
+        from sglang.srt.layers.moe.moe_runner import k39_die_local, nvfp4_cute_prefill_trtllm
+
+        if k39_die_local.ENABLED and layer.trtllm_padded_hidden_size is None:
+            k39_die_local.place_moe_layer(layer)
+        if nvfp4_cute_prefill_trtllm.ENABLED:
+            nvfp4_cute_prefill_trtllm.attach(
+                layer,
+                use_per_token_activation=self.quant_config.use_per_token_activation,
+            )
 
     def create_weights(
         self,
@@ -3278,6 +3287,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 gemm1_beta=gemm1_beta.data if gemm1_beta is not None else None,
                 gemm1_clamp_limit=gemm1_clamp.data if gemm1_clamp is not None else None,
                 cute_prefill=getattr(layer, "_nvfp4_cute_prefill", None),
+                cute_prefill_trtllm=getattr(layer, "_nvfp4_cute_prefill_trtllm", None),
             )
 
             return self.runner.run(dispatch_output, quant_info)
