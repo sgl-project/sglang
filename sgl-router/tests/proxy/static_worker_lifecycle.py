@@ -55,7 +55,10 @@ class WorkerHandler(BaseHTTPRequestHandler):
                     "choices": [
                         {
                             "index": 0,
-                            "message": {"role": "assistant", "content": "ok"},
+                            "message": {
+                                "role": "assistant",
+                                "content": self.server.worker_name,
+                            },
                             "finish_reason": "stop",
                         }
                     ],
@@ -63,12 +66,13 @@ class WorkerHandler(BaseHTTPRequestHandler):
             )
 
 
-def reserve_worker(stack, port=0):
+def reserve_worker(stack, worker_name, port=0):
     server = stack.enter_context(
         ThreadingHTTPServer(("127.0.0.1", port), WorkerHandler, bind_and_activate=False)
     )
     # Reserve the static address without listening so startup has no usable worker.
     server.server_bind()
+    server.worker_name = worker_name
     server.overloaded = False
     return server
 
@@ -113,6 +117,26 @@ def wait_for_status(call, code, seconds, phase):
             return last
         sleep(0.05)
     raise AssertionError(f"{phase}: expected {code}, last response was {last}")
+
+
+def wait_for_workers(chat, expected):
+    # Allow for the Router's 30-second reconcile tick after cold startup.
+    deadline = monotonic() + 45
+    served = set()
+    while monotonic() < deadline:
+        result = chat()
+        status, body = result
+        if status == 200:
+            worker = body["choices"][0]["message"]["content"]
+            assert worker in expected, f"unexpected worker response: {worker!r}"
+            served.add(worker)
+            if served == expected:
+                return result, sorted(served)
+        sleep(0.05)
+    raise AssertionError(
+        f"registration: expected chat responses from {sorted(expected)}, "
+        f"saw {sorted(served)}"
+    )
 
 
 def probe(base):
@@ -184,7 +208,8 @@ def verify(binary):
         return receipts[phase]
 
     with ExitStack() as sockets:
-        first, second = reserve_worker(sockets), reserve_worker(sockets)
+        first = reserve_worker(sockets, "worker-1")
+        second = reserve_worker(sockets, "worker-2")
         ports = [first.server_port, second.server_port]
         with router_process(binary, ports) as base:
 
@@ -201,13 +226,14 @@ def verify(binary):
             assert models[0] == 200 and models[1]["data"][0]["id"] == MODEL, models
 
             with listen(first), listen(second):
-                # Initial discovery may finish before the workers listen. Allow a reconcile tick.
-                wait_for_status(
-                    lambda: request(base, "/readyz"), 200, 45, "registration"
+                result, served = wait_for_workers(
+                    chat, {first.worker_name, second.worker_name}
                 )
-                result = chat()
-                assert result[0] == 200, result
-                record("registered", base, result)
+                registered = record("registered", base, result)
+                registered["workers_served"] = served
+                assert registered["/readyz"] == registered["/readiness"] == 200, (
+                    registered
+                )
 
                 first.overloaded = second.overloaded = True
                 busy = record("overload", base, chat())
@@ -227,13 +253,14 @@ def verify(binary):
                 and lost["error_code"] == "upstream_unreachable"
             ), lost
 
-            with listen(reserve_worker(sockets, ports[0])):
+            with listen(reserve_worker(sockets, first.worker_name, ports[0])):
                 recovered = wait_for_status(
                     chat, 200, 8, "recovery at the same static address"
                 )
-                assert recovered[1]["choices"][0]["message"]["content"] == "ok", (
-                    recovered
-                )
+                assert (
+                    recovered[1]["choices"][0]["message"]["content"]
+                    == first.worker_name
+                ), recovered
                 recovered_probes = record("recovered", base, recovered)
                 assert (
                     recovered_probes["/readyz"] == recovered_probes["/readiness"] == 200
