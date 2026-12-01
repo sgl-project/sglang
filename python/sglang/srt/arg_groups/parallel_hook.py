@@ -691,6 +691,7 @@ def handle_elastic_ep(server_args: Any):
             "An Elastic EP joiner requires --elastic-ep-backend and "
             "--max-ep-size larger than its local TP size."
         )
+    live_scale = False
     if scaling_active:
         resolved = resolved_view(server_args)
         from sglang.srt.elastic_ep.topology import physical_ep_size_to_dp_size
@@ -867,6 +868,60 @@ def handle_elastic_ep(server_args: Any):
             "Elastic EP scale-up requires --moe-a2a-backend nixl "
             f"(got moe_a2a_backend={resolved.moe_a2a_backend})."
         )
+
+        graphs = decode_backend == Backend.FULL
+        live_scale = _use_live_scale(cfg, attn_tp_size, graphs)
+        if live_scale and graphs and not cfg.elastic_ep_reuse_cuda_graph:
+            declare_resolution(
+                server_args, "_handle_elastic_ep", elastic_ep_reuse_cuda_graph=True
+            )
+
+    if live_scale != cfg.elastic_ep_live_scale:
+        declare_resolution(
+            server_args, "_handle_elastic_ep", elastic_ep_live_scale=live_scale
+        )
+
+
+def _use_live_scale(cfg, attn_tp_size: int, graphs: bool) -> bool:
+    mode = envs.SGLANG_ELASTIC_LIVE_SCALE.get()
+    if mode not in ("auto", "prepare", "split", "off", ""):
+        raise ValueError("SGLANG_ELASTIC_LIVE_SCALE must be auto or off")
+    return (
+        mode not in ("off", "")
+        and cfg.max_ep_size > cfg.elastic_ep_initial_size
+        and attn_tp_size == cfg.dcp_size == 1
+        and cfg.device == "cuda"
+        and cfg.speculative_algorithm is None
+        and not cfg.enable_two_batch_overlap
+        and not envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
+        and not envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
+        and (cfg.disable_overlap_schedule or graphs)
+        and (
+            not graphs
+            or (cfg.moe_dense_tp_size == 1 and cfg.ep_dispatch_algorithm != "lp")
+        )
+        and _nixl_supports_live_connect()
+    )
+
+
+def _nixl_supports_live_connect() -> bool:
+    from importlib.metadata import version
+
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        from nixl_ep import Buffer
+
+        # The 1.4 wheels accept activate=False but invalidate in-flight memory
+        # views. Check the loaded CUDA backend wheel, not the nixl meta package.
+        package = Buffer.__module__.split(".")[0]
+        if package not in ("nixl_ep_cu12", "nixl_ep_cu13"):
+            return False
+        return Version(version(package.replace("nixl_ep_", "nixl-"))) >= Version(
+            "1.5.0"
+        )
+    except (ImportError, OSError, InvalidVersion):
+        return False
 
 
 def handle_eplb_and_dispatch(server_args: Any):

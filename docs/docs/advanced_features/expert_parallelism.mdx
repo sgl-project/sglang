@@ -250,6 +250,24 @@ To enable EPLB, use the flags `--enable-eplb`. For optimal performance, increase
 For more details, refer to the [EPLB Section in the Large-Scale EP Blog](https://lmsys.org/blog/2025-05-05-large-scale-ep/#expert-parallelism-load-balancer) and the [EPLB Repository](https://github.com/deepseek-ai/eplb).
 
 
+## Live elastic EP scale-up
+
+On NVIDIA CUDA, live scale-up keeps original ranks serving while a joining cohort
+prepares. Use Mooncake PG and the NIXL EP CUDA wheel (1.5.0 or later). Admission still pauses serving; same-node CUDA IPC
+setup can also contend with serving for driver locks.
+
+Live scale-up is automatic on eligible Mooncake/NIXL deployments with a configured
+`--max-ep-size` larger than the local TP size. Start the full joining cohort before
+posting `/scale_elastic_ep` with your admin bearer token. With full decode CUDA
+graphs, existing ranks retain their graphs and joiners capture locally before admission.
+Eager live serving requires `--disable-overlap-schedule`.
+
+Live growth requires attention TP/CP, DCP, and PP all equal to 1. Two-batch overlap,
+graph-pool borrowing, skipping the scheduler all-gather, and speculative decoding are unsupported. Graph reuse also
+requires dense TP 1, DP LM head, and a dispatch algorithm other than LP. Use the
+same SGLang version and configuration on all ranks. Set `SGLANG_ELASTIC_LIVE_SCALE=off` for synchronous
+growth. Recovery uses synchronous admission.
+
 ## Ascend NPU Guidance
 ### Guidance on SGLang configuration in Ascend NPU
 - `--moe-a2a-backend` only supports `deepep` and `ascend_fuseep` backends,

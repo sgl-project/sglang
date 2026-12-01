@@ -1075,6 +1075,11 @@ class Envs:
     SGLANG_NPU_MEMCACHE_ENABLE_WARMUP = EnvBool(False)
 
     # ===================================================================
+    # Elastic EP
+    # ===================================================================
+    SGLANG_ELASTIC_LIVE_SCALE = EnvStr("auto")
+
+    # ===================================================================
     # MoRI transport and expert dispatch
     # ===================================================================
     SGLANG_DEEPEP_V2_FORCE_MAX_LEN = EnvBool(False)

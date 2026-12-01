@@ -335,7 +335,6 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_kda_dwdp, server_args)
     run_hook(handle_eplb_and_dispatch, server_args)
     run_hook(handle_expert_distribution_metrics, server_args)
-    run_hook(handle_elastic_ep, server_args)
     run_hook(validate_experimental_sgl_marlin, server_args)
 
     run_post_process_pass(server_args, _pipeline_parallel_overlap_disable)
@@ -415,5 +414,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # Validate after all batch-size declarations are visible.
     run_hook(validate_deepep_v2_speculative_draft, server_args)
     run_hook(validate_deepep_v2_dispatch_token_budget, server_args)
+
+    # Elastic live serving depends on the final graph and overlap settings.
+    run_hook(handle_elastic_ep, server_args)
 
     server_args._resolution_finished = True

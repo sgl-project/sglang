@@ -1138,12 +1138,20 @@ class ExecMoe(msgspec.Struct):
         "finishes. 'external' parks it instead, so an orchestrator can terminate it "
         "after /is_scaling_elastic_ep reports the survivors committed.",
     ] = "self_exit"
+    elastic_ep_live_scale: A[
+        bool,
+        Arg(
+            help="Use live preparation during elastic EP growth.",
+            no_cli=True,
+            resolvable=True,
+        ),
+    ] = False
     elastic_ep_reuse_cuda_graph: A[
         bool,
-        "Keep the decode CUDA graphs across an elastic EP scale-down instead of "
-        "recapturing them. NIXL a2a only. The dispatch keeps the width it was "
-        "captured at, and the transport masks the retired ranks. A scale-up "
-        "still recaptures.",
+        Arg(
+            help="Retain decode graphs on elastic EP shrink. Enabled automatically for live NIXL growth with CUDA graphs.",
+            resolvable=True,
+        ),
     ] = False
     disable_flashinfer_cutlass_moe_fp4_allgather: A[
         bool, "Disables quantize before all-gather for flashinfer cutlass moe."
