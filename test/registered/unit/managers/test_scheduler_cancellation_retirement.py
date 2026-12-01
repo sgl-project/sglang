@@ -65,6 +65,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 def make_cpu_scheduler(send_output, *, cache_enabled=False, legacy_cache=False):
     scheduler = Scheduler.__new__(Scheduler)
+    scheduler.enable_cancel_retirement_receipts = True
     empty_request_lists(scheduler)
     scheduler.req_to_token_pool = ReqToTokenPool(8, 32, "cpu", False)
     scheduler.token_to_kv_pool_allocator = TokenToKVPoolAllocator(
@@ -382,11 +383,30 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         with get_parallel().override(dp_size=2):
             self._cancel(scheduler, req, "distributed-operation")
         self.assertEqual(self.outputs[-1][0].reason, "distributed_scheduler")
-        with envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.override(False):
+        with patch.object(scheduler, "enable_cancel_retirement_receipts", False):
             self._cancel(scheduler, req, "disabled-operation")
         self.assertEqual(self.outputs[-1][0].reason, "feature_disabled")
         self.assertFalse(req.finished())
         self.assertTrue(req.kv.holds_kv)
+
+    def test_static_capability_is_snapshotted_once_for_initialized_scheduler(self):
+        scheduler = self._scheduler()
+        scheduler.maybe_init_cancel_retirement_static_scope()
+        self.assertEqual(scheduler._cancel_retirement_static_scope, "")
+        with patch.object(
+            scheduler,
+            "_cancellation_retirement_cache_supported",
+            side_effect=AssertionError("recomputed static cache capability"),
+        ):
+            self.assertEqual(scheduler._cancellation_retirement_scope_error(), "")
+
+    def test_feature_off_req_uses_class_level_feature_defaults(self):
+        scheduler = self._scheduler()
+        req = self._req(scheduler, instance=None)
+        self.assertNotIn("request_instance_id", req.__dict__)
+        self.assertNotIn("retraction_aborted", req.__dict__)
+        self.assertIsNone(req.request_instance_id)
+        self.assertFalse(req.retraction_aborted)
 
     def test_unified_receipts_reject_other_cache_owners_and_custom_cores(self):
         scheduler = self._scheduler()
@@ -423,6 +443,45 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         self.assertEqual(self.outputs[-1][0].status, "retired")
         self.assertEqual(scheduler.req_to_token_pool.available_size(), 8)
         self.assertEqual(scheduler.token_to_kv_pool_allocator.available_size(), 32)
+
+    def test_pending_check_short_circuits_before_building_live_requests(self):
+        scheduler = self._scheduler()
+        req = self._req(scheduler)
+        move([req], scheduler.running_reqs)
+        scheduler.running_batch = ScheduleBatch(reqs=[req])
+        scheduler.running_batch.add_inflight_step()
+        self._cancel(scheduler, req)
+        self.assertEqual(
+            scheduler._cancellation_retirements["operation-a"].status, None
+        )
+
+        with patch.object(
+            scheduler,
+            "request_lists",
+            side_effect=AssertionError("built a live set before cheap fences"),
+        ):
+            scheduler._check_cancellation_retirements()
+        self.assertEqual(
+            scheduler._cancellation_retirements["operation-a"].status, None
+        )
+
+    def test_completed_receipt_poll_does_not_scan_operation_table(self):
+        scheduler = self._scheduler()
+        req = self._req(scheduler)
+        move([req], scheduler.waiting_queue)
+        self._cancel(scheduler, req)
+        self.assertEqual(
+            scheduler._cancellation_retirements["operation-a"].status, "retired"
+        )
+
+        class NoItemsDict(dict):
+            def items(self):
+                raise AssertionError("scanned completed operations")
+
+        scheduler._cancellation_retirements = NoItemsDict(
+            scheduler._cancellation_retirements
+        )
+        scheduler._check_cancellation_retirements()
 
     def test_pending_duplicates_expiry_and_capacity_never_fabricate_release(self):
         scheduler = self._scheduler()
@@ -474,7 +533,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
             scheduler._cancellation_retirements[control.cancellation_id], entry
         )
 
-        entry.next_retry_at = 0.0
+        scheduler._schedule_cancellation_retirement_retry(entry, 0.0)
         scheduler._check_cancellation_retirements()
         self.assertEqual([out.status for out, _ in self.outputs], ["retired"])
         self.assertEqual(entry.replies, {})
@@ -554,7 +613,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
             self.assertEqual(entry.next_retry_at, deadline)
             self.assertEqual(entry.expires_at, expires_at)
 
-        entry.next_retry_at = 0
+        scheduler._schedule_cancellation_retirement_retry(entry, 0)
         scheduler._check_cancellation_retirements()
         self.assertEqual(
             [(out.rid, out.status) for out, _ in self.outputs],
@@ -567,7 +626,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         self.drop_receipt_sends = 1
         replay("retry-c")
         replay("retry-c")
-        entry.next_retry_at = 0
+        scheduler._schedule_cancellation_retirement_retry(entry, 0)
         scheduler._check_cancellation_retirements()
         self.assertEqual([out.rid for out, _ in self.outputs], ["retry-c"])
         self.assertEqual(entry.replies, {})
@@ -698,7 +757,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
     def test_rust_listener_receives_the_scheduler_capability_snapshot(self):
         scheduler = self._scheduler()
         scheduler.rust_server = SimpleNamespace(server=Mock())
-        scheduler.maybe_init_rust_cancel_retirement_scope()
+        scheduler.maybe_init_cancel_retirement_static_scope()
         publish_scope = scheduler.rust_server.server.set_cancel_retirement_scope
         publish_scope.assert_called_once_with("")
 
@@ -707,7 +766,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         with get_parallel().override(dp_size=2):
             # Published capabilities are scoped to the initialized listener.
             self.assertEqual(scheduler._cancellation_retirement_scope_error(), "")
-            unsupported.maybe_init_rust_cancel_retirement_scope()
+            unsupported.maybe_init_cancel_retirement_static_scope()
         unsupported.rust_server.server.set_cancel_retirement_scope.assert_called_once_with(
             "distributed_scheduler"
         )
