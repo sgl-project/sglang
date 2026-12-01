@@ -336,6 +336,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         req.time_stats = SimpleNamespace(trace_ctx=MagicMock())
         req.return_logprob = False
         req.pending_bootstrap = True
+        req.finished_reason = None
         req.metadata_buffer_index = -1
         req.cache_request_handle = object()
         req.session = None
