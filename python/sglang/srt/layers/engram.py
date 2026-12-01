@@ -769,10 +769,7 @@ class _HostTable:
         self.mm.madvise(mmap.MADV_HUGEPAGE)
         self.bytes = torch.frombuffer(self.mm, dtype=torch.uint8)
         if not per_node:
-            # Cached checkpoint pages, left by a previous server or by the loader,
-            # make the 512 MiB huge-page faults fall back, so empty them first.
-            _drop_page_cache_once("before pre-faulting the per-rank shard")
-            np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
+            self._prefault_per_rank_shard()
         if per_node:
             # Every rank holds the fd before rank 0 continues; the /proc path only
             # resolves while rank 0 keeps its descriptor.
@@ -781,6 +778,27 @@ class _HostTable:
         if int(err) != 0:
             raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
         self.device_ptr = _registered_device_ptr(self.bytes.data_ptr())
+
+    def _prefault_per_rank_shard(self) -> None:
+        # Keep warm checkpoint pages when this table can use huge pages with the
+        # current memory layout. Otherwise, use the original drop-first path.
+        pages = np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE]
+        pages[:] = 0
+        mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
+        if huge_kb < 0.98 * mapped_kb:
+            self._collapse(tries=1)
+            mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
+        if mapped_kb * 1024 < self.nbytes or huge_kb < 0.98 * mapped_kb:
+            self.mm.madvise(mmap.MADV_DONTNEED)
+            _drop_page_cache_once("before pre-faulting the per-rank shard")
+            pages[:] = 0
+        else:
+            logger.info(
+                "engram host table: kept checkpoint pages during per-rank prefault "
+                "(%d KiB of %d KiB huge)",
+                huge_kb,
+                mapped_kb,
+            )
 
     def _open_shared_fd(self, nbytes: int, name: str) -> int:
         owner = None
