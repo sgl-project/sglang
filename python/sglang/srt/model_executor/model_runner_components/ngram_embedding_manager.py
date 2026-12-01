@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -23,14 +23,15 @@ from sglang.srt.utils.device import async_h2d, is_npu
 _is_npu = is_npu()
 
 if _is_npu:
-    import sgl_kernel_npu  # noqa: F401  Registers torch.ops.npu OE operators.
+    from sgl_kernel_npu.operators.embedding import update_oe_token_table
 else:
     from sglang.kernels.ops.embeddings.ngram_embedding import update_token_table
 
 if TYPE_CHECKING:
     from sglang.srt.layers.engram import EngramHasher
     from sglang.srt.layers.engram_staging import EngramRowStager
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
@@ -38,7 +39,7 @@ def _update_token_table(tokens, ne_token_table, row_indices, column_starts, req_
     if _is_npu:
         if row_indices.numel() == 0 or tokens.numel() == 0:
             return
-        torch.ops.npu.update_oe_token_table(
+        update_oe_token_table(
             tokens.contiguous(),
             req_lens.contiguous(),
             row_indices.contiguous(),
@@ -62,11 +63,11 @@ def _update_token_table(tokens, ne_token_table, row_indices, column_starts, req_
 @dataclass(frozen=True, slots=True, kw_only=True)
 class NgramEmbeddingManager:
     enabled: bool
-    table: torch.Tensor | None
+    table: Optional[torch.Tensor]
     n: int
     # Draft runners have no hasher even when their config has engram layers.
-    engram_hasher: EngramHasher | None = None
-    engram_stager: EngramRowStager | None = None
+    engram_hasher: Optional[EngramHasher] = None
+    engram_stager: Optional[EngramRowStager] = None
 
     @classmethod
     def from_model(
@@ -92,11 +93,7 @@ class NgramEmbeddingManager:
             # Sized to mirror req_to_token (indexed by req_pool_idx).
             token_table = torch.empty(
                 req_to_token_pool.req_to_token.shape[0],
-                (
-                    req_to_token_pool.req_to_token.shape[1]
-                    if _is_npu
-                    else model_config.context_len
-                ),
+                req_to_token_pool.row_width,
                 dtype=torch.int32,
                 device=device,
             )
@@ -174,20 +171,39 @@ class NgramEmbeddingManager:
         *,
         verify_ids_2d: torch.Tensor,
         req_pool_indices: torch.Tensor,
-        commit_lens: torch.Tensor,
+        accept_lens: torch.Tensor,
     ) -> None:
         if self.engram_hasher is None:
             return
         self.engram_hasher.commit_after_verify(
-            verify_ids_2d, req_pool_indices, commit_lens
+            verify_ids_2d, req_pool_indices, accept_lens
+        )
+
+    def _write_table_tokens(
+        self,
+        all_tokens: list[int],
+        row_indices: torch.Tensor,
+        column_starts: list[int],
+        request_lengths: list[int],
+    ) -> None:
+        if not all_tokens:
+            return
+        dtype = self.table.dtype
+        device = self.table.device
+        _update_token_table(
+            ne_token_table=self.table,
+            tokens=torch.tensor(all_tokens, dtype=dtype, device=device),
+            row_indices=row_indices,
+            column_starts=torch.tensor(column_starts, dtype=torch.int32, device=device),
+            req_lens=torch.tensor(request_lengths, dtype=torch.int32, device=device),
         )
 
     def prepare_for_forward(
         self,
-        batch: ScheduleBatch | None,
+        batch: Optional[ScheduleBatch],
         *,
-        chunked_req: Req | None,
-    ) -> ScheduleBatch | None:
+        chunked_req: Optional[Req],
+    ) -> Optional[ScheduleBatch]:
         """Fill the ngram token table and engram history before a forward pass."""
         if batch is None:
             return batch
@@ -202,49 +218,16 @@ class NgramEmbeddingManager:
             all_tokens = []
             column_starts = []
             request_lengths = []
-            req_pool_indices = []
             for req in batch.reqs:
-                fill_ids = req.origin_input_ids + req.output_ids
-                total_len = len(fill_ids)
-                if total_len <= self.n:
-                    tokens = fill_ids
-                    col_start = 0
-                else:
-                    tokens = fill_ids[total_len - self.n :]
-                    col_start = total_len - self.n
-                all_tokens.extend(tokens)
-                column_starts.append(col_start)
-                request_lengths.append(len(tokens))
-                req_pool_indices.append(
-                    req.kv.req_pool_idx
-                    if hasattr(req, "kv") and hasattr(req.kv, "req_pool_idx")
-                    else getattr(req, "req_pool_idx", 0)
-                )
-            if all_tokens:
-                dtype = self.table.dtype
-                device = self.table.device
-                row_indices = (
-                    batch.req_pool_indices
-                    if getattr(batch, "req_pool_indices", None) is not None
-                    else torch.tensor(
-                        req_pool_indices, dtype=torch.int64, device=device
-                    )
-                )
-                if not isinstance(row_indices, torch.Tensor):
-                    row_indices = torch.tensor(
-                        row_indices, dtype=torch.int64, device=device
-                    )
-                _update_token_table(
-                    ne_token_table=self.table,
-                    tokens=torch.tensor(all_tokens, dtype=dtype, device=device),
-                    row_indices=row_indices,
-                    column_starts=torch.tensor(
-                        column_starts, dtype=torch.int32, device=device
-                    ),
-                    req_lens=torch.tensor(
-                        request_lengths, dtype=torch.int32, device=device
-                    ),
-                )
+                # Slice the tail first: origin_input_ids can be ~100k tokens.
+                tail = (req.origin_input_ids[-self.n :] + req.output_ids)[-self.n :]
+                total_len = len(req.origin_input_ids) + len(req.output_ids)
+                all_tokens.extend(tail)
+                column_starts.append(total_len - len(tail))
+                request_lengths.append(len(tail))
+            self._write_table_tokens(
+                all_tokens, batch.req_pool_indices, column_starts, request_lengths
+            )
             return batch
         if batch.forward_mode.is_extend_without_speculative():
             all_tokens = []
@@ -267,27 +250,10 @@ class NgramEmbeddingManager:
                     column_starts.append(start - self.n + 1)
                 all_tokens.extend(tokens)
                 request_lengths.append(len(tokens))
-            if all_tokens:
-                dtype = self.table.dtype
-                device = self.table.device
-                row_indices = (
-                    batch.req_pool_indices
-                    if isinstance(batch.req_pool_indices, torch.Tensor)
-                    else torch.tensor(
-                        batch.req_pool_indices, dtype=torch.int64, device=device
-                    )
-                )
-                _update_token_table(
-                    ne_token_table=self.table,
-                    tokens=torch.tensor(all_tokens, dtype=dtype, device=device),
-                    row_indices=row_indices,
-                    column_starts=torch.tensor(
-                        column_starts, dtype=torch.int32, device=device
-                    ),
-                    req_lens=torch.tensor(
-                        request_lengths, dtype=torch.int32, device=device
-                    ),
-                )
+            self._write_table_tokens(
+                all_tokens, batch.req_pool_indices, column_starts, request_lengths
+            )
+            device = self.table.device
             # Mark the chunked (not-yet-finished) prefill request so sample()
             # skips writing its pseudo next-token into the ngram token table.
             # Use self.chunked_req identity (not req.is_chunked) to avoid

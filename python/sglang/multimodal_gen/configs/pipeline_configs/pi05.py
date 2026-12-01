@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
@@ -115,6 +118,70 @@ class Pi05PipelineConfig(PipelineConfig):
         if self.action_cuda_graph_max_entries < 0:
             raise ValueError("action_cuda_graph_max_entries must be non-negative")
         self.prompt_token_buckets = buckets
+
+    def validate_server_args(self, server_args: Any) -> None:
+        super().validate_server_args(server_args)
+        # The HTTP process never loads the model, so it must read the camera
+        # layout here; otherwise flat OpenPI camera keys and metadata use defaults.
+        from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+            maybe_download_model,
+        )
+
+        root = maybe_download_model(
+            server_args.model_path,
+            force_diffusers_model=False,
+            allow_patterns=["config.json"],
+            revision=server_args.revision,
+        )
+        config_path = Path(root) / "config.json"
+        if config_path.is_file():
+            self.load_checkpoint_config(
+                json.loads(config_path.read_text(encoding="utf-8"))
+            )
+
+    def load_checkpoint_config(self, payload: dict[str, Any]) -> None:
+        """Adopt the camera layout, shapes and recipe of a LeRobot policy config."""
+        self.paligemma_variant = payload.get(
+            "paligemma_variant", self.paligemma_variant
+        )
+        self.action_expert_variant = payload.get(
+            "action_expert_variant", self.action_expert_variant
+        )
+        self.action_horizon = int(payload.get("chunk_size", self.action_horizon))
+        self.n_action_steps = int(payload.get("n_action_steps", self.n_action_steps))
+        self.action_dim = int(payload.get("max_action_dim", self.action_dim))
+        self.state_dim = int(payload.get("max_state_dim", self.state_dim))
+        self.default_num_inference_steps = int(
+            payload.get("num_inference_steps", self.default_num_inference_steps)
+        )
+        self.max_token_len = int(
+            payload.get("tokenizer_max_length", self.max_token_len)
+        )
+        self.time_embedding_min_period = float(
+            payload.get("min_period", self.time_embedding_min_period)
+        )
+        self.time_embedding_max_period = float(
+            payload.get("max_period", self.time_embedding_max_period)
+        )
+        if "image_resolution" in payload:
+            resolution = tuple(payload["image_resolution"])
+            self.image_size = (int(resolution[0]), int(resolution[1]))
+        image_keys = []
+        for key, feature in (payload.get("input_features") or {}).items():
+            if feature.get("type") == "VISUAL":
+                image_keys.append(key.rsplit(".", 1)[-1])
+            elif feature.get("type") == "STATE":
+                shape = feature.get("shape") or []
+                if shape:
+                    self.state_dim = int(shape[0])
+        self.empty_cameras = int(payload.get("empty_cameras", 0) or 0)
+        image_keys.extend(f"empty_camera_{i}" for i in range(self.empty_cameras))
+        if image_keys:
+            self.image_keys = tuple(image_keys)
+        action_feature = (payload.get("output_features") or {}).get("action") or {}
+        action_shape = action_feature.get("shape") or []
+        if action_shape:
+            self.output_action_dim = int(action_shape[0])
 
     def check_pipeline_config(self) -> None:
         super().check_pipeline_config()
