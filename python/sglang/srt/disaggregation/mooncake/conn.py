@@ -1778,7 +1778,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     packed_ptrs, src_units = packed
                     sources = self._dcp_pack_sources(pack_buffer, packed_ptrs)
                     pack_offset_bytes += src_rows.size * width * len(index_k.src_ptrs)
-            units = np.column_stack(contiguous_runs(src_units, dst_units)).astype(np.uint64, copy=False)
+            units = np.column_stack(contiguous_runs(src_units, dst_units)).astype(
+                np.uint64, copy=False
+            )
             copies += [
                 _DcpEntryCopy(
                     src=src,
@@ -2046,9 +2048,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if packed is not None:
                 packed_ptrs, src_token_indices = packed
                 sources = self._dcp_pack_sources(pack_buffer, packed_ptrs)
-        units = np.column_stack(contiguous_runs(
-                src_token_indices, plan.target_dst_token_indices
-            )).astype(np.uint64, copy=False)
+        units = np.column_stack(
+            contiguous_runs(src_token_indices, plan.target_dst_token_indices)
+        ).astype(np.uint64, copy=False)
         return [
             _DcpEntryCopy(
                 src=src,
@@ -2085,9 +2087,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             raise ValueError(
                 "PD DCP with different draft TP sizes requires destination KV lengths"
             )
-        units = np.column_stack(contiguous_runs(
-                plan.draft_src_token_indices, plan.draft_dst_token_indices
-            )).astype(np.uint64, copy=False)
+        units = np.column_stack(
+            contiguous_runs(plan.draft_src_token_indices, plan.draft_dst_token_indices)
+        ).astype(np.uint64, copy=False)
         copies, slices = [], []
         for entry in draft_entries:
             src_width = token_bytes[entry]
@@ -2178,7 +2180,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if packed is None:
             return None
         packed_ptrs, packed_indices = packed
-        units = np.column_stack(contiguous_runs(packed_indices, plan.draft_dst_token_indices)).astype(np.uint64, copy=False)
+        units = np.column_stack(
+            contiguous_runs(packed_indices, plan.draft_dst_token_indices)
+        ).astype(np.uint64, copy=False)
         return [
             _DcpEntryCopy(
                 src=src,
