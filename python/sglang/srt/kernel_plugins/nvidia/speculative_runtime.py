@@ -62,8 +62,9 @@ def default_post_verify(
     local_keys: LocalKeysFn,
 ) -> PostVerifyOutput:
     """Run the existing verifier and preserve its outputs and mutation order."""
+    from sglang.srt.environ import envs
     from sglang.srt.model_executor.forward_mode import ForwardMode
-    from sglang.srt.sampling.sampling_pipeline import VerifyRoute, VerifyStep
+    from sglang.srt.sampling.sampling_pipeline import VerifyStep
     from sglang.srt.speculative import eagle_utils
 
     batch = StockVerifyBatch(
@@ -76,10 +77,13 @@ def default_post_verify(
     )
     verify = VerifyStep(
         batch=batch,
-        route=VerifyRoute.derive(
-            batch.sampling_info,
-            has_grammar=io.grammar_mask is not None,
-            has_watermark=io.watermark is not None,
+        # The view carries the param and row facts; the grammar mask and the
+        # bound watermark ride beside it, and the sanitize is process-wide.
+        facts=msgspec.structs.replace(
+            io.sampling_info.facts,
+            grammar=io.grammar_mask is not None,
+            watermark=io.watermark is not None,
+            sanitize=envs.SGLANG_SANITIZE_NAN_LOGITS.get(),
         ),
         watermark=io.watermark,
         watermark_full_mask=io.watermark_full_mask,

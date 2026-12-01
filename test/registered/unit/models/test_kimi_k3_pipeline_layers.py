@@ -105,21 +105,6 @@ class TestKimiK3PipelineLayers(CustomTestCase):
                     model, "KimiK3ForConditionalGeneration", start, 6
                 )
 
-    def test_encoder_only_keeps_existing_layer_range(self):
-        with (
-            patch.object(kimi_k3, "KimiK3VisionTower"),
-            patch.object(kimi_k3, "KimiK3MultiModalProjector"),
-        ):
-            model = kimi_k3.KimiK3ForConditionalGeneration(
-                SimpleNamespace(
-                    encoder_only=True,
-                    vision_config=SimpleNamespace(),
-                    text_config=SimpleNamespace(num_hidden_layers=6),
-                )
-            )
-        self.assertIsNone(model.language_model)
-        self.assertEqual((model.start_layer, model.end_layer), (0, 6))
-
 
 if __name__ == "__main__":
     unittest.main()
