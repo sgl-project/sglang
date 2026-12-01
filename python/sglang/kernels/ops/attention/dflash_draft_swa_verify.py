@@ -273,6 +273,11 @@ def _scratch(max_bs, hq, n_splits, l_pad, dv, device):
     return cur
 
 
+# Rows of the GQA-packed tile (G q heads x L_PAD block tokens): tl.arange needs
+# a power of two and tl.dot at least 16; 128 bounds the per-program tile.
+_MIN_ROWS, _MAX_ROWS = 16, 128
+
+
 def can_handle(
     q,
     k,
@@ -318,7 +323,8 @@ def can_handle(
     bs = qo_indptr.shape[0] - 1
     if bs < 1 or mle < 1 or mle > 16 or q.shape[0] != bs * mle:
         return False
-    return True
+    rows = hq // hkv * triton.next_power_of_2(mle)
+    return _MIN_ROWS <= rows <= _MAX_ROWS and rows & (rows - 1) == 0
 
 
 def draft_swa_verify_fwd(
