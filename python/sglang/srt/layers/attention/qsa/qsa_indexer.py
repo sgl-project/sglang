@@ -227,17 +227,14 @@ class QSAIndexer(MultiPlatformOp):
                 )
                 return q, token_k, True
             q_raw = qk[:, :q_width]
-        q = self._prepare_q(q_raw, positions, pool)
-        return q if query_slice is None else q[query_slice], token_k, False
 
-    def _prepare_q(self, q_raw, positions, pool):
         q = self.q_layernorm(q_raw.reshape(-1, self.index_head_dim)).reshape(
             -1, self.index_n_heads, self.index_head_dim
         )
         q = self.apply_rope(positions, q)
         if pool is not None:
             q = q.to(pool.qsa_compressed_dtype)
-        return q
+        return q if query_slice is None else q[query_slice], token_k, False
 
     def normalize_compressed_keys(
         self, compressed_keys: torch.Tensor, block_positions: torch.Tensor
