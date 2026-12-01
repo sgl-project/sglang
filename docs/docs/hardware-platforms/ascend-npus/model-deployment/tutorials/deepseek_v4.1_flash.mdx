@@ -18,29 +18,30 @@ Prefill and decode run in one service; Prefill-Decode (PD) disaggregation is not
 
 ## Configuration summary
 
-The following table summarizes the settings configured by the script. For parameter details, see the Ascend
+The following table summarizes the A3 and A5 script settings. For parameter details, see the Ascend
 [Parameter Reference](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#parameter-reference) and
 [Feature Compatibility](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning#feature-compatibility).
 
-| Area | Configuration in the script |
-|------|------------------------------|
-| Hardware | Ascend 950PR/DT Series (A5), 8 NPUs per node |
-| Attention | `--attention-backend dsv4` |
-| Tensor parallelism | `--tp-size "$TP_SIZE"` (`TP_SIZE` is set from the total NPU count) |
-| Attention data parallelism | `--attn-dp-size "$DP_SIZE"` (`DP_SIZE` is set from the total NPU count) |
-| MoE communication | `--moe-a2a-backend deepep` and `--deepep-mode auto` |
-| DP language-model head | `--enable-dp-lm-head` |
-| NPU graph decode batch sizes | `--cuda-graph-bs-decode 1 2 4 8 16 25` |
-| DSPARK | Disabled by default; optional arguments are included in the script |
+| Area | A3 Series | 950PR/DT Series (A5) |
+|------|-----------|----------------------|
+| Hardware | 16 NPUs per node | 8 NPUs per node |
+| Attention | `--attention-backend dsv4` | `--attention-backend dsv4` |
+| Tensor parallelism | `--tp-size "$TP_SIZE"` (`TP_SIZE` is set from the total NPU count) | `--tp-size "$TP_SIZE"` (`TP_SIZE` is set from the total NPU count) |
+| Attention data parallelism | `--attn-dp-size "$DP_SIZE"` (`DP_SIZE` is set from the total NPU count) | `--attn-dp-size "$DP_SIZE"` (`DP_SIZE` is set from the total NPU count) |
+| MoE communication | `--moe-a2a-backend deepep` and `--deepep-mode auto` | `--moe-a2a-backend deepep` and `--deepep-mode auto` |
+| DP language-model head | `--enable-dp-lm-head` | `--enable-dp-lm-head` |
+| NPU graph decode batch sizes | `--cuda-graph-bs-decode 1 2 4 8 16 25` | `--cuda-graph-bs-decode 1 2 4 8 16 25` |
+| DSPARK | Disabled by default. When enabled, also sets draft-model quantization to `modelslim` and draft KV cache dtype to `bf16`. | Disabled by default; optional arguments are included in the script. |
+
 
 ## Prerequisites
 
 ### Environment
 
-Prepare a Ascend 950PR/DT Series (A5) host with eight NPUs. Install a compatible Ascend driver, CANN, TorchNPU,
-ATB, and custom operators, then run the setup and launch commands inside the prepared Ascend environment. Use an SGLang
-checkout that supports DeepSeek-V4.1-Flash and the dsv4 NPU attention backend. Keep the same SGLang revision and model
-checkpoint available at the same paths on every node.
+Prepare an A3 Series host with 16 NPUs per node or a 950PR/DT Series (A5) host with 8 NPUs per node. Install a
+compatible Ascend driver, CANN, TorchNPU, ATB, and custom operators, then run the setup and launch commands inside the
+prepared Ascend environment. Use an SGLang checkout that supports DeepSeek-V4.1-Flash and the dsv4 NPU attention
+backend. Keep the same SGLang revision and model checkpoint available at the same paths on every node.
 
 ### Model weights
 
@@ -149,7 +150,7 @@ docker exec -it "$NAME" bash
     </tr>
     <tr>
       <td style={{ whiteSpace: "nowrap" }}><code>GLOO_SOCKET_IFNAME</code></td>
-      <td>The script defaults to <code>data0.3001</code>. If that interface is unavailable in the container, set this to an available interface, for example <code>export GLOO_SOCKET_IFNAME="&lt;interface&gt;"</code>.</td>
+      <td>The script defaults to <code>lo</code>. For multi-node deployments, set this to an available interface for GLOO communication, for example <code>export GLOO_SOCKET_IFNAME="&lt;interface&gt;"</code>.</td>
       <td>Set this separately on each node to that node's local interface for GLOO communication. Run <code>ip route get &lt;peer-node-ip&gt;</code> and use the interface shown after <code>dev</code>; set it with <code>export GLOO_SOCKET_IFNAME="&lt;interface&gt;"</code>. The interface can differ between nodes.</td>
     </tr>
   </tbody>
@@ -172,7 +173,7 @@ sysctl -w kernel.numa_balancing=0
 export HCCL_OP_EXPANSION_MODE=AIV
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export STREAMS_PER_DEVICE=32
-export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-data0.3001}"
+export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-lo}"
 export SGLANG_SET_CPU_AFFINITY=1
 export TASK_QUEUE_ENABLE=1
 export INF_NAN_MODE_FORCE_DISABLE=1
@@ -206,7 +207,7 @@ export SGLANG_OPT_USE_TILELANG_MHC_POST=False
 export SGLANG_OPT_FP8_WO_A_GEMM=False
 
 # Model and distributed deployment settings
-export MODEL_PATH="/path/to/dsv4.1-1017"
+export MODEL_PATH="/path/to/DeepSeek-V4.1-Flash-1017-w8a8"
 SERVED_MODEL_NAME="dsv41"
 NUM_NPUS_PER_NODE=16
 PORT=30000
@@ -297,7 +298,7 @@ unset https_proxy http_proxy HTTPS_PROXY HTTP_PROXY ASCEND_LAUNCH_BLOCKING || tr
 export HCCL_OP_EXPANSION_MODE=AIV
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export STREAMS_PER_DEVICE=32
-export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-data0.3001}"
+export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-lo}"
 export SGLANG_SET_CPU_AFFINITY=1
 export TASK_QUEUE_ENABLE=1
 export INF_NAN_MODE_FORCE_DISABLE=1
@@ -329,7 +330,7 @@ export SGLANG_OPT_USE_TILELANG_MHC_POST=False
 export SGLANG_OPT_FP8_WO_A_GEMM=False
 
 # Model and distributed deployment settings
-export MODEL_PATH="/path/to/dsv4.1-1017"
+export MODEL_PATH="/path/to/DeepSeek-V4.1-Flash-1017"
 SERVED_MODEL_NAME="dsv41"
 NUM_NPUS_PER_NODE=8
 PORT=30000
@@ -423,7 +424,21 @@ rank-0 node (`MASTER_ADDR`). The service output is displayed in the terminal on 
 
 ## Accuracy evaluation
 
-For evaluation tools and dataset workflows on Ascend NPUs, see [Accuracy Evaluation on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation).
+A quick GSM8K accuracy check with `sgl-eval`:
+
+```bash
+sgl-eval run gsm8k \
+  --model /path/to/model-checkpoint \
+  --base-url http://127.0.0.1:30000/v1 \
+  --num-examples 10 \
+  --max-tokens 16384
+```
+
+If the shell reports `sgl-eval: command not found`, install it with `pip install sgl-eval==0.1.3` and run the command again. If you do not want to change the server's Python environment, install it in an isolated venv instead; see [How to install sgl-eval in an isolated venv](https://github.com/amote-i/sglang/blob/docs/update_npu_docs/docs/hardware-platforms/ascend-npus/faq#10-how-to-install-sgl-eval-in-an-isolated-venv) in the FAQ.
+
+For accuracy evaluation methods and datasets, see [Accuracy Evaluation on Ascend NPU](https://github.com/amote-i/sglang/blob/docs/update_npu_docs/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation).
+
+Replace `/path/to/model-checkpoint` with the checkpoint path used by the server. For multi-node deployment, use the service address reachable from the client.
 
 ### Accuracy Tests
 
@@ -460,13 +475,35 @@ DeepSeek-V4.1 accuracy scores on Ascend A3 Series and 950PR/DT Series (A5):
   </tbody>
 </table>
 
-The A5 results were obtained with DSPark and decode graph enabled.
+The A5 results were obtained with DSPark and decode graph enabled. The A3 scores are reported for A3, but the
+corresponding launch settings were not provided; they do not establish that the A3 tutorial or Cookbook launch recipe
+was smoke-tested.
 
 
 ## Performance
 
-For benchmark tools and serving-load examples, see [Performance Testing on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing).
+A quick serving benchmark with random input and output lengths:
+
+```bash
+python -m sglang.benchmark.serving \
+  --dataset-name random \
+  --backend sglang \
+  --host 127.0.0.1 \
+  --port 6688 \
+  --max-concurrency 64 \
+  --num-prompts 64 \
+  --random-input-len 1000 \
+  --random-output-len 100 \
+  --random-range-ratio 1 \
+  --seed 1
+```
+
+The `sglang` backend benchmarks the `/generate` endpoint. To benchmark the OpenAI-compatible chat endpoint, use
+`--backend sglang-oai-chat`. For multi-node deployment, use the service address reachable from the benchmark client.
 This tutorial does not provide DeepSeek-V4.1-Flash A3 or A5 performance results.
+
+
+For performance data and benchmark commands, see [Performance Testing on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing).
 
 ## Performance tuning
 
