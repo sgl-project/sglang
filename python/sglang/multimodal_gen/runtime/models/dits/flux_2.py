@@ -945,9 +945,21 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
                 allow_inplace=True,
             )
 
+        # On ROCm, pass a caller-owned output buffer to opt in to the Triton
+        # head merge, which writes only into a given buffer; without one, the
+        # merge stays on the default path. The joint output is split into
+        # text and image afterwards, so any [B, S_local, H, D] buffer serves.
+        attn_output = None
+        if _is_rocm:
+            attn_output = query.new_empty(
+                (*query.shape[:2], self.local_heads, self.head_dim)
+            )
         if exchanged is not None:
             hidden_states = self.attn(
-                *exchanged, attn_mask_meta=attn_mask_meta, qkv_pre_all_to_all=True
+                *exchanged,
+                attn_mask_meta=attn_mask_meta,
+                qkv_pre_all_to_all=True,
+                output=attn_output,
             )
         else:
             hidden_states = self.attn(
@@ -957,6 +969,7 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
                 attn_mask=attn_mask,
                 attn_mask_meta=attn_mask_meta,
                 num_replicated_prefix=num_replicated_prefix,
+                output=attn_output,
             )
 
         hidden_states = hidden_states.flatten(2, 3)
@@ -1131,6 +1144,19 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
         if complex_freqs is not None:
             complex_freqs = complex_freqs[: query.shape[1]]
 
+        # BF16: build the output projection's [attn | mlp] input in place. The
+        # attention output lands in its columns when the exchange can write
+        # there, and SwiGLU writes the rest; the GEMM input is byte-identical.
+        gemm_input = attn_output = None
+        if not (self._enable_fp8_token_cat or self._enable_nvfp4_token_cat):
+            attn_dim = self.local_heads * self.head_dim
+            gemm_input = query.new_empty(
+                (*query.shape[:2], attn_dim + mlp_hidden_states.shape[-1] // 2)
+            )
+            attn_output = gemm_input[..., :attn_dim].unflatten(
+                -1, (self.local_heads, self.head_dim)
+            )
+
         exchanged = None
         if (
             _rocm_lossless()
@@ -1146,7 +1172,10 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
             )
         if exchanged is not None:
             hidden_states = self.attn(
-                *exchanged, attn_mask_meta=attn_mask_meta, qkv_pre_all_to_all=True
+                *exchanged,
+                attn_mask_meta=attn_mask_meta,
+                qkv_pre_all_to_all=True,
+                output=attn_output,
             )
         else:
             # Packed QKV/MLP projection views can be normalized and rotated
@@ -1167,20 +1196,16 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
                 attn_mask=attn_mask,
                 attn_mask_meta=attn_mask_meta,
                 num_replicated_prefix=num_replicated_prefix,
+                output=attn_output,
             )
         hidden_states = hidden_states.flatten(2, 3)
         hidden_states = hidden_states.to(query.dtype)
 
-        # BF16: build the output projection's [attn | mlp] input in place. SwiGLU
-        # writes its columns directly and only the narrower attention output is
-        # copied, instead of a full-width cat; the GEMM input is byte-identical.
-        if not (self._enable_fp8_token_cat or self._enable_nvfp4_token_cat):
+        if gemm_input is not None:
             attn_dim = hidden_states.shape[-1]
-            gemm_input = hidden_states.new_empty(
-                (*hidden_states.shape[:-1], attn_dim + mlp_hidden_states.shape[-1] // 2)
-            )
             self.mlp_act_fn(mlp_hidden_states, out=gemm_input[..., attn_dim:])
-            gemm_input[..., :attn_dim].copy_(hidden_states)
+            if hidden_states.data_ptr() != gemm_input.data_ptr():
+                gemm_input[..., :attn_dim].copy_(hidden_states)
             hidden_states, _ = self.to_out(gemm_input)
             return hidden_states
 
