@@ -3,7 +3,9 @@
 import argparse
 import logging
 import os
+import shlex
 
+from sglang.cli.interactive import recipes_for_this_machine, run_guide
 from sglang.cli.main import COOKBOOK_EPILOG
 from sglang.cli.serve_backends import (
     SERVE_BACKEND_API_VERSION,
@@ -12,9 +14,19 @@ from sglang.cli.serve_backends import (
     ServeBackendRegistry,
     ServeRequest,
 )
-from sglang.cli.utils import get_is_diffusion_model, get_model_path, try_get_model_path
+from sglang.cli.utils import (
+    get_is_diffusion_model,
+    get_model_path,
+    get_pipeline_class_name,
+    is_registered_native_pipeline,
+    try_get_model_path,
+)
+from sglang.multimodal_gen.runtime.utils.process import (
+    defer_full_gc_for_imports,
+    hold_nvml,
+)
 from sglang.srt.utils import kill_process_tree
-from sglang.srt.utils.common import suppress_noisy_warnings
+from sglang.srt.utils.log_utils import suppress_noisy_warnings
 
 suppress_noisy_warnings()
 
@@ -79,7 +91,7 @@ def _print_diffusion_help(_request: ServeRequest) -> None:
             prog="sglang serve",
             description="SGLang Diffusion Model Serving",
         )
-        add_multimodal_gen_serve_args(parser)
+        add_multimodal_gen_serve_args(parser, argv=_request.argv)
         parser.print_help()
     except ImportError:
         print(
@@ -100,10 +112,15 @@ def _run_llm(request: ServeRequest) -> None:
     run_server(server_args)
 
 
+@defer_full_gc_for_imports()
 def _detect_diffusion(request: ServeRequest) -> ServeBackendDetection:
     if request.model_path is None:
         return ServeBackendDetection.UNKNOWN
     if get_is_diffusion_model(request.model_path):
+        return ServeBackendDetection.MATCH
+    # A native diffusion pipeline selected by name (e.g. FLUX.3's package
+    # directory, which has no model_index.json) is a diffusion request too.
+    if is_registered_native_pipeline(get_pipeline_class_name(list(request.argv))):
         return ServeBackendDetection.MATCH
     return ServeBackendDetection.NO_MATCH
 
@@ -113,18 +130,22 @@ def _run_diffusion(request: ServeRequest) -> None:
         _print_diffusion_help(request)
         return
 
-    from sglang.multimodal_gen.runtime.platforms.plugins import apply_plugin_hooks
+    hold_nvml()
+    # no full collections while the diffusion runtime imports: they only trace
+    # the growing heap of new modules
+    with defer_full_gc_for_imports():
+        from sglang.multimodal_gen.runtime.platforms.plugins import apply_plugin_hooks
 
-    apply_plugin_hooks()
+        apply_plugin_hooks()
 
-    from sglang.multimodal_gen.runtime.entrypoints.cli.serve import (
-        add_multimodal_gen_serve_args,
-        execute_serve_cmd,
-    )
+        from sglang.multimodal_gen.runtime.entrypoints.cli.serve import (
+            add_multimodal_gen_serve_args,
+            execute_serve_cmd,
+        )
 
-    parser = argparse.ArgumentParser(description="SGLang Diffusion Model Serving")
-    add_multimodal_gen_serve_args(parser)
-    parsed_args, remaining_argv = parser.parse_known_args(list(request.argv))
+        parser = argparse.ArgumentParser(description="SGLang Diffusion Model Serving")
+        add_multimodal_gen_serve_args(parser, argv=request.argv)
+        parsed_args, remaining_argv = parser.parse_known_args(list(request.argv))
     if request.model_path_is_positional:
         parsed_args._sglang_explicit_arg_names = {"model_path"}
 
@@ -158,7 +179,12 @@ def _print_general_help(registry: ServeBackendRegistry) -> None:
         f"Optional override: --model-type {{{available}}} "
         "(default: auto, fallback to LLM when no backend matches).\n"
         "Use `sglang serve --model-type BACKEND --help` for backend-specific "
-        "help."
+        "help.\n\n"
+        "`sglang serve MODEL` with no other arguments runs the CLI Guide: it picks "
+        "the Cookbook command for the visible GPUs, prints it, and launches it. "
+        "Without a Cookbook command for those GPUs, it launches with the default "
+        "flags.\n"
+        "--dry-run prints the command without launching it."
     )
 
     print("\n--- Help for Standard Language Model Server ---")
@@ -171,6 +197,8 @@ def _print_general_help(registry: ServeBackendRegistry) -> None:
 def serve(args, extra_argv):
     del args  # The top-level parser currently has no serve-owned fields.
 
+    dry_run = "--dry-run" in extra_argv
+    extra_argv = [arg for arg in extra_argv if arg != "--dry-run"]
     backend_name, dispatch_argv = _extract_model_type_override(extra_argv)
     dispatch_argv, positional_model_path = _normalize_positional_model_path(
         dispatch_argv
@@ -207,8 +235,22 @@ def serve(args, extra_argv):
                 backend_name,
             )
 
+        if (
+            registered.name == "llm"
+            and len(extra_argv) == 1
+            and not extra_argv[0].startswith("-")
+        ):
+            recipes = recipes_for_this_machine(extra_argv[0])
+            if recipes:
+                run_guide(model=extra_argv[0], recipes=recipes, dry_run=dry_run)
+                return
+
         if registered.backend.requires_model_path and request.model_path is None:
             get_model_path(request.argv)  # Raise the existing actionable CLI error.
+
+        if dry_run:
+            print(shlex.join(["sglang", "serve", *extra_argv]))
+            return
 
         registered.backend.run(request)
     finally:

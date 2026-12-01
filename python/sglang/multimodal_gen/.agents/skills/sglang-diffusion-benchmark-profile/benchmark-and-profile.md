@@ -36,7 +36,6 @@ cd "$ROOT"
 python3 "$ENV_PY" check-write-access >/dev/null
 
 export HF_TOKEN=<your_hf_token>  # required for gated repos such as black-forest-labs/FLUX.*
-export FLASHINFER_DISABLE_VERSION_CHECK=1
 # Required for correctly attributed stage-level denoise/decode timings. The
 # checked-in benchmark helper sets this by default unless you explicitly set 0.
 export SGLANG_DIFFUSION_SYNC_STAGE_PROFILING=1
@@ -85,7 +84,9 @@ diffusers baseline.
 Environment notes:
 - all commands below assume you are inside the configured diffusion container shell
 - export `HF_TOKEN` before any gated Hugging Face model run
-- export `FLASHINFER_DISABLE_VERSION_CHECK=1` before any benchmark or profiler run
+- leave FlashInfer's version check on; if it reports a mismatch, align
+  `flashinfer-python`, `flashinfer-cubin`, and `flashinfer-jit-cache` to the
+  version pinned in `python/pyproject.toml` instead of disabling the check
 - keep `SGLANG_DIFFUSION_SYNC_STAGE_PROFILING=1` for stage-level comparisons;
   without it, asynchronous GPU work can be charged to a later stage
 - re-run `print-idle-gpus` before each perf command if GPU availability may have changed
@@ -139,30 +140,33 @@ The helper defaults to eager. Add `--torch-compile` only for a labeled compile
 control. `--no-torch-compile` remains accepted for compatibility but is no
 longer required.
 
-Run one explicit quality or BCG comparator with `--quality {lossless,extra-high,high}` and
+Run one explicit quality or BCG comparator with `--quality {exact,lossless,high}` and
 `--breakable-cuda-graph`. BCG and `torch.compile` are intentionally mutually
-exclusive in this helper. An extra-high/high+BCG command is only a compatibility probe:
-it is invalid if request-scoped DiT fusions mount after the lossless warmup
-graphs were captured. When a preset has explicit width and height, the helper
+exclusive in this helper. Warmup captures graphs only at its own quality level,
+so the helper warms up a BCG run at that run's `--quality` through
+`--warmup-sampling-params`; a request at any other level has no captured graph
+and runs eager. A lossless/high+BCG command is still only a compatibility probe:
+capture can fail with that level's fusions mounted, and the output can differ
+from eager. When a preset has explicit width and height, the helper
 declares that same `--warmup-resolutions` value automatically. Video presets
 with an explicit frame count also declare the matching `--warmup-num-frames`:
 
 ```bash
 PYTHONPATH=python python3 "$BENCH_PY" \
   --model longcat-image \
-  --quality extra-high \
+  --quality lossless \
   --breakable-cuda-graph \
-  --label bcg-extra-high \
+  --label bcg-lossless \
   --output-dir "${BENCH_DIR}"
 ```
 
 For optimization discovery, use the full repeated matrix. It runs
-Eager/BCG/BCG/Eager at `lossless`, then the same sequence at `extra-high` and
+Eager/BCG/BCG/Eager at `exact`, then the same sequence at `lossless` and
 `high`, while holding one GPU set and one isolated checkpoint cache. The
-extra-high/high+BCG cells test
+lossless/high+BCG cells test
 whether the combination is actually supported; do not average them when the
-runtime rejects the combination or the helper detects a late quality-fusion
-mount. The helper hashes every generated image, video, audio, or 3D mesh
+runtime rejects the combination or the request's quality has no captured
+graph. The helper hashes every generated image, video, audio, or 3D mesh
 artifact. It first requires the two Eager rows at each quality to agree, then
 rejects any BCG row whose hash differs from that Eager reference. Cleanup occurs
 only after all twelve runs, including on failure or interruption:
@@ -182,8 +186,8 @@ Before starting, confirm the chosen GPU set has no foreign process and remains
 unchanged through every run boundary. The helper rejects a BCG row unless its
 log contains `[Diffusion BCG] captured` and contains none of: support-gate
 disable, capture failure, `serving signature MISSED`, a message that no graph
-will be captured, or a request-scoped quality-gated DiT fusion mounted after
-capture. Do not average rejected rows with valid results.
+will be captured, or `has no captured breakable CUDA graphs` for the request's
+quality. Do not average rejected rows with valid results.
 
 BCG signatures include more than width and height. The helper maps an explicit
 video request frame count to `--warmup-num-frames`, while
@@ -314,20 +318,20 @@ Use the preset categories this way:
 | `cosmos3-super-t2v-cfg2tp2` | `nvidia/Cosmos3-Super` | No | Explicit four-GPU TP2 x CFG2 throughput comparator. On H200 it was 48.00% faster end to end than TP2, but the topology changed the deterministic output (SSIM 0.914244, PSNR 29.469771 dB), so do not treat it as lossless-equivalent or select it automatically. |
 | `wan-i2v` | `Wan-AI/Wan2.2-I2V-A14B-Diffusers` | Yes: `wan22_i2v_a14b_720p` | Nightly cat image and motion prompt, 1280x720, 81 frames, 4 GPUs, CFG parallel, Ulysses degree 2, text encoder CPU offload and pinned CPU memory |
 | `minimax-h3-t2va` | `MiniMaxAI/MiniMax-H3` | Yes: `minimax_h3_t2va_5s` | H3 FL2VA-partition T2VA baseline: 1344x768 resolved canvas, 5 seconds / 124 frames at 24 fps, 50 joint video-audio steps, 4 GPUs, TP2 + Ulysses2, eager BF16/FP32. The helper writes H3's request contract to a generated config. |
-| `fasth3-t2va-vsa` | `FastVideo/FastVideo-FastH3-4-step-Preview-v1-VSA-DataFree` | No | FastH3 4-step distilled T2VA on the trained VSA-H3 backend: 1344x768, 10 seconds / 243 frames, five sigma points = four DiT forwards, 4 GPUs, Ulysses 4, eager, 2-step warmup request. Compare against `--attention-backend fa` on the same weights for the dense-fallback gap. |
+| `fasth3-t2va-vsa` | `FastVideo/FastVideo-FastH3-8-Step-V2` | No | FastH3 8-step distilled T2VA on the trained VSA-H3 backend (sparsity 0.8): 1344x768, 10 seconds / 243 frames, nine sigma points = eight DiT forwards, 4 GPUs, Ulysses 4, eager, 2-step warmup request. Compare against `--attention-backend fa` on the same weights for the dense-fallback gap. |
 | `longcat-image` | `meituan-longcat/LongCat-Image` | No | Eager DiT baseline at 1024x1024, 50 steps, guidance 4.5; prompt rewrite is disabled so Qwen2.5-VL does not contaminate the DiT A/B. |
 | `longcat-image-edit` | `meituan-longcat/LongCat-Image-Edit` | No | Native edit baseline using the public SGLang edit fixture. Its 1536x1024 source resolves to 1264x848 under the checkpoint's roughly-one-megapixel aspect-ratio rule, and the BCG comparator captures that exact serving canvas; prompt rewrite is disabled to isolate the DiT. |
 | `longcat-image-edit-turbo` | `meituan-longcat/LongCat-Image-Edit-Turbo` | No | Matching distilled edit baseline using the same public fixture, prompt, and 1264x848 BCG canvas. Its registered sampling class owns the eight-step, guidance-1 schedule. |
 | `qwen-edit-base` | `Qwen/Qwen-Image-Edit` | No | Covers the original native `QwenImageEditPipelineConfig`, which is distinct from the 2509/2511 edit-plus paths; public SGLang edit fixture, 1024x1024. |
 | `qwen-image-layered` | `Qwen/Qwen-Image-Layered` | No | Native layered-image path using the same public reference image and four-frame request as the GPU server case, at the registered 640x640 canvas. |
-| `stable-diffusion-3.5-medium` | `stabilityai/stable-diffusion-3.5-medium-diffusers` | No | Representative native `StableDiffusion3PipelineConfig` path at 1024x1024. The repository is gated, so export `HF_TOKEN`; an unauthenticated run is a recorded access blocker, not model evidence. |
-| `sana-video` | `Efficient-Large-Model/SANA-Video_2B_480p_diffusers` | No | CI-sized T2V baseline: 832x480, 17 frames, 8 steps, guidance 6.0. The BCG comparator declares the same 17-frame warmup shape. Compare all three tiers; `extra-high` and `high` enable the BF16-input first linear-attention GEMM while retaining FP32 output and the FP32 second GEMM. |
+| `stable-diffusion-3.5-medium` | `stabilityai/stable-diffusion-3.5-medium` | No | Representative native `StableDiffusion3PipelineConfig` path at 1024x1024. The repository is gated, so export `HF_TOKEN`; an unauthenticated run is a recorded access blocker, not model evidence. |
+| `sana-video` | `Efficient-Large-Model/SANA-Video_2B_480p_diffusers` | No | CI-sized T2V baseline: 832x480, 17 frames, 8 steps, guidance 6.0. The BCG comparator declares the same 17-frame warmup shape. Compare all three tiers; `high` enables the BF16-input first linear-attention GEMM while retaining FP32 output and the FP32 second GEMM. |
 | `sana-wm-bidirectional` | `Efficient-Large-Model/SANA-WM_bidirectional` | No | Dense two-stage TI2V baseline at the native 1280x704 shape, 49 frames, 16 fps, 20 steps, guidance 4.5, and a 48-frame forward/left action program. Uses the shared cat fixture. |
 | `sana-wm-streaming` | `Efficient-Large-Model/SANA-WM_streaming` | No | Matching offline chunk-causal two-stage baseline with the streaming DiT and chunked refiner enabled; uses the same shape, fixture, seed, and camera action for comparison. |
 | `lingbot-video-moe` | `robbyant/lingbot-video-moe-30b-a3b` | No | One-GPU eager baseline using the CI structured-JSON caption, 384x640, 17 frames, 12 steps, and text-encoder CPU offload. |
 | `lingbot-world` | `robbyant/lingbot-world-fast-diffusers` | No | One-H200 offline single-chunk profile for the registered causal DMD path: 832x480x9, four steps, guidance 1.0, the shared image fixture, and forward-camera actions for all nine frames. Keep stateful websocket latency as a separate metric. |
 | `lingbot-world-v2` | `robbyant/lingbot-world-v2-14b-causal-fast-diffusers` | No | Matching controlled single-chunk profile for the separately registered v2 checkpoint. The fixed shape, action program, and schedule make v1/v2 hotspot comparisons reproducible without presenting one-chunk e2e as stateful realtime latency. |
-| `fastwan21-t2v-1.3b` | `FastVideo/FastWan2.1-T2V-1.3B-Diffusers` | No | One-GPU 832x480, 61-frame, 3-step DMD baseline. The preset pins manual mode with a resident DiT so lossless/extra-high/high comparisons do not measure an offload-policy change. |
+| `fastwan21-t2v-1.3b` | `FastVideo/FastWan2.1-T2V-1.3B-Diffusers` | No | One-GPU 832x480, 61-frame, 3-step DMD baseline. The preset pins manual mode with a resident DiT so exact/lossless/high comparisons do not measure an offload-policy change. |
 | `wan21-t2v-1.3b` | `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` | No | Registered one-GPU 832x480, 81-frame Wan2.1 baseline at 50 steps and guidance 3.0. Keep it separate from FastWan and TurboWan because the longer schedule changes the end-to-end weight of VAE optimizations. |
 | `wan21-t2v-14b` | `Wan-AI/Wan2.1-T2V-14B-Diffusers` | No | Cookbook-aligned four-GPU CFG/Ulysses baseline at 832x480, 81 frames, 50 steps, and guidance 5.0. Text encoding stays CPU-offloaded as in the documented deployment command. |
 | `wan21-i2v-14b-480p` | `Wan-AI/Wan2.1-I2V-14B-480P-Diffusers` | No | Four-GPU CFG/Ulysses image-conditioned baseline at 832x480, 81 frames, 50 steps, and guidance 5.0. Uses the shared cat fixture and its motion prompt. |
@@ -669,10 +673,10 @@ a zero-exit run if either the requested perf dump or generated media is absent:
 some generation failures are reported through the response payload without a
 nonzero process exit.
 
-For `quality=lossless`, compare saved artifact hashes and require byte equality
-for a claimed lossless fast path or BCG change. For `quality=extra-high` and
+For `quality=exact`, compare saved artifact hashes and require byte equality
+for a claimed lossless fast path or BCG change. For `quality=lossless` and
 `quality=high`, keep the
-lossless artifact as ground truth and report both aggregate and worst-frame
+`exact` artifact as ground truth and report both aggregate and worst-frame
 SSIM/PSNR. Repository defaults are SSIM 0.95 / PSNR 28 dB for images and SSIM
 0.92 / PSNR 24 dB for videos; checked-in model/hardware consistency metadata
 may override them. Always inspect the image or a start/middle/end video contact
@@ -791,7 +795,7 @@ the known mainline families.
 | `to_q -> to_k -> to_v` on NVFP4 or Nunchaku FLUX-family checkpoints | Treat as a packed-QKV fast-path miss or checkpoint-format mismatch |
 | `rmsnorm_scale` or `rmsnorm_tanh_residual` missing on Z-Image | Check the bf16-native Triton eligibility guards before proposing a new fusion |
 | FLUX.1, GLM-Image, or SANA shows separate LayerNorm plus adaLN elementwise kernels | Check the bit-exact `modulate_scale_shift` and `fused_layernorm_modulate` guards/self-test before proposing another norm fusion |
-| `quality=extra-high` or `quality=high` shows the same FLUX/GLM DiT or FLUX-family/Wan VAE chain as `lossless` | Check whether the request-scoped quality gate mounted and whether every site passed its all-or-nothing compatibility checks |
+| `quality=lossless` or `quality=high` shows the same FLUX/GLM DiT or FLUX-family/Wan VAE chain as `exact` | Check whether the request-scoped quality gate mounted and whether every site passed its all-or-nothing compatibility checks |
 | LTX-2 split RoPE appears as a long PyTorch elementwise chain | Check the `apply_ltx2_split_rotary_emb` Triton path and its shape guards |
 | Wan decode is dominated by causal `cat + pad + contiguous`, feature-cache copies, or `repeat_interleave + permute + add` | Check the bit-exact Wan causal-cache and DupUp3D data-movement kernels before writing a new decoder kernel |
 | masked attention spends time packing/unpacking Q/K/V | Check whether fused varlen USP pack/scatter should have engaged |
@@ -824,12 +828,12 @@ This skill intentionally stops here. It tells you whether you are looking at:
 - [ ] fixed-shape baseline perf dump saved
 - [ ] fixed-shape new perf dump saved
 - [ ] quality/BCG applicability matrix attempted on one GPU set
-- [ ] BCG rows show capture and no disable/failure/signature-miss/late-quality-fusion marker
+- [ ] BCG rows show capture and no disable/failure/signature-miss/no-captured-graph marker
 - [ ] request shape, seed, steps, guidance, topology, residency, and synchronized stage profiling match
 - [ ] `compare_perf.py` table generated
 - [ ] one representative `torch.profiler` trace saved
 - [ ] hotspot classified against `existing-fast-paths.md`
-- [ ] lossless artifact hash is exact; extra-high/high aggregate and worst-frame SSIM/PSNR pass the checked-in threshold
+- [ ] `exact` artifact hash is byte-identical; lossless/high aggregate and worst-frame SSIM/PSNR pass the checked-in threshold
 - [ ] reference image or start/middle/end video contact sheet checked visually
 - [ ] any PR claim has repeated saved-request e2e improvement >= 1.5%
 - [ ] task-owned checkpoint cache cleaned and ledger shows zero residual weight files

@@ -1,18 +1,25 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 import msgspec
 import torch
 
 from sglang.kernels.ops.speculative.lilicorr import MAX_FUSED_CANDIDATE_TOPK
+from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.environ import envs
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.models.dflash import candidate_topk
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.speculative.dflash_utils import _get_dflash_config
-from sglang.srt.speculative.dspark_components.dspark_draft import resolve_greedy_mask
+from sglang.srt.speculative.dspark_components.dspark_draft import (
+    ForceGreedy,
+    resolve_greedy_rows_by_slot,
+)
+
+if TYPE_CHECKING:
+    from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
 
 logger = logging.getLogger(__name__)
 
@@ -179,7 +186,7 @@ def propose_lilicorr_block(
     lm_head,
     embed_tokens,
     anchor: Optional[torch.Tensor],
-    sampling_info=None,
+    sampling_info,
     sampling_enabled: bool = False,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     bs, block_size, hidden_size = draft_hidden.shape
@@ -193,7 +200,7 @@ def propose_lilicorr_block(
     )
     candidate_tokens = candidate_tokens.view(bs, slots, int(head.candidate_topk))
 
-    feat = int(head.context_proj.in_features)
+    feat = int(head.context_proj.input_size)
     if anchor is None or int(anchor.shape[0]) != bs:
         # The batch resized since the anchor write; score invalid rather than misaligned.
         anchor_hidden = torch.zeros(
@@ -214,13 +221,13 @@ def propose_lilicorr_block(
         anchor_valid=anchor_valid,
     )
     device = draft_hidden.device
-    if sampling_enabled and sampling_info is not None:
+    if sampling_enabled:
         # A greedy row's temperature may be 0, and it divides before greedy_mask applies.
         temperatures = sampling_info.temperatures.view(-1)[:bs].float().clamp_min(1e-5)
     else:
         temperatures = torch.ones(bs, dtype=torch.float32, device=device)
     greedy_mask = (
-        resolve_greedy_mask(bs=bs, sampling_info=sampling_info, device=device)
+        (sampling_info.top_ks <= 1).view(-1)
         if sampling_enabled
         else torch.ones(bs, dtype=torch.bool, device=device)
     )
@@ -246,9 +253,11 @@ class LiLiCorrDraftSampler:
         max_bs: int,
         anchor_features: int,
         sampling_enabled: bool,
+        sampling_params_table: SamplingParamsTable,
     ) -> None:
         self.head = head
         self.sampling_enabled = bool(sampling_enabled)
+        self.sampling_params_table = sampling_params_table
         self.embed_tokens = embed_tokens
         self.lm_head = lm_head
         self.block_size = int(block_size)
@@ -258,7 +267,7 @@ class LiLiCorrDraftSampler:
 
         # From the head, not from lm_head.weight: a quantized head's weight is packed,
         # so its dtype is not the dtype these buffers carry.
-        anchor_row = next(head.parameters())
+        anchor_row = head.slot_embedding
         device, dtype = anchor_row.device, anchor_row.dtype
         max_rows = self.max_bs * self.slots
 
@@ -267,8 +276,16 @@ class LiLiCorrDraftSampler:
             (self.max_bs, int(anchor_features)), dtype=dtype, device=device
         )
         self.anchor_valid = torch.zeros((self.max_bs,), dtype=torch.bool, device=device)
-        self.token_table = head.build_token_table(embed_tokens)
+        # Candidates carry global ids, so every rank holds the whole table.
+        token_table = head.build_token_table(embed_tokens)
+        if token_table is not None and getattr(embed_tokens, "tp_size", 1) > 1:
+            token_table = tensor_model_parallel_all_gather(token_table, dim=0)
+            assert token_table.shape[0] == embed_tokens.org_vocab_size_padded
+        self.token_table = token_table
 
+        # Read from the batch's slots by the graph when sampling; greedy at
+        # temperature 1 otherwise.
+        self._force_greedy = ForceGreedy(device)
         self.temperatures = torch.ones(
             (self.max_bs,), dtype=torch.float32, device=device
         )
@@ -296,25 +313,12 @@ class LiLiCorrDraftSampler:
             self.anchor[count:].zero_()
             self.anchor_valid[count:].fill_(False)
 
-    def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
-        if not self.sampling_enabled:
-            return
-        if sampling_info is None:
-            self.temperatures[:bs].fill_(1.0)
-            self.greedy_mask[:bs].fill_(True)
-            return
-        torch.clamp(
-            sampling_info.temperatures.view(-1)[:bs].to(torch.float32),
-            min=1e-5,
-            out=self.temperatures[:bs],
-        )
-        self.greedy_mask[:bs].copy_(
-            resolve_greedy_mask(
-                bs=bs, sampling_info=sampling_info, device=self.greedy_mask.device
-            )
-        )
+    def prepare_step(self, *, bs: int, sampling_info) -> None:
+        self._force_greedy.set(sampling_info.facts.all_greedy)
 
-    def __call__(self, hidden_states: torch.Tensor, input_ids=None) -> None:
+    def __call__(
+        self, hidden_states: torch.Tensor, input_ids, req_pool_indices
+    ) -> None:
         del input_ids
         bs = hidden_states.shape[0] // self.block_size
         rows = bs * self.slots
@@ -323,6 +327,14 @@ class LiLiCorrDraftSampler:
             raise RuntimeError(
                 f"LiLiCorrDraftSampler was built for max_bs={self.max_bs} but the draft "
                 f"graph replayed at bs={bs}; its static buffers are undersized."
+            )
+        if self.sampling_enabled:
+            resolve_greedy_rows_by_slot(
+                self.sampling_params_table,
+                req_pool_indices[:bs],
+                force_greedy=self._force_greedy.flag,
+                temperatures=self.temperatures[:bs],
+                greedy_mask=self.greedy_mask[:bs],
             )
         hidden_size = hidden_states.shape[-1]
         pass_hidden = hidden_states.view(bs, self.block_size, hidden_size)[:, 1:, :]
@@ -375,6 +387,7 @@ def build_lilicorr_draft_sampler(
     embed_tokens,
     lm_head,
     block_size: int,
+    sampling_params_table: SamplingParamsTable,
     sampling_enabled: bool = False,
 ) -> Optional[LiLiCorrDraftSampler]:
     def eager(reason: str) -> None:
@@ -386,16 +399,13 @@ def build_lilicorr_draft_sampler(
         )
         return None
 
-    tp_group = get_parallel().tp_group
-    if int(tp_group.world_size) != 1:
-        return eager("tp>1")
     batch_sizes = draft_graph_batch_sizes()
     if not batch_sizes:
         return eager("no draft graph batch sizes to size the static buffers from")
     max_bs = batch_sizes[-1]
 
     reject_added_vocab(lm_head)
-    parameter = next(head.parameters())
+    parameter = head.slot_embedding
     head.materialize_inference_buffers(parameter.device, parameter.dtype)
 
     sampler = LiLiCorrDraftSampler(
@@ -404,8 +414,9 @@ def build_lilicorr_draft_sampler(
         lm_head=lm_head,
         block_size=int(block_size),
         max_bs=int(max_bs),
-        anchor_features=int(draft_model.fc.out_features),
+        anchor_features=int(draft_model.fc.output_size),
         sampling_enabled=sampling_enabled,
+        sampling_params_table=sampling_params_table,
     )
     logger.info(
         "LiLiCorr select folded into the draft cuda graph: max_bs=%d block_size=%d K=%d.",

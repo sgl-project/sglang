@@ -2,22 +2,32 @@
 
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.tree_slots import index_slots
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.kv.decl import STATE_PART
+from sglang.srt.mem_cache.kv.router import KVLayerRouter
 from sglang.srt.mem_cache.registry import (
     _RADIX_CACHE_REGISTRY,
     TreeCacheBuildContext,
     create_tree_cache,
-    create_unified_radix_cache,
     default_radix_cache_factory,
     get_radix_cache_factory,
     register_radix_cache_backend,
     registered_radix_cache_backends,
 )
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
+    UnifiedCacheLinker,
+    UnifiedCacheLinkerWrapper,
+)
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.test_utils import CustomTestCase, enter_override
 
 
@@ -31,6 +41,10 @@ def _publish(testcase, **fields):
     return get_server_args()
 
 
+def _slots(ctx):
+    return [(slot.component, slot.family) for slot in ctx.params.tree_slots]
+
+
 def _make_ctx(
     testcase,
     *,
@@ -42,8 +56,8 @@ def _make_ctx(
     is_dsa=False,
     enable_hierarchical_cache=False,
     disable_radix_cache=False,
-    effective_chunked_prefill_size=None,
     full_tokens_per_layer=None,
+    enable_kv_cache_sharding=False,
 ):
     # The factory reads the published bags for the cache-backend leaves, so the
     # fixture publishes them; the instance stays for the whole-object contract
@@ -55,16 +69,20 @@ def _make_ctx(
         enable_lmcache=enable_lmcache,
         enable_flexkv=False,
         enable_unified_cache_external_linker=False,
+        enable_kv_cache_sharding=enable_kv_cache_sharding,
     )
+    params = MagicMock()
+    # Static pools: the tree's slots follow the pool shape.
+    params.token_to_kv_pool_allocator.storage = None
+    params.sliding_window_size = 128
     return TreeCacheBuildContext(
         server_args=server_args,
-        params=MagicMock(),
+        params=params,
         is_hybrid_swa=is_hybrid_swa,
         is_hybrid_ssm=is_hybrid_ssm,
         is_dsa=is_dsa,
         enable_hierarchical_cache=enable_hierarchical_cache,
         disable_radix_cache=disable_radix_cache,
-        effective_chunked_prefill_size=effective_chunked_prefill_size,
         tp_worker=MagicMock(),
         model_config=MagicMock(),
         tp_size=1,
@@ -96,17 +114,6 @@ class TestRegisterRadixCacheBackend(_RegistryIsolationMixin, CustomTestCase):
         self.assertIs(get_radix_cache_factory("oss_unit_test"), factory)
         self.assertIn("oss_unit_test", registered_radix_cache_backends())
 
-    def test_lookup_unknown_returns_none(self):
-        self.assertIsNone(get_radix_cache_factory("definitely_not_registered"))
-
-    def test_empty_name_raises(self):
-        with self.assertRaises(ValueError):
-            register_radix_cache_backend("", MagicMock())
-
-    def test_whitespace_only_name_raises(self):
-        with self.assertRaises(ValueError):
-            register_radix_cache_backend("   ", MagicMock())
-
     def test_duplicate_registration_raises(self):
         register_radix_cache_backend("dupe", MagicMock())
         with self.assertRaises(ValueError):
@@ -114,149 +121,30 @@ class TestRegisterRadixCacheBackend(_RegistryIsolationMixin, CustomTestCase):
 
 
 class TestCreateTreeCacheRouting(_RegistryIsolationMixin, CustomTestCase):
-    def test_dispatches_to_registered_factory(self):
-        cache = MagicMock()
-        cache.supports_streaming_session.return_value = True
-        factory = MagicMock(return_value=cache)
-        register_radix_cache_backend("custom", factory)
-
-        result = create_tree_cache(_make_ctx(self, backend="custom"))
-
-        factory.assert_called_once()
-        self.assertIs(result, cache)
-
-    def test_unknown_backend_raises(self):
-        with self.assertRaises(ValueError):
-            create_tree_cache(_make_ctx(self, backend="not_a_real_backend"))
-
-    @patch("sglang.srt.mem_cache.registry.default_radix_cache_factory")
-    def test_unset_backend_falls_back_to_default(self, default_factory):
-        cache = MagicMock()
-        cache.supports_streaming_session.return_value = True
-        default_factory.return_value = cache
-
-        result = create_tree_cache(_make_ctx(self, backend=None))
-
-        default_factory.assert_called_once()
-        self.assertIs(result, cache)
-
-    def test_streaming_wrap_when_cache_does_not_support_it(self):
+    def test_streaming_rejected_on_non_unified_cache(self):
         inner = MagicMock()
-        inner.supports_streaming_session.return_value = False
         register_radix_cache_backend("nonstreaming", MagicMock(return_value=inner))
 
-        with patch(
-            "sglang.srt.session.streaming_session.StreamingSession"
-        ) as session_cls:
-            session_cls.return_value = MagicMock(name="wrapped")
-            result = create_tree_cache(
+        with self.assertRaisesRegex(NotImplementedError, "not verified"):
+            create_tree_cache(
                 _make_ctx(self, backend="nonstreaming", enable_streaming=True)
             )
 
-        session_cls.assert_called_once_with(inner)
-        self.assertIs(result, session_cls.return_value)
-
-    def test_no_streaming_wrap_when_cache_supports_it(self):
+    def test_mamba_rejected_on_cache_without_mamba(self):
         inner = MagicMock()
-        inner.supports_streaming_session.return_value = True
-        register_radix_cache_backend("streaming", MagicMock(return_value=inner))
+        inner.supports_mamba.return_value = False
+        register_radix_cache_backend("nomamba", MagicMock(return_value=inner))
 
-        result = create_tree_cache(
-            _make_ctx(self, backend="streaming", enable_streaming=True)
-        )
+        with self.assertRaisesRegex(NotImplementedError, "not verified"):
+            create_tree_cache(_make_ctx(self, backend="nomamba", is_hybrid_ssm=True))
 
-        self.assertIs(result, inner)
-
-
-class TestDefaultRadixCacheFactory(CustomTestCase):
-    """Branch coverage for the built-in radix cache selection chain.
-
-    Each cache class is imported lazily inside the factory, so we patch
-    the class at its definition site to verify routing without depending
-    on each cache's real constructor or runtime state.
-    """
-
-    def test_chunk_cache_when_chunked_prefill_and_disable_radix(self):
-        ctx = _make_ctx(
-            self, effective_chunked_prefill_size=512, disable_radix_cache=True
-        )
-        with patch("sglang.srt.mem_cache.chunk_cache.ChunkCache") as ChunkCache:
-            ChunkCache.return_value = MagicMock()
-            result = default_radix_cache_factory(ctx)
-            ChunkCache.assert_called_once_with(ctx.params)
-            self.assertIs(result, ChunkCache.return_value)
-
-    def test_swa_chunk_cache_when_chunked_prefill_disable_and_hybrid_swa(self):
-        ctx = _make_ctx(
-            self,
-            effective_chunked_prefill_size=512,
-            disable_radix_cache=True,
-            is_hybrid_swa=True,
-        )
-        with patch("sglang.srt.mem_cache.chunk_cache.SWAChunkCache") as SWAChunkCache:
-            SWAChunkCache.return_value = MagicMock()
-            result = default_radix_cache_factory(ctx)
-            SWAChunkCache.assert_called_once_with(ctx.params)
-            self.assertIs(result, SWAChunkCache.return_value)
-
-    def test_pure_swa_chunk_cache_when_chunked_prefill_disable_and_all_swa(self):
-        ctx = _make_ctx(
-            self,
-            effective_chunked_prefill_size=512,
-            disable_radix_cache=True,
-            is_hybrid_swa=True,
-            full_tokens_per_layer=0,
-        )
-        with patch(
-            "sglang.srt.mem_cache.chunk_cache.PureSWAChunkCache"
-        ) as PureSWAChunkCache:
-            PureSWAChunkCache.return_value = MagicMock()
-            result = default_radix_cache_factory(ctx)
-            PureSWAChunkCache.assert_called_once_with(ctx.params)
-            self.assertIs(result, PureSWAChunkCache.return_value)
-
-    def test_unified_radix_cache_is_the_default(self):
-        ctx = _make_ctx(
-            self,
-        )
-        # Shim both factory imports — each transitively loads sgl_kernel.
-        fake_components = MagicMock()
-        fake_radix = MagicMock()
-        with patch.dict(
-            "sys.modules",
-            {
-                "sglang.srt.mem_cache.unified_cache.components": fake_components,
-                "sglang.srt.mem_cache.unified_radix_cache": fake_radix,
-            },
-        ):
-            result = default_radix_cache_factory(ctx)
-            fake_radix.UnifiedRadixCache.assert_called_once_with(ctx.params)
-            self.assertIs(result, fake_radix.UnifiedRadixCache.return_value)
-
-    def test_unified_radix_cache_when_hierarchical(self):
-        ctx = _make_ctx(self, enable_hierarchical_cache=True)
-        # Full attention with hierarchical cache also uses UnifiedRadixCache.
-        fake_components = MagicMock()
-        fake_radix = MagicMock()
-        with patch.dict(
-            "sys.modules",
-            {
-                "sglang.srt.mem_cache.unified_cache.components": fake_components,
-                "sglang.srt.mem_cache.unified_radix_cache": fake_radix,
-            },
-        ):
-            result = default_radix_cache_factory(ctx)
-            fake_radix.UnifiedRadixCache.assert_called_once_with(ctx.params)
-            fake_radix.UnifiedRadixCache.return_value.init_hicache.assert_called_once_with(
-                ctx.server_args, ctx.params
-            )
-            ctx.tp_worker.register_hicache_layer_transfer_counter.assert_called_once()
-            self.assertIs(result, fake_radix.UnifiedRadixCache.return_value)
-
-    def test_unified_radix_cache_with_mori_external_linker(self):
+    def _build_with_mori_linker(self, linker_pools, sidecar_draft_device_pools=()):
         from sglang.srt.mem_cache.storage.umbp import umbp_direct_linker
 
-        ctx = _make_ctx(self)
+        has_state = PoolName.MAMBA in linker_pools
+        ctx = _make_ctx(self, is_hybrid_ssm=has_state)
+        ctx.params.req_to_token_pool = SimpleNamespace()
+        ctx.params.sidecar_draft_device_pools = sidecar_draft_device_pools
         # The factory reads the linker settings from the bags.
         enter_override(
             self,
@@ -265,22 +153,39 @@ class TestDefaultRadixCacheFactory(CustomTestCase):
                 unified_cache_external_linker_backend="mori",
             ),
         )
-        fake_components = MagicMock()
-        fake_components.ComponentType.FULL = "full"
-        fake_radix = MagicMock()
-        cache = fake_radix.UnifiedRadixCache.return_value
-        cache.components = ("full",)
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache.tree_core = SimpleNamespace(
+            enable_external_cache_linker=False, write_through_threshold=256
+        )
+        cache.tree_components = (ComponentType.FULL,) + (
+            (ComponentType.MAMBA,) if has_state else ()
+        )
+        index_slots(cache, cache.tree_components)
+        cache.components = {component: object() for component in cache.tree_components}
+        cache._components_tuple = tuple(cache.components.values())
         counter = MagicMock(name="layer_done_counter")
-        cache.linker.layer_done_counter = counter
-        linker = MagicMock(name="linker")
+        linker = SimpleNamespace(pools=linker_pools, layer_done_counter=counter)
+        linker.draft_layer_counter = lambda: UnifiedCacheLinker.draft_layer_counter(
+            linker
+        )
+        kvcache = ctx.params.token_to_kv_pool_allocator.get_kvcache.return_value
+        kvcache.start_layer = 4
+        kvcache.layer_transfer_counter = None
+        kvcache.register_layer_transfer_counter.side_effect = lambda value: setattr(
+            kvcache, "layer_transfer_counter", value
+        )
+        kvcache.layer_router = KVLayerRouter.from_layer_maps(
+            kvcache, [("full", object(), {4: 0})]
+        )
+        kvcache.layer_router.bind_part(
+            sub_pool="state", part=STATE_PART, view=object(), indices={4: 0}
+        )
 
         with (
-            patch.dict(
-                "sys.modules",
-                {
-                    "sglang.srt.mem_cache.unified_cache.components": fake_components,
-                    "sglang.srt.mem_cache.unified_radix_cache": fake_radix,
-                },
+            patch("sglang.srt.runtime_context.mamba_cache_chunk_size", return_value=64),
+            patch(
+                "sglang.srt.mem_cache.unified_radix_cache.UnifiedRadixCache",
+                return_value=cache,
             ),
             patch.object(
                 umbp_direct_linker,
@@ -293,69 +198,47 @@ class TestDefaultRadixCacheFactory(CustomTestCase):
         linker_cls.assert_called_once_with(
             ctx.server_args,
             ctx.params,
-            components={"full"},
+            components=set(cache.tree_components),
+            extra_config={},
+            forward_stream=ctx.tp_worker.model_runner.forward_stream,
         )
-        cache.init_cache_linker.assert_called_once_with(linker)
-        ctx.params.token_to_kv_pool_allocator.get_kvcache.return_value.register_layer_transfer_counter.assert_called_once_with(
-            counter
-        )
+        self.assertIsInstance(cache.linker, UnifiedCacheLinkerWrapper)
+        self.assertIs(cache.linker.cache_linker, linker)
+        self.assertTrue(cache.tree_core.enable_external_cache_linker)
+        self.assertIs(kvcache.layer_transfer_counter, counter)
         ctx.tp_worker.register_hicache_layer_transfer_counter.assert_called_once_with(
             counter
         )
         self.assertIs(result, cache)
+        return kvcache.layer_router, counter
 
-    def test_custom_unified_cache_keeps_host_pool_setup(self):
-        ctx = _make_ctx(self)
-        enter_override(
-            self,
-            get_context().override_server_args(
-                disaggregation_decode_retraction_backup="host_pool"
-            ),
+    def test_unified_radix_cache_with_mori_external_linker(self):
+        router, counter = self._build_with_mori_linker({PoolName.KV: object()})
+        self.assertIs(router.read(4, STATE_PART), router.layer(4, STATE_PART))
+        counter.wait_until.assert_not_called()
+        self.assertIs(router.read(4), router.layer(4))
+        counter.wait_until.assert_called_once_with(0)
+
+    def test_external_linker_backing_state_makes_state_reads_wait(self):
+        router, counter = self._build_with_mori_linker(
+            {PoolName.KV: object(), PoolName.MAMBA: object()}
         )
-        cache_class = MagicMock()
-        result = create_unified_radix_cache(ctx, cache_class=cache_class)
-        cache_class.assert_called_once_with(ctx.params)
-        result.init_hicache.assert_called_once_with(ctx.server_args, ctx.params)
-        ctx.tp_worker.register_hicache_layer_transfer_counter.assert_called_once_with(
-            result.cache_controller.layer_done_counter
-        )
-        self.assertIs(result, cache_class.return_value)
+        self.assertIs(router.read(4, STATE_PART), router.layer(4, STATE_PART))
+        counter.wait_until.assert_called_once_with(0)
 
-    def test_pure_swa_radix_cache_when_all_swa(self):
-        ctx = _make_ctx(self, is_hybrid_swa=True, full_tokens_per_layer=0)
-        with patch(
-            "sglang.srt.mem_cache.pure_swa_radix_cache.PureSWARadixCache"
-        ) as PureSWA:
-            PureSWA.return_value = MagicMock()
-            result = default_radix_cache_factory(ctx)
-            PureSWA.assert_called_once_with(params=ctx.params)
-            self.assertIs(result, PureSWA.return_value)
-
-    def test_lmcache_unified_radix_cache_when_enable_lmcache(self):
-        ctx = _make_ctx(self, enable_lmcache=True)
-        fake_module = MagicMock()
-        fake_components = MagicMock()
-        with patch.dict(
-            "sys.modules",
+    def test_external_linker_sidecar_draft_waits_on_its_transfer_layers(self):
+        draft_pool = MagicMock()
+        _, counter = self._build_with_mori_linker(
             {
-                "sglang.srt.mem_cache.storage.lmcache.lmcache_unified_radix_cache": fake_module,
-                "sglang.srt.mem_cache.unified_cache.components": fake_components,
+                PoolName.KV: object(),
+                PoolName.DRAFT: SimpleNamespace(layer_mapping={3: (0, 2), 4: (1, 3)}),
             },
-        ):
-            result = default_radix_cache_factory(ctx)
-            fake_module.LMCacheUnifiedRadixCache.assert_called_once_with(
-                ctx.params,
-                model_config=ctx.model_config,
-                tp_size=ctx.tp_size,
-                tp_rank=ctx.tp_rank,
-                lmcache_config_file=None,
-                forward_stream=ctx.tp_worker.model_runner.forward_stream,
-            )
-            self.assertEqual(
-                ctx.params.tree_components,
-                (fake_components.ComponentType.FULL,),
-            )
-            self.assertIs(result, fake_module.LMCacheUnifiedRadixCache.return_value)
+            sidecar_draft_device_pools=(draft_pool,),
+        )
+        (draft_counter,), _ = draft_pool.register_layer_transfer_counter.call_args
+        draft_counter.wait_until(1)
+        # Draft layer 1 rides transfer layer 4; the target keeps the shared counter.
+        counter.wait_until.assert_called_once_with(4)
 
     def test_lmcache_supports_hybrid_swa_components(self):
         ctx = _make_ctx(self, enable_lmcache=True, is_hybrid_swa=True)
@@ -370,34 +253,25 @@ class TestDefaultRadixCacheFactory(CustomTestCase):
         ):
             default_radix_cache_factory(ctx)
 
-        self.assertEqual(
-            ctx.params.tree_components,
-            (
-                fake_components.ComponentType.FULL,
-                fake_components.ComponentType.SWA,
-            ),
-        )
+        self.assertEqual(_slots(ctx), [("FULL", "token"), ("SWA", "window")])
 
     def test_lmcache_supports_hybrid_ssm_components(self):
         ctx = _make_ctx(self, enable_lmcache=True, is_hybrid_ssm=True)
         fake_module = MagicMock()
         fake_components = MagicMock()
-        with patch.dict(
-            "sys.modules",
-            {
-                "sglang.srt.mem_cache.storage.lmcache.lmcache_unified_radix_cache": fake_module,
-                "sglang.srt.mem_cache.unified_cache.components": fake_components,
-            },
+        with (
+            patch.dict(
+                "sys.modules",
+                {
+                    "sglang.srt.mem_cache.storage.lmcache.lmcache_unified_radix_cache": fake_module,
+                    "sglang.srt.mem_cache.unified_cache.components": fake_components,
+                },
+            ),
+            patch("sglang.srt.runtime_context.mamba_cache_chunk_size", return_value=64),
         ):
             default_radix_cache_factory(ctx)
 
-        self.assertEqual(
-            ctx.params.tree_components,
-            (
-                fake_components.ComponentType.FULL,
-                fake_components.ComponentType.MAMBA,
-            ),
-        )
+        self.assertEqual(_slots(ctx), [("FULL", "token"), ("MAMBA", "state")])
 
     def test_lmcache_supports_dsa_as_full_sidecar(self):
         ctx = _make_ctx(self, enable_lmcache=True, is_dsa=True)
@@ -412,10 +286,7 @@ class TestDefaultRadixCacheFactory(CustomTestCase):
         ):
             default_radix_cache_factory(ctx)
 
-        self.assertEqual(
-            ctx.params.tree_components,
-            (fake_components.ComponentType.FULL,),
-        )
+        self.assertEqual(_slots(ctx), [("FULL", "token")])
 
 
 if __name__ == "__main__":

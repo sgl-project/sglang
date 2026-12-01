@@ -18,20 +18,18 @@ from sglang.srt.layers.layer_boundary import (
 )
 from sglang.srt.layers.layer_boundary.contracts import BatchVariant, StageKind
 from sglang.srt.layers.layer_boundary.output import UnreducedOutput
-from sglang.srt.layers.layer_boundary.residual.access import add_to_output
 from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD
 from sglang.srt.layers.layer_boundary.residual.stream import (
-    DeclaredSum,
     OwedOutput,
     ResidualStream,
 )
 from sglang.srt.layers.layer_boundary.stage import StageBoundary
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.boundary_fixtures import prepare_attention, stub_plan, stub_stage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class TestResidualStream(CustomTestCase):
@@ -46,6 +44,8 @@ class TestResidualStream(CustomTestCase):
 
     def test_written_input_does_not_repeat_first_stage_initialization(self):
         class Read:
+            completing_fusions = ()
+            bind = None
             is_plain_norm = False
             enters = 0
 
@@ -67,7 +67,7 @@ class TestResidualStream(CustomTestCase):
         steps = StagePath(EntryPath(boundary.prepare, rows), OutputContract(rows), None)
         stage = StageBoundary(
             SimpleNamespace(norm=None),
-            declaration=SimpleNamespace(kind=StageKind.ATTENTION),
+            declaration=SimpleNamespace(kind=StageKind.ATTENTION, row_transport=None),
         )
         value = torch.ones(2, 4)
         hidden, stream = stage._prepare(value, ResidualStream(), None, steps)
@@ -79,6 +79,8 @@ class TestResidualStream(CustomTestCase):
 
     def test_consumer_executes_the_carried_update_not_the_bound_producers(self):
         class Update:
+            bind = None
+            replay_update = None
             is_plain_add = False
             applied_at_exit = False
 
@@ -91,6 +93,8 @@ class TestResidualStream(CustomTestCase):
                 return value + residual + self.increment
 
         class Read:
+            completing_fusions = ()
+            bind = None
             is_plain_norm = False
 
             def update_and_read(self, update, value, residual, norm, **kwargs):
@@ -110,7 +114,7 @@ class TestResidualStream(CustomTestCase):
         steps = StagePath(EntryPath(boundary.prepare, rows), OutputContract(rows), None)
         stage = StageBoundary(
             SimpleNamespace(norm=None),
-            declaration=SimpleNamespace(kind=StageKind.ATTENTION),
+            declaration=SimpleNamespace(kind=StageKind.ATTENTION, row_transport=None),
         )
         for increment in (2, 7):
             with self.subTest(increment=increment):
@@ -139,7 +143,9 @@ class TestResidualStream(CustomTestCase):
                 update=SimpleNamespace(is_plain_add=False),
             )
 
-    def test_declared_sum_snapshot_and_pipeline_handoff_preserve_the_partial(self):
+    def test_a_declared_sum_s_snapshot_keeps_the_partial_and_its_export_completes_it(
+        self,
+    ):
         stream = ResidualStream(self.residual)
         hidden = stream.record(self.partial, PLAIN_ADD, declared_sum=SumGroup.TP)
         self.assertIsInstance(hidden, OwedOutput)
@@ -148,16 +154,15 @@ class TestResidualStream(CustomTestCase):
             return_value=self.group,
         ):
             snapshot = stream.snapshot(hidden)
-        torch.testing.assert_close(snapshot, torch.full((2, 4), 5.0))
-        torch.testing.assert_close(self.partial, torch.ones(2, 4))
-        wire, residual = stream.export(hidden, preserve_declared=True)
-        self.assertIs(wire, self.partial)
-        self.assertIsInstance(stream.pending.owed, DeclaredSum)
-        received, rebuilt = ResidualStream.from_handoff(
-            wire, residual, PLAIN_ADD, declared_sum=SumGroup.TP
-        )
-        self.assertIsInstance(received, OwedOutput)
-        self.assertIs(rebuilt.pending.owed.group, SumGroup.TP)
+            torch.testing.assert_close(snapshot, torch.full((2, 4), 5.0))
+            torch.testing.assert_close(self.partial, torch.ones(2, 4))
+            # A pipeline handoff sends it complete.
+            wire, residual = stream.export(hidden)
+        torch.testing.assert_close(wire, torch.full((2, 4), 2.0))
+        self.assertIsNone(stream.pending.owed)
+        received, rebuilt = ResidualStream.from_handoff(wire, residual, PLAIN_ADD)
+        self.assertIs(received, wire)
+        self.assertIsNone(rebuilt.pending.owed)
 
     def test_materialized_declared_sum_is_not_reduced_again(self):
         rows = Layout(frozenset())
@@ -209,7 +214,9 @@ class TestResidualStream(CustomTestCase):
             )
 
     def test_snapshot_rejects_stateful_update_without_touching_main_state(self):
-        update = SimpleNamespace(is_plain_add=False, update=Mock())
+        update = SimpleNamespace(
+            is_plain_add=False, update=Mock(), bind=None, replay_update=None
+        )
         stream = ResidualStream(self.residual)
         hidden = stream.record(UnreducedOutput(self.partial, group=self.group), update)
         with self.assertRaisesRegex(NotImplementedError, "plain residual update"):
@@ -250,7 +257,7 @@ class TestResidualStream(CustomTestCase):
         events = []
         outputs = AuxHiddenStateList()
 
-        def prepare(hidden, stream, batch, **kwargs):
+        def prepare(hidden, stream, batch, steps, **kwargs):
             events.append("add_norm")
             self.assertIsNone(stream.pending.owed)
             # A fused read returns both the norm output and its updated residual.
@@ -263,13 +270,15 @@ class TestResidualStream(CustomTestCase):
             outputs.capture(value, owned=owned)
 
         boundary.norm = None
-        stub_stage(boundary, StageKind.ATTENTION)._prepare_input = Mock(
-            side_effect=prepare
-        )
-        stub_stage(boundary, StageKind.ATTENTION).entry = lambda batch: SimpleNamespace(
+        stub_stage(boundary, StageKind.ATTENTION)._prepare = Mock(side_effect=prepare)
+        entry = SimpleNamespace(
             capture_move=None,
             capture_move_allocates=False,
             capture_preserves_residual=None,
+        )
+        stub_stage(boundary, StageKind.ATTENTION)._select = lambda hidden, batch: (
+            hidden,
+            SimpleNamespace(entry=entry),
         )
         output, stream = prepare_attention(
             stub_stage(boundary, StageKind.ATTENTION),
@@ -280,7 +289,7 @@ class TestResidualStream(CustomTestCase):
         )
         self.assertEqual(events, ["add_norm", "capture"])
         self.group.all_reduce.assert_called_once()
-        stub_stage(boundary, StageKind.ATTENTION)._prepare_input.assert_called_once()
+        stub_stage(boundary, StageKind.ATTENTION)._prepare.assert_called_once()
         torch.testing.assert_close(output, torch.full((2, 4), 15.0))
         torch.testing.assert_close(outputs[0], torch.full((2, 4), 5.0))
         stream.residual.zero_()
@@ -291,7 +300,7 @@ class TestResidualStream(CustomTestCase):
         extra = torch.full_like(self.partial, 7.0)
         outputs = AuxHiddenStateList()
 
-        def prepare(hidden, stream, batch, **kwargs):
+        def prepare(hidden, stream, batch, steps, **kwargs):
             self.assertEqual(len(outputs), 1)
             self.assertIs(kwargs["post_residual_addition"], extra)
             updated = hidden + stream.residual + extra
@@ -299,13 +308,15 @@ class TestResidualStream(CustomTestCase):
             return updated * 3, stream
 
         boundary.norm = None
-        stub_stage(boundary, StageKind.ATTENTION)._prepare_input = Mock(
-            side_effect=prepare
-        )
-        stub_stage(boundary, StageKind.ATTENTION).entry = lambda batch: SimpleNamespace(
+        stub_stage(boundary, StageKind.ATTENTION)._prepare = Mock(side_effect=prepare)
+        entry = SimpleNamespace(
             capture_move=None,
             capture_move_allocates=False,
             capture_preserves_residual=None,
+        )
+        stub_stage(boundary, StageKind.ATTENTION)._select = lambda hidden, batch: (
+            hidden,
+            SimpleNamespace(entry=entry),
         )
         output, _ = prepare_attention(
             stub_stage(boundary, StageKind.ATTENTION),
@@ -340,29 +351,6 @@ class TestResidualStream(CustomTestCase):
         torch.testing.assert_close(captured, expected)
         torch.testing.assert_close(shard, torch.full((2, 4), 3.0))
 
-    def test_final_capture_uses_the_norms_residual_result(self):
-        from sglang.srt.layers.layer_boundary.residual.access import final_norm_pair
-
-        outputs = AuxHiddenStateList()
-        updated = torch.full_like(self.partial, 5.0)
-        normalized = torch.full_like(self.partial, 13.0)
-        norm = Mock(return_value=(normalized, updated))
-        result = final_norm_pair(self.partial, self.residual, norm, outputs.capture)
-        self.assertIs(result, normalized)
-        norm.assert_called_once_with(self.partial, self.residual)
-        updated.zero_()
-        torch.testing.assert_close(outputs[0], torch.full((2, 4), 5.0))
-
-    def test_deepstack_adds_once_after_completing_the_sum(self):
-        hidden, stream = add_to_output(
-            self.hidden, self.stream, torch.full((2, 4), 7.0)
-        )
-        self.assertIs(stream, self.stream)
-        self.assertIs(stream.pending.value, hidden)
-        self.assertIs(stream.residual, self.residual)
-        torch.testing.assert_close(hidden, torch.full((2, 4), 9.0))
-        self.group.all_reduce.assert_called_once()
-
     def test_handles_cannot_cross_microbatches_or_be_reused_after_take(self):
         other = ResidualStream(self.residual.clone())
         other.record(UnreducedOutput(self.partial.clone(), group=self.group), PLAIN_ADD)
@@ -389,6 +377,8 @@ class TestResidualStream(CustomTestCase):
 
     def test_prepare_releases_the_consumed_contribution(self):
         class Read:
+            completing_fusions = ()
+            bind = None
             is_plain_norm = True
 
             def update_and_read(self, update, value, residual, norm, **kwargs):
@@ -404,7 +394,7 @@ class TestResidualStream(CustomTestCase):
         steps = StagePath(EntryPath(boundary.prepare, rows), OutputContract(rows), None)
         stage = StageBoundary(
             SimpleNamespace(norm=None),
-            declaration=SimpleNamespace(kind=StageKind.ATTENTION),
+            declaration=SimpleNamespace(kind=StageKind.ATTENTION, row_transport=None),
         )
         partial = torch.ones(4, 4)
         partial_ref = weakref.ref(partial)
@@ -462,6 +452,8 @@ class TestBatchStageOwnership(CustomTestCase):
         from sglang.srt.layers.layer_boundary.residual import batch
 
         class Read:
+            completing_fusions = ()
+            bind = None
             is_plain_norm = False
 
             def init_residual(self, value):

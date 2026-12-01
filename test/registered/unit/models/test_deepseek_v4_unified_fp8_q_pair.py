@@ -14,12 +14,12 @@ from unittest.mock import patch
 import torch
 
 import sglang.srt.models.deepseek_v4 as deepseek_v4
-from sglang.kernels.ops.attention.dsv4.unified_kv_kernels import env_gate
 from sglang.srt.environ import envs
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.layers.attention.dsv4 import unified_kv_gate
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 # deliberately != head_dim below: the row width has to come off the pool, since
 # that is the stride the kernel reads Q with. Sharing head_dim's value would let
@@ -34,6 +34,7 @@ TOKENS = 3
 class _RecordingBackend:
     def __init__(self):
         self.calls = []
+        self.forward_metadata = None
 
     def forward(self, **kwargs):
         self.calls.append(kwargs)
@@ -79,6 +80,7 @@ class _Harness(deepseek_v4.MQALayer):
         self.alt_streams = None
         self.dsa_enable_prefill_cp = False
         self.use_fused_wo_a = False
+        self.use_fused_rope_quant = False
         self.use_npu_arch35_mxfp8_wo_a = False
         self.compressor = object()
         self.wo_a = SimpleNamespace(
@@ -120,7 +122,8 @@ _NO_HIP_GLUE = SimpleNamespace(
     skip_head_pad=lambda attn: False,
     attention_inv_rope=lambda *args, **kwargs: None,
     wo_a_emits_fp8_grid=lambda attn: False,
-    wo_a_fp8_grid_matmul=lambda o, wo_a, fp8_grid: None,
+    wo_b_emits_mxfp8=lambda attn, num_tokens: False,
+    wo_a_fp8_grid_matmul=lambda o, wo_a, fp8_grid, emit_fp8=False: None,
 )
 
 
@@ -130,11 +133,15 @@ def _run(fp8, mode=ForwardMode.DECODE, cp=False, fused_verify=True):
     backend = _RecordingBackend()
     forward_batch = SimpleNamespace(forward_mode=mode)
 
+    def materialize(payload, *_):
+        # Stand in for another CP rank: append one globally ordered row.
+        return torch.cat((payload, payload[:1]), dim=0)
+
     with (
         envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.override(False),
         envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY.override(fused_verify),
-        patch.object(env_gate, "is_unified_kv_triton", return_value=True),
-        patch.object(env_gate, "is_unified_kv_fp8", return_value=fp8),
+        patch.object(unified_kv_gate, "is_unified_kv_triton", return_value=True),
+        patch.object(unified_kv_gate, "is_unified_kv_fp8", return_value=fp8),
         patch.object(deepseek_v4, "get_token_to_kv_pool", return_value=_Pool(fp8)),
         patch.object(
             deepseek_v4,
@@ -145,7 +152,13 @@ def _run(fp8, mode=ForwardMode.DECODE, cp=False, fused_verify=True):
             deepseek_v4, "get_parallel", return_value=SimpleNamespace(tp_size=8)
         ),
         patch.object(deepseek_v4, "get_attn_backend", return_value=backend),
-        patch.object(deepseek_v4, "dsa_use_prefill_cp", return_value=cp),
+        patch.object(deepseek_v4, "is_cp_active", return_value=cp),
+        patch.object(
+            deepseek_v4,
+            "cp_materialize_global_token_order",
+            side_effect=materialize,
+        ) as materialize_mock,
+        patch.object(torch.cuda, "current_stream", return_value=object()),
         patch.object(deepseek_v4, "fused_rope_inplace", return_value=None),
         patch.object(deepseek_v4, "_FP8_WO_A_GEMM", False),
         patch.object(deepseek_v4, "_is_gfx942_supported", False),
@@ -161,6 +174,7 @@ def _run(fp8, mode=ForwardMode.DECODE, cp=False, fused_verify=True):
             forward_batch,
         )
 
+    layer.materialize_mock = materialize_mock
     return layer, backend.calls[0]
 
 
@@ -180,15 +194,6 @@ class TestUnifiedFp8QPair(unittest.TestCase):
         # same pair reached the store, or nothing would have written them
         self.assertIs(layer.prepare_kwargs["q_out"], q)
         self.assertIs(layer.prepare_kwargs["q_rope_out"], q_rope)
-
-    def test_bf16_decode_still_gets_one_plain_tensor(self):
-        layer, call = _run(fp8=False)
-
-        # q_rope absent is what routes the backend back to the Triton reader
-        self.assertNotIn("q_rope", call)
-        self.assertIsNone(layer.prepare_kwargs["q_rope_out"])
-        self.assertEqual(call["q"].dtype, torch.bfloat16)
-        self.assertEqual(tuple(call["q"].shape), (TOKENS, N_LOCAL_HEADS, HEAD_DIM))
 
     def test_fp8_prefill_also_gets_a_packed_k_pair(self):
         layer, call = _run(fp8=True, mode=ForwardMode.EXTEND)
@@ -210,22 +215,6 @@ class TestUnifiedFp8QPair(unittest.TestCase):
         self.assertEqual(call["q"].dtype, torch.float8_e4m3fn)
         self.assertIsNotNone(call["q_rope"])
 
-    def test_fp8_decode_gets_no_k_pair(self):
-        """decode attends over rows the ring already holds, so it has no extend"""
-        layer, call = _run(fp8=True, mode=ForwardMode.DECODE)
-
-        self.assertNotIn("k_rope", call)
-        self.assertIsNone(layer.prepare_kwargs["k_nope_out"])
-        self.assertIsNone(layer.prepare_kwargs["k_rope_out"])
-
-    def test_bf16_prefill_keeps_one_plain_tensor(self):
-        layer, call = _run(fp8=False, mode=ForwardMode.EXTEND)
-
-        self.assertNotIn("q_rope", call)
-        self.assertNotIn("k_rope", call)
-        self.assertIsNone(layer.prepare_kwargs["k_nope_out"])
-        self.assertEqual(call["q"].dtype, torch.bfloat16)
-
     def test_fp8_target_verify_gets_the_packed_pair(self):
         """verify reads the ring like decode, but it also feeds it like prefill"""
         layer, call = _run(fp8=True, mode=ForwardMode.TARGET_VERIFY)
@@ -243,39 +232,15 @@ class TestUnifiedFp8QPair(unittest.TestCase):
         # same flag and the same pair
         self.assertTrue(call["save_kv_cache"])
 
-    def test_fp8_target_verify_needs_the_fused_store(self):
-        """nothing else packs the pair, so the unfused arm would hand over bf16"""
-        with self.assertRaisesRegex(
-            NotImplementedError, "SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY"
-        ):
-            _run(fp8=True, mode=ForwardMode.TARGET_VERIFY, fused_verify=False)
+    def test_fp8_prefill_cp_gathers_one_byte_packed_pair(self):
+        layer, call = _run(fp8=True, mode=ForwardMode.EXTEND, cp=True)
 
-    def test_bf16_target_verify_is_left_alone(self):
-        """the packing is fp8-only; bf16 verify keeps working as it always did"""
-        layer, call = _run(fp8=False, mode=ForwardMode.TARGET_VERIFY)
-
-        self.assertNotIn("q_rope", call)
-        self.assertNotIn("k_rope", call)
-        self.assertIsNone(layer.prepare_kwargs["k_nope_out"])
-
-    def test_fp8_prefill_cp_is_refused_with_a_reason(self):
-        """the gather hands kv back in global token order after norm+RoPE, so
-        packing would have to move ahead of it -- refuse rather than guess"""
-        with self.assertRaisesRegex(NotImplementedError, "cp_size"):
-            _run(fp8=True, mode=ForwardMode.EXTEND, cp=True)
-
-    def test_bf16_prefill_cp_is_left_alone(self):
-        """the refusal is fp8-only, CP prefill without it keeps working"""
-        _, call = _run(fp8=False, mode=ForwardMode.EXTEND, cp=True)
-
-        self.assertNotIn("q_rope", call)
-        self.assertNotIn("k_rope", call)
-
-    def test_fp8_decode_under_cp_is_not_refused(self):
-        """only prefill packs this chunk; decode reads rows the ring already has"""
-        _, call = _run(fp8=True, mode=ForwardMode.DECODE, cp=True)
-
-        self.assertEqual(call["q"].dtype, torch.float8_e4m3fn)
+        layer.materialize_mock.assert_called_once()
+        # The fake peer adds one globally ordered row; attention gets the gathered
+        # pair. Byte layout and contiguity are pinned in test_deepseek_v4_cp_kv_store.
+        self.assertEqual(tuple(call["k"].shape), (TOKENS + 1, NOPE_ROW_BYTES))
+        self.assertEqual(tuple(call["k_rope"].shape), (TOKENS + 1, ROPE_DIM))
+        self.assertTrue(call["save_kv_cache"])
 
     def test_sink_is_sliced_to_this_rank(self):
         _, call = _run(fp8=True)

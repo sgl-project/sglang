@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -8,7 +9,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=39, suite="base-a-test-cpu")
 
 TOPOLOGIES = {
     "tp": dict(tp_size=4),
@@ -41,9 +42,12 @@ class TestPrefillDelayerGather(CustomTestCase):
                     "sglang.srt.managers.prefill_delayer.all_gather_single",
                     side_effect=_all_gather_over_tp,
                 ),
+                get_parallel().override(
+                    tp_group=SimpleNamespace(cpu_group=None, device_group=None)
+                ),
             ):
                 delayer = PrefillDelayer(
-                    cpu_group=None, max_delay_passes=4, token_usage_low_watermark=None
+                    max_delay_passes=4, token_usage_low_watermark=None
                 )
                 info = delayer._gather_info(
                     local_prefillable=True,
@@ -51,11 +55,12 @@ class TestPrefillDelayerGather(CustomTestCase):
                     running_batch=3,
                     max_prefill_bs=4,
                     waiting_queue_len=5,
+                    queue_timeout_expired=True,
                 )
                 parallel = get_parallel()
                 dp_groups = parallel.num_dp_ranks if parallel.attn_dp_enabled else 1
                 ranks_per_dp_group = parallel.tp_size // dp_groups
-                local = torch.tensor([1, 0, 3, 4, 5])
+                local = torch.tensor([1, 0, 3, 4, 5, 1])
                 expected = torch.stack(
                     [local + 100 * g * ranks_per_dp_group for g in range(dp_groups)]
                 )
