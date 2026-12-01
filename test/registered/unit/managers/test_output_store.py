@@ -10,7 +10,6 @@ from types import SimpleNamespace
 
 import msgspec
 import numpy as np
-import pybase64
 import torch
 
 from radix_transfer_plugins import OutputStore, StorageBackend, StoreRef
@@ -30,6 +29,9 @@ from sglang.srt.managers.output_store import (  # noqa: E402
 from sglang.srt.managers.tokenizer_manager import (  # noqa: E402
     ReqState,
     TokenizerManager,
+)
+from sglang.srt.state_capturer.routed_experts_codec import (  # noqa: E402
+    decode_routed_experts,
 )
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
@@ -338,11 +340,12 @@ class TestDetokenizerReplayOutputs(CustomTestCase):
     def _handle(self, *, output_store_enabled):
         manager = DetokenizerManager.__new__(DetokenizerManager)
         manager.output_store_enabled = output_store_enabled
+        manager.init_routed_experts_encoder()
         recv_obj = SimpleNamespace(
             **{f.name: None for f in msgspec.structs.fields(BatchTokenIDOutput)}
         )
         recv_obj.rids = []
-        recv_obj.routed_experts = [torch.tensor([[1, 2]], dtype=torch.int32)]
+        recv_obj.routed_experts = [np.array([[[1, 2]]], dtype=np.uint8)]
         return manager.handle_batch_token_id_out(recv_obj), recv_obj.routed_experts
 
     def test_tensors_skip_base64_only_when_store_enabled(self):
@@ -351,10 +354,8 @@ class TestDetokenizerReplayOutputs(CustomTestCase):
         self.assertIs(out.routed_experts_raw, tensors)
 
         out, tensors = self._handle(output_store_enabled=False)
-        self.assertEqual(
-            out.routed_experts,
-            [pybase64.b64encode(tensors[0].numpy().tobytes()).decode("utf-8")],
-        )
+        (payload,) = out.routed_experts
+        np.testing.assert_array_equal(decode_routed_experts(payload), tensors[0])
         self.assertIsNone(out.routed_experts_raw)
 
 

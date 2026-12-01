@@ -279,7 +279,11 @@ class TestOutputRankHostCache(CustomTestCase):
         output_rank = self._capturer(attn_tp_rank=0)
         self.assertTrue(output_rank.has_host_cache)
         self.assertIsNone(self._run_forward(output_rank, topk))
-        self.assertTrue(torch.equal(self._read(output_rank), topk[1:4]))
+        # The capturer keeps each row sorted; replay reads only the expert set.
+        rows = self._read(output_rank)
+        self.assertTrue(
+            torch.equal(rows.to(torch.int32), topk[1:4].sort(dim=-1).values)
+        )
 
         other_rank = self._capturer(attn_tp_rank=1)
         self.assertFalse(other_rank.has_host_cache)
