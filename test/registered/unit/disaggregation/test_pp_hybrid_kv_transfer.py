@@ -181,8 +181,12 @@ def _npu_mla_pool(
     pool.indexer_layer_ids = tuple(indexer_layer_ids)
 
     def buffers(layer_ids, group):
+        # Match the real stacked [layer, page, token, head, dim] storage.
         # Distinct contents expose pairing the right layer with the wrong group.
-        return [torch.full((2, 2, 1, 4), group * 16 + lid) for lid in layer_ids]
+        result = torch.empty((len(layer_ids), 2, 2, 1, 4), dtype=torch.int64)
+        for row, layer_id in zip(result, layer_ids):
+            row.fill_(group * 16 + layer_id)
+        return result
 
     layers = range(start_layer, start_layer + layer_num)
     pool.k_buffer = buffers(layers, 0)

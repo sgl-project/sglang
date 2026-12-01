@@ -157,6 +157,7 @@ class TestNpuIndependentIndexerState(CustomTestCase):
                     self.assertCountEqual(blocks, expected)
                     self.assertIsNone(mgr.dsa_index_k_dcp_entries(info))
 
+    @patch.object(MooncakeKVManager, "_dsa_index_k_relayout", True)
     def test_gpu_only_skips_state_send_for_indexer_relayout(self):
         for relayout in (False, True):
             with self.subTest(relayout=relayout):

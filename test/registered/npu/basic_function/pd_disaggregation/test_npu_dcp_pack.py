@@ -7,11 +7,11 @@ import numpy as np
 import torch
 import torch_npu  # noqa: F401
 
-from sglang.srt.disaggregation.common.dcp_pack import try_pack_dcp_src
-from sglang.srt.hardware_backend.npu.dcp_pack import (
-    NPUDCPPackBuffer,
-    init_npu_dcp_pack_buffers,
+from sglang.srt.disaggregation.common.dcp_pack import (
+    init_dcp_pack_buffers,
+    try_pack_dcp_src,
 )
+from sglang.srt.hardware_backend.npu.dcp_pack import NPUDCPPackBuffer
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -23,13 +23,16 @@ class TestNpuDcpPack(CustomTestCase):
         torch.npu.set_device(0)
 
     def test_heterogeneous_rows_strides_tail_and_pack_offset(self):
-        widths, strides = [1024, 128, 656, 1152], [1040, 160, 688, 1152]
+        # Repeated widths/strides exercise multiple entries in one cached group.
+        widths = [1024, 128, 1024, 128, 656, 1152]
+        strides = [1040, 160, 1040, 160, 688, 1152]
         sources = [
             torch.arange(1200 * stride, device="npu", dtype=torch.int32)
+            .add_(entry * 17)
             .remainder(251)
             .to(torch.uint8)
             .view(1200, stride)
-            for stride in strides
+            for entry, stride in enumerate(strides)
         ]
         torch.npu.synchronize()
         pack = NPUDCPPackBuffer(128 + 529 * sum(widths), 0)
@@ -69,7 +72,7 @@ class TestNpuDcpPack(CustomTestCase):
         )
         self.assertTrue(bool(torch.all(pack.buffer[64 : 64 + 17 * sum(widths)] == 113)))
 
-    def test_send_thread_waits_for_kv_and_orders_index_copy(self):
+    def test_send_thread_packs_ready_kv_during_compute(self):
         source = torch.zeros((1024, 128), dtype=torch.uint8, device="npu")
         values = (
             torch.arange(source.numel(), dtype=torch.int32, device="npu")
@@ -128,7 +131,7 @@ class TestNpuDcpPack(CustomTestCase):
             num_draft_entries=1,
             gpu_id=0,
         )
-        buffers = init_npu_dcp_pack_buffers(
+        buffers = init_dcp_pack_buffers(
             lambda *region: registrations.append(region),
             args,
             2,
