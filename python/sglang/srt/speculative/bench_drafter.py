@@ -103,7 +103,7 @@ def opt_out_hint() -> str:
 
 def validate_bench_args(algorithm: Optional[str]) -> None:
     """Startup gate, run on every launch before weights load. A value that is not a
-    float warns and falls back to the default, like any SGLang env var."""
+    float raises, like any SGLang env var."""
     bench_drafter_temperature.cache_clear()  # this launch's variables, not a cached one
     requested = _requested_temperature()
     if algorithm not in SUPPORTED_ALGORITHMS:

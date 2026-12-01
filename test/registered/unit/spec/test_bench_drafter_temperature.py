@@ -13,10 +13,13 @@ from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative import bench_drafter as bd
 from sglang.srt.speculative import dflash_worker_v2 as dfw
+from sglang.srt.speculative import lilicorr_utils as lu
 from sglang.srt.speculative.dspark_components import dspark_worker_v2 as dsw
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftParams,
+    ForceGreedy,
     resolve_draft_params,
+    resolve_draft_params_by_slot,
 )
 from sglang.srt.speculative.lilicorr_utils import LiLiCorrDraftSampler
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -32,7 +35,17 @@ def _sampling_info(temperatures, top_ks):
     return SimpleNamespace(
         temperatures=torch.tensor(temperatures, dtype=torch.float32).view(-1, 1),
         top_ks=top_ks,
-        is_all_greedy=bool((top_ks <= 1).all()),
+        facts=SimpleNamespace(all_greedy=bool((top_ks <= 1).all())),
+    )
+
+
+def _table(temperatures, top_ks):
+    """A sampling-params table stand-in: per-slot rows the graph reads by slot."""
+    temperatures = torch.tensor(temperatures, dtype=torch.float32)
+    top_ks = torch.tensor(top_ks, dtype=torch.int32)
+    return SimpleNamespace(
+        temperatures=lambda slots: temperatures[slots],
+        top_ks=lambda slots: top_ks[slots],
     )
 
 
@@ -92,12 +105,13 @@ class TestResolve(_Case):
                 with self.assertRaises(ValueError):
                     bd.bench_drafter_temperature()
 
-    def test_malformed_value_warns_and_falls_back_to_the_default(self):
-        # EnvField's fallback for any env var: the default, with a warning.
-        for acc_len, default in (("-1", 0.0), ("3.8", bd.DEFAULT_TEMPERATURE)):
+    def test_malformed_value_raises_naming_the_variable(self):
+        # EnvField rejects a value it cannot parse, so a typo cannot silently switch
+        # the benchmark drafting off.
+        for acc_len in ("-1", "3.8"):
             with self.subTest(acc_len=acc_len), _bench("1e3x", acc_len):
-                with self.assertWarnsRegex(UserWarning, bd.ENV_NAME):
-                    self.assertEqual(bd.bench_drafter_temperature(), default)
+                with self.assertRaisesRegex(ValueError, bd.ENV_NAME):
+                    bd.bench_drafter_temperature()
 
 
 class TestTokenMode(_Case):
@@ -125,18 +139,18 @@ class TestTokenMode(_Case):
 
         def commit(value):
             with _bench(value):
-                num_correct_drafts, _, _, out_tokens, _, _ = (
-                    dfw.DFlashWorkerV2._accept_block(
-                        worker,
-                        candidates=torch.tensor([[9, 1, 2, 3]]),
-                        next_token_logits=torch.zeros(1, 4, 8),
-                        sampling_info=SimpleNamespace(is_all_greedy=True),
-                        draft_input=object(),
-                        prefix_lens=torch.tensor([3]),
-                        bs=1,
-                    )
+                accept = dfw.DFlashWorkerV2._accept_block(
+                    worker,
+                    candidates=torch.tensor([[9, 1, 2, 3]]),
+                    next_token_logits=torch.zeros(1, 4, 8),
+                    sampling_info=SimpleNamespace(
+                        facts=SimpleNamespace(all_greedy=True)
+                    ),
+                    draft_input=object(),
+                    prefix_lens=torch.tensor([3]),
+                    bs=1,
                 )
-            return int(num_correct_drafts[0]), out_tokens[0].tolist()
+            return int(accept.correct_len[0]), accept.out_tokens[0].tolist()
 
         with (
             patch.object(dfw, "SIMULATE_ACC_LEN", 4.0),
@@ -386,15 +400,27 @@ class TestDSparkDraftParams(_Case):
         self.assertTrue(torch.equal(params.temperatures, baseline.temperatures))
         self.assertTrue(torch.equal(params.greedy_mask, baseline.greedy_mask))
 
-    def test_on_writes_only_the_batch_rows_of_static_buffers(self):
+    def test_graph_slot_read_samples_greedy_rows_in_the_batch_rows_only(self):
         out = DraftParams(
             temperatures=torch.full((5,), -1.0),
             greedy_mask=torch.zeros(5, dtype=torch.bool),
             step_temperatures=torch.full((5,), -1.0),
         )
-        self._resolve(1000.0, GREEDY, out=out)
+        with _bench(1000.0):
+            resolve_draft_params_by_slot(
+                _table([0.7, 0.0, 0.0], [20, 1, 1]),
+                torch.tensor([1, 0, 2]),
+                force_greedy=torch.zeros(1, dtype=torch.bool),
+                out=out,
+            )
         self.assertTrue(
-            torch.equal(out.step_temperatures, torch.tensor([1000.0] * 3 + [-1.0] * 2))
+            torch.allclose(
+                out.step_temperatures, torch.tensor([1000.0, 0.7, 1000.0, -1.0, -1.0])
+            )
+        )
+        # What the target verify reads is untouched: greedy rows verify greedily.
+        self.assertTrue(
+            torch.equal(out.greedy_mask[:3], torch.tensor([True, False, True]))
         )
 
     def test_simulated_acceptance_samples_greedy_rows_by_default(self):
@@ -449,14 +475,14 @@ class TestPlainDflashGraphSampler(_Case):
 
     def test_off_takes_the_argmax(self):
         sampler = self._sampler()
-        sampler.stage_sampling_params(bs=2, sampling_info=GREEDY)
+        sampler.prepare_step(bs=2, sampling_info=GREEDY)
         sampler(self.hidden)
         self.assertTrue(torch.equal(sampler.out[: self.argmax.numel()], self.argmax))
 
     def test_staging_writes_per_row_temperatures(self):
         sampler = self._sampler(_noise())
         with _bench(1000):
-            sampler.stage_sampling_params(
+            sampler.prepare_step(
                 bs=2, sampling_info=_sampling_info([0.0, 0.7], [1, 20])
             )
         rows_per_request = BLOCK - 1
@@ -466,7 +492,7 @@ class TestPlainDflashGraphSampler(_Case):
     def test_on_samples_and_advances_its_offset(self):
         sampler = self._sampler(_noise())
         with _bench(1000):
-            sampler.stage_sampling_params(bs=2, sampling_info=GREEDY)
+            sampler.prepare_step(bs=2, sampling_info=GREEDY)
         draws = []
         for _ in range(20):
             sampler(self.hidden)
@@ -512,44 +538,123 @@ class TestPlainDflashEagerHead(_Case):
         self.assertEqual(int(offset), self.hidden.shape[0])
 
 
-class TestSelectorAndLiLiCorrStaging(_Case):
-    def _selector(self):
-        draft_model = SimpleNamespace(candidate_selector=SimpleNamespace(top_k=4))
-        return dfw._SelectorDraftSampler(
-            draft_model=draft_model,
+class TestSelectorAndLiLiCorrDraftRows(_Case):
+    """Both samplers read their rows from the sampling table inside the draft graph;
+    under the benchmark, greedy rows then sample at the benchmark temperature."""
+
+    # Batch rows 0, 1, 2 live in table slots 2, 0, 1: a greedy, a T=0.7 and a T=1 row.
+    TABLE = _table([0.7, 1.0, 0.0], [20, 1 << 30, 1])
+    SLOTS = torch.tensor([2, 0, 1])
+    GAMMA, TOPK = BLOCK - 1, 4
+
+    def _seen_by_selector(self, value, all_greedy=False):
+        seen = {}
+
+        def sample_path(*, candidate_ids, scores, uniforms, temperatures, greedy_mask):
+            seen.update(
+                temperatures=temperatures.clone(), greedy_mask=greedy_mask.clone()
+            )
+            return (
+                torch.zeros(3, self.GAMMA, dtype=torch.int64),
+                torch.zeros(3, self.GAMMA, self.TOPK),
+            )
+
+        selector = SimpleNamespace(top_k=self.TOPK, sample_path=sample_path)
+        sampler = dfw._SelectorDraftSampler(
+            draft_model=SimpleNamespace(candidate_selector=selector),
             block_size=BLOCK,
             max_bs=4,
             device="cpu",
             sampling_enabled=True,
+            sampling_params_table=self.TABLE,
         )
-
-    def test_selector_off_keeps_greedy_rows(self):
-        sampler = self._selector()
-        sampler.stage_sampling_params(bs=3, sampling_info=GREEDY)
-        self.assertTrue(bool(sampler.greedy_mask[:3].all()))
-
-    def test_selector_on_samples_greedy_rows_and_keeps_sampled_ones(self):
-        sampler = self._selector()
-        with _bench(1000):
-            sampler.stage_sampling_params(bs=3, sampling_info=MIXED)
-        self.assertTrue(
-            torch.allclose(sampler.temperatures[:3], torch.tensor([1000.0, 0.7, 1.0]))
+        sampler.prepare_step(
+            bs=3,
+            sampling_info=SimpleNamespace(facts=SimpleNamespace(all_greedy=all_greedy)),
         )
-        self.assertFalse(bool(sampler.greedy_mask[:3].any()))
+        lattice = (
+            torch.zeros(3, self.GAMMA, self.TOPK, dtype=torch.int64),
+            torch.zeros(3, self.GAMMA, self.TOPK),
+        )
+        with (
+            _bench(value),
+            patch.object(dfw, "_selector_lattice", return_value=lattice),
+        ):
+            sampler(
+                torch.zeros(3 * BLOCK, HIDDEN),
+                torch.zeros(3 * BLOCK, dtype=torch.int64),
+                self.SLOTS,
+            )
+        return seen
 
-    def test_lilicorr_on_samples_greedy_rows(self):
-        sampler = SimpleNamespace(
+    def _seen_by_lilicorr(self, value):
+        seen = {}
+
+        def select_with_proposal(*, uniforms, temperatures, greedy_mask, **_):
+            seen.update(
+                temperatures=temperatures.clone(), greedy_mask=greedy_mask.clone()
+            )
+            return (
+                torch.zeros(3, self.GAMMA, dtype=torch.int64),
+                torch.zeros(3, self.GAMMA, self.TOPK),
+            )
+
+        sampler = object.__new__(LiLiCorrDraftSampler)
+        sampler.__dict__.update(
+            head=SimpleNamespace(select_with_proposal=select_with_proposal),
+            block_size=BLOCK,
+            slots=self.GAMMA,
+            topk=self.TOPK,
+            max_bs=4,
             sampling_enabled=True,
+            sampling_params_table=self.TABLE,
+            _force_greedy=ForceGreedy("cpu"),
             temperatures=torch.ones(4),
             greedy_mask=torch.ones(4, dtype=torch.bool),
+            token_table=torch.zeros(VOCAB, HIDDEN),
+            embed_tokens=None,
+            lm_head=None,
+            anchor=torch.zeros(4, HIDDEN),
+            anchor_valid=torch.zeros(4, dtype=torch.bool),
+            uniforms=torch.zeros(4, self.GAMMA),
+            q_out=torch.empty(4, self.GAMMA, self.TOPK),
+            candidate_out=torch.empty(4, self.GAMMA, self.TOPK, dtype=torch.int64),
+            out=torch.empty(4 * self.GAMMA, dtype=torch.int64),
         )
-        with _bench(1000):
-            LiLiCorrDraftSampler.stage_sampling_params(
-                sampler, bs=3, sampling_info=GREEDY
+        sampler.prepare_step(
+            bs=3, sampling_info=SimpleNamespace(facts=SimpleNamespace(all_greedy=False))
+        )
+        candidates = (
+            torch.zeros(3 * self.GAMMA, self.TOPK),
+            torch.zeros(3 * self.GAMMA, self.TOPK, dtype=torch.int64),
+        )
+        with (
+            _bench(value),
+            patch.object(lu, "lilicorr_candidates", return_value=candidates),
+        ):
+            sampler(torch.zeros(3 * BLOCK, HIDDEN), None, self.SLOTS)
+        return seen
+
+    def test_off_reads_the_rows_from_their_slots(self):
+        for seen in (self._seen_by_selector(None), self._seen_by_lilicorr(None)):
+            self.assertTrue(
+                torch.equal(seen["greedy_mask"], torch.tensor([True, False, False]))
             )
-        self.assertTrue(torch.equal(sampler.temperatures[:3], torch.full((3,), 1000.0)))
-        self.assertFalse(bool(sampler.greedy_mask[:3].any()))
-        self.assertTrue(bool(sampler.greedy_mask[3]))
+            self.assertTrue(
+                torch.allclose(seen["temperatures"][1:], torch.tensor([0.7, 1.0]))
+            )
+
+    def test_on_samples_greedy_rows_and_keeps_sampled_ones(self):
+        for seen in (self._seen_by_selector(1000), self._seen_by_lilicorr(1000)):
+            self.assertTrue(
+                torch.allclose(seen["temperatures"], torch.tensor([1000.0, 0.7, 1.0]))
+            )
+            self.assertFalse(bool(seen["greedy_mask"].any()))
+
+    def test_an_all_greedy_batch_samples_every_row(self):
+        seen = self._seen_by_selector(1000, all_greedy=True)
+        self.assertTrue(torch.equal(seen["temperatures"], torch.full((3,), 1000.0)))
+        self.assertFalse(bool(seen["greedy_mask"].any()))
 
 
 class TestCheckDflashDrafts(_Case):
