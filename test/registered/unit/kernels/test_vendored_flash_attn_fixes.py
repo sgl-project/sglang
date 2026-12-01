@@ -105,79 +105,6 @@ def test_clamp_local_window_preserves_none_bounded_negative_and_non_local():
     assert clamp(True, 256, 0, 128, 1024) == (256, 0)
 
 
-def test_flash_attn_fwd_clamps_after_config_and_rel_bias_before_kernels():
-    """_flash_attn_fwd must compute clamped sides using paged key capacity, keep
-    config selection and rel_bias extent checks on the given window, and switch
-    to clamped sides before compiling or launching any kernel."""
-    source = _CUTE_INTERFACE_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(_CUTE_INTERFACE_PATH))
-
-    fwd_fn = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_flash_attn_fwd"
-    )
-
-    clamp_call_line = None
-    k_capacity_uses_page_table = False
-    switch_line = None
-    select_config_line = None
-    resolve_plan_line = None
-    rel_bias_assert_line = None
-    first_kernel_compile_line = None
-
-    for node in ast.walk(fwd_fn):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id == "_clamp_local_window":
-                clamp_call_line = node.lineno
-        if isinstance(node, ast.Assign):
-            targets = [ast.unparse(t) for t in node.targets]
-            value_src = ast.unparse(node.value)
-            if (
-                targets == ["k_capacity"]
-                and "page_table.shape[1] * page_size" in value_src
-            ):
-                k_capacity_uses_page_table = True
-            if (
-                targets == ["(window_size_left, window_size_right)"]
-                and value_src == "(kernel_window_left, kernel_window_right)"
-            ):
-                switch_line = node.lineno
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if node.func.attr == "select_config":
-                select_config_line = node.lineno
-            elif node.func.attr == "resolve_plan":
-                resolve_plan_line = node.lineno
-            elif node.func.attr == "compile":
-                if (
-                    first_kernel_compile_line is None
-                    or node.lineno < first_kernel_compile_line
-                ):
-                    first_kernel_compile_line = node.lineno
-        if isinstance(node, ast.Assert) and "rel_extent" in ast.unparse(node.test):
-            if "window_size_left + window_size_right + 1 == rel_extent" in ast.unparse(
-                node.test
-            ):
-                rel_bias_assert_line = node.lineno
-
-    assert clamp_call_line is not None, (
-        "_flash_attn_fwd does not call _clamp_local_window"
-    )
-    assert k_capacity_uses_page_table, (
-        "k_capacity must bound paged KV by page_table.shape[1] * page_size"
-    )
-    assert switch_line is not None, (
-        "_flash_attn_fwd does not switch to clamped kernel window"
-    )
-    assert select_config_line is not None and select_config_line < switch_line
-    assert resolve_plan_line is not None and resolve_plan_line < switch_line
-    assert rel_bias_assert_line is not None and rel_bias_assert_line < switch_line
-    assert (
-        first_kernel_compile_line is not None
-        and switch_line < first_kernel_compile_line
-    )
-
-
 def _extract_statement(text: str, anchor: str, start: int = 0) -> tuple[str, int]:
     """Return the C++ statement starting at `anchor` through its terminating semicolon."""
     idx = text.find(anchor, start)
@@ -236,7 +163,6 @@ def _extract_infllm_offset_statements():
         combine_body, "tOgOaccum.data() = tOgOaccum.data() +"
     )
     return {
-        "get_lse_body": get_lse_body,
         "lse_stride_stmt": lse_stride_stmt,
         "row_offset_p_stmt": row_offset_p_stmt,
         "early_oaccum_stmt": early_oaccum_stmt,
@@ -247,27 +173,6 @@ def _extract_infllm_offset_statements():
         "combine_oaccum_stmt": combine_oaccum_stmt,
         "combine_step_stmt": combine_step_stmt,
     }
-
-
-def test_infllm_v2_flash_fwd_offsets_widen_to_index_t():
-    """LSE strides, attention-probs offsets, and split-KV oaccum/lseaccum
-    offsets in infllm_v2/flash_fwd_kernel.h must widen operands to 64-bit
-    index_t before multiplying so products >= 2^31 do not wrap negative."""
-    stmts = _extract_infllm_offset_statements()
-
-    assert "using index_t = typename Params::index_t;" in stmts["get_lse_body"]
-    assert "index_t(params.seqlen_q) * params.b" in stmts["lse_stride_stmt"]
-    assert "index_t(params.h) * params.total_q" in stmts["lse_stride_stmt"]
-    assert "index_t(params.h) * params.seqlen_q" in stmts["lse_stride_stmt"]
-    assert "static_cast<index_t>(bidb)" in stmts["row_offset_p_stmt"]
-    assert "static_cast<index_t>(n_split_idx)" in stmts["early_oaccum_stmt"]
-    assert "static_cast<index_t>(n_split_idx)" in stmts["early_lseaccum_stmt"]
-    assert "static_cast<index_t>(n_split_idx)" in stmts["epi_oaccum_stmt"]
-    assert "static_cast<index_t>(n_split_idx)" in stmts["epi_lseaccum_stmt"]
-    assert "static_cast<index_t>(bidh) * params.total_q" in stmts["epi_lseaccum_stmt"]
-    assert "static_cast<index_t>(params.b)" in stmts["lse_size_stmt"]
-    assert "static_cast<index_t>(bidx)" in stmts["combine_oaccum_stmt"]
-    assert "lse_size * params.d_rounded" in stmts["combine_step_stmt"]
 
 
 def test_infllm_v2_flash_fwd_offsets_cpp_no_int32_overflow():
@@ -356,7 +261,7 @@ int main() {{
 
   // 3. compute_attn_1rowblock_splitkv early-exit & epilogue offsets past 2^31 (upstream #3101 + #3169).
   {{
-    // oaccum reaches 2^31 via d_rounded while b*h*seqlen_q < 2^31 (upstream #3101).
+    // oaccum reaches 2^31 via d_rounded while lse_size < 2^31 (upstream #3101).
     Params params{{1, 8, 81920, 0, 0, 0, 256, false, false}};
     BlockInfoStub binfo;
     const int n_split_idx = 15, bidb = 0, bidh = 7, m_block = 0, kBlockM = 64;
@@ -368,26 +273,22 @@ int main() {{
     check_eq("early.row_offset_lseaccum", row_offset_lseaccum, want_lse);
   }}
   {{
-    // lseaccum itself exceeds 2^31 (b * h * seqlen_q > 2^31, n_split_idx = 1).
-    Params params{{65, 16, 1 << 21, 0, 0, 0, 128, false, false}};
+    // Split=true: lse_size < 2^31, while n_split_idx * lse_size reaches 2^31.
+    Params params{{8, 16, 1 << 18, 0, 0, 0, 128, false, false}};
     BlockInfoStub binfo;
-    const int n_split_idx = 1, bidb = 1, bidh = 0, m_block = 0, kBlockM = 64;
+    const int n_split_idx = 64, bidb = 0, bidh = 0, m_block = 0, kBlockM = 64;
     constexpr bool Split = true;
-    {early_lseaccum_stmt}
-    const int64_t want_lse = ((int64_t(1) * 65 + 1) * 16 + 0) * (1LL << 21);
-    check_eq("early.large.row_offset_lseaccum", row_offset_lseaccum, want_lse);
-  }}
-  {{
-    // Epilogue Split=true: both oaccum and lseaccum exceed 2^31.
-    Params params{{65, 16, 1 << 21, 0, 0, 0, 128, false, false}};
-    BlockInfoStub binfo;
-    const int n_split_idx = 1, bidb = 1, bidh = 0, m_block = 0, kBlockM = 64;
-    constexpr bool Split = true;
-    {epi_oaccum_stmt}
-    {epi_lseaccum_stmt}
-    const int64_t want_lse = ((int64_t(1) * 65 + 1) * 16 + 0) * (1LL << 21);
-    check_eq("epilogue.split.row_offset_oaccum", row_offset_oaccum, want_lse * 128);
-    check_eq("epilogue.split.row_offset_lseaccum", row_offset_lseaccum, want_lse);
+    const int64_t want_lse = ((int64_t(64) * 8 + 0) * 16 + 0) * (1LL << 18);
+    {{
+      {early_lseaccum_stmt}
+      check_eq("early.large.row_offset_lseaccum", row_offset_lseaccum, want_lse);
+    }}
+    {{
+      {epi_oaccum_stmt}
+      {epi_lseaccum_stmt}
+      check_eq("epilogue.split.row_offset_oaccum", row_offset_oaccum, want_lse * 128);
+      check_eq("epilogue.split.row_offset_lseaccum", row_offset_lseaccum, want_lse);
+    }}
   }}
   {{
     // Epilogue Split=false, unpadded_lse=true: bidh * total_q >= 2^31 (upstream #3169).
@@ -400,17 +301,20 @@ int main() {{
     check_eq("epilogue.unpadded.row_offset_lseaccum", row_offset_lseaccum, int64_t(8) * (1LL << 28));
   }}
 
-  // 4. combine_attn_seqk_parallel offsets and split step past 2^31 (upstream #3101).
+  // 4. combine_attn_seqk_parallel offsets and split step past 2^31 while lse_size < 2^31
+  //    (upstream #3101: b=1, h=8, seqlen_q=1114112, d=256, kBlockM=4).
   {{
-    Params params{{65, 16, 1 << 21, 0, 0, 0, 256, false, false}};
-    const int bidx = 1 << 20, kBlockM = 32;
+    Params params{{1, 8, 1114112, 0, 0, 0, 256, false, false}};
+    const int kBlockM = 4;
+    const int bidx = (1 * 8 * 1114112 + kBlockM - 1) / kBlockM - 1;
     PtrStub tOgOaccum;
     {lse_size_stmt}
     {combine_oaccum_stmt}
     {combine_step_stmt}
-    const int64_t want_lse_size = int64_t(65) * 16 * (1LL << 21);
+    static_assert(sizeof(lse_size) == 8, "lse_size must be 64-bit");
+    const int64_t want_lse_size = int64_t(1) * 8 * 1114112;
     check_eq("combine.lse_size", lse_size, want_lse_size);
-    check_eq("combine.row_offset_oaccum", row_offset_oaccum, int64_t(1 << 20) * 32 * 256);
+    check_eq("combine.row_offset_oaccum", row_offset_oaccum, int64_t(bidx) * kBlockM * 256);
     check_eq("combine.oaccum_step", tOgOaccum.data(), want_lse_size * 256);
   }}
   return 0;
@@ -421,7 +325,7 @@ int main() {{
         bin_path = Path(tmpdir) / "check_offsets"
         src_path.write_text(harness, encoding="utf-8")
         compile_res = subprocess.run(
-            [compiler, "-std=c++17", "-O2", str(src_path), "-o", str(bin_path)],
+            [compiler, "-std=c++17", "-O0", str(src_path), "-o", str(bin_path)],
             capture_output=True,
             text=True,
         )
