@@ -276,7 +276,9 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
             and not _is_unconsumed_checkpoint_weight(name, self.selected_lm_layer)
         )
 
-    def __init__(self, config: MiniMaxH3Qwen3VLConfig) -> None:
+    def __init__(
+        self, config: MiniMaxH3Qwen3VLConfig, *, map_text_layers: bool = False
+    ) -> None:
         super().__init__(config)
         arch = config.arch_config
         selected_layer = int(arch.text_config.num_hidden_layers)
@@ -288,7 +290,8 @@ class MiniMaxH3Qwen3VLEncoder(TextEncoder):
         self.model = Qwen3VLModel(
             arch,
             quant_config=config.quant_config,
-            use_tensor_parallel=True,
+            # On one rank, unfused text projections can keep their checkpoint views.
+            use_tensor_parallel=not map_text_layers,
             prefix="model",
             vision_replicated=config.vision_replicated,
         )
