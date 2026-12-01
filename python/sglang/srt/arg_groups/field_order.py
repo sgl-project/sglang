@@ -62,6 +62,8 @@ POSITIONAL_FIELD_ORDER = (
     "prefill_only_disable_kv_cache",
     "disable_radix_cache",
     "enable_page_major_kv_layout",
+    "enable_layer_major_kv_layout",
+    "layer_major_kv_page_tokens",
     "enable_unified_memory",
     "disable_chunked_prefix_cache",
     "disable_overlap_schedule",

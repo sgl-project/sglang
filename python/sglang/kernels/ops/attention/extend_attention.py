@@ -25,7 +25,11 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
+from sglang.kernels.ops.attention.decode_attention import (
+    _extract_kv_strides,
+    _kv_page_rows,
+    _paged_kv_row_offset,
+)
 from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_splitkv
 from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
 from sglang.srt.environ import envs
@@ -459,6 +463,8 @@ def _fwd_kernel(
     FP8_MAX: tl.constexpr,
     IS_GFX1250: tl.constexpr = False,
     PAGE_SIZE: tl.constexpr = 1,
+    K_PAGE_ROWS: tl.constexpr = 0,
+    V_PAGE_ROWS: tl.constexpr = 0,
     IDENTITY_KV_INDICES: tl.constexpr = False,
     BF16_DOT: tl.constexpr = False,
     SCORE_MOD: tl.constexpr = None,
@@ -619,13 +625,15 @@ def _fwd_kernel(
                     + offs_d[:, None]
                 )
             else:
-                page_id = offs_kv_loc // PAGE_SIZE
-                tok_in_p = offs_kv_loc % PAGE_SIZE
+                k_row_off = _paged_kv_row_offset(
+                    offs_kv_loc,
+                    stride_buf_kpage,
+                    stride_buf_ktok,
+                    PAGE_SIZE,
+                    K_PAGE_ROWS,
+                )
                 offs_buf_k = (
-                    page_id[None, :] * stride_buf_kpage
-                    + tok_in_p[None, :] * stride_buf_ktok
-                    + cur_kv_head * stride_buf_kh
-                    + offs_d[:, None]
+                    k_row_off[None, :] + cur_kv_head * stride_buf_kh + offs_d[:, None]
                 )
             k = tl.load(
                 K_Buffer + offs_buf_k,
@@ -653,8 +661,7 @@ def _fwd_kernel(
                     )
                 else:
                     offs_kpe = (
-                        page_id[None, :] * stride_buf_kpage
-                        + tok_in_p[None, :] * stride_buf_ktok
+                        k_row_off[None, :]
                         + cur_kv_head * stride_buf_kh
                         + offs_dpe[:, None]
                     )
@@ -716,8 +723,13 @@ def _fwd_kernel(
                 )
             else:
                 offs_buf_v = (
-                    page_id[:, None] * stride_buf_vpage
-                    + tok_in_p[:, None] * stride_buf_vtok
+                    _paged_kv_row_offset(
+                        offs_kv_loc,
+                        stride_buf_vpage,
+                        stride_buf_vtok,
+                        PAGE_SIZE,
+                        V_PAGE_ROWS,
+                    )[:, None]
                     + cur_kv_head * stride_buf_vh
                     + offs_dv[None, :]
                 )
@@ -1256,6 +1268,8 @@ def extend_attention_fwd(
         USE_FP8_EXTEND=USE_FP8_EXTEND,
         FP8_MAX=FP8_MAX,
         PAGE_SIZE=page_size,
+        K_PAGE_ROWS=_kv_page_rows(k_buffer, page_size),
+        V_PAGE_ROWS=_kv_page_rows(v_buffer, page_size),
         IDENTITY_KV_INDICES=identity_kv_indices,
         BF16_DOT=bf16_dot,
         SCORE_MOD=score_mod,
@@ -1314,6 +1328,8 @@ def _fwd_kernel_unified(
     HAS_SINK: tl.constexpr,
     IS_GFX1250: tl.constexpr = False,
     PAGE_SIZE: tl.constexpr = 1,
+    K_PAGE_ROWS: tl.constexpr = 0,
+    V_PAGE_ROWS: tl.constexpr = 0,
     SCORE_MOD: tl.constexpr = None,
     Aux0=None,
     aux0_stride_t=0,
@@ -1479,13 +1495,15 @@ def _fwd_kernel_unified(
                     + offs_d[:, None]
                 )
             else:
-                page_id = offs_kv_loc // PAGE_SIZE
-                tok_in_p = offs_kv_loc % PAGE_SIZE
+                k_row_off = _paged_kv_row_offset(
+                    offs_kv_loc,
+                    stride_buf_kpage,
+                    stride_buf_ktok,
+                    PAGE_SIZE,
+                    K_PAGE_ROWS,
+                )
                 offs_buf_k = (
-                    page_id[None, :] * stride_buf_kpage
-                    + tok_in_p[None, :] * stride_buf_ktok
-                    + cur_kv_head * stride_buf_kh
-                    + offs_d[:, None]
+                    k_row_off[None, :] + cur_kv_head * stride_buf_kh + offs_d[:, None]
                 )
             k = tl.load(
                 K_Buffer + offs_buf_k,
@@ -1513,8 +1531,7 @@ def _fwd_kernel_unified(
                     )
                 else:
                     offs_kpe = (
-                        page_id[None, :] * stride_buf_kpage
-                        + tok_in_p[None, :] * stride_buf_ktok
+                        k_row_off[None, :]
                         + cur_kv_head * stride_buf_kh
                         + offs_dpe[:, None]
                     )
@@ -1570,8 +1587,13 @@ def _fwd_kernel_unified(
                 )
             else:
                 offs_buf_v = (
-                    page_id[:, None] * stride_buf_vpage
-                    + tok_in_p[:, None] * stride_buf_vtok
+                    _paged_kv_row_offset(
+                        offs_kv_loc,
+                        stride_buf_vpage,
+                        stride_buf_vtok,
+                        PAGE_SIZE,
+                        V_PAGE_ROWS,
+                    )[:, None]
                     + cur_kv_head * stride_buf_vh
                     + offs_dv[None, :]
                 )
@@ -1747,6 +1769,8 @@ def extend_attention_fwd_unified(
         HAS_SINK=HAS_SINK,
         IS_GFX1250=_is_gfx1250,
         PAGE_SIZE=page_size,
+        K_PAGE_ROWS=_kv_page_rows(k_buffer, page_size),
+        V_PAGE_ROWS=_kv_page_rows(v_buffer, page_size),
         SCORE_MOD=score_mod,
         Aux0=aux0,
         aux0_stride_t=aux0_stride_t,

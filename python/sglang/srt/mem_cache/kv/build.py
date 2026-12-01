@@ -17,6 +17,7 @@ from sglang.srt.mem_cache.kv.decl import (
     KV_PART,
     IndexKeyGeometry,
     KVLayerDecl,
+    MHAGeometry,
     MLAGeometry,
     RequestLifetime,
     StateLifetime,
@@ -27,7 +28,11 @@ from sglang.srt.mem_cache.kv.layout.composite import (
     UnitPartGeometry,
 )
 from sglang.srt.mem_cache.kv.layout.index_key import IndexKeyView
-from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec, MHAView
+from sglang.srt.mem_cache.kv.layout.mha import (
+    LayerMajorMHAView,
+    MHASubPoolSpec,
+    MHAView,
+)
 from sglang.srt.mem_cache.kv.layout.mla import (
     LayerMajorMLAView,
     MLASubPoolSpec,
@@ -221,6 +226,14 @@ def _unit_view(
         )
     if isinstance(geometry, MLAGeometry) and geometry.layer_major:
         return LayerMajorMLAView(
+            arena=arena,
+            spec=sub_pool.spec,
+            geometry=geometry,
+            page_size=plan.page_size,
+            model_layer_ids=part.layer_ids,
+        )
+    if isinstance(geometry, MHAGeometry) and geometry.layer_major:
+        return LayerMajorMHAView(
             arena=arena,
             spec=sub_pool.spec,
             geometry=geometry,

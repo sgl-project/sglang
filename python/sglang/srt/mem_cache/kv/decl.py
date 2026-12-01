@@ -79,12 +79,18 @@ def declared_lifetime_types(model_config) -> frozenset:
     return frozenset(types)
 
 
-class MHAGeometry(msgspec.Struct, frozen=True, kw_only=True):
+class MHAGeometry(msgspec.Struct, frozen=True, kw_only=True, repr_omit_defaults=True):
+    """One K row and one V row per token per layer. ``layer_major`` lays each
+    page out layer by layer -- a layer's K rows of the page contiguous, then
+    its V rows, a row apart -- for readers that address pages by the page's
+    stride; otherwise rows are token-major."""
+
     head_num: int  # per rank
     head_dim: int
     v_head_dim: int
     kv_cache_dtype: torch.dtype
     is_mxfp8: bool = False
+    layer_major: bool = False
 
 
 # The stored latent row format of FP8 MLA with per-block scales: the FP8 NoPE
