@@ -25,11 +25,13 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
 import msgspec
+import requests
 
 from sglang.srt.utils import find_local_repo_dir, kill_process_tree
 from sglang.test.amd.fixed_seq_report import render_markdown
@@ -45,6 +47,9 @@ POINT_TIMEOUT = 5400
 # flags any point that lost a request.
 MAX_FAILED_FRACTION = 0.05
 GSM8K_EXAMPLES = 200
+# After a point fails, how long the server gets to answer /health again (its
+# backlog of aborted requests drains first) before the sweep stops.
+HEALTH_RECOVERY_TIMEOUT = 600
 # Thinking off keeps the answer inside the smallest cell's context (DSV4 1K/1K:
 # 2304 tokens) and the gate to a few minutes.
 GSM8K_MAX_TOKENS = 1024
@@ -135,10 +140,8 @@ _RESULT_KEYS = (
 )
 
 
-def _bench_point(
-    base_url: str, model: str, tokenizer: str, workload: Workload, conc: int
-) -> dict:
-    point = {
+def _new_point(workload: Workload, conc: int) -> dict:
+    return {
         "isl": workload.isl,
         "osl": workload.osl,
         "conc": conc,
@@ -148,6 +151,26 @@ def _bench_point(
         "result": None,
         "error": None,
     }
+
+
+def _server_healthy(base_url: str) -> bool:
+    """Whether the server answers /health within HEALTH_RECOVERY_TIMEOUT."""
+    deadline = time.monotonic() + HEALTH_RECOVERY_TIMEOUT
+    while True:
+        try:
+            if requests.get(f"{base_url}/health", timeout=30).status_code == 200:
+                return True
+        except requests.RequestException:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(15)
+
+
+def _bench_point(
+    base_url: str, model: str, tokenizer: str, workload: Workload, conc: int
+) -> dict:
+    point = _new_point(workload, conc)
     with tempfile.TemporaryDirectory(prefix="fixed-seq-") as tmp:
         output_file = Path(tmp) / "result.jsonl"
         command = _client_command(
@@ -327,17 +350,26 @@ def _measure(
     _write_artifacts(record)
     if not record["gsm8k"]["passed"]:
         return
-    for workload, conc in cell.points:
-        record["points"].append(
-            _bench_point(
-                base_url=base_url,
-                model=model,
-                tokenizer=local_dir or model,
-                workload=workload,
-                conc=conc,
-            )
+    for i, (workload, conc) in enumerate(cell.points):
+        point = _bench_point(
+            base_url=base_url,
+            model=model,
+            tokenizer=local_dir or model,
+            workload=workload,
+            conc=conc,
         )
+        record["points"].append(point)
         _write_artifacts(record)
+        # A hung or dead server would make every later point wait out its
+        # POINT_TIMEOUT too; mark them skipped instead.
+        if point["error"] and not _server_healthy(base_url):
+            print("[fixed-seq] server unhealthy; skipping the rest", flush=True)
+            for later_workload, later_conc in cell.points[i + 1 :]:
+                skipped = _new_point(later_workload, later_conc)
+                skipped["error"] = "skipped: server unhealthy after an earlier point"
+                record["points"].append(skipped)
+            _write_artifacts(record)
+            return
 
 
 def _write_artifacts(record: dict) -> None:

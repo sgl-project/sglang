@@ -191,13 +191,32 @@ def write_csv(records: list, path: Path) -> None:
                 writer.writerow(point_row(record, point))
 
 
+def load_records(paths: list) -> list:
+    """The fixed-seq records among ``paths``, sorted by recipe and cell; a file
+    that does not parse or is not a record is reported on stderr and skipped,
+    so one bad file does not lose the others."""
+    records = []
+    for path in paths:
+        try:
+            record = json.loads(path.read_text())
+        except (OSError, ValueError) as e:
+            print(f"Skipping {path}: {e}", file=sys.stderr)
+            continue
+        if not isinstance(record, dict) or "recipe" not in record:
+            print(f"Skipping {path}: not a fixed-seq record", file=sys.stderr)
+            continue
+        records.append(record)
+    return sorted(records, key=lambda r: (r["recipe"], r.get("cell", "")))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("records", nargs="*", type=Path)
     parser.add_argument("--markdown", type=Path)
     parser.add_argument("--csv", type=Path)
+    parser.add_argument("--json", type=Path)
     args = parser.parse_args()
-    records = [json.loads(path.read_text()) for path in args.records]
+    records = load_records(args.records)
     markdown = render_markdown(records)
     if args.markdown:
         args.markdown.write_text(markdown)
@@ -205,6 +224,8 @@ def main() -> None:
         sys.stdout.write(markdown)
     if args.csv:
         write_csv(records, args.csv)
+    if args.json:
+        args.json.write_text(json.dumps(records, indent=1))
 
 
 if __name__ == "__main__":

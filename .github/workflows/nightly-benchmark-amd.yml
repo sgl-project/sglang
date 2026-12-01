@@ -770,14 +770,18 @@ jobs:
 
       - name: Summarize
         if: always()
-        run: cat ci_artifacts/*.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+        env:
+          STEM: fixedseq-${{ matrix.recipe }}-${{ matrix.cell }}
+        run: cat "ci_artifacts/$STEM.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
 
       - name: Upload result
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: fixedseq-${{ matrix.recipe }}-${{ matrix.cell }}
-          path: ci_artifacts/*.json
+          # Only this cell's record: a job that fails before its checkout can
+          # still find an earlier job's files in ci_artifacts/.
+          path: ci_artifacts/fixedseq-${{ matrix.recipe }}-${{ matrix.cell }}.json
           if-no-files-found: ignore
           retention-days: 90
           # A re-run attempt replaces the earlier attempt's result.
@@ -823,12 +827,8 @@ jobs:
           shopt -s nullglob
           files=(cells/*.json)
           python3 python/sglang/test/amd/fixed_seq_report.py \
-            --markdown fixed-seq-report.md --csv fixed-seq-points.csv "${files[@]}"
-          if (( ${#files[@]} )); then
-            jq -s 'sort_by(.recipe, .cell)' "${files[@]}" > fixed-seq-records.json
-          else
-            echo '[]' > fixed-seq-records.json
-          fi
+            --markdown fixed-seq-report.md --csv fixed-seq-points.csv \
+            --json fixed-seq-records.json "${files[@]}"
           cat fixed-seq-report.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
