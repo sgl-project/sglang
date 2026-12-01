@@ -67,6 +67,9 @@ class TestGLM52MXFP4DCP4MTPHiCacheEvicted(TestGLM52MXFP4DCP4MTPHiCache):
     """Same, with a device pool of a few sequences, so cached prefixes are
     evicted and the replays load their KV, index keys and draft KV from host."""
 
+    # The 16384 widened slots must also hold the GSM8K few-shot prompt.
+    gsm8k_max_new_tokens = 8192
+
     extra_server_args = DCP_ARGS + [
         "--max-total-tokens",
         "4096",
