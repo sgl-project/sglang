@@ -20,10 +20,12 @@ from sglang.srt.configs.ernie55 import Ernie5_5_MoeConfig
 from sglang.srt.configs.exaone import ExaoneConfig
 from sglang.srt.configs.falcon_h1 import FalconH1Config
 from sglang.srt.configs.flint import FlintConfig
+from sglang.srt.configs.gigachat4 import GigaChat4Config
 from sglang.srt.configs.gigachat35 import GigaChat35Config
 from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
 from sglang.srt.configs.granitemoehybrid import GraniteMoeHybridConfig
 from sglang.srt.configs.hy_v4 import HYV4Config
+from sglang.srt.configs.hy_v4_flash import HYV4FlashConfig, HYV4FlashTextConfig
 from sglang.srt.configs.inkling import (
     InklingAudioConfig,
     InklingMMConfig,
@@ -58,6 +60,7 @@ from sglang.srt.configs.longcat_flash import LongcatFlashConfig
 from sglang.srt.configs.mamba import FalconMambaConfig, MambaConfig
 from sglang.srt.configs.mamba2 import Mamba2Config
 from sglang.srt.configs.minicpm import MiniCPMHybridConfig
+from sglang.srt.configs.minicpm5 import MiniCPM5Config
 from sglang.srt.configs.minicpmv4_6 import MiniCPMV4_6Config, MiniCPMV4_6VisionConfig
 from sglang.srt.configs.minicpmv4_7 import MiniCPMV4_7Config
 from sglang.srt.configs.minimax_vl import MiniMaxM3VLConfig
@@ -156,9 +159,12 @@ __all__ = [
     "Dots3Config",
     "FalconH1Config",
     "FalconMambaConfig",
+    "GigaChat4Config",
     "GigaChat35Config",
     "GraniteMoeHybridConfig",
     "HYV4Config",
+    "HYV4FlashConfig",
+    "HYV4FlashTextConfig",
     "MambaConfig",
     "Mamba2Config",
     "Lfm2Config",
@@ -178,6 +184,7 @@ __all__ = [
     "JetNemotronConfig",
     "JetVLMConfig",
     "MiniCPMHybridConfig",
+    "MiniCPM5Config",
     "Step3p5Config",
     "MiniMaxM3VLConfig",
     "Spark2_5Config",

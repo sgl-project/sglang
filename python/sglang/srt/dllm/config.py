@@ -68,9 +68,25 @@ class DllmConfig:
         arch = architectures[0]
         # Other models may not define these diffusion config fields.
         if arch == "NemotronLabsDiffusionModel":
+            mask_id = model_config.hf_config.mask_token_id
+            vocab_size = model_config.vocab_size
+            if isinstance(mask_id, bool) or not isinstance(mask_id, int):
+                raise ValueError(
+                    f"mask_token_id must be an integer token ID, got {mask_id!r}"
+                )
+            if vocab_size < 2:
+                raise ValueError(
+                    "NemotronLabsDiffusionModel requires vocab_size >= 2 so at "
+                    f"least one non-mask token exists, got {vocab_size}"
+                )
+            if not 0 <= mask_id < vocab_size:
+                raise ValueError(
+                    "mask_token_id must be within the model vocabulary "
+                    f"[0, {vocab_size}), got {mask_id}"
+                )
             DLLM_PARAMS[arch] = {
                 "block_size": model_config.hf_config.block_size,
-                "mask_id": model_config.hf_config.mask_token_id,
+                "mask_id": mask_id,
                 "algorithms": ("NemotronFastDiffuser", "NemotronLinearSpec"),
             }
         if arch in DLLM_PARAMS:
@@ -161,13 +177,46 @@ class DllmConfig:
                     "`pip install pyyaml`"
                 )
             with open(cfg.dllm_algorithm_config, "r") as f:
-                algorithm_config = yaml.safe_load(f) or {}
+                loaded = yaml.safe_load(f)
+            algorithm_config = {} if loaded is None else loaded
 
             if not isinstance(algorithm_config, dict):
                 raise ValueError("The dLLM algorithm config must be a YAML mapping")
 
             # Parse common algorithm configurations
             block_size = algorithm_config.get("block_size", block_size)
+
+        if arch == "NemotronLabsDiffusionModel":
+            if (
+                isinstance(block_size, bool)
+                or not isinstance(block_size, int)
+                or block_size < 2
+            ):
+                raise ValueError(
+                    f"{cfg.dllm_algorithm} block_size must be an integer >= 2"
+                )
+            if (
+                cfg.max_prefill_tokens is not None
+                and block_size > cfg.max_prefill_tokens
+            ):
+                raise ValueError(
+                    f"{cfg.dllm_algorithm} block_size ({block_size}) exceeds "
+                    f"max_prefill_tokens ({cfg.max_prefill_tokens})"
+                )
+            min_capacity = block_size + 8
+            if model_config.context_len < min_capacity:
+                raise ValueError(
+                    f"{cfg.dllm_algorithm} context_len ({model_config.context_len}) "
+                    f"leaves no prompt headroom for block_size ({block_size}), "
+                    f"requires at least {min_capacity} tokens"
+                )
+            if cfg.max_total_tokens is not None and cfg.max_total_tokens < min_capacity:
+                raise ValueError(
+                    f"{cfg.dllm_algorithm} max_total_tokens ({cfg.max_total_tokens}) "
+                    f"leaves no prompt headroom for block_size ({block_size}), "
+                    f"requires at least {min_capacity} tokens"
+                )
+            algorithm_cls.validate_algorithm_config(algorithm_config)
 
         checkpoint_block_size = getattr(model_config.hf_config, "block_size", None)
         if (

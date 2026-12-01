@@ -48,7 +48,7 @@ python3 -m sglang.launch_server \
   --dllm-algorithm NemotronFastDiffuser
 ```
 
-Block diffusion uses FA4 on SM100 GPUs and FlashInfer on other CUDA GPUs, with BF16 weights and the default FDFO scheduler. Use `--attention-backend flashinfer` to select FlashInfer on SM100. Both modes preserve the configured CUDA graph settings. Causal context encoding can use prefill graphs, while denoising uses decode graphs. It encodes committed context causally and fills each new block bidirectionally, starting with a causal next-token prediction. Block size and mask ID come from the checkpoint. The confidence threshold defaults to `0.9`; you can set `threshold` in a YAML file passed with `--dllm-algorithm-config`.
+Block diffusion uses FlashInfer by default on CUDA GPUs, with BF16 weights and the default FDFO scheduler. Use `--attention-backend fa4` on Hopper or newer GPUs to select FA4. Both modes preserve the configured CUDA graph settings. Causal context encoding can use prefill graphs, while denoising uses decode graphs. It encodes committed context causally and fills each new block bidirectionally, starting with a causal next-token prediction. Block size and mask ID come from the checkpoint. The confidence threshold defaults to `0.9`, and you can set `threshold` in a YAML file passed with `--dllm-algorithm-config`.
 
 For self-speculation, use `--dllm-algorithm NemotronLinearSpec`. The same model drafts bidirectionally and verifies causally. It keeps only the matching prefix, retains its causal KV, and carries the target's next prediction into the following round. Draft and verification passes have separate CUDA graph variants. The draft threshold defaults to `0.0` (one draft pass); `threshold` in the algorithm YAML can enable additional denoising steps.
 
@@ -65,7 +65,7 @@ curl http://127.0.0.1:30000/v1/chat/completions \
   }'
 ```
 
-The block-diffusion implementation requires FDFO and disables prefix caching and chunked prefill. It does not support quantized loading, LoRA, pipeline/context parallelism, attention data parallelism, penalties, constrained decoding or logprob requests. These restrictions also apply to self-speculation; its optional model-card LoRA drafter is not loaded.
+The block-diffusion implementation requires FDFO and disables prefix caching and chunked prefill. It does not support quantized loading, LoRA, pipeline/context parallelism, attention data parallelism, penalties, constrained decoding (including strict thinking), streaming sessions, logprob, prompt readout (`token_indices_to_pool` and `multi_item_delimiter_indices`), or hidden-state requests. These restrictions also apply to self-speculation; its optional model-card LoRA drafter is not loaded.
 
 ## Example Configuration File
 

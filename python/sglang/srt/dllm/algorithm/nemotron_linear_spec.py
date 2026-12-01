@@ -9,6 +9,11 @@ from sglang.srt.dllm.algorithm.nemotron_fast_diffuser import NemotronFastDiffuse
 
 class NemotronLinearSpec(NemotronFastDiffuser):
     retains_causal_prefix = True
+    STREAMING_SESSION_UNSUPPORTED_MSG = (
+        "NemotronLinearSpec does not support streaming sessions. "
+        "Open an ordinary session (streaming=false) for multi-turn state, "
+        "or omit the session and pass stream=true for streamed output."
+    )
 
     def __init__(self, config):
         super().__init__(config)

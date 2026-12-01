@@ -72,7 +72,7 @@ from sglang.srt.speculative.spec_utils import (
     fill_draft_window_rail,
     resolve_draft_decode_window,
 )
-from sglang.srt.utils import get_int_env_var, is_flashinfer_available, next_power_of_2
+from sglang.srt.utils import is_flashinfer_available, next_power_of_2
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -176,6 +176,7 @@ class PrefillMetadata:
     multi_item_params: Optional[MultiItemScoringParams] = None
     swa_out_cache_loc: Optional[torch.Tensor] = None
     cp_wrapper: Optional[BatchPrefillWithPagedKVCacheWrapper] = None
+    ragged_wrappers: Optional[List[BatchPrefillWithRaggedKVCacheWrapper]] = None
 
 
 # Reuse this workspace buffer across all flashinfer wrappers
@@ -191,6 +192,20 @@ FULL_CG_PREFILL_WORKSPACE_MARGIN = 1.25
 global_override_indptr_cpu = None
 # The same for a multi-step draft step's window read rail.
 global_override_window_indptr_cpu = None
+
+
+def _verify_plan_uniform_q_len(spec_info) -> Optional[int]:
+    """EAGLE verify gives every request exactly num_tokens_per_req query rows.
+    Every plan through a captured verify wrapper must carry the same
+    per-request q length: capture fixes the kernel's query tile from it.
+    None keeps plan() unchanged."""
+    if spec_info is None or spec_info.spec_input_type != SpecInputType.EAGLE_VERIFY:
+        return None
+    # SpecInput defaults num_tokens_per_req to -1 ("not set"). EagleVerifyInput
+    # sets it to draft_token_num (>= 1), so real verify batches never return here.
+    if spec_info.num_tokens_per_req <= 0:
+        return None
+    return int(spec_info.num_tokens_per_req)
 
 
 def fast_prefill_plan(
@@ -227,6 +242,7 @@ def fast_prefill_plan(
     max_q_len: int,
     max_kv_len: int,
     uniform_verify_width: Optional[int] = None,
+    uniform_q_len: int = 0,
 ) -> None:
     """Sync-free ``BatchPrefillWithPagedKVCacheWrapper.plan`` for the EAGLE
     draft-extend or uniform-width verify CUDA graph (FlashInfer fa2 only).
@@ -289,7 +305,8 @@ def fast_prefill_plan(
         packed_lengths = (kv_lens_host * uniform_verify_width + 7) // 8
         packed_indptr = torch.zeros(batch_size + 1, dtype=torch.int32, device="cpu")
         packed_indptr[1:] = torch.cumsum(packed_lengths, dim=0)
-        assert int(packed_indptr[-1]) <= self._custom_mask_buf.numel()
+        # FlashInfer's SM90 fp8-KV verify kernel reads up to 8 bytes past the mask.
+        assert int(packed_indptr[-1]) + 8 <= self._custom_mask_buf.numel()
         self._mask_indptr_buf.copy_(packed_indptr, non_blocking=non_blocking)
         pack_verify_mask_into(
             custom_mask,
@@ -307,9 +324,8 @@ def fast_prefill_plan(
     )
     self._cached_o_data_type = o_data_type
     self._block_tables = None
-    # FlashInfer's plan() clears this on every call and may set it again for its
-    # SM90 fp8-KV verify kernel. This plan never takes that route, so clear it
-    # here too rather than let run() launch it with a previous plan's state.
+    # The captured graph may hold FlashInfer's SM90 fp8-KV verify kernel, which
+    # reads only the buffers refreshed above; this plan does not rebuild its state.
     self._eagle_verify_fp8kv_sm90_state = None
 
     args = [
@@ -332,7 +348,7 @@ def fast_prefill_plan(
         fixed_split_size if fixed_split_size is not None else -1,
         False,  # disable_split_kv
         0,  # num_colocated_ctas
-        0,  # uniform_q_len
+        uniform_q_len,
         False,  # fixed_uniform_q_len
     ]
     self._plan_info = self._cached_module.plan(*args)
@@ -359,6 +375,7 @@ class FlashInferAttnBackend(AttentionBackend):
         self.decode_backend = "fa2"
 
         self.req_to_token_pool = model_runner.req_to_token_pool
+        self.max_kv_len = self.req_to_token_pool.row_width
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.runner_ids = model_runner.runner_ids
         self._swa_kv_pool = resolve_window_kv_pool(model_runner)
@@ -424,7 +441,6 @@ class FlashInferAttnBackend(AttentionBackend):
                 get_parallel().attn_tp_size, get_parallel().attn_dcp_size
             ),
         )
-        self.max_context_len = model_runner.model_config.context_len
         self.page_size = model_runner.page_size
         self.skip_prefill = skip_prefill
         self.is_multimodal = model_runner.model_config.is_multimodal
@@ -466,11 +482,11 @@ class FlashInferAttnBackend(AttentionBackend):
         self.disable_cuda_graph_kv_split = False
         if self.enable_deterministic:
             self.decode_use_tensor_cores = True
-            self.prefill_split_tile_size = get_int_env_var(
-                "SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE", 4096
+            self.prefill_split_tile_size = (
+                envs.SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE.get()
             )
-            self.decode_split_tile_size = get_int_env_var(
-                "SGLANG_FLASHINFER_DECODE_SPLIT_TILE_SIZE", 2048
+            self.decode_split_tile_size = (
+                envs.SGLANG_FLASHINFER_DECODE_SPLIT_TILE_SIZE.get()
             )
             self.disable_cuda_graph_kv_split = True
             envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.set(2048 * 1024 * 1024)
@@ -551,11 +567,6 @@ class FlashInferAttnBackend(AttentionBackend):
             )
             if (
                 head_dims in cutlass_supported_head_dims
-                # CUTLASS replanning replaces buffers read by captured graphs.
-                and not (
-                    self.is_dllm_model
-                    and check_cuda_graph_backend(Phase.DECODE, Backend.FULL)
-                )
                 and not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
             ):
                 fmha_backend = "cutlass"
@@ -606,10 +617,35 @@ class FlashInferAttnBackend(AttentionBackend):
             )
 
         # Create indices updater
+        self.dllm_graph_ragged_wrappers = self.prefill_wrappers_ragged
+        if (
+            not skip_prefill
+            and fmha_backend == "cutlass"
+            and self.is_dllm_model
+            and not self.use_paged
+            and check_cuda_graph_backend(Phase.DECODE, Backend.FULL)
+        ):
+            # CUTLASS replanning replaces captured buffers; keep it for eager prefill.
+            self.dllm_graph_ragged_wrappers = [
+                BatchPrefillWithRaggedKVCacheWrapper(
+                    self.workspace_buffer, "NHD", backend="fa2"
+                )
+                for _ in range(self.num_wrappers)
+            ]
+
         if not skip_prefill:
             self.indices_updater_prefill = FlashInferIndicesUpdaterPrefill(
                 model_runner, self
             )  # for verify
+            self.dllm_graph_indices_updater_prefill = self.indices_updater_prefill
+            if self.dllm_graph_ragged_wrappers is not self.prefill_wrappers_ragged:
+                self.dllm_graph_indices_updater_prefill = (
+                    FlashInferIndicesUpdaterPrefill(
+                        model_runner,
+                        self,
+                        ragged_wrappers=self.dllm_graph_ragged_wrappers,
+                    )
+                )
         self.indices_updater_decode = FlashInferIndicesUpdaterDecode(model_runner, self)
 
         # Other metadata
@@ -920,7 +956,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 plan=forward_batch.iteration_ids,
             )
         elif forward_mode.is_dllm_extend():
-            self.indices_updater_prefill.update(
+            self.dllm_graph_indices_updater_prefill.update(
                 req_pool_indices[:bs],
                 seq_lens[:bs],
                 seq_lens_cpu[:bs] if seq_lens_cpu is not None else None,
@@ -1241,7 +1277,7 @@ class FlashInferAttnBackend(AttentionBackend):
 
         if kv_indices_buf is None:
             cuda_graph_kv_indices = torch.zeros(
-                (max_num_tokens * self.max_context_len,),
+                (max_num_tokens * self.max_kv_len,),
                 dtype=torch.int32,
                 device="cuda",
             )
@@ -1275,7 +1311,7 @@ class FlashInferAttnBackend(AttentionBackend):
 
         if not self.skip_prefill:
             self.cuda_graph_custom_mask = torch.zeros(
-                (max_num_tokens * self.max_context_len),
+                (max_num_tokens * self.max_kv_len),
                 dtype=torch.uint8,
                 device="cuda",
             )
@@ -1400,7 +1436,7 @@ class FlashInferAttnBackend(AttentionBackend):
         captured bucket. The request-slot count is fixed at capture (the
         runner pads real batches up to it with zero-length sentinel
         requests); kv indices cover up to num_slots sequences of
-        max_context_len.
+        max_kv_len.
         """
         device = self.workspace_buffer.device
         self.full_cg_prefill_req_slots = num_slots
@@ -1435,7 +1471,7 @@ class FlashInferAttnBackend(AttentionBackend):
         # indices; size the fixed buffer for the worst case.
         self.full_cg_prefill_kv_indices = [
             torch.zeros(
-                (num_slots * self.max_context_len + 256,),
+                (num_slots * self.max_kv_len + 256,),
                 dtype=torch.int32,
                 device=device,
             )
@@ -1481,7 +1517,14 @@ class FlashInferAttnBackend(AttentionBackend):
                 prefill_wrappers = self._create_prefill_wrappers(bs, use_custom_mask)
                 self.prefill_cuda_graph_metadata[bs] = prefill_wrappers
             self.forward_metadata = PrefillMetadata(
-                prefill_wrappers, forward_mode.is_dllm_extend(), False
+                prefill_wrappers,
+                forward_mode.is_dllm_extend() and not self.use_paged,
+                False,
+                ragged_wrappers=(
+                    self.dllm_graph_ragged_wrappers
+                    if forward_mode.is_dllm_extend()
+                    else None
+                ),
             )
         elif forward_mode.is_draft_extend_v2():
             # Draft-extend: causal paged prefill over the full sequence (no mask).
@@ -1640,7 +1683,10 @@ class FlashInferAttnBackend(AttentionBackend):
             if not self.is_dllm_model and layer.attn_type == AttentionType.ENCODER_ONLY:
                 save_kv_cache = False
 
-            prefill_wrapper_ragged = self.prefill_wrappers_ragged[wrapper_idx]
+            ragged_wrappers = (
+                self.forward_metadata.ragged_wrappers or self.prefill_wrappers_ragged
+            )
+            prefill_wrapper_ragged = ragged_wrappers[wrapper_idx]
             if self.forward_metadata.extend_no_prefix:
                 # NOTE: FlashInfer currently has limitations with head_dim = 32 or other dimensions
                 # The FlashInfer head_dim limitation itself is tracked here:
@@ -1841,7 +1887,6 @@ class FlashInferIndicesUpdaterDecode:
         plan: IterationIds,
         req_pool_indices: torch.Tensor,
     ):
-        decode_wrappers = decode_wrappers or self.decode_wrappers
         self.call_begin_forward(
             decode_wrappers[0],
             seq_lens,
@@ -2084,7 +2129,13 @@ class FlashInferIndicesUpdaterDecode:
 
 
 class FlashInferIndicesUpdaterPrefill:
-    def __init__(self, model_runner: ModelRunner, attn_backend: FlashInferAttnBackend):
+    def __init__(
+        self,
+        model_runner: ModelRunner,
+        attn_backend: FlashInferAttnBackend,
+        *,
+        ragged_wrappers: Optional[List[BatchPrefillWithRaggedKVCacheWrapper]] = None,
+    ):
         # Parse Constants
         # Plan with the max per-layer head count: FlashInfer bakes num_qo_heads
         # into the plan, and layers running more heads than planned are
@@ -2107,7 +2158,11 @@ class FlashInferIndicesUpdaterPrefill:
         self.qo_indptr = attn_backend.qo_indptr
         self._swa_kv_pool = attn_backend._swa_kv_pool
         self._swa_space = attn_backend._swa_space
-        self.prefill_wrappers_ragged = attn_backend.prefill_wrappers_ragged
+        self.prefill_wrappers_ragged = (
+            attn_backend.prefill_wrappers_ragged
+            if ragged_wrappers is None
+            else ragged_wrappers
+        )
 
         # Dispatch the update function
         if self.attn_backend.dispatch_reason == WrapperDispatch.SLIDING_WINDOW:
@@ -2589,6 +2644,12 @@ class FlashInferIndicesUpdaterPrefill:
         ):
             paged_plan_kwargs["window_left"] = window.window_left
 
+        # A captured kernel keeps the tile size FlashInfer picked from this hint,
+        # so every replay must pass the same hint, including fast_prefill_plan.
+        uniform_q_len = _verify_plan_uniform_q_len(spec_info)
+        if uniform_q_len is not None:
+            paged_plan_kwargs["uniform_q_len"] = uniform_q_len
+
         wrapper_paged.begin_forward(
             qo_indptr,
             kv_indptr,
@@ -2715,11 +2776,8 @@ class FlashInferMultiStepDraftBackend:
                 )
             )
 
-        self.max_context_len = self.attn_backends[0].max_context_len
-
         # Cached variables for generate_draft_decode_kv_indices
-        self.pool_len = model_runner.req_to_token_pool.req_to_token.shape[1]
-        self.req_to_token_pool = model_runner.req_to_token_pool
+        self.max_kv_len = self.attn_backends[0].max_kv_len
         self.draft_window_size, self.draft_sink_size = resolve_draft_decode_window(
             model_runner
         )
@@ -2751,17 +2809,15 @@ class FlashInferMultiStepDraftBackend:
         assert_buffer_fits(
             required_kv_indices_len,
             kv_indices_buffer.shape[1],
-            "EAGLE draft kv_indices row (size max_bs * topk * max_context_len)",
+            "EAGLE draft kv_indices row (size max_bs * topk * req_to_token_row_width)",
             bs=bs,
             seq_lens_sum=seq_lens_sum,
         )
 
         # Blocks from the length sum (upper bound on the longest live row),
-        # capped by the draft window, not from the table width. pool_len is
-        # the req_to_token row width, the same table width the other call
-        # sites size from.
+        # capped by the draft window, not from the table width.
         num_token_blocks = spec_kv_index_token_blocks(
-            table_width=self.pool_len,
+            table_width=self.max_kv_len,
             kv_lens_sum=seq_lens_sum,
             batch_size=num_seqs,
             base_programs=self.speculative_num_steps * num_seqs * self.topk,
@@ -2886,7 +2942,7 @@ class FlashInferMultiStepDraftBackend:
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         kv_indices_width = draft_kv_indices_buffer_width(
-            forward_batch.batch_size, self.topk, self.max_context_len
+            forward_batch.batch_size, self.topk, self.max_kv_len
         )
         kv_indices = torch.empty(
             (self.speculative_num_steps, kv_indices_width),
@@ -2932,9 +2988,9 @@ class FlashInferMultiStepDraftBackend:
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         # generate_draft_decode_kv_indices packs topk per-branch sequences per row,
         # so the row needs the topk factor -- same as the eager init_forward_metadata
-        # (batch_size * topk * max_context_len). Dropping it overflows the buffer.
+        # (batch_size * topk * max_kv_len). Dropping it overflows the buffer.
         kv_indices_width = draft_kv_indices_buffer_width(
-            max_bs, self.topk, self.max_context_len
+            max_bs, self.topk, self.max_kv_len
         )
         self.cuda_graph_kv_indices = torch.zeros(
             (self.speculative_num_steps, kv_indices_width),

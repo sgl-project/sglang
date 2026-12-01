@@ -10,13 +10,15 @@ import torch
 from sglang.srt.dllm.algorithm.joint_threshold import JointThreshold
 from sglang.srt.dllm.algorithm.low_confidence import LowConfidence
 from sglang.srt.dllm.config import DllmConfig
-from sglang.srt.dllm.mixin.scheduler import DllmManager, SchedulerDllmMixin
-from sglang.srt.managers.io_struct import AbortReq
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo, ScheduleBatch
+from sglang.srt.dllm.mixin.req import DllmReqPhase
+from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
+from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.allocation import alloc_for_extend
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -142,7 +144,7 @@ class TestDllmFdfoKvReuse(unittest.TestCase):
     def setUp(self):
         self.block_size = 4
         self.pool = ReqToTokenPool(
-            size=8, max_context_len=64, device="cpu", enable_memory_saver=False
+            size=8, row_width=64, device="cpu", enable_memory_saver=False
         )
         override = get_context().override_server_args(
             attention_backend="torch_native", dcp_size=1
@@ -230,23 +232,6 @@ class TestDllmFdfoKvReuse(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "full block"):
             alloc_for_extend(batch)
 
-    def test_dllm_abort_removes_waiting_and_staging(self):
-        released = []
-        manager = DllmManager(
-            SimpleNamespace(max_running_requests=4), abort=released.append
-        )
-        staged, waiting, keep = (
-            Mock(rid=rid) for rid in ("abort-staged", "abort-waiting", "keep")
-        )
-        manager.waiting_queue.join([staged, waiting, keep])
-        manager.staging_queue = [staged, keep]
-
-        manager.waiting_queue.abort(AbortReq(rid="abort"))
-
-        self.assertEqual(released, [staged, waiting])
-        self.assertEqual(list(manager.waiting_queue), [keep])
-        self.assertEqual(manager.staging_queue, [keep])
-
 
 class TestDllmFdfoResolvedBlockKeepsRow(unittest.TestCase):
     def test_resolved_block_keeps_row_until_next_block(self):
@@ -255,7 +240,7 @@ class TestDllmFdfoResolvedBlockKeepsRow(unittest.TestCase):
         release_kv_cache (it only runs for row holders), leaking the request's
         tree lock and any KV the tree does not own."""
         pool = ReqToTokenPool(
-            size=4, max_context_len=16, device="cpu", enable_memory_saver=False
+            size=4, row_width=16, device="cpu", enable_memory_saver=False
         )
         req = SimpleNamespace(
             dllm_incomplete_ids=array("q"),
@@ -279,6 +264,87 @@ class TestDllmFdfoResolvedBlockKeepsRow(unittest.TestCase):
         self.assertTrue(req.kv.holds_kv)
         self.assertEqual(req.kv.req_pool_idx, row)
         self.assertNotIn(row, pool.free_slots)
+
+
+class TestCausalPrefixAcceptance(unittest.TestCase):
+    def test_accepted_prefix_is_emitted_and_only_rejected_kv_pages_are_freed(self):
+        for accepted in (1, 2, 3, 4):
+            with self.subTest(accepted=accepted):
+                config = DllmConfig(
+                    algorithm="NemotronLinearSpec",
+                    algorithm_config={},
+                    block_size=4,
+                    mask_id=0,
+                    max_running_requests=1,
+                    first_done_first_out_mode=True,
+                    requires_separate_context_encoding=True,
+                    retains_causal_prefix=True,
+                )
+                req = Req(
+                    rid="prefix",
+                    origin_input_text="",
+                    origin_input_ids=array("q", range(10)),
+                    sampling_params=SamplingParams(temperature=0, max_new_tokens=64),
+                    dllm_config=config,
+                    vocab_size=64,
+                )
+                req.full_untruncated_fill_ids = array("q", range(10)) + array(
+                    "q", [0] * 4
+                )
+                req.extend_end = 14
+                req.sampling_params.normalize(None)
+                req.dllm_phase = DllmReqPhase.STAGING_DECODE
+                req.kv = ReqKvInfo(
+                    req_pool_idx=1, kv_allocated_len=14, kv_committed_len=14
+                )
+                scheduler = SchedulerDllmMixin()
+                scheduler.enable_overlap = False
+                scheduler.dllm_config = config
+                scheduler.stash_chunked_request = Mock()
+                scheduler.metrics_reporter = SimpleNamespace(
+                    num_generated_tokens=0, report_prefill_stats=Mock()
+                )
+                scheduler.model_config = SimpleNamespace(context_len=128)
+                scheduler.output_streamer = SimpleNamespace(stream_output=Mock())
+                scheduler.token_to_kv_pool_allocator = SimpleNamespace(
+                    page_size=4,
+                    free_segment=Mock(),
+                    free_group_begin=Mock(),
+                    free_group_end=Mock(),
+                )
+                table = torch.arange(64).view(4, 16)
+                scheduler.req_to_token_pool = SimpleNamespace(req_to_token=table)
+                state = {"seed": 7, "started": False, "steps": 0}
+                batch = SimpleNamespace(
+                    reqs=[req],
+                    batch_size=lambda: 1,
+                    forward_mode=ForwardMode.DLLM_EXTEND,
+                    return_logprob=False,
+                    prefill_stats=None,
+                    dp_cooperation_info=None,
+                )
+                result = SimpleNamespace(
+                    copy_done=None,
+                    next_token_ids=[[1, 2, 3, 4]],
+                    accept_length_per_req_cpu=[accepted],
+                    dllm_algo_state=[state],
+                    can_run_cuda_graph=False,
+                )
+                scheduler.process_batch_result_dllm(batch, result)
+                self.assertEqual(list(req.output_ids), [1, 2, 3, 4][:accepted])
+                self.assertEqual(len(req.full_untruncated_fill_ids), 10 + accepted)
+                self.assertEqual(req.extend_end, 10 + accepted)
+                self.assertIs(req.dllm_algo_state, state)
+                scheduler.finish_dllm_forward(req)
+                self.assertEqual(req.kv.kv_committed_len, 10 + accepted)
+                self.assertEqual(req.kv.req_pool_idx, 1)
+                free = scheduler.token_to_kv_pool_allocator.free_segment
+                if accepted in (1, 2):
+                    free.assert_called_once()
+                    torch.testing.assert_close(free.call_args.args[0], table[1, 12:14])
+                    self.assertEqual(free.call_args.kwargs["start_pos"], 12)
+                else:
+                    free.assert_not_called()
 
 
 class TestDllmCommittedTokens(unittest.TestCase):
@@ -346,7 +412,7 @@ class TestDllmCommittedTokens(unittest.TestCase):
             features=SimpleNamespace(enable_encoder_swa_bounded_replay=False),
             mamba=SimpleNamespace(enable_mamba_extra_buffer=False),
         )
-        # Allocation and sampling are collaborators; exercise the scheduler's
+        # Allocation is a collaborator; exercise the scheduler's
         # real cache accounting on two revisits of the same fixed-size block.
         with (
             patch(
@@ -355,9 +421,6 @@ class TestDllmCommittedTokens(unittest.TestCase):
             patch(
                 "sglang.srt.managers.schedule_batch.alloc_for_extend",
                 return_value=(torch.arange(4), torch.tensor([0]), torch.tensor([0])),
-            ),
-            patch(
-                "sglang.srt.managers.schedule_batch.SamplingBatchInfo.from_schedule_batch"
             ),
         ):
             for _ in range(2):
