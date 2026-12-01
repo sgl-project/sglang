@@ -428,6 +428,7 @@ SGLang supports various environment variables that can be used to configure its 
 | Environment Variable | Description | Default Value |
 | --- | --- | --- |
 | `SGLANG_ENABLE_OVERLAP_PLAN_STREAM` | Plan the next step on a separate stream to overlap with the current step (Overlap Spec V2). | `false` |
+| `SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING` | Sampled EAGLE verify of a top-k 1 chain at acceptance thresholds 1 without top-k, min-p, per-request seeds or rejection sampling: one cluster kernel draws a top-p target sample per verify row (the AIR top-p set), and the fused chain acceptance accepts drafts while they equal the samples. This has the same distribution as the target-only tree sampler. The draws are deterministic and keyed by the random seed, the DP and attention-DP ranks and the worker address, so the ranks of an attention-TP group draw alike without the rank-0 broadcast, while DP groups and workers draw independently. A forced acceptance length (`SGLANG_SIMULATE_ACC_LEN`, real draft tokens) keeps the target-argmax bonus. | `false` |
 | `SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND` | Skip draft_extend while adaptive spec is at steps=0; saves a draft forward but the draft KV goes stale. | `false` |
 | `SGLANG_SANITIZE_NAN_LOGITS` | Sanitize NaN logits before sampling kernels and emit a throttled warning. | `false` |
 
