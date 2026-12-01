@@ -3047,28 +3047,24 @@ class TestMetadataGateDroppedAuxRow(CustomTestCase):
 
 
 class TestMoriDroppedAuxRow(CustomTestCase):
-    def test_dropped_row_marks_the_room_and_drops_its_later_rows(self):
-        """A dropped row fails its room and writes its marker, so the metadata
-        gate stops waiting; rows of a failed or cleared room never land, as
-        its slot may already belong to the next request."""
+    def test_dropped_row_fails_the_room_with_its_marker_row(self):
+        """A room with a dropped row fails when its marker row arrives, and
+        gets a marker even if that row is the one dropped, so the metadata
+        gate neither waits forever nor frees a slot with a marker in flight."""
         stub = mori_stub()
         if stub is not None:
             stub.start()
             self.addCleanup(stub.stop)
         from sglang.srt.disaggregation.mori.conn import MoriKVManager
 
-        config = get_context().override_server_args(
-            disaggregation_enable_kv_checksum=False
-        )
-        config.install()
-        self.addCleanup(config.restore)
         rows, markers = (ctypes.c_uint64 * 2)(), (ctypes.c_uint64 * 2)()
         manager = MoriKVManager.__new__(MoriKVManager)
         manager.kv_args = SimpleNamespace(
             aux_data_ptrs=[ctypes.addressof(rows), ctypes.addressof(markers)],
             aux_item_lens=[8, 8],
         )
-        manager.request_status = {7: KVPoll.Success}
+        manager._aux_marker_index = 1
+        manager.request_status = {7: KVPoll.Success, 9: KVPoll.Success}
         manager.failure_records = {}
         manager.failure_lock = threading.Lock()
         manager._status_lock = threading.Lock()
@@ -3087,12 +3083,11 @@ class TestMoriDroppedAuxRow(CustomTestCase):
             )
 
         receive(7, 0, 0, b"\x01" * 16)
-        self.assertEqual(manager.request_status[7], KVPoll.Failed)
-        self.assertEqual(list(markers), [7, 0])
-        # The room's own marker arrives late; room 9 was cleared.
-        receive(7, 1, 0, struct.pack("Q", 99))
-        receive(9, 0, 1, struct.pack("Q", 99))
-        self.assertEqual((list(rows), list(markers)), ([0, 0], [7, 0]))
+        self.assertEqual(manager.request_status[7], KVPoll.Success)
+        receive(7, 1, 0, struct.pack("Q", 7))
+        receive(9, 1, 1, b"\x01" * 16)
+        self.assertEqual(manager.request_status, {7: KVPoll.Failed, 9: KVPoll.Failed})
+        self.assertEqual(list(markers), [7, 9])
 
 
 if __name__ == "__main__":
