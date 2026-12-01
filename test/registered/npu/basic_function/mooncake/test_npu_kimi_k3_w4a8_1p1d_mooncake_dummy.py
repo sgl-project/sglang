@@ -52,6 +52,16 @@ register_npu_ci(
     disabled="mooncake testcase",
 )
 
+# Multi-node topology, read by run_npu_e2e_test.py with ast.literal_eval (the
+# case is never imported on the CPU runner): 1P1D with one router node and 16
+# NPUs per prefill/decode instance.
+NPU_TEST_RESOURCE_INFO = {
+    "prefill_decode_deployment": "separation",
+    "prefill_size": 1,
+    "decode_size": 1,
+    "router_size": 1,
+}
+
 # --- Truncation knobs -------------------------------------------------------
 # Keep the target layer count large enough to hold at least one MoE layer and
 # one full-attention (MLA) layer; _build_dummy_override() raises it further when

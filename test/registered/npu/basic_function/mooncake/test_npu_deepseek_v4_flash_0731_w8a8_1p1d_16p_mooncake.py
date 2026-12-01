@@ -27,6 +27,16 @@ register_npu_ci(
     disabled="accuracy testcase",
 )
 
+# Multi-node topology, read by run_npu_e2e_test.py with ast.literal_eval (the
+# case is never imported on the CPU runner): 1P1D with one router node and 16
+# NPUs per prefill/decode instance.
+NPU_TEST_RESOURCE_INFO = {
+    "prefill_decode_deployment": "separation",
+    "prefill_size": 1,
+    "decode_size": 1,
+    "router_size": 1,
+}
+
 DEEPSEEK_V4_FLASH_0731_W8A8_PD_SEP_COMMON_ENVS = {
     "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
     "STREAMS_PER_DEVICE": "32",

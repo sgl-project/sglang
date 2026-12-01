@@ -1,14 +1,20 @@
 # Key-model performance/accuracy data collection for NPU releases.
 #
-# Runs the curated release case through the multi-node template:
-#   * GLM-5.3-W8A8 1P1D 16p PCP dummy with the L3 Mooncake store (perf:
-#     host/storage HiCache hit rates).
-# It runs on 2 NPU nodes (1 prefill + 1 decode) plus one router node and loads
-# random dummy weights instead of the 32p checkpoint; the dummy-specific
-# overrides (expert shrink, HiCache layout) live in the case file. Metrics
-# land in the versioned shared-disk layout (/root/.cache/tests/output/...)
-# consumed by the data dashboard, and are also uploaded as workflow artifacts
-# for direct download.
+# Runs the curated release cases serially through the multi-node template:
+#   * DeepSeek-V4-Flash-0731-W8A8 1P1D 16p with the L3 Mooncake store
+#     (accuracy: GPQA/gsm8k plus the L2 host + L3 storage hit rates);
+#   * GLM-5.3-W8A8 1P1D 32p DCP with the L3 Mooncake store (perf: L2 host +
+#     L3 storage HiCache hit rates);
+#   * GLM-5.3-W8A8 1P1D 32p PCP with the L3 Mooncake store (perf: L2 host +
+#     L3 storage HiCache hit rates);
+#   * Kimi-K3-W4A8 1P1D dummy with the L3 Mooncake store (perf: basic serving
+#     plus L2 host / L3 storage hit rates).
+# The two 32p GLM cases run on 4 NPU nodes (2 prefill + 2 decode); the
+# DSV4-Flash and Kimi-K3 cases run on 2 NPU nodes (1 prefill + 1 decode). Each
+# PD-separated pool is paired with one router node. Metrics land in the
+# versioned shared-disk layout (/root/.cache/tests/output/...) consumed by the
+# data dashboard, and are also uploaded as workflow artifacts for direct
+# download.
 #
 name: Release Model Data (NPU)
 
@@ -54,117 +60,59 @@ jobs:
           RUN_START_METADATA="$(python3 -c "import json,sys; print(json.dumps({'branch_label':sys.argv[1],'workflow_name':sys.argv[2],'create_time':sys.argv[3]}))" "$BRANCH_LABEL" "${{ github.workflow }}" "$(date -u -d '+8 hours' +%Y%m%d-%H%M)")"
           echo "run_start_metadata=${RUN_START_METADATA}" | tee -a $GITHUB_OUTPUT
 
-  prepare-sgl-router:
-    name: prepare-sgl-router
-    # The test image ships no sgl-router and the pods mount the checkout, so
-    # fetch the aarch64 build once here and hand it to the collect job as the
-    # sgl_router_artifact input, which restores it into sgl-router-bin/ where
-    # run_npu_testcase.sh looks for it.
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download the prebuilt aarch64 sgl-router
-        run: |
-          set -euo pipefail
-          SGL_ROUTER_OBS_URL="https://sglang-npu.obs.cn-southwest-2.myhuaweicloud.com/sgl-router/bin/sgl-router-aarch64-npu.zip"
-          archive=/tmp/sgl-router-aarch64-npu.zip
-          mkdir -p sgl-router-bin
-          # OBS lives in the same region as the cluster; bypass any image proxy.
-          if command -v curl >/dev/null 2>&1; then
-            ( unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; curl -fsSL -o "${archive}" "${SGL_ROUTER_OBS_URL}" )
-          elif command -v wget >/dev/null 2>&1; then
-            ( unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; wget -q -O "${archive}" "${SGL_ROUTER_OBS_URL}" )
-          else
-            echo "Neither curl nor wget is available to download sgl-router"
-            exit 1
-          fi
-          python3 -m zipfile -e "${archive}" sgl-router-bin
-          bin="$(find sgl-router-bin -type f -name 'sgl-router' -print -quit)"
-          if [ -z "${bin}" ]; then
-            echo "sgl-router binary not found in ${archive}"
-            exit 1
-          fi
-          # actions/download-artifact restores this at sgl-router-bin/sgl-router.
-          if [ "${bin}" != "sgl-router-bin/sgl-router" ]; then
-            mv "${bin}" sgl-router-bin/sgl-router
-          fi
-          chmod +x sgl-router-bin/sgl-router
-
-      - name: Upload sgl-router artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: sgl-router-aarch64-npu-obs
-          path: sgl-router-bin/sgl-router
-          if-no-files-found: error
-          retention-days: 1
-
-  # Multi-node PD separation over 2 NPU nodes (1 prefill + 1 decode) and one
-  # router node. The case is the GLM-5.3-W8A8 1P1D 16p PCP dummy variant: it
-  # random-initializes the weights and shrinks the routed-expert layout, so the
-  # release-relevant HiCache work (PCP parallel path, L2 host + L3 Mooncake
-  # tiers) runs quickly without loading the 32p checkpoint. The case declares
-  # its own topology and starts the L3 Mooncake store on its prefill side; PD
-  # KV transfer also uses the Mooncake backend. max-parallel: 1 keeps cases
-  # serial if more are added later.
+  # Multi-node PD separation with one router node. Each case declares its
+  # topology in NPU_TEST_RESOURCE_INFO (2 prefill + 2 decode for the 32p GLM
+  # cases, 1 prefill + 1 decode for the DSV4-Flash and Kimi-K3 cases), starts
+  # the L3 Mooncake store on its prefill side, and uses the Mooncake backend
+  # for the PD KV transfer. max-parallel: 1 keeps the cases serial because they
+  # share the NPU cluster.
   collect-multi-node:
     name: ${{ matrix.name }}
-    needs: [metadata, prepare-sgl-router]
+    needs: [metadata]
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
         include:
-          - name: test_npu_glm_5_3_w8a8_1p1d_16p_pcp_mooncake_dummy
+          - name: test_npu_deepseek_v4_flash_0731_w8a8_1p1d_16p_mooncake
+            test_type: accuracy
+            # Release data is collected on gsm8k (the case declares its
+            # baseline in dataset_baselines); NPU_ACCURACY_DATASET overrides
+            # the case's own datasets=["gpqa_diamond"].
+            accuracy_dataset: gsm8k
+            test_case: test/registered/npu/basic_function/mooncake/test_npu_deepseek_v4_flash_0731_w8a8_1p1d_16p_mooncake.py
+          - name: test_npu_glm_5_3_w8a8_1p1d_32p_dcp_mooncake
             test_type: perf
-            test_case: test/registered/npu/basic_function/mooncake/test_npu_glm_5_3_w8a8_1p1d_16p_pcp_mooncake_dummy.py
+            test_case: test/registered/npu/basic_function/mooncake/test_npu_glm_5_3_w8a8_1p1d_32p_dcp_mooncake.py
+          - name: test_npu_glm_5_3_w8a8_1p1d_32p_pcp_mooncake
+            test_type: perf
+            test_case: test/registered/npu/basic_function/mooncake/test_npu_glm_5_3_w8a8_1p1d_32p_pcp_mooncake.py
+          - name: test_npu_kimi_k3_w4a8_1p1d_mooncake_dummy
+            test_type: perf
+            test_case: test/registered/npu/basic_function/mooncake/test_npu_kimi_k3_w4a8_1p1d_mooncake_dummy.py
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
       runner: linux-amd64-cpu-4
       test_type: ${{ matrix.test_type }}
       test_config_name: ${{ matrix.name }}
       test_case: ${{ matrix.test_case }}
+      # Only the DSV4-Flash accuracy case opts in; perf-only cases keep the
+      # empty value and get no dataset env in the pods.
+      accuracy_dataset: ${{ matrix.accuracy_dataset || '' }}
       # Release data is collected from the case's dumped metrics.
       # workflow_dispatch defaults the image; pull_request runs have no inputs,
       # so fall back to the a3 image here as well.
       image: ${{ inputs.image || 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060' }}
       # prefill_decode_deployment is intentionally omitted: each case declares
-      # its 1P1D topology (1 prefill + 1 decode + 1 router node) in
-      # NPU_TEST_RESOURCE_INFO, which the runner reads from the case file.
+      # its 1P1D topology (1 prefill + 1 decode for the DSV4-Flash and Kimi-K3
+      # cases, 2 prefill + 2 decode for the 32p GLM cases, plus one router
+      # node) in NPU_TEST_RESOURCE_INFO, which the runner reads from the case
+      # file.
       container_patches: ${{ matrix.container_patches || '' }}
       run_start_metadata: ${{ needs.metadata.outputs.run_start_metadata }}
       use_image_sglang: ${{ inputs.use_image_sglang || 'true' }}
       test_method: ${{ matrix.test_method || '' }}
-      sgl_router_artifact: sgl-router-aarch64-npu-obs
     secrets: inherit
-
-  # Single-machine (Ascend 950/a5) collection is disabled. To restore it,
-  # uncomment this job and add `collect` back to publish.needs.
-  # The case is one 8-card machine with PD separation (4-card prefill + 4-card
-  # decode) for DeepSeek-V4-Flash FP8, KV transferred through Mooncake, run
-  # directly on the runner; the case file runs both its test methods (GPQA
-  # accuracy and the GSP L2 cache hit-rate check).
-  # collect:
-  #   name: test_npu_deepseek_v4_flash_fp8_1p1d_8p_mooncake_a5
-  #   needs: [metadata]
-  #   uses: ./.github/workflows/_npu-single-node-test-stage.yml
-  #   with:
-  #     runner: linux-amd64-a5-8
-  #     test_type: accuracy
-  #     # test_suite names the persisted output/metrics directory; the case file
-  #     # itself is handed over through test_case.
-  #     test_suite: test_npu_deepseek_v4_flash_fp8_1p1d_8p_mooncake_a5
-  #     test_case: test/registered/npu/basic_function/mooncake/test_npu_deepseek_v4_flash_fp8_1p1d_8p_mooncake_a5.py
-  #     image: ${{ inputs.image || 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B060' }}
-  #     # The archive's install.sh patches the image's Mooncake transfer engine
-  #     # (mooncake_transfer_engine_memfabric) before the case runs.
-  #     container_patches: https://sglang-npu.obs.cn-southwest-2.myhuaweicloud.com/ci/patch/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_x86_64.zip
-  #     run_start_metadata: ${{ needs.metadata.outputs.run_start_metadata }}
-  #     use_image_sglang: ${{ inputs.use_image_sglang || 'true' }}
-  #     is_nightly_pipeline_job: true
-  #     upload_metrics_artifact: true
-  #     install_sglang_deps: false
-  #     device_type_for_deps: '950'
-  #     skip_pr_test_health_check: 'true'
-  #   secrets: inherit
 
   publish:
     name: publish-release-data
