@@ -1,3 +1,4 @@
+import random
 import unittest
 from array import array
 from unittest.mock import patch
@@ -322,6 +323,37 @@ class TestShortestPrefillFirst(CustomTestCase):
                 continuation, [fresh_short], 4096, 256, processed_tokens=40000
             )
         )
+
+
+class TestRandomWithPriority(CustomTestCase):
+    def setUp(self):
+        # calc_priority reads the disaggregation mode.
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
+
+    def test_shuffles_within_priority_only(self):
+        queue = [
+            _make_req(f"{tier}{i}", "", [i], priority=10 if tier == "high" else 0)
+            for i in range(16)
+            for tier in ("low", "high")
+        ]
+        arrival = [r.rid for r in queue]
+        for low_values_first, first in ((False, "high"), (True, "low")):
+            with self.subTest(low_values_first=low_values_first):
+                policy = SchedulePolicy(
+                    policy="random",
+                    tree_cache=RadixCache.create_simulated(),
+                    enable_hierarchical_cache=True,
+                    enable_priority_scheduling=True,
+                    schedule_low_priority_values_first=low_values_first,
+                )
+                random.seed(0)
+                order = [r.rid for r in policy.calc_priority(list(queue))]
+                head = order[:16]
+                self.assertTrue(all(rid.startswith(first) for rid in head))
+                # Still random inside a priority, not arrival order.
+                self.assertNotEqual(head, [rid for rid in arrival if rid in head])
 
 
 class TestAdmissionMatchedPrefixTokens(CustomTestCase):

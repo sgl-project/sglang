@@ -406,7 +406,12 @@ class SchedulePolicy:
                     self.priority_sign,
                 )
             elif policy == CacheAgnosticPolicy.RANDOM:
-                SchedulePolicy._sort_randomly(waiting_queue)
+                SchedulePolicy._sort_randomly(
+                    waiting_queue,
+                    priority_sign=(
+                        self.priority_sign if self.enable_priority_scheduling else 0
+                    ),
+                )
             elif policy == CacheAgnosticPolicy.ROUTING_KEY:
                 if running_batch is not None:
                     SchedulePolicy._sort_by_routing_key(waiting_queue, running_batch)
@@ -893,9 +898,13 @@ class SchedulePolicy:
             waiting_queue.sort(key=lambda x: -x.sampling_params.max_new_tokens)
 
     @staticmethod
-    def _sort_randomly(waiting_queue: List[Req]) -> None:
-        """Shuffles the waiting queue randomly."""
+    def _sort_randomly(waiting_queue: List[Req], priority_sign: int = 0) -> None:
+        """Shuffles the waiting queue randomly. A nonzero `priority_sign` orders
+        by request priority first and shuffles within a priority."""
         random.shuffle(waiting_queue)
+        if priority_sign:
+            # Stable: the shuffled order survives inside each priority.
+            waiting_queue.sort(key=lambda r: r.priority * priority_sign)
 
     @staticmethod
     def _sort_by_priority_and_fcfs(
