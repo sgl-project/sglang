@@ -160,6 +160,17 @@ class ExecFeatures(msgspec.Struct):
         "Enable returning routed experts of each layer with responses. Not "
         "supported with pipeline parallelism.",
     ] = False
+    enable_replay_routed_experts_on_retraction: A[
+        bool,
+        "With --enable-return-routed-experts: a retracted request (KV shortage, "
+        "/pause_generation in retract mode, preemption) replays the routed experts "
+        "captured before the retraction in its re-prefill instead of selecting "
+        "again, so the returned experts and the rebuilt KV are the ones its tokens "
+        "were sampled with. Replaying re-prefills skip the prefill CUDA graph. "
+        "Requires --moe-runner-backend in triton, flashinfer_cutlass or "
+        "flashinfer_trtllm_routed; rejected at startup with --tp-size above 1, DP "
+        "attention, speculative decoding, PD disaggregation or hierarchical cache.",
+    ] = False
     enable_return_indexer_topk: A[
         bool,
         "Enable returning indexer topk indices of layers with indexer with "

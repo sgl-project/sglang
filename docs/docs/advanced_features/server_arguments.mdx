@@ -2860,6 +2860,12 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-replay-routed-experts-on-retraction`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With `--enable-return-routed-experts`: a retracted request (KV shortage, `/pause_generation` in retract mode, preemption) replays the routed experts captured before the retraction in its re-prefill instead of selecting again, so the returned experts and the rebuilt KV are the ones its tokens were sampled with. Replaying re-prefills skip the prefill CUDA graph. Requires `--moe-runner-backend` in `triton`, `flashinfer_cutlass` or `flashinfer_trtllm_routed`; rejected at startup with `--tp-size` above 1, DP attention, speculative decoding, PD disaggregation or hierarchical cache.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--scheduler-recv-interval`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The interval to poll requests in scheduler. Can be set to &gt;1 to reduce the overhead of this.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`1`</td>
