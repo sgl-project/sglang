@@ -308,9 +308,6 @@ def _cp_allgather_and_save_kv_npu(
     k shape: [S_local, tp_k_head_num, qk_head_dim]
     v shape: [S_local, tp_v_head_num, v_head_dim]
 
-    Equivalent to cp_allgather_and_save_kv_cache() in cp_utils.py, but uses
-    a single all-gather for both K and V.
-
     window_locs holds the pre-translated window write targets, by sub-pool, for
     hybrid SWA pools (None for non-SWA pools); set_kv_buffer never translates
     internally.
