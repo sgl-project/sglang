@@ -5,8 +5,8 @@ Each rank produces its ``7168 / world``-column slice of the latent MoE up_proj
 push workspace, where a Lamport-spin consumer assembles
 ``out = up_proj(x) + b (+ c)``. :func:`gemm_ag_up_proj` fuses a GEMV producer;
 :func:`gather_add3` takes a slice the caller computed. Needs
-:func:`sglang.kernels.ops.communication.all_reduce_residual.register_comm` once
-beforehand (the same registration the push all-reduce uses).
+:func:`sglang.kernels.ops.communication.kimi_k3_comm.register_comm` once
+beforehand.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.kernels.ops.communication.all_reduce_residual import _COMM_MAP
+from sglang.kernels.ops.communication.kimi_k3_comm import get_comm
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -62,7 +62,7 @@ def _gemm_ag_op(
     c: Optional[torch.Tensor],
     out: torch.Tensor,
 ) -> None:
-    _jit_module(world_size).run(_COMM_MAP[world_size], x, weight, b, c, out)
+    _jit_module(world_size).run(get_comm(world_size), x, weight, b, c, out)
 
 
 @register_custom_op(mutates_args=["out"])
@@ -73,7 +73,7 @@ def _gather_add3_op(
     c: Optional[torch.Tensor],
     out: torch.Tensor,
 ) -> None:
-    _jit_module(world_size).gather(_COMM_MAP[world_size], local, b, c, out)
+    _jit_module(world_size).gather(get_comm(world_size), local, b, c, out)
 
 
 def gemm_ag_up_proj(

@@ -26,9 +26,10 @@ from sglang.srt.layers.moe.utils import (
     FlashinferA2ADispatchType,
     RoutingMethodType,
     get_flashinfer_a2a_dispatch_type,
-    is_flashinfer_cutedsl_v1_path,
+    is_moe_runner_backend_explicit,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
+from sglang.srt.layers.offloader import NoopOffloader, get_offloader
 from sglang.srt.layers.parameter import ModelWeightParameter, PerTensorScaleParameter
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
@@ -44,6 +45,7 @@ from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod, Fp8Mo
 from sglang.srt.layers.quantization.fp8_utils import (
     apply_fp8_linear,
     apply_fp8_linear_bmm_flashinfer,
+    apply_fp8_linear_deterministic,
     can_auto_enable_marlin_fp8,
     cutlass_fp8_supported,
     flashinfer_per_tensor_fp8_supported,
@@ -68,11 +70,10 @@ from sglang.srt.layers.quantization.utils import (
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import alias_or_bind_derived_param, copy_or_rebind_param
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.utils.common import round_up
 from sglang.srt.utils.custom_op import register_custom_op
-from sglang.srt.utils.device import get_device_capability, is_cuda
-from sglang.srt.utils.patch_torch import register_fake_if_exists
+from sglang.srt.utils.device import get_cuda_version, get_device_capability, is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -109,7 +110,6 @@ try:
 except ImportError:
     enable_flashinfer_fp4_gemm = False
     reorder_rows_for_gated_act_gemm = None
-    shuffle_matrix_a = None
     shuffle_matrix_sf_a = None
 
 # Initialize logger for the module
@@ -180,15 +180,6 @@ def fp4_gemm(
         )
     else:
         raise ValueError(f"Unsupported FlashInfer FP4 GEMM quant mode: {quant_mode}")
-
-
-if is_cuda() and (not get_platform().is_sm120) and (fp4_quantize is not None):
-
-    @register_fake_if_exists("sgl_kernel::scaled_fp4_quant")
-    def _sgl_kernel_scaled_fp4_quant_fake(
-        output, input, output_scale, input_global_scale
-    ):
-        return
 
 
 # FP4 GEMM alignment constant - CUTLASS/FlashInfer kernels require dimensions divisible by 32
@@ -290,8 +281,6 @@ def slice_nvfp4_output(
 
 # TODO make it true by default when the DeepEP PR is merged
 MOE_NVFP4_DISPATCH = envs.SGLANG_MOE_NVFP4_DISPATCH.get()
-# Supported activation schemes for the current configuration
-ACTIVATION_SCHEMES = ["static"]
 
 
 def _use_nvfp4_dispatch() -> bool:
@@ -323,6 +312,9 @@ class ModelOptQuantConfig(QuantizationConfig):
         self.exclude_modules = exclude_modules or []
         self.kv_cache_quant_algo = kv_cache_quant_algo
         self.use_per_token_activation = False
+        # W4A16_NVFP4 checkpoints; set by ModelOptFp4Config.from_config and
+        # MIXED_PRECISION's W4A16 sub-config.
+        self.is_w4a16 = False
 
     def _get_quant_method(
         self,
@@ -360,7 +352,7 @@ class ModelOptQuantConfig(QuantizationConfig):
     def get_scaled_act_names(self) -> List[str]:
         return []
 
-    def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper):  # noqa: B027
+    def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper):
         # Map excluded module patterns from HF layout to sglang layout.
         # Ref: HF hf_quant_config.json for nvidia/Kimi-K2.5-NVFP4
         # https://huggingface.co/nvidia/Kimi-K2.5-NVFP4/blob/main/hf_quant_config.json
@@ -654,6 +646,17 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
                 workspace=layer.workspace,
                 size_n=layer.output_size_per_partition,
                 size_k=layer.input_size_per_partition,
+                bias=bias,
+            )
+        if (
+            self.use_sm120_fp8
+            and get_exec().deterministic.enable_deterministic_inference
+        ):
+            return apply_fp8_linear_deterministic(
+                input=x,
+                weight=layer.weight,
+                weight_scale=layer.weight_scale,
+                input_scale=layer.input_scale,
                 bias=bias,
             )
         if self.use_sm120_fp8:
@@ -965,6 +968,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             group_size=group_size,
             use_per_token_activation=False,
         )
+        nvfp4a16_config.is_w4a16 = True
 
         return cls(
             kv_cache_quant_algo=kv_cache_quant_algo,
@@ -1149,8 +1153,6 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
-        from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
-
         # Use FP8 dtype if checkpoint is serialized, otherwise use the default dtype
         weight_dtype = (
             torch.float8_e4m3fn
@@ -1207,11 +1209,6 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
             )
             layer.register_parameter("w13_weight_scale", w13_weight_scale)
             layer.register_parameter("w2_weight_scale", w2_weight_scale)
-
-            # Set weight loader attributes for scales
-            extra_weight_attrs.update(
-                {"quant_method": FusedMoeWeightScaleSupported.TENSOR.value}
-            )
 
             # INPUT SCALES - Per-tensor scaling for ModelOpt
             w13_input_scale = PerTensorScaleParameter(
@@ -1428,7 +1425,6 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
                 fused_experts_none_to_flashinfer_trtllm_fp8,
                 get_activation_type,
             )
-            from sglang.srt.layers.moe.utils import RoutingMethodType
 
             _SUPPORTED_FP8_ACTIVATIONS = {"silu", "relu2"}
             assert self.moe_runner_config.activation in _SUPPORTED_FP8_ACTIVATIONS, (
@@ -1537,7 +1533,6 @@ class ModelOptFp4Config(ModelOptQuantConfig):
         if is_checkpoint_nvfp4_serialized:
             logger.info("Detected nvfp4 checkpoint.")
         self.is_awq = is_awq
-        self.is_w4a16 = False
         self.group_size = group_size
         if not is_checkpoint_nvfp4_serialized:
             if use_per_token_activation:
@@ -2393,6 +2388,64 @@ def _compute_gemm1_alphas(
     return g1_alphas, g1_alphas_up
 
 
+def _worker_device_capability() -> Tuple[int, int]:
+    # The GPU this worker runs on, which is not device 0 under --base-gpu-id.
+    return get_device_capability(torch.cuda.current_device())
+
+
+def _worker_is_blackwell(capability: Tuple[int, int]) -> bool:
+    # get_platform().is_blackwell asks the same of device 0.
+    return capability[0] in (10, 11, 12) and get_cuda_version() >= (12, 8)
+
+
+def _keeps_w4a16_activations(backend: MoeRunnerBackend) -> bool:
+    """Whether ``backend`` keeps W4A16 NVFP4 MoE layers' 16-bit activations."""
+    if backend.is_marlin() or backend.is_lora_marlin():
+        return True
+    if not envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get():
+        return False
+    # The CuTe DSL masked GEMM behind DeepEP has no W4A16 path.
+    return backend.is_flashinfer_megamoe() or (
+        backend.is_flashinfer_cutedsl() and not get_moe_a2a_backend().is_deepep()
+    )
+
+
+def _check_implicit_cutlass_gated_rows(intermediate_size_per_partition: int) -> None:
+    # swizzle_blockscale pads the 2 x I gate/up rows to a multiple of 128, and
+    # CUTLASS weight prep cannot pad a gated layer's halves separately.
+    if intermediate_size_per_partition % 64 != 0:
+        raise ValueError(
+            "NVFP4 MoE layers run on flashinfer_cutlass here without "
+            "flashinfer_cutlass being passed for this model (--moe-runner-backend, "
+            "or --speculative-moe-runner-backend for a draft model), and it needs "
+            "each rank's gate/up rows to be a multiple of 128, so an intermediate "
+            "size per rank that is a multiple of 64, not "
+            f"{intermediate_size_per_partition}. Padding gated layers for "
+            "FlashInfer CUTLASS is a pending fix; until it lands, choose a tensor "
+            "parallel size, or an expert parallel size equal to it, that gives a "
+            "per-rank intermediate size that is a multiple of 64."
+        )
+
+
+def _check_implicit_cutlass_global_scales(w13_weight_scale_2: torch.Tensor) -> None:
+    # The CUTLASS runner reads one alpha per expert for both halves of w13.
+    if w13_weight_scale_2.dim() != 2 or w13_weight_scale_2.shape[1] != 2:
+        return
+    num_differ = int(
+        (w13_weight_scale_2[:, 0] != w13_weight_scale_2[:, 1]).sum().item()
+    )
+    if num_differ:
+        raise ValueError(
+            f"{num_differ} of {w13_weight_scale_2.shape[0]} local experts have "
+            "different w1 and w3 global weight scales, but NVFP4 MoE layers run on "
+            "flashinfer_cutlass here without flashinfer_cutlass being passed for "
+            "this model, and it applies one global weight scale per expert to both "
+            "halves. Passing --moe-runner-backend flashinfer_cutlass "
+            "(--speculative-moe-runner-backend flashinfer_cutlass for a draft "
+            "model) skips this check, but w3 is then scaled by w1's global scale."
+        )
+
+
 class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
     """
        MoE Method for FP4 Quantization with Blockscales and PerTensorScales
@@ -2408,20 +2461,36 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             raise ValueError(
                 "NVFP4 MoE LoRA requires --moe-runner-backend lora_marlin."
             )
-        if (moe_runner_backend.is_auto() or moe_runner_backend.is_lora()) and is_cuda():
-            capability = get_device_capability()
+        capability = _worker_device_capability() if is_cuda() else None
+        if capability is not None and (
+            moe_runner_backend.is_auto() or moe_runner_backend.is_lora()
+        ):
             use_marlin_fallback = (8, 0) <= capability < (10, 0)
         else:
             use_marlin_fallback = moe_runner_backend.is_marlin()
-        if not get_platform().is_blackwell and not use_marlin_fallback:
+        is_blackwell = (
+            get_platform().is_blackwell
+            if capability is None
+            else _worker_is_blackwell(capability)
+        )
+        if not is_blackwell and not use_marlin_fallback:
             raise ValueError(
                 "Current platform does not support NVFP4"
                 " quantization with the selected MoE backend. Please use "
                 "Blackwell and above, or use moe_runner_backend=marlin on SM80+."
             )
+        # Weight prep and the runner both follow this one resolution of auto.
+        self._moe_runner_backend = self._resolve_moe_runner_backend(moe_runner_backend)
+        # A CUTLASS backend the user did not pick for this model, target or
+        # draft (auto, the modelopt_fp4 default on SM110/SM120, a model
+        # default), must not take layers it cannot run yet.
+        self._implicit_cutlass = (
+            self._moe_runner_backend.is_flashinfer_cutlass()
+            and not is_moe_runner_backend_explicit(backend=self._moe_runner_backend)
+        )
         self.enable_flashinfer_trtllm_moe = (
-            get_moe_runner_backend().is_flashinfer_trtllm()
-            or get_moe_runner_backend().is_flashinfer_trtllm_routed()
+            self._moe_runner_backend.is_flashinfer_trtllm()
+            or self._moe_runner_backend.is_flashinfer_trtllm_routed()
         )
         # MegaMoE consumes canonical W13 directly, regardless of the nominal
         # runner.
@@ -2430,19 +2499,51 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         )
         self._cache_permute_indices = {}
 
+    def _resolve_moe_runner_backend(
+        self, moe_runner_backend: MoeRunnerBackend
+    ) -> MoeRunnerBackend:
+        """The explicit backend, or what ``auto`` means on this worker's GPU for
+        W4A4 and W4A16 layers alike: Marlin on SM80 to SM99, TRT-LLM on
+        SM100-family GPUs and FlashInfer CUTLASS on SM11x and SM12x.
+        Layers that an unrequested CUTLASS cannot run yet stop at load."""
+        backend = moe_runner_backend
+        if backend.is_auto():
+            capability = _worker_device_capability() if is_cuda() else (0, 0)
+            backend = MoeRunnerBackend.FLASHINFER_TRTLLM
+            if (8, 0) <= capability < (10, 0):
+                backend = MoeRunnerBackend.MARLIN
+            elif capability[0] in (11, 12):
+                parallel = get_parallel()
+                ep, tp = parallel.moe_ep_size, parallel.tp_size
+                # moe_hook.py asserts the same for an explicit flashinfer_cutlass.
+                if ep not in (1, tp):
+                    raise ValueError(
+                        f"Under auto, NVFP4 MoE layers on SM{capability[0]}"
+                        f"{capability[1]} run on flashinfer_cutlass, which needs an "
+                        f"expert parallel size of 1 or {tp} (the tensor parallel "
+                        f"size), not {ep}. Pass --moe-runner-backend marlin, and "
+                        "--speculative-moe-runner-backend marlin too if it was passed."
+                    )
+                backend = MoeRunnerBackend.FLASHINFER_CUTLASS
+            logger.info_once(f"ModelOpt NVFP4 MoE: auto uses {backend.value}")
+        if self.quant_config.is_w4a16 and not _keeps_w4a16_activations(backend):
+            logger.warning_once(
+                f"The {backend.value} MoE runner quantizes the activations of "
+                "W4A16_NVFP4 MoE layers to FP4. marlin keeps them 16-bit, as do "
+                "flashinfer_cutedsl (no DeepEP) and MegaMoE on SM100-family GPUs "
+                "with SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16=1."
+            )
+        return backend
+
     @property
     def enable_flashinfer_cutlass_moe(self) -> bool:
-        from sglang.srt.layers.moe import get_moe_runner_backend
-
-        """Access the global enable_flashinfer_cutlass_moe setting."""
-        return get_moe_runner_backend().is_flashinfer_cutlass()
+        """Whether this layer runs FlashInfer CUTLASS (its resolved backend)."""
+        return self._moe_runner_backend.is_flashinfer_cutlass()
 
     @property
     def enable_flashinfer_cutedsl_moe(self) -> bool:
-        """Access the global enable_flashinfer_cutedsl_moe setting."""
-        from sglang.srt.layers.moe import get_moe_runner_backend
-
-        return get_moe_runner_backend().is_flashinfer_cutedsl()
+        """Whether this layer runs FlashInfer CuteDSL (its resolved backend)."""
+        return self._moe_runner_backend.is_flashinfer_cutedsl()
 
     # ----- CuteDSL v1 vs v2 path helpers -----
     #
@@ -2454,13 +2555,14 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
     #
     # "v2" (standard): cutedsl + none/flashinfer a2a.
     #   - MoeRunner fused func calls CuteDslMoEWrapper kernels.
-    #   - Expects W13 in [Up, Gate] order, interleaved in 64-row chunks.
+    #   - Expects W13 in [Up, Gate] order, interleaved in 16-row chunks for
+    #     Blackwell swap-AB, or 64-row chunks for the legacy layout.
     #   - Uses MMA-layout blockscales (w13_blockscale_mma).
 
     @property
     def _is_cutedsl_v1_deepep(self) -> bool:
         """CuteDSL v1 + DeepEP low-latency path (masked grouped GEMM)."""
-        return is_flashinfer_cutedsl_v1_path()
+        return self.enable_flashinfer_cutedsl_moe and get_moe_a2a_backend().is_deepep()
 
     @property
     def _is_cutedsl_v2_standard(self) -> bool:
@@ -2483,19 +2585,24 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         # nvfp4_online overrides this for serialized FP8 source weights.
         return False
 
+    def _trtllm_hidden_alignment(self, layer) -> int:
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            trtllm_nvfp4_hidden_alignment,
+        )
+
+        return trtllm_nvfp4_hidden_alignment(
+            use_per_token_activation=self.quant_config.use_per_token_activation,
+            is_gated=layer.moe_runner_config.is_gated,
+        )
+
     def _align_fp4_moe_weights_for_flashinfer_trtllm(self, layer) -> None:
         """Align TRT-LLM weights, allowing model-specific storage layouts."""
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             align_fp4_moe_weights_for_flashinfer_trtllm,
-            trtllm_nvfp4_hidden_alignment,
         )
 
         align_fp4_moe_weights_for_flashinfer_trtllm(
-            layer,
-            hidden_alignment=trtllm_nvfp4_hidden_alignment(
-                use_per_token_activation=self.quant_config.use_per_token_activation,
-                is_gated=layer.moe_runner_config.is_gated,
-            ),
+            layer, hidden_alignment=self._trtllm_hidden_alignment(layer)
         )
 
     def create_weights(
@@ -2520,6 +2627,18 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             layer.moe_runner_config.intermediate_size_per_partition = (
                 intermediate_size_per_partition
             )
+        if (
+            self.quant_config.use_per_token_activation
+            and self.enable_flashinfer_cutlass_moe
+        ):
+            # Weight prep sets the activation scales to ones for per-token
+            # scaling, which flashinfer_cutlass would apply as static scales.
+            raise ValueError(
+                "flashinfer_cutlass does not support per-token NVFP4 activation "
+                "scales; unset SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION."
+            )
+        if self._implicit_cutlass and layer.moe_runner_config.is_gated:
+            _check_implicit_cutlass_gated_rows(intermediate_size_per_partition)
         # TODO(ch-wan): check if this is needed
         layer.intermediate_size_per_partition = intermediate_size_per_partition
         layer.params_dtype = params_dtype
@@ -2530,7 +2649,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         weight_loader = self.prepare_weight_loader(
             layer, extra_weight_attrs.get("weight_loader")
         )
-        moe_runner_backend = get_moe_runner_backend()
+        moe_runner_backend = self._moe_runner_backend
         if moe_runner_backend.is_flashinfer_megamoe():
             from sglang.srt.layers.moe.flashinfer_megamoe import (
                 make_nvfp4_megamoe_weight_loader,
@@ -2582,14 +2701,14 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         )
         layer.register_parameter("w13_weight_scale", w13_weight_scale)
 
-        # AUTO is resolved later in create_moe_runner(); process_weights_after_loading()
-        # rebinds the swizzled scales for every backend that reads them.
+        # Weight prep binds the swizzled scales for every backend that reads
+        # them; only an offloader, which registers them by name, needs them now.
         skip_swizzled_blockscales = (
-            self.enable_flashinfer_trtllm_moe
+            isinstance(get_offloader(), NoopOffloader)
+            or self.enable_flashinfer_trtllm_moe
             or moe_runner_backend.is_flashinfer_megamoe()
             or moe_runner_backend.is_marlin()
             or moe_runner_backend.is_lora_marlin()
-            or moe_runner_backend.is_auto()
         )
         if skip_swizzled_blockscales:
             layer.w13_blockscale_swizzled = None
@@ -2617,12 +2736,6 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             layer.w2_blockscale_swizzled = Parameter(
                 swizzle_blockscale(layer.w2_weight_scale), requires_grad=False
             )
-
-        from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
-
-        extra_weight_attrs.update(
-            {"quant_method": FusedMoeWeightScaleSupported.BLOCK.value}
-        )
 
         w13_weight_scale_shape = (
             (layer.num_local_experts, 2)
@@ -2657,10 +2770,6 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 weight_loader=weight_loader,
             )
             layer.register_parameter("w2_weight_scale_inv", w2_source_weight_scale_inv)
-
-        extra_weight_attrs.update(
-            {"quant_method": FusedMoeWeightScaleSupported.TENSOR.value}
-        )
 
         is_nvfp4_online = self.quant_config.get_name() == "nvfp4_online"
         # nvfp4_online installs per-token activation scales after loading;
@@ -2746,6 +2855,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Transform packed FP4 MoE weights and scales for the selected backend."""
+        if self._implicit_cutlass and layer.moe_runner_config.is_gated:
+            _check_implicit_cutlass_global_scales(layer.w13_weight_scale_2)
         if getattr(layer, "inference_moe_w13_interleaved", False) and not getattr(
             layer, "_w13_deinterleaved", False
         ):
@@ -2764,9 +2875,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
         # GEMM1 scale processing is deferred until the input scale is known;
         # see _compute_gemm1_alphas, which splits w13's gate/up weight scales.
-        moe_runner_backend = getattr(
-            self, "_moe_runner_backend", get_moe_runner_backend()
-        )
+        moe_runner_backend = self._moe_runner_backend
         if moe_runner_backend.is_lora_marlin():
             moe_runner_backend = MoeRunnerBackend.MARLIN
         use_nvfp4_dispatch = _use_nvfp4_dispatch()
@@ -2844,9 +2953,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             w13_input_scale = layer.w13_input_scale.max(dim=-1).values.to(torch.float32)
             w2_input_scale = layer.w2_input_scale
 
-        use_w4a16 = (
-            self._is_cutedsl_v2_standard or moe_runner_backend.is_flashinfer_megamoe()
-        ) and envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
+        use_w4a16 = _keeps_w4a16_activations(moe_runner_backend)
         if self.quant_config.use_per_token_activation or use_w4a16:
             # FlashInfer computes activation scales dynamically per token, so
             # the static checkpoint activation scale is intentionally neutral.
@@ -2944,10 +3051,24 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 layer.w13_weight.device,
             )
 
+        # The TRT-LLM runner pads a misaligned hidden dim and so needs BF16
+        # activations; FP4 dispatch would quantize them at the unpadded size.
+        trtllm_pads_hidden = (
+            self.enable_flashinfer_trtllm_moe
+            and layer.hidden_size % self._trtllm_hidden_alignment(layer) != 0
+        )
         # TODO: for flashinfer always do MOE_NVFP4_DISPATCH
+        # flashinfer_cutlass scales a router-on-input layer's input (Llama 4) by
+        # the router weight before quantizing it, so that layer dispatches BF16.
+        cutlass_scales_input = (
+            self._moe_runner_backend.is_flashinfer_cutlass()
+            and layer.moe_runner_config.apply_router_weight_on_input
+        )
         use_dispatch_fp4 = (
             not self.quant_config.use_per_token_activation
             and not use_w4a16
+            and not trtllm_pads_hidden
+            and not cutlass_scales_input
             and (
                 use_nvfp4_dispatch or should_use_flashinfer_cutlass_moe_fp4_allgather()
             )
@@ -2968,7 +3089,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             ("w2", layer.w2_weight_scale),
         ]:
             # For NVFP4 TRTLLM we require one scale per 16 inputs (last dim == expected_blocks[name]).
-            if get_moe_runner_backend().is_flashinfer_trtllm():
+            if self._moe_runner_backend.is_flashinfer_trtllm():
                 expected_blocks = {
                     "w13": layer.w13_weight.shape[2] * 2 // block_size,
                     "w2": layer.w2_weight.shape[2] * 2 // block_size,
@@ -3013,27 +3134,23 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             # CUTLASS processing - handle w13 and w2 separately
 
             if self._is_cutedsl_v2_standard and layer.moe_runner_config.is_gated:
-                # CuteDSL v2 only: interleave the two logical W13 halves in
-                # 64-row chunks for the fused SwiGLU GEMM1 layout expected by
-                # CuteDslMoEWrapper.  The v1 (deepep) path uses
-                # grouped_gemm_nt_masked which expects plain contiguous halves.
+                # Prepare paired [up, gate] weights/scales before swizzling,
+                # using the same layout as CuteDslMoEWrapper. The v1 (deepep)
+                # masked GEMM keeps plain contiguous halves.
+                from flashinfer.fused_moe import interleave_cute_dsl_moe_weights
+
                 from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
-                    interleave_w13_halves,
+                    use_cutedsl_moe_swap_ab,
                 )
 
-                copy_or_rebind_param(
-                    layer,
-                    "w13_weight",
-                    interleave_w13_halves(
-                        layer.w13_weight.view(torch.uint8), group_size=64, dim=1
-                    ).contiguous(),
+                w13_weight, w13_weight_scale = interleave_cute_dsl_moe_weights(
+                    layer.w13_weight.view(torch.uint8),
+                    layer.w13_weight_scale,
+                    swap_ab=use_cutedsl_moe_swap_ab(layer.w13_weight.device),
                 )
+                copy_or_rebind_param(layer, "w13_weight", w13_weight.contiguous())
                 copy_or_rebind_param(
-                    layer,
-                    "w13_weight_scale",
-                    interleave_w13_halves(
-                        layer.w13_weight_scale, group_size=64, dim=1
-                    ).contiguous(),
+                    layer, "w13_weight_scale", w13_weight_scale.contiguous()
                 )
 
             # Process w13 weights
@@ -3147,17 +3264,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
-        moe_runner_backend = get_moe_runner_backend()
-
-        if moe_runner_backend.is_auto():
-            if is_cuda() and (8, 0) <= get_device_capability() < (10, 0):
-                moe_runner_backend = MoeRunnerBackend.MARLIN
-            else:
-                # TRTLLM is currently the most performant and tested FP4 MoE
-                # backend, so use it as the default.
-                moe_runner_backend = MoeRunnerBackend.FLASHINFER_TRTLLM
-
-        self._moe_runner_backend = moe_runner_backend
+        # Resolved in __init__, so paged-expert rebuilds keep the weight layout.
+        moe_runner_backend = self._moe_runner_backend
 
         if get_moe_a2a_backend().is_megamoe():
             # FusedMoE.forward is never reached under megamoe.
@@ -3232,10 +3340,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         # tuple). Defer per-attribute access to the branches that actually
         # consume them.
         activation = self.moe_runner_config.activation
-        # Use the cached backend: the global differs under speculative decoding.
-        moe_runner_backend = getattr(
-            self, "_moe_runner_backend", get_moe_runner_backend()
-        )
+        # Resolved at build time; speculative decoding swaps the global.
+        moe_runner_backend = self._moe_runner_backend
 
         assert activation in _SUPPORTED_ACT_STRS or (
             activation == "situ"
@@ -3253,7 +3359,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             )
 
             mega = ensure_nvfp4_moe_layer_for_flashinfer_megamoe(layer)
-            use_w4a16 = envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
+            use_w4a16 = _keeps_w4a16_activations(moe_runner_backend)
             quant_info = FlashInferMegaMoeQuantInfo(
                 mega=mega,
                 mega_forward=layer._flashinfer_megamoe_forward,
@@ -3278,7 +3384,6 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 FlashInferTrtllmFp4MoeQuantInfo,
             )
-            from sglang.srt.layers.moe.utils import RoutingMethodType
 
             # Determine routing method type based on layer configuration
             routing_method_type = getattr(
@@ -3372,9 +3477,6 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 FlashInferCutlassMoeQuantInfo,
             )
 
-            assert not self.moe_runner_config.apply_router_weight_on_input, (
-                "apply_router_weight_on_input is not supported for Flashinfer"
-            )
             swiglu_alpha, swiglu_beta, swiglu_limit = layer._cutlass_swiglu_params
             slot = getattr(layer, "_nvfp4_layout_slot", None)
             pair_weight = slot[0].pair[slot[1]] if slot and slot[0].is_pair else None
