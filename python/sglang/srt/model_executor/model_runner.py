@@ -1774,6 +1774,8 @@ class ModelRunner:
         }
         if entry is not None and entry.shared_experts is not None:
             values["shared_experts"] = entry.shared_experts
+        if entry is not None and entry.moe_backends is not None:
+            values["moe_backends"] = entry.moe_backends
         return get_model().override(**values)
 
     @contextlib.contextmanager

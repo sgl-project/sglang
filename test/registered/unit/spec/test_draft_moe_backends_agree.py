@@ -183,6 +183,66 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
         self.assertEqual(plugin.draft_builds_with_own_moe_backends(), (True, True))
 
 
+class TestRunnerSelectsItsModelsMoeChoices(CustomTestCase):
+    def setUp(self):
+        override = get_context().override_server_args(
+            moe_runner_backend="triton",
+            moe_a2a_backend="none",
+            speculative_moe_runner_backend="cutlass",
+            speculative_moe_a2a_backend="deepep",
+            speculative_algorithm="EAGLE",
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        initialize_moe_config()
+        self.entries = {
+            role: build_moe_backends(role)
+            for role in (ModelRole.TARGET, ModelRole.DRAFT)
+        }
+        install_model_execution_configs(
+            {
+                role: ModelExecutionConfig(moe_backends=backends)
+                for role, backends in self.entries.items()
+            }
+        )
+
+    @staticmethod
+    def _runner(*, is_draft_worker):
+        from sglang.srt.model_executor.model_runner import ModelRunner
+
+        runner = ModelRunner.__new__(ModelRunner)
+        runner.is_draft_worker = is_draft_worker
+        runner.model = SimpleNamespace()
+        return runner
+
+    def test_each_runner_selects_its_roles_choices_and_restores(self):
+        target = self._runner(is_draft_worker=False)
+        draft = self._runner(is_draft_worker=True)
+        ambient = current_moe_backends()
+        with target.model_context():
+            self.assertIs(current_moe_backends(), self.entries[ModelRole.TARGET])
+            with draft.model_context():
+                self.assertIs(current_moe_backends(), self.entries[ModelRole.DRAFT])
+            self.assertIs(current_moe_backends(), self.entries[ModelRole.TARGET])
+        self.assertEqual(current_moe_backends(), ambient)
+        with self.assertRaisesRegex(RuntimeError, "draft forward failed"):
+            with draft.model_context():
+                raise RuntimeError("draft forward failed")
+        self.assertEqual(current_moe_backends(), ambient)
+
+    def test_one_override_selects_one_roles_choices(self):
+        from sglang.srt.runtime_context import get_model
+
+        changed = build_moe_backends(ModelRole.TARGET)
+        table = dict(get_model().execution_configs)
+        table[ModelRole.DRAFT] = ModelExecutionConfig(moe_backends=changed)
+        with get_model().override(execution_configs=table):
+            with self._runner(is_draft_worker=True).model_context():
+                self.assertIs(current_moe_backends(), changed)
+            with self._runner(is_draft_worker=False).model_context():
+                self.assertIs(current_moe_backends(), self.entries[ModelRole.TARGET])
+
+
 def _choices_of(backends):
     return (
         backends.runner_backend,
