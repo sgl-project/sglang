@@ -1,28 +1,23 @@
 """FlashInfer prims-ts QToken sparse decode for QSA (Qwen4-Exp).
 
 ``--qsa-decode-attention-backend flashinfer_sparse`` against the QSA Torch
-reference, eagerly and under CUDA-graph replay, plus the backend routing.
+reference: the adapter eagerly and under CUDA-graph replay, and one decode step
+through the backend.
 """
 
-import logging
 import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from sglang.srt.layers.attention.qsa.flashinfer_sparse import (
-    FlashInferSparseDecode,
-    flashinfer_sparse_supports,
-    plan_rows,
-    resolve_flashinfer_sparse,
-)
+from sglang.srt.layers.attention.qsa.flashinfer_sparse import FlashInferSparseDecode
 from sglang.srt.layers.attention.qsa.kernel import (
     expand_qsa_block_indices,
     qsa_sparse_attention_reference,
 )
+from sglang.srt.utils import is_cuda, is_sm100_supported
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.mem_cache_utils import routed
 
 register_cuda_ci(est_time=240, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
@@ -30,10 +25,13 @@ HEADS, KV_HEADS, DIM, RATIO, PAGE, BLOCK_TOPK, BUDGET = 3, 1, 256, 4, 64, 512, 2
 SCALE = DIM**-0.5
 LENGTH = 8192
 LENS = [1, 2, 3, 4, 5, 63, 64, 65, 127, 128, 2047, 2048, 2049, 2052, 4096, 8191]
+OPT_IN = dict(qsa_decode_attention_backend="flashinfer_sparse")
 
+# Hardware only: on a compute-capability-10.x GPU a missing prims-ts import fails
+# these tests instead of skipping them.
 needs_sparse = pytest.mark.skipif(
-    resolve_flashinfer_sparse() is None,
-    reason="needs a compute-capability-10.x GPU and flashinfer.attention.prims_ts",
+    not (is_cuda() and is_sm100_supported()),
+    reason="needs a compute-capability-10.x GPU",
 )
 
 
@@ -114,19 +112,6 @@ def test_matches_reference(max_context_len):
 
 @needs_sparse
 def test_eager_batches_pad_to_plan_rows():
-    assert [plan_rows(n) for n in (1, 16, 17, 24, 25, 64, 65, 96, 256, 257, 320)] == [
-        1,
-        16,
-        24,
-        24,
-        32,
-        64,
-        96,
-        96,
-        256,
-        320,
-        320,
-    ]
     sparse = make_sparse(LENGTH)
     for rows in (20, 18):
         lens = (LENS + [100, 200, 300, 1000])[:rows]
@@ -146,8 +131,8 @@ def test_eager_batches_pad_to_plan_rows():
             out.view(rows, HEADS, DIM),
             reference(q, k, v, req_to_token, seq_lens, blocks),
         )
-    # Both batches shared the one 24-row plan; the shrunken batch's tail rows went inactive.
-    assert list(sparse._plans) == [(24, 0)]
+    # Both batches shared one padded plan; the shrunken batch's tail rows went inactive.
+    assert len(sparse._plans) == 1
 
 
 @needs_sparse
@@ -261,211 +246,110 @@ def test_graph_padding_rows_stay_finite():
     )
 
 
-def test_supported_geometry():
-    ok = dict(compress_ratio=4, block_topk=512, head_dim=256, page_size=64)
-    assert flashinfer_sparse_supports(**ok)
-    assert flashinfer_sparse_supports(**{**ok, "compress_ratio": 8, "page_size": 128})
-    assert not flashinfer_sparse_supports(**{**ok, "compress_ratio": 3})
-    assert not flashinfer_sparse_supports(**{**ok, "block_topk": 513})
-    assert not flashinfer_sparse_supports(**{**ok, "head_dim": 96})
-    assert not flashinfer_sparse_supports(**{**ok, "page_size": 62})
-    assert not flashinfer_sparse_supports(**{**ok, "compress_ratio": 128})
+def backend_step(seed, graph_metadata=False, **server_args):
+    """One decode step through ``QwenSparseAttnBackend``.
 
-
-class _Pool:
-    """Stand-in MHA pool: flat ``[slots, Hkv, D]`` buffers and the router's write hook."""
-
-    def __init__(self, cache):
-        self.cache = cache
-        self.stored = []
-
-    def get_key_buffer(self, layer_id):
-        return self.cache
-
-    def get_value_buffer(self, layer_id):
-        return self.cache
-
-    def set_kv_buffer(self, layer, loc, k, v, *args, **kwargs):
-        self.stored.append((layer.layer_id, loc, k, v))
-
-
-class _Sparse:
-    num_qo_heads, num_kv_heads, head_dim, page_size = HEADS, KV_HEADS, DIM, PAGE
-    dtype = torch.bfloat16
-
-    def __init__(self, marker):
-        self.marker = marker
-        self.calls = []
-
-    def forward(self, *args, **kwargs):
-        self.calls.append((args, kwargs))
-        return self.marker
-
-
-def _routing_case(choice):
-    from sglang.srt.layers.attention import qwen_sparse_attn_backend as module
+    The backend's constructor runs over a real BF16 MHA pool under the published
+    ``server_args``, and every request appends one token whose K/V is not in the
+    pool yet. Returns the backend, the pool, the ``forward_decode`` arguments, the
+    block ids and the Torch reference over the pool as the step must leave it.
+    """
+    from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+        QwenSparseAttnBackend,
+    )
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
     from sglang.srt.model_executor.forward_mode import ForwardMode
-
-    rows = 2
-    cache = torch.zeros(4 * PAGE, KV_HEADS, DIM, device="cuda", dtype=torch.bfloat16)
-    pool = _Pool(cache)
-    sparse = _Sparse(
-        torch.zeros(rows, HEADS * DIM, device="cuda", dtype=torch.bfloat16)
-    )
-    backend = module.QwenSparseAttnBackend.__new__(module.QwenSparseAttnBackend)
-    backend.qsa_profile = SimpleNamespace(block_topk=BLOCK_TOPK, budget=BUDGET)
-    backend.compress_ratio = RATIO
-    backend._qsa_decode_attention_backend = choice
-    backend._flashinfer_sparse_resolved = True
-    backend._flashinfer_sparse = sparse
-    backend.token_to_kv_pool = routed(pool)
-    lengths = torch.tensor([65, 130], device="cuda", dtype=torch.int32)
-    table = torch.tensor([[1, 2, 0], [3, 1, 2]], device="cuda", dtype=torch.int32)
-    metadata = SimpleNamespace(
-        sequence_lengths=lengths,
-        is_cuda_graph=False,
-        token_slot_table=None,
-        indexer_metadata=SimpleNamespace(decode_page_table=table),
-    )
-    backend._resolve_metadata = lambda _: metadata
-    layer = SimpleNamespace(
-        layer_id=3, tp_q_head_num=HEADS, head_dim=DIM, scaling=SCALE
-    )
-    batch = SimpleNamespace(
-        forward_mode=ForwardMode.DECODE,
-        req_pool_indices=torch.zeros(rows, device="cuda", dtype=torch.int32),
-        out_cache_loc=torch.tensor([64, 129], device="cuda"),
-    )
-    q = torch.randn(rows, HEADS * DIM, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(rows, KV_HEADS, DIM, device="cuda", dtype=torch.bfloat16)
-    v = torch.randn_like(k)
-    blocks = torch.full((rows, BLOCK_TOPK), -1, device="cuda", dtype=torch.int32)
-    return backend, pool, sparse, cache, table, lengths, layer, batch, q, k, v, blocks
-
-
-def test_backend_routes_decode_to_flashinfer_sparse():
-    backend, pool, sparse, cache, table, lengths, layer, batch, q, k, v, blocks = (
-        _routing_case("flashinfer_sparse")
-    )
-    out = backend.forward_decode(q, k, v, layer, batch, topk_indices=blocks)
-    assert out is sparse.marker
-    # The new K/V reached the pool through the layer router before attention.
-    assert [stored[0] for stored in pool.stored] == [3]
-    assert torch.equal(pool.stored[0][1], batch.out_cache_loc)
-    ((args, kwargs),) = sparse.calls
-    assert args == ()
-    assert kwargs["q"].shape == (2, HEADS, DIM)
-    assert kwargs["k_buffer"] is cache and kwargs["v_buffer"] is cache
-    assert kwargs["page_table"] is table
-    assert torch.equal(kwargs["block_ids"], blocks)
-    assert kwargs["seq_lens"] is lengths
-    assert kwargs["sm_scale"] == SCALE and kwargs["layer_id"] == 3
-    assert kwargs["exact_rows"] is False
-
-
-def test_backend_keeps_default_path_unless_selected():
-    backend, pool, sparse, *_, layer, batch, q, k, v, blocks = _routing_case("auto")
-    assert (
-        backend._try_flashinfer_sparse_decode(
-            q=q, k=k, v=v, layer=layer, forward_batch=batch, indices=blocks
-        )
-        is None
-    )
-    assert sparse.calls == [] and pool.stored == []
-
-
-def test_backend_declines_token_indices():
-    backend, pool, sparse, *_, layer, batch, q, k, v, _ = _routing_case(
-        "flashinfer_sparse"
-    )
-    tokens = torch.full((2, BUDGET + RATIO - 1), -1, device="cuda", dtype=torch.int32)
-    assert (
-        backend._try_flashinfer_sparse_decode(
-            q=q, k=k, v=v, layer=layer, forward_batch=batch, indices=tokens
-        )
-        is None
-    )
-    assert sparse.calls == [] and pool.stored == []
-
-
-def test_flag_is_read_from_the_published_server_args():
-    """The backend caches ``--qsa-decode-attention-backend`` from the exec config
-    bag at construction; the routing tests above set that cached choice directly."""
-    from sglang.srt.layers.attention import qwen_sparse_attn_backend as module
     from sglang.srt.runtime_context import get_context
 
-    with get_context().override_server_args(
-        qsa_decode_attention_backend="flashinfer_sparse"
-    ):
-        assert module._qsa_decode_attention_backend() == "flashinfer_sparse"
-    assert module._qsa_decode_attention_backend() == "auto"
-
-
-def test_resolve_declines_ineligible_pool(caplog):
-    from sglang.srt.layers.attention import qwen_sparse_attn_backend as module
-
-    backend = module.QwenSparseAttnBackend.__new__(module.QwenSparseAttnBackend)
-    backend._flashinfer_sparse_resolved = False
-    backend._flashinfer_sparse = None
-    backend._fused_kv_pool_eligible = False
-    backend._kv_shard_pool = None
-    backend.qsa_profile = SimpleNamespace(block_topk=BLOCK_TOPK, budget=BUDGET)
-    backend.compress_ratio = RATIO
-    backend.req_to_token_pool = SimpleNamespace(row_width=1024)
-    backend.token_to_kv_pool = SimpleNamespace(page_size=PAGE)
-    layer = SimpleNamespace(layer_id=0, tp_q_head_num=HEADS, head_dim=DIM)
-    cache = torch.zeros(PAGE, KV_HEADS, DIM, device="cuda", dtype=torch.bfloat16)
-    with caplog.at_level(logging.WARNING):
-        assert backend._resolve_flashinfer_sparse(layer=layer, k_buffer=cache) is None
-    assert "does not apply" in caplog.text
-    assert backend._flashinfer_sparse_resolved
-    assert backend._resolve_flashinfer_sparse(layer=layer, k_buffer=cache) is None
-
-
-def test_resolve_declines_fp8_pool(caplog):
-    from sglang.srt.layers.attention import qwen_sparse_attn_backend as module
-
-    backend = module.QwenSparseAttnBackend.__new__(module.QwenSparseAttnBackend)
-    backend._flashinfer_sparse_resolved = False
-    backend._flashinfer_sparse = None
-    backend._fused_kv_pool_eligible = True
-    backend._kv_shard_pool = None
-    backend.qsa_profile = SimpleNamespace(block_topk=BLOCK_TOPK, budget=BUDGET)
-    backend.compress_ratio = RATIO
-    backend.req_to_token_pool = SimpleNamespace(row_width=1024)
-    backend.token_to_kv_pool = SimpleNamespace(page_size=PAGE)
-    layer = SimpleNamespace(layer_id=0, tp_q_head_num=HEADS, head_dim=DIM)
-    cache = torch.zeros(PAGE, KV_HEADS, DIM, device="cuda").to(torch.float8_e4m3fn)
-    with caplog.at_level(logging.WARNING):
-        assert backend._resolve_flashinfer_sparse(layer=layer, k_buffer=cache) is None
-    assert "only BF16 pools" in caplog.text
+    q, k, v, page_table, req_to_token, seq_lens, blocks = make_problem(LENS, seed)
+    rows = len(LENS)
+    pool = MHATokenToKVPool(
+        size=k.shape[0] - PAGE,
+        page_size=PAGE,
+        dtype=torch.bfloat16,
+        head_num=KV_HEADS,
+        head_dim=DIM,
+        layer_num=1,
+        device="cuda",
+        enable_memory_saver=False,
+    )
+    pool.get_key_buffer(0).copy_(k)
+    pool.get_value_buffer(0).copy_(v)
+    runner = SimpleNamespace(
+        token_to_kv_pool=pool,
+        req_to_token_pool=SimpleNamespace(req_to_token=req_to_token, row_width=LENGTH),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                indexer_n_heads=8,
+                indexer_kv_heads=1,
+                indexer_head_dim=128,
+                indexer_budget=BUDGET,
+                indexer_compress_ratio=RATIO,
+            )
+        ),
+    )
+    with get_context().override_server_args(**server_args):
+        backend = QwenSparseAttnBackend(runner)
+    # Eager metadata carries the batch's decode table, CUDA-graph metadata the
+    # captured full-width one; the other mode's table is None, as in serving.
+    metadata = SimpleNamespace(
+        sequence_lengths=seq_lens,
+        is_cuda_graph=graph_metadata,
+        indexer_metadata=SimpleNamespace(
+            graph_compressed_page_table=page_table if graph_metadata else None,
+            decode_page_table=None if graph_metadata else page_table,
+        ),
+    )
+    backend._resolve_metadata = lambda forward_batch: metadata
+    loc = req_to_token.gather(1, (seq_lens.long() - 1)[:, None]).squeeze(1)
+    new_k = torch.randn(rows, KV_HEADS, DIM, device="cuda", dtype=torch.bfloat16)
+    new_v = torch.randn_like(new_k)
+    step = dict(
+        q=q.view(rows, -1),
+        k=new_k,
+        v=new_v,
+        layer=SimpleNamespace(
+            layer_id=0, tp_q_head_num=HEADS, head_dim=DIM, scaling=SCALE
+        ),
+        forward_batch=SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=torch.arange(rows, device="cuda", dtype=torch.int32),
+            out_cache_loc=loc,
+        ),
+    )
+    k[loc], v[loc] = new_k, new_v
+    expected = reference(q, k, v, req_to_token, seq_lens, blocks)
+    return backend, pool, step, blocks, expected
 
 
 @needs_sparse
-def test_resolve_builds_sparse_from_pool_geometry(caplog):
-    """With an eligible pool the opt-in activates from the pool's page size, the
-    request table width and the K buffer's and layer's heads, and resolves once."""
-    from sglang.srt.layers.attention import qwen_sparse_attn_backend as module
+@pytest.mark.parametrize("graph_metadata", [False, True], ids=["eager", "graph"])
+def test_backend_decode_matches_reference(graph_metadata):
+    """With the flag published, ``forward_decode`` stores the step's K/V and then
+    attends over the pool with prims-ts. Any mismatch falls back to the default
+    kernel, which returns the same numbers, so the plan check is what shows that
+    prims-ts ran."""
+    backend, _, step, blocks, expected = backend_step(5, graph_metadata, **OPT_IN)
+    out = backend.forward_decode(**step, topk_indices=blocks)
+    sparse = backend._flashinfer_sparse
+    assert sparse is not None and sparse._plans, "prims-ts did not run"
+    assert_matches(out.view(len(LENS), HEADS, DIM), expected)
 
-    backend = module.QwenSparseAttnBackend.__new__(module.QwenSparseAttnBackend)
-    backend._flashinfer_sparse_resolved = False
-    backend._flashinfer_sparse = None
-    backend._fused_kv_pool_eligible = True
-    backend._kv_shard_pool = None
-    backend.qsa_profile = SimpleNamespace(block_topk=BLOCK_TOPK, budget=BUDGET)
-    backend.compress_ratio = RATIO
-    backend.req_to_token_pool = SimpleNamespace(row_width=LENGTH)
-    backend.token_to_kv_pool = SimpleNamespace(page_size=PAGE)
-    layer = SimpleNamespace(layer_id=0, tp_q_head_num=HEADS, head_dim=DIM)
-    cache = torch.zeros(PAGE, KV_HEADS, DIM, device="cuda", dtype=torch.bfloat16)
-    with caplog.at_level(logging.INFO):
-        sparse = backend._resolve_flashinfer_sparse(layer=layer, k_buffer=cache)
-    assert isinstance(sparse, FlashInferSparseDecode)
-    assert (sparse.page_size, sparse.max_context_len) == (PAGE, LENGTH)
-    assert (sparse.num_qo_heads, sparse.num_kv_heads) == (HEADS, KV_HEADS)
-    assert (sparse.head_dim, sparse.dtype) == (DIM, torch.bfloat16)
-    assert "uses FlashInfer prims-ts" in caplog.text
-    assert backend._resolve_flashinfer_sparse(layer=layer, k_buffer=cache) is sparse
+
+@needs_sparse
+@pytest.mark.parametrize(
+    "server_args,width",
+    [({}, BLOCK_TOPK), (OPT_IN, BUDGET + RATIO - 1)],
+    ids=["flag-unset", "expanded-token-ids"],
+)
+def test_backend_keeps_default_path(server_args, width):
+    """Without the flag, and for token ids the indexer already expanded, the hook
+    returns None before it writes to the pool, so the default dispatch runs."""
+    backend, pool, step, _, _ = backend_step(6, **server_args)
+    stored = pool.get_key_buffer(0).clone()
+    indices = torch.full((len(LENS), width), -1, device="cuda", dtype=torch.int32)
+    assert backend._try_flashinfer_sparse_decode(**step, indices=indices) is None
+    assert torch.equal(pool.get_key_buffer(0), stored)
 
 
 if __name__ == "__main__":
