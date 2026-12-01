@@ -43,7 +43,10 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config i
     is_nunchaku_available,
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
-from sglang.multimodal_gen.runtime.layers.usp import ulysses_exchange_qkv_norm_rope
+from sglang.multimodal_gen.runtime.layers.usp import (
+    can_exchange_qkv_norm_rope,
+    ulysses_exchange_qkv_norm_rope,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     request_allows_lossless,
 )
@@ -444,10 +447,31 @@ class ZImageAttention(nn.Module):
             )
         return self._head_padding_workspace.pad(tensor, slot=slot, pad_heads=pad_heads)
 
+    def _exchange_segment(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        # One pack segment: [rows, heads, head_dim] views of the fused QKV
+        # slices and the Q/K norm weights.
+        heads_shape = (-1, self.local_num_heads, self.head_dim)
+        return (
+            q.view(heads_shape),
+            k.view(heads_shape),
+            v.view(heads_shape),
+            self.norm_q.weight,
+            self.norm_k.weight,
+        )
+
+    def _exchange_padded_heads(self) -> int:
+        return self.local_num_heads + (
+            -self.local_num_heads % get_ulysses_parallel_world_size()
+        )
+
     def _can_exchange_qkv_with_norm_rope(
         self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
         *,
-        num_tokens: int,
         rope_cos_sin_cache: Optional[torch.Tensor],
         rope_positions: Optional[torch.Tensor],
         attn_mask: Optional[torch.Tensor],
@@ -456,6 +480,9 @@ class ZImageAttention(nn.Module):
         num_replicated_suffix: int,
         skip_sequence_parallel_override: bool,
     ) -> bool:
+        """Whether attention runs Q/K RMSNorm + RoPE and head padding inside the
+        Ulysses pack, which is the ROCm path at the lossless tier."""
+        num_tokens = q.shape[0] * q.shape[1]
         return (
             _is_rocm
             and request_allows_lossless()
@@ -483,6 +510,12 @@ class ZImageAttention(nn.Module):
             and not torch.compiler.is_compiling()
             and not torch.cuda.is_current_stream_capturing()
             and not is_in_breakable_cuda_graph()
+            and can_exchange_qkv_norm_rope(
+                [self._exchange_segment(q, k, v)],
+                rope_cos_sin_cache,
+                padded_heads=self._exchange_padded_heads(),
+                batch_size=q.shape[0],
+            )
         )
 
     def _exchange_qkv_with_norm_rope(
@@ -491,26 +524,18 @@ class ZImageAttention(nn.Module):
         k: torch.Tensor,
         v: torch.Tensor,
         rope_cos_sin_cache: torch.Tensor,
-    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Q/K RMSNorm + RoPE and head padding applied inside the Ulysses pack.
 
         q/k/v are ``[b, s_local, heads * head_dim]`` slices of the fused QKV
-        output. Returns the exchanged, head-padded Q/K/V, or None.
+        output. Returns the exchanged, head-padded Q/K/V. Callers check
+        ``_can_exchange_qkv_with_norm_rope`` first.
         """
-        heads_shape = (-1, self.local_num_heads, self.head_dim)
-        segment = (
-            q.view(heads_shape),
-            k.view(heads_shape),
-            v.view(heads_shape),
-            self.norm_q.weight,
-            self.norm_k.weight,
-        )
         return ulysses_exchange_qkv_norm_rope(
-            [segment],
+            [self._exchange_segment(q, k, v)],
             rope_cos_sin_cache,
             self.norm_q.variance_epsilon,
-            padded_heads=self.local_num_heads
-            + (-self.local_num_heads % get_ulysses_parallel_world_size()),
+            padded_heads=self._exchange_padded_heads(),
             batch_size=q.shape[0],
             # Keep Q/K in fp32 from the norm to the rotated output.
             round_norm_before_rope=False,
@@ -562,7 +587,9 @@ class ZImageAttention(nn.Module):
                 dim=-1,
             )
             if self._can_exchange_qkv_with_norm_rope(
-                num_tokens=q.shape[0] * q.shape[1],
+                q,
+                k,
+                v,
                 rope_cos_sin_cache=rope_cos_sin_cache,
                 rope_positions=rope_positions,
                 attn_mask=attn_mask,
@@ -574,13 +601,12 @@ class ZImageAttention(nn.Module):
                 exchanged = self._exchange_qkv_with_norm_rope(
                     q, k, v, rope_cos_sin_cache
                 )
-                if exchanged is not None:
-                    hidden_states = self.attn(*exchanged, qkv_pre_all_to_all=True)
-                    return self._project_attention_output(
-                        hidden_states,
-                        pad_heads=hidden_states.shape[2] - self.local_num_heads,
-                        project_out=project_out,
-                    )
+                hidden_states = self.attn(*exchanged, qkv_pre_all_to_all=True)
+                return self._project_attention_output(
+                    hidden_states,
+                    pad_heads=hidden_states.shape[2] - self.local_num_heads,
+                    project_out=project_out,
+                )
             if not try_native_qk_norm:
                 q = q.contiguous()
                 k = k.contiguous()
