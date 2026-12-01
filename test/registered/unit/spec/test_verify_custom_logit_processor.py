@@ -233,7 +233,6 @@ class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
                         batch,
                         logits,
                         info,
-                        facts=verify.facts,
                         watermark=False,
                         verify_input=verify_input,
                         logits_output=logits_output,

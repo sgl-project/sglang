@@ -99,7 +99,6 @@ def accept_draft_tree(
     logits: torch.Tensor,
     sampling_info: SamplingBatchInfo,
     *,
-    facts: SamplingFacts,
     watermark: bool,
     verify_input: Any,
     logits_output: Any,
@@ -116,7 +115,7 @@ def accept_draft_tree(
     # need no local keys: verify gathers the logits a stage edits.
     if (
         envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-        and not facts.custom_logit_processor
+        and not sampling_info.facts.custom_logit_processor
     ):
         local_keys = speculative_runtime_hooks.local_keys
         # Without its forced length on the device, eagle_sample would leave the fused
@@ -131,7 +130,6 @@ def accept_draft_tree(
         logits_output,
         logits,
         sampling_info,
-        facts=facts,
         watermark=watermark,
         uno_target_max_top_k=uno_target_max_top_k,
         simulated_acc_len=simulated_acc_len,
@@ -151,10 +149,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.sampling.sampling_batch_info import (
-        SamplingBatchInfo,
-        SamplingFacts,
-    )
+    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
         EAGLEDraftCudaGraphRunner,
     )
@@ -792,11 +787,16 @@ def run_eagle_verify(
     if post is not None:
         predict, accept_lens, accept_index, new_seq_lens, bonus_tokens, extend = post
         assert not verify.facts.edits_logits
-        verify.commit(
+        accept = verify.commit(
             TreeAccept(
                 tokens=predict, accept_lens=accept_lens, accept_index=accept_index
             ),
             logits_output=logits_output,
+        )
+        predict, accept_lens, accept_index = (
+            accept.tokens,
+            accept.accept_lens,
+            accept.accept_index,
         )
         if (c := target_worker.model_runner.canary_manager) is not None:
             c.on_verify_accept(
@@ -826,7 +826,6 @@ def run_eagle_verify(
         batch,
         logits,
         sampling_info,
-        facts=verify.facts,
         watermark=verify.watermark is not None,
         verify_input=verify_input,
         logits_output=logits_output,

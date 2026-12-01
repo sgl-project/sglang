@@ -184,7 +184,6 @@ def _eager(batch, verify_input, logits, sim_rng, graphs=None):
         SimpleNamespace(next_token_logits=logits, next_token_logits_vocab_shard=None),
         logits,
         batch.sampling_info,
-        facts=batch.sampling_info.facts,
         watermark=False,
         simulated_acc_len=sim_len,
         simulated_acc_len_rng=sim_rng,

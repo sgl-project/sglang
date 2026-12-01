@@ -321,7 +321,6 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
         ),
         slot.logits,
         sampling_info,
-        facts=slot.facts,
         watermark=False,
         uno_target_max_top_k=slot.max_top_k,
         simulated_acc_len=staged.get("sim_accept_len"),

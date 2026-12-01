@@ -218,7 +218,6 @@ class TestGraphPoolBorrow(CustomTestCase):
                 logits_output,
                 logits_output.next_token_logits,
                 sampling_info,
-                facts=sampling_info.facts,
                 watermark=False,
             )
 

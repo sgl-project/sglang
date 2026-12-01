@@ -487,7 +487,6 @@ class NGRAMWorker(BaseSpecWorker):
                 batch,
                 logits,
                 sampling_info,
-                facts=verify.facts,
                 watermark=verify.watermark is not None,
                 verify_input=verify_input,
                 logits_output=logits_output,

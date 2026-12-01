@@ -290,7 +290,6 @@ def test_eagle_dense_verify_applies_min_p():
             logits_output,
             logits_output.next_token_logits,
             info,
-            facts=info.facts,
             watermark=False,
         )
     want = _sampler_min_p(probs, torch.repeat_interleave(info.min_ps, width))
