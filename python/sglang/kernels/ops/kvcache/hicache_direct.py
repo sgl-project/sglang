@@ -21,9 +21,9 @@ from sglang.kernels.ops.kvcache.page_row import (
 )
 from sglang.srt.utils.device import check_cuda_result
 
-# Caps of 304-1024 CTAs measured as fast as an uncapped grid on GB300 (152 SMs);
-# 1024 leaves room for GPUs with more SMs.
-_BLOCK_QUOTA = 1024
+# Bound by the host link, not SMs: on GB300 any cap from 8 to 1024 CTAs copies at
+# ~190-200 GB/s, and 16 leaves the other SMs to kernels running alongside the copy.
+_BLOCK_QUOTA = 16
 
 
 class HiCacheDirectKernel:
