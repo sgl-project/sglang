@@ -555,7 +555,7 @@ def test_qsa_indexer_ignores_dp_attention_token_padding():
             prefill_tp_layout=None,
             get_token_to_batch_idx=lambda: mapping,
             prefill_max_row_keys=lambda *_: None,
-            get_prefill_mqa_inputs=lambda layer_id, logical_positions: (
+            get_prefill_mqa_inputs=lambda layer_id, logical_positions, query_sequence_ids=None: (
                 torch.empty(0, 1, 128),
                 torch.zeros(15, dtype=torch.int32),
                 torch.zeros(15, dtype=torch.int32),

@@ -9,7 +9,10 @@ import torch
 
 from sglang.srt.layers.attention import qwen_sparse_attn_backend as backend_module
 from sglang.srt.layers.attention.qsa import kernel, mqa, qsa_indexer
-from sglang.srt.layers.attention.qsa.metadata import build_qsa_row_ranges
+from sglang.srt.layers.attention.qsa.metadata import (
+    QSAIndexerMetadata,
+    build_qsa_row_ranges,
+)
 from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import QwenSparseAttnBackend
@@ -89,8 +92,38 @@ def test_qsa_tp_prefill_selection_matches_unsharded(monkeypatch):
     lengths = positions.new_tensor([rows])
     q = torch.ones(rows, 4, 128, dtype=torch.bfloat16, device="npu")
     keys = _index_keys(rows // 4)
-    indexer = SimpleNamespace(token_topk=2048, block_topk=512, compress_ratio=4)
+    # Supply precomputed projections and compressed keys; exercise the real
+    # metadata, row selection, scoring and exchange through the NPU entry point.
+    indexer = SimpleNamespace(
+        layer_id=0,
+        index_n_heads=q.shape[1],
+        token_topk=2048,
+        block_topk=512,
+        compress_ratio=4,
+        project_qk=lambda hidden, positions, query_slice, **_: (
+            hidden[query_slice],
+            None,
+            False,
+        ),
+        update_key_state_and_compress=lambda *args, **kwargs: None,
+    )
+    indexer._forward_impl = partial(QSAIndexer._forward_impl, indexer)
     indexer.select_prefill_tokens = partial(QSAIndexer.select_prefill_tokens, indexer)
+    indexer._exchange_prefill_blocks = partial(
+        QSAIndexer._exchange_prefill_blocks, indexer
+    )
+    metadata = QSAIndexerMetadata(
+        sequence_lengths=lengths,
+        token_to_batch_idx=request_ids,
+        token_slot_table=positions.unsqueeze(0),
+        out_cache_loc=positions,
+        token_to_kv_pool=SimpleNamespace(get_qsa_compressed_k_buffer=lambda _: keys),
+        compress_ratio=4,
+        block_topk=512,
+        pending_ring_slots=positions,
+        prefill_sequence_lengths_cpu=(rows,),
+        prefill_tp_layout=layout,
+    )
     full_blocks = indexer.select_prefill_tokens(
         q,
         keys,
@@ -109,19 +142,12 @@ def test_qsa_tp_prefill_selection_matches_unsharded(monkeypatch):
         return full_blocks[4096:7168]
 
     monkeypatch.setattr(qsa_indexer, "qsa_all_to_all", exchange)
-    local = layout.indexer_slice
-    local_positions = positions[local]
-    local_blocks = indexer.select_prefill_tokens(
-        q[local],
-        keys,
-        request_ids[local],
-        (local_positions + 1) // 4,
-        local_positions,
-        lengths.expand(local_positions.numel()),
-        defer_expansion=True,
-    )
-    actual = QSAIndexer._exchange_prefill_blocks(
-        indexer, local_blocks, positions, request_ids, lengths, layout
+    actual = QSAIndexer.forward_npu(
+        indexer,
+        q,
+        positions,
+        SimpleNamespace(forward_mode=ForwardMode.EXTEND),
+        metadata,
     )
     expected = kernel.torch_expand_qsa_block_indices(
         full_blocks[4096:].cpu(),
