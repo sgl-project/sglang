@@ -64,10 +64,15 @@ For multi-node deployment, download the weights to a shared directory accessible
 - [Qwen3-a3B_eagle3](https://www.modelscope.cn/models/vllm-ascend/Qwen3-a3B_eagle3) (EAGLE3 draft model, used in the best practices)
 
 <Info>
-Both variants fit within a single 64GB die. For single-node deployment, `--tp-size 1` is sufficient on A3 Series.
+The BF16 weights (61.08GB) barely fit on a single 64GB die and leave almost no room for KV cache, while the W8A8
+weights (31.29GB) leave much more headroom. We therefore recommend `--tp-size 2` on one A3 Series card (2 dies) to use
+the full memory and compute of the card.
+
+Choose the variant based on your scenario: BF16 keeps the original weights and gives the highest accuracy, while W8A8
+uses less memory and delivers higher throughput.
 </Info>
 
-This is the minimum recommended configuration. For optimized configurations,
+The minimum recommended configuration is a single-node deployment on one A3 Series card. For optimized configurations,
 see [Best practices](#best-practices), which may require additional cards or nodes.
 
 For the hardware specifications (memory per die and dies per card),

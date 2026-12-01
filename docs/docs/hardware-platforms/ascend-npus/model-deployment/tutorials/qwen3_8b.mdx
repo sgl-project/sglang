@@ -64,11 +64,15 @@ For multi-node deployment, download the weights to a shared directory accessible
 - [Eagle3-Qwen3-8B-zh](https://www.modelscope.cn/models/Zjcxy-SmartAI/Eagle3-Qwen3-8B-zh) (EAGLE3 draft model, used in the best practices)
 
 <Info>
-We recommend deploying the W8A8 variant for reduced resource usage and higher throughput.
-It (11.27GB) fits within a single 64GB die, so `--tp-size 1` is sufficient on A3 Series.
+Both variants fit within a single 64GB die: the BF16 weights (16.40GB) and the W8A8 weights (11.27GB) both leave ample
+memory for KV cache. Even so, we recommend `--tp-size 2` on one A3 Series card (2 dies) to use the full memory and
+compute of the card.
+
+Choose the variant based on your scenario: BF16 keeps the original weights and gives the highest accuracy, while W8A8
+uses less memory and delivers higher throughput.
 </Info>
 
-This is the minimum recommended configuration. For optimized configurations,
+The minimum recommended configuration is a single-node deployment on one A3 Series card. For optimized configurations,
 see [Best practices](#best-practices), which may require additional cards or nodes.
 
 For the hardware specifications (memory per die and dies per card),
