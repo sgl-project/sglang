@@ -63,8 +63,8 @@ def forward_target_only_tail(worker, batch, *, on_publish=None, grammar_barrier=
     from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
     from sglang.srt.sampling.verify_accept import VerifyAccept
     from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+    from sglang.srt.speculative.host_verify_tree import HostVerifyTree
     from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
-    from sglang.srt.speculative.spec_utils import GrammarTree
 
     idle = batch.forward_mode.is_idle()
     device = worker.device
@@ -114,6 +114,11 @@ def forward_target_only_tail(worker, batch, *, on_publish=None, grammar_barrier=
         if count
         else None
     )
+    host_tree = (
+        HostVerifyTree.from_linear_chain(tokens)
+        if count and verify_step.needs_host_tree
+        else None
+    )
     verify = DFlashVerifyInput(
         draft_token=tokens.reshape(-1),
         positions=positions,
@@ -139,6 +144,10 @@ def forward_target_only_tail(worker, batch, *, on_publish=None, grammar_barrier=
     logits = result.logits_output
     commits = torch.ones((count,), dtype=torch.int32, device=device)
     if count:
+        # Probe logits and stage row histories before a deferred argmax drops them.
+        verify_step.build_row_inputs(
+            host_tree, logits_output=logits, barrier=grammar_barrier
+        )
         processor = worker._target_logits_processor
         if (
             processor is not None
@@ -154,11 +163,6 @@ def forward_target_only_tail(worker, batch, *, on_publish=None, grammar_barrier=
         if deferred:
             bonus = processor.deferred_argmax(logits.next_token_logits)
             logits.next_token_logits = None
-        verify_step.build_grammar_mask(
-            GrammarTree.from_linear_chain(tokens) if batch.has_grammar else None,
-            logits_output=logits,
-            barrier=grammar_barrier,
-        )
         if not deferred:
             verify_step.adjust(logits.next_token_logits, tokens)
             bonus = logits.next_token_logits.argmax(dim=-1)
