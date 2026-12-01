@@ -160,15 +160,8 @@ GLM_5_3_PCP_PD_SEP_PREFILL_ARGS = [
     "--enable-hierarchical-cache",
     "--hicache-io-backend",
     "kernel_ascend",
-    # Ratio-based sizing keeps the L2 host pool proportional to the device pool.
-    # A fixed --hicache-size 80 allocated ~88 GB per PP2 rank, which exhausted
-    # the host huge pages and made the Mooncake store's HalMemCreate fall back
-    # to 2MB pages (12+ minutes per rank, or a hard hang).
     "--hicache-ratio",
     1.2,
-    # L3 storage tier on top of the L2 host pool. MLA on NPU maps page_first
-    # to page_first_kv_split, which the Mooncake backend's get_page_buffer_meta
-    # supports (layer_first_kv_split does not).
     "--hicache-mem-layout",
     "page_first",
     "--hicache-write-policy",
@@ -182,17 +175,6 @@ GLM_5_3_PCP_PD_SEP_PREFILL_ARGS = [
     # dumping thread stacks instead of letting startup finish.
     "--watchdog-timeout",
     9000,
-    # EPLB is disabled for now: the community build rejects EPLB when pp-size > 1,
-    # and the prefill side runs pp-size=4. Restore this block once that conflict is resolved.
-    # "--enable-eplb",
-    # "--expert-distribution-recorder-mode",
-    # "stat",
-    # "--ep-num-redundant-experts",
-    # 16,
-    # "--eplb-rebalance-num-iterations",
-    # 100000,
-    # "--expert-distribution-recorder-buffer-size",
-    # 50,
 ]
 
 GLM_5_3_PCP_PD_SEP_DECODE_ARGS = [
@@ -251,21 +233,10 @@ GLM_5_3_PCP_PD_SEP_DECODE_ARGS = [
     "--speculative-num-draft-tokens",
     4,
     "--enable-cache-report",
-    # EPLB is disabled for now, matching the prefill side: the community build
-    # rejects EPLB when pp-size > 1. Restore this block once that conflict is resolved.
-    # "--enable-eplb",
-    # "--expert-distribution-recorder-mode",
-    # "stat",
-    # "--ep-num-redundant-experts",
-    # 32,
-    # "--eplb-rebalance-num-iterations",
-    # 100000,
-    # "--expert-distribution-recorder-buffer-size",
-    # 1000,
 ]
 
 
-# PCP variant with Mooncake PD transfer and L3 Mooncake store (EPLB currently disabled, see the commented blocks above)
+# PCP variant with Mooncake PD transfer and L3 Mooncake store
 # 4-node PD separation, prefill tp8 + attn-cp8 (interleave) + pp4,
 # decode tp32/dp32/ep32, GLM-5.3-w8a8
 # MoE A2A backend: ascend_ops (prefill=alltoallv, decode=low_latency) on both P and D
@@ -279,8 +250,7 @@ class TestNPUGLM5_3_W8A8_1P1D_PCP_HICACHE_HIT_RATE(
     min_hit_rate_pcts = {"host": 0, "storage": 0}
     # 3 groups x 32 prompts; every request must succeed because a dropped one
     # would make the hit-rate accounting meaningless. Three prefixes keep the
-    # L3 working set inside the store pool; with six the store stayed at its
-    # eviction watermark and the L3 tier never produced a hit.
+    # L3 working set inside the store pool.
     gsp_num_groups = 3
     gsp_prompts_per_group = 32
     expected_successful_requests = gsp_num_groups * gsp_prompts_per_group
@@ -293,11 +263,7 @@ class TestNPUGLM5_3_W8A8_1P1D_PCP_HICACHE_HIT_RATE(
         # master_server_address the client ignores the MOONCAKE_* env vars).
         # The master runs on the first prefill pod and owns no data pool: each
         # scheduler rank registers global_segment_size / (tp_size * pp_size) of
-        # its own host memory, so the value below budgets the whole pool. The
-        # old 2gb left 64 MB per rank (about 2 GB in total) for the reused
-        # 28.8k-token prefixes; the store then sat at its eviction watermark,
-        # every L3 prefetch missed, and the hit-rate assertion never saw a
-        # storage tier.
+        # its own host memory, so the value below budgets the whole pool.
         l3_config = json.dumps(
             {
                 "master_server_address": get_mooncake_master_server_address(),
@@ -353,11 +319,7 @@ class TestNPUGLM5_3_W8A8_1P1D_PCP_HICACHE_HIT_RATE(
 
     def test_npu_glm_5_3_w8a8_1p1d_32p_pcp_l2_l3_hit_rate(self):
         """Run the 32k GSP bench; assert_metrics checks the host and storage hit rates"""
-        # 3 groups x 32 prompts share a 28800-token system prompt (32k * 0.9)
-        # plus a 3200-token question. The 32 concurrent requests keep about 1M
-        # tokens in flight against the ~144k tokens held by L1+L2, so prefixes
-        # are evicted past L2 and later repeats are served from L3; 32 prompts
-        # per group give several repeats of the same prefix.
+
         metrics = run_bench_serving(
             host=self.host,
             port=self.port,

@@ -1,14 +1,15 @@
 # Key-model performance/accuracy data collection for NPU releases.
 #
 # Runs the curated release cases serially through the multi-node template:
-#   * GLM-5.3-W8A8 1P1D 32p DCP with the L3 Mooncake store (perf: host/storage
-#     HiCache hit rates);
-#   * GLM-5.3-W8A8 1P1D 32p PCP with the L3 Mooncake store (perf: host/storage
-#     HiCache hit rates).
-# Both serve 4 NPU nodes (2 prefill + 2 decode) plus one router node. Metrics
-# land in the versioned shared-disk layout (/root/.cache/tests/output/...)
-# consumed by the data dashboard, and are also uploaded as workflow artifacts
-# for direct download.
+#   * GLM-5.3-W8A8 1P1D 16p DCP dummy with the L3 Mooncake store (perf:
+#     host/storage HiCache hit rates);
+#   * GLM-5.3-W8A8 1P1D 16p PCP dummy with the L3 Mooncake store (perf:
+#     host/storage HiCache hit rates).
+# Both run on 2 NPU nodes (1 prefill + 1 decode) plus one router node and load
+# random dummy weights instead of the 32p checkpoint. Metrics land in the
+# versioned shared-disk layout (/root/.cache/tests/output/...) consumed by the
+# data dashboard, and are also uploaded as workflow artifacts for direct
+# download.
 #
 name: Release Model Data (NPU)
 
@@ -97,12 +98,14 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Multi-node PD separation over 4 NPU nodes (2 prefill + 2 decode) and one
-  # router node. Both GLM-5.3-W8A8 1P1D 32p cases declare the release-relevant
-  # work in their own files: the DCP case checks the L2/L3 HiCache hit rates,
-  # the PCP case checks the same hit-rate tiers. L3 Mooncake store
-  # is started by each case on its prefill side; PD KV transfer also uses the
-  # Mooncake backend. max-parallel: 1 keeps the two cases serial.
+  # Multi-node PD separation over 2 NPU nodes (1 prefill + 1 decode) and one
+  # router node. Both cases are the GLM-5.3-W8A8 1P1D 16p dummy variants: they
+  # random-initialize the weights and shrink the routed-expert layout, so the
+  # release-relevant HiCache work (DCP/PCP parallel path, L2 host + L3 Mooncake
+  # tiers) runs quickly without loading the 32p checkpoint. Each case declares
+  # its own topology and starts the L3 Mooncake store on its prefill side; PD
+  # KV transfer also uses the Mooncake backend. max-parallel: 1 keeps the two
+  # cases serial.
   collect-multi-node:
     name: ${{ matrix.name }}
     needs: [metadata, prepare-sgl-router]
@@ -111,12 +114,12 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - name: test_npu_glm_5_3_w8a8_1p1d_32p_dcp_mooncake
+          - name: test_npu_glm_5_3_w8a8_1p1d_16p_dcp_mooncake_dummy
             test_type: perf
-            test_case: test/registered/npu/basic_function/mooncake/test_npu_glm_5_3_w8a8_1p1d_32p_dcp_mooncake.py
-          - name: test_npu_glm_5_3_w8a8_1p1d_32p_pcp_mooncake
+            test_case: test/registered/npu/basic_function/mooncake/test_npu_glm_5_3_w8a8_1p1d_16p_dcp_mooncake_dummy.py
+          - name: test_npu_glm_5_3_w8a8_1p1d_16p_pcp_mooncake_dummy
             test_type: perf
-            test_case: test/registered/npu/basic_function/mooncake/test_npu_glm_5_3_w8a8_1p1d_32p_pcp_mooncake.py
+            test_case: test/registered/npu/basic_function/mooncake/test_npu_glm_5_3_w8a8_1p1d_16p_pcp_mooncake_dummy.py
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
       runner: linux-amd64-cpu-4
@@ -128,7 +131,7 @@ jobs:
       # so fall back to the a3 image here as well.
       image: ${{ inputs.image || 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060' }}
       # prefill_decode_deployment is intentionally omitted: each case declares
-      # its 1P1D topology (2 prefill + 2 decode + 1 router node) in
+      # its 1P1D topology (1 prefill + 1 decode + 1 router node) in
       # NPU_TEST_RESOURCE_INFO, which the runner reads from the case file.
       container_patches: ${{ matrix.container_patches || '' }}
       run_start_metadata: ${{ needs.metadata.outputs.run_start_metadata }}

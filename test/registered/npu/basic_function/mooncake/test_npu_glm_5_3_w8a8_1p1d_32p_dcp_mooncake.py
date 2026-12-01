@@ -166,8 +166,6 @@ GLM_5_3_DCP_PD_SEP_PREFILL_ARGS = [
     "kernel_ascend",
     "--hicache-ratio",
     1.2,
-    # MLA on NPU maps this to page_first_kv_split, which the Mooncake L3
-    # backend's get_page_buffer_meta supports (layer_first_kv_split does not).
     "--hicache-mem-layout",
     "layer_first",
     "--hicache-write-policy",
@@ -267,8 +265,7 @@ class TestNPUGLM5_3_W8A8_1P1D_DCP_HICACHE_HIT_RATE(
         # storage backend. The Mooncake store config is one JSON passed through
         # --hicache-storage-backend-extra-config (once it carries
         # master_server_address the client ignores the MOONCAKE_* env vars).
-        # The master runs on the first prefill pod; each scheduler rank
-        # contributes global_segment_size to the pool.
+        # The master runs on the first prefill pod.
         l3_config = json.dumps(
             {
                 "master_server_address": get_mooncake_master_server_address(),
@@ -317,11 +314,7 @@ class TestNPUGLM5_3_W8A8_1P1D_DCP_HICACHE_HIT_RATE(
 
     def test_npu_glm_5_3_w8a8_1p1d_32p_dcp_l2_host_hit_rate(self):
         """Run the 32k GSP bench; assert_metrics checks the host hit rate"""
-        # 3 groups x 32 prompts share a 28800-token system prompt (32k * 0.9)
-        # plus a 3200-token question. Requests are shuffled and round-robin
-        # across the 8 prefill DP ranks, so 32 prompts per group give each rank
-        # several repeats of the same prefix (reuse), while the three distinct
-        # prefixes overflow the 65536-token device pool (eviction to L2).
+
         metrics = run_bench_serving(
             host=self.host,
             port=self.port,
