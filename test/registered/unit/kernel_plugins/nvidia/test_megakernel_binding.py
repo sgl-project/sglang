@@ -563,5 +563,116 @@ class TestDpAttentionView(CustomTestCase):
         self.assertIsNone(eager.write)
 
 
+class _Projections(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.qkv_a = torch.nn.Linear(8, 6, bias=False)
+        self.wk = torch.nn.Linear(8, 3, bias=False)
+        self.o_proj = torch.nn.Linear(5, 4, bias=False)
+
+    def forward(self, x, y):
+        return self.qkv_a(x), self.wk(x), self.o_proj(y)
+
+
+class TestWeightRelayout(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.model_cfg = SimpleNamespace(
+            remote_instance_weight_loader_start_seed_via_transfer_engine=False,
+            load_format="auto",
+        )
+        self.spec_cfg = SimpleNamespace(speculative_draft_load_format=None)
+        for name, value in (("get_model", self.model_cfg), ("get_spec", self.spec_cfg)):
+            scope = patch.object(mb, name, return_value=value)
+            scope.start()
+            self.addCleanup(scope.stop)
+
+    def test_moved_weights_keep_the_forward_and_land_in_the_returned_storage(self):
+        """MK reads the merged rows and the padded row stride from the storages, while
+        the model's own forward keeps reading the parameters through views of them."""
+        torch.manual_seed(0)
+        model = _Projections()
+        x, y = torch.randn(3, 8), torch.randn(3, 5)
+        before = model(x, y)
+        qkv_a, wk = (
+            model.qkv_a.weight.detach().clone(),
+            model.wk.weight.detach().clone(),
+        )
+        merged, padded = mb.MegakernelBinding(model=model).relayout_weights(
+            [
+                mb.WeightRelayout(params=("qkv_a.weight", "wk.weight")),
+                mb.WeightRelayout(params=("o_proj.weight",), row_pad=3),
+            ]
+        )
+        for old, new in zip(before, model(x, y)):
+            self.assertTrue(torch.equal(old, new))
+        self.assertTrue(torch.equal(merged, torch.cat([qkv_a, wk])))
+        self.assertEqual(model.qkv_a.weight.data_ptr(), merged.data_ptr())
+        self.assertEqual(model.wk.weight.data_ptr(), merged[6:].data_ptr())
+        self.assertEqual((padded.shape, model.o_proj.weight.stride()), ((4, 8), (8, 1)))
+        self.assertEqual(model.o_proj.weight.data_ptr(), padded.data_ptr())
+        self.assertFalse(padded[:, 5:].any())
+        self.assertIsInstance(model.wk.weight, torch.nn.Parameter)
+
+    def test_a_weight_that_cannot_move_is_refused_before_any_moves(self):
+        def tied():
+            model = _Projections()
+            model.tied = model.wk
+            return model
+
+        def transposed():
+            model = _Projections()
+            model.square = torch.nn.Linear(4, 4, bias=False)
+            model.square.weight.data = model.square.weight.data.t()
+            return model
+
+        ok = mb.WeightRelayout(params=("qkv_a.weight",))
+        cases = {
+            "not a parameter": (_Projections, ("missing.weight",), 0),
+            "named more than once": (_Projections, ("wk.weight", "wk.weight"), 0),
+            "columns": (_Projections, ("wk.weight", "o_proj.weight"), 0),
+            "shares its storage": (tied, ("wk.weight",), 0),
+            "not a contiguous": (transposed, ("square.weight",), 0),
+            "row_pad < 0": (_Projections, ("wk.weight",), -1),
+        }
+        for reason, (build, names, row_pad) in cases.items():
+            with self.subTest(reason):
+                model = build()
+                ptr = model.qkv_a.weight.data_ptr()
+                bad = mb.WeightRelayout(params=names, row_pad=row_pad)
+                with self.assertRaisesRegex(ValueError, reason):
+                    mb.MegakernelBinding(model=model).relayout_weights([ok, bad])
+                self.assertEqual(model.qkv_a.weight.data_ptr(), ptr)
+
+    def test_remote_instance_weight_transfer_moves_no_weights(self):
+        """A transfer-engine seed publishes, and a remote_instance load registers, the
+        parameters' addresses before the build; moving a weight would leave them stale."""
+        cases = {
+            "seed": ("target", True, "auto", None),
+            "remote load": ("target", False, "remote_instance", None),
+            "draft remote load": ("draft", False, "auto", "remote_instance"),
+        }
+        for case, (role, seed, load_format, draft_format) in cases.items():
+            with self.subTest(case):
+                self.model_cfg.remote_instance_weight_loader_start_seed_via_transfer_engine = seed
+                self.model_cfg.load_format = load_format
+                self.spec_cfg.speculative_draft_load_format = draft_format
+                model = _Projections()
+                ptr = model.wk.weight.data_ptr()
+                with self.assertRaisesRegex(RuntimeError, "remote-instance"):
+                    mb.MegakernelBinding(model=model, role=role).relayout_weights(
+                        [mb.WeightRelayout(params=("wk.weight",))]
+                    )
+                self.assertEqual(model.wk.weight.data_ptr(), ptr)
+
+    def test_an_installed_megakernel_moves_no_weights(self):
+        model = _Projections()
+        model.__dict__["_megakernel"] = object()
+        with self.assertRaisesRegex(RuntimeError, "before it is installed"):
+            mb.MegakernelBinding(model=model).relayout_weights(
+                [mb.WeightRelayout(params=("wk.weight",))]
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

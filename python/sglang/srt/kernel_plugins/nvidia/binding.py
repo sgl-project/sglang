@@ -21,7 +21,15 @@ import time
 from dataclasses import dataclass
 from importlib.metadata import entry_points
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping, Optional
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Collection,
+    Mapping,
+    Optional,
+    Sequence,
+)
 
 import msgspec
 import torch
@@ -43,6 +51,7 @@ from sglang.kernels.plugin_kernels.nvidia.spec import (
     SupportsDecodeTensorEntry,
     SupportsPrefillBody,
     SupportsStateSlotReset,
+    WeightRelayout,
     find_spec,
     registered_architectures,
     spec_registered,
@@ -708,6 +717,43 @@ class MegakernelBinding:
         """The view for an eager prefill step, without graph-static decode metadata."""
         return self.forward_view(forward_batch=None)
 
+    def relayout_weights(self, specs: Sequence[WeightRelayout]) -> list[torch.Tensor]:
+        """Per spec, a new [sum of rows, cols + row_pad] storage holding its parameters'
+        rows in order, the pad zero, and each parameter rebound to its rows' first cols
+        columns, so the model's own forward reads the same values. Only during the
+        build, which precedes KV sizing and graph capture; once installed, online weight
+        updates are refused, so the views stay the parameters. Refused under
+        remote-instance weight transfer, which registers the parameters' addresses
+        first. Moves one spec at a time, so the extra memory is one spec's storage;
+        raises naming a parameter that cannot move."""
+        if _installed(self.model) is not None:
+            raise RuntimeError(
+                "relayout_weights runs only while the megakernel builds, before it is "
+                "installed"
+            )
+        if _weight_addresses_published(self.role):
+            raise RuntimeError(
+                "relayout_weights: remote-instance weight transfer registers parameter "
+                "addresses before the build, and moved weights would leave them stale"
+            )
+        params = _relayout_params(self.model, specs)
+        storages = []
+        for spec in specs:
+            moved = [params[name] for name in spec.params]
+            cols = moved[0].shape[1]
+            storage = moved[0].new_empty(
+                (sum(param.shape[0] for param in moved), cols + spec.row_pad)
+            )
+            storage[:, cols:].zero_()
+            row = 0
+            for param in moved:
+                rows = param.shape[0]
+                storage[row : row + rows, :cols].copy_(param.data)
+                param.data = storage[row : row + rows, :cols]
+                row += rows
+            storages.append(storage)
+        return storages
+
     def _verify_step(self, backend: Any, forward_batch: Any) -> dict:
         """A hybrid target verify's rows per request, each request's verify scratch
         row and the auxiliary hidden-state rows the draft reads."""
@@ -931,6 +977,69 @@ class MegakernelBinding:
         # only models with Engram layers have a hasher
         hasher = getattr(self.model, "engram_hasher", None)
         return None if hasher is None else hasher.history
+
+
+def _weight_addresses_published(role: str) -> bool:
+    """Whether remote-instance weight transfer may have registered this model's
+    parameter addresses before the build: a transfer-engine seed, or a model loaded by
+    remote_instance (ModelExpress registers the weights it loads in its own loader)."""
+    cfg = get_model()
+    load_format = get_spec().speculative_draft_load_format if role == "draft" else None
+    return bool(cfg.remote_instance_weight_loader_start_seed_via_transfer_engine) or (
+        (load_format or cfg.load_format) == "remote_instance"
+    )
+
+
+def _relayout_params(
+    model: torch.nn.Module, specs: Sequence[WeightRelayout]
+) -> dict[str, torch.nn.Parameter]:
+    """The model's parameters by name, once every spec names movable ones: each named
+    once, contiguous dense 2-D and non-empty, alone on its storage (not tied or a view
+    of another), and alike in dtype, device and columns within its spec."""
+    params: dict[str, torch.nn.Parameter] = {}
+    on_storage: dict[int, set[str]] = {}
+    for name, param in model.named_parameters(remove_duplicate=False):
+        params[name] = param
+        on_storage.setdefault(param.untyped_storage().data_ptr(), set()).add(name)
+    seen: set[str] = set()
+    for spec in specs:
+        if not spec.params or spec.row_pad < 0:
+            raise ValueError(f"weight relayout {spec}: no parameters or row_pad < 0")
+        head = None
+        for name in spec.params:
+            param = params.get(name)
+            if param is None:
+                raise ValueError(f"weight relayout: {name} is not a parameter")
+            if name in seen:
+                raise ValueError(f"weight relayout: {name} is named more than once")
+            seen.add(name)
+            if (
+                param.layout != torch.strided
+                or param.dim() != 2
+                or param.numel() == 0
+                or not param.is_contiguous()
+            ):
+                raise ValueError(
+                    f"weight relayout: {name} is not a contiguous dense non-empty 2-D "
+                    f"tensor (shape {tuple(param.shape)}, strides {param.stride()})"
+                )
+            sharing = on_storage[param.untyped_storage().data_ptr()] - {name}
+            if sharing:
+                raise ValueError(
+                    f"weight relayout: {name} shares its storage with {sorted(sharing)}"
+                )
+            head = param if head is None else head
+            if (param.dtype, param.device, param.shape[1]) != (
+                head.dtype,
+                head.device,
+                head.shape[1],
+            ):
+                raise ValueError(
+                    f"weight relayout: {name} ({param.dtype}, {param.device}, "
+                    f"{param.shape[1]} columns) differs from {spec.params[0]} "
+                    f"({head.dtype}, {head.device}, {head.shape[1]} columns)"
+                )
+    return params
 
 
 def _dsa_view(backend: Any) -> Optional[DsaView]:
