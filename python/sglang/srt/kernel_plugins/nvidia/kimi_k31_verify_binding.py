@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.kernels.plugin_kernels.nvidia.spec import Step
+from sglang.srt.kernel_plugins.nvidia.kimi_k31_plugin_line import k31_module
 from sglang.srt.layers.attention.linear.utils import (
     select_verify_intermediate_state_indices,
 )
@@ -78,8 +79,8 @@ def attach_verify_head(lm, rows):
     from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
 
     try:
-        from sgl_nvidia_mega.kimi_k31.verify_head import verify_head
-    except ImportError:
+        verify_head = k31_module("verify_head").verify_head
+    except (ImportError, AttributeError):
         verify_head = None
     processor, lm_head = lm.logits_processor, lm.lm_head
     if verify_head is None:
@@ -110,11 +111,9 @@ class K31VerifyHostBinding:
         self.capture_layers = ()
 
     def weights_view(self, context_length, *, query_width=8):
-        # optional plugin: imported only when the megakernel is installed
-        from sgl_nvidia_mega.kimi_k31.verify_binding import (
-            VerifyLayerWeights,
-            VerifyWeights,
-        )
+        verify_binding = k31_module("verify_binding")
+        VerifyLayerWeights = verify_binding.VerifyLayerWeights
+        VerifyWeights = verify_binding.VerifyWeights
 
         lm = self.model.language_model
         backbone = lm.model
@@ -155,9 +154,7 @@ class K31VerifyHostBinding:
                 padding = 0
                 if self.fold_index_projection:
                     # One GEMM then yields the index key and head gate; the rows pad to the plugin's alignment.
-                    from sgl_nvidia_mega.kimi_k31.verify_binding import (
-                        folded_index_layout,
-                    )
+                    folded_index_layout = k31_module("verify_binding").folded_index_layout
 
                     # parts already carry [wk | weights_proj] after [q_a | kv_a | gate]; the
                     # folded layout only pads them to the plugin's alignment.
@@ -358,11 +355,10 @@ class K31VerifyHostBinding:
         built.configure_aux(ids)
 
     def pool_view(self, pool, req_pool):
-        from sgl_nvidia_mega.kimi_k31.verify_binding import (
-            KdaVerifyPools,
-            VerifyLayerPools,
-            VerifyPoolView,
-        )
+        verify_binding = k31_module("verify_binding")
+        KdaVerifyPools = verify_binding.KdaVerifyPools
+        VerifyLayerPools = verify_binding.VerifyLayerPools
+        VerifyPoolView = verify_binding.VerifyPoolView
 
         if req_pool.mamba_pool.replayssm_request_ring:
             raise ValueError(
@@ -426,10 +422,9 @@ class K31VerifyHostBinding:
     def forward(
         self, built, step, input_ids, positions, forward_batch, *args, **kwargs
     ):
-        from sgl_nvidia_mega.kimi_k31.verify_binding import (
-            KdaVerifyStep,
-            VerifyStepView,
-        )
+        verify_binding = k31_module("verify_binding")
+        KdaVerifyStep = verify_binding.KdaVerifyStep
+        VerifyStepView = verify_binding.VerifyStepView
 
         backend = get_attn_backend()
         full = backend.full_attn_backend.forward_metadata

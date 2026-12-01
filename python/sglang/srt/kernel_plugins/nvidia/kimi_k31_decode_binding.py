@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from sglang.kernels.plugin_kernels.nvidia.spec import Step
+from sglang.srt.kernel_plugins.nvidia.kimi_k31_plugin_line import k31_module
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_utils.capture_mode import (
     get_capture_attention_variant,
@@ -64,13 +65,11 @@ class K31DecodeHostBinding:
     def forward(
         self, built, step, input_ids, positions, forward_batch, *args, **kwargs
     ):
-        # optional plugin: imported only when the megakernel is installed
-        from sgl_nvidia_mega.kimi_k31.dsa_binding import (
-            IndexDecodeStep,
-            KdaDecodeStep,
-            MlaDecodeStep,
-            SparseDecodeStep,
-        )
+        dsa_binding = k31_module("dsa_binding")
+        IndexDecodeStep = dsa_binding.IndexDecodeStep
+        KdaDecodeStep = dsa_binding.KdaDecodeStep
+        MlaDecodeStep = dsa_binding.MlaDecodeStep
+        SparseDecodeStep = dsa_binding.SparseDecodeStep
 
         backend = get_attn_backend()
         rows = step.rows
