@@ -142,7 +142,7 @@ class TestDSparkRuntime(CustomTestCase):
         scalar = torch.zeros(1, dtype=torch.int64)
         rng = torch.Generator().manual_seed(1234)
         worker = SimpleNamespace(
-            _simulated_correct_len=scalar,
+            _simulated_num_correct_drafts=scalar,
             _verify_executor=SimpleNamespace(_simulated_acc_len_rng=rng),
         )
         names = frozenset({"simulated_correct_len", "simulated_acc_len_rng"})
@@ -228,7 +228,7 @@ class TestDSparkRuntime(CustomTestCase):
         )
         worker = self._worker(dispatch)
         worker._prepare_inputs_once = False
-        worker._verify_inputs_ready = worker._simulated_correct_len = None
+        worker._verify_inputs_ready = worker._simulated_num_correct_drafts = None
         worker._sim_draw_ahead = False
         worker._block_pos_offsets = torch.arange(5)
         worker.model_runner = SimpleNamespace()
