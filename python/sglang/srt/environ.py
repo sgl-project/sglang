@@ -1130,8 +1130,10 @@ class Envs:
     # first. One integer for every TP size, or TP size:bytes pairs such as "4:2097152,8:6291456"
     # (a TP size not listed keeps the custom all-reduce first). The best value depends on the GPU,
     # the TP size and the codec: the MI355X FlyDSL INT4 value at TP4 (943718) is too low on gfx942.
-    # Bytes, not MB, because the useful values can be below 1 MiB. The fused all-reduce + RMSNorm
-    # paths keep the custom all-reduce, so the threshold has no effect there.
+    # It applies to whichever codec ROCM_QUICK_REDUCE_QUANTIZATION enables and bypasses the codec
+    # table for it, so measure it per codec. Bytes, not MB, because the useful values can be below
+    # 1 MiB. The fused all-reduce + RMSNorm paths keep the custom all-reduce, so the threshold has
+    # no effect there.
     SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES = EnvStr("0")
     # Use reduce_scatter (instead of all_reduce + dp_scatter) for the equal-chunk
     # MAX_LEN DP-MoE combine. Default ON for ROCm/HIP (uses the aiter custom
