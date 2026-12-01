@@ -5532,7 +5532,7 @@ class Scheduler(
         self._on_step_forward_recorded(forward_done)
         return forward_done
 
-    def _set_sampling_step_state(self, batch: ScheduleBatch) -> None:
+    def _set_sampling_launch_state(self, batch: ScheduleBatch) -> None:
         if batch.forward_mode.is_decode():
             if batch.decode_rows is None or not batch.decode_rows.matches(batch):
                 batch.decode_rows = DecodeRows.build(batch, self.sampling_params_pool)
@@ -5580,7 +5580,7 @@ class Scheduler(
 
         # Run forward
         if self.is_generation:
-            self._set_sampling_step_state(batch)
+            self._set_sampling_launch_state(batch)
             if self.enable_overlap:
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).

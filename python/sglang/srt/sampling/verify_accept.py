@@ -16,8 +16,8 @@ if TYPE_CHECKING:
 
 class VerifyAccept(msgspec.Struct, frozen=True):
     """A verify's accept as `VerifyStep` reads it, in one of two shapes:
-    `TreeAccept` and `BlockAccept`. ``accept_lens`` [bs] counts the bonus
-    token."""
+    `TreeAccept` and `BlockAccept`, each defining its ``tokens``. ``accept_lens``
+    [bs] counts the bonus token."""
 
     tokens: torch.Tensor
     accept_lens: torch.Tensor

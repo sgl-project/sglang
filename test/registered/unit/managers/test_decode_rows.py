@@ -82,7 +82,7 @@ class TestDecodeRows(CustomTestCase):
 
     def launch(self, batch):
         scheduler = SimpleNamespace(sampling_params_pool=self.pool)
-        Scheduler._set_sampling_step_state(scheduler, batch)
+        Scheduler._set_sampling_launch_state(scheduler, batch)
         return batch.sampling_info.rows
 
     def test_an_unchanged_step_gathers_nothing(self):
