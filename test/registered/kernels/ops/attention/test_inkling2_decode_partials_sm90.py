@@ -119,9 +119,9 @@ def _mxfp8_cache(kc, vc):
     """The cache as the MXFP8 pool holds it, written by the pool's store kernel: e4m3
     data and UE8M0 scales (pages, heads_k, 32, 4, d // 32), slot t's at
     [t % 32, t // 32]. Each 32-channel group is first scaled by 1, 2**-3 or 2**-6 at
-    random, so a scale read for the wrong slot, group or tensor is off by 8x or more.
-    Slots that are not keys hold e4m3 NaN. Also returns the cache dequantized in
-    float64."""
+    random, so a scale read for the wrong slot, group or tensor is off by 8x or more
+    for two groups in three. Slots that are not keys hold e4m3 NaN. Also returns the
+    cache dequantized in float64."""
     from sglang.kernels.ops.kvcache.mxfp8_quant_store_kv import quant_store_kv_mxfp8
 
     pages, page, heads_k, d = kc.shape
@@ -178,9 +178,9 @@ def test_decode_partials_matches_reference(heads_q, heads_k, qlen, window, page)
 def test_mxfp8_verify_matches_reference(monkeypatch, splits):
     """A global layer's verify (64 rows, 2 KV heads) on an MXFP8 cache dequantizes every
     key with its own slot's scale byte for its 32 channels, K's for K and V's for V, on
-    each KV head, in wide, 64-key and masked tiles alike; any split count partitions
-    them, with sequences of each kind in one batch, and no slot past a sequence is read.
-    """
+    each KV head, in wide (at 1 and 7 splits), 64-key and masked tiles alike; any split
+    count partitions them, with sequences of each kind in one batch, and no slot past a
+    sequence is read."""
     from sglang.kernels.ops.attention import inkling2_decode_attention_sm90 as attn
 
     # Enough SMs for any batch, so MAX_SPLITS alone sets the split count.
@@ -188,6 +188,11 @@ def test_mxfp8_verify_matches_reference(monkeypatch, splits):
     monkeypatch.setattr(attn, "current_arch", lambda: arch)
     monkeypatch.setattr(attn, "MAX_SPLITS", splits)
     q, kc, vc, page_table, seqused, rel = _attention_inputs(12, 2, 8, None, 128)
+    tile, wide_tile, _ = attn._verify_path(8, 6, None, True)
+    inner = seqused - 8 - EXTENT + 1
+    wide = inner // wide_tile >= 2 * splits
+    assert wide.any() or splits == 64  # 64 splits would need 16K interior keys
+    assert (~wide & (inner >= tile)).any() and (inner < tile).any()
     (k8, v8), (k_scale, v_scale), (k_exact, v_exact) = _mxfp8_cache(kc, vc)
     partials = attn.decode_partials(
         q, k8, v8, page_table, seqused, rel, SCALE, k_scale=k_scale, v_scale=v_scale
