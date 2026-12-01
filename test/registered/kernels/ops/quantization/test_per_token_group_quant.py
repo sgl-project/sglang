@@ -733,6 +733,59 @@ def test_silu_and_mul_contig_post_quant_preserves_partial_group_nan():
     torch.testing.assert_close(s, ref_s)
 
 
+@pytest.mark.parametrize("round_bf16", [False, True])
+@pytest.mark.parametrize("scale_ue8m0", [False, True])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_contig_post_quant_infinite_scale(round_bf16, scale_ue8m0, transposed):
+    from sglang.kernels.ops.activation.silu_and_mul_clamp import (
+        silu_and_mul_contig_post_quant,
+    )
+
+    hidden = 512
+    x = torch.ones((3, 2 * hidden), device="cuda", dtype=torch.bfloat16)
+    # One infinite product must not saturate the other 127 finite products.
+    x[:, hidden + 17] = float("inf")
+    q = torch.empty((3, hidden), device="cuda", dtype=fp8_dtype)
+    s = create_per_token_group_quant_fp8_output_scale(
+        x_shape=q.shape,
+        device="cuda",
+        group_size=128,
+        column_major_scales=transposed,
+        scale_tma_aligned=transposed,
+        scale_ue8m0=scale_ue8m0,
+    )
+
+    def run():
+        silu_and_mul_contig_post_quant(
+            x,
+            q,
+            s,
+            128,
+            scale_ue8m0=scale_ue8m0,
+            transposed=transposed,
+            round_bf16=round_bf16,
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    graph.replay()
+    actual = q.float()
+    finite_columns = torch.arange(128, device="cuda") != 17
+    assert (actual[:, :128][:, finite_columns] == 0).all()
+    if round_bf16:
+        assert torch.isnan(actual[:, 17]).all()
+    else:
+        assert (actual[:, 17] == 448).all()
+    if scale_ue8m0 and transposed:
+        assert (_decode_packed_exp(s, hidden // 128)[:, 0] == 255).all()
+    else:
+        assert torch.isposinf(s[:, 0]).all()
+    assert torch.isfinite(actual[:, 128:]).all()
+    assert (actual[:, 128:] > 0).all()
+
+
 @pytest.mark.parametrize("column_major", [True, False])
 @pytest.mark.parametrize("scale_ue8m0", [True, False])
 def test_fused_silu(scale_ue8m0, column_major):
