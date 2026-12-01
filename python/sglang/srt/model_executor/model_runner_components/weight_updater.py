@@ -132,7 +132,8 @@ class WeightUpdater:
         )
         assert group_name != "", "Group name cannot be empty"
 
-        rank = rank_offset + self.tp_rank
+        parallel = get_parallel()
+        rank = rank_offset + parallel.pp_rank * parallel.tp_size + self.tp_rank
 
         logger.info(
             f"init custom process group: master_address={master_address}, master_port={master_port}, "
