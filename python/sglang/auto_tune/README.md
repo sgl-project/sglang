@@ -107,6 +107,13 @@ All-reduce tuning summary (eager, median)
 
 `--ingraph-calls` is how many all-reduces are captured back to back in one graph. The reported time is per call.
 
+In eager mode each backend is also timed twice more, and both numbers go into `measurements` of the JSON and the verbose line, next to the benchmark time:
+
+- `dispatch_us` is the host time `step()` takes to return, measured with no sync. It is the Python and launch cost.
+- `device_us` (`--device-time 1`, the default) is the device time with the launch queue kept ahead of the GPU. A spin kernel is launched before each burst of `--sync-every` calls, so the host queues the whole burst while the GPU is busy, and the CUDA events span only the kernels. The first call of each burst is dropped, because the ranks leave the barrier a few microseconds apart. This pass takes about as long again as the eager timing. If the spin is too short to hide the launches, a warning says in how many bursts.
+
+The winner is still picked on the benchmark time, not on `dispatch_us` or `device_us`. Device time is not "benchmark time minus dispatch": the event span holds only the part of `step()` before the kernel launch, so the subtraction can be off in either direction.
+
 Every rank times each call (eager) or replay (graph). The ranks then take the largest time on each call, since a collective ends when its slowest rank ends, and the winner comes from the median (`--median 1`, the default) or the mean (`--median 0`) of those largest times. The winner, `time_us` and the measurements are therefore the same on every rank, and the table does not depend on rank 0's own times.
 
 ```bash
