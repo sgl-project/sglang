@@ -2,6 +2,7 @@
 
 # ruff: noqa: E402
 
+import dataclasses
 import importlib.util
 import sys
 from contextlib import nullcontext
@@ -22,6 +23,7 @@ from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+from sglang.srt.layers.offloader import OffloaderV1
 from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config, W4AFp8MoEMethod
 from sglang.srt.runtime_context import get_context
 
@@ -80,33 +82,9 @@ def make_layer(ep_size=1, ep_rank=0, hidden=6144, intermediate=None, experts=256
     a2 = torch.tensor([1.25], device="cuda")
     methods = []
     for backend in (MoeRunnerBackend.CUTLASS, MoeRunnerBackend.FLASHINFER_CUTLASS):
-        method = W4AFp8MoEMethod(W4AFp8Config())
-        layer = torch.nn.Module()
-        layer.moe_tp_size = 8 if ep_size == 1 else 1
-        layer.moe_tp_rank = 3 if ep_size == 1 else 0
-        layer.moe_ep_size, layer.moe_ep_rank = ep_size, ep_rank
-        config = MoeRunnerConfig(
-            activation="silu", is_gated=True, routed_scaling_factor=1.5, layer=layer
+        method, layer, config = new_adapter(
+            backend, ep_size, ep_rank, hidden, intermediate, local_e
         )
-        with (
-            torch.device("cuda"),
-            patch(
-                "sglang.srt.layers.moe.utils.get_moe_runner_backend",
-                return_value=backend,
-            ),
-            patch(
-                "sglang.srt.layers.moe.utils.get_moe_a2a_backend",
-                return_value=MoeA2ABackend.NONE,
-            ),
-        ):
-            method.create_weights(
-                layer,
-                local_e,
-                hidden,
-                intermediate,
-                torch.bfloat16,
-                weight_loader=lambda *a: None,
-            )
         packed = pack_int4_values_to_int8(w1)
         scale = s1
         if method.use_flashinfer:
@@ -119,13 +97,54 @@ def make_layer(ep_size=1, ep_rank=0, hidden=6144, intermediate=None, experts=256
         layer.w2_weight_scale_inv.data.copy_(s2)
         layer.w13_input_scale.data.fill_(a1.item())
         layer.w2_input_scale.data.fill_(a2.item())
-        method.moe_runner_config = config
         method.process_weights_after_loading(layer)
         methods.append((method, layer))
     return methods, (w1, w2, s1, s2, a1, a2), config
 
 
-def invoke(method, dispatch, config):
+def new_adapter(backend, ep_size, ep_rank, hidden, intermediate, local_e):
+    """Create an adapter's weights without loading checkpoint values."""
+    method = W4AFp8MoEMethod(W4AFp8Config())
+    layer = torch.nn.Module()
+    layer.moe_tp_size = 8 if ep_size == 1 else 1
+    layer.moe_tp_rank = 3 if ep_size == 1 else 0
+    layer.moe_ep_size, layer.moe_ep_rank = ep_size, ep_rank
+    config = MoeRunnerConfig(
+        activation="silu", is_gated=True, routed_scaling_factor=1.5, layer=layer
+    )
+    with (
+        torch.device("cuda"),
+        patch(
+            "sglang.srt.layers.moe.utils.get_moe_runner_backend",
+            return_value=backend,
+        ),
+        patch(
+            "sglang.srt.layers.moe.utils.get_moe_a2a_backend",
+            return_value=MoeA2ABackend.NONE,
+        ),
+    ):
+        method.create_weights(
+            layer,
+            local_e,
+            hidden,
+            intermediate,
+            torch.bfloat16,
+            weight_loader=lambda *a: None,
+        )
+    method.moe_runner_config = config
+    return method, layer, config
+
+
+def make_dispatch(start=0):
+    x = torch.randn(8, 6144, device="cuda", dtype=torch.bfloat16)
+    ids = (torch.arange(8, device="cuda", dtype=torch.int32) + start).expand(8, 8)
+    scores = torch.full((8, 8), 0.125, device="cuda")
+    return StandardDispatchOutput(
+        x, None, StandardTopKOutput(scores, ids.contiguous(), None)
+    )
+
+
+def invoke(method, layer, dispatch, config, quant_info=None):
     with (
         patch.object(
             runner, "get_parallel", return_value=SimpleNamespace(tp_group=None)
@@ -134,7 +153,7 @@ def invoke(method, dispatch, config):
         patch.object(runner, "use_symmetric_memory", return_value=nullcontext()),
     ):
         return runner.fused_experts_none_to_flashinfer_cutlass(
-            dispatch, method.flashinfer_quant_info, config
+            dispatch, quant_info or method._flashinfer_quant_info(layer), config
         ).hidden_states
 
 
@@ -168,8 +187,24 @@ def test_real_gate_up_loader(tp_size, tp_rank):
 def test_payload_and_fail_fast():
     methods, _, config = make_layer(8, 3)
     method, layer = methods[1]
-    q = method.flashinfer_quant_info
+    q = method._flashinfer_quant_info(layer)
     assert len(q.quant_scales) == 8
+    # Every non-empty tensor is a registered parameter, so presharded loads
+    # restore it and CPU offload stages it.
+    params = dict(layer.named_parameters())
+    for index, name in enumerate(
+        (
+            "w13_weight_scale_inv",
+            "w2_weight_scale_inv",
+            "w13_act_scale_inv",
+            "w2_act_scale_inv",
+        )
+    ):
+        assert q.quant_scales[index] is params[name]
+    assert q.quant_scales[6] is params["w13_alpha"]
+    assert q.quant_scales[7] is params["w2_alpha"]
+    assert q.w13_weight is params["w13_weight"] and q.w2_weight is params["w2_weight"]
+    assert "Online weight updates" in layer._derived_weight_cache_error
     assert [t.numel() for t in q.quant_scales[2:]] == [6144, 2048, 0, 0, 32, 32]
     assert all(t.is_contiguous() for t in q.quant_scales)
     assert all(t.dtype == torch.bfloat16 for t in q.quant_scales[:6])
@@ -232,13 +267,10 @@ def test_direct_flashinfer_and_empty_expert_replay(ep_size, ep_rank, finalize):
         torch.cat(s1.chunk(2, dim=1)[::-1], dim=1), 128
     )
     direct_s2 = interleave_moe_scales_for_sm90_mixed_gemm(s2, 128)
-    torch.testing.assert_close(
-        method.flashinfer_quant_info.w13_weight, direct_w1, rtol=0, atol=0
-    )
-    torch.testing.assert_close(
-        method.flashinfer_quant_info.w2_weight, direct_w2, rtol=0, atol=0
-    )
-    scales = [direct_s1, direct_s2, *method.flashinfer_quant_info.quant_scales[2:]]
+    q = method._flashinfer_quant_info(layer)
+    torch.testing.assert_close(q.w13_weight, direct_w1, rtol=0, atol=0)
+    torch.testing.assert_close(q.w2_weight, direct_w2, rtol=0, atol=0)
+    scales = [direct_s1, direct_s2, *q.quant_scales[2:]]
     x = torch.randn(8, 6144, device="cuda", dtype=torch.bfloat16)
     ids = torch.arange(8, device="cuda", dtype=torch.int32).expand(8, 8).contiguous()
     scores = torch.full((8, 8), 0.125, device="cuda")
@@ -247,10 +279,10 @@ def test_direct_flashinfer_and_empty_expert_replay(ep_size, ep_rank, finalize):
         runner.envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE, "get", return_value=finalize
     ):
         for _ in range(3):
-            invoke(method, dispatch, config)
+            invoke(method, layer, dispatch, config)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            output = invoke(method, dispatch, config)
+            output = invoke(method, layer, dispatch, config)
         for start in (0, 96, 128, 96, 0):
             ids.copy_(
                 (torch.arange(8, device="cuda", dtype=torch.int32) + start).expand(8, 8)
@@ -286,16 +318,91 @@ def test_direct_flashinfer_and_empty_expert_replay(ep_size, ep_rank, finalize):
 
 def test_empty_input_does_not_launch_kernel():
     methods, _, config = make_layer(8, 3)
-    method, _ = methods[1]
+    method, layer = methods[1]
     x = torch.empty(0, 6144, device="cuda", dtype=torch.bfloat16)
     ids = torch.empty(0, 8, device="cuda", dtype=torch.int32)
     scores = torch.empty(0, 8, device="cuda")
     dispatch = StandardDispatchOutput(x, None, StandardTopKOutput(scores, ids, None))
     with patch.object(runner, "_flashinfer_cutlass_fused_moe") as kernel:
-        output = invoke(method, dispatch, config)
+        output = invoke(method, layer, dispatch, config)
     kernel.assert_not_called()
     assert output.shape == x.shape
     assert output.dtype == x.dtype
+
+
+def test_presharded_warm_reload_restores_derived_scales():
+    """Presharded loads post-process placeholders, then copy the dump in place."""
+    methods, _, config = make_layer(8, 3)
+    method, layer = methods[1]
+    warm, warm_layer, _ = new_adapter(
+        MoeRunnerBackend.FLASHINFER_CUTLASS, 8, 3, 6144, 2048, 32
+    )
+    warm.process_weights_after_loading(warm_layer)
+    warm_state = warm_layer.state_dict()
+    assert warm_state.keys() == layer.state_dict().keys()
+    for name, tensor in layer.state_dict().items():
+        warm_state[name].copy_(tensor)
+    for got, want in zip(
+        warm._flashinfer_quant_info(warm_layer).quant_scales,
+        method._flashinfer_quant_info(layer).quant_scales,
+    ):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+    dispatch = make_dispatch()
+    torch.testing.assert_close(
+        invoke(warm, warm_layer, dispatch, config),
+        invoke(method, layer, dispatch, config),
+        rtol=0,
+        atol=0,
+    )
+
+
+def test_cpu_offload_stages_packed_weights():
+    methods, _, config = make_layer(8, 3)
+    method, layer = methods[1]
+    dispatch = make_dispatch()
+    expected = invoke(method, layer, dispatch, config)
+    layer.forward = lambda d: invoke(method, layer, d, config)
+    OffloaderV1(cpu_offload_max_bytes=1 << 40).maybe_offload_to_cpu(layer)
+    assert layer.w13_weight.device.type == "cpu"
+    assert layer.w13_act_scale_inv.device.type == "cpu"
+    torch.testing.assert_close(layer.forward(dispatch), expected, rtol=0, atol=0)
+
+
+def test_routed_scaling_opt_out():
+    methods, _, config = make_layer(8, 3)
+    method, layer = methods[1]
+    dispatch = make_dispatch()
+    q = method._flashinfer_quant_info(layer)
+    scaled = invoke(method, layer, dispatch, config)
+    unscaled = invoke(
+        method,
+        layer,
+        dispatch,
+        config,
+        dataclasses.replace(q, apply_routed_scaling_factor=False),
+    )
+    torch.testing.assert_close(
+        unscaled.mul_(config.routed_scaling_factor), scaled, rtol=0, atol=0
+    )
+
+
+def test_config_and_kt_fail_fast():
+    with pytest.raises(ValueError, match="group_size 128 only"):
+        W4AFp8Config.from_config({"quant_method": "w4afp8", "group_size": 64})
+    assert W4AFp8Config.from_config({"quant_method": "w4afp8"}).group_size == 128
+    methods, _, _ = make_layer(8, 3)
+    method, _ = methods[1]
+    with (
+        get_context().override_server_args(
+            chunked_prefill_size=8192, kt_weight_path="/kt"
+        ),
+        patch(
+            "sglang.srt.layers.moe.utils.get_moe_a2a_backend",
+            return_value=MoeA2ABackend.NONE,
+        ),
+    ):
+        with pytest.raises(ValueError, match="KTransformers"):
+            method._validate_flashinfer_config()
 
 
 if __name__ == "__main__":
