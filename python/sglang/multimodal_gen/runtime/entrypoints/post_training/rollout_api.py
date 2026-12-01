@@ -546,6 +546,7 @@ def _build_sampling_kwargs(request: RolloutRequest) -> dict:
         num_outputs_per_prompt=request.num_outputs_per_prompt,
         guidance_scale=request.guidance_scale,
         true_cfg_scale=request.true_cfg_scale,
+        quality=request.quality,
         num_frames=request.num_frames,
         fps=request.fps,
         image_path=request.image_path,

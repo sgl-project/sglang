@@ -76,6 +76,7 @@ class RolloutRequest(BaseModel):
 
     guidance_scale: Optional[float] = None
     true_cfg_scale: Optional[float] = None
+    quality: Optional[str] = None
 
     # video-specific (ignored by image pipelines)
     num_frames: Optional[int] = None

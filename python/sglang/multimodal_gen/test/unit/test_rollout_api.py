@@ -423,6 +423,29 @@ class TestBuildSamplingKwargs(unittest.TestCase):
         base.update(overrides)
         return RolloutRequest(**base)
 
+    def test_named_sampling_fields_reach_the_sampling_kwargs(self):
+        """A field the request accepts and never forwards would be dropped with a 200."""
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.rollout_api import (
+            _build_sampling_kwargs,
+        )
+
+        named = {"quality": "exact"}
+        kwargs = _build_sampling_kwargs(self._make_request(**named))
+        self.assertEqual({name: kwargs[name] for name in named}, named)
+        # Unset, the key stays out and the model's own default applies.
+        self.assertFalse(named.keys() & _build_sampling_kwargs(self._make_request()))
+
+    def test_a_field_still_sent_through_extra_reaches_the_sampling_kwargs(self):
+        """Clients written before a field was named keep sending it in extra_sampling_params."""
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.rollout_api import (
+            _build_sampling_kwargs,
+        )
+
+        kwargs = _build_sampling_kwargs(
+            self._make_request(extra_sampling_params={"quality": "exact"})
+        )
+        self.assertEqual(kwargs["quality"], "exact")
+
     def test_step_index_filters_forwarded(self):
         from sglang.multimodal_gen.runtime.entrypoints.post_training.rollout_api import (
             _build_sampling_kwargs,
