@@ -71,7 +71,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
-from sglang.srt.sampling.verify_accept import VerifyAccept
+from sglang.srt.sampling.verify_accept import ChainAccept, VerifyAccept
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
@@ -2830,7 +2830,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         bs: int,
         target_predict: Optional[torch.Tensor] = None,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
-    ):
+    ) -> ChainAccept:
         """With cutoff_verify_lens, request i accepts at most
         cutoff_verify_lens[i] - 1 drafts and takes its bonus from the last row
         it verified; cap_trim_lens counts the accepted drafts the cutoff cut."""
@@ -2951,8 +2951,17 @@ class DFlashWorkerV2(BaseSpecWorker):
                 new_seq_lens=new_seq_lens,
             )
             cap_trim_lens = None
+        if new_seq_lens is None:
+            new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
 
-        return accept_len, commit_lens, bonus, out_tokens, new_seq_lens, cap_trim_lens
+        return ChainAccept(
+            correct_len=accept_len,
+            bonus=bonus,
+            commit_lens=commit_lens,
+            out_tokens=out_tokens,
+            cap_trim_lens=cap_trim_lens,
+            new_seq_lens=new_seq_lens,
+        )
 
     def _validate_phase1_sampling_support(self, batch: ScheduleBatch) -> None:
         sampling_info = batch.sampling_info
@@ -3641,6 +3650,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             indexer_topk_output = target_out.indexer_topk_output
             kv_weight_version_record = target_out.kv_weight_version_record
         logits_output = target_out.logits_output
+        # Before the deferred-shard block, which may drop the logits: the NaN
+        # probe reads the vocab shard.
+        verify.build_row_inputs(
+            host_tree, logits_output=logits_output, barrier=grammar_barrier
+        )
         can_run_cuda_graph = target_out.can_run_cuda_graph
         target_predict = None
         target_lp = self._target_logits_processor
@@ -3657,24 +3671,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                     logits_output.next_token_logits
                 )
 
-        verify.build_row_inputs(
-            host_tree, logits_output=logits_output, barrier=grammar_barrier
-        )
         if target_predict is None:
             # In place: DFlash refuses the watermark, the one stage that returns
             # new logits.
             verify.adjust(logits_output.next_token_logits, draft_tokens)
 
-        candidates = draft_tokens
-        (
-            accept_len,
-            commit_lens,
-            bonus,
-            out_tokens,
-            new_seq_lens,
-            cap_trim_lens,
-        ) = self._accept_block(
-            candidates=candidates,
+        accept = self._accept_block(
+            candidates=draft_tokens,
             next_token_logits=logits_output.next_token_logits,
             sampling_info=sampling_info,
             draft_input=draft_input,
@@ -3683,28 +3686,22 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_predict=target_predict,
             cutoff_verify_lens=None if layout is None else layout.verify_lens,
         )
-        commit_lens, bonus, new_seq_lens = verify.restrict_chain_accept_to_first_row(
-            out_tokens=out_tokens,
-            commit_lens=commit_lens,
-            bonus=bonus,
-            prefix_lens=prefix_lens,
-            new_seq_lens=new_seq_lens,
-        )
+        verify.restrict_chain_accept_to_first_row(accept, prefix_lens=prefix_lens)
         verify.commit(
-            VerifyAccept(tokens=out_tokens, accept_lens=commit_lens),
+            VerifyAccept(tokens=accept.out_tokens, accept_lens=accept.commit_lens),
             logits_output=logits_output,
         )
         if self._acceptance_estimator is not None and SIMULATE_ACC_LEN <= 0:
             self._observe_acceptance(
-                correct_len=accept_len,
-                cap_trim_lens=cap_trim_lens,
+                correct_len=accept.correct_len,
+                cap_trim_lens=accept.cap_trim_lens,
                 layout=layout if run_compact else None,
             )
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.commit_spec_accept_tokens(
                 batch=batch,
                 accept_indices=dflash_chain_accept_indices(
-                    num_accept_tokens=commit_lens, block_size=block_size
+                    num_accept_tokens=accept.commit_lens, block_size=block_size
                 ),
             )
 
@@ -3717,28 +3714,24 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         if sampling_mask_capture is not None:
             logits_output.sampling_mask_output = sampling_mask_capture.build_output(
-                out_tokens=out_tokens,
-                commit_lens=commit_lens,
+                out_tokens=accept.out_tokens,
+                commit_lens=accept.commit_lens,
             )
 
         if self._need_mamba_verify_commit:
             assert seq_lens_pre_verify is not None
-            if new_seq_lens is None:
-                new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
             self._update_target_mamba_state_after_verify(
                 batch=batch,
                 seq_lens_pre_verify=seq_lens_pre_verify,
-                seq_lens_post_verify=new_seq_lens,
-                commit_lens=commit_lens,
+                seq_lens_post_verify=accept.new_seq_lens,
+                commit_lens=accept.commit_lens,
             )
 
-        if new_seq_lens is None:
-            new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         if on_publish is not None:
             if confidence is not None:
-                on_publish(new_seq_lens, confidence=confidence)
+                on_publish(accept.new_seq_lens, confidence=confidence)
             else:
-                on_publish(new_seq_lens)
+                on_publish(accept.new_seq_lens)
         if self._info_dumper.enabled:
             self._observe_decode_step(
                 batch=batch,
@@ -3747,10 +3740,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 verify_token_budget=verify_token_budget,
                 prefix_lens=prefix_lens,
                 draft_tokens=draft_tokens,
-                accept_len=accept_len,
-                cap_trim_lens=cap_trim_lens,
-                bonus=bonus,
-                commit_lens=commit_lens,
+                accept_len=accept.correct_len,
+                cap_trim_lens=accept.cap_trim_lens,
+                bonus=accept.bonus,
+                commit_lens=accept.commit_lens,
             )
 
         # --- 3) Materialize committed verify-input tokens into draft KV cache.
@@ -3773,7 +3766,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             cache_loc=cache_loc,
             cache_loc_2d=cache_loc.view(verify_out_cache_loc_2d.shape),
             positions=positions,
-            commit_lens=commit_lens,
+            commit_lens=accept.commit_lens,
             swa_cache_loc=(
                 None
                 if ring_block_locs is not None
@@ -3785,25 +3778,27 @@ class DFlashWorkerV2(BaseSpecWorker):
         logits_output.hidden_states = None
 
         next_draft_input = self._make_next_draft_input_decode(
-            bonus_tokens=bonus,
-            new_seq_lens=new_seq_lens,
+            bonus_tokens=accept.bonus,
+            new_seq_lens=accept.new_seq_lens,
         )
 
         return GenerationBatchResult(
             logits_output=logits_output,
-            next_token_ids=out_tokens.reshape(-1),
-            accept_lens=commit_lens,
+            next_token_ids=accept.out_tokens.reshape(-1),
+            accept_lens=accept.commit_lens,
             can_run_cuda_graph=can_run_cuda_graph,
             next_draft_input=next_draft_input,
             side_stream_done=self._aux_done if self._aux_pending else None,
             speculative_num_draft_tokens=int(self.block_size),
             # The non-overlap (sync) scheduler path advances batch.seq_lens
             # from the result; overlap carries it via next_draft_input instead.
-            new_seq_lens=new_seq_lens,
+            new_seq_lens=accept.new_seq_lens,
             # Both truncations added back: the cutoff's cap_trim_lens, and the
-            # first-row-only cut, which shortens commit_lens but not accept_len.
+            # first-row-only cut, which shortens commit_lens but not correct_len.
             block_accept_lens=(
-                None if cap_trim_lens is None else accept_len + 1 + cap_trim_lens
+                None
+                if accept.cap_trim_lens is None
+                else accept.correct_len + 1 + accept.cap_trim_lens
             ),
             cap_lens=None if layout is None else layout.verify_lens.to(torch.int32),
             routed_experts_output=routed_experts_output,
