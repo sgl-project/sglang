@@ -476,11 +476,11 @@ def compute_spec_logprobs(
     logits_output: LogitsProcessorOutput,
     gathered_logits: torch.Tensor,
     accept_tokens: torch.Tensor,
-    max_accept: int,
+    width: int,
 ):
     """The logprobs of a verify's accepted tokens, into ``logits_output``:
-    ``gathered_logits`` [bs * max_accept, vocab] holds the logits row of each
-    token in ``accept_tokens`` [bs * max_accept]."""
+    ``gathered_logits`` [bs * width, vocab] holds the logits row of each
+    token in ``accept_tokens`` [bs * width]."""
     bs = len(batch.seq_lens)
 
     if (
@@ -491,7 +491,7 @@ def compute_spec_logprobs(
     else:
         temperatures = torch.repeat_interleave(
             batch.sampling_info.temperatures,
-            max_accept,
+            width,
             dim=0,
         )
         gathered_logprobs = torch.nn.functional.log_softmax(
@@ -501,11 +501,11 @@ def compute_spec_logprobs(
 
     logits_output.next_token_logprobs = gathered_logprobs.gather(
         1, accept_tokens.long().view(-1, 1)
-    ).view(bs, max_accept)
+    ).view(bs, width)
 
     top_k = batch.top_logprobs_nums[0] if batch.top_logprobs_nums else 0
     if top_k > 0 and all(x == top_k for x in batch.top_logprobs_nums):
-        # Every row asks for the same k: one [bs * max_accept, k] pair, so the
+        # Every row asks for the same k: one [bs * width, k] pair, so the
         # result is copied to the host and converted to lists once per step
         # instead of once per row.
         (
@@ -514,7 +514,7 @@ def compute_spec_logprobs(
         ) = gathered_logprobs.topk(top_k, dim=-1)
     elif batch.top_logprobs_nums and any(x > 0 for x in batch.top_logprobs_nums):
         top_logprobs_nums_expanded = [
-            num for num in batch.top_logprobs_nums for _ in range(max_accept)
+            num for num in batch.top_logprobs_nums for _ in range(width)
         ]
         (
             logits_output.next_token_top_logprobs_val,
@@ -527,7 +527,7 @@ def compute_spec_logprobs(
         x is not None for x in batch.token_ids_logprobs
     ):
         token_ids_logprobs_expanded = [
-            ids for ids in batch.token_ids_logprobs for _ in range(max_accept)
+            ids for ids in batch.token_ids_logprobs for _ in range(width)
         ]
         (
             logits_output.next_token_token_ids_logprobs_val,

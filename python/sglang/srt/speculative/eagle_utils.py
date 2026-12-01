@@ -820,9 +820,9 @@ def eagle_sample(
     device = batch.device
     if batch.forward_mode.is_idle():
         predict = torch.empty(0, dtype=torch.int32, device=device)
-        num_correct_drafts = torch.empty(0, dtype=torch.int32, device=device)
+        accept_lens = torch.empty(0, dtype=torch.int32, device=device)
         accept_index = torch.empty(0, dtype=torch.int32, device=device)
-        return predict, num_correct_drafts, accept_index
+        return predict, accept_lens, accept_index
 
     bs = len(batch.seq_lens)
     vocab_shard = logits_output.next_token_logits_vocab_shard
