@@ -468,6 +468,32 @@ def test_prequeue_forwards_reference_resize_mode_and_target_canvas(
     }
 
 
+def test_rollout_hook_resolves_references_without_file_delivery(tmp_path):
+    """A rollout request saves no file and must still reach the queue with its reference facts."""
+    from PIL import Image
+
+    from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+
+    reference = tmp_path / "reference.png"
+    Image.new("RGB", (640, 360)).save(reference)
+    params = MiniMaxH3SamplingParams(
+        prompt="<Picture 1> turns around.",
+        task="ref2va",
+        conditions=[{"type": "image", "uri": str(reference), "role": "reference"}],
+        target=TARGET,
+        rollout=True,
+        save_output=False,
+    )
+    req = Req(sampling_params=params)
+    params.apply_request_extra(req)
+
+    params.prepare_rollout_request_for_queue(req)
+    facts = req.extra[prequeue.MINIMAX_H3_PROBE_FACTS_EXTRA_KEY][0]
+    assert (facts["display_width"], facts["display_height"]) == (640, 360)
+    assert 0 in req.extra[prequeue.MINIMAX_H3_RESOLVED_MATERIAL_SHAPES_EXTRA_KEY]
+    assert (req.width, req.height, req.num_frames) == (1344, 768, 124)
+
+
 @pytest.mark.parametrize("bad_quality", ["ultra", "draft", "", 1])
 def test_video_adapter_rejects_invalid_quality(bad_quality):
     request = VideoGenerationsRequest(

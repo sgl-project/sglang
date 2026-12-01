@@ -7,7 +7,9 @@ Request timing model (TestRequestStamps / TestStagesHeader):
     stages_header: engine per-stage milliseconds -> x-sgld-stages header
 """
 
+import asyncio
 import json
+import threading
 import time
 import types
 import unittest
@@ -15,12 +17,14 @@ from unittest.mock import patch
 
 import msgspec
 import torch
+from fastapi import HTTPException
 
 from radix_transfer_plugins import StorageBackend
 from sglang.multimodal_gen.configs.post_training.rl_rollout import (
     AUDIO_STREAM,
     PRIMARY_STREAM,
 )
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.entrypoints.post_training import rollout_api
 from sglang.multimodal_gen.runtime.entrypoints.post_training.output_store import (
     RolloutOutputStore,
@@ -538,6 +542,88 @@ class TestStagesHeader(unittest.TestCase):
     def test_no_metrics_or_no_stages_yields_no_header(self):
         self.assertEqual(stages_header(None), "")
         self.assertEqual(stages_header(types.SimpleNamespace(stages={})), "")
+
+
+class TestRolloutRequestAdmission(unittest.TestCase):
+    """rollout_generate runs the model's pre-queue hook before the scheduler and its cleanup after."""
+
+    def _call_rollout_generate(self, *, prepare_error=None, forward_error=None):
+        calls = []
+
+        class _RecordingParams(SamplingParams):
+            def prepare_rollout_request_for_queue(self, req):
+                calls.append(("prepare", req, threading.get_ident()))
+                if prepare_error is not None:
+                    raise prepare_error
+
+            def cleanup_video_request(self, req):
+                calls.append(("cleanup", req, threading.get_ident()))
+
+        async def forward(req):
+            calls.append(("forward", req, threading.get_ident()))
+            if forward_error is not None:
+                raise forward_error
+            return OutputBatch(output=torch.zeros(1, 1))
+
+        server_args = types.SimpleNamespace(
+            attention_backend_config={}, enable_trace=False
+        )
+        with (
+            patch.object(
+                rollout_api, "get_global_server_args", return_value=server_args
+            ),
+            patch.object(
+                rollout_api,
+                "build_sampling_params",
+                lambda rid, **kw: _RecordingParams(**kw),
+            ),
+            patch.object(rollout_api.async_scheduler_client, "forward", forward),
+            patch.object(rollout_api, "_build_response", return_value=[]),
+        ):
+            request = rollout_api.RolloutRequest(prompt="x", seed=1, rollout=False)
+            try:
+                response = asyncio.run(rollout_api.rollout_generate(request))
+            except HTTPException as error:
+                response = error
+        return calls, response
+
+    def test_hook_and_cleanup_run_off_the_loop_around_the_forward(self):
+        calls, response = self._call_rollout_generate()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [name for name, _, _ in calls], ["prepare", "forward", "cleanup"]
+        )
+        (
+            (_, prepared, prepare_thread),
+            (_, queued, loop_thread),
+            (_, cleaned, cleanup_thread),
+        ) = calls
+        self.assertIs(queued, prepared)
+        self.assertIs(cleaned, prepared)
+        self.assertNotIn(loop_thread, (prepare_thread, cleanup_thread))
+
+    def test_a_hook_failure_is_reported_with_its_text_and_is_not_queued(self):
+        """A reference the request names wrongly is the client's fault, any other hook failure the server's."""
+        for error, status in (
+            (ValueError("no audio stream"), 400),
+            (FileNotFoundError("ref.png"), 400),
+            (ConnectionError("reference host is down"), 500),
+        ):
+            with self.subTest(error=type(error).__name__):
+                calls, response = self._call_rollout_generate(prepare_error=error)
+                self.assertEqual(response.status_code, status)
+                self.assertIn(str(error), response.detail)
+                self.assertEqual([name for name, _, _ in calls], ["prepare", "cleanup"])
+
+    def test_a_failed_forward_is_a_500_and_cleanup_still_runs(self):
+        """The 400 mapping is the hook's alone: the same exception type from the forward is a server failure."""
+        calls, response = self._call_rollout_generate(
+            forward_error=ValueError("engine down")
+        )
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(
+            [name for name, _, _ in calls], ["prepare", "forward", "cleanup"]
+        )
 
 
 class _MemoryBackend(StorageBackend):

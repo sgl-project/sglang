@@ -619,15 +619,28 @@ async def rollout_generate(request: RolloutRequest):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"Invalid request: {exc}") from exc
     try:
+        try:
+            # Off the event loop: the hook may read the request's reference media.
+            await asyncio.to_thread(
+                sampling_params.prepare_rollout_request_for_queue, pipeline_request
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(
+                status_code=400, detail=f"Invalid request: {exc}"
+            ) from exc
         with stamps.span("forward"):
             output_batch: OutputBatch = await async_scheduler_client.forward(
                 pipeline_request
             )
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.error("Rollout generation failed: %s", exc, exc_info=True)
         raise HTTPException(
             status_code=500, detail=f"Generation failed: {exc}"
         ) from exc
+    finally:
+        await asyncio.to_thread(sampling_params.cleanup_video_request, pipeline_request)
     if output_batch.error:
         raise _engine_error(output_batch.error)
 

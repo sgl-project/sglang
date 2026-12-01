@@ -651,6 +651,10 @@ class SamplingParams:
         """Resolve model-specific facts for one synthetic warmup request."""
         del req, server_args
 
+    def prepare_rollout_request_for_queue(self, req: Any) -> None:
+        """Resolve model-specific admission facts before a rollout request is queued."""
+        del req
+
     def project_video_queued_job_fields(self, req: Any) -> dict[str, str]:
         """Return model-resolved fields to publish with the queued video job."""
         del req

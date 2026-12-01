@@ -152,6 +152,10 @@ class MiniMaxH3SamplingParams(SamplingParams):
         req.extra.update(self.build_request_extra(_seed_override=int(selected_seed)))
         self._video_hooks().prepare_for_queue_sync(req)
 
+    def prepare_rollout_request_for_queue(self, req: Any) -> None:
+        # No file-delivery gate, unlike the video hook: a rollout returns tensors.
+        self._video_hooks().prepare_for_queue_sync(req)
+
     @staticmethod
     def _synthetic_warmup_target(req: Any, server_args: Any) -> dict[str, Any]:
         """Warmup canvas from ``--warmup-num-frames`` / ``--warmup-resolutions``."""
