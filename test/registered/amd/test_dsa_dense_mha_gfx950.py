@@ -50,8 +50,12 @@ class TestDSADenseMHAFallbackGfx950(CustomTestCase):
         for case in self.CASES:
             with self.subTest(case=case.name, backend=case.backend):
                 # Match the CUDA suite: head_dim=128 rather than the generic
-                # DEFAULT_HEAD_DIM=16.
-                run_dsa_attention_case(self, case, head_dim=128)
+                # DEFAULT_HEAD_DIM=16. The shared helper skips a case whose backend
+                # is missing or does not select dense MHA; here that is a failure.
+                try:
+                    run_dsa_attention_case(self, case, head_dim=128)
+                except unittest.SkipTest as exc:
+                    self.fail(f"{case.name} was skipped on gfx950: {exc}")
 
 
 if __name__ == "__main__":
