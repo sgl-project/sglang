@@ -11,7 +11,6 @@ Usage:
 """
 
 import logging
-import os
 import pkgutil
 from importlib.metadata import PackageNotFoundError, distribution, entry_points
 
@@ -54,12 +53,15 @@ def _is_cpu_available() -> bool:
         or not torch.cpu.is_available()
     ):
         return False
-    if os.getenv("SGLANG_USE_CPU_ENGINE", "0") == "1":
+    if envs.SGLANG_USE_CPU_ENGINE.get() == "1":
+        logger.info("Using CPU SRTPlatform defaults (SGLANG_USE_CPU_ENGINE=1).")
         return True
     try:
-        distribution("sglang-cpu")
+        # Must match [project].name in python/pyproject_cpu.toml.
+        cpu_dist = distribution("sglang-cpu")
     except PackageNotFoundError:
         return False
+    logger.info("Using CPU SRTPlatform defaults (sglang-cpu==%s).", cpu_dist.version)
     return True
 
 
@@ -168,7 +170,6 @@ def _resolve_platform() -> SRTPlatform:
 
     if len(activated) == 0:
         if _is_cpu_available():
-            logger.debug("Using CPU SRTPlatform defaults.")
             return CpuSRTPlatform()
         if is_sail_available():
             logger.debug(
