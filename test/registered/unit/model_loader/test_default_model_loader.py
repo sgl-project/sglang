@@ -149,12 +149,19 @@ class TestCpuQuantizationLoader(CustomTestCase):
         loader = DefaultModelLoader(LoadConfig())
         model_config = SimpleNamespace(dtype=torch.bfloat16)
 
+        def initialize_on_cpu(*_):
+            self.assertEqual(torch.empty(0).device.type, "cpu")
+            return model
+
         with (
+            torch.device("meta"),
             patch.object(
                 loader_mod.envs.SGLANG_CPU_QUANTIZATION, "get", return_value=True
             ),
             patch.object(loader_mod, "_get_quantization_config", return_value=None),
-            patch.object(loader_mod, "_initialize_model", return_value=model),
+            patch.object(
+                loader_mod, "_initialize_model", side_effect=initialize_on_cpu
+            ),
             patch.object(loader_mod, "is_cuda_alike", return_value=False),
             patch.object(
                 loader,
@@ -177,6 +184,33 @@ class TestCpuQuantizationLoader(CustomTestCase):
         self.assertEqual(events[0][0], "load")
         self.assertEqual(events[0][1], "cpu")
         self.assertEqual(events[1], ("quantize", "cpu"))
+
+    def test_cpu_quantization_rejects_host_ple_table(self):
+        loader = DefaultModelLoader(LoadConfig())
+        with self.assertRaisesRegex(ValueError, "PLE embedding offload"):
+            loader_mod.load_model_with_cpu_quantization(
+                loader,
+                model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(ple_offload_embedding=True)
+                ),
+                device_config=SimpleNamespace(device="cuda"),
+            )
+
+    def test_cpu_weight_load_does_not_query_cuda_memory(self):
+        model = torch.nn.Linear(2, 2)
+        model.load_weights = lambda weights: model.weight.data.fill_(next(weights)[1])
+        with (
+            patch.object(loader_mod, "is_cuda_alike", return_value=True),
+            patch.object(
+                loader_mod,
+                "get_available_gpu_memory",
+                side_effect=AssertionError("CPU load must not query CUDA memory"),
+            ),
+        ):
+            DefaultModelLoader.load_weights_only(
+                model, iter([("weight", 3)]), torch.device("cpu")
+            )
+        self.assertTrue(torch.equal(model.weight, torch.full((2, 2), 3.0)))
 
     def test_dummy_loader_initializes_weights_and_runs_post_load(self):
         """DummyModelLoader under SGLANG_CPU_QUANTIZATION=1 must call both
@@ -228,21 +262,63 @@ class TestCpuQuantizationLoader(CustomTestCase):
         model.lm_head = torch.nn.Module()
         model.lm_head.weight = shared
         model.offloaded = torch.nn.Parameter(torch.empty(4, 4, device="meta"))
-        # Plain cached tensor views (e.g. RadixLinearAttention.conv_weights) are not
-        # registered as parameters or buffers and must also move to target_device.
+        # Plain attributes are not a device-residency contract. In particular,
+        # metadata and containers must not be swept onto the accelerator.
         model.attn = torch.nn.Module()
-        model.attn.conv_weights = torch.ones(4, 4)
-        model.attn.extra_views = (torch.ones(2, 2), None)
+        metadata = torch.ones(4, 4)
+        model.attn.metadata = metadata
+        model.attn.extra_views = (metadata, None)
+        model.attn.tensor_list = [metadata]
+        model.attn.tensor_dict = {"host": metadata}
 
-        target = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-        loader_mod._move_module_to_device(model, target)
+        # Force a storage copy on CPU so this regression runs in CPU CI too.
+        def copy_tensor(tensor, _):
+            return tensor if tensor.is_meta else tensor.clone()
 
+        target = torch.device("cpu")
+        overwrite = torch.__future__.get_overwrite_module_params_on_conversion()
+        try:
+            torch.__future__.set_overwrite_module_params_on_conversion(True)
+            with patch.object(
+                loader_mod, "_move_tensor_to_device", side_effect=copy_tensor
+            ):
+                loader_mod._move_module_to_device(model.embed, target)
+                loader_mod._move_module_to_device(model.lm_head, target)
+                loader_mod._move_module_to_device(model, target)
+        finally:
+            torch.__future__.set_overwrite_module_params_on_conversion(overwrite)
+
+        self.assertIs(model.embed.weight, shared)
         self.assertIs(model.embed.weight, model.lm_head.weight)
         self.assertEqual(model.embed.weight.device, target)
-        self.assertEqual(model.attn.conv_weights.device, target)
-        self.assertEqual(model.attn.extra_views[0].device, target)
+        self.assertIs(model.attn.metadata, metadata)
+        self.assertIs(model.attn.extra_views[0], metadata)
+        self.assertIs(model.attn.tensor_list[0], metadata)
+        self.assertIs(model.attn.tensor_dict["host"], metadata)
         self.assertIsNone(model.attn.extra_views[1])
         self.assertTrue(model.offloaded.is_meta)
+
+    def test_move_module_rebinds_convolution_view_for_weight_reload(self):
+        model = torch.nn.Module()
+        model.conv1d = torch.nn.Conv1d(4, 4, 3, groups=4, bias=False)
+        model.attn = loader_mod.RadixLinearAttention(0, 1, 1, 1, 4, 4, 4)
+        model.attn.refresh_conv_weights(model.conv1d.weight)
+        old_view = model.attn.conv_weights
+        old_storage = old_view.data_ptr()
+
+        with patch.object(
+            loader_mod, "_move_tensor_to_device", side_effect=lambda t, _: t.clone()
+        ):
+            loader_mod._move_module_to_device(model.conv1d, torch.device("cpu"))
+            loader_mod._move_module_to_device(model, torch.device("cpu"))
+
+        self.assertNotEqual(model.conv1d.weight.data_ptr(), old_storage)
+        self.assertEqual(
+            model.attn.conv_weights.data_ptr(), model.conv1d.weight.data_ptr()
+        )
+        with torch.no_grad():
+            model.conv1d.weight.fill_(7)
+        self.assertTrue(torch.equal(model.attn.conv_weights, torch.full((4, 3), 7.0)))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for GPU memory test")
     def test_cpu_quantization_halves_peak_gpu_memory_and_matches_default(self):
@@ -320,7 +396,7 @@ class TestCpuQuantizationLoader(CustomTestCase):
         cpuq_s = [layer.weight_scale.data.cpu() for layer in m_cpuq.layers]
         for layer in m_cpuq.layers:
             self.assertEqual(layer.weight.device.type, "cuda")
-        del m_cpuq, loader_cpuq
+        del layer, m_cpuq, loader_cpuq
         torch.cuda.empty_cache()
 
         # 2) Default GPU load peak memory (holds full 1024 MiB BF16 on GPU)
@@ -354,7 +430,7 @@ class TestCpuQuantizationLoader(CustomTestCase):
                 )
             )
             self.assertTrue(torch.equal(layer.weight_scale.data.cpu(), cpuq_s[i]))
-        del m_def, loader_def
+        del layer, m_def, loader_def
         torch.cuda.empty_cache()
 
         # Default holds all 1024 MiB BF16 on GPU; CPU quant peaks near 512 MiB FP8 + 1 layer.
