@@ -33,8 +33,8 @@ from sglang.srt.managers.io_struct import (
     ShutdownReq,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
 from sglang.srt.managers.schedule_policy import SchedulePolicy
 from sglang.srt.managers.scheduler import Scheduler, _dispatch_event_loop_once
@@ -1127,7 +1127,9 @@ class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin):
             sender = req.disagg_kv_sender
             wait_event = sender._early_send_wait_event
             sender._early_send_wait_event = None
-            self.sent.append((req.rid, end_idx == len(req.origin_input_ids), kwargs, wait_event))
+            self.sent.append(
+                (req.rid, end_idx == len(req.origin_input_ids), kwargs, wait_event)
+            )
 
         self._send_kv = send
 

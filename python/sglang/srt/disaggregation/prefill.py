@@ -2131,7 +2131,9 @@ class SchedulerDisaggregationPrefillMixin:
         reaches the end of the input is the request's last."""
         if end_idx is None:
             end_idx = min(req.extend_end, len(req.origin_input_ids))
-        if end_idx == len(req.origin_input_ids) and self._forget_early_sent_last_chunk(req):
+        if end_idx == len(req.origin_input_ids) and self._forget_early_sent_last_chunk(
+            req
+        ):
             return  # Sent when this stage's forward of it ended.
         computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
         if computer is not None and end_idx == len(req.origin_input_ids):
