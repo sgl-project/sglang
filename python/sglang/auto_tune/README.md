@@ -116,6 +116,18 @@ The winner is still picked on the benchmark time, not on `dispatch_us` or `devic
 
 Every rank times each call (eager) or replay (graph). The ranks then take the largest time on each call, since a collective ends when its slowest rank ends, and the winner comes from the median (`--median 1`, the default) or the mean (`--median 0`) of those largest times. The winner, `time_us` and the measurements are therefore the same on every rank, and the table does not depend on rank 0's own times.
 
+### Reference run of the server's all-reduce (`--source server`)
+
+`--source server` times only `GroupCoordinator.all_reduce`, the call every model layer makes, instead of the scanned communicators. The coordinator picks the kernel itself from the size (mscclpp, custom all-reduce, FlashInfer, NCCL), so this is what the server does today, not one forced kernel. It uses the same timing, the same slowest-rank-then-median rule and, in eager mode, the same dispatch and device passes.
+
+It is a separate `torchrun` session from a tuner run, because the coordinator builds its own communicators and IPC buffers. Give it the same `--sizes`, `-n`, `--sync-every` and `--graph` as the tuner run you compare against, and read the two outputs side by side. The runs differ by run-to-run noise, so treat small gaps as noise. It writes `allreduce_server_<eager|graph>.json`, which `SGLANG_TUNED_*_CONFIG` cannot load. The tuner options (`--skip`, `--scandir`, `--qr-quant`, ...) do not apply to it.
+
+```bash
+torchrun --nproc_per_node=8 -m sglang.auto_tune.run_allreduce \
+    --tp 8 --source server --graph 0 -n 200 \
+    --output-dir /tmp/ar-server --sizes 16384 65536 131072
+```
+
 ```bash
 torchrun --nproc_per_node=8 -m sglang.auto_tune.run_allreduce \
     --tp 8 \
