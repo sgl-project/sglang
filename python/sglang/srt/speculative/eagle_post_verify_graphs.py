@@ -539,7 +539,7 @@ class _PostVerifyGraphs:
         # the eager warm-ups allocated the slot's static outputs
         assert slot.outputs is not None, "post-verify capture before a warm-up"
         presize = 0
-        if self.presize is not None and not slot.is_all_greedy:
+        if self.presize is not None and not slot.facts.all_greedy:
             # once, at the first sampled key: a greedy body needs no sampling scratch
             presize, self.presize = self.presize(slot), None
         graph = torch.cuda.CUDAGraph()
