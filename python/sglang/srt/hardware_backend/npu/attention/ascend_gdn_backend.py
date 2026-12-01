@@ -349,7 +349,10 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             if cu_seqlens is not None
             else None
         )
-        h = k.new_empty(
+        # The CANN op requires chunk_state to match initial_state's dtype, and
+        # the mamba pool holds the SSM state in the configured (usually fp32)
+        # dtype, not the activation dtype.
+        h = (initial_state if initial_state is not None else k).new_empty(
             len(chunk_indices), v.shape[-2], v.shape[-1], k.shape[-1]
         )  # [NT, NH, DV, Dk]
 
