@@ -1406,7 +1406,10 @@ class LowRatioCompressAscendBackendMixin:
                         x_global, (0, 0, 0, target_rows - x_global.shape[0])
                     )
                 latent = self._low_ratio_compress(
-                    layer, x_global[:target_rows], forward_batch.positions, forward_batch
+                    layer,
+                    x_global[:target_rows],
+                    forward_batch.positions,
+                    forward_batch,
                 )
                 if run_indexer and layer.indexer is not None and layer.indexer.owns_k:
                     self._dsv41_index_k_store(layer, latent)
