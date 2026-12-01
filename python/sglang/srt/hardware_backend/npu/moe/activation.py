@@ -41,44 +41,8 @@ class NPUSwigluWithLimit(BaseActivation):
         return (F.silu(gate) * up).to(hidden_states.dtype), None
 
 
-def _clipped_swiglu_quant(
-    hidden_states: torch.Tensor,
-    limit: float,
-    group_list: Optional[torch.Tensor] = None,
-    group_list_type: int = 1,
-):
-    """A3 DSV4 W8A8: clip before SiLU, then quantize each row for GMM2."""
-    if group_list is not None:
-        if group_list_type not in (0, 1):
-            raise ValueError("group_list_type must be cumulative (0) or counts (1)")
-        counts = group_list
-        if group_list_type == 0:
-            counts = torch.diff(group_list, prepend=group_list.new_zeros(1))
-        if hidden_states.ndim == 3:
-            # Expert-major fixed-capacity buffers used by low-latency dispatch.
-            rows = torch.arange(hidden_states.shape[1], device=hidden_states.device)
-            valid = rows[None, :] < counts[:, None]
-        else:
-            rows = torch.arange(hidden_states.shape[0], device=hidden_states.device)
-            valid = rows < counts.sum()
-        # Grouped matmul does not initialize unused capacity. Mask before SiLU
-        # and reduction, so stale NaNs cannot leak into graph-padded outputs.
-        hidden_states = hidden_states.masked_fill(~valid.unsqueeze(-1), 0)
-    gate, up = hidden_states.float().chunk(2, dim=-1)
-    values = F.silu(gate.clamp(max=limit)) * up.clamp(min=-limit, max=limit)
-    scale = (values.abs().amax(-1) / 127.0).clamp_min(1e-30)
-    # Same nearest-integer convention as the existing DeepEP swiglu_quant.
-    quantized = torch.floor(values / scale.unsqueeze(-1) + 0.5).clamp(-128, 127)
-    return quantized.to(torch.int8), scale
-
-
 class NPUSwigluQuant(BaseActivation):
-    def __init__(self, swiglu_limit: Optional[float] = None):
-        self.swiglu_limit = swiglu_limit
-
     def _apply_activation(self, hidden_states: torch.Tensor):
-        if self.swiglu_limit is not None:
-            return _clipped_swiglu_quant(hidden_states, self.swiglu_limit)
         hidden_states, swiglu_out_scale = torch.ops.npu.npu_dequant_swiglu_quant(
             hidden_states,
             quant_mode=1,
@@ -113,7 +77,7 @@ class NPUSwigluQuantWithScales(BaseActivation):
 
 
 class NPUSwigluDeepEPKernel(BaseActivation):
-    """DeepEP grouped SwiGLU for the Ascend MoE runner; picks ``swiglu_quant`` vs the MiniMax
+    """Grouped SwiGLU for the Ascend MoE runner; picks ``swiglu_quant`` vs the MiniMax
     SwiGLU-OAI variant (``swiglu_oai_quant``: ``gate*sigmoid(gate*alpha)*(up+1)`` w/ clamping)
     based on whether ``alpha``/``limit`` are given. The runner must forward
     ``gemm1_alpha``/``gemm1_clamp_limit`` here or experts fall back to wrong SwiGLU."""
@@ -147,24 +111,6 @@ class NPUSwigluDeepEPKernel(BaseActivation):
         group_list: torch.Tensor,
         group_list_type: int,
     ):
-        if self.swiglu_limit is not None:
-            # The fused op accepts packed rows and per-expert counts. The
-            # in-place clamp must also be exact in the FP16/BF16 GMM1 dtype.
-            if (
-                hidden_states.ndim != 2
-                or not hidden_states.is_contiguous()
-                or hidden_states.shape[0] == 0
-                or group_list_type != 1
-                or not (0 < self.swiglu_limit <= 256 and self.swiglu_limit.is_integer())
-            ):
-                return _clipped_swiglu_quant(
-                    hidden_states, self.swiglu_limit, group_list, group_list_type
-                )
-            # GMM1's output is consumed here. Once gate <= limit, SiLU(gate)
-            # cannot exceed this positive limit. The kernel's gate clamp
-            # is then redundant, while its up clamp still applies in FP32.
-            gate = hidden_states.chunk(2, dim=-1)[0]
-            gate.clamp_(max=self.swiglu_limit)
         if self._use_oai:
             hidden_states, per_token_scale = self._kernel(
                 hidden_states,
@@ -176,7 +122,7 @@ class NPUSwigluDeepEPKernel(BaseActivation):
             )
         else:
             limit_kwargs = (
-                {"do_limit": True, "limit": float(self.swiglu_limit)}
+                {"do_limit": True, "limit": self.swiglu_limit}
                 if self.swiglu_limit is not None
                 else {}
             )
