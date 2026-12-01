@@ -327,16 +327,14 @@ class VerifyStep(msgspec.Struct, frozen=True):
         tree: Optional[EagleVerifyInput] = None,
         positions: Optional[torch.Tensor] = None,
     ) -> _Accept:
-        """A verify after its target forward, in one call; call it after the
-        target verify launches, so the host work on `host_tree` overlaps the
-        forward. `draft_tokens` is [bs, width]. A tree verify also passes its
-        verify input as `tree`, and its `accept_core` returns a `TreeAccept`; a
-        chain verify passes `positions` where a watermark may run (it reads
+        """Call after the target verify launches, so the host work on `host_tree`
+        overlaps the forward. `draft_tokens` is [bs, width]. A tree verify passes
+        its verify input as `tree`, and its `accept_core` returns a `TreeAccept`;
+        a chain verify passes `positions` where a watermark may run (it reads
         them), and its `accept_core` returns a `ChainAccept`.
-        `accept_core(logits, sampling_info)` is the worker's accept: over the
-        stages' output when some stage edits the logits (on the full logits, a
-        vocabulary shard gathered first), else over the model's logits
-        (possibly a shard) and the batch's sampling info."""
+        `accept_core(logits, sampling_info)` gets the stages' output when a stage
+        edits the logits (full logits, a vocab shard gathered first), else the
+        model's logits (possibly a shard) and the batch's sampling info."""
         maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
         batch = self.batch
         grammar_mask = row_prefixes = cut_indices = None

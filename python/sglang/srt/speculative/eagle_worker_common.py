@@ -110,9 +110,7 @@ def accept_draft_tree(
     simulated_acc_len_rng: Optional[torch.Generator] = None,
     sparse_bonus_argmax: bool = False,
 ) -> TreeAccept:
-    """The tree accept core of EAGLE and NGRAM, which `VerifyStep.run` calls
-    with the logits and sampling info after the stages: eagle_sample, with the
-    runtime hooks' local keys under the NV mega runtime."""
+    """eagle_sample, with the runtime hooks' local keys under the NV mega runtime."""
     batch = verify.batch
     local_keys = None
     simulated_acc_len = None

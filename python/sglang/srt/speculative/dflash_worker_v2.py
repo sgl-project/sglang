@@ -3652,8 +3652,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
         target_lp = self._target_logits_processor
-        # A vocab shard left by the deferred gather: the accept reads only its
-        # argmax, or the gather completes here.
+        # Deferred vocab shard: the accept reads its argmax only, or the gather finishes.
         argmax_on_shard = False
         if target_lp is not None and target_lp.is_deferred_shard(
             logits_output.next_token_logits
