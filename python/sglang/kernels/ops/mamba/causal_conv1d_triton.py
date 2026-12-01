@@ -355,19 +355,24 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     if KERNEL_WIDTH >= 4:
         w_ptrs = w_base + (3 * stride_w_width)  # [BLOCK_N] tensor
         w_col3 = tl.load(w_ptrs, mask_w, other=0.0)
-    # Carry the history in the weight dtype so each input is converted once, not
-    # once per tap (the products are the same as x * w with x promoted per tap).
-    if KERNEL_WIDTH >= 2:
-        col0 = col0.to(w_col0.dtype)
-    if KERNEL_WIDTH >= 3:
-        col1 = col1.to(w_col0.dtype)
-    if KERNEL_WIDTH >= 4:
-        col2 = col2.to(w_col0.dtype)
+    if KERNEL_WIDTH >= 5:
+        w_col4 = tl.load(w_base + 4 * stride_w_width, mask_w, other=0.0)
+    # x * w promotes x to fp32 when the weights are fp32: do it once per input
+    # instead of once per tap. Other dtype pairs multiply as loaded.
+    W_FP32: tl.constexpr = w_col0.dtype == tl.float32
+    if W_FP32:
+        col0 = col0.to(tl.float32)
+        if KERNEL_WIDTH >= 3:
+            col1 = col1.to(tl.float32)
+        if KERNEL_WIDTH >= 4:
+            col2 = col2.to(tl.float32)
+        if KERNEL_WIDTH >= 5:
+            col3 = col3.to(tl.float32)
     mask_x_1d = idx_feats < dim
     # Input rows are loaded 8 tokens ahead of use, from a ring the static unroll
     # turns into register renaming. x may alias the output, so the compiler cannot
     # hoist a row's load above the previous token's store on its own.
-    r0 = tl.load(x_base_1d, mask=mask_x_1d & (0 < segment_len), other=0.0)
+    r0 = tl.load(x_base_1d, mask=mask_x_1d, other=0.0)
     r1 = tl.load(
         x_base_1d + 1 * stride_x_token, mask=mask_x_1d & (1 < segment_len), other=0.0
     )
@@ -390,74 +395,68 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
         x_base_1d + 7 * stride_x_token, mask=mask_x_1d & (7 < segment_len), other=0.0
     )
     for idx_token in tl.static_range(BLOCK_M):
-        x_new = r0.to(w_col0.dtype)
-        r0, r1, r2, r3, r4, r5, r6 = r1, r2, r3, r4, r5, r6, r7
-        if idx_token + 8 < BLOCK_M:
-            r7 = tl.load(
-                x_base_1d + (idx_token + 8) * stride_x_token,
-                mask=mask_x_1d & (idx_token + 8 < segment_len),
-                other=0.0,
-            )
-        acc = acc_preload
-
-        matrix_w = w_col0
-        matrix_x = col0
-        for j in tl.static_range(KERNEL_WIDTH):
+        # Uniform per program: a short segment skips the rest of the unrolled tokens.
+        if idx_token < segment_len:
+            x_new = r0
+            if W_FP32:
+                x_new = r0.to(tl.float32)
+            r0, r1, r2, r3, r4, r5, r6 = r1, r2, r3, r4, r5, r6, r7
+            if idx_token + 8 < BLOCK_M:
+                r7 = tl.load(
+                    x_base_1d + (idx_token + 8) * stride_x_token,
+                    mask=mask_x_1d & (idx_token + 8 < segment_len),
+                    other=0.0,
+                )
+            # Taps accumulate oldest first, as before.
             if KERNEL_WIDTH == 2:
-                if j == 1:  # KERNEL_WIDTH-1:
-                    matrix_w = w_col1
-                    matrix_x = x_new
+                acc = acc_preload + col0 * w_col0 + x_new * w_col1
+                col0 = x_new
             elif KERNEL_WIDTH == 3:
-                if j == 1:
-                    matrix_w = w_col1
-                    matrix_x = col1
-                elif j == 2:
-                    matrix_w = w_col2
-                    matrix_x = x_new
+                acc = acc_preload + col0 * w_col0 + col1 * w_col1 + x_new * w_col2
+                col0, col1 = col1, x_new
             elif KERNEL_WIDTH == 4:
-                if j == 1:
-                    matrix_w = w_col1
-                    matrix_x = col1
-                elif j == 2:
-                    matrix_w = w_col2
-                    matrix_x = col2
-                elif j == 3:
-                    matrix_w = w_col3
-                    matrix_x = x_new
+                acc = (
+                    acc_preload
+                    + col0 * w_col0
+                    + col1 * w_col1
+                    + col2 * w_col2
+                    + x_new * w_col3
+                )
+                col0, col1, col2 = col1, col2, x_new
+            else:
+                acc = (
+                    acc_preload
+                    + col0 * w_col0
+                    + col1 * w_col1
+                    + col2 * w_col2
+                    + col3 * w_col3
+                    + x_new * w_col4
+                )
+                col0, col1, col2, col3 = col1, col2, col3, x_new
 
-            acc += matrix_x * matrix_w  # [BLOCK_N]
-
-        if KERNEL_WIDTH == 2:
-            col0 = matrix_x
-        elif KERNEL_WIDTH == 3:
-            col0 = col1
-            col1 = matrix_x
-        elif KERNEL_WIDTH == 4:
-            col0 = col1
-            col1 = col2
-            col2 = matrix_x
-
-        if SILU_ACTIVATION:
-            acc = acc / (1 + tl.exp(-acc))
-        mask_1d = (idx_token < segment_len) & (
-            idx_feats < dim
-        )  # token-index  # feature-index
-        output_token = (sequence_start_index + token_offset + idx_token).to(tl.int64)
-        if OUTPUT_SPLIT_SIZE:
-            # Store each channel group as a contiguous [tokens, channels] plane.
-            # KDA can consume Q/K/V directly without three materialization copies.
-            o_ptrs = (
-                o_ptr
-                + (idx_feats // OUTPUT_SPLIT_SIZE).to(tl.int64)
-                * total_tokens
-                * OUTPUT_SPLIT_SIZE
-                + output_token * OUTPUT_SPLIT_SIZE
-                + idx_feats % OUTPUT_SPLIT_SIZE
+            if SILU_ACTIVATION:
+                acc = acc / (1 + tl.exp(-acc))
+            mask_1d = mask_x_1d
+            output_token = (sequence_start_index + token_offset + idx_token).to(
+                tl.int64
             )
-        else:
-            o_ptrs = o_ptr + output_token * stride_o_token + idx_feats * stride_o_dim
+            if OUTPUT_SPLIT_SIZE:
+                # Store each channel group as a contiguous [tokens, channels] plane.
+                # KDA can consume Q/K/V directly without three materialization copies.
+                o_ptrs = (
+                    o_ptr
+                    + (idx_feats // OUTPUT_SPLIT_SIZE).to(tl.int64)
+                    * total_tokens
+                    * OUTPUT_SPLIT_SIZE
+                    + output_token * OUTPUT_SPLIT_SIZE
+                    + idx_feats % OUTPUT_SPLIT_SIZE
+                )
+            else:
+                o_ptrs = (
+                    o_ptr + output_token * stride_o_token + idx_feats * stride_o_dim
+                )
 
-        tl.store(o_ptrs, acc, mask=mask_1d)
+            tl.store(o_ptrs, acc, mask=mask_1d)
 
 
 def _causal_conv1d_fn_triton(
