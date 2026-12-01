@@ -509,8 +509,11 @@ def test_pd_drain_scheduler_idle_covers_held_deferred_and_transfer_lists():
     }
     assert Scheduler._pd_drain_scheduler_idle(_idle_scheduler(empty))
     running = _idle_scheduler(empty)
+    running.disaggregation_mode = DisaggregationMode.DECODE
     running.running_batch.is_empty.return_value = False
+    running._pd_drain_kv_manager = MagicMock()
     assert not Scheduler._pd_drain_scheduler_idle(running)
+    running._pd_drain_kv_manager.assert_not_called()
     running.request_lists.assert_not_called()
     running.request_receiver.has_pending.assert_not_called()
 

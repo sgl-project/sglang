@@ -2731,6 +2731,9 @@ class Scheduler(
         """Prefill/Decode drain quiescence: ``is_fully_idle`` plus every
         request list empty, including lists that idle skips (PD_HELD,
         DEFERRED) so a held or deferred request cannot close the listener."""
+        # An active batch rules out drain without taking the KV manager lock.
+        if not self.running_batch.is_empty():
+            return False
         kv_manager = self._pd_drain_kv_manager()
         if kv_manager is None or not kv_manager.is_shutdown_quiescent():
             return False
