@@ -11,10 +11,16 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 register_cpu_ci(est_time=18, suite="base-a-test-cpu")
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
-from sglang.srt.speculative.ngram_worker import NGRAMWorker
+from sglang.srt.speculative.cpp_ngram.ngram_corpus import (
+    NgramCorpus,
+    ngram_namespace_mask_from_req,
+)
+from sglang.srt.speculative.ngram_worker import (
+    NGRAM_EXTEND_PROMPT_WINDOW,
+    NGRAMWorker,
+)
 
 
 class TestNgramWorkerPrompt(CustomTestCase):
@@ -137,6 +143,95 @@ class TestNgramWorkerPrompt(CustomTestCase):
             SimpleNamespace(reqs=[req_a2], spec_info=None)
         )
         self.assertTrue(any(tok in secret for tok in drafts_a.tolist()))
+
+    def test_extend_inserts_unpadded_tail_after_last_chunk(self):
+        worker = object.__new__(NGRAMWorker)
+        worker.max_trie_depth = 12
+        worker.draft_token_num = 4
+        worker.ngram_corpus = NgramCorpus(
+            max_trie_depth=12,
+            min_bfs_breadth=1,
+            max_bfs_breadth=1,
+            draft_token_num=4,
+            capacity=50000,
+        )
+
+        # Prompt exceeds NGRAM_EXTEND_PROMPT_WINDOW: early_prefix lies outside
+        # the retained window, while prompt_tail + output_ids spans the boundary.
+        early_prefix = [10, 11, 12, 13]
+        filler = list(range(1000, 1000 + NGRAM_EXTEND_PROMPT_WINDOW - 2))
+        prompt_tail = [20, 21]
+        unpadded = early_prefix + filler + prompt_tail
+
+        req = Req("mm", "", array("q", unpadded), SamplingParams())
+        req.origin_input_ids = array(
+            "q", [10, 1 << 60, 11, 12, 13] + filler + prompt_tail
+        )
+        req.output_ids = array("q", [22, 23, 24])
+        other = Req("text", "", array("q", [30, 31, 32, 33]), SamplingParams())
+
+        # Middle chunk: skip batch.chunked_req so only the completed req is inserted.
+        worker.insert_prompt_tails(SimpleNamespace(reqs=[req, other], chunked_req=req))
+        worker.ngram_corpus.synchronize()
+        self.assertIn(
+            32, worker.ngram_corpus.batch_get(["other-mid"], [[30, 31]], [2])[0]
+        )
+        self.assertNotIn(
+            22, worker.ngram_corpus.batch_get(["req-mid"], [[20, 21]], [2])[0]
+        )
+
+        # Final chunk: unpadded prompt tail + output_ids inserted in order, bounded to window.
+        worker.insert_prompt_tails(SimpleNamespace(reqs=[req, other], chunked_req=None))
+        worker.ngram_corpus.synchronize()
+        cross_boundary = worker.ngram_corpus.batch_get(
+            ["req-boundary"], [[20, 21]], [2]
+        )[0]
+        self.assertIn(22, cross_boundary)
+        self.assertIn(23, cross_boundary)
+        self.assertNotIn(
+            20, worker.ngram_corpus.batch_get(["req-reversed"], [[23, 24]], [2])[0]
+        )
+        self.assertNotIn(
+            12, worker.ngram_corpus.batch_get(["req-outside"], [[10, 11]], [2])[0]
+        )
+
+    def test_prompt_tail_insert_respects_cache_salt(self):
+        worker = object.__new__(NGRAMWorker)
+        worker.max_trie_depth = 12
+        worker.draft_token_num = 4
+        worker.ngram_corpus = NgramCorpus(
+            max_trie_depth=12,
+            min_bfs_breadth=1,
+            max_bfs_breadth=1,
+            draft_token_num=4,
+            capacity=50000,
+        )
+        req = Req(
+            "salted",
+            "",
+            array("q", [41, 42, 43, 44]),
+            SamplingParams(),
+            cache_salt="tenant-A",
+        )
+        req.output_ids = array("q", [45, 46])
+        worker.insert_prompt_tails(SimpleNamespace(reqs=[req], chunked_req=None))
+        worker.ngram_corpus.synchronize()
+
+        unsalted = Req("plain", "", array("q", [1, 2]), SamplingParams())
+        masks = [ngram_namespace_mask_from_req(unsalted)]
+        self.assertNotIn(
+            46,
+            worker.ngram_corpus.batch_get(
+                ["plain"], [[44, 45]], [2], namespace_masks=masks
+            )[0],
+        )
+        masks = [ngram_namespace_mask_from_req(req)]
+        self.assertIn(
+            46,
+            worker.ngram_corpus.batch_get(
+                ["salted"], [[44, 45]], [2], namespace_masks=masks
+            )[0],
+        )
 
 
 if __name__ == "__main__":
