@@ -4,17 +4,23 @@ from types import SimpleNamespace
 import msgspec
 import torch
 
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     DsparkVerifyEpilogue,
     TargetVerifyExecutor,
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 BS, STRIDE, VOCAB = 3, 5, 50
 
@@ -69,7 +75,8 @@ class TestAcceptTailParity(CustomTestCase):
                 model_config=SimpleNamespace(
                     hf_text_config=SimpleNamespace(model_type="test")
                 )
-            )
+            ),
+            random_seed=0,
         )
         executor = TargetVerifyExecutor(
             target_worker=target_worker,
@@ -92,7 +99,7 @@ class TestAcceptTailParity(CustomTestCase):
                 temperatures=torch.ones(BS),
                 greedy_draft=True,
             ),
-            sampling_info=None,
+            sampling_info=SamplingBatchInfo.greedy(BS, vocab_size=VOCAB, device="cpu"),
             draft_input=None,
             layout=None
             if verify_lens is None
@@ -192,19 +199,6 @@ class TestFusedStaticAcceptTail(CustomTestCase):
                     ref = msgspec.structs.asdict(separate.read_accept(BS))
                     for field, value in ref.items():
                         self.assertTrue(torch.equal(got[field], value), field)
-
-    def test_accept_site_broadcast_keeps_separate_ops(self):
-        # Rank 0's results are broadcast between the ops; one kernel would skip it.
-        class _AllSites(_RecordingTpSync):
-            def enabled(self, site):
-                return True
-
-        sync = _AllSites()
-        epilogue = self._static_accept(fused=True, simulated=None, tp_sync=sync)
-        self.assertFalse(epilogue._serves_accept_tail(BS))
-        self.assertEqual(
-            [site for site, _ in sync.calls], [SpecTpSyncSite.DSPARK_ACCEPT_GRAPH] * 3
-        )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")

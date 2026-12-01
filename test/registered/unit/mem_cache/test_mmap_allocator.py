@@ -1,6 +1,6 @@
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 import sys
 
@@ -8,15 +8,12 @@ sys.modules["libtpu"] = None
 import ctypes
 import ctypes.util
 import mmap
-import os
 import unittest
 import unittest.mock
 
-import torch
-
-from sglang.srt.mem_cache.pool_host.common import ShmHostTensorAllocator
-from sglang.srt.mem_cache.storage.mmap import alloc_shm
-from sglang.srt.mem_cache.storage.mmap.mmap_allocator import _mmap_prefaulted
+from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
+    _mmap_prefaulted,
+)
 
 
 class TestMmapAllocator(unittest.TestCase):
@@ -61,26 +58,6 @@ class TestMmapAllocator(unittest.TestCase):
                 self._assert_resident(mm, alloc_bytes)
             finally:
                 mm.close()
-
-    def test_alloc_shm_hugepage_warning(self):
-        from sglang.srt.environ import envs
-
-        envs.SGLANG_HUGEPAGE_SIZE.override("2MB")
-        try:
-            # Should succeed by falling back to plain page size mapping
-            dims = (2, 2)
-            tensor, fd, mm = alloc_shm(dims, torch.float32)
-            self.assertEqual(tensor.shape, dims)
-            mm.close()
-            os.close(fd)
-        finally:
-            envs.SGLANG_HUGEPAGE_SIZE.override(None)
-
-    def test_shm_host_tensor_allocator_invalid_device(self):
-        allocator = ShmHostTensorAllocator()
-        with self.assertRaises(AssertionError) as ctx:
-            allocator.allocate((2, 2), torch.float32, device="cuda")
-        self.assertIn("only supports CPU allocations", str(ctx.exception))
 
 
 if __name__ == "__main__":

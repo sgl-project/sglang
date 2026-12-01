@@ -1,17 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Central request router for disaggregated diffusion pipelines."""
 
-import base64
 import json
 import logging
-import os
 import pickle
 import threading
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -20,6 +17,7 @@ import zmq
 from transformers import AutoProcessor
 from zmq.utils.monitor import recv_monitor_message
 
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.dispatch_policy import (
     DispatchPolicy,
     PoolDispatcher,
@@ -43,12 +41,17 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.protocol import (
     encode_transfer_msg,
     is_transfer_message,
 )
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    RequestUnpickler,
+    request_pickle_globals,
+)
 from sglang.multimodal_gen.runtime.observability.metrics import init_metrics
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
     Req,
 )
 from sglang.multimodal_gen.runtime.utils.common import get_zmq_socket
+from sglang.multimodal_gen.runtime.utils.image_io import inline_local_image_paths
 from sglang.multimodal_gen.runtime.utils.perf_logger import (
     MemorySnapshot,
     RequestMetrics,
@@ -120,9 +123,6 @@ class _EncoderTTAEntry:
 class _TransferRequestState:
     sender_role: RoleType = RoleType.ENCODER
     receiver_role: RoleType = RoleType.DENOISER
-    sender_session_id: str = ""
-    sender_pool_ptr: int = 0
-    sender_slot_offset: int = 0
     data_size: int = 0
     manifest: dict = None
     scalar_fields: dict = None
@@ -179,14 +179,15 @@ class DiffusionServer:
         encoder_capacity: int = 4,
         denoiser_capacity_per_worker: int = 2,
         decoder_capacity: int = 4,
-        p2p_mode: bool = True,
         server_args=None,
         glm_distributed_mode_enabled: bool = False,
         prompt_encoder_work_endpoints: list[str] | None = None,
         image_encoder_work_endpoints: list[str] | None = None,
         prompt_encoder_result_endpoint: str | None = None,
         image_encoder_result_endpoint: str | None = None,
+        sampling_params_cls: type = SamplingParams,
     ):
+        self._request_pickle_globals = request_pickle_globals(sampling_params_cls)
         split_encoding = bool(
             prompt_encoder_work_endpoints or image_encoder_work_endpoints
         )
@@ -246,7 +247,6 @@ class DiffusionServer:
         self._denoiser_tta: deque[_RoleTTAEntry] = deque()
         self._decoder_tta: deque[_RoleTTAEntry] = deque()
 
-        self._transfer_mode = p2p_mode
         self._glm_distributed_state: _GlmDistributedModeState | None = None
 
         if glm_distributed_mode_enabled:
@@ -337,12 +337,8 @@ class DiffusionServer:
         self._assignments: dict[str, dict[RoleType, int]] = {}
 
     @property
-    def tracker(self) -> RequestTracker:
-        return self._tracker
-
-    @property
-    def dispatcher(self) -> PoolDispatcher:
-        return self._dispatcher
+    def is_alive(self) -> bool:
+        return self._running and self._thread is not None and self._thread.is_alive()
 
     def start(self) -> None:
         if self._running:
@@ -415,16 +411,20 @@ class DiffusionServer:
         poller.register(frontend, zmq.POLLIN)
         result_roles = {}
         all_sockets = [frontend]
+        # bind fixed listeners before outbound connections can claim their ports
         for role, pool in self._pools.items():
-            for endpoint in pool.endpoints:
-                sock, _ = get_zmq_socket(self._context, zmq.PUSH, endpoint, bind=False)
-                pool.pushes.append(sock)
             result, _ = get_zmq_socket(
                 self._context, zmq.PULL, pool.result_endpoint, bind=True, same_port=True
             )
             poller.register(result, zmq.POLLIN)
             result_roles[result] = role
-            all_sockets.extend([result, *pool.pushes])
+            all_sockets.append(result)
+
+        for pool in self._pools.values():
+            for endpoint in pool.endpoints:
+                sock, _ = get_zmq_socket(self._context, zmq.PUSH, endpoint, bind=False)
+                pool.pushes.append(sock)
+            all_sockets.extend(pool.pushes)
 
         self._encoder_pushes = self._pools[self._input_role].pushes
         self._denoiser_pushes = self._pools[RoleType.DENOISER].pushes
@@ -486,31 +486,40 @@ class DiffusionServer:
             self._handle_transfer_result(frames, role)
             return
 
+        # a bad result belongs to one request, not the whole routing loop
+        try:
+            tensor_fields, scalar_fields = unpack_tensors(frames, device="cpu")
+        except Exception as error:
+            logger.warning("DiffusionServer: invalid %s result: %s", role.value, error)
+            tensor_fields = {}
+            scalar_fields = {
+                "request_id": self._extract_request_id(frames),
+                "error": f"Invalid {role.value} result: {error}",
+            }
+        if (
+            not isinstance(scalar_fields, dict)
+            or not isinstance(scalar_fields.get("request_id"), str)
+            or not scalar_fields["request_id"]
+        ):
+            logger.warning("DiffusionServer: %s result without request_id", role.value)
+            return
+
         if self._glm_distributed_state is not None and role == RoleType.DENOISER:
-            self._handle_glm_denoiser_result_frames(frames)
+            self._handle_glm_denoiser_result(tensor_fields, scalar_fields)
         elif role == RoleType.DECODER:
-            self._handle_decoder_result_frames(frames)
+            self._handle_decoder_result(tensor_fields, scalar_fields)
         else:
             # Non-transfer frames from encoder/denoiser are error results
             # sent via send_tensors (e.g., _disagg_error).
-            self._handle_role_error_frames(frames, role)
+            self._handle_role_error(scalar_fields, role)
 
-    def _handle_role_error_frames(self, frames: list, role: RoleType) -> None:
+    def _handle_role_error(self, scalar_fields: dict, role: RoleType) -> None:
         """Handle non-transfer error results from encoder/denoiser roles."""
-        try:
-            tensor_fields, scalar_fields = unpack_tensors(frames, device="cpu")
-        except Exception as e:
-            logger.warning(
-                "DiffusionServer: failed to unpack non-transfer frames from %s: %s",
-                role.value,
-                e,
-            )
-            return
+        request_id = scalar_fields["request_id"]
+        disagg_error = scalar_fields.get("_disagg_error") or scalar_fields.get("error")
 
-        request_id = scalar_fields.get("request_id")
-        disagg_error = scalar_fields.get("_disagg_error")
-
-        if request_id and disagg_error:
+        if disagg_error:
+            self._recycle_prealloc_slot(self._transfer_state.get(request_id), role)
             logger.error(
                 "DiffusionServer: %s error for %s: %s",
                 role.value,
@@ -518,16 +527,11 @@ class DiffusionServer:
                 disagg_error,
             )
             self._complete_with_error(request_id, f"{role.value} error: {disagg_error}")
-        elif request_id:
+        else:
             logger.warning(
                 "DiffusionServer: non-transfer frames from %s for %s without error",
                 role.value,
                 request_id,
-            )
-        else:
-            logger.warning(
-                "DiffusionServer: non-transfer frames from %s without request_id",
-                role.value,
             )
 
     def _handle_client_request(self, frontend: zmq.Socket) -> None:
@@ -543,37 +547,37 @@ class DiffusionServer:
         payload = parts[-1]
 
         try:
-            reqs = pickle.loads(payload)
-        except (pickle.UnpicklingError, EOFError):
-            logger.warning("DiffusionServer: failed to deserialize request")
-            return
-
-        if not isinstance(reqs, list):
-            reqs = [reqs]
-
-        req = reqs[0]
-
-        if isinstance(req, dict) or not hasattr(req, "request_id"):
-            # Send empty reply so REQ socket doesn't hang
-            try:
+            reqs = RequestUnpickler(payload, self._request_pickle_globals).load()
+            if not isinstance(reqs, list):
+                reqs = [reqs]
+            if len(reqs) != 1:
+                raise ValueError("Disaggregated serving expects exactly one request")
+            req = reqs[0]
+            if not isinstance(req, Req):
+                # preserve the lightweight ping response
                 frontend.send_multipart(
                     [client_identity, b"", pickle.dumps({"status": "ignored"})],
                     zmq.NOBLOCK,
                 )
-            except zmq.Again:
-                pass
-            return
-
-        request_id = getattr(req, "request_id", None)
-        if request_id is None:
-            request_id = f"ds-{time.monotonic()}"
-
-        try:
-            self._tracker.submit(
-                request_id, is_warmup=isinstance(req, Req) and req.is_warmup
-            )
-        except ValueError:
-            logger.warning("DiffusionServer: duplicate request_id %s", request_id)
+                return
+            if req.request_id is None:
+                req.request_id = f"ds-{time.monotonic_ns()}"
+                payload = pickle.dumps(reqs)
+            request_id = req.request_id
+            if not isinstance(request_id, str) or not request_id:
+                raise ValueError("request_id must be a nonempty string")
+            self._tracker.submit(request_id, is_warmup=req.is_warmup)
+        except Exception as error:
+            logger.warning("DiffusionServer: rejected request: %s", error)
+            # reply to this client without completing a different request with
+            # the same ID or leaving a REQ socket waiting forever
+            try:
+                frontend.send_multipart(
+                    [client_identity, b"", pickle.dumps(OutputBatch(error=str(error)))],
+                    zmq.NOBLOCK,
+                )
+            except zmq.ZMQError:
+                logger.warning("DiffusionServer: failed to send request rejection")
             return
 
         with self._lock:
@@ -601,19 +605,8 @@ class DiffusionServer:
 
         if self._input_role == RoleType.PROMPT_ENCODER and req.image_path:
             # HTTP uploads belong to the head's filesystem, not the GPU workers'.
-            paths = (
-                req.image_path
-                if isinstance(req.image_path, (list, tuple))
-                else [req.image_path]
-            )
             try:
-                req.image_path = [
-                    "data:application/octet-stream;base64,"
-                    + base64.b64encode(Path(path).read_bytes()).decode("ascii")
-                    if isinstance(path, str) and os.path.isfile(path)
-                    else path
-                    for path in paths
-                ]
+                req.image_path = inline_local_image_paths(req.image_path)
                 payload = pickle.dumps(reqs)
             except OSError as error:
                 self._complete_with_error(
@@ -640,18 +633,21 @@ class DiffusionServer:
         if state.active_ar_batch is not None or not state.pending_ar_requests:
             return
 
+        base = state.pending_ar_requests[0]
+        mode = state.server_args.batching_mode
         batch_max_size = (
-            max(1, state.server_args.batching_max_size)
-            if state.server_args.batching_mode == "dynamic"
+            state.server_args.batching_max_size
+            if base.req.allows_dynamic_batching(mode)
             else 1
         )
-        base = state.pending_ar_requests[0]
         indices = [0]
         output_slots = max(1, int(base.req.num_outputs_per_prompt or 1))
         for index in range(1, len(state.pending_ar_requests)):
             if output_slots >= batch_max_size:
                 break
             candidate = state.pending_ar_requests[index]
+            if not candidate.req.allows_dynamic_batching(mode):
+                continue
             if (base.req.height, base.req.width) == (
                 candidate.req.height,
                 candidate.req.width,
@@ -817,11 +813,12 @@ class DiffusionServer:
                 registered,
             )
 
-    def _handle_glm_denoiser_result_frames(self, frames: list) -> None:
+    def _handle_glm_denoiser_result(
+        self, tensor_fields: dict, scalar_fields: dict
+    ) -> None:
         """Return decoded denoiser output to the originating HTTP request."""
         state = self._glm_distributed_state
         assert state is not None
-        tensor_fields, scalar_fields = unpack_tensors(frames, device="cpu")
         denoiser_request_id = scalar_fields.get("request_id")
         request = state.denoiser_requests.pop(denoiser_request_id, None)
         if request is None:
@@ -834,6 +831,8 @@ class DiffusionServer:
 
         error = scalar_fields.get("error")
         output = tensor_fields.get("output")
+        if output is None and not error:
+            error = "GLM distributed denoiser returned no output"
         total = max(1, int(request.req.num_outputs_per_prompt or 1))
         output_size = len(output) if output is not None else None
         if output_size is not None and output_size != total:
@@ -871,19 +870,13 @@ class DiffusionServer:
             pass
         self._tracker.remove(request.client_request_id)
 
-    def _handle_decoder_result_frames(self, frames: list) -> None:
-        request_id = self._extract_request_id(frames)
-        if request_id is None:
-            logger.warning("DiffusionServer: decoder result missing request_id")
-            return
-
+    def _handle_decoder_result(self, tensor_fields: dict, scalar_fields: dict) -> None:
+        request_id = scalar_fields["request_id"]
         logger.debug("DiffusionServer: decoder result %s", request_id)
         self._release_assignment(request_id, RoleType.DECODER)
         self._assignments.pop(request_id, None)
         p2p = self._transfer_state.get(request_id)
         self._recycle_prealloc_slot(p2p, RoleType.DECODER)
-
-        tensor_fields, scalar_fields = unpack_tensors(frames, device="cpu")
 
         output_batch = OutputBatch(
             output=tensor_fields.get("output"),
@@ -891,6 +884,12 @@ class DiffusionServer:
             audio_sample_rate=scalar_fields.get("audio_sample_rate"),
             error=scalar_fields.get("error"),
         )
+        if (
+            output_batch.output is None
+            and output_batch.audio is None
+            and not output_batch.error
+        ):
+            output_batch.error = "Decoder returned no output"
 
         try:
             if output_batch.error:
@@ -986,9 +985,15 @@ class DiffusionServer:
     def _extract_request_id(self, frames: list) -> str | None:
         try:
             metadata = json.loads(frames[0])
-            return metadata.get("scalar_fields", {}).get("request_id")
-        except (json.JSONDecodeError, IndexError, TypeError):
+        except (ValueError, IndexError, TypeError):
             return None
+        if not isinstance(metadata, dict):
+            return None
+        scalar_fields = metadata.get("scalar_fields")
+        if not isinstance(scalar_fields, dict):
+            return None
+        request_id = scalar_fields.get("request_id")
+        return request_id if isinstance(request_id, str) and request_id else None
 
     def _complete_with_error(self, request_id: str, error_msg: str) -> None:
         logger.error("DiffusionServer: %s — %s", request_id, error_msg)
@@ -1095,7 +1100,7 @@ class DiffusionServer:
     def _handle_transfer_result(self, frames: list, role: RoleType) -> None:
         try:
             msg = decode_transfer_msg(frames)
-        except (ValueError, Exception) as e:
+        except Exception as e:
             logger.error("DiffusionServer: failed to decode transfer message: %s", e)
             return
 
@@ -1194,9 +1199,6 @@ class DiffusionServer:
         p2p = _TransferRequestState(
             sender_role=role,
             receiver_role=next_role,
-            sender_session_id=msg.get("session_id", ""),
-            sender_pool_ptr=msg.get("pool_ptr", 0),
-            sender_slot_offset=msg.get("slot_offset", 0),
             data_size=msg.get("data_size", 0),
             manifest=msg.get("manifest", {}),
             scalar_fields=msg.get("scalar_fields", {}),
@@ -1422,9 +1424,6 @@ class DiffusionServer:
 
             if p2p is not None and msg.get("staged_for_decoder"):
                 # Denoiser slot freed later in _handle_transfer_pushed
-                p2p.sender_session_id = msg.get("session_id", "")
-                p2p.sender_pool_ptr = msg.get("pool_ptr", 0)
-                p2p.sender_slot_offset = msg.get("slot_offset", 0)
                 p2p.data_size = msg.get("data_size", 0)
                 p2p.manifest = msg.get("manifest", {})
                 p2p.scalar_fields = msg.get("scalar_fields", {})
@@ -1489,7 +1488,6 @@ class DiffusionServer:
             pending_count = len(self._pending)
         stats = {
             "role": "diffusion_server",
-            "transfer_mode": self._transfer_mode,
             "num_encoders": self._num_encoders,
             "num_denoisers": self._num_denoisers,
             "num_decoders": self._num_decoders,

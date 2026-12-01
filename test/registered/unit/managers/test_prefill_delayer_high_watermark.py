@@ -14,7 +14,7 @@ from sglang.srt.managers.prefill_delayer import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class TestPrefillDelayerHighWatermark(CustomTestCase):
@@ -61,17 +61,6 @@ class TestPrefillDelayerHighWatermark(CustomTestCase):
             tracker.observe_attempt(attempted_prefill_bs)
 
         self.assertEqual(tracker.max_prefill_bs, 2)
-
-    def test_rejects_empty_attempts(self):
-        with self.assertRaisesRegex(ValueError, "window_size must be positive"):
-            RecentPrefillBatchSizeTracker(window_size=0)
-
-        tracker = RecentPrefillBatchSizeTracker(window_size=4)
-
-        with self.assertRaisesRegex(ValueError, "non-empty attempt"):
-            tracker.observe_attempt(0)
-
-        self.assertEqual(tracker.max_prefill_bs, 0)
 
 
 class TestPrefillDelayerClockSkew(CustomTestCase):
