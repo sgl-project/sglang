@@ -77,7 +77,7 @@ ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 
 WORKDIR /sgl-workspace
 
-RUN uv pip install --no-cache torch==2.14.0+xpu torchvision==0.29.0+xpu torchaudio==2.11.0+xpu --index-url https://download.pytorch.org/whl/xpu && \
+RUN uv pip install --no-cache torch==2.15.0+xpu torchvision==0.29.1+xpu torchaudio==2.11.0+xpu --index-url https://download.pytorch.org/whl/xpu && \
     uv pip install --no-cache msgspec blake3 py-cpuinfo compressed_tensors gguf partial_json_parser einops tabulate
 
 # SG_LANG_KERNEL_SOURCE=source points the sglang-kernel-xpu dependency at the kernel repo.
