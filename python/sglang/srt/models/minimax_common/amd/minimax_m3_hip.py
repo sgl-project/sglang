@@ -193,6 +193,8 @@ class Gfx950NormQuant:
     (the dense gate_up in dense layers)."""
 
     def __init__(self, layer):
+        # The all-to-all backend this module is built for; its methods read this.
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.layer = layer
 
     def attn_quant_format(self, num_tokens: int) -> str:
@@ -205,8 +207,8 @@ class Gfx950NormQuant:
             return layer.mlp.gate_up_proj
         if (
             layer.mlp.shared_experts is None
-            or get_moe_a2a_backend().is_megamoe()
-            or get_moe_a2a_backend().is_deepep()
+            or self.moe_a2a_backend.is_megamoe()
+            or self.moe_a2a_backend.is_deepep()
         ):
             # only forward_normal splits the input for the shared expert
             return None

@@ -404,6 +404,8 @@ class MiniMaxM3MoE(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        # The all-to-all backend this module is built for; its methods read this.
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.tp_size = get_parallel().tp_size
         self.config = config
         self.alt_stream = alt_stream
@@ -526,9 +528,9 @@ class MiniMaxM3MoE(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
-        if get_moe_a2a_backend().is_megamoe():
+        if self.moe_a2a_backend.is_megamoe():
             return self.forward_mega_moe(hidden_states, forward_batch)
-        if get_moe_a2a_backend().is_deepep() or get_moe_a2a_backend().is_ascend_ops():
+        if self.moe_a2a_backend.is_deepep() or self.moe_a2a_backend.is_ascend_ops():
             return self.forward_deepep(hidden_states, forward_batch)
         else:
             return self.forward_normal(hidden_states)
