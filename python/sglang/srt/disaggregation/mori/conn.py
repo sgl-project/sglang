@@ -1960,17 +1960,32 @@ class MoriKVManager(CommonKVManager):
             logger.error(f"AUX_DATA length mismatch for bootstrap_room {room}")
             return
 
-        try:
-            AuxDataCodec.deserialize_data_to_buffer(
-                self.kv_args, buffer_index, aux_index, data
-            )
-        except ValueError as exc:
-            logger.error(f"Dropped AUX_DATA for bootstrap_room {room}: {exc}")
-            # The row stays unwritten: fail the room, or the decode commits it.
-            if room in self.request_status:
-                self.record_failure(room, f"AUX_DATA rejected: {exc}")
-                self.update_status(room, KVPoll.Failed)
-            return
+        with self._status_lock:
+            # A failed or cleared room may have released this slot to another
+            # request: drop its trailing rows so none lands there.
+            if self.request_status.get(room) in (None, KVPoll.Failed):
+                return
+            try:
+                AuxDataCodec.deserialize_data_to_buffer(
+                    self.kv_args, buffer_index, aux_index, data
+                )
+                return
+            except ValueError as exc:
+                error = exc
+        logger.error(f"Dropped AUX_DATA for bootstrap_room {room}: {error}")
+        # The row stays unwritten: fail the room, or the decode commits it.
+        self.record_failure(room, f"AUX_DATA rejected: {error}")
+        self.update_status(room, KVPoll.Failed)
+        with self._status_lock:
+            if self.request_status.get(room) == KVPoll.Failed:
+                # The room's later rows, its marker among them, are dropped
+                # above: write the marker so the metadata gate fails it.
+                AuxDataCodec.deserialize_data_to_buffer(
+                    self.kv_args,
+                    len(self._required_aux_item_lens()) - 1,
+                    aux_index,
+                    struct.pack("Q", room),
+                )
 
     def _submit_kv_transfer(
         self,
@@ -2174,8 +2189,8 @@ class MoriKVSender(CommonKVSender):
 
 class MoriKVReceiver(CommonKVReceiver):
     def dropped_aux_row(self) -> bool:
-        # A Mori decode marks a room Failed after Success only when it drops the
-        # room's AUX_DATA row; clear() pops the status, so nothing goes stale.
+        # A Mori decode marks a room Failed after Success only for a dropped
+        # AUX_DATA row; clear() pops the status, so nothing goes stale.
         return self.kv_mgr.request_status.get(self.bootstrap_room) == KVPoll.Failed
 
 

@@ -4,6 +4,7 @@ import ctypes
 import dataclasses
 import json
 import os
+import struct
 import threading
 import unittest
 from collections import defaultdict, deque
@@ -77,6 +78,7 @@ from sglang.srt.speculative.eagle_disaggregation import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
+from sglang.test.mori_stub import mori_stub
 from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
 
@@ -3025,8 +3027,8 @@ class TestAscendHybridLayerSplitMetadata(CustomTestCase):
 
 class TestMetadataGateDroppedAuxRow(CustomTestCase):
     def test_gate_fails_a_room_whose_aux_row_was_dropped(self):
-        """A receiver that cached Success fails a room whose row was dropped,
-        whether or not the room marker has landed."""
+        """A receiver that cached Success must not commit a dropped row once the
+        room marker lands."""
         buffers = SimpleNamespace(bootstrap_room=torch.tensor([[9], [9], [0]]))
         decode_reqs = [
             SimpleNamespace(
@@ -3040,8 +3042,57 @@ class TestMetadataGateDroppedAuxRow(CustomTestCase):
         _apply_metadata_gate(polls, decode_reqs, buffers)
         self.assertEqual(
             polls,
-            [int(KVPoll.Success), int(KVPoll.Failed), int(KVPoll.Failed)],
+            [int(KVPoll.Success), int(KVPoll.Failed), int(KVPoll.Transferring)],
         )
+
+
+class TestMoriDroppedAuxRow(CustomTestCase):
+    def test_dropped_row_marks_the_room_and_drops_its_later_rows(self):
+        """A dropped row fails its room and writes its marker, so the metadata
+        gate stops waiting; rows of a failed or cleared room never land, as
+        its slot may already belong to the next request."""
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            self.addCleanup(stub.stop)
+        from sglang.srt.disaggregation.mori.conn import MoriKVManager
+
+        config = get_context().override_server_args(
+            disaggregation_enable_kv_checksum=False
+        )
+        config.install()
+        self.addCleanup(config.restore)
+        rows, markers = (ctypes.c_uint64 * 2)(), (ctypes.c_uint64 * 2)()
+        manager = MoriKVManager.__new__(MoriKVManager)
+        manager.kv_args = SimpleNamespace(
+            aux_data_ptrs=[ctypes.addressof(rows), ctypes.addressof(markers)],
+            aux_item_lens=[8, 8],
+        )
+        manager.request_status = {7: KVPoll.Success}
+        manager.failure_records = {}
+        manager.failure_lock = threading.Lock()
+        manager._status_lock = threading.Lock()
+        manager.deferred_bootstrap = None
+
+        def receive(room, buffer_index, aux_index, data):
+            manager._handle_aux_data(
+                [
+                    MoriKVManager.AUX_DATA_HEADER,
+                    str(room).encode("ascii"),
+                    str(buffer_index).encode("ascii"),
+                    str(aux_index).encode("ascii"),
+                    struct.pack(">I", len(data)),
+                    data,
+                ]
+            )
+
+        receive(7, 0, 0, b"\x01" * 16)
+        self.assertEqual(manager.request_status[7], KVPoll.Failed)
+        self.assertEqual(list(markers), [7, 0])
+        # The room's own marker arrives late; room 9 was cleared.
+        receive(7, 1, 0, struct.pack("Q", 99))
+        receive(9, 0, 1, struct.pack("Q", 99))
+        self.assertEqual((list(rows), list(markers)), ([0, 0], [7, 0]))
 
 
 if __name__ == "__main__":
