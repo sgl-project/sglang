@@ -1450,8 +1450,36 @@ class HunyuanDetector(BaseReasoningFormatDetector):
         )
 
 
+GEMMA4_REASONING_START = "<|channel>thought\n"
+
+
+def prompt_opens_gemma4_reasoning(prompt: str) -> bool:
+    """Whether a rendered prompt ends inside an open Gemma 4 thought channel.
+
+    Some Gemma 4 chat templates finish the generation prompt with the open
+    channel marker (e.g. after a tool response), so the generated tokens
+    start inside reasoning even though they carry no opening marker; cf.
+    rust-server #52125.
+    """
+    return prompt.endswith(GEMMA4_REASONING_START)
+
+
 class Gemma4Detector(BaseReasoningFormatDetector):
-    """Gemma4 reasoning detector."""
+    """Gemma4 reasoning detector.
+
+    The request toggle alone does not mean the reply starts in reasoning:
+    with thinking on, the Gemma 4 chat template adds nothing to the
+    generation prompt (and after a tool response it adds nothing at all),
+    and the model opens ``<|channel>`` itself only when it chooses to
+    think (with thinking off the template pre-fills a closed, empty thought
+    channel). Starting in reasoning from the toggle (``force_reasoning``)
+    therefore misroutes any reply that never opens the channel -- a plain
+    answer, or a raw tool call -- into ``reasoning_content`` with empty
+    normal text, so the tool call is lost (sglang#54358). Reasoning starts
+    only when the reply opens the channel itself, or when the rendered
+    prompt really ends inside an open channel (``prompt_opens_reasoning``;
+    some templates do this after a tool response).
+    """
 
     def __init__(
         self,
@@ -1460,11 +1488,17 @@ class Gemma4Detector(BaseReasoningFormatDetector):
         continue_final_message: bool = False,
         previous_content: str = "",
         force_nonempty_content: bool = False,
+        prompt_opens_reasoning: bool = False,
     ):
+        # Deliberately ignore force_reasoning: the toggle only says thinking
+        # is allowed, not that the reply starts inside a thought channel.
+        # (Same as KimiDetector, whose template also never pre-opens
+        # reasoning.) The base class still enters reasoning when
+        # previous_content contains the start marker.
         super().__init__(
             "<|channel>",
             "<channel|>",
-            force_reasoning=force_reasoning,
+            force_reasoning=False,
             stream_reasoning=stream_reasoning,
             continue_final_message=continue_final_message,
             previous_content=previous_content,
@@ -1472,6 +1506,8 @@ class Gemma4Detector(BaseReasoningFormatDetector):
             force_nonempty_content=force_nonempty_content,
         )
         self.think_start_self_label = "thought\n"
+        if prompt_opens_reasoning:
+            self._in_reasoning = True
 
 
 _INKLING_CONTENT_KINDS = {
@@ -2574,6 +2610,13 @@ class ReasoningParser:
             in inspect.signature(detector_class).parameters
         ):
             kwargs["prompt_closed_reasoning"] = True
+
+        if (
+            isinstance(request, (ChatCompletionRequest, ResponsesRequest))
+            and getattr(request, "_prompt_opens_reasoning", False)
+            and "prompt_opens_reasoning" in inspect.signature(detector_class).parameters
+        ):
+            kwargs["prompt_opens_reasoning"] = True
 
         if tool_call_parser_active:
             sig = inspect.signature(detector_class)

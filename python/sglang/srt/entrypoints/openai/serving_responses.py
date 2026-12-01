@@ -904,6 +904,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             if chat_request.chat_template_kwargs is not None
             else None
         )
+        # Same carry-over for the rendered-prompt reasoning state, used by the
+        # Gemma 4 reasoning parser.
+        request._prompt_opens_reasoning = chat_request._prompt_opens_reasoning
 
         _, engine_prompt = self._engine_prompt(processed_messages, is_multimodal)
         request_prompts = [engine_prompt]

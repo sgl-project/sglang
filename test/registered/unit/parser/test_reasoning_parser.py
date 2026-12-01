@@ -2,6 +2,7 @@
 
 import unittest
 
+from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.parser.reasoning_parser import (
     Apertus2509Detector,
     BaseReasoningFormatDetector,
@@ -17,6 +18,7 @@ from sglang.srt.parser.reasoning_parser import (
     Nemotron3Detector,
     Qwen3Detector,
     ReasoningParser,
+    prompt_opens_gemma4_reasoning,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -631,6 +633,110 @@ class TestGemma4Detector(CustomTestCase):
 
         result3 = self.detector.parse_streaming_increment("reasoning here")
         self.assertEqual(result3.reasoning_text, "reasoning here")
+
+    def test_force_reasoning_without_channel_is_content(self):
+        """Regression test for sglang#54358: with enable_thinking the server
+        builds the parser with force_reasoning=True, but the Gemma 4 template
+        never pre-opens the thought channel, so a reply that never opens
+        <|channel> must come back as normal text, not reasoning_content."""
+        answer = "Your return request has been processed."
+        call = (
+            '<|tool_call>call:get_order_details{order_id:<|"|>#W4597054<|"|>'
+            "<tool_call|>"
+        )
+        thought = "<|channel>thought\nThe return went through.<channel|>" + answer
+        truncated = "<|channel>thought\nThe user wants to return the bottle, so first I"
+
+        for force in (True, False):
+            parser = ReasoningParser(
+                "gemma4", stream_reasoning=False, force_reasoning=force
+            )
+            self.assertEqual(parser.parse_non_stream(answer), ("", answer))
+            self.assertEqual(parser.parse_non_stream(call), ("", call))
+            self.assertEqual(
+                parser.parse_non_stream(thought),
+                ("The return went through.", answer),
+            )
+            self.assertEqual(
+                parser.parse_non_stream(truncated),
+                ("The user wants to return the bottle, so first I", ""),
+            )
+
+    def test_streaming_force_reasoning_without_channel_is_content(self):
+        """Streaming path of the same #54358 regression."""
+        answer = "Your return request has been processed."
+        call = (
+            '<|tool_call>call:get_order_details{order_id:<|"|>#W4597054<|"|>'
+            "<tool_call|>"
+        )
+        for text in (answer, call):
+            parser = ReasoningParser(
+                "gemma4", stream_reasoning=True, force_reasoning=True
+            )
+            reasoning, normal = "", ""
+            for i in range(0, len(text), 7):
+                chunk_reasoning, chunk_normal = parser.parse_stream_chunk(
+                    text[i : i + 7]
+                )
+                reasoning += chunk_reasoning or ""
+                normal += chunk_normal or ""
+            end_reasoning, end_normal = parser.parse_stream_end()
+            reasoning += end_reasoning or ""
+            normal += end_normal or ""
+            self.assertEqual((reasoning, normal), ("", text))
+
+    def test_prompt_opens_reasoning(self):
+        """When the rendered prompt ends inside an open channel, generated
+        tokens start inside reasoning (rust-server #52125's case)."""
+        self.assertTrue(
+            prompt_opens_gemma4_reasoning("<|turn>model\n<|channel>thought\n")
+        )
+        self.assertFalse(prompt_opens_gemma4_reasoning("<|turn>model\n"))
+        self.assertFalse(prompt_opens_gemma4_reasoning("<|channel>thought\n<channel|>"))
+
+        detector = Gemma4Detector(force_reasoning=True, prompt_opens_reasoning=True)
+        result = detector.detect_and_parse("Let me check the booking status and")
+        self.assertEqual(
+            (result.reasoning_text, result.normal_text),
+            ("Let me check the booking status and", ""),
+        )
+        result = detector.detect_and_parse("Check the result.<channel|>Done.")
+        self.assertEqual(
+            (result.reasoning_text, result.normal_text),
+            ("Check the result.", "Done."),
+        )
+
+    def test_prompt_opens_reasoning_from_request(self):
+        """The rendered-prompt flag travels on the request into the parser."""
+        request = ChatCompletionRequest(
+            model="model", messages=[{"role": "user", "content": "hi"}]
+        )
+        request._prompt_opens_reasoning = True
+        parser = ReasoningParser(
+            "gemma4",
+            stream_reasoning=False,
+            force_reasoning=True,
+            request=request,
+        )
+        self.assertEqual(
+            parser.parse_non_stream("Let me check."), ("Let me check.", "")
+        )
+
+        parser = ReasoningParser(
+            "gemma4",
+            stream_reasoning=True,
+            force_reasoning=True,
+            request=request,
+        )
+        reasoning, normal = "", ""
+        for chunk in ["Let me ", "check.<channel|>", "Done."]:
+            chunk_reasoning, chunk_normal = parser.parse_stream_chunk(chunk)
+            reasoning += chunk_reasoning or ""
+            normal += chunk_normal or ""
+        end_reasoning, end_normal = parser.parse_stream_end()
+        reasoning += end_reasoning or ""
+        normal += end_normal or ""
+        self.assertEqual((reasoning, normal), ("Let me check.", "Done."))
 
 
 class TestReasoningParser(CustomTestCase):

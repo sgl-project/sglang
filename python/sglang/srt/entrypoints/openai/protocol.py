@@ -978,6 +978,10 @@ class ChatCompletionRequest(PDRoutingFields):
     # Set by an encoder that closed the final assistant turn's reasoning before
     # the continued text, so the continuation parses as answer text.
     _prompt_closed_reasoning: bool = PrivateAttr(default=False)
+    # Set when the rendered prompt ends inside an open Gemma 4 thought channel
+    # ("<|channel>thought\n"), so the reply starts in reasoning even though it
+    # carries no opening marker.
+    _prompt_opens_reasoning: bool = PrivateAttr(default=False)
     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
@@ -2117,6 +2121,9 @@ class ResponsesRequest(PDRoutingFields):
     _response_parser_grammar_start: Optional[str] = PrivateAttr(default=None)
     _response_parser_json_response_format: bool = PrivateAttr(default=False)
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
+    # Carried over from the temporary chat request built for rendering; see
+    # ChatCompletionRequest._prompt_opens_reasoning.
+    _prompt_opens_reasoning: bool = PrivateAttr(default=False)
 
     # Core OpenAI API fields (ordered by official documentation)
     background: Optional[bool] = False
