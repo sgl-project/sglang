@@ -399,6 +399,20 @@ class TestBuildResponse(unittest.TestCase):
         self.assertIsNotNone(resps[0].generated_output)
 
 
+class TestRolloutRequestFields(unittest.TestCase):
+    def test_a_key_the_request_does_not_name_is_rejected(self):
+        """A dropped key runs the rollout on the default it was meant to replace."""
+        from pydantic import ValidationError
+
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
+            RolloutRequest,
+        )
+
+        with self.assertRaises(ValidationError) as raised:
+            RolloutRequest(prompt="x", rollout_noise_levle=0.5)
+        self.assertIn("rollout_noise_levle", str(raised.exception))
+
+
 class TestBuildSamplingKwargs(unittest.TestCase):
     def _make_request(self, **overrides):
         from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (

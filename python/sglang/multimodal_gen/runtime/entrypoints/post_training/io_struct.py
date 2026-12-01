@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 @dataclass
@@ -61,6 +61,9 @@ class ResumeMemoryOccupationReqInput:
 
 
 class RolloutRequest(BaseModel):
+    # Reject an unnamed key: pydantic's default drops it and the rollout runs on the default.
+    model_config = ConfigDict(extra="forbid")
+
     prompt: str
     negative_prompt: Optional[str] = None
     seed: Optional[int] = None
