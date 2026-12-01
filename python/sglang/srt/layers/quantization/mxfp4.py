@@ -978,7 +978,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # A16/A8 layout makes real-checkpoint MoE outputs nearly orthogonal.
             k3_situ = getattr(layer.moe_runner_config, "activation", None) == "situ"
             use_aiter_gu_interleave = (
-                k3_situ and _aiter_situ_uses_gu_interleaved_weights()
+                k3_situ
+                and _aiter_situ_uses_gu_interleaved_weights()
+                # fmoe_tp_sdma reads the separated layout
+                and not envs.SGLANG_ROCM_K3_SDMA_MOE.get()
             ) or (
                 not k3_situ
                 and envs.SGLANG_USE_AITER_MOE_GU_ITLV.get()

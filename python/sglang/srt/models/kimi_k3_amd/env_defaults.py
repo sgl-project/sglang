@@ -14,6 +14,12 @@ def apply_kimi_k31_rocm_env_defaults() -> None:
     os.environ.setdefault("AITER_OPUS_STAGE2_FP8", "0")
     # the same experts as AITER's biased top-k, in under half its time
     os.environ.setdefault("SGLANG_K3_RADIX4_TOPK", "1")
+    # with the op, torch's cache starves HSA queue scratch at 128K (HSA_STATUS_ERROR_OUT_OF_RESOURCES): cap it
+    if (
+        os.environ.get("SGLANG_ROCM_K3_SDMA_MOE", "false").lower() in ("true", "1")
+        and "SGLANG_ROCM_RUNTIME_RESERVE_GB" not in os.environ
+    ):
+        os.environ["SGLANG_ROCM_RUNTIME_RESERVE_GB"] = "22"
     if "AITER_CONFIG_GEMM_BF16" not in os.environ:
         from sglang.srt.utils.aiter_tuned_tables import GEMM_BF16, install_intree_table
 
