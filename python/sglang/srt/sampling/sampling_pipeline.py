@@ -303,7 +303,7 @@ def _sanitize_stage(
         sanitize_nan_logits(logprob_logits, "sampling: logprob logits after the stages")
 
 
-class VerifyStep(msgspec.Struct):
+class VerifyStep(msgspec.Struct, frozen=True):
     """One target verify's sampling state, from `SamplingPipeline.plan_verify`:
     the facts its fast paths read and the bound watermark."""
 

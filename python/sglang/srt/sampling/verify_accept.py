@@ -145,8 +145,7 @@ class ChainAccept(VerifyAccept):
         bs = len(batch.seq_lens)
         width = self.out_tokens.shape[1]
         next_token_logits = logits_output.next_token_logits
-        # Guards the layout contract the identity gather rests on: out token
-        # (b, j) must come from logits row b * width + j.
+        # Guards the identity layout of `accept_rows`, which the logits rows follow.
         assert next_token_logits.shape[0] == bs * width, (
             f"chain layout expects {bs * width} logits rows, got "
             f"{next_token_logits.shape[0]}"
