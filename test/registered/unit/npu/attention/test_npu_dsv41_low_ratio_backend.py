@@ -38,6 +38,7 @@ for mod in (
     "sgl_kernel_npu.operators.attention",
     "sgl_kernel_npu.operators.indexer",
     "sgl_kernel_npu.operators.mem_cache",
+    "sgl_kernel_npu.operators.norm",
     # pool_host/{mha,mamba}.py import this under ``if _is_npu``, so only a
     # real-NPU environment reaches the import; a mock parent without
     # ``__path__`` would fail the from-import before the names resolve.
@@ -52,7 +53,17 @@ for mod in (
     "sglang.srt.speculative.eagle_info",
     "sglang.srt.speculative.base_spec_worker",
 ):
-    sys.modules.setdefault(mod, MagicMock())
+    # Keep a really-importable module (NPU hosts) untouched: replacing a real
+    # package with a MagicMock poisons sys.modules for the whole pytest
+    # process -- e.g. mha.py's later ``from sgl_kernel_npu.operators.data_move
+    # import ...`` would fail with "'...operators' is not a package". Stub only
+    # what is genuinely missing (pure-CPU hosts).
+    if mod in sys.modules:
+        continue
+    try:
+        __import__(mod)
+    except Exception:
+        sys.modules[mod] = MagicMock()
 
 # Stub deepseek_v2._is_hip to avoid importing the heavy model.
 _ds2_stub = ModuleType("sglang.srt.models.deepseek_v2")
@@ -1098,12 +1109,15 @@ class TestIndexerRopeSource(unittest.TestCase):
         )
         with (
             patch.object(
-                sys.modules["torch_npu"],
-                "npu_dynamic_mx_quant",
-                lambda q, dst_type=None: (
-                    torch.zeros(q.shape[0], n_heads, packed, dtype=torch.uint8),
-                    torch.zeros(q.shape[0], n_heads, 4, dtype=torch.uint8),
+                dsv4_backend,
+                "npu_quant_ops",
+                SimpleNamespace(
+                    dynamic_mx_quant=lambda q, dst_type=None: (
+                        torch.zeros(q.shape[0], n_heads, packed, dtype=torch.uint8),
+                        torch.zeros(q.shape[0], n_heads, 4, dtype=torch.uint8),
+                    )
                 ),
+                create=True,
             ),
             patch.object(rope_mod, "Dsv4NpuRoPE", _RopeStub),
             patch.object(DS41, "quant_lightning_indexer_dsl", _QLI()),

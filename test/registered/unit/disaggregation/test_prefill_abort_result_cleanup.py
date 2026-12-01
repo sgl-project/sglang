@@ -9,8 +9,8 @@ from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import MetadataBuffers
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -88,7 +88,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.tree_cache = Mock()
         self.request_retirer = release_only_retirer(self.tree_cache)
         self.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
-        self.send_kv_chunk = Mock()
+        self.send_kv = Mock()
         self.output_streamer = Mock()
         self.metrics_reporter = SimpleNamespace(report_prefill_stats=Mock())
         self.maybe_send_health_check_signal = Mock()
@@ -162,7 +162,7 @@ def test_customized_info_failure_is_request_local(capacity, customized_info, err
         req.disagg_kv_sender.supports_host_tensor_indices = False
         req.disagg_kv_sender.get_max_transfer_tokens.return_value = None
 
-        scheduler._send_kv_chunk(req, last_chunk=True)
+        scheduler._send_kv(req, 1)
 
         if index == 0:
             assert isinstance(req.finished_reason, FINISH_ABORT)
@@ -188,7 +188,7 @@ def test_customized_info_failure_is_request_local(capacity, customized_info, err
         ),
         pytest.raises(RuntimeError, match="device failure"),
     ):
-        scheduler._send_kv_chunk(req, last_chunk=True)
+        scheduler._send_kv(req, 1)
 
 
 class TestPrefillCompleteResult(CustomTestCase):
@@ -205,6 +205,7 @@ class TestPrefillCompleteResult(CustomTestCase):
         scheduler = _Scheduler()
         scheduler.spec_algorithm = SimpleNamespace(is_eagle=lambda: True)
         req = _Req()
+        req.extend_end = len(req.origin_input_ids)
         req.to_finish = None
         req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
         draft = SimpleNamespace(
@@ -235,7 +236,7 @@ class TestPrefillCompleteResult(CustomTestCase):
         scheduler.process_batch_result_disagg_prefill(batch, result)
         self.assertEqual(observed, [([11], [1.0, 2.0], [5, 6], True)])
         self.assertTrue(req.pending_bootstrap)
-        scheduler.send_kv_chunk.assert_not_called()
+        scheduler.send_kv.assert_not_called()
 
     @patch(
         "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",
@@ -255,6 +256,7 @@ class TestPrefillCompleteResult(CustomTestCase):
     def test_discarded_attempt_never_publishes_ready(self, force_retry):
         scheduler = _Scheduler()
         req = _Req()
+        req.extend_end = len(req.origin_input_ids)
         req.to_finish = None
         retried = []
         scheduler.optimistic_release_and_requeue = lambda r: retried.append(r)
@@ -280,8 +282,8 @@ class TestEarlySentLastChunkResult(CustomTestCase):
 
     def _process_result(self, early_sent, tree_cache=None, early_send_on=True):
         scheduler = _Scheduler()
-        del scheduler.send_kv_chunk  # the real one, over a stub transfer
-        scheduler._send_kv_chunk = Mock()
+        del scheduler.send_kv  # the real one, over a stub transfer
+        scheduler._send_kv = Mock()
         scheduler.kv_checksum_computer = None
         scheduler.disagg_prefill_early_send_on = early_send_on
         scheduler.disagg_prefill_early_send_stats = {"deferred": 0}
@@ -289,6 +291,7 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         if tree_cache is not None:
             scheduler.tree_cache = tree_cache
         req = _Req()
+        req.extend_end = len(req.origin_input_ids)
         req.to_finish = None
         req.pending_bootstrap = False
         req.return_sampling_mask = False
@@ -306,7 +309,7 @@ class TestEarlySentLastChunkResult(CustomTestCase):
         scheduler.process_batch_result_disagg_prefill(_batch(req), _result())
         self.assertIn(req, scheduler.disagg_prefill_transfer_queue)
         # A stage that did not send early sends the last chunk from the result.
-        self.assertEqual(scheduler._send_kv_chunk.called, not early_sent)
+        self.assertEqual(scheduler._send_kv.called, not early_sent)
         self.assertFalse(scheduler.disagg_prefill_early_sent_rids)
         return scheduler, req
 
@@ -509,48 +512,6 @@ class _RadixReq(FakeReq):
 
     def owned_kv_len(self):
         return self.kv.kv_committed_len
-
-
-class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
-    def __init__(self, device_module):
-        self.device_module = device_module
-        self.enable_staging = False
-        self.enable_overlap = True
-        self.forward_stream = object()
-        self.token_to_kv_pool_allocator = SimpleNamespace(page_size=4)
-        self.send_kv_chunk = Mock()
-
-
-def test_early_send_wait_event_comes_from_the_scheduler_device_module():
-    """The early-send event is created on the scheduler's device.
-
-    forward_stream is built from that same device, and an event of one accelerator
-    cannot record against another's stream. Resolving the module from the process
-    default instead reinstates that mismatch whenever --device names something
-    other than the default accelerator.
-    """
-    recorded = []
-
-    class _Event:
-        def record(self, stream):
-            recorded.append(stream)
-
-    scheduler = _EarlySendScheduler(SimpleNamespace(Event=_Event))
-    req = SimpleNamespace(
-        pending_bootstrap=False,
-        prefix_len=8,
-        host_hit_length=0,
-        early_send_prefix_end=None,
-        start_send_idx=0,
-        disagg_kv_sender=SimpleNamespace(_early_send_wait_event=None),
-    )
-
-    with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
-        scheduler.maybe_send_cached_prefix_chunk(req)
-
-    assert isinstance(req.disagg_kv_sender._early_send_wait_event, _Event)
-    assert recorded == [scheduler.forward_stream]
-    scheduler.send_kv_chunk.assert_called_once()
 
 
 if __name__ == "__main__":

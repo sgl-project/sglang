@@ -8,6 +8,7 @@ from sglang.kernels.ops.speculative.inkling2_mtp import (
     rnn_gates,
     rnn_inputs,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.distributed.device_communicators.vocab_gather import (
     make_vocab_gather,
 )
@@ -17,6 +18,7 @@ from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models import inkling2_mtp_hip
 from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.srt.models.dspark import (
     BaseDSparkMarkovHead,
@@ -25,7 +27,7 @@ from sglang.srt.models.dspark import (
     gather_and_crop_vocab,
     project_through_lm_head,
 )
-from sglang.srt.runtime_context import get_parallel, get_platform
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 
 
 class Inkling2MTPHead(BaseDSparkMarkovHead):
@@ -42,12 +44,19 @@ class Inkling2MTPHead(BaseDSparkMarkovHead):
         self._fold_bias = None
         self._gather_logits = None
         self._get_staged_f = None
+        self._fused_step = (
+            get_platform().is_sm120
+            and get_platform().device_sm == 120
+            and not get_exec().deterministic.enable_deterministic_inference
+        )
 
     @torch.no_grad()
     def attach_fold(self, weight, multiplier):
         assert weight.ndim == 2 and weight.shape[1] == self.hidden_size
         self._fold_weight = weight.new_empty((weight.shape[0], self.markov_rank))
         self._fold_bias = weight.new_empty((weight.shape[0],))
+        if get_platform().is_hip:
+            inkling2_mtp_hip.attach_zero_state(self, weight)
         self.refresh_fold(weight, multiplier)
 
     @torch.no_grad()
@@ -70,6 +79,10 @@ class Inkling2MTPHead(BaseDSparkMarkovHead):
         return self.markov_w1(token_ids.long())
 
     def _rnn_step(self, state, prev_tokens, hidden, f_rnn):
+        if get_platform().is_hip:
+            out = inkling2_mtp_hip.run_rnn_step(self, state, prev_tokens, hidden, f_rnn)
+            if out is not None:
+                return out
         inputs = rnn_inputs(state, prev_tokens, self.markov_w1.weight, hidden, f_rnn)
         return rnn_gates(self.rnn_proj(inputs), state)
 
@@ -79,10 +92,21 @@ class Inkling2MTPHead(BaseDSparkMarkovHead):
         f_rnn = self._get_staged_f()
         assert f_rnn is not None and f_rnn.shape[0] >= batch_size
         assert f_rnn.shape[1] == self.hidden_size
-        return (
-            hidden_states.new_zeros(batch_size, self.markov_rank),
-            f_rnn[:batch_size].to(hidden_states.dtype),
-        )
+        zeros = None
+        if get_platform().is_hip:
+            zeros = inkling2_mtp_hip.zero_state(self, hidden_states)
+        if zeros is None:
+            zeros = hidden_states.new_zeros(batch_size, self.markov_rank)
+        return zeros, f_rnn[:batch_size].to(hidden_states.dtype)
+
+    def step_fold(self, prev_tokens, *, hidden_states, state):
+        if not get_platform().is_hip or not inkling2_mtp_hip.folds_step_bias(
+            self, prev_tokens
+        ):
+            return None
+        state, f_rnn = state
+        state, latent = self._rnn_step(state, prev_tokens, hidden_states, f_rnn)
+        return latent, (self._fold_weight, self._fold_bias), (state, f_rnn)
 
     def step_bias(self, prev_tokens, *, hidden_states, state):
         state, f_rnn = state
@@ -95,6 +119,23 @@ class Inkling2MTPHead(BaseDSparkMarkovHead):
         if self.vocab_shard is None:
             bias = self._gather_logits(bias)
         return bias, (state, f_rnn)
+
+    def step_latent(self, prev_tokens, *, hidden_states, state):
+        assert self._fold_weight is not None
+        state, f_rnn = state
+        state, latent = self._rnn_step(state, prev_tokens, hidden_states, f_rnn)
+        return latent.to(self._fold_weight.dtype), (state, f_rnn)
+
+    def fold_gemv(self):
+        if (
+            not self._fused_step
+            or self.vocab_shard is not None
+            or self._fold_weight is None
+            or self._fold_bias is None
+            or is_batch_invariant_mode_enabled()
+        ):
+            return None
+        return self._fold_weight, self._fold_bias
 
     def step_logits_dtype(self, base_dtype):
         return torch.promote_types(base_dtype, self._fold_weight.dtype)
@@ -131,7 +172,10 @@ class Inkling2ForConditionalGenerationMTP(DSparkDraftModel):
         self.markov_head = Inkling2MTPHead(
             config.padded_vocab_size, config.markov_rank, hidden, eps
         )
-        self.markov_head.step_softcap = config.final_logit_softcapping or None
+        softcap = config.final_logit_softcapping
+        self.markov_head.step_softcap = (
+            softcap if softcap is not None and softcap > 0 else None
+        )
         self.markov_head.step_vocab_limit = config.unpadded_vocab_size
         self.fuse_weight = nn.Parameter(
             torch.zeros(self.num_stages + 1, self.num_context_features),
@@ -251,11 +295,16 @@ class Inkling2ForConditionalGenerationMTP(DSparkDraftModel):
         self, *, req_pool_indices, verify_hidden, commit_lens, stride, valid=None
     ):
         bs = commit_lens.shape[0]
-        rows = torch.arange(bs, device=verify_hidden.device)
-        last_hidden = verify_hidden.view(bs, stride, -1)[rows, commit_lens.long() - 1]
         indices = req_pool_indices[:bs].view(-1).long()
         if valid is not None:
             indices = torch.where(valid, indices, self._f_rnn_buf.shape[0] - 1)
+        if get_platform().is_hip:
+            inkling2_mtp_hip.store_last_f_rnn(
+                self, indices, verify_hidden.view(bs, stride, -1), commit_lens
+            )
+            return
+        rows = torch.arange(bs, device=verify_hidden.device)
+        last_hidden = verify_hidden.view(bs, stride, -1)[rows, commit_lens.long() - 1]
         self.store_f_rnn(indices, last_hidden)
 
     @torch.no_grad()
