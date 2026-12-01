@@ -153,6 +153,9 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "kv_cache_dtype",
                     "reasoning_parser",
                     "tool_call_parser",
+                    "default_chat_template_kwargs",
+                    "enable_strict_thinking",
+                    "grammar_backend",
                     "dsa_prefill_backend",
                     "dsa_decode_backend",
                     "dsv4_attn_backend",
@@ -999,6 +1002,178 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
 
     def test_asymmetric_kv_still_uses_fa4(self):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
+
+
+class TestErgoServingBundle(CustomTestCase):
+    @staticmethod
+    def _args(**fields):
+        base = dict(
+            reasoning_parser=None,
+            tool_call_parser=None,
+            default_chat_template_kwargs=None,
+            grammar_backend=None,
+            enable_strict_thinking=False,
+            quantization=None,
+            kv_cache_dtype="auto",
+            moe_runner_backend="auto",
+            moe_a2a_backend="none",
+            ep_size=1,
+            speculative_algorithm=None,
+            speculative_draft_kv_cache_dtype=None,
+            _moe_a2a_backend_explicitly_set=False,
+            _speculative_draft_quantization_explicitly_set=True,
+        )
+        base.update(fields)
+        return SimpleNamespace(**base)
+
+    def test_defaults_declare_the_control_token_protocol(self):
+        from sglang.srt.arg_groups.model_overrides.ergo import _ergo_overrides
+
+        self.assertEqual(
+            _ergo_overrides(self._args(), None),
+            {
+                "reasoning_parser": "ergo",
+                "tool_call_parser": "ergo",
+                "default_chat_template_kwargs": {"thinking": True},
+                "grammar_backend": "xgrammar",
+                "enable_strict_thinking": True,
+                "moe_runner_backend": "deep_gemm",
+            },
+        )
+
+    def test_expert_parallelism_backend_selection(self):
+        from sglang.srt.arg_groups.model_overrides.ergo import _ergo_overrides
+
+        overrides = _ergo_overrides(self._args(ep_size=4), None)
+        self.assertEqual(overrides["moe_a2a_backend"], "deepep_v2")
+        overrides = _ergo_overrides(
+            self._args(ep_size=4, _moe_a2a_backend_explicitly_set=True), None
+        )
+        self.assertNotIn("moe_a2a_backend", overrides)
+        with self.assertRaisesRegex(ValueError, "moe-a2a-backend deepep_v2"):
+            _ergo_overrides(self._args(ep_size=4, moe_a2a_backend="deepep"), None)
+
+    def test_megamoe_backend_validation(self):
+        from sglang.srt.arg_groups.model_overrides.ergo import _ergo_overrides
+
+        with override_platform(is_sm100=True):
+            for quantization in ("mxfp4", "mxfp8"):
+                with self.subTest(quantization=quantization):
+                    overrides = _ergo_overrides(
+                        self._args(
+                            ep_size=8,
+                            moe_a2a_backend="megamoe",
+                            quantization=quantization,
+                        ),
+                        None,
+                    )
+                    self.assertNotIn("moe_a2a_backend", overrides)
+            with self.assertRaisesRegex(ValueError, "mxfp4 or mxfp8"):
+                _ergo_overrides(self._args(ep_size=8, moe_a2a_backend="megamoe"), None)
+        with override_platform(is_sm100=False):
+            with self.assertRaisesRegex(ValueError, "Blackwell"):
+                _ergo_overrides(
+                    self._args(
+                        ep_size=8, moe_a2a_backend="megamoe", quantization="mxfp4"
+                    ),
+                    None,
+                )
+
+    def test_explicit_matching_flags_are_left_alone(self):
+        from sglang.srt.arg_groups.model_overrides.ergo import _ergo_overrides
+
+        args = self._args(
+            reasoning_parser="ergo",
+            tool_call_parser="ergo",
+            default_chat_template_kwargs={"thinking": False},
+            grammar_backend="xgrammar",
+            enable_strict_thinking=True,
+            moe_runner_backend="deep_gemm",
+        )
+        self.assertEqual(_ergo_overrides(args, None), {})
+
+    def test_other_grammar_backends_are_rejected(self):
+        from sglang.srt.arg_groups.model_overrides.ergo import _ergo_overrides
+
+        for backend in ("none", "llguidance", "outlines"):
+            with self.subTest(backend=backend):
+                with self.assertRaisesRegex(ValueError, "grammar-backend xgrammar"):
+                    _ergo_overrides(self._args(grammar_backend=backend), None)
+
+    def test_dspark_defaults_draft_kv_cache_dtype_to_bf16(self):
+        from sglang.srt.arg_groups.model_overrides.ergo import _ergo_overrides
+        from sglang.srt.server_args import ServerArgs
+
+        for algo in ("DSPARK", "dspark"):
+            for draft_kv in (None, "auto"):
+                with self.subTest(algo=algo, draft_kv=draft_kv):
+                    overrides = _ergo_overrides(
+                        self._args(
+                            kv_cache_dtype="fp8_e4m3",
+                            speculative_algorithm=algo,
+                            speculative_draft_kv_cache_dtype=draft_kv,
+                        ),
+                        None,
+                    )
+                    self.assertEqual(
+                        overrides["speculative_draft_kv_cache_dtype"], "bf16"
+                    )
+
+        sa = ServerArgs(
+            model_path="dummy",
+            kv_cache_dtype="fp8_e4m3",
+            speculative_algorithm="DSPARK",
+        )
+        sa.resolve_once()
+        decls = collect_model_override_declarations("ErgoForCausalLM", sa, None)
+        validate_declarations(sa, decls)
+        sa._resolved_overrides.extend(decls)
+        self.assertIsNone(sa.speculative_draft_kv_cache_dtype)
+        self.assertEqual(
+            resolution_result(sa, "speculative_draft_kv_cache_dtype"), "bf16"
+        )
+
+    def test_dspark_preserves_explicit_draft_kv_cache_dtype(self):
+        from sglang.srt.arg_groups.model_overrides.ergo import _ergo_overrides
+        from sglang.srt.server_args import ServerArgs
+
+        overrides = _ergo_overrides(
+            self._args(
+                kv_cache_dtype="fp8_e4m3",
+                speculative_algorithm="DSPARK",
+                speculative_draft_kv_cache_dtype="fp8_e4m3",
+            ),
+            None,
+        )
+        self.assertNotIn("speculative_draft_kv_cache_dtype", overrides)
+
+        sa = ServerArgs(
+            model_path="dummy",
+            kv_cache_dtype="fp8_e4m3",
+            speculative_algorithm="DSPARK",
+            speculative_draft_kv_cache_dtype="fp8_e4m3",
+        )
+        sa.resolve_once()
+        decls = collect_model_override_declarations("ErgoForCausalLM", sa, None)
+        validate_declarations(sa, decls)
+        sa._resolved_overrides.extend(decls)
+        self.assertEqual(
+            resolution_result(sa, "speculative_draft_kv_cache_dtype"), "fp8_e4m3"
+        )
+
+    def test_non_dspark_does_not_force_draft_kv_cache_dtype(self):
+        from sglang.srt.arg_groups.model_overrides.ergo import _ergo_overrides
+
+        for algo in (None, "STANDALONE"):
+            with self.subTest(algo=algo):
+                overrides = _ergo_overrides(
+                    self._args(
+                        kv_cache_dtype="fp8_e4m3",
+                        speculative_algorithm=algo,
+                    ),
+                    None,
+                )
+                self.assertNotIn("speculative_draft_kv_cache_dtype", overrides)
 
 
 if __name__ == "__main__":

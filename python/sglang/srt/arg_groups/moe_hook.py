@@ -25,6 +25,7 @@ from sglang.srt.arg_groups.overrides import (
     run_post_process_pass,
 )
 from sglang.srt.configs.moe_model_registry import (
+    model_deepep_v2_prefill_dispatch_breaks_graph,
     model_deepep_v2_prefill_dispatch_tokens,
     model_supports_deepep_v2,
 )
@@ -528,18 +529,24 @@ def handle_a2a_moe(server_args: Any):
                 "--moe-a2a-backend deepep_v2."
             )
         if cfg.deepep_v2_mode == "direct" and cfg.nnodes > 1:
-            raise ValueError(
-                "--deepep-v2-mode direct is NVLink-only and cannot run across "
-                f"nodes (nnodes={cfg.nnodes}); pass --deepep-v2-mode hybrid."
+            # Nodes of one NVLink rack (e.g. NVL72) share an NVLink domain, which
+            # cannot be told from here; other topologies need hybrid mode.
+            logger.warning(
+                "--deepep-v2-mode direct is NVLink-only: all %d nodes must share "
+                "one NVLink domain, otherwise pass --deepep-v2-mode hybrid.",
+                cfg.nnodes,
             )
         # Prefill reads host counts and is not graph-capturable.
-        declare_resolution(
-            server_args,
-            "_handle_a2a_moe",
-            cuda_graph_config=with_phase(
-                cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
-            ),
-        )
+        if not model_deepep_v2_prefill_dispatch_breaks_graph(
+            model_config_of(server_args).hf_config
+        ):
+            declare_resolution(
+                server_args,
+                "_handle_a2a_moe",
+                cuda_graph_config=with_phase(
+                    cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+                ),
+            )
         logger.warning(
             f"DeepEP v2 MoE is enabled. The expert parallel size is adjusted to be the same as the tensor parallel size[{cfg.tp_size}]."
         )
@@ -713,7 +720,7 @@ def handle_a2a_moe(server_args: Any):
 
 
 def validate_deepep_v2_speculative_draft(server_args: Any) -> None:
-    """Reject an explicit or inherited DeepEP v2 draft backend."""
+    """Reject DeepEP v2 drafts except Ergo's validated dense DSpark draft."""
     view = resolved_view(server_args)
     draft_backend = view.speculative_moe_a2a_backend
     if draft_backend is None and view.speculative_algorithm:
@@ -723,6 +730,31 @@ def validate_deepep_v2_speculative_draft(server_args: Any) -> None:
         if not algorithm.is_ngram():
             draft_backend = view.moe_a2a_backend
     if draft_backend == "deepep_v2":
+        # Ergo's dense DSpark draft executes no MoE layers. It inherits the
+        # target backend because DSpark keeps the target's MoE runtime scope.
+        if view.speculative_algorithm == "DSPARK" and model_config_of(
+            server_args
+        ).hf_config.architectures == ["ErgoForCausalLM"]:
+            from sglang.srt.hf_transformers import get_config
+
+            draft_config = get_config(
+                view.speculative_draft_model_path,
+                trust_remote_code=view.trust_remote_code,
+                revision=view.speculative_draft_model_revision,
+            )
+            if (
+                getattr(draft_config, "architectures", None) == ["DSparkDraftModel"]
+                and getattr(draft_config, "model_type", None) == "qwen3"
+                and not any(
+                    getattr(draft_config, field, 0)
+                    for field in (
+                        "num_experts",
+                        "num_local_experts",
+                        "n_routed_experts",
+                    )
+                )
+            ):
+                return
         raise ValueError(
             "DeepEP v2 MoE is not validated as a speculative draft backend. "
             "Select another --speculative-moe-a2a-backend."

@@ -3036,6 +3036,7 @@ def _is_listed_hybrid_swa_model(
     hybrid_swa_archs = {
         "BeamForCausalLM",
         "Llama4ForConditionalGeneration",
+        "ErgoForCausalLM",
         "DeepseekV4ForCausalLM",
         "DeepseekV4ForCausalLMNextN",
         "DeepseekV4ForCausalLMDSpark",
@@ -3089,6 +3090,14 @@ def get_hybrid_layer_ids(
         ]
         full_attention_layer_ids = [
             i for i in range(num_hidden_layers) if (i + 1) % 4 == 0
+        ]
+    elif "ErgoForCausalLM" in model_architectures:
+        global_every = hf_text_config.global_attention_every_n_layers
+        swa_attention_layer_ids = [
+            i for i in range(num_hidden_layers) if (i + 1) % global_every != 0
+        ]
+        full_attention_layer_ids = [
+            i for i in range(num_hidden_layers) if (i + 1) % global_every == 0
         ]
     elif any(arch in SWA_SINK_ARCHS for arch in model_architectures) or any(
         arch in ("Dots3NoteForCausalLM", "Dots3NoteForCausalLMNextN")

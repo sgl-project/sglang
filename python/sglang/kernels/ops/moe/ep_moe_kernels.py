@@ -788,6 +788,590 @@ def silu_and_mul_masked_fwd(
 
 
 @triton.jit
+def _relu2_masked_kernel(
+    input_ptr,
+    stride_input_0,
+    stride_input_1,
+    masked_m_ptr,
+    size_n,
+    BLOCK_N: tl.constexpr,
+    NUM_STAGE: tl.constexpr,
+):
+    expert_id = tl.program_id(2)
+    token_id = tl.program_id(1)
+    hidden_dim_block_index = tl.program_id(0)
+
+    block_num_per_expert = tl.num_programs(1)
+    token_num_cur_expert = tl.load(masked_m_ptr + expert_id)
+
+    stride_input_0 = tl.cast(stride_input_0, dtype=tl.int64)
+    stride_input_1 = tl.cast(stride_input_1, dtype=tl.int64)
+
+    offs_in_d = hidden_dim_block_index * BLOCK_N + tl.arange(0, BLOCK_N)
+    input_ptr_offs = input_ptr + expert_id * stride_input_0 + offs_in_d
+
+    for token_index in tl.range(
+        token_id, token_num_cur_expert, block_num_per_expert, num_stages=NUM_STAGE
+    ):
+        x = tl.load(
+            input_ptr_offs + token_index * stride_input_1,
+            mask=offs_in_d < size_n,
+            other=0.0,
+        ).to(tl.float32)
+        x = tl.maximum(x, 0.0)
+        tl.store(
+            input_ptr_offs + token_index * stride_input_1,
+            (x * x).to(input_ptr.dtype.element_ty),
+            mask=offs_in_d < size_n,
+        )
+
+
+def relu2_masked_fwd_(input: torch.Tensor, masked_m: torch.Tensor) -> torch.Tensor:
+    """Squared ReLU in place over each expert's first `masked_m` rows.
+
+    input shape [expert_num, token_num_padded, hidden_dim], dtype bf16
+    masked_m shape [expert_num]
+    """
+    assert input.is_contiguous()
+    assert input.dtype == torch.bfloat16
+    assert len(input.shape) == 3
+    assert input.shape[0] == masked_m.shape[0]
+
+    size_n = input.shape[-1]
+    BLOCK_N = 128
+    grid = (
+        triton.cdiv(size_n, BLOCK_N),
+        64 if len(masked_m) < 4 else 32,
+        len(masked_m),
+    )
+    _relu2_masked_kernel[grid](
+        input,
+        input.stride(0),
+        input.stride(1),
+        masked_m,
+        size_n,
+        BLOCK_N=BLOCK_N,
+        NUM_STAGE=4,
+        num_warps=4,
+    )
+    return input
+
+
+_FP8_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
+
+
+@triton.jit
+def _fp8_quant_expert_rows_kernel(
+    input_ptr,
+    stride_input_0,
+    stride_input_1,
+    output_ptr,
+    stride_output_0,
+    stride_output_1,
+    output_scale_ptr,
+    stride_output_scale_0,
+    stride_output_scale_1,
+    stride_output_scale_2,
+    masked_m_ptr,
+    expert_offsets_ptr,
+    size_n,
+    fp8_max,
+    fp8_min,
+    QUANT_GROUP_SIZE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NUM_STAGE: tl.constexpr,
+    SCALE_UE8M0: tl.constexpr,
+    HAS_EXPERT_OFFSETS: tl.constexpr,
+    APPLY_RELU2: tl.constexpr,
+):
+    expert_id = tl.program_id(2)
+    token_id = tl.program_id(1)
+    hidden_block = tl.program_id(0)
+    block_num_per_expert = tl.num_programs(1)
+
+    token_num_cur_expert = tl.load(masked_m_ptr + expert_id)
+    expert_offset = 0
+    if HAS_EXPERT_OFFSETS:
+        expert_offset = tl.load(expert_offsets_ptr + expert_id).to(tl.int64)
+
+    stride_input_0 = tl.cast(stride_input_0, dtype=tl.int64)
+    stride_output_0 = tl.cast(stride_output_0, dtype=tl.int64)
+    stride_input_1 = tl.cast(stride_input_1, dtype=tl.int64)
+    stride_output_1 = tl.cast(stride_output_1, dtype=tl.int64)
+    stride_output_scale_0 = tl.cast(stride_output_scale_0, dtype=tl.int64)
+
+    N_GROUPS: tl.constexpr = BLOCK_N // QUANT_GROUP_SIZE
+
+    offs = hidden_block * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = offs < size_n
+    input_offs = (
+        input_ptr + expert_id * stride_input_0 + expert_offset * stride_input_1 + offs
+    )
+    output_offs = (
+        output_ptr
+        + expert_id * stride_output_0
+        + expert_offset * stride_output_1
+        + offs
+    )
+    # Packed UE8M0 scales hold four groups' exponents per int32.
+    scale_col = hidden_block * (N_GROUPS // 4 if SCALE_UE8M0 else N_GROUPS)
+    scale_base = (
+        output_scale_ptr
+        + expert_id * stride_output_scale_0
+        + expert_offset * stride_output_scale_1
+        + scale_col * stride_output_scale_2
+    )
+
+    for token_index in tl.range(
+        token_id, token_num_cur_expert, block_num_per_expert, num_stages=NUM_STAGE
+    ):
+        x = tl.load(input_offs + token_index * stride_input_1, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        if APPLY_RELU2:
+            x = tl.maximum(x, 0.0)
+            # Match the trainer's BF16 ReLU-squared output before quantization.
+            x = (x * x).to(tl.bfloat16).to(tl.float32)
+        x_2d = tl.reshape(x, (N_GROUPS, QUANT_GROUP_SIZE))
+        group_absmax = tl.maximum(tl.max(tl.abs(x_2d), axis=1), 1e-10)
+        if SCALE_UE8M0:
+            # Round amax / fp8_max up to a power of two, as cast_to_ue8m0 does.
+            raw = group_absmax * tl.div_rn(1.0, fp8_max)
+            bits = raw.to(tl.int32, bitcast=True)
+            exponent = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+            multiplier = ((254 - exponent) << 23).to(tl.float32, bitcast=True)
+        else:
+            # Rounded division (Triton's / is approximate) truncated to a
+            # power of two.
+            multiplier = tl.div_rn(fp8_max, group_absmax)
+            bits = multiplier.to(tl.int32, bitcast=True)
+            multiplier = ((bits >> 23) << 23).to(tl.float32, bitcast=True)
+        inv_s = tl.reshape(multiplier, (N_GROUPS, 1))
+        q_2d = tl.clamp(x_2d * inv_s, fp8_min, fp8_max)
+        q = tl.reshape(q_2d, (BLOCK_N,)).to(output_ptr.dtype.element_ty)
+        tl.store(output_offs + token_index * stride_output_1, q, mask=mask)
+        if SCALE_UE8M0:
+            # Little-endian pack: group g's exponent is byte g of the int32.
+            words = tl.reshape(exponent, (N_GROUPS // 4, 4))
+            packed = tl.sum(words << (tl.arange(0, 4)[None, :] * 8), axis=1)
+            tl.store(
+                scale_base
+                + token_index * stride_output_scale_1
+                + tl.arange(0, N_GROUPS // 4) * stride_output_scale_2,
+                packed,
+            )
+        else:
+            tl.store(
+                scale_base
+                + token_index * stride_output_scale_1
+                + tl.arange(0, N_GROUPS) * stride_output_scale_2,
+                tl.div_rn(1.0, multiplier),
+            )
+
+
+def relu2_masked_post_quant(
+    x: torch.Tensor,
+    *,
+    masked_m: torch.Tensor,
+    group_size: int,
+    scale_tma_aligned: bool,
+    scale_ue8m0: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """BF16-rounded relu(x)**2 then per-token-group fp8 quant over masked_m[e]
+    rows of an [E, M, N] buffer; scales are in DeepGEMM's layout."""
+    from sglang.kernels.ops.quantization.fp8_kernel import (
+        create_per_token_group_quant_fp8_output_scale,
+    )
+
+    assert x.ndim == 3 and x.is_contiguous()
+    num_experts, m, size_n = x.shape
+    assert size_n % group_size == 0
+    output = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    output_scale = create_per_token_group_quant_fp8_output_scale(
+        x_shape=x.shape,
+        device=x.device,
+        group_size=group_size,
+        column_major_scales=scale_tma_aligned,
+        scale_tma_aligned=scale_tma_aligned,
+        scale_ue8m0=scale_ue8m0,
+    )
+    if m == 0 or num_experts == 0:
+        return output, output_scale
+    _launch_fp8_quant_expert_rows(
+        x,
+        output=output,
+        output_scale=output_scale,
+        masked_m=masked_m,
+        expert_offsets=None,
+        max_rows=m,
+        group_size=group_size,
+        ue8m0=scale_ue8m0,
+        relu2=True,
+    )
+    return output, output_scale
+
+
+def _launch_fp8_quant_expert_rows(
+    x: torch.Tensor,
+    *,
+    output: torch.Tensor,
+    output_scale: torch.Tensor,
+    masked_m: torch.Tensor,
+    expert_offsets: Optional[torch.Tensor],
+    max_rows: int,
+    group_size: int,
+    ue8m0: bool,
+    relu2: bool,
+) -> None:
+    size_n = x.shape[-1]
+    assert size_n % group_size == 0
+    num_experts = masked_m.shape[0]
+    groups_per_block = max(1, 512 // group_size)
+    while groups_per_block > 1 and (size_n // group_size) % groups_per_block:
+        groups_per_block //= 2
+    if ue8m0 and groups_per_block % 4:
+        raise ValueError(f"packed UE8M0 scales need N % {4 * group_size} == 0")
+    block_n = group_size * groups_per_block
+    if num_experts == 1:
+        blocks_per_expert = min(triton.cdiv(max_rows, 8), 1024)
+    else:
+        blocks_per_expert = 64 if num_experts < 4 else 32
+    grid = (
+        triton.cdiv(size_n, block_n),
+        min(blocks_per_expert, max_rows),
+        num_experts,
+    )
+    # With offsets every expert indexes the shared view, so its stride is 0.
+    expert_stride = 0 if expert_offsets is not None else 1
+    _fp8_quant_expert_rows_kernel[grid](
+        x,
+        x.stride(0) * expert_stride,
+        x.stride(1),
+        output,
+        output.stride(0) * expert_stride,
+        output.stride(1),
+        output_scale,
+        output_scale.stride(0) * expert_stride,
+        output_scale.stride(1),
+        output_scale.stride(2),
+        masked_m,
+        masked_m if expert_offsets is None else expert_offsets,
+        size_n,
+        _FP8_E4M3_MAX,
+        -_FP8_E4M3_MAX,
+        QUANT_GROUP_SIZE=group_size,
+        BLOCK_N=block_n,
+        NUM_STAGE=2,
+        SCALE_UE8M0=ue8m0,
+        HAS_EXPERT_OFFSETS=expert_offsets is not None,
+        APPLY_RELU2=relu2,
+        num_warps=4,
+    )
+
+
+@triton.jit
+def _expert_rms_norm_inplace_kernel(
+    expert_outputs_ptr,
+    local_expert_ids_ptr,
+    norm_scales_ptr,
+    eps,
+    hidden_size: tl.constexpr,
+    num_local_experts: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    route = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden_size
+
+    local_expert = tl.load(local_expert_ids_ptr + route)
+    is_local = (local_expert >= 0) & (local_expert < num_local_experts)
+    mask = col_mask & is_local
+
+    x = tl.load(
+        expert_outputs_ptr + route * hidden_size + cols,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    variance = tl.sum(x * x, axis=0) / hidden_size
+    rstd = tl.rsqrt(variance + eps)
+    scale = tl.load(
+        norm_scales_ptr + local_expert * hidden_size + cols,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+
+    # Store through the BF16 output pointer deliberately. This matches
+    # torch.rms_norm(BF16 input, FP32 scale), whose result is BF16, before the
+    # FP32 route weighting performed by the second kernel.
+    normalized = tl.where(is_local, x * rstd * scale, 0.0)
+    tl.store(
+        expert_outputs_ptr + route * hidden_size + cols,
+        normalized,
+        mask=col_mask,
+    )
+
+
+@triton.jit
+def _weighted_route_sum_kernel(
+    expert_outputs_ptr,
+    route_weights_ptr,
+    output_ptr,
+    hidden_size: tl.constexpr,
+    top_k: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden_size
+    accumulator = tl.zeros((BLOCK_H,), dtype=tl.float32)
+
+    for slot in range(top_k):
+        route = token * top_k + slot
+        route_output = tl.load(
+            expert_outputs_ptr + route * hidden_size + cols,
+            mask=col_mask,
+            other=0.0,
+        ).to(tl.float32)
+        route_weight = tl.load(route_weights_ptr + route).to(tl.float32)
+        accumulator += route_output * route_weight
+
+    tl.store(
+        output_ptr + token * hidden_size + cols,
+        accumulator,
+        mask=col_mask,
+    )
+
+
+@triton.jit
+def _expert_rmsnorm_weighted_sum_indexed_kernel(
+    rows_ptr,
+    route_index_ptr,
+    local_expert_ids_ptr,
+    route_weights_ptr,
+    norm_scales_ptr,
+    output_ptr,
+    eps,
+    hidden_size: tl.constexpr,
+    top_k: tl.constexpr,
+    num_local_experts: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden_size
+    accumulator = tl.zeros((BLOCK_H,), dtype=tl.float32)
+    for slot in range(top_k):
+        route = token * top_k + slot
+        row = tl.load(route_index_ptr + route).to(tl.int64)
+        local_expert = tl.load(local_expert_ids_ptr + route)
+        is_local = (row >= 0) & (local_expert >= 0) & (local_expert < num_local_experts)
+        mask = col_mask & is_local
+        x = tl.load(rows_ptr + row * hidden_size + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        variance = tl.sum(x * x, axis=0) / hidden_size
+        rstd = tl.rsqrt(variance + eps)
+        scale = tl.load(
+            norm_scales_ptr + local_expert * hidden_size + cols, mask=mask, other=0.0
+        ).to(tl.float32)
+        normalized = tl.where(is_local, x * rstd * scale, 0.0)
+        # Rounded to the rows' dtype, as the two-kernel path stores it before weighting.
+        normalized = normalized.to(rows_ptr.dtype.element_ty).to(tl.float32)
+        accumulator += normalized * tl.load(route_weights_ptr + route).to(tl.float32)
+    tl.store(output_ptr + token * hidden_size + cols, accumulator, mask=col_mask)
+
+
+def expert_rmsnorm_weighted_sum_indexed(
+    rows: torch.Tensor,
+    route_index: torch.Tensor,
+    local_expert_ids: torch.Tensor,
+    route_weights: torch.Tensor,
+    norm_scales: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """expert_rmsnorm_weighted_sum reading each route's expert output from
+    rows[route_index] ([num_tokens, top_k], -1 for another rank's expert) instead of
+    a gathered [num_tokens, top_k, hidden] tensor: one pass over the local routes
+    only, with the same per-route reduction, rounding and slot order."""
+    num_tokens, top_k = route_index.shape
+    hidden_size = rows.shape[-1]
+    assert local_expert_ids.shape == route_index.shape == route_weights.shape
+    assert norm_scales.ndim == 2 and norm_scales.shape[1] == hidden_size
+    assert rows.is_contiguous()
+    output = torch.empty(
+        (num_tokens, hidden_size), dtype=rows.dtype, device=rows.device
+    )
+    if num_tokens == 0:
+        return output
+    block_h = triton.next_power_of_2(hidden_size)
+    _expert_rmsnorm_weighted_sum_indexed_kernel[(num_tokens,)](
+        rows,
+        route_index.contiguous(),
+        local_expert_ids.contiguous(),
+        route_weights.contiguous(),
+        norm_scales.contiguous(),
+        output,
+        eps,
+        hidden_size=hidden_size,
+        top_k=top_k,
+        num_local_experts=norm_scales.shape[0],
+        BLOCK_H=block_h,
+        num_warps=16 if block_h >= 4096 else 8,
+    )
+    return output
+
+
+def expert_rmsnorm_weighted_sum(
+    expert_outputs: torch.Tensor,
+    local_expert_ids: torch.Tensor,
+    route_weights: torch.Tensor,
+    norm_scales: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """Normalize per-route expert outputs and combine them without CPU sync.
+
+    expert_outputs [tokens, top_k, hidden] is normalized in place with each
+    route's expert scale and rounded to its dtype; the routes are then weighted
+    and summed in fp32 into a new [tokens, hidden] tensor. ``local_expert_ids``
+    uses ``-1`` for routes owned by another rank; those are forced to zero even
+    if the caller's buffer holds stale values or NaNs.
+    """
+    num_tokens, top_k, hidden_size = expert_outputs.shape
+    assert local_expert_ids.shape == (num_tokens, top_k)
+    assert route_weights.shape == (num_tokens, top_k)
+    assert norm_scales.ndim == 2 and norm_scales.shape[1] == hidden_size
+    assert expert_outputs.is_contiguous()
+    local_expert_ids = local_expert_ids.contiguous()
+    route_weights = route_weights.contiguous()
+    norm_scales = norm_scales.contiguous()
+
+    output = torch.empty(
+        (num_tokens, hidden_size),
+        dtype=expert_outputs.dtype,
+        device=expert_outputs.device,
+    )
+    if num_tokens == 0:
+        return output
+
+    block_h = triton.next_power_of_2(hidden_size)
+    num_warps = 16 if block_h >= 4096 else 8
+    _expert_rms_norm_inplace_kernel[(num_tokens * top_k,)](
+        expert_outputs,
+        local_expert_ids,
+        norm_scales,
+        eps,
+        hidden_size=hidden_size,
+        num_local_experts=norm_scales.shape[0],
+        BLOCK_H=block_h,
+        num_warps=num_warps,
+    )
+    _weighted_route_sum_kernel[(num_tokens,)](
+        expert_outputs,
+        route_weights,
+        output,
+        hidden_size=hidden_size,
+        top_k=top_k,
+        BLOCK_H=block_h,
+        num_warps=num_warps,
+    )
+    return output
+
+
+@triton.jit
+def _expert_rms_norm_masked_inplace_kernel(
+    expert_outputs_ptr,
+    expert_ends_ptr,
+    norm_scales_ptr,
+    route_weights_ptr,
+    stride_m,
+    eps,
+    capacity: tl.constexpr,
+    hidden_size: tl.constexpr,
+    ALIGNMENT: tl.constexpr,
+    TOKEN_PROGRAMS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    token_program = tl.program_id(0)
+    expert = tl.program_id(1)
+    previous_end = tl.load(expert_ends_ptr + expert - 1, mask=expert > 0, other=0).to(
+        tl.int32
+    )
+    row0 = tl.cdiv(previous_end, ALIGNMENT) * ALIGNMENT
+    num_tokens = tl.load(expert_ends_ptr + expert).to(tl.int32) - row0
+    num_tokens = tl.maximum(0, tl.minimum(num_tokens, capacity))
+    row0 = row0.to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden_size
+    expert_base = expert_outputs_ptr + row0 * stride_m
+    scale = tl.load(
+        norm_scales_ptr + expert * hidden_size + cols,
+        mask=col_mask,
+        other=0.0,
+    ).to(tl.float32)
+
+    for token in tl.range(token_program, num_tokens, TOKEN_PROGRAMS):
+        offsets = expert_base + token * stride_m + cols
+        values = tl.load(offsets, mask=col_mask, other=0.0).to(tl.float32)
+        variance = tl.sum(values * values, axis=0) / hidden_size
+        normalized = values * tl.rsqrt(variance + eps) * scale
+        # Round the normalized row before the fp32 route weighting.
+        normalized = normalized.to(tl.bfloat16).to(tl.float32)
+        route_weight = tl.load(route_weights_ptr + row0 + token).to(tl.float32)
+        normalized *= route_weight
+        tl.store(offsets, normalized, mask=col_mask)
+
+
+def expert_rmsnorm_masked_inplace(
+    expert_outputs: torch.Tensor,
+    expert_ends: torch.Tensor,
+    norm_scales: torch.Tensor,
+    eps: float,
+    *,
+    alignment: int,
+    token_programs: int,
+    route_weights: torch.Tensor,
+) -> torch.Tensor:
+    """Normalize and weight each expert's rows of an expert-grouped buffer in place.
+
+    expert_outputs [rows, hidden] bf16; expert e owns rows from the aligned
+    previous expert end through ``expert_ends[e]``, leaving padding untouched. Each
+    owned row is RMS-normalized with ``norm_scales[e]``, rounded to bf16, then
+    multiplied by its ``route_weights`` entry.
+    """
+    capacity, hidden_size = expert_outputs.shape
+    num_experts = expert_ends.shape[0]
+    assert expert_outputs.dtype == torch.bfloat16 and expert_outputs.is_contiguous()
+    if alignment < 1 or expert_ends.ndim != 1 or not expert_ends.is_contiguous():
+        raise ValueError(
+            "expert ends must be contiguous and alignment must be positive"
+        )
+    assert norm_scales.shape == (num_experts, hidden_size)
+    assert norm_scales.dtype == torch.float32 and norm_scales.is_contiguous()
+    assert route_weights.shape == (capacity,)
+    assert route_weights.dtype == torch.float32 and route_weights.is_contiguous()
+    if capacity == 0:
+        return expert_outputs
+
+    block_h = triton.next_power_of_2(hidden_size)
+    num_warps = 16 if block_h >= 4096 else 8
+    _expert_rms_norm_masked_inplace_kernel[(token_programs, num_experts)](
+        expert_outputs,
+        expert_ends,
+        norm_scales,
+        route_weights,
+        expert_outputs.stride(0),
+        eps,
+        capacity=capacity,
+        hidden_size=hidden_size,
+        ALIGNMENT=alignment,
+        TOKEN_PROGRAMS=token_programs,
+        BLOCK_H=block_h,
+        num_warps=num_warps,
+    )
+    return expert_outputs
+
+
+@triton.jit
 def silu_mul_dynamic_scale_triton_kernel_for_cutlass_moe(
     input_ptr,
     scale_ptr,

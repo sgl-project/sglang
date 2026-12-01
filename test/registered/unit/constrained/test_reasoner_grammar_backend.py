@@ -14,6 +14,7 @@ from sglang.srt.constrained.base_grammar_backend import (
     BaseGrammarBackend,
     BaseGrammarObject,
 )
+from sglang.srt.constrained.ergo_grammar import ErgoReasonerGrammarObject
 from sglang.srt.constrained.llguidance_backend import GuidanceBackend
 from sglang.srt.constrained.reasoner_grammar_backend import (
     ReasonerGrammarBackend,
@@ -38,7 +39,7 @@ from sglang.srt.parser.inkling_tokenizer import (
     INKLING_SPECIAL_TOKEN_IDS,
     MESSAGE_MODEL,
 )
-from sglang.srt.parser.reasoning_parser import InklingDetector
+from sglang.srt.parser.reasoning_parser import ErgoReasoningDetector, InklingDetector
 from sglang.srt.parser.reasoning_parser import KimiK3Detector as KimiK3ReasoningDetector
 from sglang.srt.parser.reasoning_parser import Qwen3Detector
 from sglang.srt.parser.response_template import ResponseTemplateReasoningDetector
@@ -255,6 +256,49 @@ class TestReasonerGrammarBackend(CustomTestCase):
             for token_id in ids:
                 self.assertNotIn(token_id, excluded, f"{token} must stay generatable")
         self.assertEqual(set(think_end_ids) & set(excluded), set())
+
+    def test_ergo_strict_thinking_forbids_an_empty_block(self):
+        tokenizer = SimpleNamespace(
+            control_protocol=SimpleNamespace(reasoning_close_id=12),
+            all_special_ids=[10, 11, 12, 13, 100],
+            decode=lambda ids, **kwargs: "",
+        )
+        reasoner = ReasonerGrammarBackend(
+            _DummyGrammarBackend(support_token_filter=True),
+            SimpleNamespace(detector=ErgoReasoningDetector()),
+            tokenizer,
+            enable_strict_thinking=True,
+        )
+        obj = reasoner.init_strict_reasoning_grammar(reasoning=True)
+        self.assertIsInstance(obj, ErgoReasonerGrammarObject)
+        probe = [5, 10, 11, 12, 13, 100]
+
+        def allowed(grammar=obj):
+            mask = grammar.allocate_vocab_mask(128, 1, "cpu")
+            grammar.fill_vocab_mask(mask, 0)
+            return _allowed_token_ids(mask, probe)
+
+        # Only the close is banned on top of the strict-thinking exclusions.
+        self.assertEqual(allowed(), [5])
+        obj.accept_token(5)
+        self.assertEqual(allowed(), [5, 12])
+        obj.rollback(1)
+        self.assertEqual(allowed(), [5])
+        # A cache copy taken while empty is the same wrapper and keeps the ban.
+        copied = obj.copy()
+        self.assertIsInstance(copied, ErgoReasonerGrammarObject)
+        self.assertEqual(allowed(copied), [5])
+        # A spent budget still forces the close.
+        obj.max_think_tokens = 0
+        self.assertEqual(allowed(), [12])
+        obj.max_think_tokens = -1
+        obj.accept_token(5)
+        obj.accept_token(12)
+        self.assertFalse(obj._is_thinking())
+
+        # thinking=false starts outside the block, so nothing is masked.
+        plain = reasoner.init_strict_reasoning_grammar(reasoning=False)
+        self.assertFalse(plain._is_thinking())
 
     def test_init_strict_reasoning_grammar_none_when_strict_disabled(self):
         backend = _DummyGrammarBackend(support_token_filter=True)

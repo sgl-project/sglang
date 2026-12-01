@@ -1567,13 +1567,18 @@ def reserve_trtllm_mxfp4_moe_workspace(
         return
     if get_disagg().disaggregation_mode == "decode":
         return
+    # No-combine experts (Ergo) skip FlashInfer's finalize, which is the only
+    # step that takes this workspace, so it would only shrink the KV pool.
+    if layer.moe_runner_config.no_combine:
+        return
     prefill_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
     max_num_tokens = next_power_of_2(prefill_tokens * deployment_attn_dp_size())
-    activation_type = (
-        ActivationType.Situ
-        if layer.moe_runner_config.activation == "situ"
-        else ActivationType.Swiglu
-    )
+    # The launcher sizes the first projection by this activation: non-gated
+    # ReLU2 (Ergo) has one row block per expert, the gated ones two.
+    activation_type = {
+        "situ": ActivationType.Situ,
+        "relu2": ActivationType.Relu2,
+    }.get(layer.moe_runner_config.activation, ActivationType.Swiglu)
     num_bytes = trtllm_fused_moe_workspace_size(
         max_num_tokens=max_num_tokens,
         hidden_size=hidden_size,
@@ -1599,6 +1604,98 @@ def reserve_trtllm_mxfp4_moe_workspace(
         f"trtllm-gen MXFP4 MoE workspace reserved: {num_bytes / (1 << 30):.2f} GiB "
         f"for {max_num_tokens} tokens"
     )
+
+
+def _run_trtllm_mxfp4_relu2(
+    x_quant: torch.Tensor,
+    x_scale: torch.Tensor,
+    topk_output,
+    quant_info: FlashInferTrtllmGenMxfp4MoeQuantInfo,
+    runner_config: MoeRunnerConfig,
+    hidden_size: int,
+) -> StandardCombineInput:
+    """Non-gated Relu2 experts (MXFP4 weights x MXFP8 activations), routed by the
+    caller's top-k. With no_combine the GEMM2 rows come back unweighted: either as
+    the kernel's expert-sorted rows plus each route's row index (no_combine_rows;
+    -1 for another rank's expert) or gathered to [num_tokens, top_k, hidden]."""
+    from flashinfer.fused_moe import trtllm_fp4_block_scale_routed_moe
+    from flashinfer.tllm_enums import ActivationType, RoutingMethodType
+
+    from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
+
+    routing = _get_routing_for_flashinfer_routed(topk_output)
+    top_k = _routing_top_k(routing)
+    num_tokens = x_quant.shape[0]
+    deferred = runner_config.no_combine
+    if num_tokens == 0:
+        # FlashInfer infers the scale layout by dividing by the scale's element
+        # count, so an empty batch returns empty results without the kernel.
+        rows = x_quant.new_empty((0, hidden_size), dtype=torch.bfloat16)
+        if not deferred:
+            return StandardCombineInput(hidden_states=rows)
+        if runner_config.no_combine_rows:
+            return StandardCombineInput(
+                hidden_states=rows,
+                route_index=x_quant.new_empty((0, top_k), dtype=torch.int32),
+            )
+        return StandardCombineInput(hidden_states=rows.view(0, top_k, hidden_size))
+    output = (
+        None
+        if deferred
+        else torch.empty(
+            num_tokens, hidden_size, dtype=torch.bfloat16, device=x_quant.device
+        )
+    )
+    result = trtllm_fp4_block_scale_routed_moe(
+        topk_ids=routing,
+        routing_bias=None,
+        hidden_states=x_quant,
+        hidden_states_scale=x_scale,
+        gemm1_weights=quant_info.w13_weight,
+        gemm1_weights_scale=quant_info.w13_weight_scale,
+        gemm1_bias=None,
+        gemm1_alpha=None,
+        gemm1_beta=None,
+        gemm1_clamp_limit=None,
+        gemm2_weights=quant_info.w2_weight,
+        gemm2_weights_scale=quant_info.w2_weight_scale,
+        gemm2_bias=None,
+        output1_scale_scalar=None,
+        output1_scale_gate_scalar=None,
+        output2_scale_scalar=None,
+        num_experts=quant_info.global_num_experts,
+        top_k=top_k,
+        n_group=None,
+        topk_group=None,
+        intermediate_size=quant_info.intermediate_size_per_partition,
+        local_expert_offset=quant_info.local_expert_offset,
+        local_num_experts=quant_info.local_num_experts,
+        routed_scaling_factor=None,
+        routing_method_type=RoutingMethodType.TopK.value,
+        activation_type=ActivationType.Relu2.value,
+        tune_max_num_tokens=next_power_of_2(num_tokens),
+        output=output,
+        do_finalize=not deferred,
+        enable_pdl=trtllm_moe_enable_pdl(num_tokens),
+        # flashinfer rejects workspace_buffer with do_finalize=False.
+        workspace_buffer=(
+            None if deferred else get_resources().buffers.get(_MXFP4_MOE_WORKSPACE)
+        ),
+    )
+    if not deferred:
+        return StandardCombineInput(hidden_states=output)
+    gemm2_out, _, expanded_idx_to_permuted_idx = result[:3]
+    rows = gemm2_out.view(-1, gemm2_out.shape[-1])
+    if rows.shape[-1] != hidden_size:
+        rows = rows[:, :hidden_size].contiguous()
+    route_index = expanded_idx_to_permuted_idx.view(-1)[: num_tokens * top_k].view(
+        num_tokens, top_k
+    )
+    if runner_config.no_combine_rows:
+        return StandardCombineInput(hidden_states=rows, route_index=route_index)
+    gathered = rows[route_index.clamp_min(0).to(torch.int64)]
+    gathered.masked_fill_((route_index < 0).unsqueeze(-1), 0)
+    return StandardCombineInput(hidden_states=gathered)
 
 
 def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
@@ -1648,8 +1745,8 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
         f"unsupported topk format: {topk_output.format}"
     )
     if is_standard:
-        assert runner_config.activation == "situ", (
-            "standard topk output only wired for the situ path"
+        assert runner_config.activation in ("situ", "relu2"), (
+            "standard topk output only wired for the situ and relu2 paths"
         )
         top_k = topk_output.topk_ids.shape[1]
         router_logits = None
@@ -1678,6 +1775,17 @@ def _fused_experts_flashinfer_mxfp4_sm100_trtllm_gen(
                 runner_config,
                 None,
             )
+        )
+
+    if runner_config.activation == "relu2" and not runner_config.is_gated:
+        assert is_standard, "relu2 experts take the caller's standard top-k"
+        return _run_trtllm_mxfp4_relu2(
+            x_quant,
+            x_scale,
+            topk_output,
+            quant_info,
+            runner_config,
+            origin_hidden_states_dim,
         )
 
     num_tokens = x_quant.shape[0]

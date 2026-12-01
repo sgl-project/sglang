@@ -2428,6 +2428,57 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
         return StreamingParseResult(normal_text=normal, reasoning_text=reasoning)
 
 
+class ErgoReasoningDetector(BaseReasoningFormatDetector):
+    """Ergo frames reasoning with CONTROL ids that no text encodes to, so the
+    ``ergo`` chat encoding adapter parses output from token ids. This entry
+    names the ids the grammar backend and the scheduler act on and declares
+    the thinking toggle: ``chat_template_kwargs.thinking``, which the prompt
+    honors by opening (or closing) the reasoning block itself."""
+
+    def __init__(
+        self,
+        stream_reasoning: bool = True,
+        force_reasoning: bool = False,
+        continue_final_message: bool = False,
+        previous_content: str = "",
+        force_nonempty_content: bool = False,
+    ):
+        super().__init__(
+            "<ctrl1>",
+            "<ctrl2>",
+            force_reasoning=force_reasoning,
+            stream_reasoning=stream_reasoning,
+            continue_final_message=continue_final_message,
+            previous_content=previous_content,
+            thinks_internally=True,
+            reasoning_default="explicit_thinking",
+            force_nonempty_content=force_nonempty_content,
+        )
+
+    def get_think_end_token_ids(self, tokenizer: PreTrainedTokenizerBase) -> List[int]:
+        protocol = getattr(tokenizer, "control_protocol", None)
+        if protocol is None:
+            return []  # A tokenizer without the protocol serves no chat.
+        return [protocol.reasoning_close_id]
+
+    def get_think_excluded_token_ids(
+        self, tokenizer: PreTrainedTokenizerBase
+    ) -> List[int]:
+        """Only the close exits a block: no stop, tool call or nested opener."""
+        close_ids = self.get_think_end_token_ids(tokenizer)
+        return [
+            token_id
+            for token_id in tokenizer.all_special_ids
+            if token_id not in close_ids
+        ]
+
+    def get_reasoner_grammar_object_cls(self) -> type:
+        """Strict thinking requires a non-empty reasoning block."""
+        from sglang.srt.constrained.ergo_grammar import ErgoReasonerGrammarObject
+
+        return ErgoReasonerGrammarObject
+
+
 class ReasoningParser:
     """
     Parser that handles both streaming and non-streaming scenarios for extracting
@@ -2481,6 +2532,7 @@ class ReasoningParser:
         "inkling": InklingDetector,
         "iquest_q1": IQuestQ1ReasoningDetector,
         "flint": _FlintDetector,
+        "ergo": ErgoReasoningDetector,
         "cohere_command4": CohereCommand4Detector,
         "response_template": ResponseTemplateReasoningDetector,
         "xing4_0": Xing4_0Detector,

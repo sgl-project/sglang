@@ -51,6 +51,7 @@ from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
@@ -102,6 +103,10 @@ def _gfx1250_try_gfx95():
 
 
 _muse_gfx95_like = _is_gfx95 or (is_hip() and _gfx1250_try_gfx95())
+# The draft attention's table QK norm / RoPE also quantizes Q to FP8 and stores the
+# block's K/V into the FP8 cache (bit-identical to the table kernel followed by the
+# backend's fused FP8 store).
+_FUSE_QK_NORM_ROPE_KV = envs.SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV.get()
 if _muse_gfx95_like:
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
         rowmajor_gemm,
@@ -553,6 +558,21 @@ class DFlashAttention(nn.Module):
             q, k, v = self.forward_prepare_npu(positions, hidden_states)
         else:
             qkv, _ = self.qkv_proj(hidden_states)
+            q_fp8 = (
+                self._norm_rope_store_kv(qkv, positions, forward_batch)
+                if _FUSE_QK_NORM_ROPE_KV
+                and self.use_table_qk_norm_rope
+                and qkv.dtype == torch.bfloat16
+                else None
+            )
+            if q_fp8 is not None:
+                kwargs = {"save_kv_cache": False}
+                if self.attention_sink_bias is not None:
+                    kwargs["sinks"] = self.attention_sink_bias
+                attn_output = self.attn(q_fp8, None, None, forward_batch, **kwargs)
+                attn_output = self.apply_attention_output(attn_output, hidden_states)
+                output, _ = self.o_proj(attn_output)
+                return output
             if self.use_table_qk_norm_rope and qkv.dtype == torch.bfloat16:
                 from sglang.kernels.ops.attention.table_qk_norm_rope import (
                     table_qk_norm_rope_,
@@ -615,6 +635,51 @@ class DFlashAttention(nn.Module):
         self, attn_output: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         return attn_output
+
+    def _norm_rope_store_kv(
+        self, qkv: torch.Tensor, positions: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV: FP8 Q normed and rotated by the table
+        kernel with the block's K/V already in the FP8 cache, or None when the
+        backend would not store them on its fused FP8 path (or with Q in FP8)."""
+        rope = self.rotary_emb
+        if (
+            _muse_gfx95_like
+            or not self.save_kv_cache
+            or self.v_scale is not None
+            or rope.cos_sin_cache.dtype != torch.float32
+        ):
+            return None
+        fused_kv_write_target = getattr(
+            get_attn_backend(), "fused_kv_write_target", None
+        )
+        target = (
+            fused_kv_write_target(self.attn, forward_batch)
+            if fused_kv_write_target is not None
+            else None
+        )
+        if target is None or not target.quantize_q:
+            return None
+        from sglang.kernels.ops.attention.table_qk_norm_rope import (
+            table_qk_norm_rope_fp8_kv,
+        )
+
+        return table_qk_norm_rope_fp8_kv(
+            qkv,
+            positions,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            rope.cos_sin_cache,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.q_norm.variance_epsilon,
+            k_cache=target.k_cache,
+            v_cache=target.v_cache,
+            cache_loc=target.cache_loc,
+            k_scale=target.k_scale,
+            v_scale=target.v_scale,
+        )
 
     def kv_proj_only(
         self, hidden_states: torch.Tensor
@@ -1440,7 +1505,7 @@ class DFlashDraftModel(nn.Module):
                     "DFlashDraftModel requires `input_embeds` (use the target "
                     "embedding)."
                 )
-        hidden_states = input_embeds
+        hidden_states = input_embeds.to(self.layers[0].input_layernorm.weight.dtype)
         residual: Optional[torch.Tensor] = None
         attn_kwargs = {}
         if self.draft_config.is_mla:

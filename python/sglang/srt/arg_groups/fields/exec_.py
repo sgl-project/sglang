@@ -321,6 +321,7 @@ class ExecKernel(msgspec.Struct):
         Arg(
             help="Choose the backend for grammar-guided decoding.",
             choices=GRAMMAR_BACKEND_CHOICES,
+            resolvable=True,
         ),
     ] = None
     fp8_gemm_runner_backend: A[
@@ -1005,6 +1006,7 @@ class ExecMoe(msgspec.Struct):
             resolvable=True,
         ),
     ] = "none"
+    _moe_a2a_backend_explicitly_set: A[bool, Arg(no_cli=True)] = False
     enable_w4a4_mxfp4_megamoe: A[
         bool,
         "Enable the W4A4 MXFP4 MegaMoE path with DeepGEMM's "

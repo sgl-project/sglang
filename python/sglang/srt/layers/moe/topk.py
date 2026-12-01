@@ -1710,6 +1710,13 @@ def biased_topk_jit_kernel_impl(
             num_token_non_padded=(
                 num_token_non_padded
                 if _fused_gate_masks_padded_rows(scoring_func)
+                or _sigmoid_gate_masks_padded_rows(
+                    scoring_func,
+                    gating_output,
+                    topk,
+                    num_fused_shared_experts,
+                    num_token_non_padded,
+                )
                 else None
             ),
             # Optional FlashInfer routed-MoE packed ids, written in the same launch.
@@ -1882,6 +1889,50 @@ def _fused_gate_masks_padded_rows(scoring_func: str) -> bool:
     # Sigmoid is excluded: a padding count bypasses moe_fused_gate's radix fast
     # path, and HIP fills padded ids with 0, not -1.
     return _is_cuda and not _use_aiter and scoring_func == "sqrtsoftplus"
+
+
+# Let the sigmoid router mask the padded rows itself when the warp/Triton router
+# serves it (see _sigmoid_gate_masks_padded_rows): drops the stand-alone
+# mask_topk_ids_padded_region launch after every router. Off unless asked for.
+_FUSE_SIGMOID_PAD_MASK = envs.SGLANG_ERGO_FUSE_ROUTE_PAD_MASK.get()
+
+
+def _sigmoid_gate_masks_padded_rows(
+    scoring_func: str,
+    gating_output: torch.Tensor,
+    topk: int,
+    num_fused_shared_experts: int,
+    num_token_non_padded: Optional[torch.Tensor],
+) -> bool:
+    """Whether moe_fused_gate masks rows >= num_token_non_padded (ids -1, weights
+    0) for this sigmoid router call. moe_fused_gate's radix fast path (K3, 896
+    experts) does not, so only the shapes the one-warp router covers, which
+    exclude it, qualify; that router and the Triton one it falls back to share
+    the padding contract of mask_topk_ids (ids -1 past the count) and add zero
+    weights there. A non-int32 / non-CUDA / non-scalar count keeps the
+    stand-alone mask."""
+    if not _FUSE_SIGMOID_PAD_MASK:
+        return False
+    if not (_is_cuda and not _use_aiter and scoring_func == "sigmoid"):
+        return False
+    if (
+        num_token_non_padded is None
+        or not num_token_non_padded.is_cuda
+        or num_token_non_padded.dtype != torch.int32
+        or num_token_non_padded.numel() != 1
+    ):
+        return False
+    from sglang.kernels.ops.moe import moe_route_warp
+
+    return gating_output.dim() == 2 and moe_route_warp.covered(
+        gating_output.dtype,
+        gating_output.shape[1],
+        topk,
+        scoring_func,
+        num_fused_shared_experts,
+        1,
+        1,
+    )
 
 
 def _fused_gate_emits_packed_ids(
@@ -3149,7 +3200,16 @@ def select_experts(
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
                 **_packed_kwargs,
             )
-            padded_rows_masked = _fused_gate_masks_padded_rows(scoring_func)
+            padded_rows_masked = _fused_gate_masks_padded_rows(scoring_func) or (
+                not _is_xpu
+                and _sigmoid_gate_masks_padded_rows(
+                    scoring_func,
+                    router_logits,
+                    top_k_for_gate,
+                    num_shared_topk_slots_for_gate,
+                    num_token_non_padded,
+                )
+            )
         elif (
             topk_config.runner_backend is not None
             and topk_config.runner_backend.is_flashinfer_trtllm_routed()

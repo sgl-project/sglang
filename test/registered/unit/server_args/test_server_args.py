@@ -19,6 +19,7 @@ import torch
 import sglang.srt.server_args as server_args_module
 from sglang.srt.arg_groups import (
     kv_cache_hook,
+    moe_hook,
     parallel_hook,
     pd_disaggregation_hook,
     serving_hook,
@@ -70,6 +71,7 @@ from sglang.srt.arg_groups.memory_hook import (
     finalize_prefill_token_budget,
     handle_gpu_memory_settings,
 )
+from sglang.srt.arg_groups.model_override_base import resolved_view
 from sglang.srt.arg_groups.model_path_hook import handle_load_format
 from sglang.srt.arg_groups.moe_hook import (
     handle_a2a_moe,
@@ -4462,6 +4464,18 @@ class TestDeepEPv2Args(CustomTestCase):
             args = self._args(moe_runner_backend="deep_gemm")
             args._model_config.hf_config.architectures = [architecture]
             handle_a2a_moe(args)
+            self.assertEqual(
+                resolved_view(args).cuda_graph_config.prefill.backend,
+                Backend.DISABLED,
+            )
+
+    def test_graph_breaking_prefill_dispatch_keeps_prefill_graph(self):
+        args = self._args(moe_runner_backend="deep_gemm")
+        args._model_config.hf_config.architectures = ["ErgoForCausalLM"]
+        handle_a2a_moe(args)
+        self.assertEqual(
+            resolved_view(args).cuda_graph_config.prefill.backend, Backend.FULL
+        )
 
     def test_unvalidated_and_missing_architectures_rejected(self):
         for architectures in (
@@ -4483,16 +4497,31 @@ class TestDeepEPv2Args(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "instance connector"):
             handle_a2a_moe(args)
 
-    def test_direct_mode_rejected_across_nodes(self):
-        # direct is NVLink-only; multi-node must ask for hybrid up front.
-        args = self._args(moe_runner_backend="deep_gemm", nnodes=2)
-        with self.assertRaisesRegex(ValueError, "--deepep-v2-mode hybrid"):
-            handle_a2a_moe(args)
-        handle_a2a_moe(
-            self._args(
-                moe_runner_backend="deep_gemm", nnodes=2, deepep_v2_mode="hybrid"
-            )
+    def test_direct_mode_warns_across_nodes(self):
+        # Multi-node NVLink racks (e.g. NVL72) allow direct mode with a warning.
+        with self.assertLogs(moe_hook.logger, level="WARNING") as direct_logs:
+            handle_a2a_moe(self._args(moe_runner_backend="deep_gemm", nnodes=2))
+        self.assertTrue(
+            any(
+                "--deepep-v2-mode direct is NVLink-only" in msg
+                and "--deepep-v2-mode hybrid" in msg
+                for msg in direct_logs.output
+            ),
+            direct_logs.output,
         )
+        for overrides in (
+            {"nnodes": 2, "deepep_v2_mode": "hybrid"},
+            {"nnodes": 1, "deepep_v2_mode": "direct"},
+        ):
+            with self.assertLogs(moe_hook.logger, level="WARNING") as logs:
+                handle_a2a_moe(self._args(moe_runner_backend="deep_gemm", **overrides))
+            self.assertFalse(
+                any(
+                    "--deepep-v2-mode direct is NVLink-only" in msg
+                    for msg in logs.output
+                ),
+                logs.output,
+            )
 
     def test_deterministic_inference_accepted(self):
         args = self._args(

@@ -210,6 +210,7 @@ class Serving(msgspec.Struct):
             "expects (e.g. enable_thinking, thinking, reasoning_effort). Per-request "
             "chat_template_kwargs takes precedence.",
             type_parser=json.loads,
+            resolvable=True,
         ),
     ] = None
     strip_thinking_cache: A[
@@ -218,7 +219,10 @@ class Serving(msgspec.Struct):
     ] = False
     enable_strict_thinking: A[
         bool,
-        "Enable strict token filtering during the thinking phase. Blocks model-specific excluded tokens (e.g., tool call markers) during reasoning. Requires a grammar backend that supports token filtering.",
+        Arg(
+            help="Enable strict token filtering during the thinking phase. Blocks model-specific excluded tokens (e.g., tool call markers) during reasoning. Requires a grammar backend that supports token filtering.",
+            resolvable=True,
+        ),
     ] = False
     tool_call_parser: A[Optional[str], Arg(no_cli=True, resolvable=True)] = None
     tool_server: A[

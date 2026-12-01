@@ -174,6 +174,90 @@ class TargetVerifyExecutor:
             else None
         )
         self._simulated_bonus_seed: Optional[int] = None
+        # SGLANG_DSPARK_OVERLAP_COMMIT_PROJ: side stream, its done event, and the
+        # (k_all, v_all) it computed for the step's commit_hidden.
+        self._commit_proj_stream: Optional[torch.cuda.Stream] = None
+        self._commit_proj_done: Optional[torch.cuda.Event] = None
+        self._pending_commit_kv: Optional[tuple] = None
+        self._num_commit_proj_overlapped = 0
+
+    def begin_commit_projection(
+        self,
+        *,
+        logits_output,
+        verify_window: VerifyWindow,
+        bs: int,
+        run_compact: bool,
+    ) -> None:
+        """SGLANG_DSPARK_OVERLAP_COMMIT_PROJ: right after the verify launch, run the
+        draft's projection of the verify hidden on a side stream.
+
+        The projection (fc, hidden_norm, stacked K/V projection, K norm, RoPE) reads
+        only the verify's hidden and positions, not the accept result; commit_hidden
+        then waits for it and only stores. Run it inside the draft context, like
+        commit_hidden. No-op (the commit projects inline) wherever the inline path is
+        not the plain eager DSpark one."""
+        self._pending_commit_kv = None
+        if (
+            run_compact
+            or self.kv_injector is None
+            or self.verify_epilogue is not None
+            or not envs.SGLANG_DSPARK_OVERLAP_COMMIT_PROJ.get()
+        ):
+            return
+        injector = self.kv_injector
+        model = injector.draft_model
+        hidden = logits_output.hidden_states
+        pool = injector.draft_model_runner.token_to_kv_pool
+        if (
+            not hasattr(model, "precompute_ctx_kv")
+            or hidden is None
+            or not hidden.is_cuda
+            or hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope")
+            # A TP-split or quantized fc runs a collective / non-plain GEMM: keep it on
+            # the main stream, in order with the other ranks' collectives.
+            or getattr(model, "fc_tp_columns", None) is not None
+            or getattr(model, "quantizable", False)
+            # A draft that overrides write_target_hidden_kv (inkling2_mtp, ...) does not
+            # take ctx_kv: keep it on the inline path.
+            or not getattr(
+                type(model).write_target_hidden_kv, "__qualname__", ""
+            ).startswith("DSparkDraftMixin.")
+        ):
+            return
+        # The same rows and positions commit_hidden hands to the injector.
+        stride = self.verify_num_draft_tokens
+        hidden = hidden.view(bs, stride, -1).reshape(-1, hidden.shape[-1])
+        positions = verify_window.positions_2d.reshape(-1).to(torch.int64)
+        if hidden.shape[0] > positions.shape[0]:
+            hidden = hidden[: positions.shape[0]]
+        main = torch.cuda.current_stream()
+        # Build the lazily cached weights (stacked K/V weight, fused-write bundle) on the
+        # main stream: first built on the side stream, the main stream's later readers
+        # (prefill commits) would have no ordering against that build.
+        model._fused_kv_write_bundle(pool)
+        model._stacked_ctx_kv_params()
+        if self._commit_proj_stream is None:
+            self._commit_proj_stream = torch.cuda.Stream(device=hidden.device)
+            self._commit_proj_done = torch.cuda.Event()
+        side = self._commit_proj_stream
+        side.wait_stream(main)
+        with torch.cuda.stream(side), torch.inference_mode():
+            kv = model.precompute_ctx_kv(
+                target_hidden=hidden, positions=positions, pool=pool
+            )
+            self._commit_proj_done.record(side)
+        if kv is None:
+            return
+        hidden.record_stream(side)
+        positions.record_stream(side)
+        self._pending_commit_kv = kv
+        self._num_commit_proj_overlapped += 1
+        if self._num_commit_proj_overlapped == 1:
+            logger.info(
+                "DSpark commit projection runs on a side stream, overlapping the "
+                "accept (first step)."
+            )
 
     def accept_and_finalize(
         self,
@@ -414,6 +498,15 @@ class TargetVerifyExecutor:
                 batch.req_pool_indices[:bs].view(-1, 1).expand(bs, vlen).reshape(-1)
             )
         cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
+        extra = {}
+        pending, self._pending_commit_kv = self._pending_commit_kv, None
+        if pending is not None:
+            # Join the side-stream projection; its tensors are read on this stream.
+            main = torch.cuda.current_stream()
+            main.wait_event(self._commit_proj_done)
+            for t in pending:
+                t.record_stream(main)
+            extra["precomputed_ctx_kv"] = pending
         self.kv_injector.inject_target_hidden(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,
@@ -422,6 +515,7 @@ class TargetVerifyExecutor:
             commit_lens=commit_lens,
             state_slot=state_slot,
             iteration_ids=verify_window.iteration_ids,
+            **extra,
         )
 
     def _run_ragged(

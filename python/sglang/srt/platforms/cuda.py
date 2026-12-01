@@ -2,6 +2,7 @@
 
 import logging
 import os
+import sys
 from contextlib import contextmanager
 from typing import Optional
 
@@ -111,3 +112,9 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
         supports_pynccl=True,
         supports_flashinfer=True,
     )
+
+    def on_destroy_model_parallel(self) -> None:
+        if "sglang.srt.models.ergo_megamoe" in sys.modules:
+            from sglang.srt.models.ergo_megamoe import destroy_ergo_megamoe_buffers
+
+            destroy_ergo_megamoe_buffers()
