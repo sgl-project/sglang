@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from functools import cache
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -21,6 +22,13 @@ if TYPE_CHECKING:
 _BUFFER_NAME = "ascend_ops_mega_moe"
 
 
+class _BufferRegistration(NamedTuple):
+    handle: Any
+    geometry: dict
+    capacity: int
+
+
+@cache
 def _mega_moe_ops():
     """Resolve (mega_moe, get_symm_buffer_for_mega_moe).
 
@@ -55,8 +63,6 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype, is_arch35
     if buffer is not None:
         return buffer
 
-    _, get_symm_buffer_for_mega_moe = _mega_moe_ops()
-
     buffers = get_buffer(_BUFFER_NAME, dict)
     geometry = dict(
         num_experts=config.num_experts,
@@ -74,23 +80,26 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype, is_arch35
         rank = torch.distributed.get_rank(state.group)
         if not backend.get_hccl_comm_name(rank, init_comm=True):
             raise RuntimeError("Failed to initialize the MegaMoE EP communicator")
-        buffer = get_symm_buffer_for_mega_moe(
+        _, create_buffer = _mega_moe_ops()
+        buffer = create_buffer(
             state.group,
             num_max_tokens_per_rank=capacity,
             max_recv_token_num=0,
             **geometry,
         )
-        buffers[state.group] = buffer, geometry, capacity
+        buffers[state.group] = _BufferRegistration(buffer, geometry, capacity)
     else:
-        buffer, registered_geometry, registered_capacity = registered
+        buffer = registered.handle
+        capacity_fits = (
+            capacity <= registered.capacity
+            if is_arch35
+            else capacity == registered.capacity
+        )
         # Arch35 accepts live row counts. Arch22 pads inputs to the registered capacity.
-        if registered_geometry != geometry or (
-            capacity != registered_capacity
-            and (capacity > registered_capacity or not is_arch35)
-        ):
+        if registered.geometry != geometry or not capacity_fits:
             raise ValueError(
                 "Incompatible MegaMoE buffer on the same EP group: "
-                f"registered {registered_geometry} (capacity {registered_capacity}), "
+                f"registered {registered.geometry} (capacity {registered.capacity}), "
                 f"requested {geometry} (capacity {capacity}). "
                 "For a speculative draft, select compatible phases with "
                 "--speculative-moe-ascend-ops-config."
@@ -105,8 +114,7 @@ def destroy_mega_moe_buffers() -> None:
     if buffers:
         torch.npu.synchronize()
         for key in list(buffers):
-            buffer, _, _ = buffers[key]
-            buffer.destroy()
+            buffers[key].handle.destroy()
             del buffers[key]
 
 

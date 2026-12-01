@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 from typing import Any
@@ -31,9 +30,11 @@ from sglang.srt.configs.moe_model_registry import (
 )
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
-from sglang.srt.layers.moe.utils import AscendOpsConfig
+from sglang.srt.hardware_backend.npu.moe.config import (
+    resolve_ascend_ops_speculative_draft as resolve_ascend_ops_speculative_draft,
+)
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
-from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.runtime_context import attn_dp_enabled_of
 from sglang.srt.utils.common import get_bool_env_var, parse_connector_type
 from sglang.srt.utils.device import is_gfx1250_supported, is_sm100_supported
 
@@ -327,113 +328,6 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
         )
 
 
-def _validate_dspark_mega_moe_geometry(
-    view: Any, target_modes: AscendOpsConfig, draft_modes: AscendOpsConfig
-) -> None:
-    """Bundled DeepSeek V4 MoE stages share the target's EP group."""
-    from sglang.srt.speculative.dspark_components.dspark_config import (
-        checkpoint_bundles_dspark_draft,
-        deepseek_v4_draft_stage_config,
-    )
-
-    if view.speculative_draft_model_path is not None and (
-        view.speculative_draft_model_path != view.model_path
-        or (view.speculative_draft_model_revision or "main")
-        != (view.revision or "main")
-    ):
-        return
-    model = model_config_of(view)
-    if model.hf_config.architectures[
-        0
-    ] != "DeepseekV4ForCausalLM" or not checkpoint_bundles_dspark_draft(
-        model.hf_config
-    ):
-        return
-    target = model.hf_text_config
-    draft = deepseek_v4_draft_stage_config(target)
-    target_geometry = (target.n_routed_experts, target.num_experts_per_tok)
-    draft_geometry = (draft.n_routed_experts, draft.num_experts_per_tok)
-    logger.info(
-        "DSpark routed experts/top-k: target=%s, draft=%s",
-        target_geometry,
-        draft_geometry,
-    )
-    if (
-        target_modes.uses_fused_op
-        and draft_modes.uses_fused_op
-        and target_geometry != draft_geometry
-    ):
-        overrides = {}
-        if draft_modes.prefill == "fused_op":
-            overrides["prefill"] = "alltoallv"
-        if draft_modes.decode == "fused_op":
-            overrides["decode"] = "low_latency"
-        raise ValueError(
-            "AscendOps MegaMoE uses one symmetric buffer per EP group. "
-            f"Target experts/top-k={target_geometry} ({target_modes.prefill}/{target_modes.decode}) "
-            f"and draft experts/top-k={draft_geometry} ({draft_modes.prefill}/{draft_modes.decode}) "
-            "cannot share it. To keep target MegaMoE, select non-fused draft phases, e.g. "
-            f"--speculative-moe-ascend-ops-config '{json.dumps(overrides)}'"
-        )
-
-
-def validate_ascend_ops_config(view: Any) -> dict:
-    """Validate and report the configuration for the Ascend Ops backend."""
-    a2a_backend = view.moe_a2a_backend
-    draft_a2a_backend = view.speculative_moe_a2a_backend
-    main_uses_ascend_ops = a2a_backend == "ascend_ops"
-    draft_uses_ascend_ops = (draft_a2a_backend or a2a_backend) == "ascend_ops"
-    ascend_ops_selected = main_uses_ascend_ops or draft_uses_ascend_ops
-    moe_ascend_ops_config = view.moe_ascend_ops_config
-
-    draft_override = view.speculative_moe_ascend_ops_config
-    if draft_override is not None and (
-        not draft_uses_ascend_ops
-        or (view.speculative_algorithm or "").upper() in ("", "NGRAM")
-    ):
-        raise ValueError(
-            "--speculative-moe-ascend-ops-config requires a speculative draft "
-            "using the ascend_ops backend."
-        )
-    if moe_ascend_ops_config is not None and not ascend_ops_selected:
-        raise ValueError(
-            "--moe-ascend-ops-config requires the main or speculative MoE backend "
-            f"to be ascend_ops; got main={a2a_backend!r}, "
-            f"draft={draft_a2a_backend!r}."
-        )
-    if not ascend_ops_selected:
-        return {}
-
-    if not get_platform().is_npu:
-        raise ValueError(
-            "--moe-a2a-backend ascend_ops is only supported on NPU "
-            "for both the main and speculative draft model."
-        )
-    try:
-        target = AscendOpsConfig.from_json_str(moe_ascend_ops_config)
-    except ValueError as exc:
-        raise ValueError(
-            f"Invalid --moe-ascend-ops-config for ascend_ops MoE backend: {exc}"
-        ) from exc
-    try:
-        draft = AscendOpsConfig.from_json_str(draft_override, base=target)
-    except ValueError as exc:
-        raise ValueError(f"Invalid --speculative-moe-ascend-ops-config: {exc}") from exc
-    logger.info(
-        "AscendOps MoE config: target=%s, draft=%s",
-        target if main_uses_ascend_ops else None,
-        draft if draft_uses_ascend_ops and view.speculative_algorithm else None,
-    )
-    if (
-        main_uses_ascend_ops
-        and draft_uses_ascend_ops
-        and (target.uses_fused_op or draft.uses_fused_op)
-        and (view.speculative_algorithm or "").upper() == "DSPARK"
-    ):
-        _validate_dspark_mega_moe_geometry(view, target, draft)
-    return {}
-
-
 def handle_a2a_moe(server_args: Any):
     # The backend overrides and the ep_size=tp_size adjustments moved to
     # the resolution pipeline (arg_groups/overrides.py:
@@ -457,7 +351,6 @@ def handle_a2a_moe(server_args: Any):
     # pipeline (arg_groups/overrides.py: _a2a_fusion_adjustments),
     # invoked here at the legacy write slots.
     run_post_process_pass(server_args, _a2a_fusion_adjustments)
-    run_post_process_pass(server_args, validate_ascend_ops_config)
 
     a2a_backend = resolved_view(server_args).moe_a2a_backend
     if cfg.enable_waterfill:
@@ -791,23 +684,6 @@ def validate_deepep_v2_speculative_draft(server_args: Any) -> None:
             "DeepEP v2 MoE is not validated as a speculative draft backend. "
             "Select another --speculative-moe-a2a-backend."
         )
-
-
-def resolve_ascend_ops_speculative_draft(view: Any) -> dict:
-    """Keep the Ascend Ops target and speculative backends consistent."""
-    if view.moe_a2a_backend == "ascend_ops":
-        if view.speculative_moe_a2a_backend != "ascend_ops":
-            logger.info(
-                "The main MoE backend is ascend_ops; setting the speculative "
-                "draft MoE backend to ascend_ops."
-            )
-        return {"speculative_moe_a2a_backend": "ascend_ops"}
-
-    assert view.speculative_moe_a2a_backend != "ascend_ops", (
-        "The speculative draft MoE backend cannot be ascend_ops when the main "
-        f"MoE backend is {view.moe_a2a_backend!r}."
-    )
-    return {}
 
 
 def required_deepep_v2_prefill_tokens_per_rank(server_args: Any) -> int:
