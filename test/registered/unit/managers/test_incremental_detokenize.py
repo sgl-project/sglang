@@ -11,6 +11,7 @@ from sglang.srt.environ import envs
 from sglang.srt.managers import multi_tokenizer_mixin
 from sglang.srt.managers.detokenizer_manager import DetokenizerManager
 from sglang.srt.managers.incremental_detokenize import (
+    EMPTY_TEXT_COMMIT_LEN,
     DetokenizeHeader,
     DetokenizeStateTable,
 )
@@ -194,6 +195,29 @@ class TestDetokenizeState(CustomTestCase):
         self.assertEqual(out.output_strs, ["7."])
         self.assertEqual(out.http_worker_ipcs, ["worker-b"])
         self.assertEqual(list(detok.detokenize_state_table.get("r").decode_ids), [6, 7])
+
+    def test_a_long_run_of_skipped_special_tokens_keeps_the_window_short(self):
+        """Ids that decode to no text (e.g. ignore_eos padding) must not make
+        every step re-decode the whole run, and the text around them is unchanged."""
+        detok = _detokenizer()
+        sent = {}
+        run = 10 * EMPTY_TEXT_COMMIT_LEN
+        steps = [([3], _header([1]), False)]
+        steps += [([SPECIAL], None, False)] * run
+        steps += [([4], None, False), ([5], None, True)]
+
+        texts, windows = [], []
+        for ids, header, finished in steps:
+            out = detok.handle_batch_token_id_out(
+                _output(sent, [("r", ids, header, finished)])
+            )
+            texts += out.output_strs
+            s = detok.detokenize_state_table.get("r")
+            if s is not None:
+                windows.append(len(s.decode_ids) - s.surr_offset)
+
+        self.assertEqual(texts, ["3."] + [""] * run + ["4.", "5."])
+        self.assertLessEqual(max(windows), 2 * EMPTY_TEXT_COMMIT_LEN + 2)
 
     def test_a_row_without_state_drops_only_its_text(self):
         """A row still in flight when its request was released (overlap scheduling)

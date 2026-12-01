@@ -21,6 +21,11 @@ logger = logging.getLogger(__name__)
 
 PROMPT_TAIL_LEN = 5
 
+# A window of ids that decodes to no text (skipped special tokens, e.g. the
+# padding after the answer under ignore_eos) is committed once it is longer than
+# this, so each step does not re-decode the whole run.
+EMPTY_TEXT_COMMIT_LEN = 16
+
 DETOKENIZER_MAX_STATES = envs.SGLANG_DETOKENIZER_MAX_STATES.get()
 
 
@@ -220,8 +225,13 @@ class DetokenizeState(msgspec.Struct):
             # in a prior "�" recovery step; we skip it from this step's
             # emission so we don't double-send.
             pending = self.sent_offset - self.decoded_text_len
-            if new_text and not new_text.endswith("�"):
-                # Clean text: commit to decoded_text and advance offsets.
+            empty_run = (
+                not new_text
+                and len(self.decode_ids) - self.surr_offset > EMPTY_TEXT_COMMIT_LEN
+            )
+            if (new_text or empty_run) and not read_text.endswith("�"):
+                # Clean text, or a long run that decodes to no text: commit
+                # to decoded_text and advance offsets.
                 self.append_decoded_text(new_text)
                 self.surr_offset = self.read_offset
                 self.read_offset = len(self.decode_ids)
