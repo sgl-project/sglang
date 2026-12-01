@@ -725,21 +725,25 @@ class ZImageTransformerBlock(nn.Module):
         attention_input: Optional[torch.Tensor] = None,
         next_attention_norm: Optional[tuple[torch.Tensor, nn.Module]] = None,
     ):
-        """``modulation`` is this block's ``adaLN_modulation(adaln_input)`` when
-        the model computed every block's in one GEMM. ``attention_input`` is
+        """``modulation`` is this block's ``adaLN_modulation(adaln_input)``, with
+        1 already added to both scale chunks, when the model computed every
+        block's in one GEMM. ``attention_input`` is
         ``attention_norm1(x) * scale_msa`` when the previous block computed it;
         with ``next_attention_norm`` (the next block's ``scale_msa`` and
         ``attention_norm1``), returns ``(x, next block's attention_input)``."""
         if self.modulation:
             assert adaln_input is not None
             if modulation is not None:
-                scale_msa_gate = modulation
+                scale_msa, gate_msa, scale_mlp, gate_mlp = modulation.unsqueeze(
+                    1
+                ).chunk(4, dim=2)
             else:
                 scale_msa_gate, _ = self.adaLN_modulation(adaln_input)
-            scale_msa, gate_msa, scale_mlp, gate_mlp = scale_msa_gate.unsqueeze(
-                1
-            ).chunk(4, dim=2)
-            scale_msa = 1.0 + scale_msa
+                scale_msa, gate_msa, scale_mlp, gate_mlp = scale_msa_gate.unsqueeze(
+                    1
+                ).chunk(4, dim=2)
+                scale_msa = 1.0 + scale_msa
+                scale_mlp = 1.0 + scale_mlp
 
             # Attention block
             peer_partials = self.enable_zimage_native_norm_fusion
@@ -765,7 +769,7 @@ class ZImageTransformerBlock(nn.Module):
                 gate_msa,
                 x,
                 self.attention_norm2,
-                1.0 + scale_mlp,
+                scale_mlp,
                 self.ffn_norm1,
             )
             if fused:
@@ -777,7 +781,7 @@ class ZImageTransformerBlock(nn.Module):
                     gate_msa,
                     x,
                     self.attention_norm2,
-                    1.0 + scale_mlp,
+                    scale_mlp,
                     self.ffn_norm1,
                     self.enable_zimage_native_norm_fusion,
                 )
@@ -1547,11 +1551,15 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         modulations = torch.nn.functional.linear(adaln_input, weight, bias)
         # [b, layers * 4 * dim] -> [layers, b, 4 * dim]: each block's slice is
         # contiguous, which the fused norm kernels index by batch row.
-        return tuple(
+        modulations = (
             modulations.view(adaln_input.shape[0], len(self.layers), -1)
             .transpose(0, 1)
             .contiguous()
         )
+        # The chunks are (scale_msa, gate_msa, scale_mlp, gate_mlp); the blocks
+        # use 1 + scale.
+        modulations.view(*modulations.shape[:2], 4, -1)[:, :, 0::2] += 1.0
+        return tuple(modulations)
 
     def _get_unified_freqs_cis(
         self,
@@ -2012,7 +2020,7 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             if modulations is not None and index + 1 < len(self.layers):
                 next_scale = modulations[index + 1].unsqueeze(1).chunk(4, dim=2)[0]
                 next_attention_norm = (
-                    1.0 + next_scale,
+                    next_scale,
                     self.layers[index + 1].attention_norm1,
                 )
             unified = layer(
