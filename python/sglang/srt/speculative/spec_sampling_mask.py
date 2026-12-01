@@ -14,7 +14,7 @@ from sglang.srt.speculative.dflash_utils import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
@@ -74,10 +74,10 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
     ) -> SpeculativeSamplingMaskCapture | None:
         """Rebuild the verified target policy after acceptance; returns None
         when no request in the batch asked for sampling masks."""
-        if sampling_info is None or sampling_info.sampling_mask_batch_indices is None:
+        if sampling_info.sampling_mask_batch_indices is None:
             return None
         target_probs = None
-        if not sampling_info.is_all_greedy:
+        if not sampling_info.facts.all_greedy:
             target_probs = build_speculative_verify_target_probs(
                 next_token_logits=next_token_logits,
                 sampling_info=sampling_info,
