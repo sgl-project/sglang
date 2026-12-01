@@ -6,10 +6,11 @@
 #   * GLM-5.3-W8A8 1P1D 16p PCP dummy with the L3 Mooncake store (perf:
 #     host/storage HiCache hit rates).
 # Both run on 2 NPU nodes (1 prefill + 1 decode) plus one router node and load
-# random dummy weights instead of the 32p checkpoint. Metrics land in the
-# versioned shared-disk layout (/root/.cache/tests/output/...) consumed by the
-# data dashboard, and are also uploaded as workflow artifacts for direct
-# download.
+# random dummy weights instead of the 32p checkpoint; the dummy-specific
+# overrides (expert shrink, HiCache layout) live in each case file. Metrics
+# land in the versioned shared-disk layout (/root/.cache/tests/output/...)
+# consumed by the data dashboard, and are also uploaded as workflow artifacts
+# for direct download.
 #
 name: Release Model Data (NPU)
 
