@@ -108,6 +108,10 @@ def test_offline_idle_host_work_is_counted_once(
             return self.now
 
     class Scheduler:
+        server_args = SimpleNamespace(disaggregation_mode="null")
+        disagg_decode_prealloc_queue = None
+        disagg_decode_transfer_queue = None
+
         def __init__(self):
             pass
 
@@ -115,6 +119,9 @@ def test_offline_idle_host_work_is_counted_once(
             pass
 
         def get_new_batch_prefill(self):
+            return None
+
+        def get_new_prebuilt_batch(self):
             return None
 
         def run_batch(self, batch):
