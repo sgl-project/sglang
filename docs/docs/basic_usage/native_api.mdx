@@ -83,12 +83,12 @@ The response includes `rid`, `cancellation_id`, `status`, `reason`, and `complet
 | --- | --- | --- |
 | 200 | `retired` | The captured request instance has finished, has no in-flight scheduler steps or request-owned pool rows/state, and is absent from live scheduler holders. |
 | 202 | `pending` | The wait expired before retirement was confirmed. Retry using the same cancellation ID. |
-| 409 | `unknown` | There is no confirmed result for the request instance, for example because it left the scheduler before the cancellation arrived. |
+| 409 | `unknown` | Retirement is not established: no captured live instance was found, cancellation dispatch failed, or the scheduler's receipt table is full. The request may still be running. |
 | 422 | `unsupported` | Receipts are disabled or the request/configuration is outside the supported scope. This operation does not cancel the request. |
 
 `retired` does not attest device-wide CUDA idleness, native preprocessing completion, or eviction of prefix-cache-owned KV pages. An ordinary generation terminal message or a disconnected HTTP waiter cannot establish retirement.
 
-Retries share the original captured request instance, even after generation output cleanup or reuse of the same `rid`. This also applies to `unknown` and `unsupported` results. Reusing a cancellation ID with a different `rid` returns HTTP 400. The process-local retry window is five minutes from the first operation; use a new cancellation ID for each new operation. Do not retry an old cancellation ID after that window or across a server restart. Receipt storage is bounded to 256 operations per tokenizer process; completed receipts retain their bindings until expiry. A full registry rejects new operations with HTTP 400 without canceling them. A wait timeout or client disconnect leaves the shared receipt intact.
+Retries share the original captured request instance, even after generation output cleanup or reuse of the same `rid`. This also applies to `unknown` and `unsupported` results. Reusing a cancellation ID with a different `rid` returns HTTP 400. The process-local retry window is five minutes from the first operation; use a new cancellation ID for each new operation. Do not retry an old cancellation ID after that window or across a server restart. Receipt storage is bounded to 256 operations per tokenizer process and 256 per scheduler; completed receipts retain their bindings until expiry. A full tokenizer registry rejects new operations with HTTP 400 without canceling them, while a full scheduler table returns HTTP 409 `unknown` without confirming cancellation. A wait timeout or client disconnect leaves the shared receipt intact.
 
 ## Get Model Info
 

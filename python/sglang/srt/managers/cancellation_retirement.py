@@ -31,13 +31,13 @@ class CancellationRetirementRegistry:
 
     def _expire(self):
         now = time.monotonic()
-        expired = [
-            key
-            for key, receipt in self._receipts.items()
-            if now - receipt.created >= self.ttl_seconds
-        ]
-        for key in expired:
-            receipt = self._receipts.pop(key)
+        # Dict preserves creation order and every entry has the same TTL, so
+        # the first unexpired receipt ends the check without scanning later ones.
+        while self._receipts:
+            key, receipt = next(iter(self._receipts.items()))
+            if now - receipt.created < self.ttl_seconds:
+                break
+            self._receipts.pop(key)
             if not receipt.result.done():
                 receipt.result.set_result(
                     CancellationRetirementOutput(

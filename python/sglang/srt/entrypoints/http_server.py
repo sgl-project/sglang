@@ -142,7 +142,7 @@ from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
 from sglang.srt.managers.io_struct import (
-    AbortReq,
+    AbortRequestHttpInput,
     AttachHiCacheStorageReqInput,
     BeginWeightUpdateReqInput,
     CheckWeightsReqInput,
@@ -1741,7 +1741,9 @@ async def configure_logging(
 
 
 @app.post("/abort_request")
-async def abort_request(obj: Annotated[AbortReq, Body()], request: Request):
+async def abort_request(
+    obj: Annotated[AbortRequestHttpInput, Body()], request: Request
+):
     """Abort a request."""
     try:
         if obj.wait_for_retirement:
