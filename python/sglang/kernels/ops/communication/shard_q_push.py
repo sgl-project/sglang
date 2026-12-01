@@ -75,7 +75,11 @@ def push_rows_to_peers(
     contiguous) at rows ``[0, count)`` of its buffer, ``dst_col_bytes`` into
     each row of ``dst_stride_bytes``. ``peer_ptrs`` int64 and ``bounds`` int32
     are device tensors of ``world`` and ``world + 1`` entries."""
-    width = src[0].numel() * src.element_size() // 4
+    if max_count == 0 or src.shape[0] == 0:
+        return
+    row_bytes = src[0].numel() * src.element_size()
+    assert row_bytes % 4 == 0 and dst_stride_bytes % 4 == 0 and dst_col_bytes % 4 == 0
+    width = row_bytes // 4
     world = peer_ptrs.shape[0]
     grid = (max_count, world, triton.cdiv(width, _BLOCK))
     _push_rows_kernel[grid](
@@ -97,6 +101,8 @@ def push_cols_to_peers(
     count, world = src.shape[0], src.shape[1]
     if count == 0:
         return
-    width = src[0, 0].numel() * src.element_size() // 4
+    col_bytes = src[0, 0].numel() * src.element_size()
+    assert col_bytes % 4 == 0
+    width = col_bytes // 4
     grid = (count * world, triton.cdiv(width, _BLOCK))
     _push_cols_kernel[grid](_words(src), peer_ptrs, row0, width, world, BLOCK=_BLOCK)

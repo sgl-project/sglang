@@ -2282,6 +2282,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     ) -> Optional[_IndexerTpSplit]:
         # Every input is identical across the group, so all ranks take the same
         # branch and the all-gather cannot diverge.
+        if self.dsa_enable_prefill_cp or is_cp_active(forward_batch):
+            return None
         if shard_q_bounds is not None:
             # The backend's ShardQ attends this rank's rows only: score the same
             # rows and keep the top-k local, with no gather.
@@ -2292,8 +2294,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 group, shard_q_bounds[rank], shard_q_bounds[rank + 1], sizes, False
             )
         if not (_is_cuda or _is_gfx95_supported) or self.tp_split_min_rows is None:
-            return None
-        if self.dsa_enable_prefill_cp or is_cp_active(forward_batch):
             return None
         # gfx950 breakable-graph replay keeps the capture mode on while this runs eagerly.
         if (get_is_capture_mode() and not _is_gfx95_supported) or (

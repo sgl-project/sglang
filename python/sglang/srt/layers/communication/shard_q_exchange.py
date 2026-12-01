@@ -84,12 +84,12 @@ class ShardQExchange:
         return storage[: rows * row_bytes].view(out.dtype).view(rows, heads, dim)
 
 
-_exchanges: dict[int, Optional[ShardQExchange]] = {}
+_exchanges: dict[tuple[int, str], Optional[ShardQExchange]] = {}
 
 
 def get_shard_q_exchange(group: dist.ProcessGroup) -> Optional[ShardQExchange]:
     """The group's exchange, or None without symmetric memory (NCCL fallback)."""
-    key = id(group)
+    key = (id(group), getattr(group, "group_name", ""))
     if key not in _exchanges:
         try:
             probe = symm_mem.empty(16, dtype=torch.uint8, device="cuda")
@@ -102,8 +102,14 @@ def get_shard_q_exchange(group: dist.ProcessGroup) -> Optional[ShardQExchange]:
         if ok.item():
             try:
                 symm_mem.rendezvous(probe, group)
-                exchange = ShardQExchange(group)
+                rdv_ok = 1
             except Exception:
-                pass
+                rdv_ok = 0
+            # Agree across the group so an asymmetric rendezvous failure cannot
+            # split ranks between symmetric-memory and NCCL fallback.
+            ok.fill_(rdv_ok)
+            dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
+            if ok.item():
+                exchange = ShardQExchange(group)
         _exchanges[key] = exchange
     return _exchanges[key]

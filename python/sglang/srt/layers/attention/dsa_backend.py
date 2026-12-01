@@ -1057,6 +1057,7 @@ class DeepseekSparseAttnBackend(
             self._prims_ts is not None
             and self.dsa_prefill_impl == "prims_ts"
             and self._shard_q_world > 1
+            and not is_dsa_enable_prefill_cp()
         )
         self._shard_q_even_bounds: dict[int, torch.Tensor] = {}
         if self._prims_ts_prefill_shard_q:
@@ -5193,6 +5194,7 @@ class DeepseekSparseAttnBackend(
                 row_plan=row_plan,
                 shard_q=is_prefill
                 and forward_batch.forward_mode.is_extend_without_speculative()
+                and not is_cp_active(forward_batch)
                 and not torch.cuda.is_current_stream_capturing(),
             )
 
@@ -5351,7 +5353,9 @@ class DeepseekSparseAttnBackend(
         the batch stays replicated or the group has no symmetric memory."""
         if (
             not self._prims_ts_prefill_shard_q
+            or self.use_mha
             or not forward_batch.forward_mode.is_extend_without_speculative()
+            or is_cp_active(forward_batch)
             or forward_batch.seq_lens_cpu is None
             or sum(extend_lens) < _PRIMS_TS_SHARD_Q_MIN_ROWS
             or envs.SGLANG_DSA_TOPK_BROADCAST.get()

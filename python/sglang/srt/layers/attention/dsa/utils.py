@@ -211,8 +211,10 @@ def sparse_attention_balanced(
     row_kv = _extend_row_kv(seq_lens_cpu, extend_lens, bounds[-1])
     if row_kv is None:
         return False
-    cum = torch.cumsum(row_kv.clamp_(max=top_k) + top_k, 0)
-    block = torch.diff(cum[torch.tensor(bounds[1:]) - 1], prepend=cum.new_zeros(1))
+    cum = torch.cat(
+        [row_kv.new_zeros(1), torch.cumsum(row_kv.clamp_(max=top_k) + top_k, 0)]
+    )
+    block = torch.diff(cum[torch.tensor(bounds, dtype=torch.int64)])
     return block.max().item() * (len(bounds) - 1) <= tolerance * cum[-1].item()
 
 

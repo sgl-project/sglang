@@ -32,6 +32,8 @@ def swap_leading_dims(src: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
     assert src.is_contiguous() and out.is_contiguous()
     a, b = src.shape[0], src.shape[1]
     assert out.shape[0] == b and out.shape[1] == a and out.shape[2:] == src.shape[2:]
+    if src.numel() == 0:
+        return out
     # Byte view: the copy is dtype-agnostic and fp8 rows get 16-byte accesses.
     src_bytes = src.view(torch.uint8).view(a * b, -1)
     out_bytes = out.view(torch.uint8).view(a * b, -1)

@@ -48,6 +48,12 @@ class TestDsaShardQBounds(CustomTestCase):
             sparse_attention_balanced(bounds, torch.tensor([16384]), [100], TOP_K)
         )
 
+    def test_empty_leading_block_is_not_balanced(self):
+        bounds = [0, 0, 2048, 4096, 6144, 8192, 10240, 12288, 16384]
+        self.assertFalse(
+            sparse_attention_balanced(bounds, torch.tensor([200000]), [16384], TOP_K)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
