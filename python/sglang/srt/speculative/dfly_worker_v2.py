@@ -257,8 +257,7 @@ class DFlyWorkerV2(BaseSpecWorker):
         new_seq_lens = accept.new_seq_lens
         if on_publish is not None:
             on_publish(new_seq_lens)
-        # Each request's last committed row, b * width + accept_lens - 1: a
-        # first-row cut commits row 0.
+        # Last committed row per request, b * width + accept_lens - 1.
         source_rows = (
             torch.arange(-1, bs * width - 1, width, device=self.device)
             + accept.accept_lens
