@@ -10,6 +10,28 @@ GPU. ``--sizes`` is the message sizes in bytes. Each is timed as a bf16 tensor.
 ``allreduce_configs_eager.json`` for ``SGLANG_TUNED_EAGER_CONFIG``.
 ``--graph 1`` times calls captured into a CUDA graph and writes
 ``allreduce_configs_graph.json`` for ``SGLANG_TUNED_GRAPH_CONFIG``.
+
+How a run goes. Every rank runs all of it, on its own GPU, unless a step says
+rank 0:
+
+    torchrun --nproc_per_node=8
+      |
+      +-- rank r on GPU r (r = 0..7): the same program in every process
+            |
+            main()
+              1. parse and check the arguments
+              2. _init_distributed: set_device(LOCAL_RANK), then
+                 init_process_group("nccl")
+              3. check that --tp equals the number of processes
+              4. run_allreduce_tuning -> tune_allreduce
+                   for each size, for each backend:
+                     barrier -> _agree -> pass 1 timing -> _combine_ranks
+                     -> pass 2 timing (eager only) -> _combine_ranks
+                     -> keep the smallest time
+                   the ranks meet at every barrier and _combine_ranks
+              5. rank 0 only: print the progress, write
+                 allreduce_configs_<mode>.json and print the summary
+              6. destroy_process_group
 """
 
 from __future__ import annotations

@@ -85,11 +85,11 @@ DEFAULT_NUM_WARMUP = 20
 # are brought back in step every this many calls or replays.
 _SYNC_EVERY = 10
 
-# Queue-filled pass (device time). Before each burst of calls a spin kernel
-# keeps the GPU busy, so the host queues the whole burst ahead of the GPU and
+# Queue-filled pass (device time). Before each subiteration of calls a spin kernel
+# keeps the GPU busy, so the host queues the whole subiteration ahead of the GPU and
 # the event spans hold kernel time without launch gaps. The spin lasts
-# ``_SPIN_SAFETY`` times the host time to queue a burst, and at least
-# ``_SPIN_MIN_US``. A burst counts as late when queueing it took more than
+# ``_SPIN_SAFETY`` times the host time to queue a subiteration, and at least
+# ``_SPIN_MIN_US``. A subiteration counts as late when queueing it took more than
 # ``_SPIN_LATE_FRACTION`` of the spin.
 _SPIN_SAFETY = 4
 _SPIN_MIN_US = 500.0
@@ -369,10 +369,10 @@ def _time_eager(
     #   - If the GPU is idle, the span also includes the end-event latency,
     #     which dispatch does not.
     # Device time comes from a queue-filled spin kernel instead: a spin
-    # kernel is launched before each burst of calls, so the calls queue
+    # kernel is launched before each subiteration of calls, so the calls queue
     # behind it and the event spans show kernel time without launch gaps.
     # See ``_time_eager_queued``. The spin has the same length on every rank,
-    # and a burst is small enough to fit in the launch queue.
+    # and a subiteration is small enough to fit in the launch queue.
     return event_us, dispatch
 
 
@@ -395,19 +395,19 @@ def _spin_cycles_per_us() -> float:
     return cycles / (start.elapsed_time(end) * 1000)
 
 
-def _queued_burst(sync_every: int) -> int:
+def _queued_subiteration(sync_every: int) -> int:
     """Calls per spin kernel in the queue-filled pass.
 
-    It is the barrier interval, so that every burst starts together on every
-    rank. At least 2, because the first call of each burst is dropped.
+    It is the barrier interval, so that every subiteration starts together on every
+    rank. At least 2, because the first call of each subiteration is dropped.
     """
     return max(2, sync_every or _SYNC_EVERY)
 
 
 def _queued_sample_count(num_iters: int, sync_every: int) -> int:
-    """How many samples the queue-filled pass keeps: every call but the first of a burst."""
-    burst = _queued_burst(sync_every)
-    return num_iters - (num_iters + burst - 1) // burst
+    """How many samples the queue-filled pass keeps: every call but the first of a subiteration."""
+    subiteration = _queued_subiteration(sync_every)
+    return num_iters - (num_iters + subiteration - 1) // subiteration
 
 
 def _time_eager_queued(
@@ -420,50 +420,50 @@ def _time_eager_queued(
 ) -> List[float]:
     """Device microseconds of each call, with the launch queue kept ahead of the GPU.
 
-    The calls run in bursts. Each burst starts with a spin kernel of
-    ``spin_us``, so the GPU is busy while the host launches the whole burst.
+    The calls run in subiterations. Each subiteration starts with a spin kernel of
+    ``spin_us``, so the GPU is busy while the host launches the whole subiteration.
     The calls then run one after the other on the GPU, and each event pair
     spans only that call's kernels, with no launch gap before it.
 
-    The first call of every burst is dropped. The ranks leave the barrier
+    The first call of every subiteration is dropped. The ranks leave the barrier
     some microseconds apart, so the spins end apart, and the first all-reduce
-    of the burst waits for the last rank. ``_queued_sample_count`` is the
+    of the subiteration waits for the last rank. ``_queued_sample_count`` is the
     number of samples returned.
     """
     import torch
 
-    burst = _queued_burst(sync_every)
+    subiteration = _queued_subiteration(sync_every)
     spin_cycles = int(spin_us * cycles_per_us)
     starts = [torch.cuda.Event(enable_timing=True) for _ in range(num_iters)]
     ends = [torch.cuda.Event(enable_timing=True) for _ in range(num_iters)]
     late = 0
-    bursts = 0
+    subiterations = 0
     barrier()
-    for begin in range(0, num_iters, burst):
-        bursts += 1
+    for begin in range(0, num_iters, subiteration):
+        subiterations += 1
         t0 = time.perf_counter()
         torch.cuda._sleep(spin_cycles)
-        for i in range(begin, min(begin + burst, num_iters)):
+        for i in range(begin, min(begin + subiteration, num_iters)):
             starts[i].record()
             step()
             ends[i].record()
         if (time.perf_counter() - t0) * 1e6 > _SPIN_LATE_FRACTION * spin_us:
             late += 1
         # ``barrier`` also synchronizes this rank's GPU, so every event of the
-        # burst has completed when it returns.
+        # subiteration has completed when it returns.
         barrier()
     if late:
         logger.warning(
             "The %.0f us spin was too short to hide the launches in %d of %d "
-            "bursts, so the device time may include launch gaps.",
+            "subiterations, so the device time may include launch gaps.",
             spin_us,
             late,
-            bursts,
+            subiterations,
         )
     return [
         starts[i].elapsed_time(ends[i]) * 1000
         for i in range(num_iters)
-        if i % burst != 0
+        if i % subiteration != 0
     ]
 
 
@@ -1370,7 +1370,7 @@ def tune_allreduce(
                 if queued_pass and n_device > 0 and t is not None and dispatch_t is not None:
                     spin_us = max(
                         _SPIN_MIN_US,
-                        _SPIN_SAFETY * _queued_burst(sync_every) * dispatch_t,
+                        _SPIN_SAFETY * _queued_subiteration(sync_every) * dispatch_t,
                     )
                     device: Optional[List[float]]
                     try:
