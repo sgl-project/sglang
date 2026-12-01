@@ -1781,8 +1781,11 @@ class HybridFp8NvFp4Config(Fp8Config):
         if isinstance(layer, FusedMoE):
             if not self.nvfp4_config.is_layer_excluded(prefix):
                 return ModelOptNvFp4FusedMoEMethod(self.nvfp4_config)
-            # Fall back to MXFP4 for MTP MoE layers
+            # Fall back to MXFP4 for draft MoE layers.
             if self.is_fp4_experts:
+                if get_platform().is_sm90 and get_moe_runner_backend().is_marlin():
+                    return super().get_quant_method(layer, prefix)
+
                 from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
                 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
                     Mxfp4FlashinferTrtllmMoEMethod,
