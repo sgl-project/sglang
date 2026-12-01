@@ -17,6 +17,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.layers.attention.qsa.metadata import pending_ring_rows
+
 
 @triton.jit
 def _qsa_graph_layout_kernel(
@@ -93,6 +95,7 @@ def _qsa_graph_row_metadata_kernel(
     extend_len,
     seq_offset,
     MODE: tl.constexpr,
+    RING: tl.constexpr,  # pending-ring rows per request (pending_ring_rows(RATIO))
 ):
     row = tl.program_id(0)
     if MODE == 0 or MODE == 1:
@@ -128,11 +131,11 @@ def _qsa_graph_row_metadata_kernel(
         tl.store(write_locs_ptr + row, write_loc)
 
         tl.store(logical_positions_ptr + row, current)
-        tl.store(state_slots_ptr + row, req * RATIO + (current % RATIO).to(tl.int64))
+        tl.store(state_slots_ptr + row, req * RING + (current % RING).to(tl.int64))
         ring_base = row.to(tl.int64) * RATIO
         for k in tl.static_range(RATIO):
             member = tl.maximum(current - (RATIO - 1 - k), 0)
-            slot = req * RATIO + (member % RATIO).to(tl.int64)
+            slot = req * RING + (member % RING).to(tl.int64)
             tl.store(ring_locs_ptr + ring_base + k, slot.to(tl.int32))
 
     # Page-table entries are the request's FULL-KV page ids, read from the
@@ -217,6 +220,7 @@ def launch_graph_metadata(
         extend_len=extend_len,
         seq_offset=seq_offset,
         MODE=mode,
+        RING=pending_ring_rows(indexer.compress_ratio),
         num_warps=1,
     )
 
@@ -233,6 +237,7 @@ def _qsa_draft_graph_metadata_kernel(
     MAX_PAGES: tl.constexpr,
     RATIO: tl.constexpr,
     FULL_PAGE: tl.constexpr,
+    RING: tl.constexpr,
 ):
     for step in tl.static_range(len(buffers)):
         if tl.program_id(2) == step:
@@ -260,6 +265,7 @@ def _qsa_draft_graph_metadata_kernel(
                 extend_len=0,
                 seq_offset=step + 1,
                 MODE=0,
+                RING=RING,
             )
 
 
@@ -303,5 +309,6 @@ def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_paddin
         max_pages,
         ratio,
         full_page,
+        pending_ring_rows(ratio),
         num_warps=1,
     )

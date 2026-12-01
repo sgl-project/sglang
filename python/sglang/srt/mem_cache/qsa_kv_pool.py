@@ -163,14 +163,24 @@ class QSATokenToKVPool(HybridLinearKVPool):
         self.qsa_compressed_capacity = -(state_size // -self.qsa_compress_ratio)
         # Pre-compression index-K state is a per-request ring, not a per-token cache:
         # only the pending group's ``ratio`` members must survive a forward,
-        # addressed as ``req_pool_idx * ratio + position % ratio``.
-        # Request slot 0 is never allocated, so rows [0, ratio) are the inert dump.
+        # addressed as ``req_pool_idx * ring + position % ring`` (ring = pending_ring_rows).
+        # Request slot 0 is never allocated, so rows [0, ring) are the inert dump.
         if num_request_slots <= 0:
             raise ValueError(
                 f"QSA pending ring needs request slots, got {num_request_slots}"
             )
         self.qsa_num_request_slots = int(num_request_slots)
-        ring_slots = self.qsa_num_request_slots * self.qsa_compress_ratio
+        from sglang.srt.layers.attention.qsa.metadata import pending_ring_rows
+
+        # Rows per request: ratio, or a deeper ring (SGLANG_QSA_PENDING_RING_GROUPS) so a
+        # speculative forward's later rows cannot overwrite the group it completes.
+        self.qsa_pending_ring_rows = pending_ring_rows(self.qsa_compress_ratio)
+        ring_slots = self.qsa_num_request_slots * self.qsa_pending_ring_rows
+        logger.info(
+            "QSA pending index-key ring: %d rows per request (ratio %d)",
+            self.qsa_pending_ring_rows,
+            self.qsa_compress_ratio,
+        )
         # These buffers participate in Mooncake PD transfer just like the base
         # KV and Mamba pools.  Keep their allocation in the same memory-saver
         # and Mooncake custom-pool regions; otherwise MNNVL cannot resolve the
@@ -283,7 +293,7 @@ class QSATokenToKVPool(HybridLinearKVPool):
         tensors = [*self.qsa_key_state_buffer_pool, self.qsa_rope_position_buffer]
         return self._get_paged_state_buf_infos(
             tensors,
-            self.qsa_compress_ratio,
+            self.qsa_pending_ring_rows,
         )
 
     def get_qsa_pending_state_layer_ids(self):

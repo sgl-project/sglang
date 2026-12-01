@@ -6,6 +6,7 @@ contains only fields and transforms consumed by the indexer.
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Tuple
 
 import msgspec
@@ -240,6 +241,17 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
         )
 
 
+# Pending-ring depth in compression groups (1 = one group, the original layout). A paged forward of T
+# rows per request completes a group and then writes T - 1 - j later rows; with one group those land on
+# the group's older members before it is compressed. ratio * groups >= T + ratio - 1 keeps them apart.
+QSA_PENDING_RING_GROUPS = max(1, int(os.environ.get("SGLANG_QSA_PENDING_RING_GROUPS", "1") or 1))
+
+
+def pending_ring_rows(compress_ratio: int) -> int:
+    """Pending-ring rows per request slot."""
+    return compress_ratio * QSA_PENDING_RING_GROUPS
+
+
 def build_pending_ring_slots(
     *,
     token_to_batch_idx: torch.Tensor,
@@ -249,17 +261,19 @@ def build_pending_ring_slots(
     compress_ratio: int,
     is_extend: bool,
 ) -> torch.Tensor:
-    """Pending-ring slot ``req_pool_idx * ratio + position % ratio`` per token.
-    On extend, tokens before the pending tail dump into rows [0, ratio),
-    which no request owns (request slot 0 is never allocated); CUDA-graph safe."""
+    """Pending-ring slot ``req_pool_idx * ring + position % ring`` per token, with
+    ``ring = pending_ring_rows(ratio)``. On extend, tokens before the pending tail dump
+    into rows [0, ring), which no request owns (request slot 0 is never allocated);
+    CUDA-graph safe."""
+    ring = pending_ring_rows(compress_ratio)
     rows = token_to_batch_idx.long()[: logical_positions.numel()]
     requests = req_pool_indices.long()[rows]
     positions = logical_positions.long()
-    slots = requests * compress_ratio + positions % compress_ratio
+    slots = requests * ring + positions % ring
     if is_extend:
         lengths = sequence_lengths.long()[rows]
         pending = positions >= (lengths // compress_ratio) * compress_ratio
-        slots = torch.where(pending, slots, positions % compress_ratio)
+        slots = torch.where(pending, slots, positions % ring)
     return slots
 
 
@@ -280,7 +294,8 @@ def build_group_ring_slots(
         dtype=torch.long,
     )
     positions = (group_end_positions[:, None] - offsets[None, :]).clamp_min(0)
-    return requests[:, None] * compress_ratio + positions % compress_ratio
+    ring = pending_ring_rows(compress_ratio)
+    return requests[:, None] * ring + positions % ring
 
 
 def build_rope_position_matrix(
@@ -329,6 +344,7 @@ __all__ = [
     "build_qsa_row_ranges",
     "build_pending_ring_slots",
     "build_group_ring_slots",
+    "pending_ring_rows",
     "build_rope_position_matrix",
     "compressed_decode_view",
 ]
