@@ -26,7 +26,7 @@ from transformers.utils.deprecation import deprecate_kwarg
 
 from sglang.srt.layers.layernorm import RMSNorm
 
-from .generation_graph import generation_graph, write_generation_kv
+from .generation_graph import GenerationGraph, generation_graph, write_generation_kv
 from .transformers_compat import (
     causal_mask_kwargs,
     model_input_compat,
@@ -1331,9 +1331,27 @@ class Qwen3Model(Qwen3PreTrainedModel):
         self.gradient_checkpointing = False
         self.has_sliding_layers = "sliding_attention" in self.config.layer_types
         self.current_index = -1
+        self._generation_graph = None
 
         # Initialize weights and apply final processing
         self.post_init()
+
+    def generation_graph_for_request(self, warmup):
+        # The routed MoE subclass has a different generation stack.
+        if warmup and self._generation_graph is None and type(self) is Qwen3Model:
+            param = next(self.parameters())
+            if (
+                param.is_cuda
+                and torch.version.hip is None
+                and param.dtype == torch.bfloat16
+            ):
+                self._generation_graph = GenerationGraph(self)
+        return self._generation_graph
+
+    def release_cuda_graphs(self):
+        if self._generation_graph is not None:
+            self._generation_graph.reset()
+            self._generation_graph = None
 
     @model_input_compat
     def forward(
@@ -1349,7 +1367,6 @@ class Qwen3Model(Qwen3PreTrainedModel):
         cache_position: Optional[torch.LongTensor] = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPast:
-
         # assert position_ids is not None
         # assert cache_position is not None
         # assert past_key_values is not None

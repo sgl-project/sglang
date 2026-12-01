@@ -110,8 +110,12 @@ def test_sensenova_deep_fm_head_maps_tokens_with_timesteps():
 )
 @torch.inference_mode()
 def test_dense_generation_graph_uses_each_requests_prefix():
+    from types import SimpleNamespace
+
+    from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
+        MemoryOccupationController,
+    )
     from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.generation_graph import (
-        GenerationGraph,
         generation_graph,
     )
     from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_neo_chat import (
@@ -135,7 +139,7 @@ def test_dense_generation_graph_uses_each_requests_prefix():
     config._attn_implementation = "eager"
     model = Qwen3ForCausalLM(config).to(device="cuda", dtype=torch.bfloat16).eval()
     image = torch.randn(1, 4, 128, device="cuda", dtype=torch.bfloat16)
-    runner = GenerationGraph(model.model)
+    runner = model.model.generation_graph_for_request(warmup=True)
 
     def predict(tokens, graph):
         positions = torch.arange(len(tokens), device="cuda")
@@ -180,3 +184,17 @@ def test_dense_generation_graph_uses_each_requests_prefix():
         results.append(actual[0])
     assert torch.equal(results[0], results[2])
     assert not torch.equal(results[0], results[1])
+
+    controller = MemoryOccupationController(
+        SimpleNamespace(modules={"model": model}), rank=0, use_fsdp_inference=False
+    )
+    assert controller.release_memory_occupation()["success"]
+    assert not runner.entries
+    assert controller.resume_memory_occupation()["success"]
+    assert model.model.generation_graph_for_request(warmup=False) is None
+    new_runner = model.model.generation_graph_for_request(warmup=True)
+    assert new_runner is not runner
+    expected = predict([8, 9, 7, 4, 1], None)
+    for warmup in (True, False):
+        actual = predict([8, 9, 7, 4, 1], (new_runner, warmup))
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)

@@ -18,7 +18,6 @@ from sglang.multimodal_gen.configs.sensenova_u1 import (
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.generation_graph import (
-    GenerationGraph,
     generation_graph,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
@@ -63,7 +62,6 @@ class SenseNovaU1GenerationStage(PipelineStage):
         super().__init__()
         self.model = model
         self.tokenizer = tokenizer
-        self._generation_graph = None
 
     def _graph_for_batch(self, batch, server_args, options, batch_size):
         if (
@@ -76,22 +74,15 @@ class SenseNovaU1GenerationStage(PipelineStage):
             or envs.SGLANG_CACHE_DIT_ENABLED
         ):
             return None
-        if self._generation_graph is None and batch.is_warmup:
-            from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_qwen3 import (
-                Qwen3Model,
-            )
+        get_graph = getattr(
+            self.model.language_model.model, "generation_graph_for_request", None
+        )
+        return get_graph(batch.is_warmup) if get_graph is not None else None
 
-            model = self.model.language_model.model
-            # The routed MoE subclass has a different generation stack.
-            if type(model) is Qwen3Model:
-                param = next(model.parameters())
-                if (
-                    param.is_cuda
-                    and torch.version.hip is None
-                    and param.dtype == torch.bfloat16
-                ):
-                    self._generation_graph = GenerationGraph(model)
-        return self._generation_graph
+    def drop_breakable_cuda_graphs(self, reason):
+        release = getattr(self.model.language_model.model, "release_cuda_graphs", None)
+        if release is not None:
+            release()
 
     @property
     def role_affinity(self) -> RoleType:
