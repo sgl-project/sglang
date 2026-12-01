@@ -23,7 +23,7 @@ PAD_SLOT_ID = -1
 
 # Tokens per program of _causal_conv1d_fwd_kernel; a block_table enumerates
 # (sequence, chunk) pairs in these units.
-CAUSAL_CONV1D_FWD_BLOCK_M = 8
+CAUSAL_CONV1D_FWD_BLOCK_M = 16
 
 
 @triton.jit(do_not_specialize=["num_cache_lines"])
@@ -355,8 +355,49 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     if KERNEL_WIDTH >= 4:
         w_ptrs = w_base + (3 * stride_w_width)  # [BLOCK_N] tensor
         w_col3 = tl.load(w_ptrs, mask_w, other=0.0)
+    # Carry the history in the weight dtype so each input is converted once, not
+    # once per tap (the products are the same as x * w with x promoted per tap).
+    if KERNEL_WIDTH >= 2:
+        col0 = col0.to(w_col0.dtype)
+    if KERNEL_WIDTH >= 3:
+        col1 = col1.to(w_col0.dtype)
+    if KERNEL_WIDTH >= 4:
+        col2 = col2.to(w_col0.dtype)
     mask_x_1d = idx_feats < dim
-    for idx_token in range(segment_len):
+    # Input rows are loaded 8 tokens ahead of use, from a ring the static unroll
+    # turns into register renaming. x may alias the output, so the compiler cannot
+    # hoist a row's load above the previous token's store on its own.
+    r0 = tl.load(x_base_1d, mask=mask_x_1d & (0 < segment_len), other=0.0)
+    r1 = tl.load(
+        x_base_1d + 1 * stride_x_token, mask=mask_x_1d & (1 < segment_len), other=0.0
+    )
+    r2 = tl.load(
+        x_base_1d + 2 * stride_x_token, mask=mask_x_1d & (2 < segment_len), other=0.0
+    )
+    r3 = tl.load(
+        x_base_1d + 3 * stride_x_token, mask=mask_x_1d & (3 < segment_len), other=0.0
+    )
+    r4 = tl.load(
+        x_base_1d + 4 * stride_x_token, mask=mask_x_1d & (4 < segment_len), other=0.0
+    )
+    r5 = tl.load(
+        x_base_1d + 5 * stride_x_token, mask=mask_x_1d & (5 < segment_len), other=0.0
+    )
+    r6 = tl.load(
+        x_base_1d + 6 * stride_x_token, mask=mask_x_1d & (6 < segment_len), other=0.0
+    )
+    r7 = tl.load(
+        x_base_1d + 7 * stride_x_token, mask=mask_x_1d & (7 < segment_len), other=0.0
+    )
+    for idx_token in tl.static_range(BLOCK_M):
+        x_new = r0.to(w_col0.dtype)
+        r0, r1, r2, r3, r4, r5, r6 = r1, r2, r3, r4, r5, r6, r7
+        if idx_token + 8 < BLOCK_M:
+            r7 = tl.load(
+                x_base_1d + (idx_token + 8) * stride_x_token,
+                mask=mask_x_1d & (idx_token + 8 < segment_len),
+                other=0.0,
+            )
         acc = acc_preload
 
         matrix_w = w_col0
@@ -365,16 +406,14 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
             if KERNEL_WIDTH == 2:
                 if j == 1:  # KERNEL_WIDTH-1:
                     matrix_w = w_col1
-                    x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+                    matrix_x = x_new
             elif KERNEL_WIDTH == 3:
                 if j == 1:
                     matrix_w = w_col1
                     matrix_x = col1
                 elif j == 2:
                     matrix_w = w_col2
-                    x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+                    matrix_x = x_new
             elif KERNEL_WIDTH == 4:
                 if j == 1:
                     matrix_w = w_col1
@@ -384,8 +423,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
                     matrix_x = col2
                 elif j == 3:
                     matrix_w = w_col3
-                    x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
+                    matrix_x = x_new
 
             acc += matrix_x * matrix_w  # [BLOCK_N]
 
@@ -620,6 +658,7 @@ def _causal_conv1d_fn_triton(
         USE_BLOCK_TABLE=block_table is not None,
         OUTPUT_SPLIT_SIZE=output_split_size,
         num_stages=2,
+        num_warps=2,
     )
     return out
 
