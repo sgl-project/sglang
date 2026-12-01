@@ -302,6 +302,35 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.tm.abort_request(new_state.obj.rid)
         await self._no_request()
 
+    async def test_disconnect_during_wait_replays_after_scheduler_rejection(self):
+        state = self._state()
+        pending = await self._cancel()
+        self.assertEqual(pending.status_code, 202)
+        control = await self._next_request()
+
+        self.tm._release_req_states_on_failure({state.obj.rid: state})
+        await self._no_request()
+        self._receipt(control, status="unsupported", reason="unsupported_request_queue")
+
+        replayed = await self._next_request()
+        self.assertIsInstance(replayed, AbortReq)
+        self.assertEqual(replayed.rid, state.obj.rid)
+        rejected = await self._cancel()
+        self.assertEqual(rejected.status_code, 422)
+
+    async def test_deferred_abort_is_not_replayed_into_reused_rid(self):
+        old_state = self._state(instance="instance-a")
+        pending = await self._cancel()
+        self.assertEqual(pending.status_code, 202)
+        control = await self._next_request()
+        self.tm.abort_request(old_state.obj.rid)
+        await self._no_request()
+
+        new_state = self._state(instance="instance-b")
+        self._receipt(control, status="unsupported", reason="unsupported_request_queue")
+        await self._no_request()
+        self.assertFalse(new_state.abort_sent)
+
     async def test_topology_is_rejected_before_an_unknown_rid_lookup(self):
         with get_serving().override(tokenizer_worker_num=2):
             response = await self._cancel(rid="not-on-this-worker")

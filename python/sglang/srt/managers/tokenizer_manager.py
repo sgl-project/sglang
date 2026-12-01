@@ -907,6 +907,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Enqueue and abort-mark ownership stay empty until the opt-in is used.
         self._cancel_retirement_enqueues: Dict[str, ReqState] = {}
         self._cancel_retirement_abort_marks: Dict[str, ReqState] = {}
+        self._cancel_retirement_deferred_aborts: Dict[str, ReqState] = {}
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
         self.event_loop = None
         self.asyncio_tasks = set()
@@ -3094,6 +3095,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             self._cancel_retirement_abort_marks.pop(
                                 cancellation_id, None
                             )
+                            self._cancel_retirement_deferred_aborts.pop(
+                                instance_id, None
+                            )
 
                         # Bound marker ownership to the same five-minute receipt,
                         # including local expiry if a scheduler reply is lost.
@@ -3122,6 +3126,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         marked_state = (
             marks.pop(recv_obj.cancellation_id, None) if marks is not None else None
         )
+        deferred_state = self._cancel_retirement_deferred_aborts.pop(
+            recv_obj.request_instance_id, None
+        )
+        replay_rid = None
         if recv_obj.status == "unsupported" and marked_state is not None:
             state = self.rid_to_state.get(recv_obj.rid)
             if (
@@ -3131,9 +3139,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # The scheduler rejected the operation before aborting. Restore
                 # ordinary cancellation only for the instance marked by this wait.
                 state.abort_sent = False
+                if deferred_state is state:
+                    replay_rid = recv_obj.rid
         registry = getattr(self, "_cancel_retirement_registry", None)
         if registry is not None:
             registry.resolve(recv_obj)
+        if replay_rid is not None:
+            try:
+                self.abort_request(replay_rid)
+            except Exception:
+                logger.exception(
+                    "Failed to replay ordinary abort for rejected retirement %s",
+                    replay_rid,
+                )
 
     def abort_request(self, rid: str = "", abort_all: bool = False):
         # Empty rid would startswith-match every request on the scheduler.
@@ -3144,6 +3162,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if not abort_all:
             if state is not None:
                 if state.abort_sent:
+                    instance_id = state.request_instance_id
+                    wait_marks = getattr(self, "_cancel_retirement_abort_marks", {})
+                    if instance_id and any(
+                        marked_state is state for marked_state in wait_marks.values()
+                    ):
+                        # Keep disconnect/plain-abort intent independent of the
+                        # wait-owned marker. A scheduler rejection may replay it
+                        # only while this exact instance still owns the RID.
+                        self._cancel_retirement_deferred_aborts[instance_id] = state
                     return
                 state.abort_sent = True
             elif get_serving().tokenizer_worker_num == 1:
