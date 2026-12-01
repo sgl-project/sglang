@@ -87,24 +87,14 @@ class _UBTreeTopkCaptureOutput(TopkCaptureOutput):
 def _supports_prefix_valid_kv(draft_pool, draft_layers) -> bool:
     if draft_pool is None:
         return False
-    from sglang.srt.mem_cache.kv.memory.views import MHAKVView
-    from sglang.srt.mem_cache.memory_pool import (
-        MHATokenToKVPoolMXFP8,
-        PageMajorMHATokenToKVPool,
-    )
-    from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
+    from sglang.srt.mem_cache.kv.memory.views import KVLayoutView
 
-    unsupported = (
-        PageMajorMHATokenToKVPool,
-        MHATokenToKVPoolMXFP8,
-        PageInterleaveKVPoolMixin,
-    )
     views = [
         draft_pool.layer_router.layer(layer.self_attn.attn.layer_id).view
         for layer in draft_layers
     ]
     return bool(views) and all(
-        isinstance(view, MHAKVView) and not isinstance(view, unsupported)
+        isinstance(view, KVLayoutView) and view.supports_prefix_valid_kv
         for view in views
     )
 

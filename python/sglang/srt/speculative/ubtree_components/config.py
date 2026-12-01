@@ -15,6 +15,7 @@ from transformers import PretrainedConfig
 from sglang.srt.environ import envs
 
 MAX_TREE_TRITON_NUMEL = 1 << 20
+MAX_KDA_VERIFY_WIDTH = MAX_TREE_TRITON_NUMEL // 64
 
 
 class UBTreeConfig(msgspec.Struct, frozen=True):
@@ -171,6 +172,11 @@ def resolve_verify_width(config: UBTreeConfig, requested: int | None) -> int:
             f"block size ({config.block_size}) so every draft KV write lands in "
             "the request's reserved slots, and fit the checkpoint tree budget "
             f"({config.verify_node_count} nodes), got {width}"
+        )
+    if width > MAX_KDA_VERIFY_WIDTH:
+        raise ValueError(
+            f"UBTREE verify width ({width}) exceeds factorized KDA Triton "
+            f"tile limit ({MAX_KDA_VERIFY_WIDTH})"
         )
     return width
 

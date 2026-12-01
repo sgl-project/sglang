@@ -542,6 +542,12 @@ def _handle_ubtree(server_args: ServerArgs) -> None:
         ),
         enable_mixed_chunk=False,
     )
+    if cfg.linear_attn_verify_backend is None:
+        declare_resolution(
+            server_args,
+            "_handle_ubtree",
+            linear_attn_verify_backend="triton",
+        )
     graph = cfg.cuda_graph_config
     if graph.decode.backend != Backend.DISABLED:
         locked = server_args._cuda_graph_config_locked

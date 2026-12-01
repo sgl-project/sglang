@@ -149,8 +149,8 @@ def _score_frontier_kernel(
 ):
     """Build the flattened frontier scores consumed by exact torch.topk."""
 
-    batch_index = tl.program_id(0)
-    tile_index = tl.program_id(1)
+    tile_index = tl.program_id(0)
+    batch_index = tl.program_id(1)
     offsets = tile_index * expansion_block + tl.arange(0, expansion_block)
     valid = offsets < active_expansion
     parent_slots = offsets // candidate_k
@@ -369,7 +369,7 @@ def _build_ubtree_batch_fused(
         expansion_block = min(
             triton.next_power_of_2(active_expansion), _FRONTIER_SCORE_TILE
         )
-        grid = (batch, triton.cdiv(active_expansion, expansion_block))
+        grid = (triton.cdiv(active_expansion, expansion_block), batch)
         _score_frontier_kernel[grid](
             edge_log_probs,
             candidate_indices,

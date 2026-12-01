@@ -15,6 +15,7 @@ from msgspec.structs import replace
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.ubtree_components.config import (
+    MAX_KDA_VERIFY_WIDTH,
     MAX_TREE_TRITON_NUMEL,
     parse_ubtree_config,
     resolve_verify_width,
@@ -291,6 +292,16 @@ class TestUBTreeRuntimeConfig(CustomTestCase):
             resolve_verify_width(replace(config, tree_budget=31), 49)
         with self.assertRaises(ValueError):
             resolve_verify_width(replace(config, block_size=50, tree_budget=31), None)
+        large = replace(config, tree_budget=MAX_KDA_VERIFY_WIDTH)
+        self.assertEqual(
+            resolve_verify_width(large, MAX_KDA_VERIFY_WIDTH), MAX_KDA_VERIFY_WIDTH
+        )
+        for bad_width in (None, MAX_KDA_VERIFY_WIDTH + 1):
+            with (
+                self.subTest(bad_width=bad_width),
+                self.assertRaisesRegex(ValueError, str(MAX_KDA_VERIFY_WIDTH)),
+            ):
+                resolve_verify_width(large, bad_width)
 
     def test_startup_rejects_draft_for_another_target_or_block_contract(self):
         with self.assertRaisesRegex(ValueError, "dflash_contract"):
@@ -410,6 +421,15 @@ class TestUBTreeRuntimeConfig(CustomTestCase):
         graph = resolution_result(args, "cuda_graph_config")
         self.assertEqual((graph.prefill.backend, graph.decode.bs), ("disabled", [1]))
         self.assertTrue(resolution_result(args, "disable_cuda_graph_padding"))
+        self.assertEqual(
+            resolution_result(args, "linear_attn_verify_backend"), "triton"
+        )
+        flashinfer_decode = _run_ubtree_hook(linear_attn_decode_backend="flashinfer")
+        self.assertEqual(
+            resolution_result(flashinfer_decode, "linear_attn_verify_backend"), "triton"
+        )
+        with self.assertRaisesRegex(ValueError, "linear-attn-verify-backend"):
+            _run_ubtree_hook(linear_attn_verify_backend="flashinfer")
         for locked in (("prefill", "backend"), ("decode", "bs"), ("decode", "max_bs")):
             with self.subTest(locked=locked), self.assertRaises(ValueError):
                 _run_ubtree_hook(locked=[locked])
@@ -525,6 +545,38 @@ class TestUBTreeRuntimeConfig(CustomTestCase):
             self.assertRaisesRegex(ValueError, "SGLANG_SIMULATE_ACC_LEN"),
         ):
             validate_runtime_config(cfg, ("fa3",))
+        from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
+        from sglang.srt.mem_cache.memory_pool import (
+            MHATokenToKVPool,
+            MHATokenToKVPoolMXFP8,
+            PageMajorMHATokenToKVPool,
+        )
+        from sglang.srt.mem_cache.page_interleave_pool import (
+            PageInterleaveMHATokenToKVPool,
+        )
+        from sglang.srt.speculative.ubtree_worker_v2 import _supports_prefix_valid_kv
+
+        draft_layers = [
+            SimpleNamespace(self_attn=SimpleNamespace(attn=SimpleNamespace(layer_id=0)))
+        ]
+        for cls, expected in (
+            (MHAKVView, True),
+            (MHATokenToKVPool, True),
+            (MLAKVView, False),
+            (PageMajorMHATokenToKVPool, False),
+            (MHATokenToKVPoolMXFP8, False),
+            (PageInterleaveMHATokenToKVPool, False),
+        ):
+            view = cls.__new__(cls)
+            pool = SimpleNamespace(
+                layer_router=SimpleNamespace(
+                    layer=lambda _lid, v=view: SimpleNamespace(view=v)
+                )
+            )
+            with self.subTest(view_cls=cls.__name__):
+                self.assertEqual(
+                    _supports_prefix_valid_kv(pool, draft_layers), expected
+                )
 
 
 class TestUBTreeRequestValidation(CustomTestCase):

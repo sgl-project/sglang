@@ -1527,7 +1527,6 @@ class KDAAttnBackend(MambaAttnBackendBase):
         mixed_qkv_reshaped = mixed_qkv_dense.transpose(1, 2)
         conv_state_view = conv_states.transpose(-1, -2)
         intermediate_conv_view = intermediate_conv_window_cache.transpose(-1, -2)
-        tree_transforms = None
         use_fused_tree_conv = (
             tree_factorized_on
             and draft_token_num >= 2
@@ -1578,6 +1577,12 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 tree_g=mamba_cache_params.tree_g,
                 tree_beta=mamba_cache_params.tree_beta,
                 lower_bound=layer.lower_bound,
+            )
+            ring_kwargs.update(
+                tree_processed_k=tree_transforms[0],
+                tree_processed_decay=tree_transforms[1],
+                tree_processed_beta=tree_transforms[2],
+                force_precomputed_tree_transforms=True,
             )
         else:
             mixed_qkv_processed = causal_conv1d_update(
@@ -1632,16 +1637,6 @@ class KDAAttnBackend(MambaAttnBackendBase):
             tree_max_depth=fm.tree_max_depth,
             lower_bound=layer.lower_bound,
             **ring_kwargs,
-            **(
-                dict(
-                    tree_processed_k=tree_transforms[0],
-                    tree_processed_decay=tree_transforms[1],
-                    tree_processed_beta=tree_transforms[2],
-                    force_precomputed_tree_transforms=True,
-                )
-                if tree_transforms is not None
-                else {}
-            ),
             **(
                 dict(
                     zip(

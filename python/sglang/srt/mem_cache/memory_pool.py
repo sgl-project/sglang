@@ -4137,6 +4137,8 @@ class PageMajorMHATokenToKVPool(MHATokenToKVPool):
             "(TODO: split token ids into page/slot for the 4-D index)."
         )
 
+    supports_prefix_valid_kv = False
+
     def set_kv_buffer_prefix_valid(self, *args, **kwargs):
         raise NotImplementedError(
             "prefix-valid commit is unsupported under the page-major layout "
@@ -4514,6 +4516,8 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
         else:
             item_lens = [rb * self.page_size for rb in row_bytes]
         return ptrs, lens, item_lens
+
+    supports_prefix_valid_kv = False
 
     def set_kv_buffer_prefix_valid(self, *args, **kwargs):
         raise NotImplementedError(

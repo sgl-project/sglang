@@ -979,19 +979,26 @@ def test_tree_metadata_all_widths_matches_cpu_after_replay(width):
             with pytest.raises(ValueError, match="depth_bonus"):
                 build_ubtree_batch(**proposal_args, depth_bonus=bad_bonus)
         tiled_edge = torch.full(
-            (1, 2, 1025, 1025), -10.0, dtype=torch.float32, device="cuda"
+            (2, 2, 1025, 1025), -10.0, dtype=torch.float32, device="cuda"
         )
-        tiled_edge[:, :, :, 0] = -0.1
-        tiled_edge[:, :, :, 1] = -0.2
+        tiled_edge[0, :, :, 0] = -0.1
+        tiled_edge[0, :, :, 1] = -0.2
+        tiled_edge[1, :, :, 2] = -0.1
+        tiled_edge[1, :, :, 3] = -0.2
         tiled = build_ubtree_batch(
-            anchor_tokens=torch.tensor([0], device="cuda"),
-            candidate_ids=torch.arange(2 * 1025, device="cuda").view(1, 2, 1025),
+            anchor_tokens=torch.tensor([0, 7], device="cuda"),
+            candidate_ids=torch.arange(2 * 1025, device="cuda")
+            .view(1, 2, 1025)
+            .expand(2, 2, 1025)
+            .contiguous(),
             edge_log_probs=tiled_edge,
             budget=2,
             supertree_width=1024,
         )
         assert tiled.tokens[0].tolist() == [0, 0, 1]
+        assert tiled.tokens[1].tolist() == [7, 2, 3]
         assert tiled.parent_ids[0].tolist() == [-1, 0, 0]
+        assert tiled.parent_ids[1].tolist() == [-1, 0, 0]
         neg_inf_logits = torch.tensor(
             [[[[60000.0, -60000.0, -60000.0, -60000.0]] * 4]],
             dtype=torch.float16,

@@ -357,6 +357,8 @@ class PageInterleaveKVPoolMixin:
             )
         return slots
 
+    supports_prefix_valid_kv = False
+
     def set_kv_buffer_prefix_valid(self, *args, **kwargs):
         raise NotImplementedError(
             "prefix-valid commit is unsupported under logical-page KV sharding "
