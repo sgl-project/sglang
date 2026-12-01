@@ -24,15 +24,10 @@ struct LoadSnapshot {
 
 pub(super) async fn get_load(
     args: &ServerArgs,
+    dp_rank: u32,
     instance_id: &str,
     request: GetLoadRequest,
 ) -> Result<GetLoadResponse, Status> {
-    let path = args.load_snapshot_path.clone().ok_or_else(|| {
-        Status::unavailable("load snapshots are not published in shared memory for this listener")
-    })?;
-    let slot = args.load_snapshot_dp_rank;
-    let dp_rank =
-        u32::try_from(slot).map_err(|_| Status::internal("invalid load snapshot rank"))?;
     if request
         .dp_rank
         .is_some_and(|requested| requested != dp_rank)
@@ -42,6 +37,15 @@ pub(super) async fn get_load(
         ));
     }
 
+    let path = args.load_snapshot_path.clone().ok_or_else(|| {
+        Status::unavailable("load snapshots are not published in shared memory for this listener")
+    })?;
+    let slot = args.load_snapshot_dp_rank;
+    if u32::try_from(slot).ok() != Some(dp_rank) {
+        return Err(Status::unavailable(
+            "snapshot slot does not match listener rank",
+        ));
+    }
     let dp_size = args.load_snapshot_dp_size;
     // Avoid waiting behind a publisher that stops while holding the file lock.
     // The file read itself runs outside the async worker pool.
@@ -100,7 +104,7 @@ mod tests {
             load_snapshot_dp_rank: 1,
             ..Default::default()
         };
-        let load = get_load(&args, "boot", GetLoadRequest { dp_rank: Some(1) })
+        let load = get_load(&args, 1, "boot", GetLoadRequest { dp_rank: Some(1) })
             .await
             .unwrap();
         assert_eq!(load.dp_rank, 1);
@@ -110,12 +114,27 @@ mod tests {
         assert_eq!(load.num_waiting_requests, 3);
         assert_eq!(load.num_used_tokens, 128);
         assert_eq!(
-            get_load(&args, "boot", GetLoadRequest { dp_rank: Some(0) })
+            get_load(&args, 1, "boot", GetLoadRequest { dp_rank: Some(0) })
                 .await
                 .unwrap_err()
                 .code(),
             Code::InvalidArgument
         );
+    }
+
+    #[tokio::test]
+    async fn rank_assertion_precedes_snapshot_availability() {
+        let args = ServerArgs::default();
+        for (rank, expected) in [
+            (Some(0), Code::InvalidArgument),
+            (Some(1), Code::Unavailable),
+            (None, Code::Unavailable),
+        ] {
+            let status = get_load(&args, 1, "boot", GetLoadRequest { dp_rank: rank })
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), expected);
+        }
     }
 
     #[tokio::test]
@@ -129,7 +148,7 @@ mod tests {
         };
         // The fixture's second slot has been initialized but never sampled.
         assert_eq!(
-            get_load(&args, "boot", GetLoadRequest::default())
+            get_load(&args, 1, "boot", GetLoadRequest::default())
                 .await
                 .unwrap_err()
                 .code(),
@@ -139,7 +158,7 @@ mod tests {
         let writer = File::open(&file.0).unwrap();
         flock(&writer, FlockOperation::LockExclusive).unwrap();
         assert_eq!(
-            get_load(&args, "boot", GetLoadRequest::default())
+            get_load(&args, 0, "boot", GetLoadRequest::default())
                 .await
                 .unwrap_err()
                 .code(),
@@ -147,7 +166,7 @@ mod tests {
         );
         drop(writer);
         assert!(
-            get_load(&args, "boot", GetLoadRequest::default())
+            get_load(&args, 0, "boot", GetLoadRequest::default())
                 .await
                 .is_ok()
         );
