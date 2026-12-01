@@ -1257,38 +1257,46 @@ class DSparkWorkerV2(BaseSpecWorker):
             and can_run_cuda_graph
             and (run_compact or self._verify_planner.mode_value == "static")
         )
+        # run_compact scatters its rows back to (bs * chain_len), so the rows
+        # line up with the verify ids on both verify paths.
+        target_logits, info = verify.adjust(
+            logits_output,
+            draft_tokens=verify_ids_2d,
+            positions=verify_window.positions_2d,
+            host_tree=host_tree,
+            barrier=grammar_barrier,
+        )
+        # Without a stage, adjust returns the batch's info, which would replace
+        # a simulated greedy accept's stand-in.
+        if verify.facts.edits_logits:
+            sampling_info = info
         region_accept = None
-
-        def accept_core(target_logits, info):
-            nonlocal sampling_info, region_accept
-            # Without a stage, run passes the batch's info, which would replace
-            # a simulated greedy accept's stand-in.
-            if verify.facts.edits_logits:
-                sampling_info = info
-            if (
-                not folded_accept
-                and can_run_cuda_graph
-                and not run_compact
-                and self._sampling_graph_eligible(
-                    proposal_folded=proposal.folded,
-                    sampling_info=sampling_info,
-                    simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+        if (
+            not folded_accept
+            and can_run_cuda_graph
+            and not run_compact
+            and self._sampling_graph_eligible(
+                proposal_folded=proposal.folded,
+                sampling_info=sampling_info,
+                simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+            )
+        ):
+            if simulate_bonus_sampling_info is not None:
+                epilogue.begin_sim_bonus(
+                    bs, simulate_bonus_sampling_info.temperatures[:bs]
                 )
-            ):
-                if simulate_bonus_sampling_info is not None:
-                    epilogue.begin_sim_bonus(
-                        bs, simulate_bonus_sampling_info.temperatures[:bs]
-                    )
-                region_accept = self._sampling_accept_graph.run(
-                    bs=bs, target_logits=target_logits
-                )
-            if folded_accept or region_accept is not None:
-                # Both graph paths require that no stage edits the logits, so
-                # run never cuts the accept they committed.
-                assert not verify.facts.edits_logits
-            if region_accept is not None:
-                return region_accept
-            return self._verify_executor.accept_and_finalize(
+            region_accept = self._sampling_accept_graph.run(
+                bs=bs, target_logits=target_logits
+            )
+        graph_accept = folded_accept or region_accept is not None
+        if graph_accept:
+            # Both graph paths require that no stage edits the logits, so
+            # commit never cuts the accept they committed.
+            assert not verify.facts.edits_logits
+        if region_accept is not None:
+            accept = region_accept
+        else:
+            accept = self._verify_executor.accept_and_finalize(
                 folded_accept=folded_accept,
                 bs=bs,
                 verify_ids_2d=verify_ids_2d,
@@ -1301,18 +1309,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 draft_tokens=draft_tokens,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             )
-
-        # run_compact scatters its rows back to (bs * chain_len), so the rows
-        # line up with the verify ids on both verify paths.
-        accept = verify.run(
-            logits_output,
-            draft_tokens=verify_ids_2d,
-            positions=verify_window.positions_2d,
-            host_tree=host_tree,
-            barrier=grammar_barrier,
-            accept_core=accept_core,
-        )
-        graph_accept = folded_accept or region_accept is not None
+        accept = verify.commit(accept, logits_output=logits_output)
         if proposal.acceptance_features is not None and self._simulate_acc_len <= 0:
             self._observe_acceptance(
                 features=proposal.acceptance_features,

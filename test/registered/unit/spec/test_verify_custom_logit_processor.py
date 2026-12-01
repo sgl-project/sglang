@@ -219,7 +219,7 @@ class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
                 )
                 verify = _verify(batch)
                 verify_input = _verify_input(layout, kind=kind, bs=2)
-                result = verify.run(
+                logits, info = verify.adjust(
                     logits_output,
                     draft_tokens=verify_input.draft_token.reshape(
                         -1, verify_input.draft_token_num
@@ -227,14 +227,19 @@ class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
                     tree=verify_input,
                     host_tree=_host_tree(layout, 2),
                     barrier=None,
-                    accept_core=lambda logits, info: accept_draft_tree(
-                        verify,
+                )
+                result = verify.commit(
+                    accept_draft_tree(
+                        batch,
                         logits,
                         info,
+                        facts=verify.facts,
+                        watermark=False,
                         verify_input=verify_input,
                         logits_output=logits_output,
                         speculative_runtime_hooks=None,
                     ),
+                    logits_output=logits_output,
                 )
                 tokens = result.accept_tokens()
                 self.assertEqual(

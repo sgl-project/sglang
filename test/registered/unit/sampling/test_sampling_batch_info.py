@@ -28,7 +28,6 @@ from sglang.srt.sampling.sampling_pipeline import (
     VerifyStep,
     _adjust_before_watermark,
 )
-from sglang.srt.sampling.verify_accept import ChainAccept
 from sglang.test.sampling_test_utils import dense_logit_bias_rows
 from sglang.test.test_utils import CustomTestCase
 
@@ -170,8 +169,9 @@ class TestSamplingPipelineOrder(CustomTestCase):
         )
 
     def test_verify_runs_the_watermark_before_the_custom_processor(self):
-        """The custom processor and sanitize also process the unwatermarked
-        logits the watermark keeps for the logprobs."""
+        """Verify probes the target's logits, then runs sampling's order; the
+        custom processor, with the rows' draft prefixes, and sanitize also
+        process the unwatermarked logits the watermark keeps for the logprobs."""
         events = []
         logits = torch.zeros(2, 4)
         watermarked = torch.zeros(2, 4)
@@ -184,8 +184,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
         step = VerifyStep(
             batch=SimpleNamespace(
                 sampling_info=_make_info(
-                    facts=SamplingFacts(custom_logit_processor=True),
-                    custom_logit_processor={},
+                    facts=SamplingFacts(custom_logit_processor=True)
                 ),
                 req_pool_indices=None,
                 return_logprob=False,
@@ -193,24 +192,10 @@ class TestSamplingPipelineOrder(CustomTestCase):
             ),
             facts=SamplingFacts(custom_logit_processor=True),
             watermark=SimpleNamespace(
-                apply=apply_watermark,
-                request_filtered_rows=None,
-                commit=lambda accept: None,
+                apply=apply_watermark, request_filtered_rows=None
             ),
             watermark_full_mask=True,
         )
-
-        accepted = []
-
-        def accept_core(logits, info):
-            accepted.append(logits)
-            return ChainAccept(
-                correct_len=torch.zeros(1, dtype=torch.long),
-                bonus=torch.zeros(1, dtype=torch.long),
-                commit_lens=torch.ones(1, dtype=torch.int32),
-                out_tokens=torch.zeros(1, 2, dtype=torch.long),
-                new_seq_lens=torch.ones(1, dtype=torch.long),
-            )
 
         module = "sglang.srt.sampling.sampling_pipeline"
         with (
@@ -239,18 +224,16 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 ),
             ),
         ):
-            step.run(
+            verify_logits, _ = step.adjust(
                 SimpleNamespace(
                     next_token_logits=logits, gather_vocab_shard=lambda: logits
                 ),
                 host_tree=SimpleNamespace(row_prefixes=lambda: row_prefixes),
                 barrier=None,
                 draft_tokens=torch.zeros(1, 2, dtype=torch.long),
-                accept_core=accept_core,
             )
 
-        self.assertEqual(len(accepted), 1)
-        self.assertIs(accepted[0], watermarked)
+        self.assertIs(verify_logits, watermarked)
         self.assertEqual(
             events,
             [

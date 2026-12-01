@@ -11,7 +11,7 @@ from sglang.srt.utils.device import async_d2h as _async_d2h
 
 class HostVerifyTree:
     """The verify tree on the host, for the grammar bitmask and the custom logit
-    processors' row prefixes (``VerifyStep.run``).
+    processors' row prefixes (``VerifyStep.adjust``).
 
     ``from_device`` starts an async copy, so build it before the target verify
     launch; ``from_host`` is for algorithms that build the tree there (NGRAM).

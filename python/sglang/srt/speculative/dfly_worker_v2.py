@@ -210,45 +210,39 @@ class DFlyWorkerV2(BaseSpecWorker):
         )
         logits_output = target_out.logits_output
         candidates = self.dfly.candidates_out[: bs * width].view(bs, width)
-
-        def accept_chain(logits, info):
-            num_correct_drafts, bonus, target_predict = self._accept(
-                draft_input, candidates, logits, info
+        logits, info = verify.adjust(
+            logits_output, draft_tokens=candidates, host_tree=None, barrier=None
+        )
+        num_correct_drafts, bonus, target_predict = self._accept(
+            draft_input, candidates, logits, info
+        )
+        out_tokens, commit_lens = commit_accept(candidates, num_correct_drafts, bonus)
+        if SIMULATE_ACC_LEN > 0:
+            apply_dflash_simulated_acceptance(
+                candidates=candidates,
+                target_predict=target_predict,
+                accept_len=num_correct_drafts,
+                commit_lens=commit_lens,
+                bonus=bonus,
+                out_tokens=out_tokens,
+                simulate_acc_len=SIMULATE_ACC_LEN,
+                simulate_acc_method=SIMULATE_ACC_METHOD,
+                simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
+                next_token_logits=logits,
+                generator=self._simulated_acc_len_rng,
             )
-            out_tokens, commit_lens = commit_accept(
-                candidates, num_correct_drafts, bonus
-            )
-            if SIMULATE_ACC_LEN > 0:
-                apply_dflash_simulated_acceptance(
-                    candidates=candidates,
-                    target_predict=target_predict,
-                    accept_len=num_correct_drafts,
-                    commit_lens=commit_lens,
-                    bonus=bonus,
-                    out_tokens=out_tokens,
-                    simulate_acc_len=SIMULATE_ACC_LEN,
-                    simulate_acc_method=SIMULATE_ACC_METHOD,
-                    simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
-                    next_token_logits=logits,
-                    generator=self._simulated_acc_len_rng,
-                )
-                if target_predict is None:
-                    self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus)
-                    self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, out_tokens)
-            return ChainAccept(
+            if target_predict is None:
+                self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus)
+                self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, out_tokens)
+        accept = verify.commit(
+            ChainAccept(
                 correct_len=num_correct_drafts,
                 bonus=bonus,
                 commit_lens=commit_lens,
                 out_tokens=out_tokens,
                 new_seq_lens=prefix_lens + commit_lens.to(prefix_lens.dtype),
-            )
-
-        accept = verify.run(
-            logits_output,
-            draft_tokens=candidates,
-            host_tree=None,
-            barrier=None,
-            accept_core=accept_chain,
+            ),
+            logits_output=logits_output,
         )
         new_seq_lens = accept.new_seq_lens
         if on_publish is not None:

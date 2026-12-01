@@ -20,7 +20,6 @@ from sglang.srt.layers.sampler import top_k_top_p_min_p_filter_sorted_probs_torc
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
-from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.dflash_utils import (
     _adjust_top_p_for_top_k,
@@ -270,12 +269,6 @@ def test_eagle_dense_verify_applies_min_p():
     logits_output = SimpleNamespace(
         next_token_logits=probs.log(), next_token_logits_vocab_shard=None
     )
-    verify = VerifyStep(
-        batch=batch,
-        facts=info.facts,
-        watermark=None,
-        watermark_full_mask=True,
-    )
 
     class _Stop(Exception):
         pass
@@ -292,7 +285,13 @@ def test_eagle_dense_verify_applies_min_p():
         pytest.raises(_Stop),
     ):
         eagle_utils.eagle_sample(
-            verify_input, verify, logits_output, logits_output.next_token_logits, info
+            verify_input,
+            batch,
+            logits_output,
+            logits_output.next_token_logits,
+            info,
+            facts=info.facts,
+            watermark=False,
         )
     want = _sampler_min_p(probs, torch.repeat_interleave(info.min_ps, width))
     assert torch.equal(seen[0] > 0, want > 0)

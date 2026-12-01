@@ -30,10 +30,6 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 VOCAB_SIZE = 16
 
 
-class _Stop(Exception):
-    pass
-
-
 def _step(num_reqs):
     reqs = [
         SimpleNamespace(
@@ -75,15 +71,13 @@ def _verify(batch):
     )
 
 
-def _run(verify, verify_input, logits_output, host_tree=None):
-    """`VerifyStep.run` up to its accept: each test stops inside the stages."""
-    verify.run(
+def _adjust(verify, verify_input, logits_output, host_tree=None):
+    verify.adjust(
         logits_output,
         draft_tokens=verify_input.draft_token.reshape(-1, verify_input.draft_token_num),
         tree=verify_input,
         host_tree=host_tree,
         barrier=None,
-        accept_core=None,
     )
 
 
@@ -100,22 +94,16 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         batch = SimpleNamespace(
             device="cpu",
             sampling_info=SimpleNamespace(
-                step_penalties=step, facts=SamplingFacts(penalties=True)
+                step_penalties=step,
+                logit_bias=None,
+                facts=SamplingFacts(penalties=True),
             ),
             forward_mode=SimpleNamespace(is_idle=lambda: False),
         )
         logits_output = LogitsProcessorOutput(
             next_token_logits=torch.zeros(4, VOCAB_SIZE)
         )
-        apply_verify = step.apply_verify
-
-        def apply_then_stop(*args, **kwargs):
-            apply_verify(*args, **kwargs)
-            raise _Stop
-
-        with patch.object(step, "apply_verify", side_effect=apply_then_stop):
-            with self.assertRaises(_Stop):
-                _run(_verify(batch), verify_input, logits_output)
+        _adjust(_verify(batch), verify_input, logits_output)
 
         self.assertEqual(
             _row_counts(logits_output.next_token_logits, [5, 6, 9]),
@@ -153,7 +141,7 @@ class TestVerifyPenaltyPaths(CustomTestCase):
 
             def __call__(self, logits, custom_params):
                 seen.append((logits.clone(), custom_params))
-                raise _Stop
+                return logits
 
         seen = []
         info.facts = SamplingFacts(
@@ -177,14 +165,11 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         )
         logits_output = LogitsProcessorOutput(next_token_logits=logits)
         host_tree = HostVerifyTree.from_host(next_child, next_sibling, verify_tokens)
-        with (
-            patch(
-                "sglang.srt.sampling.sampling_pipeline.build_grammar_vocab_mask",
-                return_value=grammar_mask,
-            ),
-            self.assertRaises(_Stop),
+        with patch(
+            "sglang.srt.sampling.sampling_pipeline.build_grammar_vocab_mask",
+            return_value=grammar_mask,
         ):
-            _run(_verify(batch), verify_input, logits_output, host_tree=host_tree)
+            _adjust(_verify(batch), verify_input, logits_output, host_tree=host_tree)
         self.assertEqual(len(seen), 1)
         self.assertTrue(torch.equal(seen[0][0], expected[width:]))
         self.assertEqual(
