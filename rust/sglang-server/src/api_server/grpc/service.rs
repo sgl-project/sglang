@@ -1576,6 +1576,7 @@ mod tests {
     async fn pd_quiescence_timeout_survives_server_info_polling() {
         use crate::api_server::core::DrainEnd;
         use crate::message::config::{DeploymentInfo, DisaggregationMode};
+        use futures::FutureExt;
 
         let h = Harness::build(
             4,
@@ -1596,9 +1597,9 @@ mod tests {
         let core = h.service.core.clone();
         core.install_shutdown_owner(false, || Ok(()));
         assert!(core.request_shutdown(core.owning_instance_id()).unwrap());
-        let waiter = core.clone();
-        let timer = tokio::spawn(async move { waiter.drain_ended().await });
-        tokio::task::yield_now().await;
+        // Poll the drain directly at each virtual-clock boundary. A spawned
+        // task may still be queued after advance() moves past its deadline.
+        assert_eq!(core.drain_ended().now_or_never(), None);
 
         for i in 0..3 {
             let info = h
@@ -1627,11 +1628,14 @@ mod tests {
             let (reply, ()) = tokio::join!(info, scheduler);
             reply.unwrap();
             if i < 2 {
-                assert!(!timer.is_finished());
+                assert_eq!(core.drain_ended().now_or_never(), None);
             }
         }
-        assert!(timer.is_finished(), "polls must not postpone quiescence");
-        assert_eq!(timer.await.unwrap(), DrainEnd::QuiescenceUnconfirmed);
+        assert_eq!(
+            core.drain_ended().now_or_never(),
+            Some(DrainEnd::QuiescenceUnconfirmed),
+            "control polls must not postpone the configured 12s deadline"
+        );
         assert_eq!(core.shutdown_notification(), b"rpc-unconfirmed");
     }
 

@@ -343,7 +343,7 @@ def test_rpc_requires_owned_clean_terminal_even_after_scheduler_exit(
 
 @pytest.mark.parametrize("mode", ["prefill", "decode"])
 @pytest.mark.parametrize("enabled", [False, True])
-def test_scheduler_configures_only_owning_pd_kv_manager(mode, enabled):
+def test_scheduler_configures_only_owning_pd_kv_manager(mode, enabled, pd_fake_server):
     from unittest.mock import Mock
 
     from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -356,7 +356,11 @@ def test_scheduler_configures_only_owning_pd_kv_manager(mode, enabled):
     scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(kv_manager=prefill)
     scheduler.disagg_decode_prealloc_queue = SimpleNamespace(kv_manager=decode)
 
-    scheduler._configure_pd_shutdown_drain(enabled)
+    scheduler.rust_server = RustServer(pd_fake_server, http_port=0)
+    scheduler.rust_server.install_sigterm_drain(
+        scheduler_idle=(lambda: True) if enabled else None
+    )
+    scheduler._configure_pd_shutdown_drain()
     assert prefill.enable_shutdown_drain.call_count == int(
         enabled and mode == "prefill"
     )

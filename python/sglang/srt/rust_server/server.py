@@ -668,6 +668,10 @@ class RustServer:
             host = "::1"
         return NetworkAddress(host, port).to_url()
 
+    @property
+    def tracks_pd_shutdown(self) -> bool:
+        return self._scheduler_idle is not None
+
     def install_sigterm_drain(
         self,
         notify: Optional[str] = None,
