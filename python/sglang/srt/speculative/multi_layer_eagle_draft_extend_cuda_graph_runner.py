@@ -169,9 +169,11 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         self.metadata_captured_in_graph = (
             self.attn_backend.draft_extend_metadata_captured_in_graph()
         )
-        # Gathered-buffer (DP) modes size the logprob gather for all-row
-        # logits, so they keep the unpruned lm_head path.
-        self.prune_draft_extend_logits = not self.require_gathered_buffer
+        # The worker only samples each request's last accepted row, so the
+        # lm_head/logits path always runs on the selected rows -- gathered
+        # buffer or not. global_num_tokens_for_logprob_* below stays symmetric
+        # with this choice (one logprob row per request per DP rank).
+        self.prune_draft_extend_logits = True
 
         # Disable parent paths that don't apply.
         self.compile_bs = []
@@ -281,14 +283,22 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             next_token_logits_buffer = buffers.next_token_logits_buffer[:num_tokens]
 
         if self.require_mlp_tp_gather:
+            # MoE A2A / attention still need every token row; only the logits
+            # gather shrinks to one selected row per request.
             global_num_tokens_cpu = [num_tokens] * self.num_dp_ranks
-            global_num_tokens_for_logprob_cpu = [num_tokens] * self.num_dp_ranks
+            if self.prune_draft_extend_logits:
+                global_num_tokens_for_logprob_cpu = [bs] * self.num_dp_ranks
+            else:
+                global_num_tokens_for_logprob_cpu = [num_tokens] * self.num_dp_ranks
         elif self.require_attn_tp_gather:
             global_num_tokens_cpu = [num_tokens]
-            # DRAFT_EXTEND_V2 produces logits for all tokens, not bs (see mlp branch above)
-            global_num_tokens_for_logprob_cpu = [num_tokens]
+            if self.prune_draft_extend_logits:
+                global_num_tokens_for_logprob_cpu = [bs]
+            else:
+                global_num_tokens_for_logprob_cpu = [num_tokens]
         else:
             global_num_tokens_cpu = None
+            global_num_tokens_for_logprob_cpu = None
 
         if global_num_tokens_cpu is not None:
             global_dp_buffer_len = sum(global_num_tokens_cpu)
@@ -299,13 +309,11 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                     device=buffers.input_ids.device,
                 )
             )
-            buffers.global_num_tokens_for_logprob_gpu.copy_(
-                torch.tensor(
-                    global_num_tokens_for_logprob_cpu,
-                    dtype=torch.int32,
-                    device=buffers.input_ids.device,
-                )
-            )
+            # One logprob row per request when pruned, else every token row.
+            # Filled explicitly so the captured GPU counts match the CPU list
+            # that sizes the logits gather buffer.
+            logprob_fill = bs if self.prune_draft_extend_logits else num_tokens
+            buffers.global_num_tokens_for_logprob_gpu.fill_(logprob_fill)
         else:
             global_dp_buffer_len = None
 
@@ -342,6 +350,7 @@ class MultiLayerEagleDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             positions=positions,
             mrope_positions=mrope_positions,
             global_num_tokens_gpu=buffers.global_num_tokens_gpu,
+            global_num_tokens_for_logprob_cpu=global_num_tokens_for_logprob_cpu,
             global_num_tokens_for_logprob_gpu=buffers.global_num_tokens_for_logprob_gpu,
             dp_padding_mode=DpPaddingMode.get_default_mode_in_cuda_graph(),
             global_dp_buffer_len=global_dp_buffer_len,
@@ -569,7 +578,9 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
         self.max_bs = 1
         self.captured_req_width = 1
         self.num_front_tokens = 0
-        self.prune_draft_extend_logits = False
+        # Mirrors the per-step runners once created; keep the eager fallback
+        # pruning even when graph capture is disabled and no runner exists.
+        self.prune_draft_extend_logits = True
         self._out_cache_loc_virtual = None
         self._iteration_ids = None
         self._iteration_cols = None
@@ -894,6 +905,7 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
             self.captured_req_width,
             self.num_front_tokens,
             self.seq_len_fill_value,
+            prune_logits=self.prune_draft_extend_logits,
         )
 
         if buffers.sampling_seeds is not None:

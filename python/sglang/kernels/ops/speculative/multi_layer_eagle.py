@@ -548,6 +548,7 @@ def fill_draft_extend_prepare_buffers_kernel(
     BLOCK_TOK: tl.constexpr,
     BLOCK_HIDDEN: tl.constexpr,
     GLOBAL_BLOCK: tl.constexpr,
+    PRUNE_LOGITS: tl.constexpr,
 ):
     """The whole draft-extend prepare() buffer population in one launch;
     program roles split by flat program id:
@@ -562,6 +563,8 @@ def fill_draft_extend_prepare_buffers_kernel(
       (padded rows keep their stale num_correct_drafts, whose gather result
       is discarded).
     - num_token_programs + max_bs: the DP gathered-buffer fills.
+      global_num_tokens is always token rows; global_num_tokens_for_logprob
+      is one row per request under PRUNE_LOGITS, else token rows as well.
     - the rest: flat copy of the chain hidden window's real rows (the padded
       tail is never read).
     """
@@ -624,7 +627,17 @@ def fill_draft_extend_prepare_buffers_kernel(
             g_mask = g_offs < num_global
             g_vals = tl.zeros((GLOBAL_BLOCK,), dtype=tl.int32) + bs * num_tokens_per_bs
             tl.store(global_num_tokens_ptr + g_offs, g_vals, mask=g_mask)
-            tl.store(global_num_tokens_for_logprob_ptr + g_offs, g_vals, mask=g_mask)
+            # Pruned lm_head emits one logits row per request; the gather
+            # buffer is sized from the matching per-rank logprob CPU counts.
+            if PRUNE_LOGITS:
+                logprob_vals = tl.zeros((GLOBAL_BLOCK,), dtype=tl.int32) + bs
+            else:
+                logprob_vals = g_vals
+            tl.store(
+                global_num_tokens_for_logprob_ptr + g_offs,
+                logprob_vals,
+                mask=g_mask,
+            )
     else:
         if HAS_HIDDEN:
             h_base = pid - num_token_programs - max_bs - 1
@@ -661,6 +674,7 @@ def fill_draft_extend_prepare_buffers_triton(
     num_tokens_per_bs,
     num_front_tokens,
     seq_len_fill_value,
+    prune_logits: bool = False,
 ):
     max_num_token = input_ids.shape[0]
     num_tokens = src_input_ids.shape[0]
@@ -727,6 +741,7 @@ def fill_draft_extend_prepare_buffers_triton(
         BLOCK_TOK=BLOCK_TOK,
         BLOCK_HIDDEN=BLOCK_HIDDEN,
         GLOBAL_BLOCK=global_block,
+        PRUNE_LOGITS=prune_logits,
     )
 
 
@@ -757,6 +772,7 @@ def fill_draft_extend_prepare_buffers_native(
     num_tokens_per_bs,
     num_front_tokens,
     seq_len_fill_value,
+    prune_logits: bool = False,
 ):
     """Native PyTorch implementation of fill_draft_extend_prepare_buffers.
 
@@ -770,8 +786,9 @@ def fill_draft_extend_prepare_buffers_native(
     positions[:num_tokens].copy_(src_positions)
     out_cache_loc[:num_tokens].copy_(src_out_cache_loc)
 
-    # Per-request buffers.
-    seq_lens[:bs].fill_(seq_len_fill_value)
+    # Per-request buffers. seq_lens is fully reset for every row, mirroring the
+    # triton kernel (rows >= bs get seq_len_fill_value there as well).
+    seq_lens.fill_(seq_len_fill_value)
     seq_lens[:raw_bs].copy_(src_seq_lens)
     req_pool_indices[:raw_bs].copy_(src_req_pool_indices)
 
@@ -790,7 +807,9 @@ def fill_draft_extend_prepare_buffers_native(
 
     if global_num_tokens is not None:
         global_num_tokens.fill_(bs * num_tokens_per_bs)
-        global_num_tokens_for_logprob.fill_(bs * num_tokens_per_bs)
+        global_num_tokens_for_logprob.fill_(
+            bs if prune_logits else bs * num_tokens_per_bs
+        )
 
     if src_hidden_states is not None:
         hidden_states[:num_tokens].copy_(src_hidden_states)
