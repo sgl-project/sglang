@@ -489,7 +489,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.num_init_tokens = self.num_local_tokens = 0
         # Prefill extends with at least this many rows split the indexer (logits and
         # top-k) across the attention-TP ranks; None never splits.
-        self.tp_split_min_rows: Optional[int] = None
+        # SGLANG_DSA_INDEXER_TP_SPLIT_MIN_ROWS sets it for any DSA model; a model may
+        # still set its own after construction (Kimi-K3 does).
+        self.tp_split_min_rows: Optional[int] = (
+            envs.SGLANG_DSA_INDEXER_TP_SPLIT_MIN_ROWS.get()
+        )
         if config is not None:
             self.num_init_tokens = getattr(config, "index_init_tokens", 0)
             self.num_local_tokens = getattr(config, "index_local_tokens", 0)
