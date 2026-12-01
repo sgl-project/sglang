@@ -15,7 +15,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 if TYPE_CHECKING:
     from sglang.srt.managers.deferred_output import ResponseCompletion
     from sglang.srt.managers.io_struct import AbortReq, FinishReasonDict
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.scheduler_components.output_streamer import (
         SchedulerOutputStreamer,
     )
