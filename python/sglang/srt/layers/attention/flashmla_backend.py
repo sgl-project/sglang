@@ -168,7 +168,9 @@ class FlashMLABackend(FlashInferMLAAttnBackend):
         )
         if forward_batch.forward_mode.is_decode_or_idle():
             step_tokens = self._draft_step_tokens(forward_batch.forward_mode)
-            seq_lens = forward_batch.seq_lens + step_tokens
+            seq_lens = forward_batch.seq_lens
+            if step_tokens:
+                seq_lens = seq_lens + step_tokens
             max_seqlen_pad = triton.cdiv(eager_max_k + step_tokens, PAGE_SIZE)
             block_kv_indices = self._eager_block_kv_indices(bs, max_seqlen_pad)
             if self.runner_ids.reads_are_translated:

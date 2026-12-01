@@ -761,7 +761,9 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             metadata.seq_lens_k.copy_(self._get_dcp_local_seq_lens(seq_lens))
             local_seq_lens = metadata.seq_lens_k
         else:
-            seq_lens = seq_lens[:bs] + self._draft_step_tokens(forward_mode)
+            seq_lens = seq_lens[:bs]
+            if step_tokens := self._draft_step_tokens(forward_mode):
+                seq_lens = seq_lens + step_tokens
             metadata.global_seq_lens_k.copy_(seq_lens)
             metadata.seq_lens_k.copy_(self._get_dcp_local_seq_lens(seq_lens))
             local_seq_lens = metadata.seq_lens_k
