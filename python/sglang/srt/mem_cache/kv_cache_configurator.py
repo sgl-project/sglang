@@ -2815,6 +2815,9 @@ class KVCacheConfigurator:
             enable_memory_saver=get_exec().features.enable_memory_saver,
             **kwargs,
         )
+        token_to_kv_pool.dflash_draft_window = (
+            not self.is_hybrid_swa and self._draft_kv_in_target_swa()
+        )
         return token_to_kv_pool
 
     def _build_minimax_sparse_kv_pool(self, *, max_total_num_tokens: int) -> KVCache:

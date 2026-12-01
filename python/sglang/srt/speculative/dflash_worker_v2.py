@@ -85,6 +85,10 @@ from sglang.srt.speculative.dflash_draft_ring import (
     draft_kv_ring_is_paged,
     draft_kv_ring_rows_per_req_from_config,
 )
+from sglang.srt.speculative.dflash_draft_window import (
+    check_draft_window_backend,
+    is_draft_window_pool,
+)
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
@@ -1065,6 +1069,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_worker.init_attention_backends()
         if self.draft_kv_ring is not None:
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
+        if is_draft_window_pool(self.draft_model_runner.token_to_kv_pool):
+            check_draft_window_backend(self.draft_model_runner.attn_backend)
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
         ) is not None and hasattr(

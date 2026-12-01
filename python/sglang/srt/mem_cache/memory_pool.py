@@ -2116,6 +2116,9 @@ class KVCache(abc.ABC):
     # A draft pool whose rows are the target's sliding-window ids
     # (SGLANG_ROCM_ENABLE_DFLASH_SWA_DRAFT_KV), not its full-attention ids.
     follows_target_swa_ids: bool = False
+    # A DFLASH draft SWAKVPool holding every layer on its SWA side, on the
+    # target's full->SWA mapping (SGLANG_DFLASH_DRAFT_KV_IN_TARGET_SWA).
+    dflash_draft_window: bool = False
 
     @abc.abstractmethod
     def __init__(

@@ -11,7 +11,7 @@ from unittest.mock import Mock, call, patch
 import numpy as np
 import torch
 
-from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
@@ -39,10 +39,13 @@ from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     build_transfer_entry_pairs,
+    check_state_wire,
     compute_mamba_state_slice_byte_blocks,
     get_qsa_pending_state_indices,
     pp_sync_polls,
+    setup_state_kv_args,
     should_send_replicated_state,
+    state_indices_per_entry,
 )
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
@@ -62,8 +65,10 @@ from sglang.srt.mem_cache.qsa_kv_pool import (
     QSATokenToKVPool,
 )
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
+from sglang.srt.speculative.dflash_draft_window import DRAFT_WINDOW_WIRE_KEY
 from sglang.srt.speculative.eagle_disaggregation import (
     build_eagle_disagg_draft_input,
 )
@@ -118,6 +123,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     manager.customized_info_enabled = False
                     manager.exchange_aux_item_lens = False
                     manager.kv_args = SimpleNamespace(
+                        draft_kv_window=False,
                         kv_data_ptrs=[],
                         state_types=[StateType.SWA, StateType.DSA],
                         state_data_ptrs=[[0x1000], [0x3000]],
@@ -306,6 +312,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 with self.subTest(layer_ids=layer_ids, dst_item_len=dst_item_len):
                     manager = object.__new__(MooncakeKVManager)
                     manager.kv_args = SimpleNamespace(
+                        draft_kv_window=False,
                         state_types=[StateType.SWA, StateType.MAMBA],
                         state_data_ptrs=[[0x1000], [0x3000]],
                         state_item_lens=[[32], [16]],
@@ -346,6 +353,7 @@ class TestDisaggregationWire(unittest.TestCase):
         """Re-registering re-derives the verdict, and publishes the layout last."""
         manager = object.__new__(MooncakeKVManager)
         manager.kv_args = SimpleNamespace(
+            draft_kv_window=False,
             state_types=[StateType.SWA],
             state_data_ptrs=[[0x1000]],
             state_item_lens=[[32]],
@@ -670,6 +678,7 @@ class TestDisaggregationWire(unittest.TestCase):
         """An unpublished component cannot be judged; keep the transfer check."""
         manager = object.__new__(MooncakeKVManager)
         manager.kv_args = SimpleNamespace(
+            draft_kv_window=False,
             state_types=[StateType.SWA],
             state_data_ptrs=[[0x1000]],
             state_item_lens=[[32]],
@@ -2827,6 +2836,134 @@ class TestAscendHybridLayerSplitMetadata(CustomTestCase):
         )
         with patch("sglang.srt.mem_cache.memory_pool._is_npu", True):
             self.assertEqual(pool.get_kv_layer_ids(), [])
+
+
+class TestDflashDraftWindowWire(CustomTestCase):
+    """A DFLASH draft kept in the target's SWA slots
+    (SGLANG_DFLASH_DRAFT_KV_IN_TARGET_SWA) travels as one more SWA state entry."""
+
+    NUM_HIDDEN_LAYERS = 4
+
+    @staticmethod
+    def _swa_pool(*, swa_layers, full_layers, head_num=2):
+        return SWAKVPool(
+            size=64,
+            size_swa=32,
+            page_size=4,
+            dtype=torch.bfloat16,
+            head_num=head_num,
+            head_dim=8,
+            swa_attention_layer_ids=swa_layers,
+            full_attention_layer_ids=full_layers,
+            device="cpu",
+            v_head_dim=8,
+        )
+
+    def _kv_args(self, draft):
+        target = self._swa_pool(swa_layers=[1, 3], full_layers=[0, 2])
+        allocator = SimpleNamespace(
+            storage=None, state=None, get_kvcache=lambda: target
+        )
+        storage = StaticKVStorage(
+            None,
+            allocator,
+            draft_token_to_kv_pool=draft,
+            num_hidden_layers=self.NUM_HIDDEN_LAYERS,
+        )
+        kv_args = KVArgs()
+        setup_state_kv_args(
+            kv_args,
+            storage,
+            draft_token_to_kv_pool=draft,
+            total_kv_layers=self.NUM_HIDDEN_LAYERS,
+        )
+        return kv_args
+
+    def test_draft_window_rides_last_on_the_targets_swa_pages(self):
+        draft = self._swa_pool(swa_layers=[0, 1, 2], full_layers=[], head_num=1)
+        draft.dflash_draft_window = True
+        kv_args = self._kv_args(draft)
+
+        self.assertTrue(kv_args.draft_kv_window)
+        self.assertEqual(kv_args.state_types, [StateType.SWA, StateType.SWA])
+        self.assertEqual(kv_args.state_wire_keys, [None, DRAFT_WINDOW_WIRE_KEY])
+        draft_ptrs, _, draft_item_lens = draft.get_state_buf_infos()
+        self.assertEqual(kv_args.state_data_ptrs[-1], list(draft_ptrs))
+        self.assertEqual(kv_args.state_item_lens[-1], list(draft_item_lens))
+        # K then V of every draft layer, in the band above the target's layers,
+        # so the entry never pairs with a target layer.
+        self.assertEqual(kv_args.state_layer_ids[-1], [4, 5, 6, 4, 5, 6])
+        # No sub-pool of its own: it takes the target window's page payload,
+        # which addresses its rows (they are the target's SWA ids).
+        payloads = state_indices_per_entry(
+            kv_args,
+            kv_args.state_types,
+            {StateType.SWA: lambda: "target swa pages"},
+            window_payload=lambda sub_pool: f"{sub_pool} pages",
+        )
+        self.assertEqual(payloads, ["target swa pages", "target swa pages"])
+
+        # A draft pool on full-token rows registers no window entry.
+        plain = self._kv_args(self._swa_pool(swa_layers=[0], full_layers=[1]))
+        self.assertFalse(plain.draft_kv_window)
+        self.assertEqual(plain.state_wire_keys, [None])
+
+    def test_a_one_sided_draft_window_fails_the_wire_check_by_name(self):
+        window = [["swa", None], ["swa", DRAFT_WINDOW_WIRE_KEY]]
+        check_state_wire(window, window)
+        for prefill, decode in ((window, window[:1]), (window[:1], window)):
+            with self.subTest(prefill=prefill, decode=decode):
+                with self.assertRaisesRegex(
+                    RuntimeError, "SGLANG_DFLASH_DRAFT_KV_IN_TARGET_SWA"
+                ):
+                    check_state_wire(prefill, decode)
+
+    def test_mooncake_draft_window_needs_the_same_attn_tp(self):
+        """Head slicing for another TP size follows the target's head count,
+        which would cut the draft's rows wrong."""
+        for dst_tp, rejected in ((2, False), (4, True)):
+            with self.subTest(dst_tp=dst_tp):
+                manager = object.__new__(MooncakeKVManager)
+                manager.kv_args = SimpleNamespace(
+                    state_types=[StateType.SWA, StateType.SWA],
+                    state_data_ptrs=[[1000, 1100], [1200, 1300]],
+                    state_item_lens=[[256, 256], [128, 128]],
+                    state_layer_ids=[[], [4, 4]],
+                    num_draft_entries=0,
+                    kv_layer_ids=[],
+                    kv_item_lens=[],
+                    draft_kv_window=True,
+                )
+                manager.kv_shard_state_peer_only = False
+                manager.is_mla_backend = False
+                manager.is_hybrid_mla_backend = False
+                manager.pp_size = 1
+                manager.state_tp_size = 2
+                manager.attn_tp_size = 2
+                registration_info = SimpleNamespace(
+                    mooncake_session_id="decode",
+                    dst_attn_tp_size=dst_tp,
+                    dst_draft_rows_dcp_collapsed=False,
+                    dst_kv_layer_ids=[],
+                    dst_kv_item_lens=[],
+                    dst_state_data_ptrs=[[2000, 2100], [2200, 2300]],
+                    dst_state_item_lens=[[256, 256], [128, 128]],
+                    dst_state_layer_ids=[[], [4, 4]],
+                    dst_dcp_size=1,
+                    requires_dcp_relayout=False,
+                )
+                with get_context().override_server_args(
+                    enable_unified_memory=False,
+                    speculative_algorithm="DFLASH",
+                ):
+                    fully_checked, reason = manager._validate_peer_state_layout(
+                        registration_info
+                    )
+                if rejected:
+                    self.assertFalse(fully_checked)
+                    self.assertIn("same attention TP size", reason)
+                else:
+                    self.assertIsNone(reason)
 
 
 if __name__ == "__main__":

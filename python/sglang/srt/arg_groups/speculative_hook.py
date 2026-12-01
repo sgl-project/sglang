@@ -1122,7 +1122,11 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
     from sglang.srt.speculative.dflash_draft_ring import (
         draft_kv_ring_unsupported_reason,
     )
+    from sglang.srt.speculative.dflash_draft_window import (
+        check_draft_kv_layouts_exclusive,
+    )
 
+    check_draft_kv_layouts_exclusive()
     if not envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING.get():
         return
     cfg = resolving_view(server_args)

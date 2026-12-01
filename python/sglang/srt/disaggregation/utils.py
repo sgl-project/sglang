@@ -530,6 +530,7 @@ def check_state_wire(
                 "draft model and front rows, or a prefill keeping more."
             )
     from sglang.srt.disaggregation.base.conn import StateType
+    from sglang.srt.speculative.dflash_draft_window import DRAFT_WINDOW_WIRE_KEY
 
     ring_entries = [StateType.DRAFT_RING.value, StateType.REQUEST_ROW.value]
     for role, wire, other in (
@@ -543,6 +544,13 @@ def check_state_wire(
                 f"ring on its own: unset SGLANG_ENABLE_DFLASH_DRAFT_KV_RING on the "
                 f"{role} server, or set it to 1 on both and align the flags the "
                 "ring needs."
+            )
+        if wire[:-1] == other and wire[-1][1] == DRAFT_WINDOW_WIRE_KEY:
+            raise RuntimeError(
+                f"PD state entry mismatch: only the {role} server keeps its DFLASH "
+                "draft KV in the target's SWA slots. Set "
+                "SGLANG_DFLASH_DRAFT_KV_IN_TARGET_SWA to the same value on both "
+                "servers, with the same draft model and draft attention backend."
             )
     raise RuntimeError(
         f"PD state entry mismatch: prefill server registers {prefill_wire}, but "
@@ -1950,11 +1958,17 @@ def setup_state_kv_args(
     window sub-pool carries (`KVStorage.retained_window_lengths`); peers agree on it.
     A DFLASH draft KV ring's rows and floor go after the storage's entries:
     readers that zip against the storage's wire entries skip them, and the wire
-    check and the checksum filter find them there."""
+    check and the checksum filter find them there. So does a DFLASH draft
+    window (`dflash_draft_window`), one SWA entry on the target's SWA pages."""
     from sglang.srt.disaggregation.base.conn import StateType
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+    from sglang.srt.speculative.dflash_draft_window import (
+        DRAFT_WINDOW_WIRE_KEY,
+        draft_window_state_entry,
+        is_draft_window_pool,
+    )
 
     kv_args.state_types = []
     kv_args.dsa_index_k_token_bytes = None
@@ -2003,6 +2017,20 @@ def setup_state_kv_args(
         kv_args.dsa_index_k_token_bytes = (
             key_bytes,
             owner_view.index_bytes_per_token - key_bytes,
+        )
+    kv_args.draft_kv_window = is_draft_window_pool(draft_token_to_kv_pool)
+    if kv_args.draft_kv_window:
+        ptrs, lens, item_lens, layer_ids = draft_window_state_entry(
+            draft_token_to_kv_pool, total_kv_layers=total_kv_layers
+        )
+        append_state_component(
+            kv_args,
+            StateType.SWA,
+            ptrs,
+            lens,
+            item_lens,
+            layer_ids=layer_ids,
+            wire_key=DRAFT_WINDOW_WIRE_KEY,
         )
     if draft_kv_ring is not None:
         kv_args.draft_kv_ring_paged = draft_kv_ring.paged
