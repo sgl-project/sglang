@@ -75,7 +75,7 @@ def _adjust(verify, verify_input, logits_output, host_tree=None):
     verify.adjust(
         logits_output,
         draft_tokens=verify_input.draft_token.reshape(-1, verify_input.draft_token_num),
-        tree=verify_input,
+        verify_input=verify_input,
         host_tree=host_tree,
         barrier=None,
     )

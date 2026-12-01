@@ -767,7 +767,7 @@ def run_eagle_verify(
     logits, sampling_info = verify.adjust(
         logits_output,
         draft_tokens=verify_input.draft_token.reshape(bs, verify_input.draft_token_num),
-        tree=verify_input,
+        verify_input=verify_input,
         host_tree=host_tree,
         barrier=grammar_barrier,
     )

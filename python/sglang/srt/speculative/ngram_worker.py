@@ -478,7 +478,7 @@ class NGRAMWorker(BaseSpecWorker):
                 draft_tokens=verify_input.draft_token.reshape(
                     bs, verify_input.draft_token_num
                 ),
-                tree=verify_input,
+                verify_input=verify_input,
                 host_tree=host_tree,
                 # Host corpus lookup, so NGRAM stays synchronous: nothing pending.
                 barrier=None,

@@ -323,7 +323,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
         draft_tokens: torch.Tensor,
         host_tree: Optional[HostVerifyTree],
         barrier: Optional[Callable[[], None]],
-        tree: Optional[EagleVerifyInput] = None,
+        verify_input: Optional[EagleVerifyInput] = None,
         positions: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, SamplingBatchInfo]:
         """The logits and sampling info the worker's accept reads: the stages'
@@ -331,8 +331,8 @@ class VerifyStep(msgspec.Struct, frozen=True):
         gathered first), else the model's logits (possibly a shard) and the
         batch's sampling info. Call after the target verify launches, so the
         host work on `host_tree` overlaps the forward. `draft_tokens` is
-        [bs, width]. A tree verify passes its verify input as `tree`; a block
-        verify passes `positions` where a watermark may run (it reads them)."""
+        [bs, width]. A tree verify passes `verify_input`; a block verify passes
+        `positions` where a watermark may run (it reads them)."""
         maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
         batch = self.batch
         grammar_mask = row_prefixes = None
@@ -356,7 +356,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
                 grammar_mask=grammar_mask,
                 row_prefixes=row_prefixes,
                 positions=positions,
-                tree=tree,
+                verify_input=verify_input,
             )
         return logits, sampling_info
 
@@ -391,7 +391,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
         grammar_mask: Optional[GrammarMask],
         row_prefixes: Optional[List[List[int]]],
         positions: Optional[torch.Tensor] = None,
-        tree: Optional[EagleVerifyInput] = None,
+        verify_input: Optional[EagleVerifyInput] = None,
     ) -> Tuple[torch.Tensor, SamplingBatchInfo]:
         """The stages over a verify's logits, in sampling's order (see
         `_adjust_before_watermark` for the rows); returns the logits and the
@@ -400,30 +400,34 @@ class VerifyStep(msgspec.Struct, frozen=True):
         custom logit processor then runs on both, as in sampling), and its
         request-filtered rows accept with top_p=1 and min_p=0. `draft_tokens` is
         [bs, width]. A block verify passes `positions` [bs, width], read by the
-        watermark; a tree verify passes its verify input as `tree` instead: the
-        penalty walks its `retrieve_next_token` / `retrieve_next_sibling`, and
-        the watermark reads its flat draft tokens, positions, and custom mask."""
+        watermark; a tree verify passes `verify_input` instead: the penalty
+        walks its `retrieve_next_token` / `retrieve_next_sibling`, and the
+        watermark reads its flat draft tokens, positions, and custom mask."""
         batch = self.batch
         sampling_info = batch.sampling_info
         _adjust_before_watermark(
             logits,
             sampling_info,
             draft_tokens=draft_tokens,
-            next_child=None if tree is None else tree.retrieve_next_token,
-            next_sibling=None if tree is None else tree.retrieve_next_sibling,
+            next_child=None
+            if verify_input is None
+            else verify_input.retrieve_next_token,
+            next_sibling=None
+            if verify_input is None
+            else verify_input.retrieve_next_sibling,
             grammar_mask=grammar_mask,
         )
         verify_logits = logits
         if self.watermark is not None:
-            if tree is None:
+            if verify_input is None:
                 geometry = dict(
                     draft_tokens=draft_tokens, positions=positions, custom_mask=None
                 )
             else:
                 geometry = dict(
-                    draft_tokens=tree.draft_token,
-                    positions=tree.positions,
-                    custom_mask=tree.custom_mask,
+                    draft_tokens=verify_input.draft_token,
+                    positions=verify_input.positions,
+                    custom_mask=verify_input.custom_mask,
                 )
             verify_logits = self.watermark.apply(
                 logits,
