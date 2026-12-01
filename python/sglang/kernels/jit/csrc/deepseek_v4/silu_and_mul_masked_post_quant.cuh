@@ -509,7 +509,12 @@ __global__ __launch_bounds__(1024, 2) void  // maximize occupancy
   for (uint32_t i = 0; i < 4; ++i) {
     const float scaled_val0 = results[2 * i + 0] * inv_scale;
     const float scaled_val1 = results[2 * i + 1] * inv_scale;
-    out_vec[i] = pack_fp8(scaled_val0, scaled_val1);
+    if constexpr (kRoundBf16) {
+      // Match the standalone BF16 quantizer's NaN-preserving conversion.
+      out_vec[i] = fp8x2_e4m3_t{float2{scaled_val0, scaled_val1}};
+    } else {
+      out_vec[i] = pack_fp8(scaled_val0, scaled_val1);
+    }
   }
 
   PDLTriggerSecondary<kUsePDL>();

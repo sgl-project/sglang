@@ -774,6 +774,8 @@ def _fused_moe_kernel_sequence(
 
     use_native_fused_fp8_contig = (
         not use_native_fused_fp8_tail
+        # The sorted down-TMA path skips block padding.
+        and not down_moe_use_tma
         and get_fused_op_backend() is None
         and not torch.compiler.is_compiling()
         and not is_batch_invariant_mode_enabled()
@@ -1022,7 +1024,6 @@ def _fused_moe_kernel_sequence(
         out_slice = out_hidden_states
         out_slice.zero_()
 
-    down_block_shape = w2_block_shape or block_shape
     if (
         _is_cuda
         and down_moe_use_tma

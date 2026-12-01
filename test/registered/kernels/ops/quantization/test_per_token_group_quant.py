@@ -706,6 +706,33 @@ def test_silu_and_mul_contig_post_quant_fp32_transposed(num_tokens, hidden):
         assert cos > 0.9995
 
 
+def test_silu_and_mul_contig_post_quant_preserves_partial_group_nan():
+    from sgl_kernel import silu_and_mul
+
+    from sglang.kernels.ops.activation.silu_and_mul_clamp import (
+        silu_and_mul_contig_post_quant,
+    )
+
+    hidden = 512
+    x = torch.ones((1, 2 * hidden), device="cuda", dtype=torch.bfloat16)
+    x[0, 17] = float("nan")
+    x[0, hidden + 145] = float("nan")
+    ref_q, ref_s = sglang_per_token_group_quant_fp8(
+        silu_and_mul(x), 128, column_major_scales=False, scale_ue8m0=False
+    )
+    q = torch.empty_like(ref_q)
+    s = torch.empty_like(ref_s)
+    silu_and_mul_contig_post_quant(
+        x, q, s, 128, scale_ue8m0=False, transposed=False, round_bf16=True
+    )
+
+    actual, expected = q.float(), ref_q.float()
+    assert torch.equal(torch.isnan(actual), torch.isnan(expected))
+    assert torch.isnan(actual).sum().item() == 2
+    torch.testing.assert_close(actual, expected, equal_nan=True)
+    torch.testing.assert_close(s, ref_s)
+
+
 @pytest.mark.parametrize("column_major", [True, False])
 @pytest.mark.parametrize("scale_ue8m0", [True, False])
 def test_fused_silu(scale_ue8m0, column_major):
