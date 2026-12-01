@@ -997,11 +997,11 @@ class TestMoeFlagsGroup(_IsolatedServerArgs):
             self.assertTrue(get_moe_a2a_backend().is_none())
             # MTP layers are unquantized: fp4 allgather is forced off
             self.assertTrue(current_moe_backends().disable_fp4_allgather)
-            self.assertTrue(get_flags().moe.speculative_context)
+            self.assertTrue(current_moe_backends().speculative_context)
         self.assertEqual(get_moe_runner_backend().name, "TRITON")
         self.assertTrue(get_moe_a2a_backend().is_deepep())
         self.assertFalse(current_moe_backends().disable_fp4_allgather)
-        self.assertFalse(get_flags().moe.speculative_context)
+        self.assertFalse(current_moe_backends().speculative_context)
 
     def test_speculative_swap_carries_backend_explicitness(self):
         # NVFP4 MoE layers check only a backend the user did not pass, so the

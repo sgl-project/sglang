@@ -25,6 +25,7 @@ from sglang.srt.layers.attention.linear.selection import (
 from sglang.srt.layers.attention.linear.utils import LinearAttnBackends
 from sglang.srt.layers.moe.utils import (
     MoeBackends,
+    draft_build_moe_backends,
     draft_moe_backends,
     moe_backends_from_flags,
 )
@@ -112,12 +113,16 @@ def build_moe_backends(role: ModelRole) -> MoeBackends:
     target = moe_backends_from_flags()
     if role is ModelRole.TARGET:
         return target
-    own_runner, own_a2a = draft_builds_with_own_moe_backends()
-    return draft_moe_backends(target, own_runner=own_runner, own_a2a=own_a2a)
+    own_runner, own_a2a = draft_builds_with_own_moe_backends() or (False, False)
+    return draft_build_moe_backends(
+        draft_moe_backends(target, own_runner=own_runner, own_a2a=own_a2a)
+    )
 
 
-def draft_builds_with_own_moe_backends() -> tuple[bool, bool]:
-    """(own runner, own all-to-all) for the configured algorithm's draft."""
+def draft_builds_with_own_moe_backends() -> Optional[tuple[bool, bool]]:
+    """(own runner, own all-to-all) for the configured algorithm's draft; None
+    for a registered or platform worker, which builds its draft its own way
+    (its entry then assumes the target's choices)."""
     from sglang.srt.runtime_context import get_spec
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -127,8 +132,7 @@ def draft_builds_with_own_moe_backends() -> tuple[bool, bool]:
         not isinstance(algorithm, SpeculativeAlgorithm)
         or algorithm.get_platform_worker_cls() is not None
     ):
-        # Registered or platform workers build their drafts their own way.
-        return False, False
+        return None
     if algorithm.is_frozen_kv_mtp():
         return True, True
     if algorithm.is_eagle():

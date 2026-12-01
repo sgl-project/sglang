@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 from typing import Any, NamedTuple, Optional
@@ -598,6 +598,13 @@ class MoeBackends(msgspec.Struct, frozen=True, kw_only=True):
     runner_backend_explicit: bool = False
     a2a_backend: Any
     disable_fp4_allgather: bool = False
+    # Construction-time choices: layers built under this value keep them.
+    # Whether the model is a speculative draft.
+    is_draft: bool = False
+    # Draft MoE layers use a one-sided all-to-all workspace of their own.
+    speculative_context: bool = False
+    boundary_reduction: Any = None
+    enable_w4a4_mxfp4_megamoe: bool = False
 
 
 def moe_backends_from_flags() -> MoeBackends:
@@ -608,11 +615,20 @@ def moe_backends_from_flags() -> MoeBackends:
         moe.runner_backend = MoeRunnerBackend.AUTO
     if moe.a2a_backend is None:
         moe.a2a_backend = MoeA2ABackend.NONE
+    exec_published = get_context().is_config_namespace_published("exec")
     return MoeBackends(
         runner_backend=moe.runner_backend,
         runner_backend_explicit=moe.runner_backend_explicit,
         a2a_backend=moe.a2a_backend,
         disable_fp4_allgather=bool(moe.disable_fp4_allgather),
+        is_draft=moe.in_speculative_scope,
+        speculative_context=moe.speculative_context,
+        boundary_reduction=(
+            get_exec().comm.boundary_reduction if exec_published else None
+        ),
+        enable_w4a4_mxfp4_megamoe=bool(
+            exec_published and get_exec().moe.enable_w4a4_mxfp4_megamoe
+        ),
     )
 
 
@@ -637,11 +653,30 @@ def draft_moe_backends(
             view,
             a2a_backend=get_speculative_moe_a2a_backend(),
             disable_fp4_allgather=True,
+            speculative_context=True,
         )
     return view
 
 
-def _bound_moe_backends() -> Optional[MoeBackends]:
+def draft_build_moe_backends(base: MoeBackends) -> MoeBackends:
+    """``base`` with a draft's construction-time choices: it is a draft, its
+    boundaries reduce by ``--speculative-boundary-reduction``, and its MegaMoE
+    MMA type is ``--speculative-enable-w4a4-mxfp4-megamoe`` when set."""
+    spec = get_spec()
+    draft_w4a4 = spec.speculative_enable_w4a4_mxfp4_megamoe
+    return msgspec.structs.replace(
+        base,
+        is_draft=True,
+        boundary_reduction=spec.speculative_boundary_reduction,
+        enable_w4a4_mxfp4_megamoe=(
+            base.enable_w4a4_mxfp4_megamoe if draft_w4a4 is None else draft_w4a4
+        ),
+    )
+
+
+def bound_moe_backends() -> Optional[MoeBackends]:
+    """The current model's MoE choices; None when none is selected (no
+    resolved table: tests and tools), where the process-wide values apply."""
     if not get_context().is_config_namespace_published("model"):
         return None
     return get_model().moe_backends
@@ -649,14 +684,14 @@ def _bound_moe_backends() -> Optional[MoeBackends]:
 
 def current_moe_backends() -> MoeBackends:
     """The MoE choices of the model being built or executed."""
-    bound = _bound_moe_backends()
+    bound = bound_moe_backends()
     return bound if bound is not None else moe_backends_from_flags()
 
 
 # The accessors read single fields and build nothing, so compiled code can
 # call them.
 def get_moe_a2a_backend() -> MoeA2ABackend:
-    bound = _bound_moe_backends()
+    bound = bound_moe_backends()
     if bound is not None:
         return bound.a2a_backend
     moe = get_flags().moe
@@ -665,8 +700,30 @@ def get_moe_a2a_backend() -> MoeA2ABackend:
     return moe.a2a_backend
 
 
+def is_draft_moe_model() -> bool:
+    """Whether the model being built is a speculative draft."""
+    bound = bound_moe_backends()
+    return get_flags().moe.in_speculative_scope if bound is None else bound.is_draft
+
+
+def uses_speculative_a2a_workspace() -> bool:
+    """Whether the model being built uses the draft's own all-to-all workspace."""
+    bound = bound_moe_backends()
+    if bound is None:
+        return get_flags().moe.speculative_context
+    return bound.speculative_context
+
+
+def is_w4a4_mxfp4_megamoe_enabled() -> bool:
+    """Whether the model being built runs MegaMoE with the W4A4 MXFP4 MMA."""
+    bound = bound_moe_backends()
+    if bound is None:
+        return get_exec().moe.enable_w4a4_mxfp4_megamoe
+    return bound.enable_w4a4_mxfp4_megamoe
+
+
 def get_moe_runner_backend() -> MoeRunnerBackendLike:
-    bound = _bound_moe_backends()
+    bound = bound_moe_backends()
     if bound is not None:
         return bound.runner_backend
     moe = get_flags().moe
@@ -681,12 +738,12 @@ def is_moe_runner_backend_explicit(backend: MoeRunnerBackendLike) -> bool:
     target's it inherits) is ``backend``: a STANDALONE or DFlash draft is built
     with the target's runner, which the user may not have picked for the draft."""
     moe = get_flags().moe
-    if moe.in_speculative_scope:
+    if is_draft_moe_model():
         return (
             moe.speculative_runner_backend_explicit
             and moe.speculative_runner_backend == backend
         )
-    bound = _bound_moe_backends()
+    bound = bound_moe_backends()
     return (
         moe.runner_backend_explicit if bound is None else bound.runner_backend_explicit
     )
@@ -722,44 +779,52 @@ def get_num_fused_shared_experts() -> int:
 
 @contextmanager
 def draft_model_build_scope():
-    """Brackets a draft model's CONSTRUCTION with the draft's construction-time
-    settings; every value below returns to the target's on exit, including on
-    error.
+    """Brackets a draft model's CONSTRUCTION with the draft's build-time MoE
+    choices (``ModelExecutionConfig.moe_backends`` of the draft); the previous
+    value returns on exit, including on error. Layers built here keep what
+    they read: the draft marker, boundary reduction and MegaMoE MMA type.
 
-    - ``boundary_reduction`` is ``--speculative-boundary-reduction``.
-      Boundaries built here keep the resolved value after exit.
-    - ``enable_w4a4_mxfp4_megamoe`` is ``--speculative-enable-w4a4-mxfp4-megamoe``
-      when set, else inherited. ``FusedMoE`` layers built here keep the
-      draft's MegaMoE MMA type after exit.
-
-    Deliberately does not touch ``runner_backend`` — swapping that is
-    ``speculative_moe_backend_context``'s job and has to bracket the draft's
-    whole lifecycle (build + capture + forward), which not every worker does.
+    The draft's runner and all-to-all backend in that value are the ones its
+    worker builds it with; the worker's speculative contexts around this scope
+    must have selected the same ones.
     """
-    moe = get_flags().moe
-    original_scope = moe.in_speculative_scope
-    try:
-        moe.in_speculative_scope = True
-        # Boundaries capture this resolved preference while the draft builds.
-        # Restoring it cannot change an already constructed target plan.
-        with (
-            get_exec().comm.override(
-                boundary_reduction=get_spec().speculative_boundary_reduction
-            ),
-            _draft_w4a4_mxfp4_megamoe_override(),
-        ):
-            yield
-    finally:
-        moe.in_speculative_scope = original_scope
+    from sglang.srt.configs.model_execution import (
+        ModelRole,
+        draft_builds_with_own_moe_backends,
+        model_execution_config,
+    )
+
+    current = current_moe_backends()
+    entry = model_execution_config(ModelRole.DRAFT)
+    if (
+        entry is None
+        or entry.moe_backends is None
+        or draft_builds_with_own_moe_backends() is None
+    ):
+        # No resolved draft entry (tests, tools), or a worker that is not
+        # sglang's own: derive the values from the scope it built.
+        view = draft_build_moe_backends(current)
+    else:
+        view = entry.moe_backends
+        _check_draft_build_backends(current, view)
+    with get_model().override(moe_backends=view):
+        yield
 
 
-def _draft_w4a4_mxfp4_megamoe_override() -> AbstractContextManager:
-    # FusedMoE pins its MegaMoE MMA type at construction, so the draft's layers
-    # keep this value after the scope exits.
-    draft_w4a4 = get_spec().speculative_enable_w4a4_mxfp4_megamoe
-    if draft_w4a4 is None:
-        return nullcontext()
-    return get_exec().moe.override(enable_w4a4_mxfp4_megamoe=draft_w4a4)
+def _check_draft_build_backends(current: MoeBackends, resolved: MoeBackends) -> None:
+    keys = (
+        "runner_backend",
+        "runner_backend_explicit",
+        "a2a_backend",
+        "disable_fp4_allgather",
+        "speculative_context",
+    )
+    differs = [k for k in keys if getattr(current, k) != getattr(resolved, k)]
+    if differs:
+        raise RuntimeError(
+            "The draft is being built with MoE choices that differ from the ones "
+            f"resolved for it ({', '.join(differs)}): {current} vs {resolved}."
+        )
 
 
 def resolve_shared_experts_config(
@@ -875,7 +940,7 @@ def filter_moe_weight_param_global_expert(name, x, num_local_experts):
 
 
 def _fp4_allgather_disabled() -> bool:
-    bound = _bound_moe_backends()
+    bound = bound_moe_backends()
     if bound is not None:
         return bound.disable_fp4_allgather
     return bool(get_flags().moe.disable_fp4_allgather)
@@ -1133,15 +1198,9 @@ def speculative_moe_a2a_backend_context():
     Context manager to temporarily use the speculative MoE A2A backend for draft model operations.
     This ensures that draft models in speculative decoding use the configured speculative A2A backend.
     """
-    moe = get_flags().moe
     view = draft_moe_backends(current_moe_backends(), own_runner=False, own_a2a=True)
-    original_speculative_context = moe.speculative_context
-    try:
-        moe.speculative_context = True
-        with get_model().override(moe_backends=view):
-            yield
-    finally:
-        moe.speculative_context = original_speculative_context
+    with get_model().override(moe_backends=view):
+        yield
 
 
 # The type of method in top-K routing, for use in torch custom op

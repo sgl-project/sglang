@@ -7,6 +7,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.layers.moe.utils import (
+    current_moe_backends,
     draft_model_build_scope,
     get_num_fused_shared_experts,
     resolve_shared_experts_config,
@@ -297,11 +298,15 @@ class TestDraftBoundaryPolicy(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "draft failed"),
             ):
                 with draft_model_build_scope():
-                    self.assertEqual(get_exec().comm.boundary_reduction, "ar")
+                    self.assertEqual(current_moe_backends().boundary_reduction, "ar")
                     with draft_model_build_scope():
-                        self.assertEqual(get_exec().comm.boundary_reduction, "ar")
+                        self.assertEqual(
+                            current_moe_backends().boundary_reduction, "ar"
+                        )
+                    # The operator's value is never rewritten.
+                    self.assertEqual(get_exec().comm.boundary_reduction, "rs+rsv")
                     raise RuntimeError("draft failed")
-            self.assertEqual(get_exec().comm.boundary_reduction, "rs+rsv")
+            self.assertEqual(current_moe_backends().boundary_reduction, "rs+rsv")
         finally:
             reset_context()
 
