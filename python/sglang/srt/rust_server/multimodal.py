@@ -166,7 +166,7 @@ class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
     # HF image processors the Rust resize reproduces bit-exactly, each mapped
     # to the `resample` the Rust pipeline must use (see `RustMmSpec.resample`).
     image_processors: Dict[str, str] = msgspec.field(default_factory=dict)
-    # Returns the native audio contract or declines after logging the reason.
+    # Returns the native audio spec or None. A refused opt-in logs its reason.
     audio_resolver: Optional[_AudioResolver] = None
 
     def serves(self, mm_processor_cls: Any, model_type: Optional[str]) -> bool:

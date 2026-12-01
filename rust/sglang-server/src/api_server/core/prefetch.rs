@@ -100,16 +100,14 @@ pub async fn prefetch_all(
         .iter()
         .map(|r| plan(&r.mm))
         .collect::<Result<Vec<_>, MediaError>>()?;
+    let byte_limit = processor
+        .and_then(|processor| processor.media_byte_limit())
+        .unwrap_or(MAX_REQUEST_BYTES)
+        .min(MAX_REQUEST_BYTES);
     let fetches = plans.into_iter().map(|sources| async {
         let started = Instant::now();
-        let fetched = fetch_ordered(
-            sources,
-            MAX_REQUEST_BYTES,
-            processor.cloned(),
-            &PERMITS,
-            policy,
-        )
-        .await?;
+        let fetched =
+            fetch_ordered(sources, byte_limit, processor.cloned(), &PERMITS, policy).await?;
         Ok::<_, MediaError>((fetched, started.elapsed()))
     });
     let fetched = futures::future::try_join_all(fetches).await?;
@@ -751,6 +749,60 @@ mod tests {
             matches!(&err, MediaError::Client(message) if message.contains("media fetch")),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn processor_audio_budget_caps_stream_without_content_length() {
+        use std::io::{BufRead, Write};
+
+        const CAP: u64 = 1 << 20;
+        struct Audio;
+        impl MmProcessor for Audio {
+            fn media_byte_limit(&self) -> Option<u64> {
+                Some(CAP)
+            }
+
+            fn process(
+                &self,
+                _: crate::message::types::TokenIds,
+                _: MmData,
+            ) -> Result<crate::multi_modality::worker::MmProcessOutput, MediaError> {
+                unreachable!("prefetch rejects before the processor runs")
+            }
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(&stream);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() <= 2 {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let _ = stream.write_all(&vec![0u8; CAP as usize + 1]);
+        });
+        let processor: Arc<dyn MmProcessor> = Arc::new(Audio);
+        let mut requests = [GenerateRequest {
+            mm: Some(Box::new(MmData {
+                audio_data: vec![src(format!("http://{addr}/audio.wav"))],
+                ..Default::default()
+            })),
+            ..Default::default()
+        }];
+        let error = prefetch_all(&mut requests, &[], Some(&processor), &fixture_policy())
+            .await
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(
+            matches!(error, MediaError::Client(message) if message.contains("request media byte budget"))
+        );
+        assert!(requests[0].mm.as_ref().unwrap().prefetched.is_empty());
     }
 
     /// Sources legal alone but collectively over the limit are rejected while

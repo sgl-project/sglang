@@ -109,6 +109,11 @@ pub trait MmProcessor: Send + Sync {
         Ok(())
     }
 
+    /// A processor may lower the whole-request media budget before fetch.
+    fn media_byte_limit(&self) -> Option<u64> {
+        None
+    }
+
     /// One I/O-backed source the processor already holds (e.g. in a cache),
     /// its bytes charged to `budget`. Runs on an async worker before the
     /// source's blocking fetch is scheduled, so it must not block. `None`
@@ -221,6 +226,10 @@ impl dynamo::TextEncoder for TimestampText {
 }
 
 impl MmProcessor for BuiltinMmProcessor {
+    fn media_byte_limit(&self) -> Option<u64> {
+        self.audio.as_ref().map(|limits| limits.max_bytes as u64)
+    }
+
     fn check_media(&self, mm: &MmData) -> Result<(), String> {
         if self.audio.is_some() {
             if mm.audio_data.len() != 1 || !mm.image_data.is_empty() || !mm.video_data.is_empty() {
@@ -260,7 +269,10 @@ impl MmProcessor for BuiltinMmProcessor {
 
     fn process(&self, input_ids: TokenIds, mm: MmData) -> Result<MmProcessOutput, MediaError> {
         self.check_media(&mm).map_err(MediaError::Client)?;
-        let media = super::payload::resolve_media_work(input_ids, mm)?;
+        let media = match self.media_byte_limit() {
+            Some(limit) => super::payload::resolve_media_work_with_budget(input_ids, mm, limit)?,
+            None => super::payload::resolve_media_work(input_ids, mm)?,
+        };
         let input_ids = (media.input_ids.iter())
             .map(|&id| {
                 i32::try_from(id)

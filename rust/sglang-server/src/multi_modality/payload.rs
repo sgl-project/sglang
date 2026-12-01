@@ -36,7 +36,7 @@ pub fn resolve_media_work(
     resolve_media_work_with_budget(input_ids, mm, sglang_mm::driver::MAX_REQUEST_BYTES)
 }
 
-fn resolve_media_work_with_budget(
+pub(crate) fn resolve_media_work_with_budget(
     input_ids: TokenIds,
     mm: MmData,
     max_request_bytes: u64,
@@ -140,6 +140,29 @@ mod tests {
 
     fn src(s: &str) -> MmItem {
         MmItem::Source(s.to_owned())
+    }
+
+    #[test]
+    fn native_audio_budget_rejects_inline_bytes_before_decode() {
+        use base64::Engine as _;
+
+        const CAP: usize = 1 << 20;
+        for size in [CAP, CAP + 1] {
+            let base64 = base64::engine::general_purpose::STANDARD.encode(vec![0u8; size]);
+            let request = MmData {
+                audio_data: vec![src(&format!("data:audio/wav;base64,{base64}"))],
+                ..Default::default()
+            };
+            let result = resolve_media_work_with_budget(IDS.to_vec(), request, CAP as u64);
+            if size == CAP {
+                assert_eq!(result.unwrap().audios[0].len(), CAP);
+            } else {
+                let Err(MediaError::Client(message)) = result else {
+                    panic!("oversized inline audio must be rejected");
+                };
+                assert!(message.contains("request media byte budget"), "{message}");
+            }
+        }
     }
 
     const IDS: [i64; 3] = [7, 1, 8];

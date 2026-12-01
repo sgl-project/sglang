@@ -1,0 +1,83 @@
+"""Regenerate the Qwen3-ASR CPU feature reference.
+
+Use Transformers 5.19.0 with PyTorch 2.14.1+cpu (Linux x86-64) or
+PyTorch 2.15.0 (macOS arm64). The test compares numerically since CPU
+FFT implementations may produce different float bytes.
+"""
+
+import argparse
+import hashlib
+import json
+import platform
+from pathlib import Path
+
+import numpy as np
+import torch
+import transformers
+from transformers import WhisperFeatureExtractor
+
+SAMPLES = 16_001
+FRAMES_IN_FIXTURE = 104
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path(__file__).resolve().parents[1] / "fixtures/audio_parity",
+    )
+    output = parser.parse_args().output_dir
+    output.mkdir(parents=True, exist_ok=True)
+
+    torch.set_num_threads(1)
+    # PCM16 samples match wav() in qwen3_asr.rs. The extractor settings match
+    # preprocessor_config.json at the checkpoint revision recorded below.
+    signal = ((np.arange(SAMPLES) % 251) * 16 - 2000).astype(np.float32) / 32768
+    extractor = WhisperFeatureExtractor(
+        sampling_rate=16_000,
+        n_fft=400,
+        hop_length=160,
+        feature_size=128,
+        chunk_length=30,
+        padding_value=0.0,
+        dither=0.0,
+    )
+    result = extractor(
+        [signal],
+        sampling_rate=16_000,
+        padding="max_length",
+        truncation=True,
+        return_attention_mask=True,
+        return_tensors="pt",
+        device="cpu",
+    )
+    features = result.input_features.numpy().astype("<f4")
+    mask = result.attention_mask.numpy().astype("<i8")
+    assert features.shape == (1, 128, 3000)
+    assert mask.shape == (1, 3000) and mask.sum() == 101
+    padding = features[:, :, FRAMES_IN_FIXTURE:]
+    padding_value = float(padding[0, 0, 0])
+    assert np.all(padding == padding_value)
+    stem = "qwen3-asr-0.6b"
+    values = features[:, :, :FRAMES_IN_FIXTURE].tobytes()
+    (output / f"{stem}.features.f32le").write_bytes(values)
+    record = {
+        "checkpoint": "Qwen/Qwen3-ASR-0.6B",
+        "revision": "5eb144179a02acc5e5ba31e748d22b0cf3e303b0",
+        "generator": "tests/scripts/generate_qwen3_asr_parity.py",
+        "platform": f"{platform.system()} {platform.machine()}",
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "samples": SAMPLES,
+        "stored_frames": FRAMES_IN_FIXTURE,
+        "padding_value": padding_value,
+        "mask_sha256": hashlib.sha256(mask.tobytes()).hexdigest(),
+        "max_abs_error": 1e-4,
+        "rms_error": 2e-6,
+    }
+    (output / f"{stem}.audio.json").write_text(json.dumps(record, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()

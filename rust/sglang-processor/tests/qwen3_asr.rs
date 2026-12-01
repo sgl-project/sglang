@@ -92,25 +92,58 @@ fn wav_uses_the_shared_family_and_expands_the_prompt() {
         sha256(mask.iter().map(|value| value.to_le_bytes())),
         reference["mask_sha256"].as_str().unwrap(),
     );
-    // The published Dynamo profile is still experimental. Keep the Python
-    // reference for the one known float divergence and check everything else
-    // exactly so this exception cannot hide a handoff regression.
     let TensorData::F32(features) = &item.feature.data else {
         panic!("expected F32 log-mel features");
     };
-    let feature_sha256 = sha256(features.iter().map(|value| value.to_le_bytes()));
-    if let Some(gap) = reference["known_gap"].as_str() {
-        assert_ne!(
-            feature_sha256,
-            reference["feature_sha256"].as_str().unwrap(),
-            "features now match Python; remove the known gap: {gap}",
-        );
-    } else {
-        assert_eq!(
-            feature_sha256,
-            reference["feature_sha256"].as_str().unwrap()
-        );
-    }
+    let stored_frames = reference["stored_frames"].as_u64().unwrap() as usize;
+    let padding = reference["padding_value"].as_f64().unwrap();
+    let max_limit = reference["max_abs_error"].as_f64().unwrap();
+    let rms_limit = reference["rms_error"].as_f64().unwrap();
+    let reference_bytes = include_bytes!("fixtures/audio_parity/qwen3-asr-0.6b.features.f32le");
+    let reference_features: Vec<_> = reference_bytes
+        .chunks_exact(4)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .collect();
+    assert_eq!(reference_features.len(), 128 * stored_frames);
+
+    // Compare every frame, including the constant padding. Numeric bounds
+    // tolerate CPU FFT rounding while detecting changes to the full tensor.
+    let compare = |actual: &[f32]| {
+        assert_eq!(actual.len(), 128 * 3000);
+        let mut max = 0.0_f64;
+        let mut squared = 0.0;
+        for (channel, frames) in actual.chunks_exact(3000).enumerate() {
+            for (frame, &value) in frames.iter().enumerate() {
+                if !value.is_finite() {
+                    return (f64::INFINITY, f64::INFINITY);
+                }
+                let expected = if frame < stored_frames {
+                    reference_features[channel * stored_frames + frame] as f64
+                } else {
+                    padding
+                };
+                let delta = (f64::from(value) - expected).abs();
+                max = max.max(delta);
+                squared += delta * delta;
+            }
+        }
+        (max, (squared / actual.len() as f64).sqrt())
+    };
+    let (max, rms) = compare(features);
+    assert!(
+        max <= max_limit && rms <= rms_limit,
+        "log-mel drift: max_abs={max}, rms={rms}"
+    );
+    eprintln!("log-mel parity: max_abs={max}, rms={rms}");
+    let (zero_max, _) = compare(&vec![0.; features.len()]);
+    assert!(zero_max > max_limit, "zeroed features must fail parity");
+    let mut shifted = features.to_vec();
+    shifted[0] += (4.0 * max_limit) as f32;
+    let (shifted_max, _) = compare(&shifted);
+    assert!(
+        shifted_max > max_limit,
+        "a feature outlier must fail parity"
+    );
 
     assert!(
         processor
