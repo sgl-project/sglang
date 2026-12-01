@@ -1490,6 +1490,19 @@ class KVCacheConfigurator:
 
         kv_cache_dtype = get_model().kv_cache_dtype
         draft_kv_cache_dtype = get_spec().speculative_draft_kv_cache_dtype
+        if kv_cache_dtype == "mxfp8" and self.spec_algorithm.is_eagle():
+            # The draft's attention runs the MXFP8 path whatever its own KV dtype:
+            # it reads K/V scales its region in the target's entries does not
+            # store, or quantizes Q to FP8 against keys of another dtype.
+            return FusedDraftDecision(
+                declined=(
+                    "--kv-cache-dtype mxfp8 does not support a fused EAGLE-family "
+                    "draft: the draft's KV inside the target's entries keeps no "
+                    "MXFP8 scales, whatever --speculative-draft-kv-cache-dtype is. "
+                    "Run without --enable-unified-memory, where the draft keeps "
+                    "its own MXFP8 pool"
+                )
+            )
         resolves_auto = (
             draft_kv_cache_dtype if draft_kv_cache_dtype is not None else kv_cache_dtype
         ) == "auto"

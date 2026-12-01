@@ -884,6 +884,34 @@ class TestFusedDraftDecision(CustomTestCase):
                     torch.float8_e4m3fn,
                 )
 
+    def test_an_mxfp8_target_refuses_a_fused_eagle_draft(self):
+        """The draft's attention runs the MXFP8 path whatever its own KV dtype,
+        but a fused region stores no MXFP8 scales: an EAGLE-family draft is
+        refused at boot, pointing at the default pool, with an inherited, bf16
+        or fp8 draft dtype alike. An FP8 target without MXFP8 still fuses, and
+        DFLASH keeps its own rules."""
+        mxfp8_host = dict(
+            host_kv_dtype=torch.float8_e4m3fn,
+            kv_cache_dtype_flag="mxfp8",
+            host_head_dim=128,
+            draft_quant_config=None,
+        )
+        for algorithm in ("EAGLE", "EAGLE3"):
+            for draft_kv_dtype in (None, "bf16", "fp8_e4m3"):
+                with self.subTest(algorithm=algorithm, draft_kv_dtype=draft_kv_dtype):
+                    decision = self._decide(
+                        algorithm=algorithm, draft_kv_dtype=draft_kv_dtype, **mxfp8_host
+                    )
+                    self.assertIsNone(decision.placement)
+                    self.assertIn("--enable-unified-memory", decision.declined)
+        fp8 = self._decide(
+            **dict(mxfp8_host, kv_cache_dtype_flag="fp8_e4m3"),
+            draft_kv_dtype="fp8_e4m3",
+        )
+        self.assertIsNotNone(fp8.placement, fp8.declined)
+        dflash = self._decide(algorithm="DFLASH", **mxfp8_host)
+        self.assertNotIn("--kv-cache-dtype mxfp8", dflash.declined or "")
+
     def test_the_region_takes_the_dtype_the_draft_resolves(self):
         """The region's dtype is the one the draft runner resolves for itself
         by the KV dtype rules; the fused decision never asks the backend. A
