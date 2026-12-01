@@ -10,9 +10,9 @@ import torch
 
 # Load Transformers before mocking torch_npu so package discovery sees a real spec.
 import sglang.srt.hf_transformers  # noqa: F401
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_npu_ci(est_time=3, suite="extra-a-test-npu")
 
 for name in (
     "torch_npu",
@@ -89,7 +89,9 @@ def make_batch(mode, lengths):
         seq_lens=torch.tensor(lengths, dtype=torch.int64),
         seq_lens_cpu=None,
         spec_algorithm=SimpleNamespace(
-            is_dflash=lambda: False, is_dflash_family=lambda: True
+            is_dflash=lambda: False,
+            is_dflash_family=lambda: True,
+            uses_block_verify=lambda: True,
         ),
         req_pool_indices=torch.arange(len(lengths)),
         spec_info=SimpleNamespace(draft_token_num=8)
@@ -344,6 +346,7 @@ def test_cpu_length_gate_respects_backend_capability_and_explicit_override(
         is_dspark=lambda: dspark,
         is_none=lambda: not dspark,
         is_dflash_family=lambda: dspark,
+        uses_block_verify=lambda: dspark,
         get_num_tokens_per_req_for_target_verify=lambda count, **kwargs: count,
     )
     model_config = SimpleNamespace(
