@@ -62,6 +62,7 @@ fn wav_uses_the_shared_family_and_expands_the_prompt() {
         panic!("expected M-RoPE positions");
     };
     assert_eq!(delta, 0);
+    assert_eq!(positions.len(), 3 * output.input_ids.len());
     for row in positions.chunks_exact(output.input_ids.len()) {
         assert!(row.iter().copied().eq(0..output.input_ids.len() as i64));
     }

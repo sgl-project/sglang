@@ -85,6 +85,17 @@ def main() -> None:
         "mask_sha256": hashlib.sha256(mask.tobytes()).hexdigest(),
         "max_abs_error": 1e-4,
         "rms_error": 2e-6,
+        "known_gap": {
+            "stage": "Qwen3-ASR-0.6B float32 log-mel features",
+            "reason": (
+                "CPU FFT rounding differs even between Python x86-64 and arm64 "
+                "(max 3.02e-5)."
+            ),
+            "observed_max_abs": 3.10e-5,
+            "observed_max_rms": 3.77e-7,
+            "calibration_clips": 8,
+            "discussion": "https://github.com/sgl-project/sglang/pull/51205#discussion_r4750436723",
+        },
     }
     (output / f"{stem}.audio.json").write_text(json.dumps(record, indent=2) + "\n")
 

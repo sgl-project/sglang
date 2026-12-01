@@ -210,10 +210,12 @@ The native launch requires the supported Whisper extractor and tokenizer
 markers, with no `--mm-process-config` or processor override. Provide a prompt
 with exactly one audio start/pad/end span. The native profile does not fill in
 an empty transcription prompt or accept already-expanded pad spans.
-The profile is a pinned validation dependency built over the
-[shared audio primitives](https://github.com/ai-dynamo/frontend-crates/pull/619).
-The shared family owns features, mask, token expansion and positions. SGLang
-provides media admission, prefetch, and the worker-to-scheduler handoff.
+The shared Qwen3-ASR family in [`dynamo-multimodal` 0.2.16](https://docs.rs/crate/dynamo-multimodal/0.2.16)
+owns feature extraction, token expansion and positions. SGLang uses its
+`audio-decode` feature and the PCM16 WAV entry point. The accepted input
+formats stay the same even though the dependency builds other codecs.
+The worker hands the scheduler Python's padded `[1, 128, 3000]` f32 features
+and `[1, 3000]` attention mask, including for short clips.
 
 From `rust/`, run the processor and worker buffer tests on Linux CPU:
 
@@ -224,10 +226,21 @@ cargo test --locked -p sglang-server --lib native_audio_expansion_and_positions_
 
 For a serving check, use an installed SGLang GPU environment and run from the
 repository root. Download `Qwen/Qwen3-ASR-0.6B` at revision
-`5eb144179a02acc5e5ba31e748d22b0cf3e303b0` into `$MODEL_DIR`.
+`5eb144179a02acc5e5ba31e748d22b0cf3e303b0` into a writable local `$MODEL_DIR`.
+This checkpoint ships the vocabulary and merges. Export the fast tokenizer
+beside them for the Rust tokenizer loader:
 
 ```sh
-PYTHONPATH="$PWD/python" SGLANG_RUST_SERVER=1 SGLANG_EXPERIMENTAL_RUST_AUDIO=1 \
+python - "$MODEL_DIR" <<'PY'
+from pathlib import Path
+import sys
+from transformers import AutoTokenizer
+
+model = Path(sys.argv[1])
+tokenizer = AutoTokenizer.from_pretrained(model, use_fast=True, local_files_only=True)
+tokenizer.backend_tokenizer.save(str(model / "tokenizer.json"))
+PY
+PYTHONPATH="$PWD/python" SGLANG_RUST_SERVER=1 SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO=1 \
   python -m sglang.launch_server --host 127.0.0.1 --port 30000 \
   --grpc-port 50051 --model-path "$MODEL_DIR"
 ```
@@ -259,6 +272,10 @@ with Python `/generate` on the same checkpoint and GPU, using flat JSON
 and one prompt missing the audio placeholder. Both must fail without output.
 Qualifying the numerical backend requires comparing features against the
 checkpoint's Python `WhisperFeatureExtractor`, in addition to the serving check.
+The [audio fixture](tests/fixtures/audio_parity/qwen3-asr-0.6b.audio.json)
+records the Qwen3-ASR log-mel rounding difference and eight-clip calibration.
+The test checks every float against both limits (max absolute error `1e-4`,
+RMS `2e-6`). Token IDs, feature shape, mask, positions and offsets stay exact.
 
 ## parser
 

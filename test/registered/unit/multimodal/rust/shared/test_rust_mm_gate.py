@@ -84,9 +84,10 @@ class TestRustMmGate(CustomTestCase):
     def test_qwen3_asr_native_launch_requires_the_resolved_audio_contract(self):
         host = RustMmProcessor.__new__(RustMmProcessor)
         tokens = ["<|audio_pad|>", "<|audio_start|>", "<|audio_end|>"]
+        token_by_id = dict(zip((32, 31, 33), tokens))
         tokenizer = SimpleNamespace(
             convert_tokens_to_ids=lambda _: [32, 31, 33],
-            convert_ids_to_tokens=lambda _: tokens,
+            convert_ids_to_tokens=lambda ids: [token_by_id[i] for i in ids],
         )
         extractor = type("WhisperFeatureExtractor", (), {})()
         vars(extractor).update(
@@ -121,7 +122,7 @@ class TestRustMmGate(CustomTestCase):
             patch(f"{module}.get_parallel", return_value=parallel),
             patch(f"{module}.get_disagg", return_value=disagg),
             patch(f"{module}.get_mm", return_value=mm),
-            envs.SGLANG_EXPERIMENTAL_RUST_AUDIO.override(True),
+            envs.SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO.override(True),
         ):
             spec = host.resolve_spec()
             self.assertIsInstance(spec, RustMmAudioSpec)
@@ -135,6 +136,12 @@ class TestRustMmGate(CustomTestCase):
                     tokenizer,
                     "convert_ids_to_tokens",
                     lambda _: ["unknown"],
+                    "audio markers",
+                ),
+                (
+                    tokenizer,
+                    "convert_tokens_to_ids",
+                    lambda _: [32, None, 33],
                     "audio markers",
                 ),
                 (thinker, "audio_token_id", 99, "token IDs differ"),
@@ -153,7 +160,7 @@ class TestRustMmGate(CustomTestCase):
                 self.assertIsNone(host.resolve_spec())
             self.assertIn("Python processor override", log.output[0])
 
-            with envs.SGLANG_EXPERIMENTAL_RUST_AUDIO.override(False):
+            with envs.SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO.override(False):
                 self.assertIsNone(host.resolve_spec())
 
 

@@ -2788,7 +2788,7 @@ class Envs:
     # workers even when the model has a built-in Rust pipeline.
     SGLANG_FORCE_PYTHON_MM_PROCESSOR = EnvBool(False)
     # Use the native Rust pipeline for supported single-rank audio models.
-    SGLANG_EXPERIMENTAL_RUST_AUDIO = EnvBool(False)
+    SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO = EnvBool(False)
     # Build a missing Rust extension from source (auto), require a bundled or
     # cached extension (never), or rebuild the local cache entry (force).
     SGLANG_RUST_BUILD_MODE = EnvStr("auto")

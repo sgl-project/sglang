@@ -111,7 +111,8 @@ pub trait MmProcessor: Send + Sync {
 
     /// A processor may lower the whole-request media budget before fetch.
     /// The prefetch layer charges I/O sources. Processors overriding this
-    /// hook also need to apply the limit to inline input in `process`.
+    /// hook can pass its return value to [`crate::resolve_media_work_with_budget`]
+    /// in `process` to apply the same cap to inline input.
     fn media_byte_limit(&self) -> Option<u64> {
         None
     }
@@ -209,10 +210,28 @@ pub trait MmProcessor: Send + Sync {
 /// request's resolved media bytes.
 struct BuiltinMmProcessor {
     pipeline: sglang_processor::MmProcessor,
-    audio: Option<AudioDecodeLimits>,
+    audio: Option<AudioInput>,
     /// Encodes a video's timestamp text; `None` (no video spec, or no tokenizer as under
     /// `skip_tokenizer_init`) refuses video.
     text: Option<TimestampText>,
+}
+
+/// Admission data for a single audio item with a start/pad/end placeholder.
+struct AudioInput {
+    limits: AudioDecodeLimits,
+    placeholder: [i64; 3],
+}
+
+impl AudioInput {
+    fn accepts_prompt(&self, ids: &[i64]) -> bool {
+        let [start, pad, end] = self.placeholder;
+        let mut parts = ids.split(|&id| id == pad);
+        matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(before), Some(after), None)
+                if before.last() == Some(&start) && after.first() == Some(&end)
+        )
+    }
 }
 
 /// The server's tokenizer as `Qwen3VLProcessor` uses it for timestamps:
@@ -229,7 +248,9 @@ impl dynamo::TextEncoder for TimestampText {
 
 impl MmProcessor for BuiltinMmProcessor {
     fn media_byte_limit(&self) -> Option<u64> {
-        self.audio.as_ref().map(|limits| limits.max_bytes as u64)
+        self.audio
+            .as_ref()
+            .map(|audio| audio.limits.max_bytes as u64)
     }
 
     fn check_media(&self, mm: &MmData) -> Result<(), String> {
@@ -271,18 +292,24 @@ impl MmProcessor for BuiltinMmProcessor {
 
     fn process(&self, input_ids: TokenIds, mm: MmData) -> Result<MmProcessOutput, MediaError> {
         self.check_media(&mm).map_err(MediaError::Client)?;
-        let limit = super::payload::effective_byte_limit(self.media_byte_limit());
-        let media = super::payload::resolve_media_work_with_budget(input_ids, mm, limit)?;
+        if let Some(audio) = &self.audio
+            && !audio.accepts_prompt(&input_ids)
+        {
+            return Err(MediaError::Client(
+                "native audio expects one start/pad/end placeholder".into(),
+            ));
+        }
+        let media = crate::resolve_media_work_with_budget(input_ids, mm, self.media_byte_limit())?;
         let input_ids = (media.input_ids.iter())
             .map(|&id| {
                 i32::try_from(id)
                     .map_err(|_| MediaError::Server(format!("mm: token id {id} out of range")))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if let Some(limits) = &self.audio {
+        if let Some(audio) = &self.audio {
             let output = self
                 .pipeline
-                .process_audio(&input_ids, &media.audios[0], limits)
+                .process_audio(&input_ids, &media.audios[0], &audio.limits)
                 .map_err(|error| match error {
                     sglang_processor::ProcessorError::Internal(message) => {
                         MediaError::Server(message)
@@ -411,13 +438,28 @@ impl MmContext {
         spec: MmSpec,
         tokenizer: Option<Arc<sglang_processor::DynamoTokenizer>>,
     ) -> Result<Self, String> {
+        use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
+
+        let audio = match (spec.audio, &spec.pipeline) {
+            (None, _) => None,
+            (Some(limits), ProcessorSpec::Qwen3Asr(profile)) => Some(AudioInput {
+                limits,
+                placeholder: [
+                    profile.audio_start_id,
+                    profile.audio_token_id,
+                    profile.audio_end_id,
+                ]
+                .map(i64::from),
+            }),
+            (Some(_), _) => return Err("audio limits require an audio processor".into()),
+        };
         let takes_video = spec.video.is_some();
         let pipeline = sglang_processor::MmProcessor::from_spec(spec.pipeline, spec.video)
             .map_err(|e| e.to_string())?;
         Ok(Self {
             processor: Arc::new(BuiltinMmProcessor {
                 pipeline,
-                audio: spec.audio,
+                audio,
                 text: tokenizer.filter(|_| takes_video).map(TimestampText),
             }),
             feature_shm: spec.feature_shm,
@@ -1459,6 +1501,52 @@ mod tests {
         assert_eq!(meta["items"][0]["modality"].as_str(), Some("audio"));
         assert!(meta["token_ids"].is_nil());
         assert_eq!(meta["mrope_delta"].as_i64(), Some(0));
+    }
+
+    #[test]
+    fn native_audio_rejects_invalid_requests_before_decoding() {
+        let ctx = MmContext::new(MmSpec::qwen3_asr(2, 1, 3, 64, 480_000), None).unwrap();
+        let source = MmItem::Source("invalid base64!".into());
+        for ids in [
+            vec![],
+            vec![1, 3],
+            vec![1, 2, 2, 3],
+            vec![1, 2, 3, 2],
+            vec![1, 2, 3, 1, 2, 3],
+        ] {
+            let work = MmData {
+                audio_data: vec![source.clone()],
+                ..Default::default()
+            };
+            assert!(
+                matches!(ctx.processor.process(ids, work), Err(MediaError::Client(error)) if error.contains("placeholder"))
+            );
+        }
+        let hinted = MmItem::Ref {
+            url: "sample.wav".into(),
+            hints: MediaHints {
+                fps: Some(1.0),
+                ..Default::default()
+            },
+        };
+        for work in [
+            MmData {
+                audio_data: vec![hinted],
+                ..Default::default()
+            },
+            MmData {
+                audio_data: vec![source.clone()],
+                image_data: vec![source.clone()],
+                ..Default::default()
+            },
+            MmData {
+                audio_data: vec![source.clone()],
+                video_data: vec![source],
+                ..Default::default()
+            },
+        ] {
+            assert!(ctx.processor.check_media(&work).is_err());
+        }
     }
 
     #[test]

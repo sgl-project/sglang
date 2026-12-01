@@ -180,7 +180,7 @@ class RustMmFamily(msgspec.Struct, frozen=True, kw_only=True):
 def _resolve_qwen3_asr_spec(
     *, processor: Any, hf_config: Any
 ) -> Optional[RustMmAudioSpec]:
-    if not envs.SGLANG_EXPERIMENTAL_RUST_AUDIO.get():
+    if not envs.SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO.get():
         return None
 
     parallel = get_parallel()
@@ -219,7 +219,7 @@ def _resolve_qwen3_asr_spec(
     tokenizer = processor.tokenizer
     tokens = ("<|audio_pad|>", "<|audio_start|>", "<|audio_end|>")
     ids = tokenizer.convert_tokens_to_ids(list(tokens))
-    if tuple(tokenizer.convert_ids_to_tokens(ids)) != tokens:
+    if None in ids or tuple(tokenizer.convert_ids_to_tokens(ids)) != tokens:
         logger.warning(
             "rust server: Rust audio disabled: missing tokenizer audio markers"
         )
@@ -508,7 +508,7 @@ class RustMmProcessor:
         model_type = getattr(hf_config, "model_type", None)
         family = rust_mm_family_for(mm_processor_cls, model_type)
         if family is None:
-            if envs.SGLANG_EXPERIMENTAL_RUST_AUDIO.get() and any(
+            if envs.SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO.get() and any(
                 f.audio_resolver is not None and model_type in f.model_types
                 for f in RUST_MM_FAMILIES
             ):
@@ -661,20 +661,25 @@ class RustMmProcessor:
                 for item in items:
                     item.set_pad_value()
             token_ids = meta["token_ids"]
-            if token_ids is None and isinstance(spec, RustMmSpec):
-                token_ids = {
-                    "im_token_id": spec.image_token_id,
-                    "im_start_id": spec.vision_start_token_id,
-                    "im_end_id": spec.vision_end_token_id,
-                    "video_token_id": spec.video_token_id,
-                }
-            if token_ids is None and isinstance(spec, RustMmAudioSpec):
-                token_ids = {
-                    "audio_token_id": spec.audio_token_id,
-                    "audio_start_id": spec.audio_start_id,
-                    "audio_end_id": spec.audio_end_id,
-                }
-            output = MultimodalProcessorOutput(mm_items=items, **(token_ids or {}))
+            if token_ids is not None:
+                output = MultimodalProcessorOutput(mm_items=items, **token_ids)
+            elif isinstance(spec, RustMmSpec):
+                output = MultimodalProcessorOutput(
+                    mm_items=items,
+                    im_token_id=spec.image_token_id,
+                    im_start_id=spec.vision_start_token_id,
+                    im_end_id=spec.vision_end_token_id,
+                    video_token_id=spec.video_token_id,
+                )
+            elif isinstance(spec, RustMmAudioSpec):
+                output = MultimodalProcessorOutput(
+                    mm_items=items,
+                    audio_token_id=spec.audio_token_id,
+                    audio_start_id=spec.audio_start_id,
+                    audio_end_id=spec.audio_end_id,
+                )
+            else:
+                output = MultimodalProcessorOutput(mm_items=items)
             if meta["mrope_delta"] is not None:
                 output.mrope_positions = torch.from_numpy(buffers["mm.mrope"])
                 output.mrope_position_delta = torch.tensor(
