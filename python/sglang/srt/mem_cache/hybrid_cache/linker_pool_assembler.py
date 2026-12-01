@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
@@ -115,6 +116,12 @@ class DevicePoolEntry:
         shard_size = self.placement.spec.shard_size
         first = (self.shard_rank - start_owner) % shard_size
         owned = pages[first::shard_size].flatten()
+        if envs.SGLANG_DEBUG_MEMORY_POOL.get() and len(owned):
+            owners = self.placement.owner_of(owned).unique().tolist()
+            assert owners == [self.shard_rank], (
+                f"Pool {self.name}: start owner {start_owner} selects pages "
+                f"owned by {owners}, not shard rank {self.shard_rank}"
+            )
         return keys[first::shard_size], self.placement.local_index(owned)
 
     def _rows(self, indices: torch.Tensor) -> list[int]:

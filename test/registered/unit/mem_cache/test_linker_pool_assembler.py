@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -339,7 +340,10 @@ class TestDevicePoolGroup(CustomTestCase):
                 )
                 keys = [f"k{j}" for j in range(num_pages)]
                 for rank in range(shard_size):
-                    with self.subTest(n=shard_size, start=start_owner, rank=rank):
+                    with (
+                        self.subTest(n=shard_size, start=start_owner, rank=rank),
+                        envs.SGLANG_DEBUG_MEMORY_POOL.override(True),
+                    ):
                         entry = DevicePoolEntry.__new__(DevicePoolEntry)
                         entry.name, entry.page_size = PoolName.KV, page_size
                         entry.placement, entry.shard_rank = placement, rank
@@ -351,6 +355,8 @@ class TestDevicePoolGroup(CustomTestCase):
                         self.assertEqual(
                             owned.tolist(), placement.filter_local(locs, rank).tolist()
                         )
+                        with self.assertRaises(AssertionError):
+                            entry.owned_pages(keys, locs, start_owner + 1)
 
 
 class TestHybridDevicePoolAssembler(CustomTestCase):

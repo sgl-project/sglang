@@ -1,15 +1,18 @@
+import itertools
 import unittest
 from collections import deque
+from queue import Queue
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     _build_dsa_device_pool_group,
 )
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+    MooncakeDirectLinker,
     _storage_sharing,
 )
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
@@ -47,7 +50,7 @@ def _sharing(dcp_size=1, **kwargs):
 
 class TestBroadcastGroup(CustomTestCase):
     def test_broadcast_stays_within_the_load_plan_group(self):
-        """CP stripes need separate readers even when attention DP is disabled."""
+        """Shard ranks need separate readers even when attention DP is disabled."""
         tp_group = (0, 1, 2, 3)
         pool = SimpleNamespace(
             components=[[torch.empty((4, 2), dtype=torch.uint8)]],
@@ -57,14 +60,21 @@ class TestBroadcastGroup(CustomTestCase):
         pool_group = SimpleNamespace(
             rank_replicated=True, entry_map={PoolName.KV: pool}, num_layers=1
         )
-        for dp_enabled in (False, True):
+        for kv_sharded, dp_enabled in itertools.product((False, True), repeat=2):
             for rank in tp_group:
                 for attn_tp_group in (
                     tp_group[rank // 2 * 2 : rank // 2 * 2 + 2],
                     None,
                 ):
+                    if kv_sharded and attn_tp_group is None:
+                        continue
                     with (
-                        self.subTest(dp=dp_enabled, rank=rank, attn_tp=attn_tp_group),
+                        self.subTest(
+                            sharded=kv_sharded,
+                            dp=dp_enabled,
+                            rank=rank,
+                            attn_tp=attn_tp_group,
+                        ),
                         patch(
                             "sglang.srt.mem_cache.mla_host_dedup.is_dp_attention_enabled",
                             return_value=dp_enabled,
@@ -92,9 +102,13 @@ class TestBroadcastGroup(CustomTestCase):
                         patch.object(LinkerMLADedupBroadcaster, "_warmup_group"),
                     ):
                         broadcaster = LinkerMLADedupBroadcaster.build(
-                            pool_group, tp_group, attn_tp_group
+                            pool_group, tp_group, attn_tp_group, kv_sharded=kv_sharded
                         )
-                    expected = attn_tp_group if attn_tp_group is not None else tp_group
+                    expected = (
+                        attn_tp_group
+                        if kv_sharded or (dp_enabled and attn_tp_group is not None)
+                        else tp_group
+                    )
                     self.assertEqual(broadcaster.group, expected)
                     self.assertEqual(broadcaster.src_global_rank, expected[0])
                     self.assertEqual(broadcaster.is_src, rank == expected[0])
@@ -183,6 +197,26 @@ class TestPackedMTPBroadcast(CustomTestCase):
                                 src_rows
                             ]
                         torch.testing.assert_close(buffer, expected)
+
+
+class TestOffloadAcks(CustomTestCase):
+    def test_offloads_owning_no_pages_ack_in_queue_order(self):
+        linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+        linker.offload_queue, linker.offload_results = Queue(), Queue()
+        linker.stats = {"offload": 0}
+        linker.storage = MagicMock()
+        linker.storage.batch_set_v2.return_value = {PoolName.KV: [False]}
+        ready = SimpleNamespace(synchronize=lambda: None)
+        empty = PoolTransfer(PoolName.KV, host_indices=torch.empty(0), keys=[])
+        owned = PoolTransfer(PoolName.KV, host_indices=torch.arange(2), keys=["k"])
+        for expanded in ([empty], [owned, empty], [empty]):
+            linker.offload_queue.put((expanded, 0, ready, None))
+        linker.offload_queue.put(None)
+        linker.offload_thread_func()
+        self.assertEqual(
+            [linker.pop_completed_offload() for _ in range(3)], [True, False, True]
+        )
+        linker.storage.batch_set_v2.assert_called_once_with([owned], None)
 
 
 class TestStorageSharing(CustomTestCase):

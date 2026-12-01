@@ -189,11 +189,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.storage.registered_pools = self.pools
         # A page-interleaved page has one owner rank, and a load may place it
         # on another CP rank than the one that offloaded it.
-        key_cp_rank = (
-            None
-            if any(pool.placement is not None for pool in self.pools.values())
-            else params.attn_cp_rank
-        )
+        kv_sharded = any(pool.placement is not None for pool in self.pools.values())
+        key_cp_rank = None if kv_sharded else params.attn_cp_rank
         storage_suffix = _storage_suffix(
             rank_replicated=rank_replicated,
             tp_rank=tp_rank,
@@ -237,7 +234,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             and tp_size > 1
         ):
             self.mla_broadcaster = LinkerMLADedupBroadcaster.build(
-                self.pool_group, params.tp_cache_group, params.attn_tp_cache_group
+                self.pool_group,
+                params.tp_cache_group,
+                params.attn_tp_cache_group,
+                kv_sharded=kv_sharded,
             )
             logger.info(
                 "MLA linker rank-0 loading enabled: tp_rank=%d/%d", tp_rank, tp_size

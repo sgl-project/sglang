@@ -23,11 +23,12 @@ class LinkerMLADedupBroadcaster(MLAHostDedupBroadcaster):
     """
 
     @classmethod
-    def build(cls, device_pool, tp_group, attn_tp_group):
-        # Match the linker's load-plan group even without attention DP: CP
-        # ranks can own different pages and must not broadcast to each other.
-        group = attn_tp_group if attn_tp_group is not None else tp_group
-        return super().build(device_pool, group, attn_tp_group=None)
+    def build(cls, device_pool, tp_group, attn_tp_group, *, kv_sharded: bool):
+        if kv_sharded:
+            # Shard ranks own different pages, so each attention-TP group
+            # needs its own reader even without attention DP.
+            tp_group, attn_tp_group = attn_tp_group, None
+        return super().build(device_pool, tp_group, attn_tp_group)
 
     def __init__(self, pool_group, group, src_global_rank):
         if not pool_group.rank_replicated:
