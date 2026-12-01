@@ -237,6 +237,9 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
     def assign_bootstrap_endpoints(self, dataset: BaseDataset) -> None:
         """Give every request one bootstrap room for both passes, as PD needs."""
         for req in dataset:
+            # 非 fake 的占位地址让上游识别 PD 请求，并保留 Prefill prefix cache。
+            # 仿真传输 hooks 不会访问这个地址。
+            req.extra_args.setdefault("bootstrap_host", "127.0.0.1")
             req.extra_args.setdefault("bootstrap_port", DEFAULT_BOOTSTRAP_PORT)
             req.extra_args.setdefault("bootstrap_room", self._rng.randint(0, 2**63 - 1))
 

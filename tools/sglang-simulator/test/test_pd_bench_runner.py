@@ -66,6 +66,36 @@ def test_routing_feedback_keeps_decode_load_until_admission(
     assert decode.snapshot(expected_completion) == [("decode", 0)]
 
 
+@pytest.mark.parametrize("host", [None, "caller-provided-host"])
+def test_bootstrap_endpoints_identify_pd_and_preserve_existing_values(
+    monkeypatch, host
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    from benchmark.simulator.pd_bench_runner import PDDisaggBenchmarkRunner
+
+    runner = object.__new__(PDDisaggBenchmarkRunner)
+    runner._rng = Mock()
+    runner._rng.randint.return_value = 42
+    extra = (
+        {}
+        if host is None
+        else {"bootstrap_host": host, "bootstrap_port": 9000, "bootstrap_room": 7}
+    )
+    req = GenericRequest(
+        token_ids=[1], input_length=1, output_length=2, extra_args=extra
+    )
+    dataset = SimpleDataset(reqs=[req])
+    runner.assign_bootstrap_endpoints(dataset)
+    assert req.extra_args["bootstrap_host"] == (host or "127.0.0.1")
+    assert req.extra_args["bootstrap_room"] == (7 if host else 42)
+    if host:
+        assert req.extra_args["bootstrap_port"] == 9000
+    endpoints = dict(req.extra_args)
+    runner.assign_bootstrap_endpoints(dataset)
+    assert req.extra_args == endpoints
+
+
 @pytest.mark.parametrize("decode_latencies", [(), (0.2,)])
 def test_single_token_handoff_is_not_counted_twice(monkeypatch, decode_latencies):
     monkeypatch.syspath_prepend(str(Path(__file__).parents[3]))
