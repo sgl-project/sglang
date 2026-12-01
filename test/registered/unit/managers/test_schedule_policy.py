@@ -131,6 +131,79 @@ class TestSchedulePolicyHRRN(CustomTestCase):
         self.assertEqual(waiting_queue[2].rid, "c")
 
 
+class TestDfsWeightWithPriority(CustomTestCase):
+    def setUp(self):
+        # calc_priority reads the disaggregation mode.
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
+        self.prefix_a = list(range(100, 164))
+        self.prefix_b = list(range(200, 264))
+        self.tree_cache = RadixCache.create_simulated()
+        for prefix in (self.prefix_a, self.prefix_b):
+            self.tree_cache.insert(
+                InsertParams(key=RadixKey(token_ids=array("q", prefix)))
+            )
+
+    def make_policy(self, *, enable_priority, low_values_first=False):
+        return SchedulePolicy(
+            policy="dfs-weight",
+            tree_cache=self.tree_cache,
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=enable_priority,
+            schedule_low_priority_values_first=low_values_first,
+        )
+
+    def make_queue(self):
+        # Prefix A holds four requests and B one, so depth-first visits A first.
+        queue = [
+            _make_req("high_b", "", self.prefix_b + [1], priority=10),
+            _make_req("low_a0", "", self.prefix_a + [2], priority=0),
+            _make_req("high_a", "", self.prefix_a + [3], priority=10),
+            _make_req("low_a1", "", self.prefix_a + [4], priority=0),
+            _make_req("low_a2", "", self.prefix_a + [5], priority=0),
+        ]
+        for i, req in enumerate(queue):
+            req.time_stats.wait_queue_entry_time = float(i)
+        return queue
+
+    def sort(self, policy):
+        return [r.rid for r in policy.calc_priority(self.make_queue())]
+
+    def test_priority_outranks_subtree_weight(self):
+        self.assertEqual(
+            self.sort(self.make_policy(enable_priority=False)),
+            ["low_a0", "high_a", "low_a1", "low_a2", "high_b"],
+        )
+        # Within a priority the depth-first order holds: high_a's subtree is heavier.
+        self.assertEqual(
+            self.sort(self.make_policy(enable_priority=True)),
+            ["high_a", "high_b", "low_a0", "low_a1", "low_a2"],
+        )
+        self.assertEqual(
+            self.sort(self.make_policy(enable_priority=True, low_values_first=True)),
+            ["low_a0", "low_a1", "low_a2", "high_a", "high_b"],
+        )
+
+    def test_decode_server_keeps_prealloc_prefix(self):
+        """A PD decode server sorts by priority only; matching would overwrite
+        the prefix_len and last_node set at prealloc or retraction."""
+        policy = self.make_policy(enable_priority=True)
+        queue = self.make_queue()
+        for req in queue:
+            req.prefix_len = 0
+        last_nodes = [req.last_node for req in queue]
+
+        with get_context().override_server_args(disaggregation_mode="decode"):
+            order = policy.calc_priority(queue)
+
+        self.assertEqual(
+            [r.rid for r in order], ["high_b", "high_a", "low_a0", "low_a1", "low_a2"]
+        )
+        self.assertEqual([r.prefix_len for r in queue], [0] * len(queue))
+        self.assertEqual([r.last_node for r in queue], last_nodes)
+
+
 class TestShortestPrefillFirst(CustomTestCase):
     def setUp(self):
         # The chunk reservation reads the encoder replay flag.

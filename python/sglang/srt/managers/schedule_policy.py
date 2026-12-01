@@ -367,6 +367,15 @@ class SchedulePolicy:
                 SchedulePolicy._sort_by_priority_and_fcfs(
                     waiting_queue, self.priority_sign
                 )
+        elif (
+            self.enable_priority_scheduling
+            and isinstance(policy, CacheAwarePolicy)
+            and get_disagg().disaggregation_mode == "decode"
+        ):
+            # NOTE: a PD decode server sorts only under priority scheduling, and its
+            # prefix_len and last_node come from prealloc or retraction; matching
+            # here would overwrite them.
+            SchedulePolicy._sort_by_priority_and_fcfs(waiting_queue, self.priority_sign)
         elif policy == CacheAwarePolicy.UNIBOOST:
             self._sort_by_uniboost(waiting_queue)
         elif isinstance(policy, CacheAwarePolicy):
@@ -378,7 +387,13 @@ class SchedulePolicy:
                     waiting_queue, temporary_deprioritized
                 )
             elif policy == CacheAwarePolicy.DFS_WEIGHT:
-                SchedulePolicy._sort_by_dfs_weight(waiting_queue, self.tree_cache)
+                SchedulePolicy._sort_by_dfs_weight(
+                    waiting_queue=waiting_queue,
+                    tree_cache=self.tree_cache,
+                    priority_sign=(
+                        self.priority_sign if self.enable_priority_scheduling else 0
+                    ),
+                )
             elif policy == CacheAwarePolicy.HRRN:
                 SchedulePolicy._sort_by_hrrn(
                     waiting_queue, temporary_deprioritized, processed_tokens
@@ -869,11 +884,21 @@ class SchedulePolicy:
 
     @staticmethod
     def _sort_by_dfs_weight(
-        waiting_queue: List[Req], tree_cache: BasePrefixCache
+        waiting_queue: List[Req],
+        tree_cache: BasePrefixCache,
+        priority_sign: int = 0,
     ) -> None:
-        """Sorts the waiting queue based on a depth-first search weighting."""
+        """Sorts the waiting queue based on a depth-first search weighting.
+
+        A nonzero `priority_sign` orders by request priority first; within a
+        priority, requests keep the depth-first order of the whole queue, so
+        requests sharing a prefix stay adjacent.
+        """
         order = tree_cache.dfs_weight_order([req.last_node for req in waiting_queue])
         waiting_queue[:] = [waiting_queue[index] for index in order]
+        if priority_sign:
+            # Stable: the depth-first order survives inside each priority.
+            waiting_queue.sort(key=lambda r: r.priority * priority_sign)
 
     @staticmethod
     def _sort_by_longest_output(
