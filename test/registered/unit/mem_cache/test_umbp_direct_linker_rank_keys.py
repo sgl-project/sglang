@@ -17,9 +17,9 @@ from sglang.srt.mem_cache.storage.umbp import umbp_direct_linker
 from sglang.srt.mem_cache.storage.umbp.umbp_direct_linker import (
     UMBPDirectLinker,
     _ordered_layers,
-    _PoolRangePlan,
     _storage_suffix,
 )
+from sglang.srt.mem_cache.storage.umbp.umbp_store import UMBPStore
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -73,11 +73,8 @@ class TestPackedDraftRanges(CustomTestCase):
             rows_are_pages=True,
         )
         self.assertEqual(_ordered_layers(entry), [3, 5])
-        linker = UMBPDirectLinker.__new__(UMBPDirectLinker)
-        linker.pool_layers = {PoolName.SWA: [3, 5]}
-        plan = _PoolRangePlan(PoolName.SWA, ["page"], [1], entry)
         self.assertEqual(
-            entry.get_prepared_layers_range_meta(plan.locations, [3]),
+            entry.get_prepared_layers_range_meta([1], [3]),
             (
                 [[buffers[0][1].data_ptr(), buffers[2][1].data_ptr()]],
                 [[3, 7]],
@@ -85,7 +82,7 @@ class TestPackedDraftRanges(CustomTestCase):
             ),
         )
         self.assertEqual(
-            linker._all_layer_ranges(plan),
+            entry.get_prepared_layers_range_meta([1], [3, 5]),
             (
                 [
                     [
@@ -142,19 +139,19 @@ class TestUnifiedHeadGroups(CustomTestCase):
                     ctypes.memmove(ptr, objects[key][offset : offset + length], length)
             return [True] * len(keys)
 
-        linker = UMBPDirectLinker.__new__(UMBPDirectLinker)
-        linker._unified_layout = SimpleNamespace(suffixes={PoolName.KV: ["H0", "H1"]})
-        linker.storage = SimpleNamespace(
-            config_prefix="tenant_model",
-            client=SimpleNamespace(
-                batch_put_ranges_from_ptr=put,
-                batch_get_ranges_into_ptr=get,
-                batch_exists=lambda keys: [key in objects for key in keys],
-            ),
-        )
         grouped_entry = _head_group_entry(entry, 2)
-        linker.pools = {PoolName.KV: grouped_entry}
-        linker.pool_layers = {PoolName.KV: [0, 1, 2]}
+        linker = UMBPDirectLinker.__new__(UMBPDirectLinker)
+        linker.storage = UMBPStore.__new__(UMBPStore)
+        linker.storage.config_prefix = "tenant_model"
+        linker.storage.kv_rank_suffix = "unused"
+        linker.storage.linker_pool_suffixes = {PoolName.KV: ["H0", "H1"]}
+        linker.storage.client = SimpleNamespace(
+            batch_put_ranges_from_ptr=put,
+            batch_get_ranges_into_ptr=get,
+            batch_exists=lambda keys: [key in objects for key in keys],
+        )
+        linker.pools = linker.storage.registered_pools = {PoolName.KV: grouped_entry}
+        linker.pool_layers = {PoolName.KV: _ordered_layers(grouped_entry)}
         linker.layer_group = 2
         linker.num_layers = 3
         linker._async_offload_index_snapshot = False

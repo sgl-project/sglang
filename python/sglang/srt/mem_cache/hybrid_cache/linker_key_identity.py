@@ -1,35 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Build unified L3 object identities for direct-linker device pools."""
+"""Build L3 object identities for direct-linker device pools."""
 
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import msgspec
-import torch
 
-from sglang.srt.mem_cache.hicache_key_scheme import (
-    normalize_dtype,
-    plan_unified_kv,
-    storage_model_id,
-)
+from sglang.srt.mem_cache.hicache_key_scheme import normalize_dtype, plan_unified_kv
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import DevicePoolEntry
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
-from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
-from sglang.srt.runtime_context import get_memory, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_memory,
+    get_model,
+    get_parallel,
+    get_serving,
+    get_spec,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import DevicePoolGroup
 
 
-@dataclass(frozen=True)
-class LinkerUnifiedLayout:
+class LinkerStorageLayout(msgspec.Struct, frozen=True):
     model_name: str
-    suffixes: dict[PoolName, list[str]]
+    # Unified key suffixes per pool; None selects the rank-suffix keys.
+    suffixes: dict[PoolName, list[str]] | None
     entries: dict[PoolName, DevicePoolEntry]
 
 
@@ -37,67 +36,38 @@ def _canonical_entry(
     entry: DevicePoolEntry, num_layers: int
 ) -> tuple[DevicePoolEntry, int] | None:
     """Return the exact page-unified byte order for a dense primary KV pool."""
-    pool = entry.device_pool
-    if (
-        entry.rows_are_pages
-        or not entry.packed
-        or getattr(pool, "layer_num", None) != num_layers
-        or sorted(entry.layer_mapping) != list(range(num_layers))
+    pool, layers = entry.device_pool, range(num_layers)
+    # Packed drafts, scale buffers, and hybrid layer maps change the mapping.
+    if isinstance(pool, MLAKVView):
+        row, mapping = (1, pool.kv_cache_dim), {i: i for i in layers}
+    elif isinstance(pool, MHAKVView) and pool.head_dim == pool.v_head_dim:
+        row = (pool.head_num, pool.head_dim)
+        mapping = {i: (i, num_layers + i) for i in layers}
+    else:
+        return None
+    if entry.layer_mapping != mapping or any(
+        buffer.shape[1:] != row
+        or buffer.dtype != pool.store_dtype
+        or not buffer.is_contiguous()
+        for buffer in entry.kv_buffer
     ):
         return None
     if isinstance(pool, MLAKVView):
-        if (
-            len(entry.kv_buffer) != num_layers
-            or getattr(pool, "layer_shard_enabled", False)
-            or getattr(pool, "kv_scale_buffer", None) is not None
-            or any(entry.layer_mapping[i] != i for i in range(num_layers))
-            or any(
-                buffer.shape[1:] != (1, pool.kv_cache_dim)
-                or buffer.dtype != pool.store_dtype
-                or not buffer.is_contiguous()
-                for buffer in entry.kv_buffer
-            )
-        ):
-            return None
         return entry, 0
-    if isinstance(pool, MHAKVView):
-        if (
-            len(entry.kv_buffer) != 2 * num_layers
-            or pool.head_dim != pool.v_head_dim
-            or any(
-                buffer.shape[1:] != (pool.head_num, pool.head_dim)
-                or buffer.dtype != pool.store_dtype
-                or not buffer.is_contiguous()
-                for buffer in entry.kv_buffer
-            )
-        ):
-            return None
-        pairs = list(zip(pool.k_buffer, pool.v_buffer, strict=True))
-        if len(pairs) != num_layers:
-            return None
-        for layer, (key, value) in enumerate(pairs):
-            mapped = entry.layer_mapping[layer]
-            if (
-                isinstance(mapped, int)
-                or len(mapped) != 2
-                or entry.kv_buffer[mapped[0]] is not key
-                or entry.kv_buffer[mapped[1]] is not value
-            ):
-                return None
-        return (
-            DevicePoolEntry(
-                name=entry.name,
-                indices_from_pool=entry.indices_from_pool,
-                device_pool=pool,
-                components=[[buffer for pair in pairs for buffer in pair]],
-                layer_mapping={i: (2 * i, 2 * i + 1) for i in range(num_layers)},
-                page_size=entry.page_size,
-                rows_are_pages=False,
-                tp_replicated=entry.tp_replicated,
-            ),
-            pool.head_num,
-        )
-    return None
+    pairs = zip(pool.k_buffer, pool.v_buffer, strict=True)
+    return (
+        DevicePoolEntry(
+            name=entry.name,
+            indices_from_pool=entry.indices_from_pool,
+            device_pool=pool,
+            components=[[buffer for pair in pairs for buffer in pair]],
+            layer_mapping={i: (2 * i, 2 * i + 1) for i in layers},
+            page_size=entry.page_size,
+            rows_are_pages=False,
+            tp_replicated=entry.tp_replicated,
+        ),
+        pool.head_num,
+    )
 
 
 def _raw_layout_identity(entry: DevicePoolEntry, draft_identity: tuple | None) -> str:
@@ -159,50 +129,30 @@ def _head_group_entry(entry: DevicePoolEntry, head_group_num: int) -> DevicePool
     )
 
 
-def build_linker_unified_layout(
-    kvcache,
-    pool_group: DevicePoolGroup,
-    *,
-    model_name: str,
-    params: CacheInitParams,
-) -> LinkerUnifiedLayout:
+def build_linker_storage_layout(
+    kvcache, pool_group: DevicePoolGroup, *, params: CacheInitParams
+) -> LinkerStorageLayout:
     """Match HiCache keys for canonical KV and isolate all other byte formats."""
     memory = get_memory()
+    if memory.hicache_storage_key_scheme != "unified":
+        return LinkerStorageLayout(get_model().model_path, None, pool_group.entry_map)
     parallel = get_parallel()
-    if params.attn_cp_size > 1 or parallel.attn_dcp_size > 1:
-        raise ValueError("Unified linker keys require attention CP and DCP sizes of 1.")
-    if memory.hicache_storage_layer_partition is not None:
-        raise ValueError("Unified linker keys do not support layer partitioning.")
-    if not model_name:
-        raise ValueError("Unified linker keys require a model name.")
-
     entries = dict(pool_group.entry_map)
     primary = entries.get(PoolName.KV)
-    pool_dtype = (
-        getattr(primary.device_pool, "dtype", kvcache.dtype)
-        if primary is not None
-        else kvcache.dtype
+    dtype = normalize_dtype((kvcache if primary is None else primary.device_pool).dtype)
+    # Same model id as cache_controller.storage_model_name for an untagged pool.
+    model_name = "-".join(
+        filter(None, (get_serving().served_model_name, f"dtype_{dtype}"))
     )
-    if not isinstance(pool_dtype, torch.dtype):
-        raise ValueError(
-            f"Unified linker keys require a resolved logical KV dtype, got {pool_dtype!r}."
-        )
-    dtype = normalize_dtype(pool_dtype)
-    model_name = storage_model_id(model_name, dtype)
-    start_layer = getattr(kvcache, "start_layer", 0)
     parallel_geometry = dict(
         attn_tp_rank=parallel.attn_tp_rank,
         attn_tp_size=parallel.attn_tp_size,
         attn_cp_size=params.attn_cp_size,
-        start_layer=start_layer,
-        end_layer=start_layer + pool_group.num_layers,
+        start_layer=kvcache.start_layer,
+        end_layer=kvcache.start_layer + pool_group.num_layers,
         is_final_stage=params.pp_rank == params.pp_size - 1,
     )
-    canonical = (
-        _canonical_entry(primary, pool_group.num_layers)
-        if primary is not None
-        else None
-    )
+    canonical = primary and _canonical_entry(primary, pool_group.num_layers)
     suffixes = {}
     if canonical is not None:
         entry, local_heads = canonical
@@ -215,27 +165,17 @@ def build_linker_unified_layout(
             head_group=memory.hicache_storage_head_partition,
             **parallel_geometry,
         )
-        # Use the same physical constraints as the matching host layout.
-        itemsize = entry.kv_buffer[0].element_size()
-        PageUnifiedLayout(
-            page_size=entry.page_size,
-            layer_num=pool_group.num_layers,
-            head_num=local_heads or 1,
-            head_group_num=plan.head_group_num,
-            head_dim=entry.kv_buffer[0].shape[-1],
-            itemsize=itemsize,
-            is_mla=local_heads == 0,
-        )
+        # HiCache's page_unified kernels move a token's head-group row in 16-byte units.
+        if entry.kv_buffer[0][0].nbytes // plan.head_group_num % 16:
+            raise ValueError("Page-unified head-group rows must be 16-byte multiples.")
         entries[PoolName.KV] = (
             _head_group_entry(entry, plan.head_group_num)
             if plan.head_group_num > 1
             else entry
         )
         suffixes[PoolName.KV] = plan.suffixes
-    elif (
-        memory.hicache_storage_head_partition is not None
-        and not pool_group.rank_replicated
-        and (primary is None or not primary.tp_replicated)
+    elif memory.hicache_storage_head_partition is not None and not (
+        pool_group.rank_replicated or primary.tp_replicated
     ):
         raise ValueError(
             "--hicache-storage-head-partition requires a dense page-unified KV "
@@ -261,8 +201,6 @@ def build_linker_unified_layout(
     for name, entry in entries.items():
         if name in suffixes:
             continue
-        if not entry.packed:
-            raise ValueError(f"Unified linker keys require a packed entry for {name}.")
         if any(
             not buffer[0].is_contiguous()
             or (
@@ -273,9 +211,7 @@ def build_linker_unified_layout(
             for buffer in entry.kv_buffer
         ):
             raise ValueError(f"Unified linker keys require dense page rows for {name}.")
-        entry_dtype = getattr(entry.device_pool, "dtype", None)
-        if not isinstance(entry_dtype, torch.dtype):
-            entry_dtype = entry.kv_buffer[0].dtype
+        entry_dtype = getattr(entry.device_pool, "dtype", entry.kv_buffer[0].dtype)
         plan = plan_unified_kv(
             model_id=model_name,
             dtype=normalize_dtype(entry_dtype),
@@ -289,4 +225,4 @@ def build_linker_unified_layout(
             **parallel_geometry,
         )
         suffixes[name] = plan.suffixes
-    return LinkerUnifiedLayout(model_name, suffixes, entries)
+    return LinkerStorageLayout(model_name, suffixes, entries)

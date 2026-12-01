@@ -148,50 +148,29 @@ class DevicePoolEntry:
     def get_prepared_layers_range_meta(
         self, locations: Sequence[int], layers: Iterable[int]
     ) -> tuple[list, list, list] | None:
-        """Ranges that read every mapped layer of ``layers`` for each location.
-
-        Packed entries return one range list per location (layer-major).
-        Unpacked entries return one per location and component, holding that
-        component's ranges for every mapped layer. Returns None when no layer
-        is mapped.
-        """
-        indices_by_layer = []
-        for layer in layers:
-            mapped = self.layer_mapping.get(layer)
-            if mapped is not None:
-                indices_by_layer.append(
-                    (mapped,) if isinstance(mapped, int) else mapped
-                )
+        """Ranges of every mapped layer in ``layers``, one list per (location, object);
+        a packed page is one object. None when no layer is mapped."""
+        mapped = [self.layer_mapping.get(layer) for layer in layers]
+        indices_by_layer = [
+            (m,) if isinstance(m, int) else m for m in mapped if m is not None
+        ]
         if not indices_by_layer:
             return None
-
-        rows = np.asarray(locations, dtype=np.int64)
-        if not rows.size or not any(indices_by_layer):
-            return [], [], []
-
         components = list(zip(self.buffer_meta, self._component_offsets, strict=True))
-        if self.packed:
-            objects = [
-                [
-                    (*component[index], offsets[index])
-                    for indices in indices_by_layer
-                    for component, offsets in components
-                    for index in indices
-                ]
+        groups = [components] if self.packed else [[c] for c in components]
+        objects = [
+            [
+                (*component[index], offsets[index])
+                for indices in indices_by_layer
+                for component, offsets in group
+                for index in indices
             ]
-        else:
-            objects = [
-                [
-                    (*component[index], offsets[index])
-                    for indices in indices_by_layer
-                    for index in indices
-                ]
-                for component, offsets in components
-            ]
-
+            for group in groups
+        ]
         # Vectorize pointer arithmetic across (row, object, range). Sizes and
         # offsets are independent of the row and can be shared across pages.
         items = np.asarray(objects, dtype=np.int64)
+        rows = np.asarray(locations, dtype=np.int64)
         ptrs = rows[:, None, None] * items[None, :, :, 1] + items[None, :, :, 0]
         return (
             ptrs.reshape(-1, items.shape[1]).tolist(),
@@ -440,13 +419,14 @@ def _build_kv_device_pool_group(
             "The direct external linker supports only DSA among single KV "
             f"pools, got {type(kvcache).__name__}."
         )
-    if kvcache.page_size != page_size:
+    pools = (kvcache, *mtp_draft_device_pools)
+    if any(pool.page_size != page_size for pool in pools):
         raise ValueError("Device KV page size must match the tree page size.")
     layer_mapping = {i: i for i in range(kvcache.layer_num)}
     if isinstance(kvcache, MHATokenToKVPool):
-        if kvcache.use_hnd or any(
-            not isinstance(pool, MHATokenToKVPool) or pool.use_hnd
-            for pool in mtp_draft_device_pools
+        if any(
+            not isinstance(pool, MHATokenToKVPool) or pool.kv_cache_layout != "nhd"
+            for pool in pools
         ):
             raise ValueError("Unified linker keys require token-major MHA pools.")
         entry = _mha_device_pool_entry(
@@ -458,20 +438,10 @@ def _build_kv_device_pool_group(
         )
         return DevicePoolGroup([entry], kvcache.layer_num, page_size)
 
-    if any(
-        type(pool) is not MLATokenToKVPool
-        or pool.page_size != page_size
-        or pool.layer_shard_enabled
-        or pool.kv_scale_buffer is not None
-        for pool in (kvcache, *mtp_draft_device_pools)
-    ):
-        raise ValueError(
-            "Unified linker keys require dense unscaled MLA pools "
-            "that match the tree page size."
-        )
-    buffers = list(kvcache.kv_buffer)
-    for draft in mtp_draft_device_pools:
-        buffers.extend(draft.kv_buffer)
+    # Exact type: subclasses add scales, layer sharding, or another row layout.
+    if any(type(pool) is not MLATokenToKVPool for pool in pools):
+        raise ValueError("Unified linker keys require plain MLA pools.")
+    buffers = [buffer for pool in pools for buffer in pool.kv_buffer]
     entry = DevicePoolEntry(
         name=PoolName.KV,
         indices_from_pool=PoolName.KV,

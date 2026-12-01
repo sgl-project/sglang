@@ -4,7 +4,7 @@ import logging
 import os
 import threading
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from queue import Empty, Queue
 from typing import Any, Callable
 
@@ -18,10 +18,9 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
 )
 from sglang.srt.mem_cache.hybrid_cache.linker_key_identity import (
-    build_linker_unified_layout,
+    build_linker_storage_layout,
 )
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
-    DevicePoolEntry,
     resolve_hybrid_device_pool_group,
 )
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
@@ -29,12 +28,7 @@ from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     TransferReady,
     UnifiedCacheLinker,
 )
-from sglang.srt.runtime_context import (
-    get_memory,
-    get_model,
-    get_parallel,
-    get_serving,
-)
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import freeze_gc, get_device_module
 
 logger = logging.getLogger(__name__)
@@ -64,13 +58,6 @@ def _storage_suffix(
 
 
 def _ordered_layers(entry) -> list[int]:
-    """Logical layers in device-buffer order.
-
-    A logical layer may own SEVERAL buffers of a component -- a target layer
-    plus its packed MTP draft, or K and V of one layer -- so order layers by
-    their first buffer index and require the mapped indices to tile the
-    component exactly, rather than to be a bijection.
-    """
     component_lengths = {len(component) for component in entry.components}
     if len(component_lengths) != 1:
         raise ValueError(
@@ -80,10 +67,6 @@ def _ordered_layers(entry) -> list[int]:
     by_buffer = {}
     for logical_layer, mapped in entry.layer_mapping.items():
         indices = [mapped] if isinstance(mapped, int) else list(mapped)
-        if not indices:
-            raise ValueError(
-                f"UMBP pool {entry.name} maps layer {logical_layer} to no buffer."
-            )
         for index in indices:
             if index in by_buffer:
                 raise ValueError(
@@ -104,7 +87,7 @@ class _PoolRangePlan:
     name: PoolName
     keys: list[str]
     locations: list[int]
-    entry: DevicePoolEntry
+    entries_per_page: int
 
 
 # One queued offload: the pools it resolved to, and the events gating the read.
@@ -196,18 +179,8 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             components=components,
         )
         rank_replicated = self.pool_group.rank_replicated
-        self.pools = self.pool_group.entry_map
-        model_name = get_model().model_path
-        self._unified_layout = None
-        if get_memory().hicache_storage_key_scheme == "unified":
-            self._unified_layout = build_linker_unified_layout(
-                kvcache,
-                self.pool_group,
-                model_name=get_serving().served_model_name or model_name,
-                params=params,
-            )
-            model_name = self._unified_layout.model_name
-            self.pools = self._unified_layout.entries
+        layout = build_linker_storage_layout(kvcache, self.pool_group, params=params)
+        self.pools = layout.entries
         self.num_layers = self.pool_group.num_layers
         if self.num_layers <= 0:
             raise ValueError("UMBP requires at least one logical layer.")
@@ -284,7 +257,7 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             is_mla_model=True,
             enable_storage_metrics=False,
             is_page_first_layout=False,
-            model_name=model_name,
+            model_name=layout.model_name,
             extra_config=extra_config,
         )
 
@@ -340,6 +313,7 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             self.storage.mem_pool_host = self.pool_group
             self.storage._kv_anchor_is_logical = True
             self.storage.registered_pools = self.pools
+            self.storage.linker_pool_suffixes = layout.suffixes
             rank_suffix = _storage_suffix(
                 rank_replicated=rank_replicated,
                 tp_rank=tp_rank,
@@ -413,21 +387,10 @@ class UMBPDirectLinker(UnifiedCacheLinker):
 
     def _object_keys_for_pages(
         self, page_keys: list[str], transfer: PoolTransfer
-    ) -> list[str]:
-        if self._unified_layout is None:
-            component_keys, multiplier = self.storage._get_hybrid_page_component_keys(
-                page_keys, transfer
-            )
-        else:
-            suffixes = self._unified_layout.suffixes[transfer.name]
-            prefix = self.storage.config_prefix
-            prefix = f"{prefix}_" if prefix else ""
-            component_keys = [
-                f"{prefix}{page_key}_{suffix}"
-                for page_key in page_keys
-                for suffix in suffixes
-            ]
-            multiplier = len(suffixes)
+    ) -> tuple[list[str], int]:
+        component_keys, multiplier = self.storage._get_hybrid_page_component_keys(
+            page_keys, transfer
+        )
         entry = self.pools[transfer.name]
         # One key names one stored object.
         if multiplier != entry.objects_per_page:
@@ -438,7 +401,7 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             )
         # No layer suffix: one object per page (or per page component) holds
         # every layer, and a layer is read back as a byte range inside it.
-        return component_keys
+        return component_keys, multiplier
 
     def _page_exists(self, page_keys: list[str], transfer: PoolTransfer) -> list[bool]:
         objects_per_page = self.pools[transfer.name].objects_per_page
@@ -448,7 +411,7 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         page_exists = []
         for start in range(0, len(page_keys), pages_per_call):
             chunk_pages = page_keys[start : start + pages_per_call]
-            object_keys = self._object_keys_for_pages(chunk_pages, transfer)
+            object_keys, _ = self._object_keys_for_pages(chunk_pages, transfer)
             exists = list(self.storage.client.batch_exists(object_keys))
             if len(exists) != len(object_keys):
                 raise RuntimeError(
@@ -571,9 +534,10 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             keys: list[str] = []
             locations: list[int] = []
             for transfer in transfers:
-                keys.extend(
-                    self._object_keys_for_pages(list(transfer.keys or []), transfer)
+                transfer_keys, _ = self._object_keys_for_pages(
+                    list(transfer.keys or []), transfer
                 )
+                keys.extend(transfer_keys)
                 indices = transfer.host_indices
                 if indices is None:
                     raise ValueError(f"UMBP pool {name} transfer has no indices.")
@@ -592,7 +556,7 @@ class UMBPDirectLinker(UnifiedCacheLinker):
                     f"UMBP pool {name} plan mismatch: keys={len(keys)} "
                     f"rows={len(locations)} per_page={entries_per_page}."
                 )
-            plans.append(_PoolRangePlan(name, keys, locations, entry))
+            plans.append(_PoolRangePlan(name, keys, locations, entries_per_page))
 
         if not plans or not plans[0].keys:
             raise ValueError("Layer-wise UMBP load has no object keys.")
@@ -677,26 +641,6 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             finally:
                 self._load_queue.task_done()
 
-    def _all_layer_ranges(self, plan: _PoolRangePlan):
-        """Every layer's ranges, accumulated per object.
-
-        Offload requires one call to carry ranges that tile the object exactly,
-        so an object's ranges must never be split across calls.
-
-        The group is the pool's own layer stack, so it always covers the pool
-        and the None return is unreachable; rejecting it keeps a future caller
-        that passes a foreign plan from failing on a tuple unpack instead.
-        """
-        meta = plan.entry.get_prepared_layers_range_meta(
-            plan.locations, self.pool_layers[plan.name]
-        )
-        if meta is None:
-            raise ValueError(
-                f"UMBP pool {plan.name} covers none of its own layers "
-                f"({self.pool_layers[plan.name]})."
-            )
-        return meta
-
     @staticmethod
     def _plans_covering(
         by_layer: dict[int, list[_PoolRangePlan]], group: list[int]
@@ -724,29 +668,34 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         ranges_per_object = max((len(entry) for entry in sizes), default=1)
         return max(1, RANGES_PER_CALL // max(1, ranges_per_object))
 
-    @staticmethod
-    def _batch_range_plan(plan: _PoolRangePlan, layers: list[int]):
-        # Head groups can need a separate range per token. Bound the number
-        # of pages before materializing those ranges into Python lists.
-        if plan.entry.packed:
-            yield plan
-            return
-        entries_per_page = plan.entry.objects_per_page
-        mapped = (plan.entry.layer_mapping.get(layer, ()) for layer in layers)
-        ranges_per_page = entries_per_page * sum(
-            1 if isinstance(indices, int) else len(indices) for indices in mapped
-        )
-        pages_per_batch = max(1, RANGES_PER_CALL // max(1, ranges_per_page))
-        if len(plan.locations) <= pages_per_batch:
-            yield plan
-            return
-        for start in range(0, len(plan.locations), pages_per_batch):
-            end = start + pages_per_batch
-            yield replace(
-                plan,
-                keys=plan.keys[start * entries_per_page : end * entries_per_page],
-                locations=plan.locations[start:end],
+    def _range_calls(self, plan: _PoolRangePlan, layers: list[int]):
+        """Yield (first object, keys, ptrs, sizes, offsets) for each RPC in page order."""
+        entry = self.pools[plan.name]
+        per_page = plan.entries_per_page
+        pages = max(1, len(plan.locations))
+        if not entry.packed:
+            # Head groups emit a range per token; bound pages before building them.
+            mapped = [entry.layer_mapping.get(layer, ()) for layer in layers]
+            ranges = per_page * sum(
+                1 if isinstance(indices, int) else len(indices) for indices in mapped
             )
+            pages = max(1, RANGES_PER_CALL // ranges)
+        for first in range(0, len(plan.locations), pages):
+            ptrs, sizes, offsets = entry.get_prepared_layers_range_meta(
+                plan.locations[first : first + pages], layers
+            )
+            keys = plan.keys[first * per_page : (first + pages) * per_page]
+            # An object's ranges must tile it exactly, so a call never splits one.
+            step = self._entries_per_call(sizes)
+            for start in range(0, len(keys), step):
+                end = start + step
+                yield (
+                    first * per_page + start,
+                    keys[start:end],
+                    ptrs[start:end],
+                    sizes[start:end],
+                    offsets[start:end],
+                )
 
     def _run_layer_wise_batch(
         self, counter_index: int, plans: list[_PoolRangePlan], ready: TransferReady
@@ -760,36 +709,25 @@ class UMBPDirectLinker(UnifiedCacheLinker):
 
             for group in self._layer_groups():
                 for plan in self._plans_covering(by_layer, group):
-                    for batch in self._batch_range_plan(plan, group):
-                        meta = batch.entry.get_prepared_layers_range_meta(
-                            batch.locations, group
-                        )
-                        if meta is None:
-                            continue
-                        ptrs, sizes, offsets = meta
-                        step = self._entries_per_call(sizes)
-                        for start in range(0, len(batch.keys), step):
-                            end = start + step
-                            chunk_keys = batch.keys[start:end]
-                            results = list(
-                                self.storage.client.batch_get_ranges_into_ptr(
-                                    chunk_keys,
-                                    ptrs[start:end],
-                                    sizes[start:end],
-                                    offsets[start:end],
-                                )
+                    for _, chunk_keys, ptrs, sizes, offsets in self._range_calls(
+                        plan, group
+                    ):
+                        results = list(
+                            self.storage.client.batch_get_ranges_into_ptr(
+                                chunk_keys, ptrs, sizes, offsets
                             )
-                            if len(results) != len(chunk_keys) or not all(results):
-                                where = (
-                                    f"layer={group[0]}"
-                                    if len(group) == 1
-                                    else f"layers={group[0]}..{group[-1]}"
-                                )
-                                raise RuntimeError(
-                                    f"UMBP get failed for pool={plan.name}, {where}: "
-                                    f"success={sum(bool(value) for value in results)}/"
-                                    f"{len(chunk_keys)}."
-                                )
+                        )
+                        if len(results) != len(chunk_keys) or not all(results):
+                            where = (
+                                f"layer={group[0]}"
+                                if len(group) == 1
+                                else f"layers={group[0]}..{group[-1]}"
+                            )
+                            raise RuntimeError(
+                                f"UMBP get failed for pool={plan.name}, {where}: "
+                                f"success={sum(bool(value) for value in results)}/"
+                                f"{len(chunk_keys)}."
+                            )
                 # Only now is every layer in the group readable, so they are
                 # released together. A group wider than 1 trades overlap
                 # granularity for fewer times each object is named on the wire.
@@ -884,45 +822,46 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         # Over plans, not transfers: a plan already carries every task's keys
         # for its pool, so walking transfers would put that pool once per task.
         for plan in plans:
-            entry = plan.entry
+            entry = self.pools[plan.name]
             # From the pool layout, never from the ranges below: see
             # _object_sizes_per_page.
             per_page = _object_sizes_per_page(entry)
-            if len(per_page) != entry.objects_per_page:
+            if len(per_page) != plan.entries_per_page:
                 raise ValueError(
                     f"UMBP pool {plan.name} declares {len(per_page)} object "
-                    f"sizes per page but yields {entry.objects_per_page} objects."
+                    f"sizes per page but yields {plan.entries_per_page} objects."
                 )
-            for batch in self._batch_range_plan(plan, self.pool_layers[plan.name]):
-                object_sizes = per_page * len(batch.locations)
-                ptrs, sizes, offsets = self._all_layer_ranges(batch)
-                # Keep ranges in page order so the tier can collapse strided
-                # copies. Each call must carry all ranges for its objects.
-                step = self._entries_per_call(sizes)
-                for start in range(0, len(batch.keys), step):
-                    end = start + step
-                    chunk_keys = batch.keys[start:end]
-                    results = list(
-                        self.storage.client.batch_put_ranges_from_ptr(
-                            chunk_keys,
-                            object_sizes[start:end],
-                            ptrs[start:end],
-                            sizes[start:end],
-                            offsets[start:end],
-                        )
+            object_sizes = [
+                per_page[index % plan.entries_per_page]
+                for index in range(len(plan.keys))
+            ]
+
+            # Preserve page order so the tier can collapse a layer into a strided copy.
+            for start, chunk_keys, ptrs, sizes, offsets in self._range_calls(
+                plan, self.pool_layers[plan.name]
+            ):
+                end = start + len(chunk_keys)
+                results = list(
+                    self.storage.client.batch_put_ranges_from_ptr(
+                        chunk_keys,
+                        object_sizes[start:end],
+                        ptrs,
+                        sizes,
+                        offsets,
                     )
-                    if len(results) != len(chunk_keys) or not all(results):
-                        logger.warning(
-                            "UMBP offload failed: pool=%s object_range=[%d,%d) "
-                            "success=%d/%d returned=%d",
-                            plan.name,
-                            start,
-                            min(end, len(batch.keys)),
-                            sum(bool(value) for value in results),
-                            len(chunk_keys),
-                            len(results),
-                        )
-                        return False
+                )
+                if len(results) != len(chunk_keys) or not all(results):
+                    logger.warning(
+                        "UMBP offload failed: pool=%s object_range=[%d,%d) "
+                        "success=%d/%d returned=%d",
+                        plan.name,
+                        start,
+                        min(end, len(plan.keys)),
+                        sum(bool(value) for value in results),
+                        len(chunk_keys),
+                        len(results),
+                    )
+                    return False
 
         self._stats["offload"] += len(tasks)
         self._stats["offload_batches"] += 1

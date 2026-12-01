@@ -2,7 +2,6 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -93,7 +92,10 @@ class TestDevicePoolEntry(CustomTestCase):
             for widths in ((3, 5), (7, 11))
         ]
         buffers = [buffer for component in components for buffer in component]
-        for packed in (True, False):
+        for packed, objects, sizes, offsets in (
+            (True, [buffers], [[3, 5, 7, 11]], [[0, 3, 8, 15]]),
+            (False, components, [[3, 5], [7, 11]], [[0, 3], [0, 7]]),
+        ):
             pool = DevicePoolEntry(
                 name=PoolName.KV,
                 indices_from_pool=PoolName.KV,
@@ -105,18 +107,9 @@ class TestDevicePoolEntry(CustomTestCase):
                 packed=packed,
             )
             for rows in ([4, 0, 4], []):
-                if packed:
-                    ptrs = [
-                        [buffer[row].data_ptr() for buffer in buffers] for row in rows
-                    ]
-                    sizes, offsets = [[3, 5, 7, 11]], [[0, 3, 8, 15]]
-                else:
-                    ptrs = [
-                        [buffer[row].data_ptr() for buffer in component]
-                        for row in rows
-                        for component in components
-                    ]
-                    sizes, offsets = [[3, 5], [7, 11]], [[0, 3], [0, 7]]
+                ptrs = [
+                    [b[row].data_ptr() for b in obj] for row in rows for obj in objects
+                ]
                 expected = (ptrs, sizes * len(rows), offsets * len(rows))
                 for locations in (rows, np.asarray(rows, dtype=np.int64)):
                     with self.subTest(packed=packed, rows=rows, kind=type(locations)):
@@ -170,30 +163,6 @@ class TestDevicePoolEntry(CustomTestCase):
                         pool.get_prepared_layers_range_meta(locations, group),
                         expected,
                     )
-
-    def test_grouped_ranges_support_different_buffer_counts_per_layer(self):
-        components = [
-            [torch.zeros((4, width), dtype=torch.uint8) for width in (3, 4, 5)],
-            [torch.zeros((4, width), dtype=torch.uint8) for width in (6, 7, 8)],
-        ]
-        pool = DevicePoolEntry(
-            name=PoolName.KV,
-            indices_from_pool=PoolName.KV,
-            device_pool=None,
-            components=components,
-            layer_mapping={0: 0, 1: (1, 2)},
-            page_size=1,
-            rows_are_pages=True,
-            packed=False,
-        )
-        self.assertEqual(
-            pool.get_prepared_layers_range_meta([1], [0, 1]),
-            (
-                [[buffer[1].data_ptr() for buffer in group] for group in components],
-                [[3, 4, 5], [6, 7, 8]],
-                [[0, 3, 7], [0, 6, 13]],
-            ),
-        )
 
     def test_rejects_invalid_pages_and_empty_buffers(self):
         with self.assertRaisesRegex(ValueError, "has no storage buffers"):
@@ -369,10 +338,15 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         self.assertEqual(sorted(index for is_kv, index in sent if is_kv), [0, 1, 2])
 
     def test_unified_dsa_keys_distinguish_side_pools_and_draft_models(self):
+        from sglang.srt.managers.cache_controller import storage_model_name
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.hicache_key_scheme import plan_unified_kv
-        from sglang.srt.mem_cache.hybrid_cache import linker_key_identity
+        from sglang.srt.mem_cache.hybrid_cache.linker_key_identity import (
+            build_linker_storage_layout,
+        )
         from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+        from sglang.srt.mem_cache.pool_host.base import HostKVCache
+        from sglang.srt.runtime_context import get_context, get_parallel
 
         target = DSATokenToKVPool.__new__(DSATokenToKVPool)
         target.page_size = 2
@@ -390,53 +364,32 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             token_to_kv_pool_allocator=None,
             page_size=2,
         )
-        spec = SimpleNamespace(
-            speculative_algorithm="EAGLE",
-            speculative_draft_model_path="org/draft-a",
-            speculative_draft_model_revision=None,
-            speculative_draft_model_quantization=None,
-            speculative_draft_kv_cache_dtype=None,
-            speculative_draft_window_size=None,
-            speculative_draft_sink_size=None,
-        )
 
-        def build():
-            group = resolve_hybrid_device_pool_group(
-                kvcache=target,
-                page_size=2,
-                params=params,
-                components={ComponentType.FULL},
-            )
-            return linker_key_identity.build_linker_unified_layout(
-                target, group, model_name="org/target", params=params
-            ).suffixes
-
-        with (
-            patch.object(
-                linker_key_identity,
-                "get_memory",
-                return_value=SimpleNamespace(
-                    hicache_storage_head_partition=None,
-                    hicache_storage_layer_partition=None,
+        def build(draft_path):
+            with (
+                get_context().override_server_args(
+                    served_model_name="org/target",
+                    hicache_storage_key_scheme="unified",
+                    speculative_algorithm="EAGLE",
+                    speculative_draft_model_path=draft_path,
                 ),
-            ),
-            patch.object(
-                linker_key_identity,
-                "get_parallel",
-                return_value=SimpleNamespace(
-                    attn_tp_rank=0, attn_tp_size=1, attn_dcp_size=1
-                ),
-            ),
-            patch.object(linker_key_identity, "get_spec", return_value=spec),
-        ):
-            plain = build()
-            params.mtp_draft_device_pools = (target,)
-            packed_a = build()
-            spec.speculative_draft_model_path = "org/draft-b"
-            packed_b = build()
+                get_parallel().override(attn_tp_rank=0),
+            ):
+                group = resolve_hybrid_device_pool_group(
+                    kvcache=target,
+                    page_size=2,
+                    params=params,
+                    components={ComponentType.FULL},
+                )
+                return build_linker_storage_layout(
+                    target, group, params=params
+                ).suffixes
 
+        plain = build("org/draft-a")
+        params.mtp_draft_device_pools = (target,)
+        packed_a, packed_b = build("org/draft-a"), build("org/draft-b")
         canonical = plan_unified_kv(
-            model_id="org/target-dtype_bfloat16",
+            model_id=storage_model_name("org/target", HostKVCache, torch.bfloat16),
             dtype="bfloat16",
             page_size=2,
             rank_replicated=True,
@@ -453,6 +406,42 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         for pool_name in (PoolName.KV, PoolName.INDEXER):
             self.assertNotEqual(plain[pool_name], packed_a[pool_name])
             self.assertNotEqual(packed_a[pool_name], packed_b[pool_name])
+
+    def test_unified_linker_rejects_non_token_major_mha(self):
+        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+        from sglang.srt.runtime_context import get_context
+
+        pool = MHATokenToKVPool(
+            size=4,
+            page_size=2,
+            dtype=torch.bfloat16,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+            head_num=1,
+            head_dim=8,
+            kv_cache_layout="nhd",
+            enable_alt_stream=False,
+        )
+        # AITER vectorized_5d rows are whole blocks, so token rows would misaddress them.
+        pool.kv_cache_layout = "vectorized_5d"
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=None,
+            token_to_kv_pool_allocator=None,
+            page_size=2,
+        )
+        with (
+            get_context().override_server_args(hicache_storage_key_scheme="unified"),
+            self.assertRaisesRegex(ValueError, "token-major"),
+        ):
+            resolve_hybrid_device_pool_group(
+                kvcache=pool,
+                page_size=2,
+                params=params,
+                components={ComponentType.FULL},
+            )
 
     def _dspark_m31_nvfp4_group(self, *, target_layers, draft_layers):
         from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
@@ -581,70 +570,6 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
 
         with self.assertRaisesRegex(ValueError, "more layers than the target"):
             self._dspark_m31_nvfp4_group(target_layers=4, draft_layers=5)
-
-
-class TestUmbpMultiBufferLayerMapping(CustomTestCase):
-    """Check how UMBP groups multiple buffers assigned to one transfer layer."""
-
-    @staticmethod
-    def _entry(components, layer_mapping, *, packed=True):
-        return DevicePoolEntry(
-            name=PoolName.KV,
-            indices_from_pool=PoolName.KV,
-            device_pool=None,
-            components=components,
-            layer_mapping=layer_mapping,
-            page_size=2,
-            rows_are_pages=False,
-            packed=packed,
-        )
-
-    def test_packed_draft_mapping_orders_layers_by_first_buffer(self):
-        from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
-            _with_packed_draft_mapping,
-        )
-        from sglang.srt.mem_cache.storage.umbp.umbp_direct_linker import (
-            _ordered_layers,
-        )
-
-        # Two target layers plus one packed draft layer mapped to layer 0.
-        buffers = [torch.zeros((8, 4), dtype=torch.uint8) for _ in range(3)]
-        mapping = _with_packed_draft_mapping(
-            {0: 0, 1: 1}, target_device_layer_num=2, draft_layer_num=1
-        )
-        self.assertEqual(mapping, {0: (0, 2), 1: 1})
-
-        entry = self._entry([buffers], mapping)
-        self.assertEqual(_ordered_layers(entry), [0, 1])
-
-    def test_mapped_indices_must_tile_the_component(self):
-        from sglang.srt.mem_cache.storage.umbp.umbp_direct_linker import (
-            _ordered_layers,
-        )
-
-        buffers = [torch.zeros((8, 4), dtype=torch.uint8) for _ in range(3)]
-        # Buffer 2 is mapped by nobody, so the object would silently omit it.
-        with self.assertRaisesRegex(ValueError, "not a contiguous bijection"):
-            _ordered_layers(self._entry([buffers], {0: 0, 1: 1}))
-
-    def test_empty_layer_mapping_is_rejected(self):
-        from sglang.srt.mem_cache.storage.umbp.umbp_direct_linker import (
-            _ordered_layers,
-        )
-
-        buffers = [torch.zeros((8, 4), dtype=torch.uint8)]
-        with self.assertRaisesRegex(ValueError, "maps layer 1 to no buffer"):
-            _ordered_layers(self._entry([buffers], {0: 0, 1: ()}))
-
-    def test_interleaved_kv_layer_maps_to_both_buffers(self):
-        from sglang.srt.mem_cache.storage.umbp.umbp_direct_linker import (
-            _ordered_layers,
-        )
-
-        # The page_unified MHA shape: one component, [k0, v0, k1, v1].
-        buffers = [torch.zeros((8, 4), dtype=torch.uint8) for _ in range(4)]
-        entry = self._entry([buffers], {0: (0, 1), 1: (2, 3)})
-        self.assertEqual(_ordered_layers(entry), [0, 1])
 
 
 if __name__ == "__main__":

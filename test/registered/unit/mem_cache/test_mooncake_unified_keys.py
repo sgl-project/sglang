@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.managers.cache_controller import storage_model_name
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.hicache_key_scheme import plan_unified_kv
 from sglang.srt.mem_cache.hicache_storage import (
@@ -18,7 +19,6 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
 )
-from sglang.srt.mem_cache.hybrid_cache import linker_key_identity, linker_pool_assembler
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MLATokenToKVPool
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
@@ -26,6 +26,7 @@ from sglang.srt.mem_cache.storage.mooncake_store import mooncake_direct_linker
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import MooncakeStore
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import TransferReady
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -468,31 +469,14 @@ class TestMooncakeUnifiedLinker(CustomTestCase):
             token_to_kv_pool_allocator=types.SimpleNamespace(get_kvcache=lambda: pool),
             page_size=PAGE_SIZE,
         )
-        memory = types.SimpleNamespace(
-            hicache_storage_key_scheme="unified",
-            hicache_storage_head_partition=head_partition,
-            hicache_storage_layer_partition=None,
-        )
-        parallel = types.SimpleNamespace(
-            tp_size=1, attn_tp_rank=0, attn_tp_size=1, attn_dcp_rank=0, attn_dcp_size=1
-        )
         with (
             patch.dict("sys.modules", _fake_mooncake_modules(cluster)),
-            patch.multiple(
-                mooncake_direct_linker,
-                get_model=lambda: types.SimpleNamespace(model_path="org/model-weights"),
-                get_serving=lambda: types.SimpleNamespace(
-                    served_model_name="org/model"
-                ),
-                get_memory=lambda: memory,
-                get_parallel=lambda: parallel,
+            get_context().override_server_args(
+                served_model_name="org/model",
+                hicache_storage_key_scheme="unified",
+                hicache_storage_head_partition=head_partition,
             ),
-            patch.multiple(
-                linker_key_identity,
-                get_memory=lambda: memory,
-                get_parallel=lambda: parallel,
-            ),
-            patch.object(linker_pool_assembler, "get_memory", return_value=memory),
+            get_parallel().override(attn_tp_rank=0, attn_dcp_rank=0),
         ):
             linker = mooncake_direct_linker.MooncakeDirectLinker(
                 types.SimpleNamespace(enable_linker_mla_dedup=False),
@@ -549,7 +533,7 @@ class TestMooncakeUnifiedLinker(CustomTestCase):
                 tp_size=tp_size,
                 head_partition=head_partition,
                 layer_partition=None,
-                model_name="org/model-dtype_bfloat16",
+                model_name=storage_model_name("org/model", HostKVCache, torch.bfloat16),
             )
             for rank in range(tp_size)
         ]

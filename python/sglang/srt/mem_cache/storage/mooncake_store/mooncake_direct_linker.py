@@ -22,7 +22,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
 )
 from sglang.srt.mem_cache.hybrid_cache.linker_key_identity import (
-    build_linker_unified_layout,
+    build_linker_storage_layout,
 )
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     resolve_hybrid_device_pool_group,
@@ -34,12 +34,7 @@ from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
     UnifiedCacheLinker,
 )
-from sglang.srt.runtime_context import (
-    get_memory,
-    get_model,
-    get_parallel,
-    get_serving,
-)
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import freeze_gc, get_device_module
 
 logger = logging.getLogger(__name__)
@@ -146,19 +141,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             params=params,
             components=components,
         )
-        self.pools = self.pool_group.entry_map
+        layout = build_linker_storage_layout(kvcache, self.pool_group, params=params)
+        self.pools = layout.entries
         self.num_layers = self.pool_group.num_layers
-        model_name = get_model().model_path
-        unified_layout = None
-        if get_memory().hicache_storage_key_scheme == "unified":
-            unified_layout = build_linker_unified_layout(
-                kvcache,
-                self.pool_group,
-                model_name=get_serving().served_model_name or model_name,
-                params=params,
-            )
-            model_name = unified_layout.model_name
-            self.pools = unified_layout.entries
 
         tp_rank = 0
         tp_size = get_parallel().tp_size
@@ -190,7 +175,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             is_mla_model=rank_replicated,
             enable_storage_metrics=False,
             is_page_first_layout=False,
-            model_name=model_name,
+            model_name=layout.model_name,
             extra_config=extra_config,
         )
         if storage is None:
@@ -203,8 +188,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.storage = storage
         self.storage.mem_pool_host = self.pool_group
         self.storage.registered_pools = self.pools
-        if unified_layout is not None:
-            self.storage.linker_pool_suffixes = unified_layout.suffixes
+        self.storage.linker_pool_suffixes = layout.suffixes
         storage_suffix = _storage_suffix(
             rank_replicated=rank_replicated,
             tp_rank=tp_rank,
@@ -379,10 +363,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 batch.append(transfer)
                 continue
             step = max(1, _MAX_BATCH_RANGES // len(entry.kv_buffer))
-            if len(transfer.keys) <= step:
-                batch.append(transfer)
-                continue
             for start in range(0, len(transfer.keys), step):
+                if start:
+                    yield batch
+                    batch = []
                 end = start + step
                 batch.append(
                     replace(
@@ -393,10 +377,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         ],
                     )
                 )
-                yield batch
-                batch = []
-        if batch:
-            yield batch
+        yield batch
 
     def cancel_queued_load(self, rid: str) -> bool:
         return self.pending_loads.pop(rid, None) is not None
@@ -543,16 +524,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 range(start, min(start + self.load_layer_group, self.num_layers))
                 for start in range(0, self.num_layers, self.load_layer_group)
             ]
-            split_batches = {
-                name: batch
-                for name, batch in batches.items()
-                if not self.pools[name].packed
-            }
             reads = [
                 [
                     read
                     for name, (keys, locations) in batches.items()
-                    if name not in split_batches
+                    if self.pools[name].packed
                     for read in self._range_get_reads(name, keys, locations, group)
                 ]
                 for group in groups
@@ -579,10 +555,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     group_futures.append(
                         self.load_io_executor.submit(self._range_get, *read)
                     )
-                for name, (keys, locations) in split_batches.items():
+                for name, (keys, locations) in batches.items():
                     # Build split-head metadata inside the worker to bound the
                     # number of live pointer ranges across all layer groups.
                     entry = self.pools[name]
+                    if entry.packed:
+                        continue
                     objects = entry.objects_per_page
                     step = max(1, _MAX_BATCH_RANGES // len(entry.kv_buffer))
                     for start in range(0, len(locations), step):
