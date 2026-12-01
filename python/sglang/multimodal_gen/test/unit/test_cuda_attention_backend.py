@@ -375,6 +375,17 @@ class TestCudaAttentionBackendSelection(unittest.TestCase):
                         SDPA_BACKEND_CLS_STR,
                     )
 
+    def test_pre_blackwell_selects_flash_attention_for_head_size_80(self):
+        for dtype in (torch.bfloat16, torch.float16):
+            for selected_backend in (None, AttentionBackendEnum.FA):
+                with self.subTest(dtype=dtype, selected_backend=selected_backend):
+                    self.assertEqual(
+                        FakeCudaPlatform.get_attn_backend_cls_str(
+                            selected_backend, 80, dtype
+                        ),
+                        "sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn.FlashAttentionBackend",
+                    )
+
     def test_pre_blackwell_keeps_torch_sdpa_for_head_size_72(self):
         for selected_backend in (None, AttentionBackendEnum.FA):
             with self.subTest(selected_backend=selected_backend):
