@@ -1842,6 +1842,8 @@ class Envs:
     # batch-invariant modes on SM100/SM103/SM107 (the BF16 GEMM today); False
     # returns to the previous DeepGEMM/Triton kernels.
     SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS = EnvBool(True)
+    # ROCm: only an explicit value is read; unset means on only for single-node
+    # gfx1250 SPX TP2/TP4 (_use_custom_all_reduce_v2 in custom_all_reduce.py).
     SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 = EnvBool(True)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
