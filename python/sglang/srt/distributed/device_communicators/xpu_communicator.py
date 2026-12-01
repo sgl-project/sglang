@@ -6,6 +6,9 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
+    record_arc_allreduce,
+)
 from sglang.srt.utils import is_xpu
 
 
@@ -20,4 +23,5 @@ class XpuCommunicator:
 
     def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
         dist.all_reduce(x, group=self.group)
+        record_arc_allreduce(self.group, x)
         return x

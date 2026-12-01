@@ -13,6 +13,9 @@ from sglang.srt.compilation.cuda_piecewise_backend import CUDAPiecewiseBackend
 from sglang.srt.model_executor.runner_backend_utils.weak_ref_tensor import (
     weak_ref_tensors,
 )
+from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
+    arc_allreduce_graph_capture,
+)
 from sglang.srt.utils.log_utils import print_warning_once
 
 
@@ -87,8 +90,11 @@ class XPUPiecewiseBackend(CUDAPiecewiseBackend):
                     stack.enter_context(patch("gc.collect", lambda: None))
                     stack.enter_context(patch("torch.xpu.empty_cache", lambda: None))
 
-                with torch.xpu.graph(
-                    xpu_graph=xpugraph, pool=self.graph_pool, stream=stream
+                with (
+                    torch.xpu.graph(
+                        xpu_graph=xpugraph, pool=self.graph_pool, stream=stream
+                    ),
+                    arc_allreduce_graph_capture(),
                 ):
                     output = entry.runnable(*args)
                     if self.is_last_graph:

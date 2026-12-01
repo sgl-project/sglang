@@ -1153,6 +1153,12 @@ class GroupCoordinator:
             torch_symm_mem_comm.all_reduce(input_, out=input_)
         else:
             torch.distributed.all_reduce(input_, group=self.device_group)
+            if input_.is_xpu:
+                from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
+                    record_arc_allreduce,
+                )
+
+                record_arc_allreduce(self.device_group, input_)
 
     def reduce_scatter_along_dim(
         self, input_: torch.Tensor, dim: int = -1
