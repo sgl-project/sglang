@@ -13,7 +13,7 @@ It provides native SGLang pipelines, diffusers backend support, a server with Op
 
 ## Key Features
 
-- Broad model support across media generation and robot action policies, including Wan, Hunyuan, Qwen-Image, FLUX, Z-Image, GLM-Image, Cosmos3, Pi0.5, and Praxis-1
+- Broad model support across media generation and robot action policies, including Wan, Hunyuan, Qwen-Image, FLUX, Z-Image, GLM-Image, Cosmos3, Pi0.5, Praxis-1, and Motubrain 2.0
 - Fast inference with `sgl-kernel`, JIT kernels, scheduler improvements, and caching acceleration
 - Multiple interfaces: `sglang generate`, `sglang serve`, OpenAI-compatible media APIs, and action HTTP/WebSocket APIs
 - Multi-platform support for NVIDIA, AMD, Intel XPU, Ascend, Apple Silicon, and Moore Threads

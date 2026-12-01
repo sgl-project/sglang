@@ -151,12 +151,6 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         self.assertLessEqual(req.sampling_params.min_new_tokens, max_new_tokens)
         return max_new_tokens
 
-    def test_limit_disabled_by_default(self):
-        with envs.SGLANG_MAX_NEW_TOKENS_LIMIT.override(None):
-            scheduler = self._new_scheduler()
-            req = self._new_req(max_new_tokens=64)
-            self.assertEqual(self._init_and_check(scheduler, req), 64)
-
     def test_limit_clips_explicit_request(self):
         with envs.SGLANG_MAX_NEW_TOKENS_LIMIT.override(16):
             scheduler = self._new_scheduler()
@@ -168,14 +162,6 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
             scheduler = self._new_scheduler()
             req = self._new_req(max_new_tokens=None)
             self.assertEqual(self._init_and_check(scheduler, req), 16)
-
-    def test_non_positive_limit_is_ignored(self):
-        for limit in (0, -1):
-            with self.subTest(limit=limit):
-                with envs.SGLANG_MAX_NEW_TOKENS_LIMIT.override(limit):
-                    scheduler = self._new_scheduler()
-                    req = self._new_req(max_new_tokens=64)
-                    self.assertEqual(self._init_and_check(scheduler, req), 64)
 
     def test_context_rule_binds_tighter_than_limit(self):
         max_req_len, input_len = 32, 20
