@@ -404,6 +404,8 @@ fn server_added_custom_params_are_not_logged() {
     assert!(!receive.contains("server_only"), "{receive}");
     assert!(!receive.contains("srv-added"), "{receive}");
     assert!(receive.contains("'client': 1"), "{receive}");
+    // The second item's `custom_params` held only the server's key.
+    assert!(!receive.contains("'custom_params': {}"), "{receive}");
     let rid = Rid::from_client("a");
     records[0].observe(&ResponseItem::Done(chunk(&rid, "z", &[3], None)));
     let finish = log.logged_lines().remove(0);

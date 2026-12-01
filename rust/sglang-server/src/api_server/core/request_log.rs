@@ -2145,19 +2145,28 @@ impl Formatter for PythonJsonFormatter {
 }
 
 /// Drop `keys` (the server-added ones) from a request's, or each batch item's,
-/// `sampling_params.custom_params`.
+/// `sampling_params.custom_params`, and the `custom_params` that held only
+/// them, which the client did not send.
 fn omit_custom_params(sampling_params: &mut Value, keys: &[String]) {
     if keys.is_empty() {
         return;
     }
     let strip = |params: &mut Value| {
-        if let Some(custom) = params
+        let Some(params) = params.as_object_mut() else {
+            return;
+        };
+        let Some(custom) = params
             .get_mut("custom_params")
             .and_then(Value::as_object_mut)
-        {
-            for key in keys {
-                custom.remove(key);
-            }
+        else {
+            return;
+        };
+        let held = custom.len();
+        for key in keys {
+            custom.remove(key);
+        }
+        if custom.is_empty() && held > 0 {
+            params.remove("custom_params");
         }
     };
     match sampling_params {
