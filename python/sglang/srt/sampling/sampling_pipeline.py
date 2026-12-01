@@ -327,15 +327,12 @@ class VerifyStep(msgspec.Struct, frozen=True):
             )
         if sampling_info.facts.custom_logit_processor:
             assert row_prefixes is not None, "verify needs the draft row prefixes"
-            _custom_logit_processor_stage(
-                verify_logits,
-                sampling_info,
-                logprob_logits=None if verify_logits is logits else logits,
-                rows_per_request=draft_tokens.shape[1],
-                row_prefixes=row_prefixes,
-            )
-        _sanitize_stage(
-            verify_logits, logprob_logits=None if verify_logits is logits else logits
+        _adjust_after_watermark(
+            verify_logits,
+            sampling_info,
+            logprob_logits=None if verify_logits is logits else logits,
+            rows_per_request=draft_tokens.shape[1],
+            row_prefixes=row_prefixes,
         )
         return verify_logits, sampling_info
 
@@ -385,8 +382,16 @@ def _adjust_after_watermark(
     sampling_info: SamplingBatchInfo,
     *,
     logprob_logits: Optional[torch.Tensor] = None,
+    rows_per_request: int = 1,
+    row_prefixes: Optional[List[List[int]]] = None,
 ) -> torch.Tensor:
-    _custom_logit_processor_stage(logits, sampling_info, logprob_logits=logprob_logits)
+    _custom_logit_processor_stage(
+        logits,
+        sampling_info,
+        logprob_logits=logprob_logits,
+        rows_per_request=rows_per_request,
+        row_prefixes=row_prefixes,
+    )
     _sanitize_stage(logits, logprob_logits=logprob_logits)
     return logits
 
