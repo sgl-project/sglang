@@ -64,27 +64,36 @@ __global__ void ComputeNGramIdsKernel(
     uint64_t n_gram_id = 0;
     // Token offset within the current request
     const int64_t current_token_offset = i - exclusive_req_len_sums[req_id];
-    // Start index of this request in the token table; tokens before this belong to other requests
-    const int64_t req_token_table_index = row_indices[req_id] * static_cast<int64_t>(max_context_len);
-    // Position of the current token in the token table
-    const int64_t current_token_table_index = req_token_table_index + column_starts[req_id] + current_token_offset;
-    for (int j = 0; j < n + 2; j++) {
-      if (current_token_table_index - j < req_token_table_index) {
-        // Out of this request's range, stop computing n_gram_id
-        break;
+    // Logical position within the request. The token table is a ring on CUDA:
+    // slot = logical_pos % max_context_len, so this stays valid past one width.
+    const int64_t logical_pos = static_cast<int64_t>(column_starts[req_id]) + current_token_offset;
+    // Row base keeps the int64 multiply so long contexts cannot overflow.
+    const int64_t row_base = row_indices[req_id] * static_cast<int64_t>(max_context_len);
+    if (logical_pos >= 0) {
+      int64_t slot = logical_pos % static_cast<int64_t>(max_context_len);
+      for (int j = 0; j < n + 2; j++) {
+        if (logical_pos - j < 0) {
+          // Out of this request's range, stop computing n_gram_id. This is a
+          // logical bound, not a slot bound: a wrapped slot is still in range.
+          break;
+        }
+        if (j > 0) {
+          // Walk backwards through the ring; slot 0 wraps to width - 1.
+          slot = (slot == 0) ? static_cast<int64_t>(max_context_len) - 1 : slot - 1;
+        }
+        const int table_token = ne_token_table[row_base + slot];
+        if (table_token < 0) {
+          // Token was marked as ignored during write
+          break;
+        }
+        if (table_token == eos_token_id && j > 0) {
+          // Don't let the n-gram context cross an eos boundary. j==0 (the
+          // current token) is allowed; only break when looking back.
+          break;
+        }
+        const uint64_t term = (uint64_t)table_token * (uint64_t)ne_weights[ne_weight_base_idx + j];
+        n_gram_id += term % ne_mod;
       }
-      const int table_token = ne_token_table[current_token_table_index - j];
-      if (table_token < 0) {
-        // Token was marked as ignored during write
-        break;
-      }
-      if (table_token == eos_token_id && j > 0) {
-        // Don't let the n-gram context cross an eos boundary. j==0 (the
-        // current token) is allowed; only break when looking back.
-        break;
-      }
-      const uint64_t term = (uint64_t)table_token * (uint64_t)ne_weights[ne_weight_base_idx + j];
-      n_gram_id += term % ne_mod;
     }
     n_gram_id %= ne_mod;
     n_gram_id += exclusive_ne_embeder_size_sums[n * ne_k + k];
@@ -116,14 +125,18 @@ __global__ void UpdateTokenTableKernel(
   for (int i = start + threadIdx.x; i < end; i += blockDim.x) {
     // Token offset within the current request
     const int64_t current_token_offset = i - start;
-    // Start index of this request in the token table
-    const int64_t req_token_table_index = row_indices[req_id] * static_cast<int64_t>(max_context_len);
-    // Position of the current token in the token table
-    const int64_t current_token_table_index = req_token_table_index + column_starts[req_id] + current_token_offset;
-    ne_token_table[current_token_table_index] = tokens[i];
+    // Logical position and its ring slot. A negative position has no valid slot.
+    const int64_t logical_pos = static_cast<int64_t>(column_starts[req_id]) + current_token_offset;
+    if (logical_pos < 0) {
+      continue;
+    }
+    // Row base keeps the int64 multiply so long contexts cannot overflow.
+    const int64_t row_base = row_indices[req_id] * static_cast<int64_t>(max_context_len);
+    const int64_t slot = logical_pos % static_cast<int64_t>(max_context_len);
+    ne_token_table[row_base + slot] = tokens[i];
     for (int j = 0; j < ignore_token_num; j++) {
       if (ignore_tokens[j] == tokens[i]) {
-        ne_token_table[current_token_table_index] = -tokens[i];
+        ne_token_table[row_base + slot] = -tokens[i];
         break;
       }
     }
