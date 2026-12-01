@@ -997,6 +997,21 @@ def get_moe_padding_size(is_aiter_moe):
         )
 
 
+def resolve_moe_k_padding(weight_k: int, act_k: int) -> int:
+    """How far an expert weight's K is padded past the activation's K.
+
+    Read from the tensors rather than from SGLANG_MOE_PADDING: only some MoE
+    quant methods pad their expert weights (Fp8MoEMethod does when the env var
+    is set, compressed-tensors and others do not), so the env var does not say
+    whether the weights reaching the Triton kernels are padded.
+    """
+    padded = weight_k - act_k
+    assert padded in (0, TRITON_PADDING_SIZE, AITER_PADDING_SIZE), (
+        f"Hidden size mismatch: expert weight K={weight_k}, activation K={act_k}"
+    )
+    return padded
+
+
 def get_moe_weight_sizes(inter_dim, is_concat, is_packed, is_aiter_moe):
     """
     Calculate dimensions for MoE weight tensors.
