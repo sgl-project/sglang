@@ -522,33 +522,8 @@ def qsa_spec_config():
         yield get_spec()
 
 
-@pytest.mark.parametrize(
-    "ratio,draft_tokens,max_draft_tokens,expected",
-    [
-        (4, None, None, 4),
-        (4, 1, None, 4),
-        (4, 2, None, 8),
-        (4, 3, None, 8),
-        (4, 4, None, 8),
-        (4, 1, 4, 8),
-        (2, 2, None, 4),
-        (8, 4, None, 16),
-    ],
-)
-def test_qsa_pending_ring_size(
-    ratio, draft_tokens, max_draft_tokens, expected, qsa_spec_config
-):
-    with qsa_spec_config.override(
-        speculative_num_draft_tokens=draft_tokens,
-        max_speculative_num_draft_tokens=max_draft_tokens,
-    ):
-        assert qsa_pending_ring_size(ratio) == expected
-
-
-@pytest.mark.parametrize("draft_tokens,ring_size", [(1, 4), (4, 8)])
-def test_qsa_pending_pool_allocation_and_transfer(
-    draft_tokens, ring_size, qsa_spec_config
-):
+@pytest.mark.parametrize("draft_tokens", [None, 4])
+def test_qsa_pending_pool_allocation_and_transfer(draft_tokens, qsa_spec_config):
     with qsa_spec_config.override(
         speculative_num_draft_tokens=draft_tokens,
         max_speculative_num_draft_tokens=None,
@@ -568,6 +543,7 @@ def test_qsa_pending_pool_allocation_and_transfer(
             qsa_token_topk=16,
             num_request_slots=3,
         )
+    ring_size = 8
     assert pool.qsa_ring_size == ring_size
     buffers = [*pool.qsa_key_state_buffer_pool, pool.qsa_rope_position_buffer]
     assert all(buf.shape[0] == 3 * ring_size for buf in buffers)
@@ -584,16 +560,10 @@ def test_qsa_pending_pool_allocation_and_transfer(
 
 @pytest.mark.parametrize("draft_tokens", [1, 2, 3, 4])
 @pytest.mark.parametrize("offset", [0, 1, 2, 3])
-def test_qsa_pending_ring_preserves_committed_groups(
-    draft_tokens, offset, qsa_spec_config
-):
+def test_qsa_pending_ring_preserves_committed_groups(draft_tokens, offset):
     """Prefill then verify with partial acceptance, replacing rejected keys each round."""
     ratio = 4
-    with qsa_spec_config.override(
-        speculative_num_draft_tokens=draft_tokens,
-        max_speculative_num_draft_tokens=None,
-    ):
-        ring_size = qsa_pending_ring_size(ratio)
+    ring_size = qsa_pending_ring_size(ratio)
     reqs = torch.tensor([2])  # Include a nonzero request stride.
     ring = torch.full((3 * ring_size, 1, 2), -1, dtype=torch.float32)
     committed = torch.arange((8 + offset) * 2, dtype=torch.float32).view(-1, 1, 2)

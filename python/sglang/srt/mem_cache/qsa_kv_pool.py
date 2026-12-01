@@ -22,7 +22,6 @@ from sglang.srt.mem_cache.device_pool_info import (
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
-from sglang.srt.runtime_context import max_speculative_num_draft_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -53,14 +52,9 @@ def resolve_qsa_indexer_dtype(name: str) -> torch.dtype:
 
 
 def qsa_pending_ring_size(compress_ratio: int) -> int:
-    """Keep the verify window and up to ``ratio - 1`` preceding group members.
-
-    Round up to whole groups so no speculative row overwrites a member before
-    compression reads it. Without speculation, one group is sufficient.
-    """
-    draft_tokens = max_speculative_num_draft_tokens() or 1
-    span = draft_tokens + compress_ratio - 1
-    return -(-span // compress_ratio) * compress_ratio
+    """Keep one pending-state layout for prefill and decode."""
+    # Grow the ring if the backend's N <= compress_ratio guard is ever lifted.
+    return 2 * compress_ratio
 
 
 class QSATokenToKVPool(HybridLinearKVPool):
@@ -202,10 +196,8 @@ class QSATokenToKVPool(HybridLinearKVPool):
         # seen by the scoring kernels is one full-KV page's worth of groups.
         self.qsa_compressed_page_size = page_size // self.qsa_compress_ratio
         self.qsa_compressed_capacity = -(state_size // -self.qsa_compress_ratio)
-        # Pre-compression index-K state is a per-request ring, not a per-token cache:
-        # keep the verify window plus the pending group's earlier members,
-        # addressed as ``req_pool_idx * ring_size + position % ring_size``.
-        # Request slot 0 is never allocated; its ring is the inert dump.
+        # Per-request raw keys use req * ring_size + position % ring_size.
+        # Request slot 0 is an inert dump; both PD peers use the same layout.
         if num_request_slots <= 0:
             raise ValueError(
                 f"QSA pending ring needs request slots, got {num_request_slots}"

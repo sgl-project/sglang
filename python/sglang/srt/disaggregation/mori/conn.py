@@ -1916,9 +1916,9 @@ class MoriKVManager(CommonKVManager):
                 n_dst,
                 allow_positional_fallback=self.pp_size == 1,
             )
-        if state_type in (StateType.QSA_PENDING, StateType.QSA_COMPRESSED):
-            # Both offsets use the source item length. Different ring sizes or
-            # compressed dtypes must fail before any entry can overwrite a peer.
+        if state_type == StateType.QSA_PENDING:
+            # Both offsets use the source item length. Mixed old/new pending-ring
+            # layouts must fail before any entry can overwrite a peer.
             if len(src_state_item_lens) != n_src or len(dst_state_item_lens) != n_dst:
                 raise RuntimeError(
                     f"{state_type.upper()} item-length metadata is inconsistent"

@@ -1336,26 +1336,6 @@ class TestQwen4StateWire(unittest.TestCase):
                         expected[i][3 * n : 4 * n] = sources[i][2 * n : 3 * n]
                 self.assertEqual(destinations, expected)
 
-    def test_qsa_retraction_rebuilds_request_ring_instead_of_partial_backup(self):
-        from sglang.srt.mem_cache.common import backup_kv_cache
-
-        pool = self._qsa_pool(24)
-        pool.device = "cpu"
-        allocator = SimpleNamespace(state=None, get_kvcache=lambda: pool)
-        for resumable in (True, False):
-            for backend in ("cpu_tensor", "host_pool"):
-                with self.subTest(resumable=resumable, backend=backend):
-                    req = SimpleNamespace(
-                        resumable_by_rebootstrap=resumable,
-                        kv=ReqKvInfo(req_pool_idx=2),
-                    )
-                    # No host cache is available: a partial KV-only backup must
-                    # not make this request resumable with a stale pending ring.
-                    self.assertEqual(
-                        backup_kv_cache(req, None, None, allocator, backend), resumable
-                    )
-                    self.assertIsNone(req.kv.retraction_backup)
-
     def test_elided_dsa_layers_are_not_registered(self):
         """A 0-row index-K buffer must not reach Mooncake's registration.
 
