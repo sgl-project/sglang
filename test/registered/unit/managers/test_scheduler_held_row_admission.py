@@ -121,6 +121,7 @@ class TestHeldRowAdmission(CustomTestCase):
         s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         move([final_chunk], s.chunked_reqs)
         s.min_free_slots_delayer = None
+        s.decode_preemptor = None
         s.invariant_checker = Mock()
         s.policy = Mock(
             _bounded_active=False,

@@ -1,7 +1,8 @@
-"""Unit tests for UniBoost decode time-slicing (decode_preemption.py)."""
+"""Unit tests for UniBoost decode time-slicing (decode_preemption.py) and its scheduler glue."""
 
 import unittest
 from array import array
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sglang.srt.managers.decode_preemption import (
@@ -14,6 +15,7 @@ from sglang.srt.managers.decode_preemption import (
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components import request_retirer
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -291,6 +293,38 @@ class TestPreemptDecodeRelease(CustomTestCase):
         self.assertTrue(victim.is_retracted)
         self.assertEqual(victim.retraction_count, 1)
         self.assertEqual(len(victim.output_ids), 7)
+
+
+class TestSchedulerPreemptGlue(CustomTestCase):
+    def test_released_decodes_rejoin_the_waiting_queue(self):
+        # A released request is no longer in any batch; if it does not
+        # re-enter the waiting queue it never finishes.
+        sched = Scheduler.__new__(Scheduler)
+        waiter = _req("w", input_len=100_000, queued_at=1.0)
+        victim = _running("v", input_len=200_000, output_len=6_000)
+        sched.waiting_queue = [waiter]
+        sched.decode_preemptor = DecodePreemptor(
+            wait_s=30.0, quantum_tokens=512, max_per_req=2, dp_rank=0
+        )
+        sched.token_to_kv_pool_allocator = SimpleNamespace(available_size=lambda: 0)
+        sched.tree_cache = SimpleNamespace(evictable_size=lambda: 0)
+        sched.new_token_ratio_tracker = SimpleNamespace(current=0.5)
+        sched.logical_page_size = PAGE
+        sched.decode_offload_manager = None
+        sched.chunked_reqs = []
+        sched.request_retirer = Mock()
+        requeued = []
+        sched._add_request_to_queue = lambda req, is_retracted=False: requeued.append(
+            (req, is_retracted)
+        )
+        batch = SimpleNamespace(
+            reqs=[victim],
+            preempt_decode=Mock(side_effect=lambda idx, retirer: [victim]),
+        )
+        with patch("time.perf_counter", return_value=100.0):
+            sched._preempt_for_starving_waiters(batch)
+        batch.preempt_decode.assert_called_once_with((0,), sched.request_retirer)
+        self.assertEqual(requeued, [(victim, True)])
 
 
 if __name__ == "__main__":

@@ -422,6 +422,7 @@ def check_server_args(server_args: Any):
     ), (
         "--enable-uniboost-gamma-ada is not supported with --pp-size > 1 on a PD prefill server"
     )
+    _check_uniboost_decode_time_slicing(cfg)
     if cfg.enable_priority_scheduling:
         assert cfg.schedule_policy in [
             "fcfs",
@@ -600,6 +601,28 @@ def check_server_args(server_args: Any):
 
     check_load_publish_args(server_args)
     warn_multi_node_kv_events(server_args)
+
+
+def _check_uniboost_decode_time_slicing(cfg: Any) -> None:
+    if cfg.uniboost_preempt_wait_s < 0:
+        raise ValueError("--uniboost-preempt-wait-s must be >= 0")
+    if cfg.uniboost_preempt_wait_s == 0:
+        return
+    if cfg.schedule_policy != "uniboost":
+        raise ValueError(
+            "--uniboost-preempt-wait-s requires --schedule-policy uniboost"
+        )
+    if cfg.disable_radix_cache:
+        # Released requests resume from their cached KV.
+        raise ValueError("--uniboost-preempt-wait-s requires the radix cache")
+    if cfg.disaggregation_mode != "null":
+        raise ValueError(
+            "--uniboost-preempt-wait-s is not supported with PD disaggregation"
+        )
+    if cfg.uniboost_preempt_quantum_tokens < 1:
+        raise ValueError("--uniboost-preempt-quantum-tokens must be >= 1")
+    if cfg.uniboost_preempt_max_per_req < 1:
+        raise ValueError("--uniboost-preempt-max-per-req must be >= 1")
 
 
 def validate_buckets_rule(arg_name: str, buckets_rule: List[str]):

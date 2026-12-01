@@ -1,4 +1,4 @@
-"""UniBoost decode time-slicing for first-token-starved waiters.
+"""Decode time-slicing for first-token-starved waiters (--uniboost-preempt-wait-s).
 
 Under KV-memory pressure the queue-wait tail is set by memory, not by order:
 the waiting head needs device KV that long-running decodes hold, and output

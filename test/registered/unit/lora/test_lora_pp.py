@@ -78,6 +78,7 @@ class TestAllPPLoras(CustomTestCase):
         """A launched prefill not yet merged into its decode batch still counts;
         requests that finished before their micro-batch's next turn do not."""
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.decode_preemptor = None
         decoding, base, launched = _req("decoding"), _req(None), _req("launched")
         scheduler.running_mbs = [
             _batch(decoding, _req("decoding", finished=True)),
@@ -135,6 +136,7 @@ class TestAllPPLoras(CustomTestCase):
             can_run_list=[], preempt_list=[], budget_state=lambda: AddReqResult.OTHER
         )
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.decode_preemptor = None
         scheduler.__dict__.update(
             running_mbs=[first, second],
             mbs=[first, second],

@@ -121,6 +121,18 @@ class Schedule(msgspec.Struct):
         bool,
         "Adapt --uniboost-gamma online to the observed latency tail (gamma-Ada): a heavy tail lowers gamma, a flat tail raises it.",
     ] = False
+    uniboost_preempt_wait_s: A[
+        float,
+        "Decode time-slicing for --schedule-policy uniboost, in wall seconds; 0 disables it. When a request still waiting for its first token has queued this long and the KV pool cannot fit it, the scheduler releases the longest-decoded running requests into the radix cache (each resumes from its cached KV) and admits the waiter first. Requires the radix cache with full attention only (no SWA or mamba), attention TP size 1, --pp-size 1 and no PD disaggregation.",
+    ] = 0.0
+    uniboost_preempt_quantum_tokens: A[
+        int,
+        "Tokens a request must decode after its latest admission before --uniboost-preempt-wait-s may release it; doubles with each release of the same request.",
+    ] = 512
+    uniboost_preempt_max_per_req: A[
+        int,
+        "Maximum number of times --uniboost-preempt-wait-s releases one request.",
+    ] = 2
     shortest_prefill_boundary_halving_chunks: A[
         float,
         "With --schedule-policy shortest-prefill-first, scale the order and the prefill batches with the backlog B: the uncached waiting tokens plus the continuing chunk's remainder. Requests with at least boundary = chunk * 2 ** (-max(0, B - decay_start) / (halving_chunks * chunk)) uncached tokens go in arrival order after the shorter ones and never join a continuing chunk, so they are not passed indefinitely; the --shortest-prefill-budget-* token budget caps each prefill batch. In units of the chunked prefill size per DP attention rank, so the policy keeps its shape when the chunk size changes. Requires chunked prefill. 0 disables.",
