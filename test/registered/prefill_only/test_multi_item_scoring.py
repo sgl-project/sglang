@@ -18,6 +18,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -759,7 +760,7 @@ class TestMultiItemScoringPrefillCudaGraphParity(CustomTestCase):
                     expected_tlp=e_tlp,
                     label=f"http {name}",
                 )
-            after = _prefill_graph_count(base_url)
+            after = _wait_for_prefill_graph_count(base_url, before + 4.0)
             self.assertGreaterEqual(after - before, 4.0)
         finally:
             terminate_and_kill_process_tree(proc)
@@ -827,7 +828,7 @@ class TestMultiItemScoringPrefillCudaGraphParity(CustomTestCase):
                     timeout=30,
                 )
                 self.assertEqual(resp.status_code, 200, resp.text)
-                after = _prefill_graph_count(base_url)
+                after = _wait_for_prefill_graph_count(base_url, before + 1.0)
                 self.assertGreaterEqual(after - before, 1.0, f"seqcls call={idx}")
                 body = resp.json()
                 self._assert_scores_close(
@@ -923,6 +924,20 @@ def _prefill_graph_count(base_url: str) -> float:
         re.MULTILINE,
     )
     return sum(map(float, matches), 0.0)
+
+
+def _wait_for_prefill_graph_count(
+    base_url: str,
+    min_count: float,
+    timeout_s: float = 5.0,
+    poll_interval_s: float = 0.05,
+) -> float:
+    deadline = time.monotonic() + timeout_s
+    count = _prefill_graph_count(base_url)
+    while count < min_count and time.monotonic() < deadline:
+        time.sleep(poll_interval_s)
+        count = _prefill_graph_count(base_url)
+    return count
 
 
 def _collect_engine_outputs(*, engine_kwargs, calls):
