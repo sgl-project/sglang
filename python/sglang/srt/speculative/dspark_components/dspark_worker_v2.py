@@ -1290,8 +1290,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
         graph_accept = folded_accept or region_accept is not None
         if graph_accept:
-            # Both graph paths require that no stage edits the logits, so
-            # commit never cuts the accept they committed.
+            # Graph accepts need no logits-editing stage, so commit never cuts them.
             assert not verify.facts.edits_logits
         if region_accept is not None:
             accept = region_accept
