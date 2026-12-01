@@ -433,6 +433,66 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.assertEqual(retired.json()["status"], "retired")
         await self._no_request()
 
+    async def test_enqueue_failure_replays_deferred_disconnect(self):
+        loop = asyncio.get_running_loop()
+        state = self._state()
+        enqueue_future = loop.create_future()
+        original_dispatch = self.tm._dispatch_to_scheduler
+
+        def dispatch(obj):
+            if isinstance(obj, CancellationRetirementReq):
+                return enqueue_future
+            return original_dispatch(obj)
+
+        with patch.object(self.tm, "_dispatch_to_scheduler", side_effect=dispatch):
+            pending = await self._cancel("enqueue-failure-replay")
+            self.assertEqual(pending.status_code, 202)
+            self.tm._release_req_states_on_failure({state.obj.rid: state})
+            await self._no_request()
+
+            enqueue_future.set_exception(zmq.ZMQError("send failed"))
+            replayed = await self._next_request()
+            self.assertIsInstance(replayed, AbortReq)
+            self.assertEqual(replayed.rid, state.obj.rid)
+            failed = await self._cancel("enqueue-failure-replay")
+            self.assertEqual(failed.status_code, 409)
+            self.assertTrue(state.abort_sent)
+            self.assertNotIn(
+                state.request_instance_id,
+                self.tm._cancel_retirement_deferred_aborts,
+            )
+            self.assertNotIn(
+                "enqueue-failure-replay",
+                self.tm._cancel_retirement_abort_marks,
+            )
+
+    async def test_enqueue_failure_does_not_replay_into_reused_rid(self):
+        loop = asyncio.get_running_loop()
+        old_state = self._state(instance="instance-a")
+        enqueue_future = loop.create_future()
+        original_dispatch = self.tm._dispatch_to_scheduler
+
+        def dispatch(obj):
+            if isinstance(obj, CancellationRetirementReq):
+                return enqueue_future
+            return original_dispatch(obj)
+
+        with patch.object(self.tm, "_dispatch_to_scheduler", side_effect=dispatch):
+            pending = await self._cancel("enqueue-failure-reuse")
+            self.assertEqual(pending.status_code, 202)
+            self.tm.abort_request(old_state.obj.rid)
+            await self._no_request()
+            new_state = self._state(instance="instance-b")
+
+            enqueue_future.set_exception(zmq.ZMQError("send failed"))
+            for _ in range(10):
+                if not self.tm._cancel_retirement_abort_marks:
+                    break
+                await asyncio.sleep(0)
+            self.assertFalse(self.tm._cancel_retirement_abort_marks)
+            await self._no_request()
+            self.assertFalse(new_state.abort_sent)
+
     async def test_async_enqueue_failure_resolves_shared_receipt_without_http_waiter(
         self,
     ):
