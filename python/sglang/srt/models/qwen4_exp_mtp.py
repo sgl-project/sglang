@@ -165,6 +165,8 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         hc_hidden_states: Optional[torch.Tensor],
         forward_batch: ForwardBatch,
     ) -> None:
+        if getattr(self, "_capture_contracted_mtp_hidden", False):
+            return
         if hc_hidden_states is None:
             return
 

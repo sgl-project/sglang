@@ -1088,6 +1088,43 @@ def handle_aux_hidden_state_capture(server_args: Any):
     )
 
 
+def handle_mtp_hidden_state_capture(server_args: Any):
+    """Validate --enable-return-mtp-hidden-states.
+
+    Must run after handle_aux_hidden_state_capture so aux-capture-only runs
+    have already cleared speculative_algorithm to None.
+    """
+    cfg = resolving_view(server_args)
+    if not cfg.enable_return_mtp_hidden_states:
+        return
+    if cfg.speculative_algorithm is not None:
+        raise ValueError(
+            "--enable-return-mtp-hidden-states cannot be combined with live "
+            f"speculative decoding (speculative_algorithm={cfg.speculative_algorithm!r})."
+        )
+    if cfg.speculative_draft_model_path is not None:
+        raise ValueError(
+            "--enable-return-mtp-hidden-states captures the target checkpoint's "
+            "native MTP layer; drop --speculative-draft-model-path."
+        )
+    if cfg.pp_size != 1:
+        raise ValueError(
+            "--enable-return-mtp-hidden-states only supports pp_size == 1."
+        )
+    if not cfg.disable_radix_cache:
+        raise ValueError(
+            "--enable-return-mtp-hidden-states requires --disable-radix-cache: "
+            "radix prefix cache hits cannot reproduce shifted MTP KV states across "
+            "requests."
+        )
+    if cfg.return_hidden_states_mode not in (None, "full"):
+        raise ValueError(
+            "--enable-return-mtp-hidden-states requires "
+            "--return-hidden-states-mode full, got "
+            f"{cfg.return_hidden_states_mode!r}."
+        )
+
+
 def check_two_batch_overlap(server_args: Any):
     # With no EP a2a backend, two-batch-overlap is only valid on the non-EP
     # DP TP-MoE path (overlapping the DP all_gatherv / reduce_scatterv with

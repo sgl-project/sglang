@@ -1177,6 +1177,22 @@ class Scheduler(
         else:
             self.external_corpus_manager = None
 
+    mtp_hidden_capturer = None
+
+    def maybe_init_mtp_hidden_capturer(self):
+        if not get_exec().features.enable_return_mtp_hidden_states:
+            self.mtp_hidden_capturer = None
+            return
+        from sglang.srt.state_capturer.mtp_hidden import MTPHiddenCapturer
+
+        self.mtp_hidden_capturer = MTPHiddenCapturer(
+            server_args=self.server_args,
+            gpu_id=get_device().gpu_id,
+            nccl_port=self.nccl_port,
+            target_worker=self.tp_worker,
+        )
+        self.tp_worker.mtp_hidden_capturer = self.mtp_hidden_capturer
+
     def init_target_memory_pool(self):
         """Allocate target KV cache pools if they have not been allocated yet."""
         if (
@@ -1186,13 +1202,18 @@ class Scheduler(
         ):
             return
         preloaded_weights_bytes = self.tp_worker.preloaded_weights_bytes
-        if self.draft_worker is not None:
-            preloaded_weights_bytes += self.draft_worker.preloaded_weights_bytes
+        aux_draft_owner = (
+            self.draft_worker
+            if self.draft_worker is not None
+            else self.mtp_hidden_capturer
+        )
+        if aux_draft_owner is not None:
+            preloaded_weights_bytes += aux_draft_owner.preloaded_weights_bytes
         self.tp_worker.model_runner.account_preloaded_weights(preloaded_weights_bytes)
         self.tp_worker.alloc_memory_pool(
             draft_parallel_layout=(
-                self.draft_worker.draft_parallel_layout
-                if self.draft_worker is not None
+                aux_draft_owner.draft_parallel_layout
+                if aux_draft_owner is not None
                 else None
             )
         )
@@ -1212,12 +1233,22 @@ class Scheduler(
                 sampling_params_pool=sampling_params_pool,
             )
             self.draft_worker.init_hicache_draft_plan()
+        if self.mtp_hidden_capturer is not None:
+            pool, allocator, sampling_params_pool = self.tp_worker.get_memory_pool()
+            self.mtp_hidden_capturer.alloc_memory_pool(
+                memory_pool_config=self.tp_worker.model_runner.memory_pool_config,
+                req_to_token_pool=pool,
+                token_to_kv_pool_allocator=allocator,
+                sampling_params_pool=sampling_params_pool,
+            )
 
     def init_all_attention_backends(self):
         """Initialize attention backends for all workers."""
         self.tp_worker.init_attention_backends()
         if self.draft_worker is not None:
             self.draft_worker.init_attention_backends()
+        if self.mtp_hidden_capturer is not None:
+            self.mtp_hidden_capturer.init_attention_backends()
 
     # Not DynamicGradMode: tensors created under inference mode here could not
     # be written in place by the no_grad disagg event loops.
@@ -1227,6 +1258,8 @@ class Scheduler(
         self.tp_worker.init_cuda_graphs()
         if self.draft_worker is not None:
             self.draft_worker.init_cuda_graphs()
+        if self.mtp_hidden_capturer is not None:
+            self.mtp_hidden_capturer.init_cuda_graphs()
 
     def init_model_worker(self):
         # Load model weights.
@@ -1234,6 +1267,7 @@ class Scheduler(
         if get_model().is_startup_weight_load_overlap:
             self.tp_worker.start_startup_weight_load()
         self.maybe_init_draft_worker()
+        self.maybe_init_mtp_hidden_capturer()
 
         # Prepare KV cache pools for all workers
         tic = time.perf_counter()
