@@ -28,7 +28,7 @@ class VerifyAccept(msgspec.Struct):
         raise NotImplementedError
 
     def accept_mask(self) -> torch.Tensor:
-        """[bs, width] bool, set at the accepted positions of ``accept_tokens``."""
+        """[bs, width] bool."""
         raise NotImplementedError
 
     def accept_rows(self) -> torch.Tensor:
@@ -37,14 +37,14 @@ class VerifyAccept(msgspec.Struct):
         raise NotImplementedError
 
     def restrict_to_first_row(self, indices: torch.Tensor) -> None:
-        """Cut the accept of each request in ``indices`` to its first token: the
-        first row's own distribution, so sampling stays exact."""
+        """Cut each request in ``indices`` to its first token, which sampling
+        drew from the first row's own distribution."""
         raise NotImplementedError
 
     def compute_logprobs(
         self, batch: ScheduleBatch, logits_output: LogitsProcessorOutput
     ) -> None:
-        """The accepted tokens' logprobs, into ``logits_output``."""
+        """Writes the accepted tokens' logprobs into ``logits_output``."""
         raise NotImplementedError
 
 
@@ -121,12 +121,10 @@ class ChainAccept(VerifyAccept):
         ).view_as(self.out_tokens)
 
     def restrict_to_first_row(self, indices: torch.Tensor) -> None:
-        """Commits ``out_tokens[:, 0]``. The verify ran the full width and the
-        cut follows the accept, unlike the cutoff (``cap_trim_lens``), which
-        verifies fewer rows; ``correct_len`` stays whole: the acceptance
-        estimators read it. Replaces ``commit_lens``, ``bonus``, and
-        ``new_seq_lens`` with new tensors: the accept's may be views of static
-        graph or ring buffers."""
+        """Unlike the cutoff (``cap_trim_lens``), the verify ran the full width.
+        ``correct_len`` stays whole: the acceptance estimators read it. Replaces
+        ``commit_lens``, ``bonus``, and ``new_seq_lens`` with new tensors: the
+        accept's may be views of static graph or ring buffers."""
         cut = torch.zeros_like(self.commit_lens, dtype=torch.bool)
         cut.index_fill_(0, indices, True)
         self.new_seq_lens = torch.where(
@@ -145,7 +143,6 @@ class ChainAccept(VerifyAccept):
         bs = len(batch.seq_lens)
         width = self.out_tokens.shape[1]
         next_token_logits = logits_output.next_token_logits
-        # Guards the identity layout of `accept_rows`, which the logits rows follow.
         assert next_token_logits.shape[0] == bs * width, (
             f"chain layout expects {bs * width} logits rows, got "
             f"{next_token_logits.shape[0]}"

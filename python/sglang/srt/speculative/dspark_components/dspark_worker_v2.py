@@ -1261,10 +1261,8 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         def accept_core(target_logits, info):
             nonlocal sampling_info, region_accept
-            # After the stages, the accept and the reads after it take the info
-            # the watermark may have replaced. Without a stage, run passes the
-            # batch's info, which would replace a simulated greedy accept's
-            # stand-in (taken only without a stage).
+            # Without a stage, run passes the batch's info, which would replace
+            # a simulated greedy accept's stand-in.
             if verify.facts.edits_logits:
                 sampling_info = info
             if (
@@ -1314,8 +1312,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             barrier=grammar_barrier,
             accept_core=accept_core,
         )
-        # The accept and its commits ran in a graph: the verify graph's fold or the
-        # sampling-accept region replayed right after it.
         graph_accept = folded_accept or region_accept is not None
         if proposal.acceptance_features is not None and self._simulate_acc_len <= 0:
             self._observe_acceptance(
