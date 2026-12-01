@@ -77,6 +77,25 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
                             **kwargs, **{f"linear_attn_{phase}_backend": "flashinfer"}
                         )
 
+    def test_sm100_decode_default_follows_the_state_dtype(self):
+        for name, kwargs, expected in (
+            ("flag", {"mamba_ssm_dtype": "bfloat16"}, "flashinfer"),
+            ("checkpoint", {"checkpoint_dtype": "bfloat16"}, "flashinfer"),
+            ("environment", {"env_dtype": "bfloat16"}, "flashinfer"),
+            ("float32 state", {}, None),
+            (
+                "flag overrides checkpoint",
+                {"checkpoint_dtype": "bfloat16", "mamba_ssm_dtype": "float32"},
+                None,
+            ),
+        ):
+            with self.subTest(name=name):
+                server_args = self._handle(**kwargs)
+                self.assertEqual(
+                    resolution_result(server_args, "linear_attn_decode_backend"),
+                    expected,
+                )
+
     def test_flag_alone_still_admits(self):
         server_args = self._handle(
             mamba_ssm_dtype="bfloat16", linear_attn_decode_backend="flashinfer"

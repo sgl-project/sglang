@@ -317,14 +317,14 @@ def handle_linear_attn_backend(server_args: Any):
     import torch
 
     # SM100+: default to FlashInfer GDN decode (and MTP verify, via pool API)
-    # when the user hasn't explicitly chosen a decode backend and
-    # mamba-ssm-dtype is bf16 (required by FlashInfer GDN on SM100+).
+    # when the user hasn't explicitly chosen a decode backend and the SSM
+    # state is bf16 (required by FlashInfer GDN on SM100+).
     # Fixed in FlashInfer v0.6.7: flashinfer-ai/flashinfer#2810
     if (
         cfg.linear_attn_decode_backend is None
         and cfg.linear_attn_backend != "helion"
         and get_platform().is_sm100
-        and cfg.mamba_ssm_dtype == "bfloat16"
+        and _ssm_state_dtype(server_args) == "bfloat16"
         # Stage 4: flashinfer's recurrent_kda compiles the state slot stride
         # as a free int64, so it reads the page-major/unified envelope-strided
         # state correctly — the unified-memory skip is no longer needed (the
@@ -336,7 +336,7 @@ def handle_linear_attn_backend(server_args: Any):
             linear_attn_decode_backend="flashinfer",
         )
         logger.info(
-            "SM100+ detected with mamba-ssm-dtype=bfloat16, "
+            "SM100+ detected with a bfloat16 SSM state, "
             "defaulting --linear-attn-decode-backend to flashinfer."
         )
 
