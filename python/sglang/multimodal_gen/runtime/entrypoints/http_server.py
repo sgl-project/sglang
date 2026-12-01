@@ -77,6 +77,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import (
 from sglang.multimodal_gen.runtime.utils.perf_logger import RequestMetrics
 from sglang.srt.entrypoints.server_utils import add_prometheus_middleware
 from sglang.srt.environ import envs
+from sglang.srt.multimodal.media_budget import media_budget
 from sglang.srt.observability.http_request_metrics import (
     add_http_request_metrics_middleware,
     init_http_request_metrics,
@@ -733,7 +734,8 @@ class _ServingHTTPMiddleware:
                 {"error": "Inference backend unavailable"}, status_code=503
             )
             return await response(scope, receive, send_private)
-        await self.app(scope, receive, send_private)
+        with media_budget():
+            await self.app(scope, receive, send_private)
 
 
 def create_app(
@@ -779,10 +781,20 @@ def create_app(
         app.include_router(vertex_router)
         app.include_router(common_api.router)
         app.include_router(realtime_video_api.router)
-        if server_args.pipeline_config.supports_action_endpoint():
-            app.include_router(action_api.router)
-        if server_args.pipeline_config.supports_openpi_endpoint():
-            app.include_router(openpi.router)
+        from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+
+        custom_action_router = (
+            server_args.pipeline_config.custom_action_router()
+            if isinstance(server_args.pipeline_config, PipelineConfig)
+            else None
+        )
+        if custom_action_router is not None:
+            app.include_router(custom_action_router)
+        else:
+            if server_args.pipeline_config.supports_action_endpoint():
+                app.include_router(action_api.router)
+            if server_args.pipeline_config.supports_openpi_endpoint():
+                app.include_router(openpi.router)
         app.include_router(weights_api.router)
         app.include_router(rollout_api.router)
 
