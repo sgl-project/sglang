@@ -55,9 +55,74 @@ _USE_AITER_TGEMM = current_platform.is_rocm() and envs.SGLANG_USE_ROCM_AITER_TGE
 if _USE_AITER_TGEMM:
     from aiter.tuned_gemm import tgemm
 # gfx1250 has no tuned hipBLASLt bf16 kernels. For FLUX.2 shapes FlyDSL's a16w16
-# runs 930-960 TFLOPS vs 650-700 for Inductor's templates and ~880 for tgemm.
+# runs 930-960 TFLOPS vs 650-700 for Inductor's templates and ~880 for tgemm, and
+# the TDM kernel another ~6% on top of that with both halves of a package loaded.
+# Both are used where available: the TDM kernel takes whole K tiles only and
+# 16-byte-aligned operands, and the a16w16 one serves everything it turns down.
+_TDM_BLOCK_K = 128
+_USE_FLYDSL_TDM_GEMM = False
 if USE_AITER_GFX1250:
     from aiter.ops.flydsl.gemm_a16w16_gfx1250 import gemm_a16w16 as _flydsl_gemm
+
+    try:
+        from aiter.ops.flydsl.gemm_a16w16_tdm import gemm_a16w16_tdm as _flydsl_tdm_gemm
+    except ImportError:
+        _flydsl_tdm_gemm = None
+    _USE_FLYDSL_TDM_GEMM = _flydsl_tdm_gemm is not None
+
+    def _flydsl_tile_m(m: int, n: int, device: torch.device) -> int:
+        num_cus = torch.cuda.get_device_properties(device).multi_processor_count
+        # Measured on FLUX.2 shapes; 128-row tiles only when 256x256 underfills the CUs.
+        return 256 if -(-m // 256) * -(-n // 256) >= num_cus else 128
+
+    def _flydsl_default_gemm_2d(
+        x_2d: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+    ) -> torch.Tensor:
+        return _flydsl_gemm(
+            x_2d,
+            weight,
+            bias=bias,
+            dtype=x_2d.dtype,
+            tile_m=_flydsl_tile_m(x_2d.shape[0], weight.shape[0], x_2d.device),
+            tile_n=256,
+            tile_k=64,
+            m_warp=2,
+            n_warp=4,
+            num_buffers=4,
+            variant="compute_bound",
+        )
+
+    def _flydsl_tdm_gemm_2d(
+        x_2d: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+    ) -> torch.Tensor:
+        # 2x4 waves + interleave is the TDM config that holds up best when both
+        # halves of a package are loaded. B is the logical [K, N] view of weight.
+        return _flydsl_tdm_gemm(
+            x_2d,
+            weight.t(),
+            bias=bias,
+            block_m=_flydsl_tile_m(x_2d.shape[0], weight.shape[0], x_2d.device),
+            block_n=256,
+            block_k=_TDM_BLOCK_K,
+            m_waves=2,
+            n_waves=4,
+            group_m=4,
+            interleave=True,
+        )
+
+    def _tdm_gemm_supported(
+        x_2d: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+    ) -> bool:
+        n, k = weight.shape
+        operands = (x_2d, weight) if bias is None else (x_2d, weight, bias)
+        return (
+            k % _TDM_BLOCK_K == 0
+            # 8 elements = 16 bytes: the leading strides and the output row pitch.
+            and n % 8 == 0
+            and x_2d.stride(0) % 8 == 0
+            and weight.stride(0) % 8 == 0
+            and all(t.data_ptr() % 16 == 0 for t in operands)
+        )
 
     @register_custom_op(
         op_name="flydsl_gfx1250_linear",
@@ -69,24 +134,11 @@ if USE_AITER_GFX1250:
         x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
     ) -> torch.Tensor:
         x_2d = x.reshape(-1, x.shape[-1])
-        m, n = x_2d.shape[0], weight.shape[0]
-        num_cus = torch.cuda.get_device_properties(x.device).multi_processor_count
-        # Measured on FLUX.2 shapes; 128-row tiles only when 256x256 underfills the CUs.
-        tile_m = 256 if -(-m // 256) * -(-n // 256) >= num_cus else 128
-        out = _flydsl_gemm(
-            x_2d,
-            weight,
-            bias=bias,
-            dtype=x.dtype,
-            tile_m=tile_m,
-            tile_n=256,
-            tile_k=64,
-            m_warp=2,
-            n_warp=4,
-            num_buffers=4,
-            variant="compute_bound",
-        )
-        return out.view(*x.shape[:-1], n)
+        if _USE_FLYDSL_TDM_GEMM and _tdm_gemm_supported(x_2d, weight, bias):
+            out = _flydsl_tdm_gemm_2d(x_2d, weight, bias)
+        else:
+            out = _flydsl_default_gemm_2d(x_2d, weight, bias)
+        return out.view(*x.shape[:-1], weight.shape[0])
 
 
 # Only M >= 256 was measured; below it torch.compile fuses the small GEMMs into
@@ -408,7 +460,46 @@ class LinearBase(torch.nn.Module):
         raise NotImplementedError
 
 
-class ReplicatedLinear(LinearBase):
+class ParallelLinear(LinearBase):
+    def __init__(
+        self,
+        input_size: int,
+        output_size: int,
+        skip_bias_add: bool = False,
+        params_dtype: torch.dtype | None = None,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ):
+        super().__init__(
+            input_size, output_size, skip_bias_add, params_dtype, quant_config, prefix
+        )
+
+    def parallel_input(self, input: torch.Tensor) -> torch.Tensor:
+        return input
+
+    def apply_quant_method(
+        self, input_: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, Parameter | None]:
+        bias = self.bias if not self.skip_bias_add else None
+        output_bias = self.bias if self.skip_bias_add else None
+        assert self.quant_method is not None
+        output = self.quant_method.apply(self, input_, bias)
+        return output, output_bias
+
+    def collect_output(self, output_parallel: torch.Tensor) -> torch.Tensor:
+        return output_parallel
+
+    def forward(self, input: torch.Tensor) -> tuple[torch.Tensor, Parameter | None]:
+        input_parallel = self.parallel_input(input)
+        output_parallel, output_bias = self.apply_quant_method(
+            input_parallel, self.bias
+        )
+        output = self.collect_output(output_parallel)
+
+        return output, output_bias
+
+
+class ReplicatedLinear(ParallelLinear):
     """Replicated linear layer.
 
     Args:
@@ -484,13 +575,6 @@ class ReplicatedLinear(LinearBase):
         )
         param.data.copy_(loaded_weight)
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, Parameter | None]:
-        bias = self.bias if not self.skip_bias_add else None
-        assert self.quant_method is not None
-        output = self.quant_method.apply(self, x, bias)
-        output_bias = self.bias if self.skip_bias_add else None
-        return output, output_bias
-
     def extra_repr(self) -> str:
         s = f"in_features={self.input_size}"
         s += f", output_features={self.output_size}"
@@ -565,7 +649,7 @@ class MergedReplicatedLinear(ReplicatedLinear):
         param_data.copy_(loaded_weight)
 
 
-class ColumnParallelLinear(LinearBase):
+class ColumnParallelLinear(ParallelLinear):
     """Linear layer with column parallelism.
 
     The linear layer is defined as Y = XA + b. A is parallelized along
@@ -621,9 +705,6 @@ class ColumnParallelLinear(LinearBase):
 
         self.gather_output = gather_output
 
-        if output_sizes is None:
-            output_sizes = [output_size]
-
         assert self.quant_method is not None
         self.quant_method.create_weights(
             layer=self,
@@ -668,12 +749,7 @@ class ColumnParallelLinear(LinearBase):
             loaded_weight = loaded_weight.reshape(1)
         param.load_column_parallel_weight(loaded_weight=loaded_weight)
 
-    def forward(self, input_: torch.Tensor) -> tuple[torch.Tensor, Parameter | None]:
-        bias = self.bias if not self.skip_bias_add else None
-
-        # Matrix multiply.
-        assert self.quant_method is not None
-        output_parallel = self.quant_method.apply(self, input_, bias)
+    def collect_output(self, output_parallel: torch.Tensor) -> torch.Tensor:
         if self.gather_output:
             # All-gather across the partitions.
             output = tensor_model_parallel_all_gather(
@@ -681,8 +757,7 @@ class ColumnParallelLinear(LinearBase):
             )
         else:
             output = output_parallel
-        output_bias = self.bias if self.skip_bias_add else None
-        return output, output_bias
+        return output
 
     def extra_repr(self) -> str:
         s = f"in_features={self.input_size}"
@@ -1225,7 +1300,7 @@ class QKVParallelLinear(ColumnParallelLinear):
         param_data.copy_(loaded_weight)
 
 
-class RowParallelLinear(LinearBase):
+class RowParallelLinear(ParallelLinear):
     """Linear layer with row parallelism.
 
     The linear layer is defined as Y = XA + b. A is parallelized along
@@ -1351,32 +1426,37 @@ class RowParallelLinear(LinearBase):
 
         param.load_row_parallel_weight(loaded_weight=loaded_weight)
 
-    def forward(self, input_) -> tuple[torch.Tensor, Parameter | None]:
+    def parallel_input(self, input: torch.Tensor) -> torch.Tensor:
         if self.input_is_parallel:
-            input_parallel = input_
+            input_parallel = input
         else:
             tp_rank = self.tp_rank
             splitted_input = split_tensor_along_last_dim(
-                input_, num_partitions=self.tp_size
+                input, num_partitions=self.tp_size
             )
             input_parallel = splitted_input[tp_rank].contiguous()
+        return input_parallel
 
-        # Matrix multiply.
-        assert self.quant_method is not None
+    def apply_quant_method(
+        self, input: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, Parameter | None]:
         # Only fuse bias add into GEMM for rank 0 (this ensures that
         # bias will not get added more than once in TP>1 case)
-        bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-        output_parallel = self.quant_method.apply(self, input_parallel, bias=bias_)
+        bias = self.bias if (not self.skip_bias_add and self.tp_rank == 0) else None
+        output_bias = self.bias if self.skip_bias_add else None
+
+        assert self.quant_method is not None
+        output_parallel = self.quant_method.apply(self, input, bias=bias)
+        return output_parallel, output_bias
+
+    def collect_output(self, output_parallel: torch.Tensor) -> torch.Tensor:
         if self.reduce_results and self.tp_size > 1:
             output = tensor_model_parallel_all_reduce(
                 output_parallel, tp_group=self.tp_group
             )
         else:
             output = output_parallel
-
-        output_bias = self.bias if self.skip_bias_add else None
-
-        return output, output_bias
+        return output
 
     def supports_partial_into(self, input_: torch.Tensor) -> bool:
         """Whether ``partial_into`` runs the GEMM ``forward`` runs on this input."""
