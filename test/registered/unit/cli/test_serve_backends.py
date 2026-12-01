@@ -416,6 +416,15 @@ class TestExportedCookbookCommands(CustomTestCase):
         exported = {e["hw"] for entries in _exported().values() for e in entries}
         self.assertLessEqual(exported, detected)
 
+    def test_hardware_detection_prefers_the_most_specific_name(self):
+        for device_name, expected in (
+            ("NVIDIA H20-3E", ("h20-3e",)),
+            ("NVIDIA H200", ("h200",)),
+            ("NVIDIA H20", ("h20",)),
+        ):
+            with self.subTest(device_name):
+                self.assertEqual(interactive._hardware_ids(device_name), expected)
+
     def test_guide_sees_one_command_per_pick(self):
         """Two spellings of one GPU must not give the Guide
         two commands for one pick, of which it would silently run the first."""
