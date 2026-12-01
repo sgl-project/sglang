@@ -778,7 +778,8 @@ def run_eagle_verify(
     )
     # SGLang's post-verify graphs when they are on, for a batch they can replay;
     # they skip the c128 cleanup below, so not for a KV pool that needs it.
-    # They replay only rounds no stage edits, so they read logits_output as is.
+    # They replay only rounds no stage edits, so they read logits_output as is
+    # and commit never cuts their accept.
     post = None
     if post_verify_graphs is not None and not clears_c128:
         post = post_verify_graphs.run(
@@ -790,6 +791,7 @@ def run_eagle_verify(
         )
     if post is not None:
         predict, accept_lens, accept_index, new_seq_lens, bonus_tokens, extend = post
+        assert not verify.facts.edits_logits
         verify.commit(
             TreeAccept(
                 tokens=predict, accept_lens=accept_lens, accept_index=accept_index

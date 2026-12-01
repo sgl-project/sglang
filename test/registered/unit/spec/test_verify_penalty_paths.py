@@ -82,7 +82,7 @@ def _adjust(verify, verify_input, logits_output, host_tree=None):
 
 
 class TestVerifyPenaltyPaths(CustomTestCase):
-    def test_run_feeds_the_draft_tree(self):
+    def test_adjust_feeds_the_draft_tree(self):
         # Root 0 has children 1 and 2; node 3 is a child of 1.
         verify_input = SimpleNamespace(
             draft_token_num=4,
@@ -110,7 +110,7 @@ class TestVerifyPenaltyPaths(CustomTestCase):
             [[0, 0, 0], [1, 0, 0], [0, 1, 0], [2, 0, 0]],
         )
 
-    def test_run_adjusts_in_decoding_order_per_request_tree(self):
+    def test_adjust_in_decoding_order_per_request_tree(self):
         bs, width = 2, 3
         verify_tokens = torch.tensor([[9, 5, 5], [9, 6, 5]])
         next_child = torch.tensor([[1, 2, -1]] * bs)

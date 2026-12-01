@@ -812,10 +812,10 @@ def eagle_sample(
     `sampling_info` after the stages (the model's own when no stage runs).
     `batch` contains spec decoding information. `facts`: the verify's, which
     the shard gate reads. `watermark`: a watermark binds this verify.
-    simulated_acc_len: the injected acceptance
-    length already drawn on the host, as a device int64 [1],
-    so a CUDA graph can replay the injection. simulated_acc_len_rng: the
-    generator to draw it from here otherwise (the global CPU RNG when None).
+    simulated_acc_len: the injected acceptance length already drawn on the
+    host, as a device int64 [1], so a CUDA graph can replay the injection.
+    simulated_acc_len_rng: the generator to draw it from here otherwise (the
+    global CPU RNG when None).
     sparse_bonus_argmax: an injected acceptance's bonus is the target argmax on
     the compact top-k branch too, as on the dense one.
     """
