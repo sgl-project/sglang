@@ -394,7 +394,17 @@ class VerifyStep(msgspec.Struct):
                 sampling_info, self.watermark.request_filtered_rows
             )
         if self.facts.custom_logit_processor:
-            assert self.row_prefixes is not None, "verify needs the draft row prefixes"
+            if self.row_prefixes is None and tree is None:
+                # A chain verify has no host tree: prefix each row with earlier
+                # drafts, excluding the already-committed root token.
+                self.row_prefixes = [
+                    chain[1 : offset + 1]
+                    for chain in draft_tokens.tolist()
+                    for offset in range(draft_tokens.shape[1])
+                ]
+                self.first_row_only_indices = first_row_only_indices(
+                    batch.sampling_info
+                )
             _custom_logit_processor_stage(
                 verify_logits,
                 sampling_info,

@@ -233,14 +233,27 @@ class DFlyWorkerV2(BaseSpecWorker):
             if target_predict is None:
                 self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus)
                 self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, out_tokens)
+        new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
+        commit_lens, bonus, new_seq_lens = verify.restrict_chain_accept_to_first_row(
+            out_tokens=out_tokens,
+            commit_lens=commit_lens,
+            bonus=bonus,
+            prefix_lens=prefix_lens,
+            new_seq_lens=new_seq_lens,
+        )
         verify.commit(
             VerifyAccept(tokens=out_tokens, accept_lens=commit_lens),
             logits_output=logits_output,
         )
-        new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         if on_publish is not None:
             on_publish(new_seq_lens)
-        source_rows = torch.arange(bs, device=self.device) * width + num_correct_drafts
+        # The uncut correct count is used for acceptance accounting. Saved state
+        # must instead follow the committed token after any first-row restriction.
+        source_rows = (
+            torch.arange(bs, device=self.device, dtype=torch.int64) * width
+            + commit_lens
+            - 1
+        )
         self._commit_state(batch, logits_output.hidden_states, source_rows)
         logits_output.hidden_states = None
         return GenerationBatchResult(
