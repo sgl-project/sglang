@@ -9,6 +9,7 @@ from sglang.srt.sampling.custom_logit_processor import (
     ROW_PREFIX_KEY,
     CustomLogitProcessor,
 )
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.penalties import PenaltyStatePool
 from sglang.srt.sampling.sampling_batch_info import (
     ProcessorRows,
@@ -17,7 +18,6 @@ from sglang.srt.sampling.sampling_batch_info import (
 )
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
-from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.sampling_test_utils import (
     build_penalty_rows,

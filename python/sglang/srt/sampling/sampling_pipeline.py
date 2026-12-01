@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.sampler import Sampler
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.sampling.host_verify_tree import HostVerifyTree
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.sampling.sampling_observer import SamplingObserver
     from sglang.srt.sampling.watermarking.interface import (
@@ -66,7 +67,6 @@ if TYPE_CHECKING:
         WatermarkEngine,
     )
     from sglang.srt.speculative.eagle_info import EagleVerifyInput
-    from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 
 _Accept = TypeVar("_Accept", bound=VerifyAccept)
 
