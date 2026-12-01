@@ -94,6 +94,7 @@ from sglang.srt.entrypoints.openai.responses_adapters import (
     namespace_function_names,
     namespace_functions,
     response_tool_name,
+    tool_search_output_tools,
 )
 from sglang.srt.entrypoints.openai.responses_tools.beam import (
     BeamToolAdapter,
@@ -1627,18 +1628,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         for item in self._history_items(request):
             if not isinstance(item, dict) or item.get("type") != "tool_search_output":
                 continue
-            tools = item.get("tools")
-            if not isinstance(tools, list) or not all(
-                isinstance(tool, dict)
-                and tool.get("type") in ("function", "namespace", "custom")
-                and isinstance(tool.get("name"), str)
-                and tool["name"]
-                for tool in tools
-            ):
-                return (
-                    "tool_search_output tools must be a list of function, namespace "
-                    "or custom tools, each with a name"
-                )
+            try:
+                tools = tool_search_output_tools(item)
+            except ValueError as exc:
+                return str(exc)
             for tool in tools:
                 if tool["type"] == "namespace":
                     if not _holds_function_tools(tool.get("tools")):
@@ -2743,6 +2736,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         created_time = created_time or int(time.time())
         sequence_number = 0
 
+        translate_event = (
+            tool_adapter.event if tool_adapter and tool_adapter.builtins else None
+        )
+
         def _send_event(event):
             nonlocal sequence_number
             if hasattr(event, "sequence_number"):
@@ -2751,9 +2748,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             payload = event.model_dump()
             if isinstance(getattr(event, "item", None), ResponseOutputMessage):
                 payload["item"] = event.item.model_dump()
-            if tool_adapter is not None:
+            if translate_event is not None:
                 # An event the adapter suppresses takes no sequence number.
-                payload = tool_adapter.event(payload)
+                payload = translate_event(payload)
                 if payload is None:
                     return ""
                 event_type = payload["type"]
@@ -3273,9 +3270,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 elif tool_parser is not None and not self._answer_started(
                     reasoning_parser_obj
                 ):
-                    segments = tool_parser.parse_stream_segments(delta)
-                    if flush:
-                        segments.append(tool_parser.parse_stream_end())
+                    segments = tool_parser.parse_stream_segments(delta, finished=flush)
                 else:
                     segments = [(delta, [])]
 

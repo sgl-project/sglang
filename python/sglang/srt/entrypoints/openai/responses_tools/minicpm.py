@@ -3,25 +3,26 @@
 
 import msgspec
 
-from sglang.srt.entrypoints.openai.responses_tools.beam import BeamToolAdapter
+from sglang.srt.entrypoints.openai.responses_adapters import tool_search_output_tools
+from sglang.srt.entrypoints.openai.responses_tools.beam import (
+    BeamToolAdapter,
+    flatten_response_tools,
+)
 
 
 def tools_with_search_results(request, input_items):
     from sglang.srt.entrypoints.openai.protocol import ResponseTool
 
+    loaded_names = set()
     tools = list(request.tools)
     indices = {(tool.type, tool.name): i for i, tool in enumerate(tools)}
     for item in input_items:
         if not isinstance(item, dict) or item.get("type") != "tool_search_output":
             continue
-        for raw_tool in item.get("tools") or []:
-            if not isinstance(raw_tool, dict) or raw_tool.get("type") not in (
-                "function",
-                "custom",
-                "namespace",
-            ):
-                continue
+        for raw_tool in tool_search_output_tools(item):
             tool = ResponseTool.model_validate(raw_tool)
+            _, found = flatten_response_tools([tool])
+            loaded_names.update(found)
             key = (tool.type, tool.name)
             index = indices.get(key)
             if index is None:
@@ -38,7 +39,7 @@ def tools_with_search_results(request, input_items):
                         members.append(member)
                         seen.add(member_key)
                 tools[index] = existing.model_copy(update={"tools": members})
-    return tools
+    return tools, loaded_names
 
 
 class MiniCPMToolAdapter(BeamToolAdapter):
@@ -46,11 +47,11 @@ class MiniCPMToolAdapter(BeamToolAdapter):
     def from_request(cls, request, *, tool_call_parser, input_items=None):
         if input_items is None:
             input_items = request.input if isinstance(request.input, list) else []
+        tools, loaded_names = tools_with_search_results(request, input_items)
         translated, adapter = super().from_request(
-            request.model_copy(
-                update={"tools": tools_with_search_results(request, input_items)}
-            ),
+            request.model_copy(update={"tools": tools}),
             tool_call_parser=tool_call_parser,
+            loaded_names=loaded_names,
         )
         # Public responses echo the tools declared by the client.
         translated._tool_state = msgspec.structs.replace(
