@@ -288,6 +288,10 @@ class Inkling2Attention(nn.Module):
             and self.q_l2_clip.eps == self.k_l2_clip.eps == self.rel_l2_clip.eps
             and self.k_sconv.use_residual
             and self.v_sconv.use_residual
+            # ROCm: its decode prologue rounds differently from the prefill route
+            and not (
+                self.hip and get_exec().deterministic.enable_deterministic_inference
+            )
         )
         self.attn_padded = (
             nn.ModuleList(
