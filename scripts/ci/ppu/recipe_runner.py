@@ -1329,9 +1329,13 @@ def run(policy_path, tier, queue_s):
                 "multi-node fast_sanity does not support fallback_full_layers"
             )
         full_ready_timeout = 1800 if expected_nnodes > 1 else 1000
-        if policy["model_id"] in {"zai-org/GLM-5.3", "Qwen/Qwen3.8-Flash-Next"}:
+        if policy["model_id"] in {
+            "deepseek-ai/DeepSeek-V4.1-Flash",
+            "zai-org/GLM-5.3",
+            "Qwen/Qwen3.8-Flash-Next",
+        }:
             # Cold graph capture and the first kernel compilation need extra time.
-            full_ready_timeout = 1350
+            full_ready_timeout = max(full_ready_timeout, 1350)
         try:
             with server(
                 config,

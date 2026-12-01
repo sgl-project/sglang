@@ -523,6 +523,8 @@ class RecipeContractTest(unittest.TestCase):
             ("deepseek-v4-flash", 1000, 8),
             ("deepseek-v4-flash-tp8", 1000, 8),
             ("deepseek-v4-pro", 1000, 8),
+            ("deepseek-v4.1-flash", 1350, 8),
+            ("deepseek-v4.1-flash-1017", 1350, 8),
             ("kimi-k2.6", 1000, 8),
             ("minimax-m3", 1000, 8),
             ("minimax-m3-fp8", 1000, 8),
