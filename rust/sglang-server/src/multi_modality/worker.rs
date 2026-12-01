@@ -223,6 +223,8 @@ struct AudioInput {
 }
 
 impl AudioInput {
+    /// Mirrors `Qwen3AsrProcessor::layout_with_counts` in dynamo-multimodal.
+    /// Recheck its single-item placeholder rule when updating the dependency.
     fn accepts_prompt(&self, ids: &[i64]) -> bool {
         let [start, pad, end] = self.placeholder;
         let mut parts = ids.split(|&id| id == pad);

@@ -221,7 +221,7 @@ From `rust/`, run the processor and worker buffer tests on Linux CPU:
 
 ```sh
 cargo test --locked -p sglang-processor --test qwen3_asr --test mm_parity
-cargo test --locked -p sglang-server --lib native_audio_expansion_and_positions_reach_worker_buffers
+cargo test --locked -p sglang-server --lib native_audio
 ```
 
 For a serving check, use an installed SGLang GPU environment and run from the

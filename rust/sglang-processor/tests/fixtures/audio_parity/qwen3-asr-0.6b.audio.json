@@ -17,6 +17,10 @@
     "observed_max_abs": 3.1e-05,
     "observed_max_rms": 3.77e-07,
     "calibration_clips": 8,
+    "calibration_platform": "Linux x86_64",
+    "calibration_torch": "2.14.1+cu130",
+    "calibration_transformers": "5.19.0",
+    "calibration_sglang_commit": "2764e6aa1b6e2f2e41163b131aa7ea1fcbec2402",
     "discussion": "https://github.com/sgl-project/sglang/pull/51205#discussion_r4750436723"
   }
 }

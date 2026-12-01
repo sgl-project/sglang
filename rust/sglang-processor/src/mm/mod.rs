@@ -323,12 +323,12 @@ fn tally(modalities: &[Modality]) -> String {
     parts.join(", ")
 }
 
-/// The images-only path's encoder: no image expansion has text in it.
+/// Used by image and audio expansions that only insert placeholder tokens.
 struct NoText;
 
 impl TextEncoder for NoText {
     fn encode(&self, _text: &str) -> dynamo_multimodal::Result<Vec<i32>> {
-        Err(MmError::internal("an image expansion asked for text"))
+        Err(MmError::internal("media expansion requested a text encoder but none was supplied"))
     }
 }
 

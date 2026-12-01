@@ -65,8 +65,8 @@ use crate::utils::{logging, runtime, shm::ShmSegment};
 /// One drained request handed to Python by [`Server::recv_requests`]: the
 /// msgpack scalar header plus every non-scalar payload as a named buffer --
 /// `input_ids`, `token_ids_logprob`, and for a multimodal request the
-/// `mm.*` set (`mm.feature.{i}` per item, `mm.mrope`, and the `mm.meta`
-/// msgpack sidecar) that `RustMmProcessor.wrap_encoded` or an external
+/// `mm.*` set (`mm.feature.{i}` per item, `mm.aux.{i}.{j}` per auxiliary tensor,
+/// `mm.mrope`, and the `mm.meta` msgpack sidecar) that `RustMmProcessor.wrap_encoded` or an external
 /// package's wrapper consumes. An inline buffer is a numpy array, shaped, that
 /// **owns** the Rust vector (no copy); a shm buffer is a [`ShmBuffer`] naming
 /// the segment to map; an external buffer is the object its processor's
