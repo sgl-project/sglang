@@ -1384,6 +1384,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 replayssm_g=mamba_cache_params.tree_g,
                 replayssm_beta=mamba_cache_params.tree_beta,
                 factor_cache_indices=intermediate_state_indices,
+                tree_depths=fm.tree_depths,
+                tree_max_depth=fm.tree_max_depth,
             )
         intermediate_conv_window_cache = mamba_cache_params.intermediate_conv_window[0]
 
@@ -1633,8 +1635,6 @@ class KDAAttnBackend(MambaAttnBackendBase):
             intermediate_state_indices=intermediate_state_indices,
             cache_steps=draft_token_num,
             retrieve_parent_token=retrieve_parent_token,
-            tree_depths=fm.tree_depths,
-            tree_max_depth=fm.tree_max_depth,
             lower_bound=layer.lower_bound,
             **ring_kwargs,
             **(

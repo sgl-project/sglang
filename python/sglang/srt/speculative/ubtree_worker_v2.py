@@ -447,7 +447,14 @@ class UBTreeWorkerV2(DFlashWorkerV2):
         if sampling_info is None:
             return False
         facts = sampling_info.facts
-        if batch.has_grammar or facts.edits_logits:
+        if (
+            batch.has_grammar
+            or facts.grammar
+            or facts.watermark
+            or facts.penalties
+            or facts.logit_bias
+            or facts.custom_logit_processor
+        ):
             return False
         if not facts.all_greedy and (
             facts.seeded

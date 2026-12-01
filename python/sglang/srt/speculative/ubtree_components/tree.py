@@ -149,8 +149,8 @@ def _score_frontier_kernel(
 ):
     """Build the flattened frontier scores consumed by exact torch.topk."""
 
-    tile_index = tl.program_id(0)
-    batch_index = tl.program_id(1)
+    tile_index = tl.program_id(0).to(tl.int64)
+    batch_index = tl.program_id(1).to(tl.int64)
     offsets = tile_index * expansion_block + tl.arange(0, expansion_block)
     valid = offsets < active_expansion
     parent_slots = offsets // candidate_k

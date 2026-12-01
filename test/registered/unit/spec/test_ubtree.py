@@ -676,6 +676,17 @@ class TestUBTreeRequestValidation(CustomTestCase):
                 SimpleNamespace(sampling_info=base_info, has_grammar=False)
             )
         )
+        self.assertTrue(
+            UBTreeWorkerV2._can_fold_verify_epilogue(
+                SimpleNamespace(
+                    sampling_info=SimpleNamespace(
+                        facts=SamplingFacts(all_greedy=True, sanitize=True),
+                        sampling_seed=None,
+                    ),
+                    has_grammar=False,
+                )
+            )
+        )
         for bad_batch in (
             SimpleNamespace(sampling_info=base_info, has_grammar=True),
             SimpleNamespace(
