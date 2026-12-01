@@ -337,6 +337,31 @@ class TestMisEmptyItemRejection(CustomTestCase):
         self.assertEqual(empty_result.scores, [])
         self.assertEqual(manager.requests, [])
 
+        default_manager = ScoringManager(enable_mis=False)
+        default_manager.tokenizer = _make_word_tokenizer()
+        default_scalar_empty_req = ScoringRequest(
+            query="Rate:",
+            items="",
+            label_token_ids=[5, 6],
+            apply_softmax=True,
+        )
+        default_http_resp = await OpenAIServingScore(
+            default_manager
+        )._handle_non_streaming_request(
+            adapted_request=default_scalar_empty_req,
+            request=default_scalar_empty_req,
+            raw_request=None,
+        )
+        self.assertEqual(default_http_resp.status_code, 200)
+        self.assertEqual(json.loads(default_http_resp.body)["scores"], [])
+        self.assertEqual(default_manager.requests, [])
+
+        default_scalar_result = await default_manager.score_request(
+            query="Rate:", items="", label_token_ids=[5, 6]
+        )
+        self.assertEqual(default_scalar_result.scores, [])
+        self.assertEqual(default_manager.requests, [])
+
 
 def _make_word_tokenizer() -> PreTrainedTokenizerFast:
     vocab = {"[UNK]": 0, "[BOS]": 1, "Rate": 2, ":": 3, "Option": 4, "A": 5, "B": 6}
