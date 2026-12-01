@@ -141,7 +141,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.customized_info_enabled = False
         mgr.exchange_aux_item_lens = False
         mgr.local_ip, mgr.rank_port = ip, port
-        mgr.kv_args = SimpleNamespace(aux_data_ptrs=[], aux_item_lens=[])
+        mgr.kv_args = SimpleNamespace(aux_data_ptrs=[], aux_item_lens=[], page_size=1)
         mgr.request_status = {}
         mgr.failure_lock = threading.Lock()
         mgr.failure_records = {}
@@ -881,7 +881,7 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertTrue(chunk.is_last_chunk)
         self.assertEqual(mgr.send_counts(1), (1, 0))
         self.assertFalse(req.pending_bootstrap)
-        self.assertEqual(scheduler.send_kv_chunk.call_count, 2)
+        self.assertEqual(scheduler.send_kv.call_count, 2)
 
     def test_armed_chunk_is_sent_again_for_a_dcp_relayout(self):
         """Decode holds no prefix but needs a DCP relayout: the chunk never
@@ -900,7 +900,7 @@ class TestAllocationIntegration(CustomTestCase):
         [(chunk, thread)] = puts
         self.assertEqual(chunk.prefill_kv_indices.tolist(), [0, 1])
         self.assertIs(thread, threading.current_thread())
-        self.assertEqual(scheduler.send_kv_chunk.call_count, 2)
+        self.assertEqual(scheduler.send_kv.call_count, 2)
 
     def parked_ranks(self, dummy_cp_rank=False):
         """Two attention ranks of an early-policy prefill, each holding the
@@ -962,7 +962,7 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(self.step(ranks), [[], []])
         for rank in ranks:
             self.assertFalse(rank.req.pending_bootstrap)
-            rank.sched.send_kv_chunk.assert_called_once_with(rank.req, last_chunk=True)
+            rank.sched.send_kv.assert_called_once_with(rank.req)
 
     def tree_operations(self, ranks):
         """Each rank's calls into its own tree cache, by name."""

@@ -1802,7 +1802,7 @@ class SchedulerDisaggregationPrefillMixin:
             sender.reset_sends()
             finalized = self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req)
             assert finalized
-            self.send_kv_chunk(req, last_chunk=True)
+            self.send_kv(req)
             return
         req.time_stats.set_bootstrap_done_time()
         req.pending_bootstrap = False
