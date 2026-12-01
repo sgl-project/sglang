@@ -173,6 +173,8 @@ from sglang.srt.managers.io_struct import (
     FinishReasonDict,
     FlushCacheReqInput,
     FreezeGCReq,
+    GetBootPrimeCandidatesReq,
+    GetBootPrimeCandidatesReqOutput,
     GetHiCacheL3LayoutReq,
     GetHiCacheL3LayoutReqOutput,
     GetInternalStateReq,
@@ -2088,6 +2090,7 @@ class Scheduler(
                 (GetInternalStateReq, self.get_internal_state),
                 (SetInternalStateReq, self.set_internal_state),
                 (GetHiCacheL3LayoutReq, self.get_hicache_l3_cache_layout),
+                (GetBootPrimeCandidatesReq, self.get_boot_prime_candidates),
                 (RpcReqInput, self.handle_rpc_request),
                 (ExpertDistributionReq, self.expert_distribution_handle),
                 (LoadLoRAAdapterReqInput, self.load_lora_adapter),
@@ -6556,6 +6559,40 @@ class Scheduler(
 
         return GetHiCacheL3LayoutReqOutput(
             layout=msgspec_to_builtins(self._hicache_l3_layout())
+        )
+
+    def get_boot_prime_candidates(self, recv_req: GetBootPrimeCandidatesReq):
+        """Dump the hottest host-/L3-backed pages for a replacement engine.
+
+        Runs on the scheduler thread: the tree core has no locks, so the walk
+        must not happen on the HTTP thread. Read-only: no node is touched,
+        split, or evicted by the walk, and eviction cannot interleave because
+        only this thread mutates the tree.
+        """
+        from sglang.srt.mem_cache.boot_prime import (
+            clamp_candidate_limit,
+            collect_boot_prime_candidates,
+        )
+
+        limit = clamp_candidate_limit(recv_req.limit)
+        page_size = self.page_size
+        model = getattr(self.model_config, "model_path", "") or ""
+        tree_core = getattr(self.tree_cache, "tree_core", None)
+        if (
+            tree_core is None
+            or limit <= 0
+            or not (
+                self.enable_hierarchical_cache
+                or self.enable_unified_cache_external_linker
+            )
+        ):
+            candidates = []
+        else:
+            candidates = collect_boot_prime_candidates(tree_core, limit, page_size)
+        return GetBootPrimeCandidatesReqOutput(
+            page_size=page_size,
+            model=model,
+            candidates=candidates,
         )
 
     def set_internal_state(self, recv_req: SetInternalStateReq):

@@ -2631,6 +2631,19 @@ class GetHiCacheL3LayoutReqOutput(BaseReq, kw_only=True):
     layout: Dict[str, Any]
 
 
+class GetBootPrimeCandidatesReq(BaseReq, kw_only=True):
+    limit: int = 256
+
+
+class GetBootPrimeCandidatesReqOutput(BaseReq, kw_only=True):
+    """The hottest host-/L3-backed pages, in BootPrimeDriver's file shape."""
+
+    page_size: int
+    model: str
+    # Untyped entries: {"hash": hex, "token_ids": [int, ...]}.
+    candidates: List[Dict[str, Any]]
+
+
 class ProfileReqType(Enum):
     START_PROFILE = 1
     STOP_PROFILE = 2

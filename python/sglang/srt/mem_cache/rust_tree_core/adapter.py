@@ -1233,6 +1233,26 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def is_backuped(self, node_id: NodeId) -> bool:
         return self._binding.node_backuped(node_id)
 
+    def all_node_ids(self) -> list[NodeId]:
+        """Every live node id, root included (scheduler-thread only).
+
+        Backs the boot-prime candidate dump; the tree has no locks, so callers
+        must run on the thread that owns it.
+        """
+        return self._binding.inspect_get_all_node_ids()
+
+    def node_token_ids(self, node_id: NodeId) -> list[int]:
+        """A node's own token segment (not the full prefix)."""
+        return self._binding.inspect_get_node_token_ids(node_id)
+
+    def node_hit_count(self, node_id: NodeId) -> int:
+        """Prefix-reuse count; the native core exposes no access tick."""
+        return self._binding.inspect_get_node_hit_count(node_id)
+
+    def node_is_external_cache_stored(self, node_id: NodeId) -> bool:
+        """Whether the node's KV is confirmed in the external L3 linker."""
+        return self._binding.inspect_is_external_cache_stored(node_id)
+
     def needs_incremental_component_backup(self, node_id: NodeId) -> bool:
         return self._binding.needs_incremental_component_backup(node_id)
 

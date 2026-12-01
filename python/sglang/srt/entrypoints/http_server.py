@@ -1265,6 +1265,25 @@ async def get_hicache_l3_cache_layout():
     return merged or disabled_l3_layout("No scheduler layout replies")
 
 
+# example usage:
+# curl -s 'http://127.0.0.1:30000/get_boot_prime_candidates?limit=256'
+@app.get("/get_boot_prime_candidates")
+async def get_boot_prime_candidates(limit: int = 256):
+    """Dump the hottest host-/L3-backed pages for a replacement engine's prime.
+
+    The reply is a valid ``--boot-prime-candidates-file`` payload: pages are
+    ordered hottest-first and carry both the storage hash and the page tokens.
+    """
+    from sglang.srt.mem_cache.boot_prime import (
+        clamp_candidate_limit,
+        merge_boot_prime_candidate_dumps,
+    )
+
+    limit = clamp_candidate_limit(limit)
+    dumps = await _global_state.tokenizer_manager.get_boot_prime_candidates(limit)
+    return merge_boot_prime_candidate_dumps(dumps, limit)
+
+
 @app.api_route("/start_profile", methods=["GET", "POST"])
 async def start_profile_async(obj: Annotated[Optional[ProfileReq], Body()] = None):
     """Start profiling."""

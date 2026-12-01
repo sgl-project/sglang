@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import json
+from array import array
 from types import SimpleNamespace
 
 import torch
 
 from sglang.srt.mem_cache.boot_prime import (
+    MAX_CANDIDATE_LIMIT,
     BootPrimeConfig,
     BootPrimeDriver,
+    clamp_candidate_limit,
+    collect_boot_prime_candidates,
     load_candidates,
+    merge_boot_prime_candidate_dumps,
 )
 
 PAGE_SIZE = 4
@@ -348,3 +353,288 @@ class TestBootPrimeDriver:
         assert config.max_pages == 7
         assert config.time_budget_s == 2.5
         assert config.candidates_file == memory.boot_prime_candidates_file
+
+
+# ---------------------------------------------------------------------------
+# Candidate source: dumping the engine's own hot pages
+# ---------------------------------------------------------------------------
+
+
+class FakePythonNode:
+    """The subset of UnifiedTreeNode the dump walk reads."""
+
+    def __init__(
+        self,
+        node_id,
+        tokens=(),
+        hashes=(),
+        *,
+        host_backed=False,
+        external=False,
+        last_access=0,
+        hit=0,
+    ):
+        self.id = node_id
+        self.children = {}
+        self.key = SimpleNamespace(raw_token_ids=lambda: array("q", tokens))
+        self.hash_value = list(hashes) or None
+        self.component_data = [
+            SimpleNamespace(host_value=object() if host_backed else None)
+        ]
+        self.external_cache_stored = external
+        self.last_access_time = last_access
+        self.hit_count = hit
+
+    def add(self, child):
+        self.children[child.id] = child
+        return child
+
+
+class FakePythonTree:
+    def __init__(self, root):
+        self.root_node = root
+
+
+class FakeRustTree:
+    """The accessor surface RustUnifiedTreeCore exposes for the dump."""
+
+    def __init__(self, nodes):
+        self._nodes = nodes
+
+    def all_node_ids(self):
+        return list(self._nodes)
+
+    def is_root(self, node_id):
+        return self._nodes[node_id]["root"]
+
+    def is_backuped(self, node_id):
+        return self._nodes[node_id]["host"]
+
+    def node_is_external_cache_stored(self, node_id):
+        return self._nodes[node_id]["external"]
+
+    def get_hash_values(self, node_id):
+        return self._nodes[node_id]["hashes"]
+
+    def node_token_ids(self, node_id):
+        return self._nodes[node_id]["tokens"]
+
+    def node_hit_count(self, node_id):
+        return self._nodes[node_id]["hit"]
+
+
+def _page_hashes(node_id: int, pages: int) -> list[str]:
+    return [_hex_hash(node_id * 100 + page) for page in range(pages)]
+
+
+class TestCandidateDump:
+    def test_clamp_limit(self):
+        assert clamp_candidate_limit(0) == 0
+        assert clamp_candidate_limit(-5) == 0
+        assert clamp_candidate_limit(7) == 7
+        assert clamp_candidate_limit(MAX_CANDIDATE_LIMIT + 1) == MAX_CANDIDATE_LIMIT
+
+    def test_empty_tree_dump(self):
+        assert (
+            collect_boot_prime_candidates(
+                FakePythonTree(FakePythonNode(0)), 256, PAGE_SIZE
+            )
+            == []
+        )
+        assert collect_boot_prime_candidates(None, 256, PAGE_SIZE) == []
+        assert (
+            collect_boot_prime_candidates(
+                FakePythonTree(FakePythonNode(0)), 0, PAGE_SIZE
+            )
+            == []
+        )
+
+    def test_python_walk_orders_by_recency_and_skips_unbacked(self):
+        root = FakePythonNode(0)
+        root.add(
+            FakePythonNode(
+                1,
+                tokens=list(range(PAGE_SIZE * 2)),
+                hashes=_page_hashes(1, 2),
+                host_backed=True,
+                last_access=10,
+            )
+        )
+        root.add(
+            FakePythonNode(
+                2,
+                tokens=list(range(100, 100 + PAGE_SIZE)),
+                hashes=_page_hashes(2, 1),
+                external=True,
+                last_access=99,
+            )
+        )
+        root.add(
+            FakePythonNode(
+                3,
+                tokens=list(range(200, 200 + PAGE_SIZE)),
+                hashes=_page_hashes(3, 1),
+                last_access=1000,  # not host- or L3-backed: excluded
+            )
+        )
+
+        candidates = collect_boot_prime_candidates(FakePythonTree(root), 256, PAGE_SIZE)
+
+        assert [c["hash"] for c in candidates] == [
+            _hex_hash(200),
+            _hex_hash(100),
+            _hex_hash(101),
+        ]
+        assert candidates[0]["token_ids"] == list(range(100, 100 + PAGE_SIZE))
+        assert candidates[1]["token_ids"] == list(range(PAGE_SIZE))
+        assert candidates[2]["token_ids"] == list(range(PAGE_SIZE, 2 * PAGE_SIZE))
+        # The emitted entries are exactly the loader's accepted shape.
+        assert set(candidates[0]) == {"hash", "token_ids"}
+
+    def test_python_walk_limit(self):
+        root = FakePythonNode(0)
+        root.add(
+            FakePythonNode(
+                1,
+                tokens=list(range(PAGE_SIZE * 4)),
+                hashes=_page_hashes(1, 4),
+                host_backed=True,
+                last_access=1,
+            )
+        )
+        assert (
+            len(collect_boot_prime_candidates(FakePythonTree(root), 2, PAGE_SIZE)) == 2
+        )
+
+    def test_rust_walk_uses_hit_count_and_accessors(self):
+        tree = FakeRustTree(
+            {
+                0: {
+                    "root": True,
+                    "host": False,
+                    "external": False,
+                    "hashes": [],
+                    "tokens": [],
+                    "hit": 0,
+                },
+                1: {
+                    "root": False,
+                    "host": True,
+                    "external": False,
+                    "hashes": _page_hashes(1, 1),
+                    "tokens": list(range(PAGE_SIZE)),
+                    "hit": 3,
+                },
+                2: {
+                    "root": False,
+                    "host": False,
+                    "external": True,
+                    "hashes": _page_hashes(2, 1),
+                    "tokens": list(range(50, 50 + PAGE_SIZE)),
+                    "hit": 9,
+                },
+                3: {
+                    "root": False,
+                    "host": False,
+                    "external": False,
+                    "hashes": _page_hashes(3, 1),
+                    "tokens": list(range(90, 90 + PAGE_SIZE)),
+                    "hit": 100,
+                },
+            }
+        )
+        candidates = collect_boot_prime_candidates(tree, 256, PAGE_SIZE)
+        assert [c["hash"] for c in candidates] == [_hex_hash(200), _hex_hash(100)]
+        assert candidates[0]["token_ids"] == list(range(50, 50 + PAGE_SIZE))
+
+    def test_dump_round_trips_through_the_driver_loader(self, tmp_path):
+        root = FakePythonNode(0)
+        root.add(
+            FakePythonNode(
+                1,
+                tokens=list(range(PAGE_SIZE * 3)),
+                hashes=_page_hashes(1, 3),
+                host_backed=True,
+                last_access=5,
+            )
+        )
+        candidates = collect_boot_prime_candidates(FakePythonTree(root), 256, PAGE_SIZE)
+        path = _write_candidates(
+            tmp_path,
+            {"page_size": PAGE_SIZE, "model": "m", "candidates": candidates},
+        )
+        loaded = load_candidates(path, PAGE_SIZE)
+        assert [c.page_hash for c in loaded] == [c["hash"] for c in candidates]
+        assert [list(c.token_ids) for c in loaded] == [
+            c["token_ids"] for c in candidates
+        ]
+
+    def test_merge_dumps_dedupes_and_caps(self):
+        dump_a = {
+            "page_size": PAGE_SIZE,
+            "model": "m",
+            "candidates": [
+                {"hash": _hex_hash(1), "token_ids": [1] * PAGE_SIZE},
+                {"hash": _hex_hash(2), "token_ids": [2] * PAGE_SIZE},
+            ],
+        }
+        dump_b = {
+            "page_size": PAGE_SIZE,
+            "model": "m",
+            "candidates": [
+                {"hash": _hex_hash(2), "token_ids": [2] * PAGE_SIZE},
+                {"hash": _hex_hash(3), "token_ids": [3] * PAGE_SIZE},
+            ],
+        }
+        merged = merge_boot_prime_candidate_dumps([dump_a, dump_b], 2)
+        assert merged["page_size"] == PAGE_SIZE
+        assert merged["model"] == "m"
+        assert [c["hash"] for c in merged["candidates"]] == [
+            _hex_hash(1),
+            _hex_hash(2),
+        ]
+        assert set(merged) == {"page_size", "model", "candidates"}
+
+    def test_merge_empty_dumps_has_the_response_shape(self):
+        assert merge_boot_prime_candidate_dumps([], 256) == {
+            "page_size": 0,
+            "model": "",
+            "candidates": [],
+        }
+        assert merge_boot_prime_candidate_dumps(None, 256)["candidates"] == []
+
+    def test_scheduler_handler_shape_and_gate(self):
+        from sglang.srt.managers.io_struct import GetBootPrimeCandidatesReq
+        from sglang.srt.managers.scheduler import Scheduler
+
+        root = FakePythonNode(0)
+        root.add(
+            FakePythonNode(
+                1,
+                tokens=list(range(PAGE_SIZE)),
+                hashes=_page_hashes(1, 1),
+                host_backed=True,
+                last_access=1,
+            )
+        )
+        stub = SimpleNamespace(
+            page_size=PAGE_SIZE,
+            model_config=SimpleNamespace(model_path="m"),
+            tree_cache=SimpleNamespace(tree_core=FakePythonTree(root)),
+            enable_hierarchical_cache=True,
+            enable_unified_cache_external_linker=False,
+        )
+
+        out = Scheduler.get_boot_prime_candidates(
+            stub, GetBootPrimeCandidatesReq(limit=1)
+        )
+        assert out.page_size == PAGE_SIZE
+        assert out.model == "m"
+        assert [c["hash"] for c in out.candidates] == [_hex_hash(100)]
+
+        # HiCache off: the handler does not walk the tree at all.
+        stub.enable_hierarchical_cache = False
+        empty = Scheduler.get_boot_prime_candidates(
+            stub, GetBootPrimeCandidatesReq(limit=1)
+        )
+        assert empty.candidates == []

@@ -22,6 +22,7 @@
   "/flush_cache": "admin_optional",
   "/freeze_gc": "admin_optional",
   "/generate": "normal",
+  "/get_boot_prime_candidates": "normal",
   "/get_hicache_l3_cache_layout": "normal",
   "/get_model_info": "normal",
   "/get_remote_instance_transfer_engine_info": "admin_optional",

@@ -39,6 +39,8 @@ from sglang.srt.managers.io_struct import (
     ExpertDistributionReqType,
     FlushCacheReqInput,
     FlushCacheReqOutput,
+    GetBootPrimeCandidatesReq,
+    GetBootPrimeCandidatesReqOutput,
     GetHiCacheL3LayoutReq,
     GetHiCacheL3LayoutReqOutput,
     GetInternalStateReq,
@@ -145,6 +147,7 @@ _COMMUNICATOR_SPECS = [
     ("get_internal_state", GetInternalStateReqOutput),
     ("set_internal_state", SetInternalStateReqOutput),
     ("get_hicache_l3_cache_layout", GetHiCacheL3LayoutReqOutput),
+    ("get_boot_prime_candidates", GetBootPrimeCandidatesReqOutput),
     ("expert_distribution", ExpertDistributionReqOutput),
     ("begin_weight_update", BeginWeightUpdateReqOutput),
     ("end_weight_update", EndWeightUpdateReqOutput),
@@ -976,6 +979,24 @@ class TokenizerControlMixin:
             GetHiCacheL3LayoutReqOutput
         ] = await self.get_hicache_l3_cache_layout_communicator(req)
         return [res.layout for res in responses]
+
+    async def get_boot_prime_candidates(
+        self: TokenizerManager, limit: int
+    ) -> List[Dict[str, Any]]:
+        """One dump per DP rank; the HTTP layer merges them."""
+        self.auto_create_handle_loop()
+        req = GetBootPrimeCandidatesReq(limit=limit)
+        responses: List[
+            GetBootPrimeCandidatesReqOutput
+        ] = await self.get_boot_prime_candidates_communicator(req)
+        return [
+            {
+                "page_size": res.page_size,
+                "model": res.model,
+                "candidates": res.candidates,
+            }
+            for res in responses
+        ]
 
     async def set_internal_state(
         self: TokenizerManager, obj: SetInternalStateReq

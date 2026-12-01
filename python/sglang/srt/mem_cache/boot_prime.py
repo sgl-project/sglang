@@ -35,23 +35,27 @@ top-level ``{"pages": [...]}`` wrapper is accepted.
 
 from __future__ import annotations
 
+import heapq
 import json
 import logging
 import os
 import time
 from array import array
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 from sglang.srt.mem_cache.hicache_storage import STORAGE_BATCH_SIZE
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.unified_cache.component_type import BASE_COMPONENT_TYPE
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_PAGES = 4096
 DEFAULT_TIME_BUDGET_S = 15.0
+DEFAULT_CANDIDATE_LIMIT = 256
+MAX_CANDIDATE_LIMIT = 4096
 
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
@@ -395,3 +399,157 @@ class BootPrimeDriver:
         tensor = torch.tensor([value], dtype=torch.int64)
         self._reduce(tensor, torch.distributed.ReduceOp.MIN)
         return int(tensor.item())
+
+
+# ---------------------------------------------------------------------------
+# Candidate source: dump the engine's own hot pages
+# ---------------------------------------------------------------------------
+#
+# The driver's file is a stand-in for the cache-hit oracle. An engine that
+# already holds the working set is a better oracle than any external process:
+# its radix tree knows both the token span and the storage hash of every
+# page. ``/get_boot_prime_candidates`` therefore walks the tree on the
+# scheduler thread (the tree has no locks and only that thread mutates it) and
+# emits the hottest host- or L3-backed pages in the loader's own shape.
+
+
+def clamp_candidate_limit(limit: int) -> int:
+    return max(0, min(int(limit), MAX_CANDIDATE_LIMIT))
+
+
+def _iter_python_pages(
+    tree_core: Any, page_size: int
+) -> Iterator[tuple[tuple[int, ...], str, Any]]:
+    """DFS the pure-Python tree; yield (order_key, page_hash, page_tokens)."""
+    root = tree_core.root_node
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        stack.extend(node.children.values())
+        if node is root:
+            continue
+        # HOST-backed (L2) or confirmed in the external L3 linker.
+        if not (
+            node.component_data[BASE_COMPONENT_TYPE].host_value is not None
+            or node.external_cache_stored
+        ):
+            continue
+        hashes = node.hash_value
+        key = node.key
+        if not hashes or key is None:
+            continue
+        tokens = key.raw_token_ids()
+        for page_index, page_hash in enumerate(hashes):
+            start = page_index * page_size
+            page_tokens = tokens[start : start + page_size]
+            if len(page_tokens) != page_size:
+                continue
+            # Recency first, then reuse count, then a deterministic tie-break.
+            yield (
+                (node.last_access_time, node.hit_count, node.id, -page_index),
+                page_hash,
+                page_tokens,
+            )
+
+
+def _iter_rust_pages(
+    tree_core: Any, page_size: int
+) -> Iterator[tuple[tuple[int, ...], str, Any]]:
+    """Walk the native core through its inspection accessors."""
+    for node_id in tree_core.all_node_ids():
+        if tree_core.is_root(node_id):
+            continue
+        if not (
+            tree_core.is_backuped(node_id)
+            or tree_core.node_is_external_cache_stored(node_id)
+        ):
+            continue
+        hashes = tree_core.get_hash_values(node_id)
+        if not hashes:
+            continue
+        tokens = tree_core.node_token_ids(node_id)
+        hit_count = tree_core.node_hit_count(node_id)
+        for page_index, page_hash in enumerate(hashes):
+            start = page_index * page_size
+            page_tokens = tokens[start : start + page_size]
+            if len(page_tokens) != page_size:
+                continue
+            # The native core exposes no access tick; reuse count, then
+            # creation order (node ids are monotonic) is its hotness proxy.
+            yield (
+                (hit_count, node_id, -page_index),
+                page_hash,
+                page_tokens,
+            )
+
+
+def iter_boot_prime_pages(
+    tree_core: Any, page_size: int
+) -> Iterator[tuple[tuple[int, ...], str, Any]]:
+    """Every host-/L3-backed page with an opaque hotness key (higher is hotter)."""
+    if tree_core is None or page_size <= 0:
+        return
+    if hasattr(tree_core, "all_node_ids"):
+        yield from _iter_rust_pages(tree_core, page_size)
+    else:
+        yield from _iter_python_pages(tree_core, page_size)
+
+
+def collect_boot_prime_candidates(
+    tree_core: Any, limit: int, page_size: int
+) -> list[dict[str, Any]]:
+    """The hottest ``limit`` pages in the shape ``BootPrimeDriver`` loads."""
+    limit = clamp_candidate_limit(limit)
+    if tree_core is None or limit <= 0 or page_size <= 0:
+        return []
+    hottest = heapq.nlargest(
+        limit,
+        iter_boot_prime_pages(tree_core, page_size),
+        key=lambda page: page[0],
+    )
+    candidates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for _, page_hash, page_tokens in hottest:
+        if page_hash in seen:
+            continue
+        seen.add(page_hash)
+        candidates.append(
+            {"hash": page_hash, "token_ids": [int(token) for token in page_tokens]}
+        )
+    return candidates
+
+
+def merge_boot_prime_candidate_dumps(
+    dumps: list[dict[str, Any]] | None, limit: int
+) -> dict[str, Any]:
+    """Merge the per-DP-rank dumps into one response, deduped by page hash."""
+    limit = clamp_candidate_limit(limit)
+    page_size = 0
+    model = ""
+    candidates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for dump in dumps or ():
+        if not dump:
+            continue
+        if not page_size:
+            page_size = int(dump.get("page_size") or 0)
+        if not model:
+            model = str(dump.get("model") or "")
+        for candidate in dump.get("candidates") or ():
+            page_hash = candidate.get("hash") if isinstance(candidate, dict) else None
+            if not isinstance(page_hash, str) or page_hash in seen:
+                continue
+            if len(candidates) >= limit:
+                break
+            seen.add(page_hash)
+            candidates.append(
+                {
+                    "hash": page_hash,
+                    "token_ids": [
+                        int(token) for token in candidate.get("token_ids") or ()
+                    ],
+                }
+            )
+        if len(candidates) >= limit:
+            break
+    return {"page_size": page_size, "model": model, "candidates": candidates}
