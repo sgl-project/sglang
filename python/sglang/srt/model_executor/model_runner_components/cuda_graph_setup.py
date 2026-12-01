@@ -52,7 +52,6 @@ from sglang.srt.runtime_context import (
     get_observability,
     get_parallel,
     get_schedule,
-    get_spec,
 )
 from sglang.srt.utils import get_available_gpu_memory, log_info_on_rank0
 
@@ -319,13 +318,9 @@ def refresh_deep_gemm_layout_memory_budget(
         # and also covers a draft-only DeepGEMM backend outside draft context.
     else:
         if model_runner.is_draft_worker:
-            moe_runner_backend = (
-                get_spec().speculative_moe_runner_backend
-                or get_exec().moe.moe_runner_backend
-            )
-            moe_a2a_backend = (
-                get_spec().speculative_moe_a2a_backend or get_exec().moe.moe_a2a_backend
-            )
+            from sglang.srt.configs.model_execution import draft_moe_backend_names
+
+            moe_runner_backend, moe_a2a_backend = draft_moe_backend_names()
         else:
             moe_runner_backend = get_exec().moe.moe_runner_backend
             moe_a2a_backend = get_exec().moe.moe_a2a_backend

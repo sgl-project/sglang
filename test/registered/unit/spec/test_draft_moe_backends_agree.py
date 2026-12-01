@@ -183,6 +183,35 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
         self.assertEqual(plugin.draft_builds_with_own_moe_backends(), (True, True))
 
 
+class TestDraftGraphSetupFollowsTheDraftEntry(CustomTestCase):
+    def test_sizing_and_autotune_see_the_backends_the_draft_runs_with(self):
+        from sglang.srt.configs.model_execution import draft_moe_backend_names
+
+        for algorithm, own in (("DFLASH", False), ("DSPARK", False), ("EAGLE", True)):
+            with self.subTest(algorithm=algorithm):
+                override = get_context().override_server_args(
+                    moe_runner_backend="triton",
+                    moe_a2a_backend="none",
+                    speculative_moe_runner_backend="cutlass",
+                    speculative_moe_a2a_backend="deepep",
+                    speculative_algorithm=algorithm,
+                )
+                override.install()
+                self.addCleanup(override.restore)
+                initialize_moe_config()
+                install_model_execution_configs(
+                    {
+                        role: ModelExecutionConfig(
+                            moe_backends=build_moe_backends(role)
+                        )
+                        for role in (ModelRole.TARGET, ModelRole.DRAFT)
+                    }
+                )
+                expected = ("cutlass", "deepep") if own else ("triton", "none")
+                self.assertEqual(draft_moe_backend_names(), expected)
+                override.restore()
+
+
 class TestRunnerSelectsItsModelsMoeChoices(CustomTestCase):
     def setUp(self):
         override = get_context().override_server_args(

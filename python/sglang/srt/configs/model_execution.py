@@ -211,6 +211,22 @@ def roles_with_models(spec_algorithm: SpeculativeAlgorithm) -> tuple[ModelRole, 
     return (ModelRole.TARGET,)
 
 
+def draft_moe_backend_names() -> tuple[str, str]:
+    """(runner, all-to-all) names the draft is built and run with: its
+    resolved entry; without one (tools and tests that resolve no table), the
+    speculative flags, else the target's."""
+    from sglang.srt.runtime_context import get_exec, get_spec
+
+    entry = model_execution_config(ModelRole.DRAFT)
+    if entry is not None and entry.moe_backends is not None:
+        backends = entry.moe_backends
+        return backends.runner_backend.value, backends.a2a_backend.value
+    return (
+        get_spec().speculative_moe_runner_backend or get_exec().moe.moe_runner_backend,
+        get_spec().speculative_moe_a2a_backend or get_exec().moe.moe_a2a_backend,
+    )
+
+
 def model_execution_config(role: ModelRole) -> Optional[ModelExecutionConfig]:
     """The installed entry for ``role``, None if none was resolved."""
     from sglang.srt.runtime_context import get_model
