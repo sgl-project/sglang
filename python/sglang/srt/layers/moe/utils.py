@@ -735,8 +735,8 @@ def get_moe_runner_backend() -> MoeRunnerBackendLike:
 def is_moe_runner_backend_explicit(backend: MoeRunnerBackendLike) -> bool:
     """Whether the user passed ``backend`` for the model whose layers are being
     built. A draft's layers count only if the draft's own runner (passed, or the
-    target's it inherits) is ``backend``: a STANDALONE or DFlash draft is built
-    with the target's runner, which the user may not have picked for the draft."""
+    target's it inherits) is ``backend``: a DFlash draft is built with the
+    target's runner, which the user may not have picked for the draft."""
     moe = get_flags().moe
     if is_draft_moe_model():
         return (

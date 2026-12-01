@@ -1,0 +1,179 @@
+"""A STANDALONE or multi-layer EAGLE draft is built with the MoE runner and
+all-to-all backend that its draft work then runs with."""
+
+import contextlib
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from sglang.srt.configs.model_execution import (
+    ModelExecutionConfig,
+    ModelRole,
+    build_moe_backends,
+)
+from sglang.srt.layers.moe.utils import (
+    current_moe_backends,
+    initialize_moe_config,
+    speculative_moe_a2a_backend_context,
+    speculative_moe_backend_context,
+)
+from sglang.srt.runtime_context import (
+    get_context,
+    install_model_execution_configs,
+)
+from sglang.srt.speculative import multi_layer_eagle_worker_v2 as multi_layer
+from sglang.srt.speculative import standalone_worker_v2 as standalone
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+def _choices():
+    seen = current_moe_backends()
+    return (
+        seen.runner_backend,
+        seen.a2a_backend,
+        seen.disable_fp4_allgather,
+        seen.speculative_context,
+    )
+
+
+class _Built(Exception):
+    """Stops a draft worker's constructor once its model would be built."""
+
+
+class TestDraftBuildMatchesDraftWork(CustomTestCase):
+    def _seed(self, algorithm, multi_layer_eagle):
+        override = get_context().override_server_args(
+            moe_runner_backend="triton",
+            moe_a2a_backend="none",
+            speculative_moe_runner_backend="cutlass",
+            speculative_moe_a2a_backend="deepep",
+            speculative_algorithm=algorithm,
+            enable_multi_layer_eagle=multi_layer_eagle,
+            speculative_num_steps=3,
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4,
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        initialize_moe_config()
+        install_model_execution_configs(
+            {
+                role: ModelExecutionConfig(moe_backends=build_moe_backends(role))
+                for role in (ModelRole.TARGET, ModelRole.DRAFT)
+            }
+        )
+
+    def _build(self, module, worker_cls):
+        """The MoE choices a draft worker builds its draft model with."""
+        built = {}
+
+        def record_build(**kwargs):
+            built["choices"] = _choices()
+            raise _Built
+
+        with (
+            mock.patch.object(module, "TpModelWorker", side_effect=record_build),
+            mock.patch.object(
+                module, "resolve_draft_parallel_layout", return_value=None
+            ),
+            mock.patch.object(
+                module, "draft_tp_context", lambda layout: contextlib.nullcontext()
+            ),
+            mock.patch.object(module, "draft_pp_context", contextlib.nullcontext),
+            mock.patch.object(worker_cls, "_rebuild_topk1_chain_buffers"),
+            self.assertRaises(_Built),
+        ):
+            worker_cls(
+                server_args=None,
+                gpu_id=0,
+                nccl_port=0,
+                target_worker=SimpleNamespace(
+                    model_config=SimpleNamespace(vocab_size=8),
+                    model_runner=SimpleNamespace(
+                        model_config=SimpleNamespace(context_len=16)
+                    ),
+                ),
+            )
+        return built["choices"]
+
+    def test_standalone_draft_is_built_with_what_it_runs_with(self):
+        self._seed("STANDALONE", False)
+        at_build = self._build(standalone, standalone.StandaloneDraftWorker)
+        # Its captures and forwards are EagleDraftWorker's, under both swaps.
+        with speculative_moe_backend_context(), speculative_moe_a2a_backend_context():
+            at_run = _choices()
+        self.assertEqual(at_build, at_run)
+        self.assertEqual(at_build, _choices_of(build_moe_backends(ModelRole.DRAFT)))
+
+    def test_multi_layer_eagle_draft_is_built_with_what_it_runs_with(self):
+        self._seed("EAGLE", True)
+        at_build = self._build(multi_layer, multi_layer.MultiLayerEagleDraftWorker)
+        seen = {}
+
+        def record(name, result=None):
+            def call(*args, **kwargs):
+                seen[name] = _choices()
+                return result
+
+            return call
+
+        verify_input = SimpleNamespace(is_verify_input=lambda: True, iteration_ids=None)
+        draft_worker = SimpleNamespace(
+            last_draft_extend_staged=False,
+            _draft_extend_for_prefill=record("draft_extend_for_prefill"),
+            draft=record("draft", verify_input),
+            _draft_extend_plan_for_decode=record("draft_extend_plan"),
+            _draft_extend_for_decode=record("draft_extend_for_decode"),
+        )
+        target_output = SimpleNamespace(
+            iteration_ids=None,
+            logits_output=SimpleNamespace(hidden_states=None),
+            next_token_ids=None,
+            new_seq_lens=None,
+        )
+        worker = SimpleNamespace(
+            draft_worker=draft_worker,
+            target_worker=SimpleNamespace(
+                forward_batch_generation=record("target", target_output)
+            ),
+            speculative_algorithm=SimpleNamespace(is_standalone=lambda: False),
+            verify=record("verify", SimpleNamespace(new_seq_lens=None)),
+        )
+        prefill = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_extend=lambda: True),
+            is_extend_in_batch=True,
+            seq_lens=None,
+        )
+        decode = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_extend=lambda: False),
+            is_extend_in_batch=False,
+            spec_info=object(),
+        )
+        run = multi_layer.MultiLayerEagleWorkerV2.forward_batch_generation
+        run(worker, prefill)
+        run(worker, decode)
+
+        target = _choices_of(build_moe_backends(ModelRole.TARGET))
+        self.assertEqual(seen.pop("target"), target)
+        self.assertEqual(seen.pop("verify"), target)
+        for name, at_run in seen.items():
+            with self.subTest(phase=name):
+                self.assertEqual(at_run, at_build)
+        self.assertEqual(at_build, _choices_of(build_moe_backends(ModelRole.DRAFT)))
+        self.assertNotEqual(at_build, target)
+
+
+def _choices_of(backends):
+    return (
+        backends.runner_backend,
+        backends.a2a_backend,
+        backends.disable_fp4_allgather,
+        backends.speculative_context,
+    )
+
+
+if __name__ == "__main__":
+    unittest.main()

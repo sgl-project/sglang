@@ -40,8 +40,8 @@ _FAMILIES = {
     ("EAGLE", False): _BOTH,
     ("EAGLE3", False): _BOTH,
     ("FROZEN_KV_MTP", False): _BOTH,
-    ("EAGLE", True): (speculative_moe_backend_context,),
-    ("STANDALONE", False): (),
+    ("EAGLE", True): _BOTH,
+    ("STANDALONE", False): _BOTH,
     ("DFLASH", False): (),
     ("DSPARK", False): (),
 }
@@ -147,7 +147,8 @@ class TestDraftMoeBackends(CustomTestCase):
                             self.assertEqual(resolved.num_fused_shared_experts, 1)
                 self.assertIsNone(get_model().moe_backends)
         # The families differ, so the comparison above is not vacuous.
-        self.assertEqual(decided[("STANDALONE", False)].num_fused_shared_experts, 1)
+        self.assertEqual(decided[("DFLASH", False)].num_fused_shared_experts, 1)
+        self.assertEqual(decided[("STANDALONE", False)].num_fused_shared_experts, 0)
         self.assertEqual(decided[("EAGLE", False)].num_fused_shared_experts, 0)
         self.assertEqual(decided[("EAGLE", True)].num_fused_shared_experts, 0)
 

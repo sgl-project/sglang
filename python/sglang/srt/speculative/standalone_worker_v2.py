@@ -2,7 +2,11 @@ import logging
 from typing import Optional
 
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
-from sglang.srt.layers.moe.utils import draft_model_build_scope
+from sglang.srt.layers.moe.utils import (
+    draft_model_build_scope,
+    speculative_moe_a2a_backend_context,
+    speculative_moe_backend_context,
+)
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.runtime_context import (
     get_device,
@@ -64,10 +68,13 @@ class StandaloneDraftWorker(EagleDraftWorker):
             DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
         )
 
-        # Load draft model weights only.
+        # Load draft model weights only, under the MoE backends its captures and
+        # forwards (inherited from EagleDraftWorker) run with.
         with (
             draft_tp_context(self.parallel_layout),
             draft_pp_context(),
+            speculative_moe_backend_context(),
+            speculative_moe_a2a_backend_context(),
             draft_model_build_scope(),
         ):
             self.draft_worker = TpModelWorker(

@@ -29,15 +29,11 @@ if TYPE_CHECKING:
 
 
 def eagle_family_draft_moe_backends(algorithm) -> tuple[bool, bool]:
-    """The draft MoE build policy of EAGLE-style workers: EAGLE and frozen-KV
-    MTP drafts take their own runner and all-to-all backend, multi-layer EAGLE
-    drafts their own runner only, and every other draft the target's."""
-    from sglang.srt.runtime_context import get_spec
-
-    if algorithm.is_frozen_kv_mtp():
+    """The draft MoE build policy of EAGLE-style workers: EAGLE (multi-layer
+    included), frozen-KV MTP and STANDALONE drafts take their own runner and
+    all-to-all backend, every other draft the target's."""
+    if algorithm.is_eagle() or algorithm.is_standalone():
         return True, True
-    if algorithm.is_eagle():
-        return True, not get_spec().enable_multi_layer_eagle
     return False, False
 
 
