@@ -1,9 +1,10 @@
 """DFlash draft sliding-window verify attention.
 
 ``draft_swa_verify_fwd`` reads the new draft K/V in place and splits long
-windows across programs. It must match ``extend_attention_fwd`` with the same
-sliding window over mixed batches: short, exactly-window, just-over-window and
-long sequences, and any split count.
+windows across programs. It must match an fp32 torch reference for every tile
+shape ``can_handle`` accepts, with and without a window, both on the window
+rail (P <= W) and on a full prefix (P > W, where only the last W keys are
+split), and must match ``extend_attention_fwd``, the path it replaces.
 """
 
 import unittest
@@ -18,11 +19,21 @@ from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=120, suite="base-b-test-1-gpu-small-amd-mi35x")
 
-HQ, HKV, D, L, WINDOW, PAGE = 4, 1, 128, 8, 4096, 64
-SLOTS = 200000
+WINDOW, PAGE = 4096, 64
 TOL = 2e-2
+# (hq, hkv, d, dv, L): G = hq / hkv and R = G * next_pow2(L) span 16..128.
+SHAPES = [
+    (4, 1, 128, 128, 8),
+    (8, 2, 128, 128, 8),
+    (2, 1, 64, 64, 16),
+    (16, 1, 256, 256, 1),
+    (8, 1, 256, 128, 5),
+    (16, 2, 128, 128, 16),
+    (16, 1, 256, 256, 8),
+]
+SEQS = [1, 100, WINDOW - 1, WINDOW, WINDOW + 1, 3 * WINDOW + 77]
 BATCHES = [
     [4096],
     [90000],
@@ -35,77 +46,119 @@ BATCHES = [
 ]
 
 
+def _case(seqs, hq, hkv, d, dv, l, window, full_prefix):
+    """Strided q/k/v slices of one qkv projection, a KV pool and the prefix
+    rail: the last min(seq, W) keys, or every key when ``full_prefix``."""
+    bs, t = len(seqs), len(seqs) * l
+    qkv = torch.randn(t, hq * d + hkv * (d + dv), device="cuda", dtype=torch.bfloat16)
+    q, k, v = qkv.split([hq * d, hkv * d, hkv * dv], dim=-1)
+    prefix = [s if full_prefix or window <= 0 else min(s, window) for s in seqs]
+    slots = sum(prefix) + 1
+    kbuf = torch.randn(slots, hkv, d, device="cuda", dtype=torch.bfloat16)
+    vbuf = torch.randn(slots, hkv, dv, device="cuda", dtype=torch.bfloat16)
+    kv_indptr = torch.zeros(bs + 1, dtype=torch.int32, device="cuda")
+    kv_indptr[1:] = torch.cumsum(torch.tensor(prefix, device="cuda"), 0)
+    kv_indices = torch.randperm(slots, device="cuda")[: sum(prefix)]
+    qo_indptr = torch.arange(0, (bs + 1) * l, l, dtype=torch.int32, device="cuda")
+    return dict(
+        q=q.view(t, hq, d),
+        k=k.view(t, hkv, d),
+        v=v.view(t, hkv, dv),
+        k_buffer=kbuf,
+        v_buffer=vbuf,
+        qo_indptr=qo_indptr,
+        kv_indptr=kv_indptr,
+        kv_indices=kv_indices,
+    )
+
+
+def _torch_ref(c, window, sm_scale):
+    """Row l of a request with P prefix keys sees prefix key n iff
+    P + l <= n + W (any n without a window) and block key j iff j <= l."""
+    q, k, v = c["q"], c["k"], c["v"]
+    g = q.shape[1] // k.shape[1]
+    out = torch.empty(*q.shape[:2], v.shape[-1], device="cuda")
+    qo, kvp = c["qo_indptr"].tolist(), c["kv_indptr"].tolist()
+    for b in range(len(qo) - 1):
+        loc = c["kv_indices"][kvp[b] : kvp[b + 1]]
+        rows = slice(qo[b], qo[b + 1])
+        keys = torch.cat([c["k_buffer"][loc], k[rows]]).float()
+        vals = torch.cat([c["v_buffer"][loc], v[rows]]).float()
+        p, l = loc.numel(), rows.stop - rows.start
+        row = torch.arange(l, device="cuda")[:, None]
+        col = torch.arange(p + l, device="cuda")[None, :]
+        vis = col <= p + row
+        if window > 0:
+            vis &= (col >= p) | (p + row <= col + window)
+        scores = torch.einsum(
+            "lhd,nhd->hln", q[rows].float(), keys.repeat_interleave(g, 1)
+        )
+        probs = (scores * sm_scale).masked_fill(~vis, float("-inf")).softmax(-1)
+        out[rows] = torch.einsum("hln,nhd->lhd", probs, vals.repeat_interleave(g, 1))
+    return out
+
+
+def _accepts(c, l):
+    return can_handle(
+        c["q"], c["k"], c["v"], c["k_buffer"], c["v_buffer"], c["qo_indptr"], l,
+        causal=True, sinks=None, logit_cap=0.0, xai_temperature_len=-1,
+        score_mod=None,
+    )  # fmt: skip
+
+
+def _fused(c, l, window, n_splits=None):
+    o = c["q"].new_empty(*c["q"].shape[:2], c["v"].shape[-1])
+    draft_swa_verify_fwd(
+        c["q"], c["k"], c["v"], o, c["k_buffer"], c["v_buffer"], c["qo_indptr"],
+        c["kv_indptr"], c["kv_indices"], l, c["q"].shape[-1] ** -0.5, window,
+        n_splits=n_splits,
+    )  # fmt: skip
+    return o.float()
+
+
 class TestDFlashDraftSwaVerify(CustomTestCase):
     @classmethod
     def setUpClass(cls):
         torch.manual_seed(0)
-        cls.kbuf = torch.randn(SLOTS, HKV, D, device="cuda", dtype=torch.bfloat16)
-        cls.vbuf = torch.randn(SLOTS, HKV, D, device="cuda", dtype=torch.bfloat16)
 
-    def _case(self, seqs):
-        bs, t = len(seqs), len(seqs) * L
-        qkv = torch.randn(t, (HQ + 2 * HKV) * D, device="cuda", dtype=torch.bfloat16)
-        q, k, v = qkv.split([HQ * D, HKV * D, HKV * D], dim=-1)
-        prefix = [min(s, WINDOW) for s in seqs]
-        kv_indptr = torch.zeros(bs + 1, dtype=torch.int32, device="cuda")
-        kv_indptr[1:] = torch.cumsum(torch.tensor(prefix, device="cuda"), 0)
-        kv_indices = torch.randperm(SLOTS, device="cuda")[: sum(prefix)].long()
-        qo_indptr = torch.arange(0, (bs + 1) * L, L, dtype=torch.int32, device="cuda")
-        return (
-            q.view(t, HQ, D),
-            k.view(t, HKV, D),
-            v.view(t, HKV, D),
-            qo_indptr,
-            kv_indptr,
-            kv_indices,
-        )
+    def _check(self, out, ref, msg):
+        self.assertLess((out - ref).abs().max().item(), TOL, msg)
 
-    def _ref(self, q, k, v, qo, kvp, kvi):
-        o = torch.empty_like(q)
-        extend_attention_fwd(
-            q, k.contiguous(), v.contiguous(), o, self.kbuf, self.vbuf, qo, kvp,
-            kvi, None, True, None, L, 1.0, 1.0, D**-0.5,
-            sliding_window_size=WINDOW, page_size=PAGE,
-        )  # fmt: skip
-        return o.float()
+    def test_matches_torch_reference(self):
+        for hq, hkv, d, dv, l in SHAPES:
+            for window, full_prefix in ((WINDOW, False), (WINDOW, True), (0, True)):
+                msg = (hq, hkv, d, dv, l, window, full_prefix)
+                c = _case(SEQS, hq, hkv, d, dv, l, window, full_prefix)
+                self.assertTrue(_accepts(c, l), msg)
+                ref = _torch_ref(c, window, d**-0.5)
+                self._check(_fused(c, l, window), ref, msg)
 
-    def _fused(self, q, k, v, qo, kvp, kvi, n_splits=None):
-        o = torch.empty_like(q)
-        draft_swa_verify_fwd(
-            q, k, v, o, self.kbuf, self.vbuf, qo, kvp, kvi, L, D**-0.5, WINDOW,
-            PAGE, n_splits=n_splits,
-        )  # fmt: skip
-        return o.float()
+    def test_full_prefix_split_matches_window_rail(self):
+        # P > W: only the last W keys are split, so every split count over the
+        # full prefix must give the rail's output.
+        seqs = [WINDOW + 1, 2 * WINDOW + 63, 9000, 70000]
+        torch.manual_seed(1)
+        full = _case(seqs, 4, 1, 128, 128, 8, WINDOW, True)
+        ref = _torch_ref(full, WINDOW, 128**-0.5)
+        for n_splits in (1, 3, 8, 16, 64):
+            self._check(_fused(full, 8, WINDOW, n_splits), ref, n_splits)
 
     def test_matches_extend_attention(self):
+        hq, hkv, d, l = 4, 1, 128, 8
         for seqs in BATCHES:
-            q, k, v, qo, kvp, kvi = self._case(seqs)
-            self.assertTrue(
-                can_handle(
-                    q,
-                    k,
-                    v,
-                    self.kbuf,
-                    self.vbuf,
-                    qo,
-                    L,
-                    causal=True,
-                    sinks=None,
-                    logit_cap=0.0,
-                    xai_temperature_len=-1,
-                    score_mod=None,
-                )  # fmt: skip
-            )
-            err = self._ref(q, k, v, qo, kvp, kvi) - self._fused(q, k, v, qo, kvp, kvi)
-            self.assertLess(err.abs().max().item(), TOL, seqs[:4])
-
-    def test_split_count_does_not_change_output(self):
-        for bs in (1, 4, 8):
-            q, k, v, qo, kvp, kvi = self._case([9000] * bs)
-            ref = self._ref(q, k, v, qo, kvp, kvi)
-            for n_splits in (8, 16, 32, 64):
-                out = self._fused(q, k, v, qo, kvp, kvi, n_splits)
-                self.assertLess((ref - out).abs().max().item(), TOL, (bs, n_splits))
+            c = _case(seqs, hq, hkv, d, d, l, WINDOW, False)
+            self.assertTrue(_accepts(c, l))
+            ref = torch.empty_like(c["q"])
+            extend_attention_fwd(
+                c["q"], c["k"].contiguous(), c["v"].contiguous(), ref,
+                c["k_buffer"], c["v_buffer"], c["qo_indptr"], c["kv_indptr"],
+                c["kv_indices"], None, True, None, l, 1.0, 1.0, d**-0.5,
+                sliding_window_size=WINDOW, page_size=PAGE,
+            )  # fmt: skip
+            out = _fused(c, l, WINDOW)
+            self._check(out, ref.float(), seqs[:4])
+            for n_splits in (8, 32):
+                self._check(_fused(c, l, WINDOW, n_splits), out, (seqs[:4], n_splits))
 
 
 if __name__ == "__main__":

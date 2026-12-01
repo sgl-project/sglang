@@ -76,12 +76,14 @@ def _draft_swa_stage1(
     kv_start = tl.load(kv_indptr + b)
     P = tl.load(kv_indptr + b + 1) - kv_start
 
-    per_split = tl.cdiv(tl.cdiv(P, N_SPLITS), BLOCK_N) * BLOCK_N
-    n_lo = per_split * s
-    n_hi = tl.minimum(n_lo + per_split, P)
+    n_start = 0
     if SLIDING_WINDOW > 0:
-        # Keys below P - W are invisible to every row (row 0 sees n >= P - W).
-        n_lo = tl.maximum(n_lo, (P - SLIDING_WINDOW) // BLOCK_N * BLOCK_N)
+        # Keys below P - W are invisible to every row (row 0 sees n >= P - W),
+        # so only the last min(P, W) keys are split across programs.
+        n_start = tl.maximum(P - SLIDING_WINDOW, 0)
+    per_split = tl.cdiv(tl.cdiv(P - n_start, N_SPLITS), BLOCK_N) * BLOCK_N
+    n_lo = n_start + per_split * s
+    n_hi = tl.minimum(n_lo + per_split, P)
 
     m_i = tl.zeros([R], dtype=tl.float32) - float("inf")
     l_i = tl.zeros([R], dtype=tl.float32)
