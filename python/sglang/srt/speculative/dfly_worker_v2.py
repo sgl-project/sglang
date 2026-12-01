@@ -213,9 +213,7 @@ class DFlyWorkerV2(BaseSpecWorker):
         candidates = self.dfly.candidates_out[: bs * width].view(bs, width)
         # The target forward drafts the candidates, so their copy follows its launch.
         host_tree = (
-            HostVerifyTree.from_linear_chain(candidates)
-            if verify.needs_host_tree
-            else None
+            HostVerifyTree.from_block(candidates) if verify.needs_host_tree else None
         )
         logits, info = verify.adjust(
             logits_output, draft_tokens=candidates, host_tree=host_tree, barrier=None

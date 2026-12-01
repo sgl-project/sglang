@@ -60,13 +60,13 @@ def _sampling_info(facts, processor=None):
     if processor is not None:
         custom = dict(
             custom_params=[{"__req__": SimpleNamespace(output_ids=[5, ROOT])}, None],
-            custom_logit_processors={
-                0: ProcessorRows(
+            custom_logit_processors=[
+                ProcessorRows(
                     processor=processor,
-                    rows=[0],
-                    indices=torch.tensor([0], device="cuda"),
+                    rows_host=[0],
+                    rows=torch.tensor([0], device="cuda"),
                 )
-            },
+            ],
         )
     return SamplingBatchInfo(
         temperatures=torch.ones((BS, 1), device="cuda"),
@@ -103,10 +103,7 @@ def _worker(sampling_info):
     worker.model_runner = SimpleNamespace(
         sampling_pipeline=SimpleNamespace(
             plan_verify=lambda batch, watermark_full_mask: VerifyStep(
-                batch=batch,
-                facts=batch.sampling_info.facts,
-                watermark=None,
-                watermark_full_mask=watermark_full_mask,
+                batch=batch, facts=batch.sampling_info.facts, watermark=None
             )
         ),
         model=SimpleNamespace(model=SimpleNamespace(engram_hasher=None)),
