@@ -90,6 +90,7 @@ from sglang.srt.speculative.dflash_utils import (
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
     can_dflash_use_fused_qkv_proj,
+    commit_accept,
     compute_dflash_sampling_correct_drafts_and_bonus,
     get_dflash_attention_sliding_window_size,
     is_dense_head_weight,
@@ -127,6 +128,7 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     TargetVerifyExecutor,
 )
+from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.lilicorr_utils import (
     build_lilicorr_draft_sampler,
     propose_lilicorr_block,
@@ -151,7 +153,6 @@ from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_LEN,
     SIMULATE_ACC_METHOD,
     SIMULATE_ACC_TOKEN_MODE,
-    GrammarTree,
     check_simulate_acc_token_mode,
     draft_pp_context,
     draft_tp_context,
@@ -273,16 +274,6 @@ class _DflashDraftSampler:
         selected = self.selected_ids[:, :n]
         torch.gather(gathered_ids.view(self.tp_size, n), 0, best_rank, out=selected)
         self.out[:n].copy_(selected.view(-1))
-
-
-def _commit_accept(candidates, accept_len, bonus_tokens):
-    """The committed block: drafted tokens shifted left, the bonus at the accept
-    boundary. Returns it with the commit lengths."""
-    out_tokens = torch.empty_like(candidates, dtype=torch.int64)
-    out_tokens[:, :-1].copy_(candidates[:, 1:])
-    out_tokens[:, -1].fill_(0)
-    out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus_tokens[:, None])
-    return out_tokens, accept_len.to(torch.int32) + 1
 
 
 def _resolve_dflash_embedding_module(draft_model, target_model):
@@ -2940,7 +2931,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     new_seq_lens_out=new_seq_lens,
                 )
             else:
-                out_tokens, commit_lens = _commit_accept(candidates, accept_len, bonus)
+                out_tokens, commit_lens = commit_accept(candidates, accept_len, bonus)
         if SIMULATE_ACC_LEN > 0:
             # new_seq_lens, if a Triton kernel wrote it, holds the real
             # accept; it comes back rewritten from the forced lengths, or None.
@@ -3561,10 +3552,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tokens[:, 0].copy_(block_ids[:, 0])
             draft_tokens[:, 1:].copy_(draft_next)
 
+        verify = self.target_worker.model_runner.sampling_pipeline.plan_verify(
+            batch, watermark_full_mask=False
+        )
         # Must stay ahead of the target verify launch below.
-        grammar_tree = (
-            GrammarTree.from_linear_chain(draft_tokens)
-            if batch.sampling_info.facts.grammar
+        host_tree = (
+            HostVerifyTree.from_linear_chain(draft_tokens)
+            if verify.needs_host_tree
             else None
         )
 
@@ -3586,9 +3580,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.prepare_spec_verify(batch)
         sampling_info = batch.sampling_info
-        verify = self.target_worker.model_runner.sampling_pipeline.plan_verify(
-            batch, watermark_full_mask=False
-        )
 
         seq_lens_pre_verify = (
             batch.seq_lens.clone() if self._need_mamba_verify_commit else None
@@ -3666,8 +3657,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                     logits_output.next_token_logits
                 )
 
-        verify.build_grammar_mask(
-            grammar_tree, logits_output=logits_output, barrier=grammar_barrier
+        verify.build_row_inputs(
+            host_tree, logits_output=logits_output, barrier=grammar_barrier
         )
         if target_predict is None:
             # In place: DFlash refuses the watermark, the one stage that returns
@@ -3691,6 +3682,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
             cutoff_verify_lens=None if layout is None else layout.verify_lens,
+        )
+        commit_lens, bonus, new_seq_lens = verify.restrict_chain_accept_to_first_row(
+            out_tokens=out_tokens,
+            commit_lens=commit_lens,
+            bonus=bonus,
+            prefix_lens=prefix_lens,
+            new_seq_lens=new_seq_lens,
         )
         verify.commit(
             VerifyAccept(tokens=out_tokens, accept_lens=commit_lens),
@@ -3802,8 +3800,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             # The non-overlap (sync) scheduler path advances batch.seq_lens
             # from the result; overlap carries it via next_draft_input instead.
             new_seq_lens=new_seq_lens,
+            # Both truncations added back: the cutoff's cap_trim_lens, and the
+            # first-row-only cut, which shortens commit_lens but not accept_len.
             block_accept_lens=(
-                None if cap_trim_lens is None else commit_lens + cap_trim_lens
+                None if cap_trim_lens is None else accept_len + 1 + cap_trim_lens
             ),
             cap_lens=None if layout is None else layout.verify_lens.to(torch.int32),
             routed_experts_output=routed_experts_output,

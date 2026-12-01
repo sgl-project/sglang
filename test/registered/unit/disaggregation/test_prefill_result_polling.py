@@ -1023,7 +1023,8 @@ class _ForwardLaunched(Exception):
 
 
 class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
-    """Just enough Scheduler state for run_batch to reach the forward launch."""
+    """Just enough Scheduler state for run_batch to reach the forward launch,
+    and for process_prefill_chunk to send a chunk."""
 
     _on_step_launch = Scheduler._on_step_launch
 
@@ -1041,8 +1042,20 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
         self.transfer_backend = TransferBackend.MOONCAKE
         self.enable_staging = False
         self.enable_overlap = False
+        self.device_module = SimpleNamespace(Event=Mock)
+        self.forward_stream = object()
         self.token_to_kv_pool_allocator = SimpleNamespace(page_size=64)
-        self.send_kv_chunk = Mock()
+        # The wait event each send saw on its sender when it was issued.
+        self.send_wait_events = []
+        self.send_kv_chunk = Mock(
+            side_effect=lambda req, **kwargs: self.send_wait_events.append(
+                getattr(
+                    getattr(req, "disagg_kv_sender", None),
+                    "_next_send_wait_event",
+                    None,
+                )
+            )
+        )
 
     @property
     def is_generation(self):
@@ -1087,6 +1100,32 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                     )
                 else:
                     scheduler.send_kv_chunk.assert_not_called()
+
+
+class TestIntermediateChunkSend(CustomTestCase):
+    def test_pp_chunk_send_waits_on_its_own_microbatch_forward(self):
+        """Under PP the loop sends a chunk before it processes the result of
+        the microbatch that computed it, so that forward may still be writing
+        the KV; overlap defers the send to result processing instead."""
+        for pp_size, records in ((1, False), (2, True)):
+            scheduler = _EarlySendScheduler()
+            req = _Request(
+                prefix_len=0, extend_end=128, disagg_kv_sender=SimpleNamespace()
+            )
+            scheduler.chunked_req = req
+            scheduler.checkpoint_disagg_prefill = Mock()
+            scheduler.check_bootstrap = lambda req: True
+            with self.subTest(pp_size=pp_size), published_topology(pp_size=pp_size):
+                scheduler.process_prefill_chunk(
+                    last_batch=None,
+                    running_batch=SimpleNamespace(batch_is_full=True),
+                )
+                scheduler.send_kv_chunk.assert_called_once_with(req)
+                (wait_event,) = scheduler.send_wait_events
+                if records:
+                    wait_event.record.assert_called_once_with(scheduler.forward_stream)
+                else:
+                    self.assertIsNone(wait_event)
 
 
 if __name__ == "__main__":

@@ -3369,9 +3369,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     self._add_staging_outstanding(kv_chunk.room, 1)
                     kv_chunk.staging_counted = True
 
-                # Under overlap scheduling an early cached-prefix send can
-                # precede completion of the previous prefill forward. Wait on
-                # the worker, not the scheduler, before reading source KV.
+                # Under overlap scheduling or PP a send can precede completion
+                # of the prefill forward that writes its source KV (an early
+                # cached-prefix send under overlap, or an intermediate chunk
+                # under PP). Wait on the worker, not the scheduler, before
+                # reading source KV.
                 # A room that already failed skips the wait; the status check
                 # below then drops the chunk, including on an abort during it.
                 if kv_chunk.wait_event is not None:
