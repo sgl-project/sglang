@@ -429,7 +429,7 @@ class TestBuildSamplingKwargs(unittest.TestCase):
             _build_sampling_kwargs,
         )
 
-        named = {"quality": "exact", "guidance_scale_2": 3.5}
+        named = {"quality": "exact", "guidance_scale_2": 3.5, "flow_shift": 10.0}
         kwargs = _build_sampling_kwargs(self._make_request(**named))
         self.assertEqual({name: kwargs[name] for name in named}, named)
         # Unset, the key stays out and the model's own default applies.
