@@ -1568,7 +1568,9 @@ def reserve_trtllm_mxfp4_moe_workspace(
     if get_disagg().disaggregation_mode == "decode":
         return
     prefill_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
-    max_num_tokens = next_power_of_2(prefill_tokens * deployment_attn_dp_size())
+    # Under DWDP each rank runs MoE strictly on its own local tokens (no DP all-gather).
+    dp_scale = 1 if get_parallel().dwdp_size > 1 else deployment_attn_dp_size()
+    max_num_tokens = next_power_of_2(prefill_tokens * dp_scale)
     activation_type = (
         ActivationType.Situ
         if layer.moe_runner_config.activation == "situ"
@@ -1592,12 +1594,16 @@ def reserve_trtllm_mxfp4_moe_workspace(
     current = buffers.get(_MXFP4_MOE_WORKSPACE)
     if current is not None and current.numel() >= num_bytes:
         return
+    if current is not None:
+        del current
+        buffers.pop(_MXFP4_MOE_WORKSPACE, None)
+        torch.cuda.empty_cache()
     buffers[_MXFP4_MOE_WORKSPACE] = torch.empty(
         num_bytes, dtype=torch.uint8, device=layer.w13_weight.device
     )
     print_info_once(
         f"trtllm-gen MXFP4 MoE workspace reserved: {num_bytes / (1 << 30):.2f} GiB "
-        f"for {max_num_tokens} tokens"
+        f"for {max_num_tokens} tokens (local_experts={layer.num_local_experts})"
     )
 
 

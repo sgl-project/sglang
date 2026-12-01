@@ -144,6 +144,25 @@ class DwdpManager:
             )
         self._allgather_small_params(moe_layers, group, exclude=prefetched_names)
 
+        # Now that layer.num_local_experts == num_routed and weights point to full
+        # composite tensors, ensure any pre-reserved trtllm-gen MXFP4 workspace is
+        # large enough for the expanded local expert count.
+        qm = getattr(first_experts, "quant_method", None)
+        if qm is not None and hasattr(qm, "flashinfer_mxfp4_moe_precision"):
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                _MXFP4_MOE_WORKSPACE,
+                reserve_trtllm_mxfp4_moe_workspace,
+            )
+            from sglang.srt.runtime_context import get_resources
+
+            if _MXFP4_MOE_WORKSPACE in get_resources().buffers:
+                reserve_trtllm_mxfp4_moe_workspace(
+                    layer=first_experts,
+                    hidden_size=qm.hidden_size,
+                    intermediate_size=qm.intermediate_size_per_partition,
+                    precision=qm.flashinfer_mxfp4_moe_precision,
+                )
+
         # In attached Full DWDP mode (both --dwdp-size and --kda-dwdp-size active),
         # share the expert prefetch FIFO copy stream & SM TMA gather with KdaDwdp
         # so dense gathers execute in deadline order without competing asynchronously

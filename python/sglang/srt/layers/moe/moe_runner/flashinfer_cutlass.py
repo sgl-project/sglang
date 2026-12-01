@@ -176,8 +176,9 @@ def _cutlass_moe_tune_max_num_tokens(num_tokens: int) -> int:
     if get_disagg().disaggregation_mode == "decode":
         return next_power_of_2(num_tokens)
     prefill_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
+    dp_scale = 1 if get_parallel().dwdp_size > 1 else deployment_attn_dp_size()
     return min(
-        prefill_tokens * deployment_attn_dp_size(),
+        prefill_tokens * dp_scale,
         _FLASHINFER_DEFAULT_TUNE_MAX_NUM_TOKENS,
     )
 

@@ -18,7 +18,7 @@ from sglang.srt.utils.cuda_vmm_utils import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_PAGE_SIZE_MULTIPLIER = 32
+DEFAULT_PAGE_SIZE_MULTIPLIER = 8
 
 
 class PagePool:
