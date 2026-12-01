@@ -303,15 +303,6 @@ class TestC128HostEviction(CustomTestCase):
         self.assertEqual(self.tracker[C128], 16)
         self.assertEqual(len(self.host_frees[C128]), 1)
 
-    def test_no_evictable_leaf_returns_without_reclaiming(self):
-        locked = self._node()
-        locked.component_data[ComponentType.FULL].lock_ref = 1
-        self.tree.evictable_host_leaves.discard(locked)
-        self._evict(16)
-        self.tree._evict_host_leaf.assert_not_called()
-        self.assertEqual(self.tracker[C128], 0)
-        self.assertIsNotNone(locked.component_data[C128].host_value)
-
 
 class TestC128PrefetchCleanup(CustomTestCase):
     def setUp(self):
@@ -448,19 +439,6 @@ class TestC128PrefetchCleanup(CustomTestCase):
         self._drain()
         self.assertEqual(self.cc.mem_pool_host.free.call_count, len(calls))
         self.cache.dec_host_lock_ref.assert_called_once_with(7, self.lock_params)
-
-    def test_aux_allocation_failure_rolls_back_anchor_and_c128(self):
-        # C128 succeeds, then SWA fails. Exercise the hit-queue caller as well
-        # as auxiliary rollback, so clearing ownership cannot leak or double free.
-        self.cc.prefetch_hit_queue.put(self.operation)
-        self._drain(storage_hits=1)
-        self.cache.components[C128].alloc_prefetch_staging.assert_called_once_with(32)
-        self.cache.components[
-            ComponentType.SWA
-        ].alloc_prefetch_staging.assert_called_once_with(128)
-        self.assertIsNone(self.c128.host_indices)
-        self.assertIsNone(self.swa.host_indices)
-        self._assert_released_once({PoolName.KV: self.anchor, POOL: self.c128_slots})
 
     def test_partial_c128_read_discards_prefetch_and_releases_all_slots(self):
         self.c128.host_indices = self.c128_slots

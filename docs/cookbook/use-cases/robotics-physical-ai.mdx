@@ -41,6 +41,13 @@ An action policy runs inside the control loop. It takes camera frames, the robot
   >
     WAM. The DROID policy checkpoints of the Cosmos3 world-model family, in Nano and 4B Edge sizes. Future frames are denoised jointly with the action chunk; only the actions are returned.
   </Card>
+  <Card
+    title="Motubrain 2.0"
+    mode="card"
+    href="/cookbook/vla/GensPI/Motubrain-2.0"
+  >
+    WAM. Joint video-and-action diffusion policy with optional DA3 geometry conditioning, real-time chunking, standalone MXFP8 weights, and OpenPI WebSocket serving.
+  </Card>
 </CardGroup>
 
 ## World models and simulation

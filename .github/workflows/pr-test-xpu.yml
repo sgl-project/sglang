@@ -2,8 +2,8 @@ name: PR Test (XPU)
 
 on:
   schedule:
-    # Full run on main every 6 hours from 10:00 UTC (04/10/16/22 UTC).
-    - cron: '0 4,10,16,22 * * *'
+    # Full run on main every 3 hours (01/04/07/10/13/16/19/22 UTC).
+    - cron: '0 1-22/3 * * *'
   push:
     branches: [ main ]
   # The workflow file comes from the base branch, so a PR cannot edit the gate (pr-gate.yml,
@@ -26,9 +26,9 @@ on:
         default: false
 
 concurrency:
-  # Scheduled runs get a group of their own so pushes to main never cancel them.
-  # A PR keys on its number: under pull_request_target github.ref is the base branch.
-  group: pr-test-xpu-${{ github.event_name == 'schedule' && format('schedule-{0}', github.run_id) || github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || inputs.ref || github.ref }}
+  # Scheduled runs share one group so pushes never cancel them and a stalled runner holds at
+  # most one pending run. A PR keys on its number: under pull_request_target github.ref is the base.
+  group: pr-test-xpu-${{ github.event_name == 'schedule' && 'schedule' || github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || inputs.ref || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'workflow_call' && github.event_name != 'schedule' }}
 
 # Read-only for every job that runs PR code.
@@ -161,11 +161,12 @@ jobs:
     secrets: inherit
 
   # Runs the entire per-commit XPU test suite in one job (single install, single queue).
+  # Scheduled runs also run the diffusion suite here, saving a second container and install.
   extra-test-1-gpu-xpu:
     needs: [check-changes, pr-gate]
     if: needs.check-changes.outputs.main_package == 'true' && needs.pr-gate.outputs.opted-in != 'false'
-    # Scheduled runs need the pool label and sgl-ci-post-merge.
-    runs-on: ${{ github.event_name == 'schedule' && fromJSON('["intel-bmg", "sgl-ci-post-merge"]') || 'intel-bmg' }}
+    # Scheduled runs (both suites) need the multimodal pool label and sgl-ci-post-merge.
+    runs-on: ${{ github.event_name == 'schedule' && fromJSON('["bmg-multigen-models", "sgl-ci-post-merge"]') || 'intel-bmg' }}
     env:
       # Per-job name so parallel runners on one host never touch each other's container.
       CONTAINER_NAME: ci_sglang_xpu_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}
@@ -216,6 +217,7 @@ jobs:
           GITHUB_WORKSPACE: ${{ github.workspace }}
 
       - name: Install Dependency
+        id: install
         timeout-minutes: 60
         run: |
           # Bridge fix: install libssl-dev in the running container so the
@@ -235,12 +237,26 @@ jobs:
           docker exec -w /sglang-checkout/python "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache .
           docker exec "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache --no-deps xgrammar==0.1.33
 
+      # Single definition, reused by multimodal-gen-test-1-gpu-xpu below. Here it runs on
+      # schedule only, before the main suite while the GPU is fresh (it has a perf gate).
+      - &diffusion-tests
+        name: Run diffusion server tests (1-GPU)
+        if: ${{ github.job == 'multimodal-gen-test-1-gpu-xpu' || github.event_name == 'schedule' }}
+        timeout-minutes: 60
+        run: |
+          # xpu_b60.json is seeded with this flag on; without it the SYCL queue
+          # is deep enough that step timings record host enqueue, not device time.
+          docker exec -e SGLANG_IS_IN_CI=true -e SGLANG_DIFFUSION_SYNC_STAGE_PROFILING=1 "${CONTAINER_NAME}" bash -c "source /opt/venv/bin/activate && cd /sglang-checkout/python && python3 sglang/multimodal_gen/test/run_suite.py --suite 1-gpu-xpu ${{ github.event_name == 'schedule' && '--continue-on-error' || '' }}"
+
       - name: Install checkpoint-engine extra (optional; tests skip if unavailable)
+        # Run even if the scheduled diffusion step failed.
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         continue-on-error: true
         run: |
           docker exec -w /sglang-checkout/python "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache ".[checkpoint-engine]"
 
       - name: Run tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         # Old stage-a (30) + stage-b (120) = 150; +20% headroom for --enable-retry.
         timeout-minutes: 180
         env:
@@ -298,9 +314,9 @@ jobs:
   # ==================== Multimodal Gen ==================== #
   multimodal-gen-test-1-gpu-xpu:
     needs: [check-changes, pr-gate]
-    if: needs.check-changes.outputs.multimodal_gen == 'true' && needs.pr-gate.outputs.opted-in != 'false'
-    # Scheduled runs need the pool label and sgl-ci-post-merge.
-    runs-on: ${{ github.event_name == 'schedule' && fromJSON('["bmg-multigen-models", "sgl-ci-post-merge"]') || 'bmg-multigen-models' }}
+    # Scheduled runs cover this suite inside extra-test-1-gpu-xpu.
+    if: needs.check-changes.outputs.multimodal_gen == 'true' && needs.pr-gate.outputs.opted-in != 'false' && github.event_name != 'schedule'
+    runs-on: bmg-multigen-models
     env:
       # Per-job name so parallel runners on one host never touch each other's container.
       CONTAINER_NAME: ci_sglang_xpu_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}
@@ -366,12 +382,7 @@ jobs:
           docker exec -w /sglang-checkout/python "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache .
           docker exec "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache --no-deps xgrammar==0.1.33
 
-      - name: Run diffusion server tests (1-GPU)
-        timeout-minutes: 60
-        run: |
-          # xpu_b60.json is seeded with this flag on; without it the SYCL queue
-          # is deep enough that step timings record host enqueue, not device time.
-          docker exec -e SGLANG_IS_IN_CI=true -e SGLANG_DIFFUSION_SYNC_STAGE_PROFILING=1 "${CONTAINER_NAME}" bash -c "source /opt/venv/bin/activate && cd /sglang-checkout/python && python3 sglang/multimodal_gen/test/run_suite.py --suite 1-gpu-xpu ${{ github.event_name == 'schedule' && '--continue-on-error' || '' }}"
+      - *diffusion-tests
 
       - name: Cleanup container
         if: always()
