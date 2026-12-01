@@ -8,7 +8,7 @@ import torch
 from llguidance import LLTokenizer, grammar_from
 
 from sglang.srt.constrained.llguidance_backend import GuidanceGrammar
-from sglang.srt.speculative.spec_utils import traverse_tree
+from sglang.srt.sampling.grammar_mask import traverse_tree
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 

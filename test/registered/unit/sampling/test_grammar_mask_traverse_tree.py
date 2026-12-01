@@ -1,4 +1,4 @@
-"""Regression test for spec_utils.traverse_tree calling xgrammar with tensors.
+"""Regression test for grammar_mask.traverse_tree calling xgrammar with tensors.
 
 xgrammar 0.2.0 tightened its FFI binding and rejects 0-d tensors where Python
 ints are expected. The dfs in traverse_tree recurses with `retrieve_next_token[curr]`
@@ -11,8 +11,8 @@ from unittest.mock import MagicMock
 
 import torch
 
+from sglang.srt.sampling.grammar_mask import traverse_tree
 from sglang.srt.speculative.host_verify_tree import HostVerifyTree
-from sglang.srt.speculative.spec_utils import traverse_tree
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")

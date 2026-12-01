@@ -46,7 +46,10 @@ from sglang.srt.sampling.custom_logit_processor import (
     apply_custom_logit_processor,
     first_row_only_indices,
 )
-from sglang.srt.sampling.grammar_mask import apply_grammar_mask
+from sglang.srt.sampling.grammar_mask import (
+    apply_grammar_mask,
+    build_grammar_vocab_mask,
+)
 from sglang.srt.sampling.logit_bias import apply_logit_bias
 from sglang.srt.utils.async_probe import (
     maybe_detect_inf,
@@ -360,9 +363,6 @@ class VerifyStep(msgspec.Struct):
         maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
         if tree is None:
             return
-        # Lazy: spec_utils imports the scheduler stack.
-        from sglang.srt.speculative.spec_utils import build_grammar_vocab_mask
-
         batch = self.batch
         if self.facts.grammar:
             self.grammar_mask = build_grammar_vocab_mask(
