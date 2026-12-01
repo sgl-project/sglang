@@ -40,6 +40,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization import QuantizationConfig
 from sglang.multimodal_gen.runtime.layers.utils import get_group_rank, get_group_size
 from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import load_stacked_weight
@@ -64,7 +65,8 @@ class AttentionType:
 
 @dataclass
 class AttentionMetadata:
-    attn_bias: torch.Tensor
+    attn_bias: torch.Tensor | None
+    relative_buckets: torch.Tensor | None = None
 
 
 class T5LayerNorm(nn.Module):
@@ -363,7 +365,30 @@ class T5Attention(nn.Module):
             # The bias term is computed on longest sequence in batch. Biases
             # for shorter sequences are slices of the longest.
             assert self.attn_type == AttentionType.ENCODER
-            attn_bias = self.compute_bias(seq_len, seq_len).repeat(num_seqs, 1, 1, 1)
+            buckets = attn_metadata.relative_buckets
+            embedding = self.relative_attention_bias
+            weight = getattr(embedding, "weight", None)
+            if (
+                buckets is not None
+                and self.tp_world_size == 1
+                and type(embedding) is VocabParallelEmbedding
+                and isinstance(embedding.quant_method, UnquantizedEmbeddingMethod)
+                and weight is not None
+                and weight.device == q.device == buckets.device
+                and weight.dtype == q.dtype == torch.bfloat16
+                and weight.shape == (self.relative_attention_num_buckets, self.n_heads)
+                and weight.is_contiguous()
+            ):
+                from sglang.kernels.ops.diffusion.attention.umt5_relative_bias import (
+                    masked_relative_bias,
+                )
+
+                attn_bias = masked_relative_bias(weight, buckets, attention_mask)
+                attention_mask = None  # the kernel already filled the padded keys
+            else:
+                attn_bias = self.compute_bias(seq_len, seq_len).repeat(
+                    num_seqs, 1, 1, 1
+                )
             attn_metadata.attn_bias = attn_bias
         else:
             # Encoder/Decoder Self-Attention Layer, attn bias already cached.
@@ -639,6 +664,27 @@ class UMT5EncoderModel(TextEncoder):
         **kwargs,
     ) -> BaseEncoderOutput:
         attn_metadata = AttentionMetadata(None)
+        if (
+            current_platform.is_cuda()
+            and not torch.compiler.is_compiling()
+            and not torch.is_grad_enabled()
+            and attention_mask is not None
+            and attention_mask.is_cuda
+            and attention_mask.ndim == 2
+            and input_ids is not None
+            and attention_mask.shape == input_ids.shape
+            and 0 < attention_mask.shape[1] < 65536
+            and 0 < attention_mask.shape[0] * self.config.num_heads < 65536
+        ):
+            # Each layer learns different bias values, but uses the same bucket
+            # for a given key-query offset. Keep the 2L-1 indices for this call.
+            length = attention_mask.shape[1]
+            offsets = torch.arange(1 - length, length, device=attention_mask.device)
+            attn_metadata.relative_buckets = T5Attention._relative_position_bucket(
+                offsets,
+                num_buckets=self.config.relative_attention_num_buckets,
+                max_distance=self.config.relative_attention_max_distance,
+            )
         hidden_states = self.encoder(
             input_ids=input_ids,
             attention_mask=attention_mask,
