@@ -79,7 +79,12 @@ def _verify(batch, grammar_mask=None):
 def _run(verify, verify_input, logits_output):
     """`VerifyStep.run` up to its accept: each test stops inside the stages."""
     verify.run(
-        logits_output, tree=verify_input, host_tree=None, barrier=None, accept_core=None
+        logits_output,
+        draft_tokens=verify_input.draft_token.reshape(-1, verify_input.draft_token_num),
+        tree=verify_input,
+        host_tree=None,
+        barrier=None,
+        accept_core=None,
     )
 
 
@@ -95,7 +100,6 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         step = _step(1)
         batch = SimpleNamespace(
             device="cpu",
-            seq_lens=torch.tensor([4]),
             sampling_info=SimpleNamespace(
                 step_penalties=step, facts=SamplingFacts(penalties=True)
             ),
@@ -168,7 +172,6 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         )
         batch = SimpleNamespace(
             device="cpu",
-            seq_lens=torch.tensor([4, 4]),
             sampling_info=info,
             forward_mode=SimpleNamespace(is_idle=lambda: False),
         )
