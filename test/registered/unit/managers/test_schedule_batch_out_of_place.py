@@ -13,8 +13,8 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers import schedule_batch  # noqa: E402
+from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.schedule_batch import (  # noqa: E402
-    Req,
     ScheduleBatch,
     split_cached_prefix_by_tier,
 )

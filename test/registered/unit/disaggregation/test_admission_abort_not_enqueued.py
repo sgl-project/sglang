@@ -30,8 +30,8 @@ import torch
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
 from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
 from sglang.srt.disaggregation.utils import is_unadmitted_reject
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -135,7 +135,7 @@ class TestAdmissionAbortNotEnqueued(CustomTestCase):
         # set_finish_with_abort() logs on TP rank 0, and ParallelContext.tp_rank
         # reads through to the live process group -- none exists here.
         p = patch(
-            "sglang.srt.managers.schedule_batch.get_parallel",
+            "sglang.srt.managers.req.get_parallel",
             return_value=SimpleNamespace(tp_rank=0),
         )
         p.start()

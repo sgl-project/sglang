@@ -18,12 +18,12 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
     FINISH_LENGTH,
     FINISH_MATCHED_STR,
     FINISH_MATCHED_TOKEN,
 )
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 
@@ -172,7 +172,7 @@ class TestSpecOvershootCacheLen(CustomTestCase):
         req = _make_req([101, 102], max_new_tokens=10, vocab_size=10_000)
         req.kv.kv_committed_len = 100
         req.kv.kv_allocated_len = 100
-        with mock.patch("sglang.srt.managers.schedule_batch.get_parallel") as gp:
+        with mock.patch("sglang.srt.managers.req.get_parallel") as gp:
             gp().tp_rank = 0
             req.set_finish_with_abort("boom")
         self.assertIsNone(req.finished_len)

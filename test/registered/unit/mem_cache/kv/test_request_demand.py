@@ -9,8 +9,8 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_batch import (
-    ReqKvInfo,
     ScheduleBatch,
     branch_checkpoint,
     prefill_checkpoint_boundary,

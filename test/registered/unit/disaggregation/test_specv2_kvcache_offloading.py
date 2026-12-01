@@ -19,7 +19,7 @@ from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     OffloadedState,
 )
 from sglang.srt.managers.cache_controller import HiCacheAck
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )

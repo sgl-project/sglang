@@ -804,10 +804,9 @@ class TestReasonerGrammarBackend(CustomTestCase):
                 )
                 self.assertIs(grammar, backend._dispatch_result)
 
-    def test_inkling_scheduler_uses_native_reasoning_end(self):
+    def _init_scheduler_tokenizer(self, tokenizer, reasoning_parser):
         from sglang.srt.managers.scheduler import Scheduler
 
-        tokenizer = _DummyTokenizer({END_MESSAGE: [27, 91, 406, 62, 65752, 91, 29]})
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.server_args = SimpleNamespace(skip_tokenizer_init=False)
         scheduler.skip_tokenizer_init = False
@@ -818,7 +817,7 @@ class TestReasonerGrammarBackend(CustomTestCase):
             tokenizer_path="unused",
             tokenizer_mode="auto",
             tokenizer_backend="default",
-            reasoning_parser="inkling",
+            reasoning_parser=reasoning_parser,
         )
         with (
             patch(
@@ -831,11 +830,33 @@ class TestReasonerGrammarBackend(CustomTestCase):
             ),
         ):
             scheduler.init_tokenizer()
+        return scheduler.model_config
 
+    def test_inkling_scheduler_uses_native_reasoning_end(self):
+        tokenizer = _DummyTokenizer({END_MESSAGE: [27, 91, 406, 62, 65752, 91, 29]})
+        config = self._init_scheduler_tokenizer(tokenizer, "inkling")
         self.assertEqual(
-            scheduler.model_config.think_end_ids,
+            config.think_end_ids,
             [INKLING_SPECIAL_TOKEN_IDS[END_MESSAGE]],
         )
+
+    def test_scheduler_records_response_template_lookahead(self):
+        """The scheduler counts reasoning up to the tool opener the closer looks ahead to."""
+        vocab = {"</think>": 248069, "<tool_call>": 248058}
+        tokenizer = _DummyTokenizer({text: [token] for text, token in vocab.items()})
+        tokenizer.get_added_vocab = lambda: vocab
+        tokenizer.response_template = {
+            "start_anchor": "<assistant>",
+            "fields": {
+                "thinking": {
+                    "open": "<think>",
+                    "close_pattern": "</think>|(?=<tool_call>)",
+                }
+            },
+        }
+        config = self._init_scheduler_tokenizer(tokenizer, "response_template")
+        self.assertEqual(config.think_end_ids, [248069])
+        self.assertEqual(config.think_end_lookahead_id, 248058)
 
     def test_response_template_reasoning_gives_the_thinking_opener(self):
         """Output that skips the reasoning must not escape the grammar for want of a
