@@ -4155,6 +4155,31 @@ class TestPrefillTokenBudget(CustomTestCase):
 
 
 class TestDecodeCudaGraphCeilingByMemoryTier(CustomTestCase):
+    def test_empty_decode_batch_sizes_report_the_config_field(self):
+        for device in ("cpu", "cuda"):
+            with self.subTest(device=device):
+                args = ServerArgs(
+                    model_path="dummy",
+                    device=device,
+                    mem_fraction_static=0.8,
+                    cuda_graph_config=CudaGraphConfig(decode=PhaseConfig(bs=[])),
+                )
+                with (
+                    patch(
+                        "sglang.srt.arg_groups.memory_hook.use_mla_backend",
+                        return_value=False,
+                    ),
+                    patch(
+                        "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                        return_value=20 * 1024,
+                    ),
+                    self.assertRaisesRegex(
+                        ValueError,
+                        r"cuda_graph_config\.decode\.bs must be a non-empty list",
+                    ),
+                ):
+                    handle_gpu_memory_settings(args)
+
     def _resolve_decode(self, gpu_mem_mb, tp_size, max_bs=None, **overrides):
         args = ServerArgs(
             model_path="dummy",
