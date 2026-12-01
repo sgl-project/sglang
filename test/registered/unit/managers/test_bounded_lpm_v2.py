@@ -2,7 +2,7 @@ import unittest
 from array import array
 from unittest.mock import patch
 
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_policy import (
     WAITING_PREFIX_REFRESH_INTERVAL,
     SchedulePolicy,
