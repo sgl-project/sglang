@@ -107,11 +107,12 @@ class SystemOneServing(OpenAIServingDecisions):
             and self.decision_config is not None
             and self.decision_config.get("format_version")
             == DECISION_FORMAT_VERSION_JOINT
-            and request.chat_template_kwargs
+            and (request.chat_template_kwargs or self.default_chat_template_kwargs)
         ):
             return (
                 f"{self.route} renders the protocol-v4 prompt this checkpoint "
-                "was trained with, which takes no chat_template_kwargs"
+                "was trained with, which takes no request-level or server-default "
+                "chat_template_kwargs"
             )
         return error
 

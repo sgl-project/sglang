@@ -565,16 +565,58 @@ class TestSystemOne(unittest.IsolatedAsyncioTestCase):
             "token_ids": self.tokenizer.convert_tokens_to_ids(codes),
             "temperature": 1.0,
         }
-        request = _systemone_request(
-            {"q": {"type": "noul", "instructions": "x"}},
-            chat_template_kwargs={"custom": "changed"},
-        )
+        request = _systemone_request({"q": {"type": "noul", "instructions": "x"}})
+        server_default = self._serving(manager)
+        server_default.default_chat_template_kwargs = {
+            "chat_template": "{{ messages[-1]['content'] }}"
+        }
+        for case, serving, body in (
+            (
+                "request override",
+                self._serving(manager),
+                request.model_copy(
+                    update={"chat_template_kwargs": {"custom": "changed"}}
+                ),
+            ),
+            (
+                "server default override",
+                server_default,
+                request,
+            ),
+        ):
+            with self.subTest(case):
+                response = await serving.handle_request(body, None)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(
+                    "takes no request-level or server-default chat_template_kwargs",
+                    json.loads(response.body)["message"],
+                )
+                self.assertEqual(manager.requests, [])
+
+    async def test_v2_prompt_over_the_request_limit_is_refused_before_truncation(self):
+        manager = ScoringManager(self.tokenizer)
+        codes = ["A", "B"]
+        manager.model_config.decision_config = {
+            "format_version": 2,
+            "codes": codes,
+            "token_ids": self.tokenizer.convert_tokens_to_ids(codes),
+            "temperature": 1.0,
+        }
+        request = _systemone_request({"q": {"type": "noul", "instructions": "x"}})
         response = await self._serving(manager).handle_request(request, None)
-        self.assertEqual(response.status_code, 400)
-        self.assertIn(
-            "takes no chat_template_kwargs", json.loads(response.body)["message"]
+        self.assertEqual(response.status_code, 200, response.body)
+        prompt_len = len(manager.requests[0].input_ids[0])
+
+        truncated = ScoringManager(
+            self.tokenizer,
+            max_req_input_len=prompt_len - 1,
+            allow_auto_truncate=True,
         )
-        self.assertEqual(manager.requests, [])
+        truncated.model_config.decision_config = manager.model_config.decision_config
+        response = await self._serving(truncated).handle_request(request, None)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("does not fit", json.loads(response.body)["message"])
+        self.assertEqual(truncated.requests, [])
 
     async def test_answers_equal_v1_decisions_bit_for_bit(self):
         legend_level = {"label": "Angry"}
