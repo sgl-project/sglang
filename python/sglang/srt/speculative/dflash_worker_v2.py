@@ -3039,6 +3039,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 pp_proxy_tensors=pp_proxy_tensors,
                 capture_hidden_mode=CaptureHiddenMode.FULL,
                 return_iteration_ids=True,
+                before_sample=(
+                    grammar_barrier if batch.mixed_decode_rows_have_grammar() else None
+                ),
             )
             iteration_ids, batch_output.iteration_ids = batch_output.iteration_ids, None
 

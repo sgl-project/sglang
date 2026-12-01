@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
 
@@ -667,6 +667,7 @@ class TpModelWorker(BaseTpWorker):
         capture_hidden_mode: Optional[CaptureHiddenMode] = None,
         pp_loras: Optional[set[Optional[str]]] = None,
         return_iteration_ids: bool = False,
+        before_sample: Optional[Callable[[], None]] = None,
         input_ids_from_graph: bool = False,
     ) -> GenerationBatchResult:
         # Get forward batch from schedule batch
@@ -726,6 +727,11 @@ class TpModelWorker(BaseTpWorker):
                 pp_proxy_tensors=pp_proxy_tensors,
             )
             logits_output, can_run_cuda_graph = out.logits_output, out.can_run_graph
+            if before_sample is not None:
+                # Host work that must precede sampling (e.g. the grammar barrier).
+                # Here, ahead of every branch that returns, so no sampling path can
+                # skip it; it overlaps the forward launched above.
+                before_sample()
             if folded is not None:
                 from sglang.srt.model_executor.encoder_swa_replay import (
                     drop_folded_rows,
