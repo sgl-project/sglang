@@ -740,6 +740,7 @@ class UnifiedRadixCache(BasePrefixCache):
             self.buffer_pipeline.begin_insert_walk()
         # External linker offloads (BackupKV) issued by this insert carry its session.
         self.insert_session_id = params.session_id
+        self._note_release()
         # Pump the resumable insert, applying each step's actions at its barrier.
         try:
             step = self.tree_core.begin_insert(params)
@@ -1405,6 +1406,15 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.disable:
             return DecLockRefResult()
         return self.tree_core.dec_lock_ref(node_id, params, skip_swa)
+
+    def _note_release(self) -> None:
+        """SGLANG_HICACHE_WRITE_BACK_RELEASE_FENCE (cache_controller.py): an insert hands rows
+        to the tree; only forwards already enqueued can still write them (a finished request's
+        last token, an in-flight chunk). Later forwards only read tree rows, and a lock / unlock
+        adds no writer, so the event at the latest insert covers every write-back victim."""
+        cc = self.cache_controller
+        if cc is not None and cc.release_fence and self.buffer_pipeline is None:
+            cc.note_release()
 
     def lock(
         self, node_id: NodeId, skip_lock_components: Sequence[ComponentType] = ()
@@ -4262,6 +4272,9 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
             return
 
+        cc = self.cache_controller
+        if cc is not None and getattr(cc, "s11_wants_epochs", False):
+            cc.s11_step(self.tree_core)
         # Reap the previous round's PP-sync sends before issuing new ones.
         self._drain_async_work()
         # Backups queued outside process_batch_result: the chunked-prefill stash

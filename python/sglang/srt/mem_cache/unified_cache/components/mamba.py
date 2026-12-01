@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Callable, Optional, Sequence
@@ -198,6 +199,76 @@ class _HostOnlyCheckpointStats:
 
 
 _HOST_ONLY_STATS = _HostOnlyCheckpointStats()
+
+
+def _env_on(name: str) -> bool:
+    return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+# SGLANG_S8_MAMBA_SNAPSHOT_D2H (default off): a host-only checkpoint of a request
+# that keeps running is first copied device-to-device into a spare state slot on
+# the forward stream (tens of us), and the D2H reads that slot. The next forward
+# then no longer waits for the D2H (stock: forward_stream.wait_event(done), which
+# puts the ~0.5 ms/state copy between two forwards). Same bytes reach the host.
+_S8_SNAPSHOT = _env_on("SGLANG_S8_MAMBA_SNAPSHOT_D2H")
+# SGLANG_S8_MAMBA_SNAPSHOT_VERIFY=N (debug, syncs): the first N snapshot copies
+# also run the stock copy into a second host slot; both land, then compare bytes.
+_S8_VERIFY = int(os.environ.get("SGLANG_S8_MAMBA_SNAPSHOT_VERIFY", "0") or 0)
+# SGLANG_S8_MAMBA_SNAPSHOT_FUSED (default off): copy each tensor's slot rows with one
+# launch of the row-copy kernel slot_state_copy already JIT-builds (over a
+# [layers * slots, row words] view) instead of an index_select + index_copy_ pair.
+_S8_FUSED = _env_on("SGLANG_S8_MAMBA_SNAPSHOT_FUSED")
+# SGLANG_S8_MAMBA_SNAPSHOT_TIMING (debug): device time of each snapshot, logged with the stats.
+_S8_TIMING = _env_on("SGLANG_S8_MAMBA_SNAPSHOT_TIMING")
+_S8_STATS = {"snap": 0, "no_slot": 0, "verified": 0, "mismatch": 0}
+_S8_SNAP_MS: list = []
+_S8_PENDING: list = []
+_S8_LAYOUT_LOGGED = [False]
+
+
+def _s8_note(key: str) -> None:
+    _S8_STATS[key] += 1
+    n = sum(_S8_STATS.values())
+    if n & (n - 1) == 0:
+        keep = []
+        for a, b in _S8_PENDING:
+            if b.query():
+                _S8_SNAP_MS.append(a.elapsed_time(b))
+            else:
+                keep.append((a, b))
+        _S8_PENDING[:] = keep[-_STATS_SAMPLES:]
+        ys = sorted(_S8_SNAP_MS[-_STATS_SAMPLES:])
+        timing = (
+            f" snapshot device ms n={len(ys)} p50={ys[len(ys) // 2]:.3f} "
+            f"p90={ys[int(0.9 * (len(ys) - 1))]:.3f} max={ys[-1]:.3f}"
+            if ys
+            else ""
+        )
+        logger.info("S8 mamba snapshot D2H: %s%s", _S8_STATS, timing)
+
+
+def _s8_copy_rows(t: torch.Tensor, slot_dim: int, src: torch.Tensor, dst: torch.Tensor) -> None:
+    """t[..., dst, ...] = t[..., src, ...] along ``slot_dim`` (0 or 1), bitwise."""
+    if _S8_FUSED and t.is_contiguous() and t.numel() > 0:
+        from sglang.srt.mem_cache.pool_host import slot_state_copy
+
+        lead = 1 if slot_dim == 0 else t.shape[0]
+        slots = t.shape[slot_dim]
+        words = slot_state_copy._words(t.reshape(lead * slots, -1))
+        if words is not None:
+            if lead > 1:
+                base = torch.arange(lead, device=t.device, dtype=torch.long) * slots
+                src_i, dst_i = base + src, base + dst
+            else:
+                src_i, dst_i = src, dst
+            row = words.shape[1]
+            block = slot_state_copy._BLOCK
+            grid = (src_i.numel(), slot_state_copy.triton_cdiv(row, block))
+            slot_state_copy._kernel()[grid](
+                words, words, src_i, dst_i, ROW=row, BLOCK=block, num_warps=4
+            )
+            return
+    t.index_copy_(slot_dim, dst, t.index_select(slot_dim, src))
 
 
 class MambaComponent(TreeComponent):
@@ -414,23 +485,143 @@ class MambaComponent(TreeComponent):
             insert_params.mamba_host_src_freed
             and insert_params.mamba_host_src_keep_idx is not None
         )
+        snap = None
+        if _S8_SNAPSHOT and not insert_params.mamba_host_src_freed:
+            snap = self._s8_snapshot(device_indices)
         try:
-            done = self._backup_mamba_slot(
-                host_indices,
-                device_indices,
-                producer_in_flight=insert_params.mamba_host_src_in_flight,
-                source_freed=insert_params.mamba_host_src_freed and not park,
-                parked=park,
-            )
+            if snap is not None:
+                # The spare slot holds the bytes now; park it until its D2H lands.
+                done = self._backup_mamba_slot(
+                    host_indices,
+                    snap[0],
+                    producer_in_flight=insert_params.mamba_host_src_in_flight,
+                    source_freed=False,
+                    parked=True,
+                    after_event=snap[1],
+                )
+            else:
+                done = self._backup_mamba_slot(
+                    host_indices,
+                    device_indices,
+                    producer_in_flight=insert_params.mamba_host_src_in_flight,
+                    source_freed=insert_params.mamba_host_src_freed and not park,
+                    parked=park,
+                )
         except Exception:
             self.free_host_values([host_indices])
+            if snap is not None:
+                snap[1].synchronize()
+                storage, sub_pool = self._state()
+                storage.free_state_slots(sub_pool, snap[0])
             raise
-        if park:
+        if snap is not None:
+            self._parked.append((self._step, snap[0].clone(), done))
+            if _S8_STATS["verified"] < _S8_VERIFY:
+                self._s8_verify(host_indices, device_indices, insert_params, done)
+        elif park:
             self._parked.append((self._step, slot.reshape(-1).clone(), done))
             insert_params.mamba_keep_idx = insert_params.mamba_host_src_keep_idx
             insert_params.mamba_host_parked = True
         insert_params.mamba_host_value = host_indices
         insert_params.mamba_host_src = None
+
+    def _s8_snapshot(self, src: torch.Tensor):
+        """(spare slot ids, event): ``src``'s checkpoint rows, exactly the ones
+        MambaPoolHost.backup_from_device_all_layer reads, copied into a spare
+        state slot on the forward stream after every forward queued so far; or
+        None (no spare slot, no fence stream): the stock copy runs."""
+        from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
+        from sglang.srt.speculative import post_verify_late_join
+
+        controller = self.cache.cache_controller
+        forward_stream = None if controller is None else controller.write_fence_stream
+        if forward_stream is None or controller.l2_transfer_engine is None:
+            return None
+        entry = controller.mem_pool_host.entry_map.get(PoolName.MAMBA)
+        if entry is None:
+            return None
+        storage, sub_pool = self._state()
+        spare = storage.take_state_slots(sub_pool, 1)
+        if spare is None:
+            _s8_note("no_slot")
+            return None
+        spare = spare.reshape(-1).to(dtype=torch.int64)
+        host_pool = entry.host_pool
+        # The slot ids come from the scheduling stream; a pending post-verify
+        # commit may still write the source (as start_writing orders the D2H).
+        forward_stream.wait_stream(torch.cuda.current_stream())
+        post_verify_late_join.wait("hicache_write", stream=forward_stream)
+        with torch.cuda.stream(forward_stream):
+            rows = [
+                L2TransferEngine._resolve_device_indices(
+                    L2Transfer(
+                        host_pool=host_pool,
+                        device_pool=entry.device_pool,
+                        host_indices=None,
+                        device_indices=ids,
+                        device_translate=entry.device_translate,
+                    )
+                ).to(device=host_pool._buffer_device, dtype=torch.int64)
+                for ids in (src, spare)
+            ]
+            src_rows, dst_rows = rows
+            if _S8_TIMING:
+                t0 = torch.cuda.Event(enable_timing=True)
+                t0.record()
+            infos = (host_pool.buffer_info, *host_pool.mtp_draft_buffer_infos)
+            tensors = []
+            if host_pool.temporal_state_elem_size > 0:
+                tensors += [(info.temporal, 1) for info in infos]
+            for i in range(len(host_pool.conv_state_shapes)):
+                tensors += [(info.conv[i], 1) for info in infos]
+            tensors += [(buf, 0) for buf in host_pool.slot_state_device_tensors]
+            if not _S8_LAYOUT_LOGGED[0]:
+                _S8_LAYOUT_LOGGED[0] = True
+                logger.info(
+                    "S8 mamba snapshot tensors (fused=%s): %s",
+                    _S8_FUSED,
+                    [(tuple(t.shape), str(t.dtype), t.is_contiguous(), d) for t, d in tensors],
+                )
+            for t, slot_dim in tensors:
+                _s8_copy_rows(t, slot_dim, src_rows, dst_rows)
+            copied = torch.cuda.Event(enable_timing=_S8_TIMING)
+            copied.record()
+            if _S8_TIMING:
+                _S8_PENDING.append((t0, copied))
+        _s8_note("snap")
+        return spare, copied
+
+    def _s8_verify(self, host_indices, device_indices, insert_params, done) -> None:
+        """Debug: the stock copy of the same source into a second host slot (with
+        the stock forward fence); wait for both and compare the host bytes."""
+        host_pool = self._mamba_pool_host
+        second = host_pool.alloc(1)
+        if second is None:
+            return
+        try:
+            stock_done = self._backup_mamba_slot(
+                second,
+                device_indices,
+                producer_in_flight=insert_params.mamba_host_src_in_flight,
+                source_freed=False,
+            )
+            done.synchronize()
+            stock_done.synchronize()
+            a, b = int(host_indices.reshape(-1)[0]), int(second.reshape(-1)[0])
+            # page_first host buffers put the slot on axis 0, layer_first on 1.
+            axis = 0 if host_pool.layout in ("page_first", "page_first_direct") else 1
+            same = all(
+                torch.equal(buf.select(axis, a), buf.select(axis, b))
+                for buf in (host_pool.temporal_buffer, *host_pool.conv_buffer)
+            ) and all(
+                torch.equal(buf[a], buf[b]) for buf in host_pool.slot_state_buffers
+            )
+        finally:
+            host_pool.free(second)
+        _s8_note("verified")
+        if not same:
+            _s8_note("mismatch")
+            logger.warning("S8 mamba snapshot D2H: host bytes differ from the stock copy")
 
     def parked_slot_count(self) -> int:
         return sum(int(slot.numel()) for _, slot, _ in self._parked)
@@ -464,6 +655,7 @@ class MambaComponent(TreeComponent):
         producer_in_flight: bool,
         source_freed: bool,
         parked: bool = False,
+        after_event=None,
     ):
         from sglang.srt.managers.cache_controller import CacheOperation
         from sglang.srt.speculative import post_verify_late_join
@@ -482,6 +674,8 @@ class MambaComponent(TreeComponent):
         post_verify_late_join.wait("hicache_write", stream=d2h)
         if producer_in_flight and forward_stream is not None:
             d2h.wait_stream(forward_stream)
+        if after_event is not None:
+            d2h.wait_event(after_event)
         transfer = PoolTransfer(
             name=PoolName.MAMBA,
             host_indices=host_indices,
