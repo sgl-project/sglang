@@ -160,6 +160,7 @@ def _build_plan(tokenizer):
     """Return (backend, specials_added, pattern, normalized_pattern, intra)
     or None."""
     try:
+        from tokenizers.processors import PostProcessor
         from transformers import PreTrainedTokenizerBase
     except ImportError:
         return None
@@ -200,16 +201,12 @@ def _build_plan(tokenizer):
     if pattern is None and npattern is None and intra is None:
         return None
     pp = backend.post_processor
-    if pp is not None:
-        num_special = getattr(pp, "num_special_tokens_to_add", None)
-        if not callable(num_special):
-            return None
-        try:
-            specials_added = num_special(False)
-        except Exception:
-            return None
-    else:
+    if pp is None:
         specials_added = 0
+    elif isinstance(pp, PostProcessor):
+        specials_added = pp.num_special_tokens_to_add(False)
+    else:
+        return None
     return backend, specials_added, pattern, npattern, intra
 
 
