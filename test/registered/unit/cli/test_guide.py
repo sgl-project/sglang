@@ -241,6 +241,15 @@ class TestCliGuide(CustomTestCase):
                     _launch_argv(command_argv(recipe["command"])),
                 )
 
+    def test_hardware_detection_prefers_the_most_specific_name(self):
+        for device_name, expected in (
+            ("NVIDIA H20-3E", ("h20-3e",)),
+            ("NVIDIA H200", ("h200",)),
+            ("NVIDIA H20", ("h20",)),
+        ):
+            with self.subTest(device_name):
+                self.assertEqual(guide._hardware_ids(device_name), expected)
+
     def test_dry_run_prints_without_launching(self):
         recipe = _recipe(QWEN, "h200", "low-latency")
         for answers in (None, []):
