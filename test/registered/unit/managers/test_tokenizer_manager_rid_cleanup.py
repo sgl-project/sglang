@@ -56,7 +56,9 @@ from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk  # noqa: E402
 from sglang.srt.state_capturer.routed_experts_codec import (  # noqa: E402
     BASE64_INT32,
+    ZSTD,
     RoutedExpertsEncoder,
+    decode_routed_experts,
 )
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
@@ -533,8 +535,9 @@ class TestOutputStoreFinalization(unittest.IsolatedAsyncioTestCase, CustomTestCa
         self.tm.request_metrics_exporter_manager.exporter_enabled.return_value = False
         self.store = _FakeOutputStore()
         self.tm.output_store = self.store
-        # The scheduler sends routed experts as numpy rows.
-        self.routed_experts = np.arange(4, dtype=np.int32).reshape(2, 1, 2)
+        # With --routed-experts-encoding zstd the scheduler sends narrow numpy rows.
+        self.tm.routed_experts_encoder = RoutedExpertsEncoder(ZSTD)
+        self.routed_experts = np.arange(4, dtype=np.uint8).reshape(2, 1, 2)
         self.indexer_topk = torch.arange(24, dtype=torch.int32).reshape(2, 3, 4)
 
     def _state(self, rid, *, via_store):
@@ -624,9 +627,8 @@ class TestOutputStoreFinalization(unittest.IsolatedAsyncioTestCase, CustomTestCa
         await self.tm._handle_batch_output(self._batch("inline_rid"))
 
         meta_info = state.out_list[-1]["meta_info"]
-        self.assertEqual(
-            meta_info["routed_experts"],
-            pybase64.b64encode(self.routed_experts.tobytes()).decode("utf-8"),
+        np.testing.assert_array_equal(
+            decode_routed_experts(meta_info["routed_experts"]), self.routed_experts
         )
         self.assertEqual(
             meta_info["indexer_topk"],
