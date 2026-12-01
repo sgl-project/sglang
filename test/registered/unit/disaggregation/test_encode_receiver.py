@@ -9,12 +9,38 @@ from sglang.srt.disaggregation.encoder.receiver import (
     MMReceiverHTTP,
     WaitingMMRequestStatus,
 )
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import AbortReq, TokenizedGenerateReqInput
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+
+
+class TestEmbeddingLandingPlacement(CustomTestCase):
+    def test_only_pp_rank_zero_allocates_the_landing_pool(self):
+        for pp_rank, expected_pools in ((0, 1), (1, 0)):
+            with self.subTest(pp_rank=pp_rank):
+                receiver = MMReceiverHTTP.__new__(MMReceiverHTTP)
+                receiver.device_type = "cpu"
+                receiver.gpu_id = 0
+                receiver.embedding_pool = None
+                receiver.embeddings_engine = None
+                with (
+                    patch(
+                        "sglang.srt.disaggregation.encoder.receiver.get_mooncake_transfer_engine",
+                        return_value=Mock(),
+                    ),
+                    patch(
+                        "sglang.srt.disaggregation.encoder.receiver.EmbeddingPool"
+                    ) as pool_cls,
+                    envs.SGLANG_EMBEDDING_POOL_SIZE_MB.override(4096),
+                ):
+                    receiver._init_embedding_landing(object(), pp_rank)
+
+                self.assertEqual(pool_cls.call_count, expected_pools)
+                self.assertEqual(receiver.embeddings_engine is not None, pp_rank == 0)
 
 
 class TestWaitingRequestTimeout(CustomTestCase):

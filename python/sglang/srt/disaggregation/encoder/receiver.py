@@ -1951,34 +1951,8 @@ class MMReceiverBase(ABC):
         )
         if self.encoder_transfer_backend == "mooncake":
             self.dtype = dtype
-            self.embeddings_engine = get_mooncake_transfer_engine()
-            if self.embeddings_engine is None:
-                from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
-                    init_mooncake_transfer_engine,
-                )
-
-                self.embeddings_engine = init_mooncake_transfer_engine(
-                    hostname=self.host,
-                    ib_device=(
-                        get_disagg().disaggregation_ib_device
-                        or get_exec().moe.mooncake_ib_device
-                    ),
-                )
-            pool_mb = envs.SGLANG_EMBEDDING_POOL_SIZE_MB.get()
-            if pool_mb and pool_mb > 0 and scheduler is not None:
-                try:
-                    self.embedding_pool = EmbeddingPool(
-                        device_type=self.device_type,
-                        gpu_id=self.gpu_id,
-                        size_bytes=pool_mb * 1024 * 1024,
-                        engine=self.embeddings_engine,
-                    )
-                except Exception:
-                    logger.exception(
-                        "Failed to allocate EmbeddingPool, "
-                        "falling back to per-request register"
-                    )
-                    self.embedding_pool = None
+            self.embeddings_engine = None
+            self._init_embedding_landing(scheduler, parallel.pp_rank)
             if hf_config is not None:
                 self._init_mm_processor(server_args, hf_config)
         elif self.encoder_transfer_backend == "zmq_to_scheduler":
@@ -2010,6 +1984,38 @@ class MMReceiverBase(ABC):
                         else None
                     ),
                 )
+
+    def _init_embedding_landing(self, scheduler, pp_rank: int) -> None:
+        if scheduler is not None and pp_rank != 0:
+            return
+        self.embeddings_engine = get_mooncake_transfer_engine()
+        if self.embeddings_engine is None:
+            from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+                init_mooncake_transfer_engine,
+            )
+
+            self.embeddings_engine = init_mooncake_transfer_engine(
+                hostname=self.host,
+                ib_device=(
+                    get_disagg().disaggregation_ib_device
+                    or get_exec().moe.mooncake_ib_device
+                ),
+            )
+        pool_mb = envs.SGLANG_EMBEDDING_POOL_SIZE_MB.get()
+        if pool_mb and pool_mb > 0 and scheduler is not None:
+            try:
+                self.embedding_pool = EmbeddingPool(
+                    device_type=self.device_type,
+                    gpu_id=self.gpu_id,
+                    size_bytes=pool_mb * 1024 * 1024,
+                    engine=self.embeddings_engine,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to allocate EmbeddingPool, "
+                    "falling back to per-request register"
+                )
+                self.embedding_pool = None
 
     def _init_mm_processor(
         self,
