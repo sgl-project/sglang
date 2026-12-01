@@ -19,7 +19,6 @@ import numpy as np
 import torch
 
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
-from sglang.srt.models.gemma4_audio import _SSCP_CONV_STRIDE_SIZES
 from sglang.srt.models.gemma4_mm import Gemma4ForConditionalGeneration
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
@@ -65,19 +64,10 @@ class Gemma4SGLangProcessor(SGLangBaseProcessor):
         self.ATTR_NAME_TO_MODALITY["image_position_ids"] = Modality.IMAGE
         self.ATTR_NAME_TO_MODALITY["video_position_ids"] = Modality.VIDEO
 
-    def _get_audio_pad_multiple(self) -> int:
-        """Derive the waveform padding alignment from processor config.
-
-        The HF processor's ceil(duration_ms / audio_ms_per_token) formula can
-        overshoot by 1 token relative to what the SSCP convolutions produce.
-        Padding waveforms to a multiple of (hop_length * first_conv_stride)
-        aligns the two calculations.
-        See: gemma-4-eap-extras/examples/gemma-4-audio-examples.ipynb
-        """
-        fe = getattr(self._processor, "feature_extractor", None)
-        hop = getattr(fe, "hop_length", 160)
-        first_stride = _SSCP_CONV_STRIDE_SIZES[0][0]
-        return hop * first_stride
+    def _get_audio_pad_multiple(self) -> Optional[int]:
+        # HF uses the original waveform length to mask mel frames and count
+        # audio tokens. Gemma4Unified overrides this for its fixed-size frames.
+        return None
 
     def _video_decoder_to_tensor(self, vdw: VideoDecoderWrapper) -> torch.Tensor:
         """Convert a VideoDecoderWrapper to a (sampled_frames, C, H, W) uint8 tensor.
@@ -104,8 +94,7 @@ class Gemma4SGLangProcessor(SGLangBaseProcessor):
     def process_mm_data(
         self, input_text, images=None, videos=None, audios=None, **kwargs
     ):
-        if audios:
-            pad_multiple = self._get_audio_pad_multiple()
+        if audios and (pad_multiple := self._get_audio_pad_multiple()) is not None:
             padded = []
             for a in audios:
                 a = np.asarray(a)
