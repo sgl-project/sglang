@@ -14,6 +14,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 class TestDeepSeekV4PP(unittest.TestCase):
     def test_incremental_source_pages(self):
+        source_pages = deepseek_v4.DeepseekV4Model._pp_source_page_ids
         mapping = torch.arange(4, 36).reshape(2, 16)
         with (
             patch.object(
@@ -40,9 +41,7 @@ class TestDeepSeekV4PP(unittest.TestCase):
                     )
                     for offset in (0, 40):
                         mapping[1] = torch.arange(20, 36) + offset
-                        pages = deepseek_v4.DeepseekV4Model._pp_source_page_ids(
-                            None, batch
-                        )
+                        pages = source_pages(None, batch)
                         torch.testing.assert_close(
                             pages,
                             torch.tensor(
@@ -59,9 +58,7 @@ class TestDeepSeekV4PP(unittest.TestCase):
                     [prefix],
                     [prefix + 512],
                 )
-                total += deepseek_v4.DeepseekV4Model._pp_source_page_ids(
-                    None, batch
-                ).numel()
+                total += source_pages(None, batch).numel()
             self.assertEqual(total, 131072 // 4)
 
     def test_handoff_remaps_logical_picks(self):
@@ -69,7 +66,6 @@ class TestDeepSeekV4PP(unittest.TestCase):
         core = NS(
             c1_sparse_raw_indices=raw,
             c2_sparse_raw_indices=None,
-            c1_sparse_topk_lengths=torch.tensor([2, 2]),
             page_table=torch.tensor([[7], [9]], dtype=torch.int32),
             c1_sparse_page_indices=torch.zeros_like(raw),
         )
@@ -93,7 +89,6 @@ class TestDeepSeekV4PP(unittest.TestCase):
                 compress_ratios=[0] * 20 + [1] * 20,
                 kv_source_layer_ids=[20],
                 index_source_layer_ids=[20, 24, 28],
-                candidate_source_layer_id=20,
             ),
             _pp_source_page_ids=lambda batch: torch.tensor([1, 2]),
         )
