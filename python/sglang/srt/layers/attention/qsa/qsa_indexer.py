@@ -48,6 +48,25 @@ _is_npu = is_npu()
 _QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
 
 
+def _shared_verify_query_width(forward_batch, is_target_verify, heads, head_dim):
+    """Automatically share K for uniform three- or four-query verify only."""
+    if (
+        not is_target_verify
+        or heads != 4
+        or head_dim != 128
+        or is_batch_invariant_mode_enabled()
+        or forward_batch.ragged_verify_layout is not None
+    ):
+        return 1
+    spec = forward_batch.spec_info
+    if spec is None or getattr(spec, "tree_topk", getattr(spec, "topk", 1)) != 1:
+        return 1
+    width = getattr(spec, "num_tokens_per_req", -1)
+    if width is None or width <= 0:
+        width = getattr(spec, "draft_token_num", 1)
+    return int(width) if width in (3, 4) else 1
+
+
 def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     if rows <= 0 or keys <= 0:
         return max(rows, 1)
@@ -556,6 +575,7 @@ class QSAIndexer(MultiPlatformOp):
         query_positions: torch.Tensor,
         sequence_lengths: torch.Tensor,
         defer_expansion: bool = False,
+        verify_query_group_size: int = 1,
     ) -> torch.Tensor:
         # fast_topk (k = 512) writes 0..length-1 for rows that fit k without reading
         # their scores, and never reads past a row's length.
@@ -572,6 +592,7 @@ class QSAIndexer(MultiPlatformOp):
             compressed_lengths,
             max_model_len,
             min_scored_len=self.block_topk if use_fast_topk else 0,
+            verify_query_group_size=verify_query_group_size,
         )
         if use_fast_topk:
             # Decode rows start at zero, so compressed lengths double as row lengths;
@@ -841,6 +862,12 @@ class QSAIndexer(MultiPlatformOp):
                 max_model_len,
                 logical_positions,
                 indexer_metadata.get_seqlens_int32(),
+                verify_query_group_size=_shared_verify_query_width(
+                    forward_batch,
+                    is_target_verify,
+                    self.index_n_heads,
+                    self.index_head_dim,
+                ),
                 defer_expansion=q.is_cuda and indexer_metadata.defer_block_expansion,
             )
 

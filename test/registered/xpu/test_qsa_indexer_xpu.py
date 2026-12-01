@@ -32,6 +32,7 @@ class _DispatchIndexer:
 
     layer_id = 3
     index_n_heads = 4
+    index_head_dim = 128
     compress_ratio = 4
     _pending_ring_slots = QSAIndexer._pending_ring_slots
     _forward_impl = QSAIndexer._forward_impl
@@ -49,7 +50,10 @@ class _DispatchIndexer:
         self.selected = "prefill"
         return torch.tensor([1])
 
-    def select_decode_tokens(self, *args, defer_expansion=False):
+    def select_decode_tokens(
+        self, *args, defer_expansion=False, verify_query_group_size=1
+    ):
+        assert verify_query_group_size == 1
         self.selected = "decode"
         return torch.tensor([2])
 

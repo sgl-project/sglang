@@ -42,6 +42,17 @@ class TestPPUCISuite(unittest.TestCase):
             list((RUNNER.parent / "registered").rglob("test_ppu_ci_*.py")), []
         )
 
+    def test_qsa_shared_k_numerical_suite_is_ppu_only(self):
+        path = (
+            RUNNER.parent
+            / "registered/kernels/ops/attention/qsa/test_qsa_shared_k_verify.py"
+        )
+        tests = registry.collect_tests([str(path)])
+        self.assertEqual(
+            [(test.backend, test.effective_suite) for test in tests],
+            [(registry.HWBackend.PPU, "extra-test-1-gpu-ppu")],
+        )
+
     def test_gdn_registrations_use_current_suites(self):
         registered = RUNNER.parent / "registered"
         paths = [
@@ -90,6 +101,7 @@ class TestPPUCISuite(unittest.TestCase):
                 "kernels/ops/attention/test_dsa_sail_flashmla_q8.py",
                 "kernels/ops/attention/test_dsa_tilelang_sparse_layout.py",
                 "kernels/ops/attention/test_gdn_pla_prefill.py",
+                "kernels/ops/attention/qsa/test_qsa_shared_k_verify.py",
                 "kernels/ops/attention/dsv4/test_index_q_rope_pack_weights.py",
                 "unit/layers/attention/test_dsa_k_only_ppu.py",
                 "kernels/ops/attention/test_minimax_m3_msa_ppu_page_table_tail.py",

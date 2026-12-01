@@ -27,12 +27,23 @@ class TestQSADecodeHeadPadding(unittest.TestCase):
                 for heads, padded in expected.items():
                     self.assertEqual(mqa._qsa_decode_padded_heads(heads), padded)
 
-    def check_decode_wrapper(self, heads, expected_heads, *, ppu, reuse=False):
+    def check_decode_wrapper(
+        self,
+        heads,
+        expected_heads,
+        *,
+        ppu,
+        reuse=False,
+        verify_query_group_size=1,
+        max_model_len=20,
+    ):
         q = (torch.arange(2 * heads * 128) % 7 - 3).reshape(2, heads, 128)
         q = q.to(torch.bfloat16)
         cache = (torch.arange(4 * 8 * 128) % 11 - 5).reshape(4, 8, 1, 128)
         cache = cache.to(torch.bfloat16)
         page_table = torch.tensor([[0, 2], [1, 3]], dtype=torch.int32)
+        if max_model_len > 20:
+            page_table = page_table.repeat(1, (max_model_len + 15) // 16)
         lengths = torch.tensor([5, 13], dtype=torch.int32)
         scale = 3.0
 
@@ -45,7 +56,12 @@ class TestQSADecodeHeadPadding(unittest.TestCase):
                 self.assertEqual(q_kernel.data_ptr(), q.data_ptr())
             logits.copy_(
                 mqa.torch_qsa_mqa_decode(
-                    q_kernel[:, 0], k_kernel, pages, context_lens, 20, score_scale
+                    q_kernel[:, 0],
+                    k_kernel,
+                    pages,
+                    context_lens,
+                    max_model_len,
+                    score_scale,
                 )
             )
 
@@ -58,7 +74,13 @@ class TestQSADecodeHeadPadding(unittest.TestCase):
             patch.object(mqa, "_tilelang_qsa_mqa_decode_kernel", factory, create=True),
         ):
             actual = mqa.tilelang_qsa_mqa_decode(
-                q, cache, page_table, lengths, 20, scale
+                q,
+                cache,
+                page_table,
+                lengths,
+                max_model_len,
+                scale,
+                verify_query_group_size=verify_query_group_size,
             )
         factory.assert_called_once_with(
             heads=expected_heads,
@@ -68,7 +90,9 @@ class TestQSADecodeHeadPadding(unittest.TestCase):
             min_scored_len=0,
             dtype="bfloat16",
         )
-        reference = mqa.torch_qsa_mqa_decode(q, cache, page_table, lengths, 20, scale)
+        reference = mqa.torch_qsa_mqa_decode(
+            q, cache, page_table, lengths, max_model_len, scale
+        )
         torch.testing.assert_close(actual, reference)
 
     def test_ppu_wrapper_zero_padding_preserves_head_sum(self):
@@ -78,6 +102,28 @@ class TestQSADecodeHeadPadding(unittest.TestCase):
 
     def test_cuda_keeps_eight_head_kernel(self):
         self.check_decode_wrapper(8, 8, ppu=False, reuse=True)
+
+    def test_non_sail_shared_verify_widths_keep_the_ordinary_scorer(self):
+        """Eligible verify widths/capacities must not launch a PPU kernel on CUDA."""
+        for width in (3, 4):
+            with (
+                self.subTest(width=width),
+                patch.object(
+                    mqa,
+                    "_tilelang_qsa_mqa_verify_kernel_ppu",
+                    side_effect=AssertionError(
+                        "non-SAIL launched the PPU shared-K kernel"
+                    ),
+                    create=True,
+                ),
+            ):
+                self.check_decode_wrapper(
+                    4,
+                    8,
+                    ppu=False,
+                    verify_query_group_size=width,
+                    max_model_len=4096,
+                )
 
     def test_prepared_ppu_query_needs_no_second_padding_copy(self):
         self.check_decode_wrapper(16, 16, ppu=True, reuse=True)
@@ -103,6 +149,7 @@ class TestQSADecodeHeadPadding(unittest.TestCase):
         indexer = SimpleNamespace(
             layer_id=0,
             index_n_heads=8,
+            index_head_dim=128,
             project_qk=Mock(side_effect=project),
             update_key_state_and_compress=Mock(),
             select_decode_tokens=Mock(return_value=expected),
