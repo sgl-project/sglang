@@ -170,9 +170,8 @@ class TestSamplingPipelineOrder(CustomTestCase):
         )
 
     def test_verify_runs_the_watermark_before_the_custom_processor(self):
-        """Verify probes the target's logits, then runs sampling's order; the
-        custom processor, with the rows' draft prefixes, and sanitize also
-        process the unwatermarked logits the watermark keeps for the logprobs."""
+        """The custom processor and sanitize also process the unwatermarked
+        logits the watermark keeps for the logprobs."""
         events = []
         logits = torch.zeros(2, 4)
         watermarked = torch.zeros(2, 4)
