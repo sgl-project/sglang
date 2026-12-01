@@ -10,15 +10,15 @@ One image for three lines of Kimi-K3.1-Pro FP4 GB300 Dynamo+SGLang AgentX points
 
 | Component | Source |
 | --- | --- |
-| SGLang | `nvpohanh/sglang` branch `k31pro-agentx/consolidated` (SGLang `main` 972a1ae0e8 + the three lines) |
-| sgl-nvidia-mega | `nvpohanh/sgl-nvidia-mega` branch `k31pro-agentx/consolidated`, commit in `docker/mega-release-ref.txt` |
+| SGLang | `sgl-project/sglang` branch `k31pro-agentx/consolidated` (SGLang `main` 972a1ae0e8 + the three lines) |
+| sgl-nvidia-mega | `sgl-project/sgl-nvidia-mega` branch `k31pro-agentx/consolidated`, commit in `docker/mega-release-ref.txt` |
 | ai-dynamo | `1.8.0.dev20261121` + `docker/k31pro-agentx-dynamo-latebind.patch` (`DYN_SGLANG_LATE_BIND_DECODE`) |
 
 ## Official build (SGLang admins)
 
 `docker/Dockerfile` on this branch builds everything from source like a nightly, with three changes:
 
-- sgl-nvidia-mega always comes from `https://github.com/nvpohanh/sgl-nvidia-mega.git` at
+- sgl-nvidia-mega always comes from `https://github.com/sgl-project/sgl-nvidia-mega.git` at
   `K31PRO_AGENTX_MEGA_COMMIT` (= `docker/mega-release-ref.txt`). The release workflows'
   `SGL_NVIDIA_MEGA_REF` / `SGL_NVIDIA_MEGA_COMMIT` (Mega `main`) are ignored on this branch.
 - ai-dynamo is pinned to `1.8.0.dev20261121` instead of the latest prerelease.

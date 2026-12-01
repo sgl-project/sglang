@@ -12,11 +12,11 @@ ARG BASE_IMAGE=lmsysorg/sglang:nightly-dev-20261130-f28309ee@sha256:2153d0a7d798
 FROM ${BASE_IMAGE}
 
 ARG K31PRO_RUN=consolidated
-ARG SGLANG_REPO=https://github.com/nvpohanh/sglang.git
+ARG SGLANG_REPO=https://github.com/sgl-project/sglang.git
 ARG SGLANG_BRANCH=k31pro-agentx/consolidated
 # The code commit: this branch's code commit (the parent of the commit that last set these pins).
 ARG SGLANG_COMMIT=94cf5c9ed0c62b4dc17d5a1b838eae0aced8748b
-ARG MEGA_REPO=https://github.com/nvpohanh/sgl-nvidia-mega.git
+ARG MEGA_REPO=https://github.com/sgl-project/sgl-nvidia-mega.git
 ARG MEGA_BRANCH=k31pro-agentx/consolidated
 ARG MEGA_COMMIT=2439cee03076ed8a78390ed0c879c12c5d2f15d1
 # ai-dynamo's dynamo/sglang/register.py as installed in the base image (= ai-dynamo/dynamo 17d644fe)
