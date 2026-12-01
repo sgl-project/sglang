@@ -27,7 +27,6 @@ from typing import (
     Callable,
     Dict,
     List,
-    Literal,
     NamedTuple,
     Optional,
     Protocol,
@@ -52,7 +51,6 @@ from openai.types.responses import (
     ResponseTextConfig,
 )
 from openai.types.responses.easy_input_message_param import EasyInputMessageParam
-from openai.types.responses.response import ToolChoice
 from openai.types.responses.response_format_text_json_schema_config import (
     ResponseFormatTextJSONSchemaConfig,
 )
