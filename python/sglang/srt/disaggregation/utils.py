@@ -451,12 +451,12 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
             actual_room = metadata_buffers.bootstrap_room[
                 decode_req.metadata_buffer_index, 0
             ].item()
-            if actual_room == 0:
-                polls[i] = int(KVPoll.Transferring)
-            elif decode_req.kv_receiver.dropped_aux_row():
-                # The room marker landed after a row the receiver had cached
-                # Success for was dropped, so the row holds stale data.
+            if decode_req.kv_receiver.dropped_aux_row():
+                # The receiver cached Success, but a row was dropped: the slot
+                # holds stale data, and the room marker may never land.
                 polls[i] = int(KVPoll.Failed)
+            elif actual_room == 0:
+                polls[i] = int(KVPoll.Transferring)
 
 
 def kv_layout_signature(kv_args: KVArgs) -> int:

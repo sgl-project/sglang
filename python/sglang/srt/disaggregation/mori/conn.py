@@ -392,8 +392,6 @@ class MoriKVManager(CommonKVManager):
         is_mla_backend: Optional[bool] = False,
     ):
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
-        # Rooms whose TCP AUX_DATA row was dropped; the metadata gate fails them.
-        self.dropped_aux_rooms: set[int] = set()
         self.init_engine()
         self._local_keys = BufferKeys.for_buffers(
             self.kv_args.kv_data_ptrs,
@@ -1972,7 +1970,6 @@ class MoriKVManager(CommonKVManager):
             if room in self.request_status:
                 self.record_failure(room, f"AUX_DATA rejected: {exc}")
                 self.update_status(room, KVPoll.Failed)
-                self.dropped_aux_rooms.add(room)
             return
 
     def _submit_kv_transfer(
@@ -2177,11 +2174,9 @@ class MoriKVSender(CommonKVSender):
 
 class MoriKVReceiver(CommonKVReceiver):
     def dropped_aux_row(self) -> bool:
-        return self.bootstrap_room in self.kv_mgr.dropped_aux_rooms
-
-    def clear(self) -> None:
-        self.kv_mgr.dropped_aux_rooms.discard(self.bootstrap_room)
-        super().clear()
+        # A Mori decode marks a room Failed after Success only when it drops the
+        # room's AUX_DATA row; clear() pops the status, so nothing goes stale.
+        return self.kv_mgr.request_status.get(self.bootstrap_room) == KVPoll.Failed
 
 
 class MoriKVBootstrapServer(CommonKVBootstrapServer):

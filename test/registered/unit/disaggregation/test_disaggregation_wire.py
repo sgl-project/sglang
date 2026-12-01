@@ -3025,8 +3025,8 @@ class TestAscendHybridLayerSplitMetadata(CustomTestCase):
 
 class TestMetadataGateDroppedAuxRow(CustomTestCase):
     def test_gate_fails_a_room_whose_aux_row_was_dropped(self):
-        """A receiver that cached Success must not commit a dropped row once the
-        room marker lands."""
+        """A receiver that cached Success fails a room whose row was dropped,
+        whether or not the room marker has landed."""
         buffers = SimpleNamespace(bootstrap_room=torch.tensor([[9], [9], [0]]))
         decode_reqs = [
             SimpleNamespace(
@@ -3040,7 +3040,7 @@ class TestMetadataGateDroppedAuxRow(CustomTestCase):
         _apply_metadata_gate(polls, decode_reqs, buffers)
         self.assertEqual(
             polls,
-            [int(KVPoll.Success), int(KVPoll.Failed), int(KVPoll.Transferring)],
+            [int(KVPoll.Success), int(KVPoll.Failed), int(KVPoll.Failed)],
         )
 
 
