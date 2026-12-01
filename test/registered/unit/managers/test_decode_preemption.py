@@ -4,9 +4,14 @@ import unittest
 from array import array
 from unittest.mock import Mock, patch
 
-from sglang.srt.managers.decode_preemption import is_preemptible, released_tokens
+from sglang.srt.managers.decode_preemption import (
+    is_preemptible,
+    plan_decode_preemption,
+    released_tokens,
+)
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS
 from sglang.srt.managers.scheduler_components import request_retirer
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.runtime_context import get_context
@@ -46,6 +51,87 @@ def _running(rid, *, input_len, output_len, shared_prefix=0):
     return req
 
 
+def _plan(waiting, running, have, **kw):
+    args = dict(
+        now_s=100.0,
+        waiting_queue=waiting,
+        running_reqs=running,
+        have_tokens=have,
+        new_token_ratio=0.5,
+        page_size=PAGE,
+        wait_s=30.0,
+        quantum_tokens=512,
+        max_per_req=2,
+    )
+    args.update(kw)
+    return plan_decode_preemption(**args)
+
+
+class TestPlanDecodePreemption(CustomTestCase):
+    def test_trigger_requires_a_memory_deficit_on_the_adder_budget(self):
+        # The deficit must use PrefillAdder's budget: available + evictable
+        # minus every running request's clipped decode reserve. A waiter that
+        # fits is starving for another reason, so releasing decodes would
+        # only add stalls.
+        waiter = _req("w", input_len=100_000, device_prefix=40_000, queued_at=50.0)
+        need = 100_000 - 40_000 + CLIP_MAX_NEW_TOKENS + PAGE
+        running = [_running("r", input_len=90_000, output_len=4_000)]
+        reserve = min(MAX_NEW - 4_000, CLIP_MAX_NEW_TOKENS) * 0.5
+        self.assertIsNone(_plan([waiter], running, have=int(need + reserve)))
+        plan = _plan([waiter], running, have=int(need + reserve) - 1)
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.target_rid, "w")
+        self.assertEqual(plan.deficit_tokens, 1)
+
+    def test_ignore_eos_decodes_reserve_their_full_remainder(self):
+        # PrefillAdder reserves ratio 1.0 for ignore_eos requests; a planner
+        # using the decayed ratio would see a deficit admission never sees.
+        waiter = _req("w", input_len=10_000, queued_at=1.0)
+        need = 10_000 + CLIP_MAX_NEW_TOKENS + PAGE
+        r = _running("r", input_len=20_000, output_len=1_000)
+        r.sampling_params.ignore_eos = True
+        reserve = min(MAX_NEW - 1_000, CLIP_MAX_NEW_TOKENS)
+        self.assertIsNone(_plan([waiter], [r], have=need + reserve))
+        self.assertIsNotNone(_plan([waiter], [r], have=need + reserve - 1))
+
+    def test_victims_are_the_minimal_longest_attained_prefix(self):
+        # Heavy-tailed outputs: the most decoded request has the longest
+        # expected remaining hold, so release in that order and stop as soon
+        # as the waiter fits -- not every eligible decode.
+        waiter = _req("w", input_len=150_000, queued_at=1.0)
+        running = [
+            _running("young", input_len=100_000, output_len=100),  # < quantum
+            _running("mid", input_len=60_000, output_len=3_000),
+            _running("short", input_len=60_000, output_len=800),
+            _running("long", input_len=60_000, output_len=5_000),
+        ]
+        plan = _plan([waiter], running, have=0)
+        self.assertEqual(
+            [running[i].rid for i in plan.victim_indices], ["long", "mid", "short"]
+        )
+        # Room for most of the need already: one release suffices.
+        plan = _plan([waiter], running, have=120_000)
+        self.assertEqual([running[i].rid for i in plan.victim_indices], ["long"])
+
+    def test_no_plan_when_eligible_releases_cannot_cover_the_deficit(self):
+        waiter = _req("w", input_len=250_000, queued_at=1.0)
+        running = [_running("r", input_len=20_000, output_len=1_000)]
+        self.assertIsNone(_plan([waiter], running, have=0))
+
+    def test_only_first_token_waiters_trigger(self):
+        # A released decode re-queues with output already streamed; letting it
+        # trigger releases of its own would cascade stalls between decodes.
+        released = _req("rel", input_len=100_000, output_len=2_000, queued_at=1.0)
+        running = [_running("r", input_len=200_000, output_len=6_000)]
+        self.assertIsNone(_plan([released], running, have=0))
+        fresh = _req("w", input_len=100_000, queued_at=1.0)
+        plan = _plan([released, fresh], running, have=0)
+        self.assertEqual(plan.target_rid, "w")
+        # Not yet starving: no trigger.
+        recent = _req("w2", input_len=100_000, queued_at=80.0)
+        self.assertIsNone(_plan([recent], running, have=0))
+
+
 class TestReleasedTokens(CustomTestCase):
     def test_a_prefix_another_running_request_locks_is_not_freed(self):
         # Releasing a decode frees only what nothing else locks: a prefix shared
@@ -57,6 +143,22 @@ class TestReleasedTokens(CustomTestCase):
         stays = _running("s", input_len=80_000, output_len=10, shared_prefix=shared)
         self.assertEqual(released_tokens(victim, [], PAGE), 104_000)
         self.assertEqual(released_tokens(victim, [stays], PAGE), 104_000 - shared)
+
+    def test_two_victims_on_one_context_free_it_once(self):
+        # A shared context counted per victim would make the deficit look
+        # covered while the waiter still does not fit.
+        waiter = _req("w", input_len=150_000, queued_at=1.0)
+        shared = 1_400 * PAGE
+        a = _running("a", input_len=100_000, output_len=3_000, shared_prefix=shared)
+        b = _running("b", input_len=100_000, output_len=2_000, shared_prefix=shared)
+        need = 150_000 + CLIP_MAX_NEW_TOKENS + PAGE
+        reserves = 2 * CLIP_MAX_NEW_TOKENS * 0.5
+        freed_both = 103_000 + 102_000 - shared + reserves
+        have = int(need + reserves - freed_both)
+        self.assertIsNone(_plan([waiter], [a, b], have=have - 1))
+        plan = _plan([waiter], [a, b], have=have)
+        self.assertEqual(plan.victim_indices, (0, 1))
+        self.assertEqual(plan.freed_tokens, int(freed_both))
 
 
 class TestIsPreemptible(CustomTestCase):
