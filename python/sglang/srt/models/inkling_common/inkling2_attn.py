@@ -31,6 +31,7 @@ from sglang.srt.layers.quantization.unquant import (
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models.inkling_common.attn import (
@@ -73,6 +74,15 @@ class AttentionSources(NamedTuple):
     q: torch.Tensor
     k: torch.Tensor
     v: torch.Tensor
+
+
+def _project_output_into(wo_ud, output, buffer):
+    """wo_ud(output) written into the one-shot all-reduce buffer."""
+    if isinstance(wo_ud, BaseLayerWithLoRA):
+        # The LoRA wrapper takes no output_tensor; stage its result instead.
+        buffer.copy_(wo_ud(output)[0])
+    else:
+        wo_ud(output, output_tensor=buffer)
 
 
 def _stacked(sources):
@@ -465,7 +475,10 @@ class Inkling2Attention(nn.Module):
         )
 
     def _project_sources(self, sources, forward_mode=None):
-        if len({id(sources.q), id(sources.k), id(sources.v)}) == 3:
+        # LoRA's per-token batch metadata covers one source, not three stacked ones.
+        if len({id(sources.q), id(sources.k), id(sources.v)}) == 3 and not isinstance(
+            self.qkvr, BaseLayerWithLoRA
+        ):
             if (
                 get_platform().is_sm120
                 and get_is_capture_mode()
@@ -704,7 +717,7 @@ class Inkling2Attention(nn.Module):
             else None
         )
         if buffer is not None:
-            self.wo_ud(output, output_tensor=buffer)
+            _project_output_into(self.wo_ud, output, buffer)
             return oneshot_all_reduce(buffer, parallel.attn_tp_group)
         output, _ = self.wo_ud(output)
         return all_reduce(output, parallel.attn_tp_group, multicast=multicast)
