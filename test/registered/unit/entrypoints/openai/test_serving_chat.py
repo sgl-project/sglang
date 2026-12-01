@@ -4327,17 +4327,16 @@ class ServingChatTestCase(CustomTestCase):
         self.assertFalse(self.chat._get_reasoning_from_request(disabled_by_default))
         self.assertTrue(self.chat._get_reasoning_from_request(enabled_explicitly))
 
-    def test_continued_open_reasoning_reaches_the_grammar(self):
-        """Bug regression: the grammar of a continued assistant message that ends
-        inside a [THINK] block was set up for a fresh turn; the request must tell
-        it the reasoning is already open, exactly when the output parser agrees."""
+    def _setup_mistral_reasoning(self):
         self.tm.server_args.reasoning_parser = "mistral"
         self.chat.reasoning_parser = "mistral"
         self.template_manager.reasoning_config = ReasoningToggleConfig(
             special_case="mistral"
         )
+
+    def test_continued_open_reasoning_reaches_the_grammar(self):
+        self._setup_mistral_reasoning()
         user = {"role": "user", "content": "Is [THINK] a token?"}
-        json_answer = {"response_format": {"type": "json_object"}}
         cases = (
             ("[THINK]I need to check", "high", True),
             ("[THINK]a[/THINK]b[THINK]c", "high", True),
@@ -4347,14 +4346,18 @@ class ServingChatTestCase(CustomTestCase):
         )
         for prefix, effort, expected in cases:
             with self.subTest(prefix=prefix, effort=effort):
-                fields = {"messages": [user], "reasoning_effort": effort}
+                fields = {
+                    "messages": [user],
+                    "reasoning_effort": effort,
+                    "response_format": {"type": "json_object"},
+                }
                 if prefix is not None:
                     fields["messages"] = [
                         user,
                         {"role": "assistant", "content": prefix},
                     ]
                     fields["continue_final_message"] = True
-                adapted, _ = self._convert_rendered_as("", **fields, **json_answer)
+                adapted, _ = self._convert_rendered_as("", **fields)
                 self.assertIs(
                     get_request_reasoning_open(
                         adapted.sampling_params.get("custom_params")
@@ -4363,15 +4366,7 @@ class ServingChatTestCase(CustomTestCase):
                 )
 
     def test_continued_content_parts_follow_the_rendered_prefix(self):
-        """Bug regression: continuing an assistant message given as content parts
-        crashed the Mistral output parser (HTTP 500, or a raised stream). Parts the
-        template flattens into the prompt prefix are read as that prefix; parts it
-        keeps structured are not a prefix."""
-        self.tm.server_args.reasoning_parser = "mistral"
-        self.chat.reasoning_parser = "mistral"
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            special_case="mistral"
-        )
+        self._setup_mistral_reasoning()
         self.template_manager.chat_template_name = None
         self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
         cases = (
@@ -4411,10 +4406,12 @@ class ServingChatTestCase(CustomTestCase):
                     reasoning_open,
                 )
                 for stream in (False, True):
-                    served = self._served(
-                        self._stopped_on_token(output, 2), stream, **fields
+                    self.assertEqual(
+                        self._served(
+                            self._stopped_on_token(output, 2), stream, **fields
+                        ),
+                        (*expected, []),
                     )
-                    self.assertEqual(served, (*expected, []))
 
     # --- fallback path tests (config=None, uses reasoning_default) ---
 

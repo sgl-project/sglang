@@ -79,9 +79,6 @@ def _fused_moe_text_config(hf_config):
 
 
 class PixtralForConditionalGeneration(nn.Module):
-    merge_by_field_config = True
-    prefill_graph_replays_mm_batches = True
-
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
         if getattr(hf_config.text_config, "model_type", "") == "mistral_large_4":

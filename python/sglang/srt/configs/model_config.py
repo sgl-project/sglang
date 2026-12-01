@@ -695,19 +695,26 @@ def dsa_layer_skips_topk(config: PretrainedConfig, layer_id: int) -> bool:
     return max(layer_id - 1, 0) % freq != 0
 
 
-def dsa_layer_reads_shared_kv(config: PretrainedConfig, layer_id: int) -> bool:
+def dsa_kv_source_layers(config: PretrainedConfig) -> Optional[list[int]]:
     kv_sharing_config = _hf_attr(get_dsa_config(config), "kv_sharing_config")
     if kv_sharing_config is None:
-        return False
-    sources = kv_sharing_config["source_layers_str"].split(",")
-    return 0 <= layer_id < len(sources) and int(sources[layer_id]) != layer_id
+        return None
+    from sglang.srt.hf_transformers.mistral_utils import parse_kv_sharing_source_layers
+
+    return parse_kv_sharing_source_layers(kv_sharing_config["source_layers_str"])
+
+
+def dsa_layer_reads_shared_kv(config: PretrainedConfig, layer_id: int) -> bool:
+    sources = dsa_kv_source_layers(config)
+    return (
+        sources is not None
+        and 0 <= layer_id < len(sources)
+        and sources[layer_id] != layer_id
+    )
 
 
 def dsa_shared_kv_providers(config: PretrainedConfig) -> set[int]:
-    kv_sharing_config = _hf_attr(get_dsa_config(config), "kv_sharing_config")
-    if kv_sharing_config is None:
-        return set()
-    sources = [int(s) for s in kv_sharing_config["source_layers_str"].split(",")]
+    sources = dsa_kv_source_layers(config) or ()
     return {source for layer_id, source in enumerate(sources) if source != layer_id}
 
 
@@ -1765,10 +1772,7 @@ class ModelConfig:
             )
             self.attention_arch = AttentionArch.MHA
             self._init_mla_scaling(self.hf_config.rope_scaling)
-        elif self.hf_config.architectures[0] in (
-            "MLADSparkModel",
-            "MistralLarge4DSparkModel",
-        ):
+        elif self.hf_config.architectures[0] == "MistralLarge4DSparkModel":
             # The draft caches MLA as per-head K/V, with V padded to the K head dim.
             self.qk_nope_head_dim = self.hf_text_config.qk_nope_head_dim
             self.qk_rope_head_dim = self.hf_text_config.qk_rope_head_dim

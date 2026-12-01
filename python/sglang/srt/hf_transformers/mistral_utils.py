@@ -3,7 +3,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
 import glob
-import importlib.metadata
 import json
 import math
 import os
@@ -13,7 +12,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
-from packaging.version import Version
 from transformers import AutoConfig, PretrainedConfig, WhisperConfig
 
 from sglang.srt.utils import logger
@@ -31,6 +29,7 @@ def adapt_config_dict(
     config_dict: dict[str, Any], model: str, **kwargs
 ) -> tuple[dict, PretrainedConfig]:
     config_dict.update(kwargs)
+    has_explicit_max_seq_len = "max_seq_len" in config_dict
     config_dict = _remap_general_mistral_args(config_dict)
 
     if bool(config_dict.get("quantization")):
@@ -40,13 +39,10 @@ def adapt_config_dict(
     has_shared_experts = (
         is_moe and (config_dict["moe"].get("num_shared_experts") or 0) > 0
     )
-    dsa_args = config_dict.get("dsa")
-    if isinstance(dsa_args, dict):
-        dsa_args = config_dict["dsa"] = _canonical_dsa_block(dsa_args)
-    is_dsa = isinstance(dsa_args, dict) and dsa_args.get("index_topk") is not None
     config_dict = _remap_mistral_nope_args(config_dict)
     config_dict = _remap_mistral_kv_sharing_args(config_dict)
     config_dict = _remap_mistral_dsa_args(config_dict)
+    is_dsa = config_dict.get("index_topk") is not None
 
     is_eagle = "eagle" in model.lower()
     is_mla_eagle = is_eagle and any(
@@ -60,6 +56,8 @@ def adapt_config_dict(
             raise ValueError(
                 "Mistral DSA is only supported on MoE configs with shared experts."
             )
+        if not has_explicit_max_seq_len:
+            config_dict["max_seq_len"] = config_dict["max_position_embeddings"]
         config_dict = _remap_moe_args(config_dict)
         config_dict = _remap_mistral_large_4_args(config_dict)
     elif is_eagle and not is_moe and is_mla_eagle:
@@ -231,7 +229,7 @@ def _remap_general_mistral_args(config: dict) -> dict:
         "model_type": ("model_type", "transformer"),
         "hidden_act": ("activation", "silu"),
         "tie_word_embeddings": ("tied_embeddings", False),
-        "max_seq_len": ("max_seq_len", config.get("max_position_embeddings", 128_000)),
+        "max_seq_len": ("max_seq_len", 128_000),
         "max_position_embeddings": ("max_position_embeddings", 128_000),
     }
 
@@ -463,38 +461,35 @@ def _expand_mistral_pattern(pattern: list[Any], num_layers: int) -> list[Any]:
 
 
 def _remap_mistral_nope_args(config: dict) -> dict:
-    nope = config.pop("nope", None)
-    if nope:
-        if not isinstance(nope, str):
-            raise ValueError(f"nope must be a comma-separated string, got {nope!r}")
+    if nope := config.pop("nope", None):
         config["nope_layer_flags"] = _expand_mistral_pattern(
-            [value == "nope" for value in nope.split(",")],
+            [v == "nope" for v in nope.split(",")],
             config["num_hidden_layers"],
         )
     return config
+
+
+def parse_kv_sharing_source_layers(source_layers_str: str) -> list[int]:
+    return [int(source) for source in source_layers_str.split(",")]
 
 
 def _remap_mistral_kv_sharing_args(config: dict) -> dict:
     kv_sharing = config.pop("kv_sharing", None)
     if kv_sharing is None:
         return config
-    if not isinstance(kv_sharing, dict):
-        raise ValueError(f"kv_sharing must be a dict, got {kv_sharing!r}")
-    if set(kv_sharing) != {"source_layers_str"}:
+    if not isinstance(kv_sharing, dict) or set(kv_sharing) != {"source_layers_str"}:
         raise ValueError(
-            f"Only kv_sharing.source_layers_str is supported, got {sorted(kv_sharing)}"
+            f"Only kv_sharing.source_layers_str is supported, got {kv_sharing!r}"
         )
-    source_layers_str = kv_sharing["source_layers_str"]
-    if not isinstance(source_layers_str, str):
-        raise ValueError("kv_sharing.source_layers_str must be a string")
     if isinstance(config.get("sliding_window"), list):
         raise ValueError("KV sharing with per-layer sliding windows is not supported")
 
+    source_layers_str = kv_sharing["source_layers_str"]
     num_layers = config["num_hidden_layers"]
     _validate_kv_sharing_sources(
         num_layers=num_layers,
         layer_types=config.get("layer_types") or ["full_attention"] * num_layers,
-        sources=[int(source) for source in source_layers_str.split(",")],
+        sources=parse_kv_sharing_source_layers(source_layers_str),
         nope_layer_flags=config.get("nope_layer_flags"),
     )
     config["kv_sharing_config"] = {"source_layers_str": source_layers_str}
@@ -542,25 +537,6 @@ def _validate_kv_sharing_sources(
             )
 
 
-_DSA_ARG_KEYS = (
-    "index_topk",
-    "index_n_heads",
-    "index_head_dim",
-    "indexer_norm_eps",
-    "index_nope",
-    "index_rope_head_dim",
-    "index_sharing",
-    "training_stage",
-    "dsa_detach_indexer_input",
-    "dsa_training_stage",
-    "dsa_fp8_indexer",
-    "dsa_fp8_kv_cache",
-    "indexer_match_nope",
-    "indexer_ssmax_scaling",
-)
-
-# Converted checkpoints name the dsa keys either with the index prefix or with the
-# trainer's unprefixed names.
 _DSA_UNPREFIXED_KEYS = {
     "topk": "index_topk",
     "n_heads": "index_n_heads",
@@ -571,45 +547,38 @@ _DSA_UNPREFIXED_KEYS = {
     "norm_eps": "indexer_norm_eps",
     "sharing": "index_sharing",
 }
-_DSA_PREFIXED_KEYS = frozenset(_DSA_UNPREFIXED_KEYS.values()) | {"index_nope"}
-# The dsa_-prefixed precision names are this converter's outputs, not
-# params.json spellings; inside the block they would otherwise be dropped.
-_DSA_PRECISION_OUTPUT_KEYS = {
-    "dsa_fp8_indexer": "fp8_indexer",
-    "dsa_fp8_kv_cache": "fp8_kv_cache",
-}
-_DSA_SHARED_KEYS = (
-    frozenset(_DSA_ARG_KEYS) - _DSA_PREFIXED_KEYS - set(_DSA_PRECISION_OUTPUT_KEYS)
-) | set(_DSA_PRECISION_OUTPUT_KEYS.values())
+_DSA_EXTRA_KEYS = frozenset(
+    {
+        "index_nope",
+        "training_stage",
+        "dsa_detach_indexer_input",
+        "dsa_training_stage",
+        "fp8_indexer",
+        "fp8_kv_cache",
+    }
+)
+_DSA_OUTPUT_KEYS = (
+    frozenset(_DSA_UNPREFIXED_KEYS.values())
+    | _DSA_EXTRA_KEYS
+    | {"dsa_fp8_indexer", "dsa_fp8_kv_cache"}
+) - {"fp8_indexer", "fp8_kv_cache"}
 
 
 def _canonical_dsa_block(dsa: dict) -> dict:
-    for key, spelling in _DSA_PRECISION_OUTPUT_KEYS.items():
-        if key in dsa:
-            raise ValueError(
-                f"The params.json dsa block sets {key!r}; the checkpoint "
-                f"spelling is {spelling!r}."
-            )
-    unknown = (
-        set(dsa) - _DSA_PREFIXED_KEYS - set(_DSA_UNPREFIXED_KEYS) - _DSA_SHARED_KEYS
-    )
-    if unknown:
+    prefixed_keys = frozenset(_DSA_UNPREFIXED_KEYS.values()) | {"index_nope"}
+    allowed = prefixed_keys | _DSA_UNPREFIXED_KEYS.keys() | _DSA_EXTRA_KEYS
+    if unknown := set(dsa) - allowed:
+        raise ValueError(f"Unknown keys in params.json dsa block: {sorted(unknown)}.")
+    if (set(dsa) & prefixed_keys) and (set(dsa) & _DSA_UNPREFIXED_KEYS.keys()):
         raise ValueError(
-            f"Unknown keys in the params.json dsa block: {sorted(unknown)}."
+            "params.json dsa block mixes prefixed and unprefixed keys; use one spelling."
         )
-    prefixed = sorted(set(dsa) & _DSA_PREFIXED_KEYS)
-    unprefixed = sorted(set(dsa) & set(_DSA_UNPREFIXED_KEYS))
-    if prefixed and unprefixed:
-        raise ValueError(
-            "The params.json dsa block mixes prefixed keys "
-            f"{prefixed} with unprefixed keys {unprefixed}; use one spelling."
-        )
-    return {_DSA_UNPREFIXED_KEYS.get(key, key): value for key, value in dsa.items()}
+    return {_DSA_UNPREFIXED_KEYS.get(k, k): v for k, v in dsa.items()}
 
 
 def _remap_mistral_dsa_args(config: dict) -> dict:
     dsa = config.pop("dsa", None)
-    for key in _DSA_ARG_KEYS:
+    for key in _DSA_OUTPUT_KEYS:
         config.pop(key, None)
     if dsa is None:
         return config
@@ -619,7 +588,7 @@ def _remap_mistral_dsa_args(config: dict) -> dict:
     if dsa.get("index_topk") is None:
         return config
 
-    config.update({key: dsa[key] for key in _DSA_ARG_KEYS if key in dsa})
+    config.update({key: dsa[key] for key in _DSA_OUTPUT_KEYS if key in dsa})
     if config.pop("index_nope", False):
         raise ValueError("DSA indexer with index_nope=True is not supported.")
     index_rope_head_dim = config.pop("index_rope_head_dim", -1)
@@ -909,24 +878,17 @@ def is_bare_tekken_checkpoint(tokenizer_name, revision=None) -> bool:
     return not _remote_file_exists(tokenizer_name, "tokenizer.json", revision)
 
 
-_MISTRAL_COMMON_MODEL_SETTINGS_MIN_VERSION = Version("1.13.0")
+def is_mistral_common_tokenizer(tokenizer) -> bool:
+    if tokenizer is None:
+        return False
+    from transformers.utils import is_mistral_common_available
 
-
-def load_mistral_common_tokenizer(tokenizer_name, revision=None):
+    if not is_mistral_common_available():
+        return False
+    # lazy: tokenization_mistral_common fails at import without mistral_common.
     from transformers.tokenization_mistral_common import MistralCommonTokenizer
 
-    try:
-        return MistralCommonTokenizer.from_pretrained(tokenizer_name, revision=revision)
-    except Exception as e:
-        installed = Version(importlib.metadata.version("mistral-common"))
-        if installed >= _MISTRAL_COMMON_MODEL_SETTINGS_MIN_VERSION:
-            raise
-        raise RuntimeError(
-            f"Failed to load the mistral-common tokenizer for {tokenizer_name} "
-            f"with mistral-common {installed}. Tokenizers whose tekken.json "
-            "declares model settings (e.g. json_schema) require mistral-common>="
-            f"{_MISTRAL_COMMON_MODEL_SETTINGS_MIN_VERSION}."
-        ) from e
+    return isinstance(tokenizer, MistralCommonTokenizer)
 
 
 def to_mistral_common_response_format(response_format) -> Optional[dict]:

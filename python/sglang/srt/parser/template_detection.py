@@ -1085,6 +1085,7 @@ def resolve_auto_parsers(server_args) -> None:
             return
 
     from sglang.srt.hf_transformers import get_tokenizer
+    from sglang.srt.hf_transformers.mistral_utils import is_mistral_common_tokenizer
 
     try:
         explicit_jinja_template = _load_explicit_jinja_template(chat_template_arg)
@@ -1109,7 +1110,7 @@ def resolve_auto_parsers(server_args) -> None:
 
     # A mistral-common tokenizer renders chats without Jinja; its chat_template
     # is a placeholder that no template rule can match.
-    if chat_template_arg is None and "MistralCommon" in type(tokenizer).__name__:
+    if chat_template_arg is None and is_mistral_common_tokenizer(tokenizer):
         declare_resolution(
             server_args,
             "template-detection",

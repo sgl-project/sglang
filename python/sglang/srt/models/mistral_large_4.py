@@ -7,6 +7,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.model_config import dsa_kv_source_layers
 from sglang.srt.layers.layernorm import LayerNorm
 from sglang.srt.layers.linear import ColumnParallelLinear, ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -35,10 +36,7 @@ _LEROPE_ALPHA = "model.lerope_alpha"
 
 
 def kv_source_layer_ids(config: PretrainedConfig) -> list[int]:
-    kv_sharing_config = getattr(config, "kv_sharing_config", None)
-    if kv_sharing_config is None:
-        return list(range(config.num_hidden_layers))
-    return [int(source) for source in kv_sharing_config["source_layers_str"].split(",")]
+    return dsa_kv_source_layers(config) or list(range(config.num_hidden_layers))
 
 
 def layer_flag(config: PretrainedConfig, name: str, layer_id: int) -> bool:
@@ -203,12 +201,11 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             return None
         if not self.should_run_indexer(prev_topk_indices):
             return maybe_capture_indexer_topk(self.layer_id, prev_topk_indices)
-        return self.indexer(
-            x=hidden_states,
-            q_lora=self.indexer.q_input_norm(hidden_states),
-            positions=positions,
-            forward_batch=forward_batch,
-            layer_id=self.layer_id,
+        return self.run_mla_indexer(
+            hidden_states,
+            self.indexer.q_input_norm(hidden_states),
+            positions,
+            forward_batch,
         )
 
     def _split_q_nope_pe(

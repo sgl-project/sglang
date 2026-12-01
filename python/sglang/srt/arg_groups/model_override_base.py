@@ -503,3 +503,20 @@ def is_no_spec_infer_or_topk_one(cfg):
         cfg.speculative_eagle_topk == 1
         and (cfg.page_size == 1 or cfg.page_size is None)
     )
+
+
+def require_static_dspark_ragged_verify(cfg: Any, context: str) -> None:
+    if (cfg.speculative_algorithm or "").upper() != "DSPARK":
+        return
+    # lazy: ragged_verify imports torch at top level.
+    from sglang.srt.speculative.ragged_verify import (
+        RaggedVerifyMode,
+        read_ragged_verify_mode,
+    )
+
+    ragged_mode = read_ragged_verify_mode()
+    if ragged_mode is not RaggedVerifyMode.STATIC:
+        raise ValueError(
+            f"{context} requires SGLANG_RAGGED_VERIFY_MODE=static: "
+            f"verify assumes a uniform window per request (got {ragged_mode.value!r})."
+        )

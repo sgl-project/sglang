@@ -1433,7 +1433,6 @@ class MistralDetector(BaseReasoningFormatDetector):
     ):
         # The model opens its own [THINK] block; forcing reasoning would route a
         # think-free reply (e.g. under a JSON response_format) into reasoning.
-        del force_reasoning
         super().__init__(
             "[THINK]",
             "[/THINK]",

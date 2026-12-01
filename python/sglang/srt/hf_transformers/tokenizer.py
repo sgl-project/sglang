@@ -42,7 +42,6 @@ from .gguf_native import build_gguf_tokenizer, has_native_gguf_support
 from .mistral_utils import (
     _MISTRAL_TOKENIZER_REDIRECTS,
     is_bare_tekken_checkpoint,
-    load_mistral_common_tokenizer,
     patch_mistral_common_tokenizer,
     retry_without_mistral_common_kwargs,
 )
@@ -579,6 +578,10 @@ def get_tokenizer(
         if tokenizer_mode == "mistral" or is_bare_tekken_checkpoint(
             tokenizer_name, revision
         ):
+            from transformers.tokenization_mistral_common import (
+                MistralCommonTokenizer,
+            )
+
             logger.info(
                 "Loading %s via mistral-common MistralCommonTokenizer "
                 "(tokenizer_mode=%r), ignoring tokenizer_backend=%r.",
@@ -586,7 +589,9 @@ def get_tokenizer(
                 tokenizer_mode,
                 tokenizer_backend,
             )
-            tokenizer = load_mistral_common_tokenizer(tokenizer_name, revision=revision)
+            tokenizer = MistralCommonTokenizer.from_pretrained(
+                tokenizer_name, revision=revision
+            )
         else:
             tokenizer = _auto_tokenizer_from_pretrained(
                 tokenizer_name, *args, **common_kwargs

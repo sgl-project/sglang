@@ -113,6 +113,7 @@ from sglang.srt.function_call.utils import (
 from sglang.srt.hf_transformers.mistral_utils import (
     attach_mistral_common_image_urls,
     check_mistral_common_reasoning_effort,
+    is_mistral_common_tokenizer,
     mistral_common_default_reasoning_effort,
     to_mistral_common_response_format,
 )
@@ -486,8 +487,8 @@ class OpenAIServingChat(OpenAIServingBase):
         except Exception:
             self._tokenizer_auto_adds_specials = True
         self._prompt_text_round_trip_is_lossy = self._probe_prompt_text_round_trip()
-        self._uses_mistral_common_tokenizer = (
-            "MistralCommon" in type(self.tokenizer_manager.tokenizer).__name__
+        self._uses_mistral_common_tokenizer = is_mistral_common_tokenizer(
+            self.tokenizer_manager.tokenizer
         )
         self._template_reads_reasoning_content = (
             self._chat_template_reads_reasoning_content()
@@ -577,8 +578,6 @@ class OpenAIServingChat(OpenAIServingBase):
         return messages, assistant_prefix
 
     def _continues_open_reasoning(self, request: ChatCompletionRequest) -> bool:
-        """Whether the continued assistant prefix ends inside a reasoning block,
-        as the output's reasoning parser reads it."""
         if not (
             self.reasoning_parser
             and request.continue_final_message
@@ -3585,10 +3584,6 @@ class OpenAIServingChat(OpenAIServingBase):
         field_effort: Any,
         template_effort: Any,
     ) -> None:
-        """One effort drives rendering, marker retention and parser state; an
-        explicit request value beats the server default."""
-        check_mistral_common_reasoning_effort(field_effort)
-        check_mistral_common_reasoning_effort(template_effort)
         if (
             field_effort is not None
             and template_effort is not None
@@ -3601,13 +3596,12 @@ class OpenAIServingChat(OpenAIServingBase):
         default_effort = (self.default_chat_template_kwargs or {}).get(
             "reasoning_effort"
         )
-        effort = next(
-            (
-                e
-                for e in (field_effort, template_effort, default_effort)
-                if e is not None
-            ),
-            None,
+        effort = (
+            field_effort
+            if field_effort is not None
+            else template_effort
+            if template_effort is not None
+            else default_effort
         )
         check_mistral_common_reasoning_effort(effort)
         request.reasoning_effort = effort
@@ -3623,9 +3617,6 @@ class OpenAIServingChat(OpenAIServingBase):
         return config.default_effort if config is not None else None
 
     def _template_renders_null_effort(self, request: ChatCompletionRequest) -> bool:
-        """A null kwargs effort with no explicit field, which the Jinja template's
-        omission guard leaves as null, so it renders, and must parse, without
-        the default."""
         config = self.template_manager.reasoning_config
         ctk = request.chat_template_kwargs or {}
         return (

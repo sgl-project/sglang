@@ -37,7 +37,7 @@ from sglang.srt.models.dspark import DSparkDraftMixin, DSparkDraftModel
 from sglang.srt.runtime_context import get_parallel
 
 
-class DFlashMLAAttention(nn.Module):
+class MistralDSparkMLAAttention(nn.Module):
     def __init__(
         self, config, layer_id: int, quant_config=None, prefix: str = ""
     ) -> None:
@@ -54,7 +54,6 @@ class DFlashMLAAttention(nn.Module):
             )
         self.num_heads = self.total_num_heads // attn_tp_size
         self.num_kv_heads = self.num_heads
-        self.q_lora_rank = getattr(config, "q_lora_rank", None)
         self.kv_lora_rank = int(config.kv_lora_rank)
         self.qk_nope_head_dim = int(config.qk_nope_head_dim)
         self.qk_rope_head_dim = int(config.qk_rope_head_dim)
@@ -70,33 +69,14 @@ class DFlashMLAAttention(nn.Module):
         def sub(name: str) -> str:
             return f"{prefix}.{name}" if prefix else name
 
-        q_width = self.total_num_heads * self.head_dim
-        if self.q_lora_rank is not None:
-            self.q_a_proj = ReplicatedLinear(
-                hidden_size,
-                int(self.q_lora_rank),
-                bias=False,
-                quant_config=quant_config,
-                prefix=sub("q_a_proj"),
-            )
-            self.q_a_layernorm = RMSNorm(int(self.q_lora_rank), eps=rms_norm_eps)
-            self.q_b_proj = ColumnParallelLinear(
-                int(self.q_lora_rank),
-                q_width,
-                bias=False,
-                quant_config=quant_config,
-                prefix=sub("q_b_proj"),
-                parallel_group="attn_tp",
-            )
-        else:
-            self.q_proj = ColumnParallelLinear(
-                hidden_size,
-                q_width,
-                bias=False,
-                quant_config=quant_config,
-                prefix=sub("q_proj"),
-                parallel_group="attn_tp",
-            )
+        self.q_proj = ColumnParallelLinear(
+            hidden_size,
+            self.total_num_heads * self.head_dim,
+            bias=False,
+            quant_config=quant_config,
+            prefix=sub("q_proj"),
+            parallel_group="attn_tp",
+        )
         self.kv_a_proj_with_mqa = ReplicatedLinear(
             hidden_size,
             self.kv_lora_rank + self.qk_rope_head_dim,
@@ -151,11 +131,7 @@ class DFlashMLAAttention(nn.Module):
         )
 
     def project_q(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self.q_lora_rank is not None:
-            q_latent, _ = self.q_a_proj(hidden_states)
-            q, _ = self.q_b_proj(self.q_a_layernorm(q_latent))
-        else:
-            q, _ = self.q_proj(hidden_states)
+        q, _ = self.q_proj(hidden_states)
         return q.view(-1, self.num_heads, self.head_dim)
 
     def project_kv(
@@ -204,8 +180,8 @@ class DFlashMLAAttention(nn.Module):
         return output
 
 
-class DFlashMLADecoderLayer(DFlashDecoderLayer):
-    attention_cls = DFlashMLAAttention
+class MistralDSparkMLADecoderLayer(DFlashDecoderLayer):
+    attention_cls = MistralDSparkMLAAttention
 
 
 _STACKED_MLP_WEIGHTS = (
@@ -215,8 +191,8 @@ _STACKED_MLP_WEIGHTS = (
 _HEAD_PREFIXES = ("markov_head.", "confidence_head.")
 
 
-class DFlashMLADraftModel(DFlashDraftModel):
-    decoder_layer_cls = DFlashMLADecoderLayer
+class MistralDSparkMLADraftModel(DFlashDraftModel):
+    decoder_layer_cls = MistralDSparkMLADecoderLayer
     supports_fused_context_kv = False
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
@@ -284,7 +260,7 @@ def _checkpoint_shape(
     return (output_size, module.input_size) if attr == "weight" else (output_size,)
 
 
-class MLADSparkModel(DSparkDraftMixin, DFlashMLADraftModel):
+class MLADSparkModel(DSparkDraftMixin, MistralDSparkMLADraftModel):
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         weights = list(weights)
         super().load_weights(weights)
@@ -484,4 +460,4 @@ class MistralLarge4DSparkModel(MLADSparkModel):
         )
 
 
-EntryClass = [MLADSparkModel, MistralLarge4DSparkModel]
+EntryClass = [MistralLarge4DSparkModel]

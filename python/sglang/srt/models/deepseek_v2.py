@@ -2090,9 +2090,6 @@ class DeepseekV2AttentionMLA(
     DeepseekMLAFusedRopeRocmForwardMixin,
     DeepseekMLACpuForwardMixin,
 ):
-    # False on layers that read another layer's latent cache without writing their own.
-    save_kv_cache = True
-
     def __init__(
         self,
         config: PretrainedConfig,

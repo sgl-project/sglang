@@ -40,6 +40,7 @@ from .common import (
     resolve_runai_obj_uri,
 )
 from .mistral_utils import (
+    is_mistral_common_tokenizer,
     is_mistral_model,
     load_mistral_config,
     patch_mistral_common_tokenizer,
@@ -438,7 +439,7 @@ def _get_processor(
     # (same issue as get_tokenizer). Replace it with a properly loaded one.
     tokenizer_cls_name = type(tokenizer).__name__
     if tokenizer_cls_name == _TOKENIZERS_BACKEND or (
-        tokenizer_mode == "mistral" and "MistralCommon" not in tokenizer_cls_name
+        tokenizer_mode == "mistral" and not is_mistral_common_tokenizer(tokenizer)
     ):
         logger.warning(
             "Processor tokenizer for %s is %s, reloading via get_tokenizer",
