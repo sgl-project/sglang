@@ -12,9 +12,16 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.text_encoder_loader 
 from sglang.multimodal_gen.runtime.loader.weight_utils import (
     checkpoint_weights_iterator,
 )
+from sglang.multimodal_gen.runtime.models.encoders.base import (
+    finalize_encoder_folding,
+    get_folding_tp_group,
+)
 from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
     get_diffusers_component_config,
 )
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
 
 
 class MingImageEncoderLoader(TextEncoderLoader):
@@ -31,6 +38,12 @@ class MingImageEncoderLoader(TextEncoderLoader):
         )
         config.arch_config.projection_config = get_diffusers_component_config(
             component_path=str(root / "mlp")
+        )
+        finalize_encoder_folding(config, server_args.encoder_parallel)
+        logger.info(
+            "Ming encoder parallel layout: policy=%s, TP size=%d",
+            server_args.encoder_parallel,
+            get_folding_tp_group(config).world_size,
         )
         server_args.model_paths[component_name] = component_model_path
         return self.load_model(

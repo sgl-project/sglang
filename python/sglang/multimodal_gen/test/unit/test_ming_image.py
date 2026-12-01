@@ -367,5 +367,56 @@ def test_flow_shift_uses_spatial_tokens_not_layer_count(size, mu):
     assert prepare_mu(SimpleNamespace(height=size, width=size), None) == ("mu", mu)
 
 
+@pytest.mark.parametrize(
+    "policy,expected_mode",
+    [("replicate", None), ("auto", None), ("fold", "replica")],
+)
+def test_encoder_loader_resolves_parallel_policy_before_construction(
+    policy, expected_mode, monkeypatch
+):
+    from sglang.multimodal_gen.configs.models.encoders.ming_image import (
+        MingImageEncoderConfig,
+    )
+    from sglang.multimodal_gen.runtime.loader.component_loaders import ming_image
+    from sglang.multimodal_gen.runtime.models.encoders import base
+
+    config = MingImageEncoderConfig(parallel_folding_mode="replica")
+    configs = {
+        "mllm": {
+            "llm_config": {"hidden_size": 2048},
+            "vision_config": {"hidden_size": 1280},
+        },
+        "connector": {"num_attention_heads": 12},
+        "mlp": {"diffusion_inner_dim": 3840},
+    }
+    monkeypatch.setattr(
+        ming_image,
+        "get_diffusers_component_config",
+        lambda *, component_path: configs[component_path.rsplit("/", 1)[-1]],
+    )
+    monkeypatch.setattr(
+        base, "get_replica_group", lambda: SimpleNamespace(world_size=2)
+    )
+    monkeypatch.setattr(base, "get_tp_group", lambda: SimpleNamespace(world_size=1))
+    args = SimpleNamespace(
+        pipeline_config=SimpleNamespace(
+            text_encoder_configs=(config,), text_encoder_precisions=("bf16",)
+        ),
+        encoder_parallel=policy,
+        model_paths={},
+    )
+    loader = MingImageEncoderLoader()
+    result = object()
+
+    def construct(model_path, model_config, server_args, *, dtype, component_name):
+        assert model_config.parallel_folding_mode == expected_mode
+        assert model_config.arch_config.llm_config == configs["mllm"]["llm_config"]
+        assert model_config.arch_config.connector_config == configs["connector"]
+        return result
+
+    monkeypatch.setattr(loader, "load_model", construct)
+    assert loader.load_customized("/models/Ming", args, "text_encoder") is result
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, *sys.argv[1:]]))
