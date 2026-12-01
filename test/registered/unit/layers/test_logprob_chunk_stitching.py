@@ -3,7 +3,8 @@
 Regression for the cross-chunk stitching accounting: zero-logprob-row
 sequences (logprob opt-outs in mixed batches, mid-chunked-prefill segments)
 were skipped or double-emitted, drifting the per-request entry counts that
-the scheduler asserts on.
+the scheduler asserts on. Next-token token-ids logprobs of mixed batches
+must also copy to the CPU like the eager path.
 """
 
 import unittest
@@ -11,12 +12,14 @@ from types import SimpleNamespace
 
 import torch
 
-from sglang.srt.layers.logprob_processor import InputLogprobProcessor
+from sglang.srt.layers.logprob_processor import (
+    InputLogprobProcessor,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.logprob_test_utils import coverage_cases
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 VOCAB = 11
 # Heterogeneous per-sequence parameters; uniform ones hide misalignment.
@@ -52,9 +55,12 @@ def _build_batch(seq_specs, with_token_ids):
         lp_pt += rows
         pruned_lens.append(n_lp)
     metadata = SimpleNamespace(
+        sample_indices_cpu=sample_indices,
+        input_logprob_indices_cpu=input_logprob_indices,
         extend_return_top_logprob=True,
         extend_token_ids_logprob=with_token_ids,
         top_logprobs_nums=[TOPK_CYCLE[i % 3] for i in range(len(seq_specs))],
+        input_candidate_selectors=None,
         extend_logprob_pruned_lens_cpu=pruned_lens,
         extend_input_logprob_token_ids_gpu=torch.zeros(
             len(input_logprob_indices), dtype=torch.int64
@@ -96,7 +102,7 @@ def _run(proc, batch, chunked, chunk_size):
 class TestLogprobChunkStitching(CustomTestCase):
     def _sweep(self, with_token_ids):
         torch.manual_seed(0)
-        proc = InputLogprobProcessor()
+        proc = InputLogprobProcessor(vocab_size=VOCAB)
         combos = list(coverage_cases(SEQ_SPEC_MENU, max_seqs=4))
         self.assertEqual(len(combos), EXPECTED_CASES)
         tried = 0

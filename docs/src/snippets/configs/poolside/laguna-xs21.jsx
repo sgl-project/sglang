@@ -54,7 +54,11 @@
 export const config = {
   modelName: "Laguna-XS-2.1",
 
-  supportedHardware: ["h200", "b300", "gb300"],
+  supportedHardware: ["h200", "b300", "gb300", "xeon"],
+  hardware: [
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+  ],
+  runModes: (base) => base.hw === "xeon" ? ["python"] : ["python", "docker"],
 
   variants: [
     { id: "default", label: "Default" },
@@ -102,7 +106,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.bench_serving \\
+`python3 -m sglang.benchmark.serving \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -112,7 +116,7 @@ export const config = {
     // GSM8K is the required accuracy sanity on every verified cell (cookbook_guide §3), via sgl-eval.
     accuracy: {
       gsm8k_pct:
-`# pip install git+https://github.com/sgl-project/sgl-eval
+`# pip install sgl-eval
 sgl-eval run gsm8k \\
   --base-url http://{{CURL_HOST}}:{{CURL_PORT}}/v1 \\
   --num-threads 128`,
@@ -121,7 +125,7 @@ sgl-eval run gsm8k \\
       // AIME25 with thinking, serve with a copy of the model's chat template whose
       // enable_thinking default is flipped to true, passed via --chat-template.
       aime25_pct:
-`# pip install git+https://github.com/sgl-project/sgl-eval
+`# pip install sgl-eval
 # Serve with an enable_thinking=true chat template (see Configuration Tips: Thinking).
 sgl-eval run aime25 \\
   --base-url http://{{CURL_HOST}}:{{CURL_PORT}}/v1 \\
@@ -154,11 +158,13 @@ sgl-eval run aime25 \\
   },
 
   playgroundFeatures: {
+    normalizeDeltas: (deltas, derived, base) => base.hw === "xeon" ? {} : deltas,
 
     // Hybrid-SWA GQA model (48 Q / 8 KV heads) — TP shards cleanly at 1/2/4/8.
     // Accuracy verified TP-independent on the trtllm_mha backend (tp1 == tp4 on GB300).
     // No DP-Attention / CP knobs: unvalidated on this model family — not exposed.
     attention: {
+      showWhen: (base) => base.hw !== "xeon",
       knobs: [
         { id: "tp", label: "TP", values: [null, 1, 2, 4, 8] },
       ],
@@ -592,6 +598,23 @@ sgl-eval run aime25 \\
         "--speculative-draft-model-path poolside/Laguna-XS-2.1-DFlash-INT4",
         "--page-size 1",
         "--mem-fraction-static 0.7",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+
+    {
+      match: { hw: "xeon", variant: "default", quant: "bf16", strategy: "high-throughput", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device cpu",
+        "--trust-remote-code",
+        "--disable-overlap-schedule",
+        "--reasoning-parser poolside_v1",
+        "--tool-call-parser poolside_v1",
+        "--tp 4",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],

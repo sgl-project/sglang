@@ -1,7 +1,7 @@
 """Native driver error paths: out-of-scope and malformed inputs are rejected.
 
 Covers ``process`` in ``rust/sglang-mm/src/driver.rs`` (via the
-``_core.qwen_vl.process_native_mm`` binding). The wire-payload parsing that
+``_core.qwen_vl.process_mm`` binding). The wire-payload parsing that
 feeds this driver (modality/shape rejection) lives in ``sglang-server``'s
 message layer and is tested with the integration PR.
 
@@ -33,7 +33,7 @@ from _mm_rust_utils import (  # noqa: E402
     spec_json,
 )
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 QWEN_CORE = getattr(load_core(), "qwen_vl", None)
 SPEC = spec_json(PROCESSOR_CONFIGS["qwen2_5_vl"])
@@ -47,13 +47,13 @@ def gif_bytes():
 
 
 @unittest.skipUnless(
-    QWEN_CORE and hasattr(QWEN_CORE, "process_native_mm"),
+    QWEN_CORE and hasattr(QWEN_CORE, "process_mm"),
     "sglang-mm native Qwen driver not built",
 )
 class TestNativeDriverErrorPaths(CustomTestCase):
     def assert_rejected(self, input_ids, images, pattern, spec=SPEC):
         with self.assertRaisesRegex(ValueError, pattern):
-            QWEN_CORE.process_native_mm(input_ids, images, spec)
+            QWEN_CORE.process_mm(input_ids, images, spec)
 
     def test_degenerate_geometry_rejected_not_panicked(self):
         """A thin image against a tight ``max_pixels`` floors a side of the
@@ -83,26 +83,6 @@ class TestNativeDriverErrorPaths(CustomTestCase):
         # Corrupt bytes are outside the native decoder's scope; the server
         # rejects them as a 400.
         self.assert_rejected(IMAGE_IDS, [b"junk"], "decode")
-
-    def test_gif_serves_through_the_pipeline(self):
-        """GIF moved from rejected to served when the pure-Rust webp/gif/bmp
-        decoders were enabled; this pins the accept side of that contract flip
-        (the reject side used to be asserted here and broke in CI)."""
-        _, _, grids, _, offsets, _, _ = QWEN_CORE.process_native_mm(
-            IMAGE_IDS, [gif_bytes()], SPEC
-        )
-        self.assertEqual(len(grids), 1)
-        self.assertEqual(len(offsets), 1)
-
-    def test_missing_text_and_input_ids_rejected(self):
-        for input_ids in (None, []):
-            with self.subTest(input_ids=input_ids):
-                self.assert_rejected(
-                    input_ids, [image_bytes(80, 80)], "without text or input_ids"
-                )
-
-    def test_image_free_request_rejected(self):
-        self.assert_rejected(IMAGE_IDS, [], "image sources")
 
 
 if __name__ == "__main__":

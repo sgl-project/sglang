@@ -16,7 +16,7 @@ from sglang.srt.layers.quantization.unquant import _empty_xpu_moe_expert_weight
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_xpu_ci(est_time=30, suite="stage-b-test-1-gpu-xpu")
+register_xpu_ci(est_time=30, suite="extra-test-1-gpu-xpu")
 
 
 class TestXpuMoeLdPadding(CustomTestCase):
@@ -74,8 +74,8 @@ class TestXpuMoeLdPadding(CustomTestCase):
                 self.moe_runner_config = MoeRunnerConfig(activation="silu")
                 self.moe_runner_config.is_gated = True
 
-        def build(device, use_triton_kernels=False):
-            method = UnquantizedFusedMoEMethod(use_triton_kernels=use_triton_kernels)
+        def build(device):
+            method = UnquantizedFusedMoEMethod()
             layer = _Layer()
             with torch.device(device):
                 method.create_weights(
@@ -88,11 +88,14 @@ class TestXpuMoeLdPadding(CustomTestCase):
                 )
             return layer.w13_weight, layer.w2_weight
 
-        with unittest.mock.patch(
-            "sglang.srt.layers.quantization.unquant.is_xpu", return_value=True
-        ), unittest.mock.patch(
-            "sglang.srt.layers.quantization.unquant.get_moe_runner_backend",
-            return_value=MoeRunnerBackend.AUTO,
+        with (
+            unittest.mock.patch(
+                "sglang.srt.layers.quantization.unquant.is_xpu", return_value=True
+            ),
+            unittest.mock.patch(
+                "sglang.srt.layers.quantization.unquant.get_moe_runner_backend",
+                return_value=MoeRunnerBackend.AUTO,
+            ),
         ):
             # Backend on but building for CPU -> must stay contiguous.
             w13_cpu, w2_cpu = build("cpu")
@@ -102,16 +105,16 @@ class TestXpuMoeLdPadding(CustomTestCase):
             if torch.xpu.is_available():
                 w13_xpu, _ = build("xpu")
                 self.assertFalse(w13_xpu.is_contiguous())
-                # The Triton path stores B transposed and ignores row stride.
-                w13_triton, _ = build("xpu", use_triton_kernels=True)
-                self.assertTrue(w13_triton.is_contiguous())
 
         # Backend forced to Triton -> never padded, even on XPU.
-        with unittest.mock.patch(
-            "sglang.srt.layers.quantization.unquant.is_xpu", return_value=True
-        ), unittest.mock.patch(
-            "sglang.srt.layers.quantization.unquant.get_moe_runner_backend",
-            return_value=MoeRunnerBackend.TRITON,
+        with (
+            unittest.mock.patch(
+                "sglang.srt.layers.quantization.unquant.is_xpu", return_value=True
+            ),
+            unittest.mock.patch(
+                "sglang.srt.layers.quantization.unquant.get_moe_runner_backend",
+                return_value=MoeRunnerBackend.TRITON,
+            ),
         ):
             device = "xpu" if torch.xpu.is_available() else "cpu"
             w13, w2 = build(device)

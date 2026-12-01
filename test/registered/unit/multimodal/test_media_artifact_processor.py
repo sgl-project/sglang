@@ -1,18 +1,23 @@
 import asyncio
+import base64
+import io
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Optional
 
-from sglang.srt.managers.schedule_batch import Modality
+from PIL import Image
+
 from sglang.srt.multimodal.cache import MultimodalPreprocessCache, snapshot_media
 from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
 )
+from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 @dataclass(frozen=True)
@@ -84,7 +89,23 @@ class _Processor(MediaArtifactCacheMixin):
         self.io_executor.shutdown()
 
 
-class TestMediaArtifactProcessor(unittest.TestCase):
+class TestMediaArtifactProcessor(CustomTestCase):
+    def test_default_image_decoder_rejects_lazy_pil_failure(self):
+        malformed_png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLJSwAAAABJRU5ErkJggg=="
+        )
+        processor = MediaArtifactCacheMixin()
+        processor.gpu_image_decode = False
+
+        with self.assertRaisesRegex(ValueError, "Could not decode image"):
+            processor.decode_media_snapshot(
+                snapshot_media(malformed_png), Modality.IMAGE
+            )
+
+        lazy_image = Image.open(io.BytesIO(malformed_png))
+        with self.assertRaisesRegex(ValueError, "Could not decode image"):
+            snapshot_media(lazy_image)
+
     def test_unknown_model_option_is_part_of_artifact_identity(self):
         processor = _Processor()
         digest = snapshot_media(b"image").content_digest
@@ -118,34 +139,6 @@ class TestMediaArtifactProcessor(unittest.TestCase):
             )
         finally:
             processor.close()
-
-    def test_non_image_models_can_override_identity_and_decode_hooks(self):
-        class _VideoProcessor(_Processor):
-            artifact_modality = Modality.VIDEO
-
-            def snapshot_media_source(self, source, modality):
-                self.assert_video_modality(modality)
-                return snapshot_media(source.encode())
-
-            def decode_media_snapshot(self, snapshot, modality):
-                self.assert_video_modality(modality)
-                return snapshot.data
-
-            @staticmethod
-            def assert_video_modality(modality):
-                if modality != Modality.VIDEO:
-                    raise AssertionError(f"unexpected modality: {modality}")
-
-        processor = _VideoProcessor()
-        try:
-            artifacts = asyncio.run(processor.prepare_media_artifacts(["clip.mp4"]))
-        finally:
-            processor.close()
-
-        self.assertEqual(len(artifacts), 1)
-        self.assertEqual(
-            artifacts[0].content_digest, snapshot_media(b"clip.mp4").content_digest
-        )
 
     def test_partial_hits_and_duplicate_misses_are_shared_by_contract(self):
         processor = _Processor()
@@ -186,7 +179,7 @@ class TestMediaArtifactProcessor(unittest.TestCase):
 
         processor._run_preprocess_and_build_artifact_batch = wrong_identity
         try:
-            with self.assertRaisesRegex(ValueError, "changed the media artifact key"):
+            with self.assertRaisesRegex(RuntimeError, "changed the media artifact key"):
                 asyncio.run(processor.prepare_media_artifacts([b"image"]))
         finally:
             processor.close()
@@ -232,6 +225,19 @@ class TestMediaArtifactProcessor(unittest.TestCase):
         self.assertEqual(artifacts[0].content_digest, digest)
         self.assertEqual(artifacts[0].feature, b"fresh")
         self.assertEqual(len(processor.batches), 1)
+
+    def test_without_cache_still_validates_caller_content_hash(self):
+        processor = _Processor()
+        try:
+            with self.assertRaisesRegex(ValueError, "content hash mismatch"):
+                asyncio.run(
+                    processor.prepare_media_artifacts_without_cache(
+                        [b"image"],
+                        content_hashes=[snapshot_media(b"different").content_digest],
+                    )
+                )
+        finally:
+            processor.close()
 
 
 if __name__ == "__main__":

@@ -1,21 +1,16 @@
-"""
-Usage:
-SGLANG_USE_CPU_ENGINE=1 python3 -m unittest test_autoround
-
-CPU accuracy test for AutoRound INT4 checkpoints. Covers both AutoRound packing
-formats (auto_round:auto_gptq / auto_round:auto_awq) by launching a server and
-running an MMLU eval. AutoRound INT4 CPU inference uses the Intel AMX backend,
-so the test is skipped on AMD CPUs and other non-AMX CPU hosts.
-"""
+"""CPU accuracy test for AutoRound INT4 checkpoints in both packing formats
+(auto_round:auto_gptq / auto_round:auto_awq)."""
 
 import os
 import unittest
 from types import SimpleNamespace
 
+from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.auto_round import AutoRoundConfig
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.utils import cpu_has_amx_support, kill_process_tree
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.run_eval import run_eval
+from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
     DEFAULT_AUTOROUND_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -24,7 +19,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cpu_ci(est_time=183, suite="base-b-tp-test-cpu")
+register_cpu_ci(est_time=183, suite="extra-tp-test-cpu-intel")
 
 
 class TestAutoRoundCPUConfig(CustomTestCase):
@@ -57,6 +52,53 @@ class TestAutoRoundCPUConfig(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "desc_act=False only"):
             quant_config.get_gptq_config_kwargs(4, 128)
 
+    def test_fused_layer_follows_16bit_shards(self):
+        """Without the loader's packed_modules_mapping, the fused in_proj_ba is
+        not found in extra_config, falls back to 4-bit and is built as int4,
+        so the dense in_proj_a/b checkpoint shards cannot be loaded into it."""
+        prefix = "model.language_model.layers.0.linear_attn"
+        quant_config = AutoRoundConfig.from_config(
+            {
+                "bits": 4,
+                "group_size": 128,
+                "sym": True,
+                "packing_format": "auto_round:auto_gptq",
+                "extra_config": {
+                    f"{prefix}.in_proj_a": {"bits": 16, "data_type": "fp"},
+                    f"{prefix}.in_proj_b": {"bits": 16, "data_type": "fp"},
+                },
+                "packed_modules_mapping": {"in_proj_ba": ["in_proj_b", "in_proj_a"]},
+            }
+        )
+
+        layer = LinearBase.__new__(LinearBase)
+        quant_method = quant_config.get_quant_method(layer, f"{prefix}.in_proj_ba")
+
+        self.assertIsInstance(quant_method, UnquantizedLinearMethod)
+
+    def test_fused_layer_regex_rule_wins_over_shard_expansion(self):
+        """An extra_config regex that matches the fused in_proj_ba but neither
+        of its shards must still select 16-bit; expanding the fused layer into
+        shards first misses the rule and falls back to 4-bit."""
+        prefix = "model.language_model.layers.0.linear_attn"
+        quant_config = AutoRoundConfig.from_config(
+            {
+                "bits": 4,
+                "group_size": 128,
+                "sym": True,
+                "packing_format": "auto_round:auto_gptq",
+                "extra_config": {
+                    r".*\.in_proj_ba$": {"bits": 16, "data_type": "fp"},
+                },
+                "packed_modules_mapping": {"in_proj_ba": ["in_proj_b", "in_proj_a"]},
+            }
+        )
+
+        layer = LinearBase.__new__(LinearBase)
+        quant_method = quant_config.get_quant_method(layer, f"{prefix}.in_proj_ba")
+
+        self.assertIsInstance(quant_method, UnquantizedLinearMethod)
+
 
 @unittest.skipUnless(
     cpu_has_amx_support(),
@@ -72,11 +114,23 @@ class TestAutoRoundCPU(CustomTestCase):
         for model in DEFAULT_AUTOROUND_MODEL_NAME_FOR_TEST:
             with self.subTest(model=model):
                 print(f"\n[INFO] Launching server for model: {model}")
+                # Auto-sizing can size the KV cache off the full per-NUMA-node
+                # memory estimate (100+ GB) for these tiny 0.5B checkpoints;
+                # cap it explicitly regardless of SGLANG_CPU_OMP_THREADS_BIND.
+                other_args = [
+                    "--trust-remote-code",
+                    "--quantization",
+                    "auto-round",
+                    "--dtype",
+                    "bfloat16",
+                    "--mem-fraction-static",
+                    "0.3",
+                ]
                 process = popen_launch_server(
                     model,
                     self.base_url,
                     timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-                    other_args=["--trust-remote-code", "--quantization", "auto-round"],
+                    other_args=other_args,
                     device=device,
                 )
 
@@ -89,7 +143,7 @@ class TestAutoRoundCPU(CustomTestCase):
                         num_threads=32,
                         device=device,
                     )
-                    metrics = run_eval(args)
+                    metrics = run_sgl_eval(args)
                     self.assertGreaterEqual(metrics["score"], 0.25)
                 finally:
                     kill_process_tree(process.pid)

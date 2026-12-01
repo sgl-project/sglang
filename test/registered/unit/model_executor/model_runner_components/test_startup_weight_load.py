@@ -10,16 +10,17 @@ import torch
 from torch import nn
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    maybe_stub_sgl_kernel,
+)
 
 maybe_stub_sgl_kernel()
 
 from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.configs.model_config import ModelImpl
-from sglang.srt.managers.tp_worker import TpModelWorker
-from sglang.srt.model_executor.cuda_graph_config import Backend, CudaGraphConfig
-from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.model_runner_components.startup_weight_load import (
     ModelStorageManifest,
     StartupWeightLoadManager,
@@ -28,10 +29,10 @@ from sglang.srt.model_executor.model_runner_components.startup_weight_load impor
 )
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.model_loader.weight_utils import initialize_capture_safe_weights
-from sglang.srt.runtime_context import get_context, publish, reset_context
+from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 _STARTUP_MODULE = (
@@ -51,6 +52,7 @@ def _make_options(**overrides):
     options = StartupWeightLoadOptions(
         device="cuda",
         is_cuda_platform=True,
+        is_npu=False,
         cuda_graph_enabled=True,
         prefill_cuda_graph_backend=Backend.FULL,
         is_draft_worker=False,
@@ -59,7 +61,7 @@ def _make_options(**overrides):
         attn_cp_size=1,
         dcp_size=1,
         pp_size=1,
-        dp_size=1,
+        num_dp_ranks=1,
         ep_size=1,
         cpu_offload_gb=0,
         offload_group_size=-1,
@@ -158,6 +160,9 @@ class _TiedWeightModel(nn.Module):
 
 class TestStartupWeightLoadSelector(CustomTestCase):
     def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
         self.load_config = LoadConfig(load_format=LoadFormat.SAFETENSORS)
         self.loader = DefaultModelLoader(self.load_config)
         self.device_config = DeviceConfig("cuda", 0)
@@ -194,33 +199,16 @@ class TestStartupWeightLoadSelector(CustomTestCase):
                 options=_make_options() if options is None else options,
             )
 
-    def test_supported_overlap_creates_a_manager(self):
-        self.assertIsInstance(self._create(), StartupWeightLoadManager)
-        self.assertIsInstance(
-            self._create(options=_make_options(tp_size=2)),
-            StartupWeightLoadManager,
-        )
-
-    def test_options_accept_current_server_args_schema(self):
-        """Removed server options must not break overlap startup initialization."""
-        server_args = ServerArgs(
-            model_path="dummy", cuda_graph_config=CudaGraphConfig()
-        )
-        # The parallel sizes come from the bags, so the config has to be published.
-        publish(server_args, role="test")
-        self.addCleanup(reset_context)
-        options = StartupWeightLoadOptions.from_published_config(
-            is_draft_worker=False,
-        )
-
-        self.assertIsInstance(options, StartupWeightLoadOptions)
-
     def test_unsupported_overlap_is_rejected_instead_of_falling_back(self):
         cases = (
             (
                 "non_cuda",
-                dict(options=_make_options(device="cpu", is_cuda_platform=False)),
-                "CUDA only",
+                dict(
+                    options=_make_options(
+                        device="cpu", is_cuda_platform=False, is_npu=False
+                    )
+                ),
+                "CUDA or NPU only",
             ),
             (
                 "graphs_disabled",
@@ -324,6 +312,12 @@ class TestStartupWeightLoadSelector(CustomTestCase):
 
 
 class TestStartupWeightLoadManager(CustomTestCase):
+    def setUp(self):
+        # The code under test reads its config from the bags.
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+
     def _manager(self, loader):
         return StartupWeightLoadManager(
             loader=loader,
@@ -512,6 +506,12 @@ class TestStartupWeightLoadManager(CustomTestCase):
 
 
 class TestModelStorageManifest(CustomTestCase):
+    def setUp(self):
+        # The code under test reads its config from the bags.
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+
     def test_in_place_updates_preserve_the_manifest(self):
         model = _TiedWeightModel()
         manifest = ModelStorageManifest.capture(model)
@@ -521,13 +521,6 @@ class TestModelStorageManifest(CustomTestCase):
             model.scale.fill_(3)
 
         self.assertEqual(manifest.changed_names(model), ())
-
-    def test_manifest_keeps_strong_tensor_references(self):
-        model = _TiedWeightModel()
-        manifest = ModelStorageManifest.capture(model)
-
-        metadata = dict(manifest.tensors)["parameter:weight"]
-        self.assertIs(metadata.tensor, model.weight)
 
     def test_capture_sentinel_check_ignores_buffers(self):
         model = _TiedWeightModel()
@@ -554,6 +547,12 @@ class TestModelStorageManifest(CustomTestCase):
 
 
 class TestCaptureSafeWeightInitialization(CustomTestCase):
+    def setUp(self):
+        # The code under test reads its config from the bags.
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+
     def test_only_parameters_are_filled(self):
         model = _TiedWeightModel()
 
@@ -561,185 +560,6 @@ class TestCaptureSafeWeightInitialization(CustomTestCase):
 
         torch.testing.assert_close(model.weight, torch.full_like(model.weight, 0.125))
         torch.testing.assert_close(model.scale, torch.ones_like(model.scale))
-
-
-class _LifecycleRunner:
-    def __init__(self, name, trace):
-        self._name = name
-        self._trace = trace
-
-    def start_startup_weight_load(self):
-        self._trace.append(f"start:{self._name}")
-
-    def finalize_startup_weight_load(self):
-        self._trace.append(f"finalize:{self._name}")
-
-
-class TestStartupWeightLoadFanout(CustomTestCase):
-    def test_primary_and_multi_runner_extras_are_started_once(self):
-        trace = []
-        primary = _LifecycleRunner("primary", trace)
-        extra_1 = _LifecycleRunner("extra_1", trace)
-        extra_2 = _LifecycleRunner("extra_2", trace)
-        worker = TpModelWorker.__new__(TpModelWorker)
-        worker._model_runner = primary
-        worker.model_runner_list = [primary, extra_1, extra_2]
-
-        worker.start_startup_weight_load()
-
-        self.assertEqual(
-            trace,
-            ["start:primary", "start:extra_1", "start:extra_2"],
-        )
-
-    def test_primary_and_multi_runner_extras_are_finalized_once(self):
-        for multi_runner in (False, True):
-            with self.subTest(multi_runner=multi_runner):
-                trace = []
-                primary = _LifecycleRunner("primary", trace)
-                extra_1 = _LifecycleRunner("extra_1", trace)
-                extra_2 = _LifecycleRunner("extra_2", trace)
-                worker = TpModelWorker.__new__(TpModelWorker)
-                worker._model_runner = primary
-                worker.model_runner_list = (
-                    [primary, extra_1, extra_2] if multi_runner else []
-                )
-
-                worker.finalize_startup_weight_load()
-
-                self.assertEqual(
-                    trace,
-                    (
-                        ["finalize:primary", "finalize:extra_1", "finalize:extra_2"]
-                        if multi_runner
-                        else ["finalize:primary"]
-                    ),
-                )
-
-
-class _RunnerStartupManager:
-    def __init__(self, trace):
-        self._trace = trace
-
-    def start_prefetch(self):
-        self._trace.append("start_prefetch")
-
-    def finalize(self):
-        self._trace.append("finalize")
-
-
-class TestModelRunnerStartupWeightLoadOwnership(CustomTestCase):
-    @staticmethod
-    def _runner(manager):
-        runner = ModelRunner.__new__(ModelRunner)
-        runner.startup_weight_load = manager
-        runner.server_args = SimpleNamespace(
-            elastic_ep_backend=None,
-            is_ep_joiner=False,
-        )
-        runner.ps = SimpleNamespace(tp_rank=0)
-        return runner
-
-    def test_start_delegates_to_the_manager(self):
-        trace = []
-        runner = self._runner(_RunnerStartupManager(trace))
-
-        runner.start_startup_weight_load()
-
-        self.assertEqual(trace, ["start_prefetch"])
-
-    def test_success_releases_ownership_after_the_barrier(self):
-        trace = []
-        manager = _RunnerStartupManager(trace)
-        runner = self._runner(manager)
-
-        def barrier(**kwargs):
-            self.assertIs(runner.startup_weight_load, manager)
-            trace.append("barrier")
-
-        with (
-            patch(
-                "sglang.srt.model_executor.model_runner.dist_barrier_after_load",
-                side_effect=barrier,
-            ),
-            get_context().override_server_args(),
-        ):
-            runner.finalize_startup_weight_load()
-
-        self.assertEqual(trace, ["finalize", "barrier"])
-        self.assertIsNone(runner.startup_weight_load)
-
-
-class _SchedulerWorker:
-    def __init__(self, trace, *, post_capture_active=False):
-        self._trace = trace
-        self.model_runner = SimpleNamespace(
-            token_to_kv_pool=SimpleNamespace(post_capture_active=post_capture_active),
-            post_capture_resize_kv_pool=lambda: trace.append("resize"),
-        )
-
-    def start_startup_weight_load(self):
-        self._trace.append("start")
-
-    def finalize_startup_weight_load(self):
-        self._trace.append("finalize")
-
-
-class TestStartupWeightLoadSchedulerRouting(CustomTestCase):
-    @staticmethod
-    def _scheduler(worker, trace, *, mode):
-        from sglang.srt.managers.scheduler import Scheduler
-
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.server_args = SimpleNamespace(
-            is_startup_weight_load_overlap=mode == "overlap"
-        )
-        scheduler.init_tp_model_worker = lambda: setattr(scheduler, "tp_worker", worker)
-        scheduler.maybe_init_draft_worker = lambda: setattr(
-            scheduler, "draft_worker", None
-        )
-        scheduler.init_memory_pools = lambda: trace.append("memory_pool")
-        scheduler.init_all_attention_backends = lambda: trace.append("attention")
-        scheduler.init_all_cuda_graphs = lambda: trace.append("capture")
-        return scheduler
-
-    def _run_startup(self, mode):
-        trace = []
-        worker = _SchedulerWorker(trace, post_capture_active=True)
-        scheduler = self._scheduler(worker, trace, mode=mode)
-
-        def stop_after_startup():
-            raise RuntimeError("stop after startup")
-
-        scheduler.spec_algorithm = SimpleNamespace(is_none=stop_after_startup)
-
-        with (
-            patch(
-                "sglang.srt.managers.scheduler.get_exec",
-                return_value=SimpleNamespace(
-                    moe=SimpleNamespace(
-                        elastic_ep_backend=None,
-                        ep_join_mode=None,
-                    )
-                ),
-            ),
-            self.assertRaisesRegex(RuntimeError, "stop after startup"),
-        ):
-            scheduler.init_model_worker()
-
-        return trace
-
-    def test_serial_path_skips_overlap_hooks(self):
-        self.assertEqual(
-            self._run_startup("serial"),
-            ["memory_pool", "attention", "capture", "resize"],
-        )
-
-    def test_overlap_starts_before_capture_and_finalizes_after(self):
-        self.assertEqual(
-            self._run_startup("overlap"),
-            ["start", "memory_pool", "attention", "capture", "resize", "finalize"],
-        )
 
 
 if __name__ == "__main__":

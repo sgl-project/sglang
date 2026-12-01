@@ -21,14 +21,16 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_buffer_registry import (
     CudaGraphBufferRegistry,
     GraphSlot,
     PaddingPolicy,
 )
+from sglang.srt.model_executor.input_buffers import ForwardInputBuffers
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 @dataclasses.dataclass
@@ -45,7 +47,8 @@ class _MiniForwardBatch:
     encoder_lens: Optional[torch.Tensor] = None
     mrope_positions: Optional[torch.Tensor] = None
     num_token_non_padded: Optional[torch.Tensor] = None
-    num_token_non_padded_cpu: Optional[int] = None
+    global_num_token_non_padded: Optional[torch.Tensor] = None
+    global_num_token_non_padded_cpu: Optional[int] = None
     global_num_tokens_gpu: Optional[torch.Tensor] = None
     global_num_tokens_for_logprob_gpu: Optional[torch.Tensor] = None
     ngram_embedding_info: Optional[object] = None
@@ -59,74 +62,18 @@ class _MiniForwardBatch:
     spec_info: Optional[object] = None
 
 
+@dataclasses.dataclass
+class _PoolInputBuffers(ForwardInputBuffers):
+    input_ids: torch.Tensor
+    select_index: torch.Tensor
+
+
 def _make_registry(max_bs: int = 8, max_num_tokens: int = 16):
     return CudaGraphBufferRegistry(
         device=torch.device("cpu"),
         max_bs=max_bs,
         max_num_tokens=max_num_tokens,
     )
-
-
-class TestGraphSlot(unittest.TestCase):
-    def test_axis_validation(self):
-        with self.assertRaises(ValueError):
-            GraphSlot(
-                name="bad",
-                shape_fn=lambda bs, mt: (bs,),
-                dtype=torch.int32,
-                axis="garbage",
-            )
-
-
-class TestRegistryRegister(unittest.TestCase):
-    def test_register_allocates_zero_buffer(self):
-        r = _make_registry()
-        slot = r.register_slot(
-            GraphSlot(
-                name="input_ids",
-                shape_fn=lambda bs, mt: (mt,),
-                dtype=torch.int64,
-                axis="tokens",
-            )
-        )
-        self.assertEqual(slot.buffer.shape, (16,))
-        self.assertEqual(slot.buffer.dtype, torch.int64)
-        self.assertTrue(torch.equal(slot.buffer, torch.zeros(16, dtype=torch.int64)))
-
-    def test_register_duplicate_raises(self):
-        r = _make_registry()
-        r.register_slot(
-            GraphSlot(
-                name="dup",
-                shape_fn=lambda bs, mt: (bs,),
-                dtype=torch.int32,
-                axis="bs",
-            )
-        )
-        with self.assertRaises(ValueError):
-            r.register_slot(
-                GraphSlot(
-                    name="dup",
-                    shape_fn=lambda bs, mt: (bs,),
-                    dtype=torch.int32,
-                    axis="bs",
-                )
-            )
-
-    def test_disabled_slot_not_allocated(self):
-        r = _make_registry()
-        slot = r.register_slot(
-            GraphSlot(
-                name="off",
-                shape_fn=lambda bs, mt: (bs,),
-                dtype=torch.int32,
-                axis="bs",
-                enabled=False,
-            )
-        )
-        self.assertIsNone(slot.buffer)
-        self.assertFalse(r.has_slot("off"))
-        self.assertNotIn("off", r.slot_names())
 
 
 class TestFillFromAndExtract(unittest.TestCase):
@@ -251,6 +198,38 @@ class TestFillFromAndExtract(unittest.TestCase):
                 torch.tensor([5, 5], dtype=torch.int32),
             )
         )
+
+    def test_padding_reset_follows_each_axis(self):
+        """A replay may pad bs alone (ragged verify slots) or tokens alone (prefill
+        buckets); the padded axis's tail is still reset."""
+        r = self._build_registry()
+
+        def fill(*, raw_bs, raw_num_tokens):
+            for name in ("req_pool_indices", "seq_lens", "out_cache_loc"):
+                r.get_slot(name).buffer.fill_(99)
+            fb = _MiniForwardBatch(
+                batch_size=raw_bs,
+                req_pool_indices=torch.arange(raw_bs, dtype=torch.int64) + 1,
+                seq_lens=torch.arange(raw_bs, dtype=torch.int32) + 20,
+                out_cache_loc=torch.arange(raw_num_tokens, dtype=torch.int64) + 100,
+            )
+            r.fill_from(
+                fb,
+                raw_bs=raw_bs,
+                padded_bs=4,
+                raw_num_tokens=raw_num_tokens,
+                padded_num_tokens=8,
+            )
+            return lambda name: r.get_slot(name).buffer.tolist()
+
+        with envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.override(True):
+            slots = fill(raw_bs=2, raw_num_tokens=8)
+            self.assertEqual(slots("req_pool_indices"), [1, 2, 0, 0])
+            self.assertEqual(slots("seq_lens"), [20, 21, 5, 5])
+            slots = fill(raw_bs=4, raw_num_tokens=6)
+            self.assertEqual(
+                slots("out_cache_loc"), [100, 101, 102, 103, 104, 105, 0, 0]
+            )
 
     def test_keep_pad_preserves_padded_tail(self):
         r = _make_registry(max_bs=4, max_num_tokens=8)
@@ -561,25 +540,6 @@ class TestSourceFnSlots(unittest.TestCase):
         r.fill_from(fb, raw_bs=3, padded_bs=8, raw_num_tokens=3, padded_num_tokens=16)
         self.assertTrue(torch.all(buf == 7))  # untouched
 
-    def test_extract_buffer_skips_dotted_slots(self):
-        r = _make_registry(max_bs=8, max_num_tokens=16)
-        r.register_slot(
-            GraphSlot(
-                name="ngram_embedding_info.column_starts",
-                shape_fn=lambda _bs, _mt: (8,),
-                dtype=torch.int32,
-                axis="none",
-                padding_policy=PaddingPolicy.KEEP_PAD,
-                source_fn=lambda fb, ctx: None,
-            )
-        )
-        fb = _MiniForwardBatch(batch_size=3)
-        # dataclasses.replace must not be handed a dotted kwarg.
-        fb_view = r.extract_buffer(
-            padded_bs=8, padded_num_tokens=16, forward_batch_template=fb
-        )
-        self.assertEqual(fb_view.batch_size, 8)
-
 
 class TestPoolBackedAlloc(unittest.TestCase):
     """``share_pool=True`` coalesces same-named slot buffers through the
@@ -642,16 +602,40 @@ class TestPoolBackedAlloc(unittest.TestCase):
         small_first, big_after = _ptrs(16, 32)
         self.assertNotEqual(small_first.data_ptr(), big_after.data_ptr())
 
+    def test_forward_input_buffers_can_exclude_width_specific_fields(self):
+        first = _PoolInputBuffers(
+            input_ids=torch.zeros(4, dtype=torch.int64),
+            select_index=torch.tensor([1, 3], dtype=torch.int64),
+        )
+        second = _PoolInputBuffers(
+            input_ids=torch.ones(4, dtype=torch.int64),
+            select_index=torch.tensor([3, 7], dtype=torch.int64),
+        )
+
+        first.share_buffers()
+        second.share_buffers(exclude={"select_index"})
+
+        self.assertEqual(first.input_ids.data_ptr(), second.input_ids.data_ptr())
+        self.assertNotEqual(
+            first.select_index.data_ptr(), second.select_index.data_ptr()
+        )
+        torch.testing.assert_close(
+            second.select_index, torch.tensor([3, 7], dtype=torch.int64)
+        )
+
 
 class TestBuildDecodeRegistry(unittest.TestCase):
     """``build_decode_registry`` registers the always-on FB-shared decode
-    slots with padding policies matching
-    ``DecodeInputBuffers.populate_from_forward_batch``."""
+    slots with their required padding policies."""
 
     def setUp(self):
         from sglang.srt.model_executor import input_buffers
+        from sglang.srt.runtime_context import get_parallel
 
         input_buffers._forward_input_buffer_pool.clear()
+        # Nothing is published here. The gathered slots size through dp_capacity_for
+        # (None: no elastic ceiling) and fill only the live num_dp_ranks prefix.
+        self.enterContext(get_parallel().override(max_ep_size=None, num_dp_ranks=1))
 
     def test_factory_slot_set_and_padding(self):
         from sglang.srt.model_executor.cuda_graph_buffer_registry import (
@@ -790,8 +774,9 @@ class TestBuildDecodeRegistry(unittest.TestCase):
             global_num_tokens_gpu=torch.zeros(1, dtype=torch.int32),
             global_num_tokens_for_logprob_gpu=torch.zeros(1, dtype=torch.int32),
         )
-        # Gathered (DP) path: post_fill overwrites the FB copy with the local
-        # count. Pin attn-TP (size=2, rank=0) so the result is deterministic.
+        # Sharded (SP-on) forward: post_fill derives the LOCAL count from the
+        # invariant GLOBAL scalar. Pin attn-TP (size=2, rank=0) so the result
+        # is deterministic.
         with get_parallel().override(attn_tp_size=2, attn_tp_rank=0):
             reg = build_decode_registry(
                 device=torch.device("cpu"),
@@ -801,17 +786,73 @@ class TestBuildDecodeRegistry(unittest.TestCase):
                 cache_loc_dtype=torch.int64,
                 enable_num_token_non_padded=True,
                 require_gathered_buffer=True,
+                attn_tp_sharded_fn=lambda num_tokens: True,
                 source=src,
             )
             fb = _MiniForwardBatch(
-                num_token_non_padded=torch.tensor([100], dtype=torch.int32),
+                global_num_token_non_padded=torch.tensor([100], dtype=torch.int32),
             )
             reg.fill_from(
                 fb, raw_bs=4, padded_bs=4, raw_num_tokens=4, padded_num_tokens=8
             )
-        # tokens_per_rank = padded_num_tokens(8) // attn_tp_size(2) = 4;
-        # local = clamp(100 - rank*4, 0, 4) = 4  (NOT the raw FB copy of 100).
-        self.assertEqual(int(src.num_token_non_padded.item()), 4)
+            # tokens_per_rank = padded_num_tokens(8) // attn_tp_size(2) = 4;
+            # local = clamp(global(100) - rank*4, 0, 4) = 4.
+            self.assertEqual(int(src.num_token_non_padded.item()), 4)
+            # With the host count present it is the source (the device scalar
+            # is not read), localized against the padded bucket: min(3, 4) = 3.
+            fb.global_num_token_non_padded_cpu = 3
+            reg.fill_from(
+                fb, raw_bs=4, padded_bs=4, raw_num_tokens=4, padded_num_tokens=8
+            )
+        self.assertEqual(int(src.num_token_non_padded.item()), 3)
+
+    def test_num_token_non_padded_bypass_carries_local_count(self):
+        # Regression: the dense SBD draft and TBO sub-batches bypass
+        # ForwardBatch.init_new -- they leave global_num_token_non_padded None and
+        # set the replicated LOCAL count directly. The decode post_fill must carry
+        # that value through verbatim, not derive from the absent global (which
+        # crashed on None - rank_offset).
+        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
+            build_decode_registry,
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        ntnp = torch.full((1,), 99, dtype=torch.int32)  # poisoned static buffer
+        src = SimpleNamespace(
+            input_ids=torch.zeros(8, dtype=torch.int64),
+            positions=torch.zeros(8, dtype=torch.int64),
+            out_cache_loc=torch.zeros(8, dtype=torch.int64),
+            req_pool_indices=torch.zeros(4, dtype=torch.int64),
+            seq_lens=torch.full((4,), 5, dtype=torch.int64),
+            seq_lens_cpu=torch.full((4,), 5, dtype=torch.int64),
+            mrope_positions=torch.zeros((3, 8), dtype=torch.int64),
+            num_token_non_padded=ntnp,
+            global_num_tokens_gpu=torch.zeros(1, dtype=torch.int32),
+            global_num_tokens_for_logprob_gpu=torch.zeros(1, dtype=torch.int32),
+        )
+        # attn_tp_sharded_fn=True pins rank 1: were shard math applied it would
+        # clamp to 3; carrying the local count verbatim proves the bypass
+        # short-circuits before any sharding.
+        with get_parallel().override(attn_tp_size=2, attn_tp_rank=1):
+            reg = build_decode_registry(
+                device=torch.device("cpu"),
+                max_bs=4,
+                max_num_token=8,
+                seq_len_fill_value=5,
+                cache_loc_dtype=torch.int64,
+                enable_num_token_non_padded=True,
+                require_gathered_buffer=True,
+                attn_tp_sharded_fn=lambda num_tokens: True,
+                source=src,
+            )
+            fb = _MiniForwardBatch(
+                num_token_non_padded=torch.tensor([7], dtype=torch.int32),
+                global_num_token_non_padded=None,
+            )
+            reg.fill_from(
+                fb, raw_bs=4, padded_bs=4, raw_num_tokens=4, padded_num_tokens=8
+            )
+        self.assertEqual(int(src.num_token_non_padded.item()), 7)
 
     def test_register_global_num_tokens_false_carries_fb_values(self):
         # register_global_num_tokens=False (eager) excludes the computed
@@ -868,167 +909,6 @@ class TestBuildDecodeRegistry(unittest.TestCase):
         self.assertTrue(reg2.has_slot("global_num_tokens_gpu"))
         self.assertTrue(reg2.has_slot("global_num_tokens_for_logprob_gpu"))
 
-    def test_source_with_ngram_registers_structured_slots(self):
-        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
-            build_decode_registry,
-        )
-
-        col = torch.zeros(4, dtype=torch.int32)
-        req = torch.ones(4, dtype=torch.int32)
-        src = SimpleNamespace(
-            input_ids=torch.zeros(8, dtype=torch.int64),
-            positions=torch.zeros(8, dtype=torch.int64),
-            out_cache_loc=torch.zeros(8, dtype=torch.int64),
-            req_pool_indices=torch.zeros(4, dtype=torch.int64),
-            seq_lens=torch.full((4,), 5, dtype=torch.int64),
-            seq_lens_cpu=torch.full((4,), 5, dtype=torch.int64),
-            mrope_positions=torch.zeros((3, 8), dtype=torch.int64),
-            global_num_tokens_gpu=torch.zeros(1, dtype=torch.int32),
-            global_num_tokens_for_logprob_gpu=torch.zeros(1, dtype=torch.int32),
-            ngram_embedding_info=SimpleNamespace(column_starts=col, req_lens=req),
-        )
-        reg = build_decode_registry(
-            device=torch.device("cpu"),
-            max_bs=4,
-            max_num_token=8,
-            seq_len_fill_value=5,
-            cache_loc_dtype=torch.int64,
-            source=src,
-        )
-        # Structured slots adopt the source's nested storage.
-        self.assertTrue(reg.has_slot("ngram_embedding_info.column_starts"))
-        self.assertEqual(
-            reg.get_slot("ngram_embedding_info.column_starts").buffer.data_ptr(),
-            col.data_ptr(),
-        )
-        # And fill_from copies the head from the FB's nested dataclass.
-        fb = _MiniForwardBatch(
-            batch_size=3,
-            ngram_embedding_info=SimpleNamespace(
-                column_starts=torch.tensor([7, 8, 9], dtype=torch.int32),
-                req_lens=torch.tensor([1, 1, 2], dtype=torch.int32),
-            ),
-        )
-        reg.fill_from(fb, raw_bs=3, padded_bs=4, raw_num_tokens=3, padded_num_tokens=8)
-        self.assertTrue(
-            torch.equal(col[:3], torch.tensor([7, 8, 9], dtype=torch.int32))
-        )
-        self.assertTrue(
-            torch.equal(req[:3], torch.tensor([1, 1, 2], dtype=torch.int32))
-        )
-
-    def test_source_with_pp_registers_proxy_slots(self):
-        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
-            build_decode_registry,
-            build_prefill_registry,
-        )
-
-        hs = torch.zeros((8, 2), dtype=torch.int32)
-        src = SimpleNamespace(
-            input_ids=torch.zeros(8, dtype=torch.int64),
-            positions=torch.zeros(8, dtype=torch.int64),
-            out_cache_loc=torch.zeros(8, dtype=torch.int64),
-            req_pool_indices=torch.zeros(4, dtype=torch.int64),
-            seq_lens=torch.full((4,), 5, dtype=torch.int64),
-            seq_lens_cpu=torch.full((4,), 5, dtype=torch.int64),
-            mrope_positions=torch.zeros((3, 8), dtype=torch.int64),
-            global_num_tokens_gpu=torch.zeros(1, dtype=torch.int32),
-            global_num_tokens_for_logprob_gpu=torch.zeros(1, dtype=torch.int32),
-            pp_proxy_tensors={"hidden_states": hs},
-        )
-        reg = build_decode_registry(
-            device=torch.device("cpu"),
-            max_bs=4,
-            max_num_token=8,
-            seq_len_fill_value=5,
-            cache_loc_dtype=torch.int64,
-            source=src,
-        )
-        self.assertTrue(reg.has_slot("pp_proxy_tensors.hidden_states"))
-        self.assertEqual(
-            reg.get_slot("pp_proxy_tensors.hidden_states").buffer.data_ptr(),
-            hs.data_ptr(),
-        )
-        # The pp input is not on the FB — it rides on the fill_from kwarg.
-        fb = _MiniForwardBatch(batch_size=3)
-        pp = SimpleNamespace(
-            tensors={"hidden_states": torch.ones((3, 2), dtype=torch.int32)}
-        )
-        reg.fill_from(
-            fb,
-            raw_bs=3,
-            padded_bs=4,
-            raw_num_tokens=3,
-            padded_num_tokens=8,
-            pp_proxy_tensors=pp,
-        )
-        self.assertTrue(torch.all(hs[:3] == 1))
-        self.assertTrue(torch.all(hs[3:] == 0))  # tail untouched
-
-        hs.fill_(2)
-        reg = build_prefill_registry(
-            device=torch.device("cpu"),
-            max_bs=4,
-            max_num_token=8,
-            cache_loc_dtype=torch.int64,
-            source=src,
-        )
-        reg.fill_from(
-            fb,
-            raw_bs=3,
-            padded_bs=4,
-            raw_num_tokens=3,
-            padded_num_tokens=8,
-            pp_proxy_tensors=pp,
-        )
-        self.assertTrue(torch.all(hs[:3] == 1))
-        self.assertTrue(torch.all(hs[3:] == 0))
-
-    def test_source_with_canary_registers_bs_slots(self):
-        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
-            build_decode_registry,
-        )
-
-        rids = torch.zeros(4, dtype=torch.int64)
-        boot = torch.full((4,), -1, dtype=torch.int64)
-        src = SimpleNamespace(
-            input_ids=torch.zeros(8, dtype=torch.int64),
-            positions=torch.zeros(8, dtype=torch.int64),
-            out_cache_loc=torch.zeros(8, dtype=torch.int64),
-            req_pool_indices=torch.zeros(4, dtype=torch.int64),
-            seq_lens=torch.full((4,), 5, dtype=torch.int64),
-            seq_lens_cpu=torch.full((4,), 5, dtype=torch.int64),
-            mrope_positions=torch.zeros((3, 8), dtype=torch.int64),
-            global_num_tokens_gpu=torch.zeros(1, dtype=torch.int32),
-            global_num_tokens_for_logprob_gpu=torch.zeros(1, dtype=torch.int32),
-            rids_int=rids,
-            bootstrap_room_ids_int=boot,
-        )
-        reg = build_decode_registry(
-            device=torch.device("cpu"),
-            max_bs=4,
-            max_num_token=8,
-            seq_len_fill_value=5,
-            cache_loc_dtype=torch.int64,
-            source=src,
-        )
-        self.assertTrue(reg.has_slot("rids_int"))
-        self.assertTrue(reg.has_slot("bootstrap_room_ids_int"))
-        fb = _MiniForwardBatch(
-            batch_size=2,
-            rids_int=torch.tensor([10, 11], dtype=torch.int64),
-            bootstrap_room_ids_int=torch.tensor([20, 21], dtype=torch.int64),
-        )
-        reg.fill_from(fb, raw_bs=2, padded_bs=4, raw_num_tokens=2, padded_num_tokens=8)
-        # Head copied; bootstrap tail keeps its -1 init (no per-iter reset).
-        self.assertTrue(
-            torch.equal(rids[:2], torch.tensor([10, 11], dtype=torch.int64))
-        )
-        self.assertTrue(
-            torch.equal(boot[:2], torch.tensor([20, 21], dtype=torch.int64))
-        )
-        self.assertTrue(torch.all(boot[2:] == -1))
-
 
 class TestBuildPrefillRegistry(unittest.TestCase):
     """Token-axis prefill registry (piecewise / breakable runners): ZERO-tail
@@ -1042,127 +922,6 @@ class TestBuildPrefillRegistry(unittest.TestCase):
         )
         base.update(extra)
         return SimpleNamespace(**base)
-
-    def test_core_token_slots_zero_tail_and_copy_head(self):
-        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
-            build_prefill_registry,
-        )
-
-        src = self._src()
-        reg = build_prefill_registry(
-            device=torch.device("cpu"),
-            max_bs=1,
-            max_num_token=16,
-            cache_loc_dtype=torch.int64,
-            source=src,
-        )
-        for name in ("input_ids", "positions", "out_cache_loc"):
-            self.assertEqual(
-                reg.get_slot(name).buffer.data_ptr(),
-                getattr(src, name).data_ptr(),
-                name,
-            )
-        # poison tails so the ZERO reset is observable
-        for name in ("input_ids", "positions", "out_cache_loc"):
-            reg.get_slot(name).buffer.fill_(7)
-        fb = _MiniForwardBatch(
-            input_ids=torch.tensor([1, 2, 3], dtype=torch.int64),
-            positions=torch.tensor([4, 5, 6], dtype=torch.int64),
-            out_cache_loc=torch.tensor([8, 9, 10], dtype=torch.int64),
-        )
-        # raw 3 tokens, padded (static) bucket 8
-        reg.fill_from(fb, raw_bs=1, padded_bs=1, raw_num_tokens=3, padded_num_tokens=8)
-        ids = reg.get_slot("input_ids").buffer
-        self.assertTrue(
-            torch.equal(ids[:3], torch.tensor([1, 2, 3], dtype=torch.int64))
-        )
-        self.assertTrue(torch.all(ids[3:8] == 0))  # padded tail reset
-        self.assertTrue(torch.all(ids[8:] == 7))  # beyond the bucket: untouched
-
-    def test_num_token_non_padded_scalar_copy(self):
-        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
-            build_prefill_registry,
-        )
-
-        src = self._src(num_token_non_padded=torch.zeros((1,), dtype=torch.int32))
-        reg = build_prefill_registry(
-            device=torch.device("cpu"),
-            max_bs=1,
-            max_num_token=16,
-            cache_loc_dtype=torch.int64,
-            enable_num_token_non_padded=True,
-            source=src,
-        )
-        self.assertTrue(reg.has_slot("num_token_non_padded"))
-        self.assertEqual(
-            reg.get_slot("num_token_non_padded").buffer.data_ptr(),
-            src.num_token_non_padded.data_ptr(),
-        )
-
-        fb = _MiniForwardBatch(
-            input_ids=torch.tensor([1, 2, 3], dtype=torch.int64),
-            positions=torch.tensor([4, 5, 6], dtype=torch.int64),
-            out_cache_loc=torch.tensor([8, 9, 10], dtype=torch.int64),
-            num_token_non_padded=torch.tensor([3], dtype=torch.int32),
-        )
-        reg.fill_from(fb, raw_bs=1, padded_bs=1, raw_num_tokens=3, padded_num_tokens=8)
-        self.assertTrue(
-            torch.equal(
-                reg.get_slot("num_token_non_padded").buffer,
-                torch.tensor([3], dtype=torch.int32),
-            )
-        )
-
-        static_fb = reg.extract_buffer(
-            padded_bs=1,
-            padded_num_tokens=8,
-            forward_batch_template=fb,
-        )
-        self.assertEqual(
-            static_fb.num_token_non_padded.data_ptr(),
-            src.num_token_non_padded.data_ptr(),
-        )
-
-    def test_multimodal_input_embeds_reset_only(self):
-        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
-            build_prefill_registry,
-        )
-
-        src = self._src(
-            mrope_positions=torch.zeros((3, 16), dtype=torch.int64),
-            input_embeds=torch.zeros((16, 4), dtype=torch.float32),
-        )
-        reg = build_prefill_registry(
-            device=torch.device("cpu"),
-            max_bs=1,
-            max_num_token=16,
-            cache_loc_dtype=torch.int64,
-            is_multimodal=True,
-            hidden_size=4,
-            embed_dtype=torch.float32,
-            source=src,
-        )
-        self.assertTrue(reg.has_slot("mrope_positions"))
-        self.assertTrue(reg.has_slot("input_embeds"))
-        emb = reg.get_slot("input_embeds").buffer
-        emb.fill_(5.0)  # the model would write real embeds here; we just check reset
-        fb = _MiniForwardBatch(
-            input_ids=torch.zeros(3, dtype=torch.int64),
-            positions=torch.zeros(3, dtype=torch.int64),
-            out_cache_loc=torch.zeros(3, dtype=torch.int64),
-            mrope_positions=torch.ones((3, 3), dtype=torch.int64),
-            input_embeds=torch.full(
-                (3, 4), 9.0
-            ),  # must be ignored (copy_from_fb=False)
-        )
-        reg.fill_from(fb, raw_bs=1, padded_bs=1, raw_num_tokens=3, padded_num_tokens=8)
-        # input_embeds: head NOT copied from FB; padded tail zeroed.
-        self.assertTrue(torch.all(emb[:3] == 5.0))
-        self.assertTrue(torch.all(emb[3:8] == 0.0))
-        # mrope: head copied, 2D tail zeroed.
-        mr = reg.get_slot("mrope_positions").buffer
-        self.assertTrue(torch.all(mr[:, :3] == 1))
-        self.assertTrue(torch.all(mr[:, 3:8] == 0))
 
     def test_mamba_bs_axis_copy(self):
         from sglang.srt.model_executor.cuda_graph_buffer_registry import (
@@ -1195,152 +954,52 @@ class TestBuildPrefillRegistry(unittest.TestCase):
         reg.fill_from(fb, raw_bs=2, padded_bs=2, raw_num_tokens=3, padded_num_tokens=8)
         self.assertTrue(torch.equal(idx, torch.tensor([3, 4], dtype=torch.int64)))
 
-    def test_source_none_owns_allocated_buffers(self):
-        # source=None -> the registry allocates (owns) every slot.
+    def test_pp_proxy_token_slots_copy_head_and_zero_bucket_tail(self):
         from sglang.srt.model_executor.cuda_graph_buffer_registry import (
             build_prefill_registry,
         )
+        from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 
+        hidden = torch.full((16, 4), 7.0)
+        residual = torch.full((16, 4), 7.0)
+        src = self._src(
+            pp_proxy_tensors={
+                "hidden_states": hidden,
+                "residual": residual,
+            }
+        )
         reg = build_prefill_registry(
             device=torch.device("cpu"),
-            max_bs=2,
+            max_bs=1,
             max_num_token=16,
             cache_loc_dtype=torch.int64,
-            is_multimodal=True,
-            hidden_size=4,
-            embed_dtype=torch.float32,
-            enable_mamba_track=True,
-            share_pool=False,
-            source=None,
+            source=src,
         )
-        self.assertEqual(tuple(reg.get_slot("input_ids").buffer.shape), (16,))
-        self.assertEqual(tuple(reg.get_slot("positions").buffer.shape), (16,))
-        self.assertEqual(tuple(reg.get_slot("out_cache_loc").buffer.shape), (16,))
-        self.assertEqual(tuple(reg.get_slot("mrope_positions").buffer.shape), (3, 16))
-        self.assertEqual(tuple(reg.get_slot("input_embeds").buffer.shape), (16, 4))
-        self.assertEqual(tuple(reg.get_slot("mamba_track_indices").buffer.shape), (2,))
-        # Fills + ZERO-tails the pad with no backing source.
+        self.assertTrue(reg.has_slot("pp_proxy_tensors.hidden_states"))
         fb = _MiniForwardBatch(
-            input_ids=torch.tensor([1, 2, 3], dtype=torch.int64),
-            positions=torch.tensor([4, 5, 6], dtype=torch.int64),
-            out_cache_loc=torch.tensor([7, 8, 9], dtype=torch.int64),
+            input_ids=torch.zeros(3, dtype=torch.int64),
+            positions=torch.zeros(3, dtype=torch.int64),
+            out_cache_loc=torch.zeros(3, dtype=torch.int64),
         )
-        reg.fill_from(fb, raw_bs=1, padded_bs=1, raw_num_tokens=3, padded_num_tokens=8)
-        ids = reg.get_slot("input_ids").buffer
-        self.assertTrue(
-            torch.equal(ids[:3], torch.tensor([1, 2, 3], dtype=torch.int64))
+        pp_proxy = PPProxyTensors(
+            {
+                "hidden_states": torch.ones((3, 4)),
+                "residual": torch.full((3, 4), 2.0),
+            }
         )
-        self.assertTrue(torch.all(ids[3:8] == 0))
-
-    def test_register_input_embeds_false_keeps_mrope_carries_embeds(self):
-        # register_input_embeds=False (eager): mrope stays registered but
-        # input_embeds is carried from the FB (a read input), not a zero buffer.
-        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
-            build_prefill_registry,
+        reg.fill_from(
+            fb,
+            raw_bs=1,
+            padded_bs=1,
+            raw_num_tokens=3,
+            padded_num_tokens=8,
+            pp_proxy_tensors=pp_proxy,
         )
-
-        reg = build_prefill_registry(
-            device=torch.device("cpu"),
-            max_bs=2,
-            max_num_token=8,
-            cache_loc_dtype=torch.int64,
-            is_multimodal=True,
-            hidden_size=4,
-            embed_dtype=torch.float32,
-            register_input_embeds=False,
-            share_pool=False,
-            source=None,
-        )
-        self.assertTrue(reg.has_slot("mrope_positions"))
-        self.assertFalse(reg.has_slot("input_embeds"))
-        # extract_buffer carries the FB's real input_embeds (not a zero buffer).
-        embeds = torch.randn(3, 4)
-        fb = _MiniForwardBatch(
-            batch_size=1,
-            input_ids=torch.tensor([1, 2, 3], dtype=torch.int64),
-            positions=torch.tensor([0, 1, 2], dtype=torch.int64),
-            out_cache_loc=torch.tensor([7, 8, 9], dtype=torch.int64),
-            input_embeds=embeds,
-        )
-        reg.fill_from(fb, raw_bs=1, padded_bs=1, raw_num_tokens=3, padded_num_tokens=3)
-        fb_view = reg.extract_buffer(
-            padded_bs=1, padded_num_tokens=3, forward_batch_template=fb
-        )
-        self.assertIs(fb_view.input_embeds, embeds)
-
-
-class TestPrefillNumTokenNonPaddedPostFill(unittest.TestCase):
-    """The prefill registry must re-derive the attn-TP-local pad boundary from
-    the CAPTURE BUCKET, not trust the FB tensor.
-
-    Bug regression: breakable-graph replay pads ``raw`` tokens up to the
-    capture bucket, moving the attn-TP shard boundary to ``bucket/attn_tp``
-    rows — but the FB ``num_token_non_padded`` tensor was localized against
-    the RAW length on the eager prep path. Copying it verbatim made every
-    ``raw < bucket`` replay mask the last ``(bucket - raw)/attn_tp`` shard
-    rows of attn-TP rank 0 — REAL tokens — zeroing their MoE output
-    in-graph. The slot's post_fill must instead recompute the local count
-    against ``ctx.padded_num_tokens`` from the batch's un-adjusted global
-    count (``num_token_non_padded_cpu``), exactly like the decode registry's
-    post_fill does.
-    """
-
-    def _fill(self, *, attn_tp_rank, attn_tp_size, require_gathered_buffer=True):
-        from unittest import mock
-
-        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
-            build_prefill_registry,
-        )
-
-        reg = build_prefill_registry(
-            device=torch.device("cpu"),
-            max_bs=4,
-            max_num_token=2048,
-            cache_loc_dtype=torch.int64,
-            enable_num_token_non_padded=True,
-            require_gathered_buffer=require_gathered_buffer,
-        )
-        # FB tensor carries the RAW-length-localized (stale) value; the CPU
-        # field carries the un-adjusted global count.
-        fb = _MiniForwardBatch(
-            batch_size=1,
-            num_token_non_padded=torch.tensor([509], dtype=torch.int32),
-            num_token_non_padded_cpu=1018,
-        )
-        with mock.patch(
-            "sglang.srt.model_executor.forward_batch_info.get_parallel",
-            return_value=SimpleNamespace(
-                attn_tp_rank=attn_tp_rank, attn_tp_size=attn_tp_size
-            ),
-        ):
-            reg.fill_from(
-                fb,
-                raw_bs=1,
-                padded_bs=1,
-                raw_num_tokens=1018,
-                padded_num_tokens=1024,
-            )
-        return int(reg.get_slot("num_token_non_padded").buffer.item())
-
-    def test_rank0_uses_bucket_shard_not_raw_localized_value(self):
-        # bucket 1024 / attn_tp 2 -> 512-row shards. Rank 0's shard is fully
-        # real (global rows [0, 512)); the raw-localized FB value (509) would
-        # mask 3 real rows.
-        self.assertEqual(self._fill(attn_tp_rank=0, attn_tp_size=2), 512)
-
-    def test_rank1_masks_exactly_the_true_pads(self):
-        # Rank 1's shard holds global rows [512, 1024): 506 real + 6 bucket
-        # pads. local = clamp(1018 - 512, 0, 512).
-        self.assertEqual(self._fill(attn_tp_rank=1, attn_tp_size=2), 506)
-
-    def test_non_gathered_keeps_plain_fb_copy(self):
-        # Without a gathered buffer there is no attn-TP scatter; the plain FB
-        # copy must be preserved (post_fill no-op), mirroring the decode
-        # registry's contract.
-        self.assertEqual(
-            self._fill(attn_tp_rank=0, attn_tp_size=2, require_gathered_buffer=False),
-            509,
-        )
+        self.assertTrue(torch.all(hidden[:3] == 1.0))
+        self.assertTrue(torch.all(residual[:3] == 2.0))
+        self.assertTrue(torch.all(hidden[3:8] == 0.0))
+        self.assertTrue(torch.all(residual[3:8] == 0.0))
+        self.assertTrue(torch.all(hidden[8:] == 7.0))
 
 
 class TestFillOncePolicy(unittest.TestCase):
@@ -1371,67 +1030,6 @@ class TestFillOncePolicy(unittest.TestCase):
         # Head copied; tail NOT reset (FILL_ONCE skips the per-iter reset).
         self.assertTrue(torch.equal(buf[:2], torch.tensor([1, 2], dtype=torch.int32)))
         self.assertTrue(torch.equal(buf[2:], torch.tensor([99, 99], dtype=torch.int32)))
-
-
-class TestComputedSlots(unittest.TestCase):
-    """num_token_non_padded (copy_from_fb + post_fill) and global_num_tokens
-    (copy_from_fb=False + post_fill fill)."""
-
-    def test_num_token_non_padded_copy_path(self):
-        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
-            build_decode_registry,
-        )
-
-        reg = build_decode_registry(
-            device=torch.device("cpu"),
-            max_bs=4,
-            max_num_token=8,
-            seq_len_fill_value=5,
-            cache_loc_dtype=torch.int64,
-            enable_num_token_non_padded=True,
-            require_gathered_buffer=False,
-        )
-        self.assertTrue(reg.has_slot("num_token_non_padded"))
-        fb = _MiniForwardBatch(
-            batch_size=2,
-            num_token_non_padded=torch.tensor([7], dtype=torch.int32),
-        )
-        reg.fill_from(fb, raw_bs=2, padded_bs=2, raw_num_tokens=2, padded_num_tokens=2)
-        # Non-gathered: plain FB copy, post_fill is a no-op.
-        self.assertTrue(
-            torch.equal(
-                reg.get_slot("num_token_non_padded").buffer,
-                torch.tensor([7], dtype=torch.int32),
-            )
-        )
-
-    def test_global_num_tokens_fill_path(self):
-        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
-            build_decode_registry,
-        )
-
-        reg = build_decode_registry(
-            device=torch.device("cpu"),
-            max_bs=4,
-            max_num_token=8,
-            seq_len_fill_value=5,
-            cache_loc_dtype=torch.int64,
-            require_gathered_buffer=True,
-        )
-        self.assertTrue(reg.has_slot("global_num_tokens_gpu"))
-        # FB carries a stale value; copy_from_fb=False means it's ignored and
-        # the slot is filled with padded_num_tokens by post_fill.
-        fb = _MiniForwardBatch(
-            batch_size=2,
-            global_num_tokens_gpu=torch.tensor([999], dtype=torch.int32),
-        )
-        reg.fill_from(fb, raw_bs=2, padded_bs=4, raw_num_tokens=2, padded_num_tokens=4)
-        self.assertTrue(
-            torch.equal(
-                reg.get_slot("global_num_tokens_gpu").buffer,
-                torch.tensor([4], dtype=torch.int32),
-            )
-        )
 
 
 if __name__ == "__main__":

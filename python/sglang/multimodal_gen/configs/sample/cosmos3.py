@@ -9,13 +9,15 @@ For ``num_frames == 1`` the output ``data_type`` flips to ``IMAGE``
 so the file extension and decode path agree.
 """
 
+import json
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
-from sglang.multimodal_gen.configs.sample.sampling_params import (
-    DataType,
-    SamplingParams,
-)
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
 
 COSMOS3_DEFAULT_GUIDANCE_SCALE = 4.0
 COSMOS3_EDGE_T2I_GUIDANCE_SCALE = 7.0
@@ -23,6 +25,9 @@ COSMOS3_EDGE_T2V_GUIDANCE_SCALE = 5.0
 COSMOS3_EDGE_T2V_WIDTH = 832
 COSMOS3_EDGE_T2V_HEIGHT = 480
 COSMOS3_EDGE_T2I_SIZE = 640
+# Spatial downsampling of the Wan VAE; Cosmos3LatentPreparationStage rejects
+# other sizes.
+COSMOS3_SIZE_MULTIPLE = 16
 
 # Image generation applies guidance only over a high-noise window; guiding the
 # low-noise steps degrades sample quality (Kynkaeaenniemi et al. 2024). Video
@@ -44,6 +49,24 @@ COSMOS3_EDGE_SUPPORTED_RESOLUTIONS = [
 ]
 
 
+def _parse_request_value(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return value
+
+
+def _optional_int_list(value: Any) -> list[int] | None:
+    value = _parse_request_value(value)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, (list, tuple)):
+        return [int(item) for item in value]
+    return [int(value)]
+
+
 @dataclass
 class Cosmos3SamplingParams(SamplingParams):
     """Cosmos3 sampling parameters (T2V defaults; also used for I2V / V2V / T2I).
@@ -52,6 +75,8 @@ class Cosmos3SamplingParams(SamplingParams):
     pick the right resolution at request time in
     :meth:`_resolve_variant_defaults`.
     """
+
+    _explicit_fields: ClassVar[set[str] | None] = None
 
     height: int | None = None
     width: int | None = None
@@ -62,6 +87,12 @@ class Cosmos3SamplingParams(SamplingParams):
     num_inference_steps: int = 35
 
     negative_prompt: str = ""
+
+    use_duration_template: bool | None = None
+    use_resolution_template: bool | None = None
+    use_system_prompt: bool | None = None
+    use_guardrails: bool | None = None
+    sound_duration: float = 0.0
 
     # Optional CFG window — T2I requests typically pass e.g. ``(400, 1000)`` to
     # skip guidance at low noise levels. T2V / I2V / V2V leave it unset.
@@ -158,34 +189,58 @@ class Cosmos3SamplingParams(SamplingParams):
     action_stats_path: str | None = None
     action_normalization: str = "quantile"
 
+    def is_explicit(self, name: str) -> bool:
+        return self._explicit_fields is not None and name in self._explicit_fields
+
     @classmethod
-    def video_request_extra_fields(cls) -> frozenset[str]:
+    def image_request_extra_fields(cls) -> frozenset[str]:
         return frozenset(
             {
-                "generate_sound",
-                "sound_duration",
+                "guidance_interval",
+                "use_duration_template",
+                "use_guardrails",
+                "use_resolution_template",
+                "use_system_prompt",
+            }
+        )
+
+    @classmethod
+    def default_image_output_format(cls) -> str:
+        return "png"
+
+    @classmethod
+    def default_image_response_format(cls) -> str:
+        return "b64_json"
+
+    @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        return cls.image_request_extra_fields() | frozenset(
+            {
+                "action",
+                "action_fps",
+                "action_mode",
+                "action_normalization",
+                "action_view_point",
                 "condition_frame_indexes",
                 "condition_frame_indexes_vision",
                 "condition_video_keep",
-                "control_path",
-                "control_hint",
                 "control_guidance",
                 "control_guidance_interval",
-                "num_video_frames_per_chunk",
-                "num_conditional_frames",
-                "num_first_chunk_conditional_frames",
-                "max_frames",
-                "show_control_condition",
-                "show_input",
-                "share_vision_temporal_positions",
-                "action_mode",
+                "control_hint",
+                "control_path",
                 "domain_id",
                 "domain_name",
+                "generate_sound",
+                "guardrails",
+                "max_frames",
+                "num_conditional_frames",
+                "num_first_chunk_conditional_frames",
+                "num_video_frames_per_chunk",
                 "raw_action_dim",
-                "action_fps",
-                "action",
-                "action_view_point",
-                "action_normalization",
+                "share_vision_temporal_positions",
+                "show_control_condition",
+                "show_input",
+                "sound_duration",
             }
         )
 
@@ -247,23 +302,132 @@ class Cosmos3SamplingParams(SamplingParams):
     def lower_video_request_kwargs(
         cls, request: Any, kwargs: dict[str, Any]
     ) -> dict[str, Any]:
-        """Apply defaults that the generic video endpoint pre-resolves."""
+        kwargs = super().lower_video_request_kwargs(request, dict(kwargs))
+        extras = getattr(request, "model_extra", None) or {}
+
+        if "use_guardrails" not in kwargs and extras.get("guardrails") is not None:
+            kwargs["use_guardrails"] = _parse_request_value(extras["guardrails"])
+
+        condition_indexes = kwargs.get("condition_frame_indexes")
+        if condition_indexes is None:
+            condition_indexes = extras.get("condition_frame_indexes_vision")
+        condition_indexes = _optional_int_list(condition_indexes)
+        if condition_indexes is not None:
+            kwargs["condition_frame_indexes"] = condition_indexes
+
+        if "sound_duration" in kwargs:
+            kwargs["sound_duration"] = float(
+                _parse_request_value(kwargs["sound_duration"])
+            )
+        generate_sound = _parse_request_value(extras.get("generate_sound"))
+        if generate_sound is False:
+            kwargs["sound_duration"] = 0.0
+        elif generate_sound is True and "sound_duration" not in kwargs:
+            kwargs["sound_duration"] = float(kwargs["num_frames"]) / float(
+                kwargs["fps"]
+            )
+
+        for name in ("control_path", "control_hint"):
+            value = _parse_request_value(kwargs.get(name))
+            if isinstance(value, (list, tuple)):
+                value = [str(item) for item in value if str(item).strip()]
+            elif value is not None and not isinstance(value, str):
+                value = str(value)
+            if isinstance(value, str):
+                value = value if value.strip() else None
+            if value:
+                kwargs[name] = value
+            else:
+                kwargs.pop(name, None)
+
+        if "control_guidance" in kwargs:
+            kwargs["control_guidance"] = float(
+                _parse_request_value(kwargs["control_guidance"])
+            )
+        if "control_guidance_interval" in kwargs:
+            interval = _parse_request_value(kwargs["control_guidance_interval"])
+            if interval is None or (isinstance(interval, str) and not interval.strip()):
+                kwargs.pop("control_guidance_interval")
+            else:
+                if not isinstance(interval, (list, tuple)):
+                    interval = [interval]
+                kwargs["control_guidance_interval"] = tuple(
+                    float(item) for item in interval
+                )
+
+        for name in (
+            "num_video_frames_per_chunk",
+            "num_conditional_frames",
+            "num_first_chunk_conditional_frames",
+            "max_frames",
+        ):
+            value = _parse_request_value(kwargs.get(name))
+            if value is not None and value != "":
+                kwargs[name] = int(value)
+
+        for name in (
+            "show_control_condition",
+            "show_input",
+            "share_vision_temporal_positions",
+        ):
+            value = _parse_request_value(kwargs.get(name))
+            if value is None or (isinstance(value, str) and not value.strip()):
+                kwargs.pop(name, None)
+            elif isinstance(value, str):
+                normalized = value.strip().lower()
+                if normalized in {"1", "true", "yes", "on"}:
+                    kwargs[name] = True
+                elif normalized in {"0", "false", "no", "off"}:
+                    kwargs[name] = False
+                else:
+                    raise ValueError(f"Invalid boolean value: {value!r}")
+            else:
+                kwargs[name] = bool(value)
+
+        for name in (
+            "condition_video_keep",
+            "action_mode",
+            "domain_id",
+            "domain_name",
+            "raw_action_dim",
+            "action_fps",
+            "action",
+            "action_view_point",
+            "action_normalization",
+        ):
+            value = _parse_request_value(kwargs.get(name))
+            if isinstance(value, str) and not value.strip():
+                kwargs.pop(name, None)
+            elif value is not None:
+                kwargs[name] = value
+
         hint = kwargs.get("control_hint")
         paths = kwargs.get("control_path")
         hints = [hint] if isinstance(hint, str) else list(hint or [])
         control_paths = [paths] if isinstance(paths, str) else list(paths or [])
         if len(control_paths) == 1 and hints == ["wsm"]:
             defaults = cls._TRANSFER_DEFAULTS["wsm"]
-            if getattr(request, "num_frames", None) is None:
+            if request.num_frames is None:
                 kwargs["num_frames"] = defaults["num_frames"]
-            if getattr(request, "fps", None) is None:
+            if request.fps is None:
                 kwargs["fps"] = defaults["fps"]
         return kwargs
 
     def _adjust(self, server_args) -> None:
+        if (
+            self.task_type is None
+            and self.num_frames == 1
+            and self.image_path is None
+            and self.video_path is None
+            and self.action_mode is None
+        ):
+            self.task_type = ModelTaskType.T2I
+
         # adjust distil and edge args — read from the pre-computed config fields
         # so no checkpoint download happens at request time.
         pipeline_config = server_args.pipeline_config
+        if self.action_stats_path is None:
+            self.action_stats_path = getattr(pipeline_config, "action_stats_path", None)
         distilled_sigmas = pipeline_config.distilled_sigmas
         if distilled_sigmas is not None:
             self.num_inference_steps = len(distilled_sigmas)
@@ -286,6 +450,11 @@ class Cosmos3SamplingParams(SamplingParams):
                     "'policy', 'forward_dynamics', or 'inverse_dynamics'."
                 )
             action_output = self.action_mode != "forward_dynamics"
+            if action_output and self.num_outputs_per_prompt > 1:
+                raise ValueError(
+                    "Cosmos3 policy and inverse-dynamics requests return one "
+                    "prediction per input; num_outputs_per_prompt must be 1"
+                )
 
         # Apply transfer per-hint defaults before the base resolves remaining
         # fields (e.g. flow_shift per mode), so an unset flow_shift can pick up
@@ -330,6 +499,41 @@ class Cosmos3SamplingParams(SamplingParams):
             self.output_file_name = None
             self.output_compression = 0
 
+    def _adjust_visual_fields(self, server_args, pipeline_config) -> None:
+        super()._adjust_visual_fields(server_args, pipeline_config)
+        self._align_resolution(pipeline_config)
+
+    def prepare_synthetic_warmup_request_for_queue(self, req, server_args) -> None:
+        # Warmup overwrites the dimensions after _adjust has run.
+        self._align_resolution(server_args.pipeline_config)
+
+    def _align_resolution(self, pipeline_config) -> None:
+        from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import (
+            Cosmos3Config,
+        )
+
+        # The simulation pipelines (Dreams, multiview, sim-auto) subclass
+        # Cosmos3Config and validate their own canvas.
+        if type(pipeline_config) is not Cosmos3Config:
+            return
+        if self.width is None or self.height is None:
+            return
+        if self.width <= 0 or self.height <= 0:
+            return
+        m = COSMOS3_SIZE_MULTIPLE
+        requested_size = (self.width, self.height)
+        self.width = max(m, self.width // m * m)
+        self.height = max(m, self.height // m * m)
+        if (self.width, self.height) != requested_size:
+            logger.warning(
+                "Cosmos3 requires dimensions divisible by %s; adjusted requested "
+                "resolution from %sx%s to %sx%s",
+                m,
+                *requested_size,
+                self.width,
+                self.height,
+            )
+
     def _validate(self) -> None:
         super()._validate()
         paths = self._resolve_control_paths()
@@ -355,8 +559,7 @@ class Cosmos3SamplingParams(SamplingParams):
             raise ValueError("num_conditional_frames must be non-negative")
         if self.num_conditional_frames >= self.num_video_frames_per_chunk:
             raise ValueError(
-                "num_conditional_frames must be smaller than "
-                "num_video_frames_per_chunk"
+                "num_conditional_frames must be smaller than num_video_frames_per_chunk"
             )
         if self.num_first_chunk_conditional_frames < 0:
             raise ValueError("num_first_chunk_conditional_frames must be non-negative")
@@ -399,8 +602,7 @@ class Cosmos3SamplingParams(SamplingParams):
                     )
 
     def _set_output_file_name(self) -> None:
-        # Action outputs never need a visual filename. This also avoids hashing
-        # in-memory observation images while base visual adjustment is running.
+        # Action outputs do not need a visual filename.
         if self.action_mode in ("policy", "inverse_dynamics"):
             return
         # The pipeline config's ``task_type=TI2V`` drives ``data_type`` to

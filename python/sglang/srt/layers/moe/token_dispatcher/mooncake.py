@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
+from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers.dp_attention import get_is_extend_in_batch
 from sglang.srt.layers.moe.token_dispatcher.base import (
@@ -20,6 +21,7 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
 )
 from sglang.srt.layers.moe.topk import TopKOutput
 from sglang.srt.layers.moe.utils import DeepEPMode
+from sglang.srt.runtime_context import get_resources
 from sglang.srt.utils import get_int_env_var
 
 logger = logging.getLogger(__name__)
@@ -63,8 +65,6 @@ class EPBuffer:
     @classmethod
     def _state(cls):
         from types import SimpleNamespace
-
-        from sglang.srt.runtime_context import get_resources
 
         buffers = get_resources().buffers
         state = buffers.get("mooncake_ep_state")
@@ -182,7 +182,7 @@ class _MooncakeEPDispatcherImpl:
         hidden_states, masked_m, event, hook = self._dispatch_core(
             hidden_states,
             topk_ids,
-            use_fp8=True,
+            use_fp8=not envs.SGLANG_MOONCAKE_EP_BF16_DISPATCH.get(),
         )
         return (
             hidden_states,
@@ -399,6 +399,13 @@ class MooncakeEPDispatcher(BaseDispatcher):
         inner_state = self._combine_intermediate_state
         del self._combine_intermediate_state
         return self._get_impl().combine_b(*inner_state)
+
+    @property
+    def prebuild_pending(self) -> bool:
+        return EPBuffer.get_existing_buffer() is None
+
+    def prebuild(self) -> None:
+        self._low_latency_dispatcher._get_buffer()
 
     def _get_impl(self) -> _MooncakeEPDispatcherImpl:
         is_extend_in_batch = get_is_extend_in_batch()

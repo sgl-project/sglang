@@ -19,7 +19,6 @@ logger = init_logger(__name__)
 
 
 class PromptEnhancementStage(PipelineStage):
-
     def __init__(self, pe_model, pe_tokenizer):
         super().__init__()
         self.pe_model = pe_model
@@ -63,7 +62,6 @@ class PromptEnhancementStage(PipelineStage):
         else:
             batch.prompt = enhanced
 
-        logger.debug("PE enhanced prompt: %s", batch.prompt)
         return batch
 
     def _enhance_single_prompt(

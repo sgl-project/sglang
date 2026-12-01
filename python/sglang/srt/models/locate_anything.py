@@ -19,6 +19,7 @@ pattern.
 """
 
 import logging
+from array import array
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import torch
@@ -27,21 +28,21 @@ from torch import nn
 from sglang.srt.configs.kimi_vl_moonvit import MoonViTConfig
 from sglang.srt.configs.locate_anything import LocateAnythingConfig
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import (
-    MultiModalityDataPaddingPatternMultimodalTokens,
     general_mm_embed_routine,
+    pad_mm_tokens,
 )
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalInputs,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.kimi_vl_moonvit import MoonVitPretrainedModel
 from sglang.srt.models.qwen2 import Qwen2ForCausalLM
-from sglang.srt.sampling.custom_logit_processor import CustomLogitProcessor
-from sglang.srt.utils import add_prefix
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.sampling.custom_logit_processor import (
+    CustomLogitProcessor,
+    output_ids_with_row_prefix,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -132,9 +133,8 @@ class LocateAnythingForConditionalGeneration(nn.Module):
         assert isinstance(image_features, list)
         return self.multi_modal_projector(torch.cat(image_features))
 
-    def pad_input_ids(self, input_ids: List[int], mm_inputs: MultimodalInputs):
-        pattern = MultiModalityDataPaddingPatternMultimodalTokens()
-        return pattern.pad_input_tokens(input_ids, mm_inputs)
+    def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
+        return pad_mm_tokens(input_ids, mm_inputs)
 
     def forward(
         self,
@@ -199,6 +199,12 @@ class LocateAnythingForConditionalGeneration(nn.Module):
             )
 
             if is_vision_weight:
+                # Map names from wqkv/wo -> attn.qkv_proj/attn.proj
+                # according to wrapped MoonVit's attention (VisionAttention)
+                # in python/sglang/srt/models/kimi_vl.py
+                name = name.replace("wqkv.", "attn.qkv_proj.").replace(
+                    "wo.", "attn.proj."
+                )
                 if name.endswith(".bias") and name not in params_dict:
                     continue
                 if name not in params_dict:
@@ -305,6 +311,8 @@ class LocateAnythingBoxGrammarLogitProcessor(CustomLogitProcessor):
     no-ops — both must be present together.
     """
 
+    supports_row_prefix = True
+
     @classmethod
     def build_sampling_params(cls, config: "LocateAnythingConfig") -> Dict[str, Any]:
         """Build the two request fields needed to enable constrained decoding.
@@ -358,7 +366,7 @@ class LocateAnythingBoxGrammarLogitProcessor(CustomLogitProcessor):
             # <box>: a closed <box>...</box> in a few-shot / multi-turn prompt is
             # harmless (last_open finds no open box here), but an unclosed <box>
             # left dangling in the prompt would not be constrained.
-            output_ids = list(req.output_ids)
+            output_ids = list(output_ids_with_row_prefix(req, params))
 
             # Find the last box_start; if a box_end follows it, no box is open.
             try:

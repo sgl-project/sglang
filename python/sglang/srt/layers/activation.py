@@ -22,12 +22,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import PretrainedConfig
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.fused_op import BaseFusedOp
-from sglang.srt.distributed import (
-    divide,
-)
+from sglang.srt.distributed import divide
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -36,16 +36,15 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.runtime_context import get_exec, get_parallel, publish_role
 from sglang.srt.utils import (
     cpu_has_amx_support,
-    get_bool_env_var,
     is_cpu,
     is_cuda,
     is_hip,
+    is_mlu,
     is_musa,
     is_npu,
     is_xpu,
-    set_weight_attrs,
 )
-from sglang.utils import resolve_obj_by_qualname
+from sglang.srt.utils.common import dynamic_import
 
 _is_cuda = is_cuda()
 _is_musa = is_musa()
@@ -54,7 +53,24 @@ _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+
+
+# The jit act-and-mul kernel requires the per-rank hidden size to be a
+# multiple of the vector width (kMaxVecBytes/dtype: 32B on SM100+, else 16B --
+# RuntimeCheck "hidden size must be divisible by vector size" in
+# kernels/jit/csrc/elementwise/activation.cuh). Route unaligned shapes to the
+# sgl_kernel implementation (e.g. DeepSeek-V2-Lite dense 10944/8 = 1368 at
+# tp8, 1368 % 16 != 0).
+_jit_act_max_vec_bytes: Optional[int] = None
+
+
+def _jit_act_supported(out: torch.Tensor) -> bool:
+    global _jit_act_max_vec_bytes
+    if _jit_act_max_vec_bytes is None:
+        _jit_act_max_vec_bytes = current_arch().cuda.max_vec_bytes
+    return out.shape[-1] % (_jit_act_max_vec_bytes // out.dtype.itemsize) == 0
+
 
 if _is_cuda:
     from sgl_kernel import gelu_and_mul as _sgl_gelu_and_mul
@@ -73,21 +89,6 @@ if _is_cuda:
     from sglang.kernels.ops.activation.activation import (
         silu_and_mul as _jit_silu_and_mul,
     )
-
-    # The jit act-and-mul kernel requires the per-rank hidden size to be a
-    # multiple of the vector width (kMaxVecBytes/dtype: 32B on SM100+, else 16B --
-    # RuntimeCheck "hidden size must be divisible by vector size" in
-    # kernels/jit/csrc/elementwise/activation.cuh). Route unaligned shapes to the
-    # sgl_kernel implementation (e.g. DeepSeek-V2-Lite dense 10944/8 = 1368 at
-    # tp8, 1368 % 16 != 0).
-    _jit_act_max_vec_bytes: Optional[int] = None
-
-    def _jit_act_supported(out: torch.Tensor) -> bool:
-        global _jit_act_max_vec_bytes
-        if _jit_act_max_vec_bytes is None:
-            major, _ = torch.cuda.get_device_capability()
-            _jit_act_max_vec_bytes = 32 if major >= 10 else 16
-        return out.shape[-1] % (_jit_act_max_vec_bytes // out.dtype.itemsize) == 0
 
     def _act_and_mul(jit_fn, sgl_fn, input: torch.Tensor, out=None) -> torch.Tensor:
         if out is None:
@@ -121,8 +122,12 @@ elif _is_musa:
 if _use_aiter:
     from aiter import silu_and_mul as _aiter_silu_and_mul
 
-if is_npu():
-    import torch_npu
+
+if _is_npu:
+    from sgl_kernel_npu.operators import activation as npu_activation_ops
+
+if is_mlu():
+    import torch_mlu_ops
 
 logger = logging.getLogger(__name__)
 
@@ -164,7 +169,7 @@ class SiluAndMul(BaseFusedOp):
             return self.forward_native(x)
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
-        out = torch_npu.npu_swiglu(x)
+        out = npu_activation_ops.swiglu(x)
         return out
 
     def forward_xpu(self, x: torch.Tensor) -> torch.Tensor:
@@ -182,6 +187,16 @@ class SiluAndMul(BaseFusedOp):
             # XXX (MUSA): nn.SwishGLU seems to have better performance than silu_and_mul on MUSA, we can switch to it for now. We can consider implementing a silu_and_mul kernel for MUSA in the future if needed.
             self._musa_swish_glu = nn.SwishGLU()
         return self._musa_swish_glu(x)
+
+    def forward_mlu(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.numel() > 0
+            and x.is_contiguous()
+            and x.shape[-1] % 2 == 0
+            and x.dtype in (torch.float16, torch.bfloat16)
+        ):
+            return torch_mlu_ops.active(input=x, act_mode="silu", is_gated=True)
+        return self.forward_native(x)
 
 
 class SituAndMul(BaseFusedOp):
@@ -207,17 +222,34 @@ class SituAndMul(BaseFusedOp):
         return (gate * up).to(x.dtype)
 
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
-        from sglang.kernels.ops.kimi_k3.activation import situ_and_mul
+        from sglang.kernels.ops.activation import situ_and_mul
 
         return situ_and_mul(x, None, self.beta, self.linear_beta)
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
-        from sgl_kernel_npu.activation.situ import situ_and_mul
+        from sgl_kernel_npu.operators.activation import situ_and_mul
 
         return situ_and_mul(x)
 
     def forward_cpu(self, x: torch.Tensor) -> torch.Tensor:
         return self.forward_native(x)
+
+    def forward_mlu(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.numel() > 0
+            and x.is_contiguous()
+            and x.shape[-1] % 2 == 0
+            and x.dtype in (torch.float16, torch.bfloat16)
+        ):
+            return torch_mlu_ops.active(
+                input=x,
+                act_mode="situ",
+                is_gated=True,
+                active_coef=self.beta,
+                linear_beta=self.linear_beta,
+            )
+        else:
+            return self.forward_native(x)
 
 
 class GeluAndMul(BaseFusedOp):
@@ -258,13 +290,31 @@ class GeluAndMul(BaseFusedOp):
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
         if envs.SGLANG_NPU_FORWARD_NATIVE_GELUTANH.get():
             return self.forward_native(x)
-        y_npu, gelu_npu = torch_npu.npu_geglu(
+        y_npu, gelu_npu = npu_activation_ops.geglu(
             x,
             dim=-1,
             approximate=1 if self.approximate == "tanh" else 0,
             activate_left=True,
         )
         return y_npu
+
+    def forward_mlu(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.numel() > 0
+            and x.is_contiguous()
+            and x.shape[-1] % 2 == 0
+            and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and self.approximate in ("none", "tanh")
+            and (x.dtype != torch.float32 or self.approximate != "none")
+        ):
+            return torch_mlu_ops.active(
+                input=x,
+                act_mode="gelu",
+                is_gated=True,
+                gelu_approximate=self.approximate,
+            )
+        else:
+            return self.forward_native(x)
 
 
 class NewGELU(BaseFusedOp):
@@ -275,6 +325,21 @@ class NewGELU(BaseFusedOp):
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
         # TODO: Implement the CUDA kernel for NewGELU in sgl-kernel
         return self.forward_native(x)
+
+    def forward_mlu(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.numel() > 0
+            and x.is_contiguous()
+            and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        ):
+            return torch_mlu_ops.active(
+                input=x,
+                act_mode="gelu",
+                is_gated=False,
+                gelu_approximate="tanh",
+            )
+        else:
+            return self.forward_native(x)
 
 
 class ReLU2(BaseFusedOp):
@@ -290,6 +355,10 @@ class ReLU2(BaseFusedOp):
     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
         return relu2(x)
 
+    def forward_hip(self, x: torch.Tensor) -> torch.Tensor:
+        # The JIT relu2 kernel is CUDA-only and not imported on ROCm.
+        return self.forward_native(x)
+
 
 class QuickGELU(BaseFusedOp):
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
@@ -304,7 +373,17 @@ class QuickGELU(BaseFusedOp):
         return out
 
     def forward_npu(self, x: torch.Tensor) -> torch.Tensor:
-        return torch_npu.npu_fast_gelu(x)
+        return npu_activation_ops.fast_gelu(x)
+
+    def forward_mlu(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            x.numel() > 0
+            and x.is_contiguous()
+            and x.dtype in (torch.float16, torch.bfloat16)
+        ):
+            return torch_mlu_ops.active(input=x, act_mode="quick_gelu", is_gated=False)
+        else:
+            return self.forward_native(x)
 
 
 class XIELU(BaseFusedOp):
@@ -338,8 +417,8 @@ class XIELU(BaseFusedOp):
         self.register_buffer("eps", torch.tensor(eps, dtype=dtype))
         self.with_vector_loads = with_vector_loads
         # Temporary until xIELU CUDA fully implemented
-        self._beta_scalar = float(self.beta.detach().cpu().float().item())
-        self._eps_scalar = float(self.eps.detach().cpu().float().item())
+        self._beta_scalar = torch.tensor(beta, dtype=dtype, device="cpu").item()
+        self._eps_scalar = torch.tensor(eps, dtype=dtype, device="cpu").item()
 
         self._xielu_cuda_obj = None
         try:
@@ -431,6 +510,7 @@ class ScaledActivation(nn.Module):
         self.act = act_module
         self.input_is_parallel = input_is_parallel
         if input_is_parallel:
+            self.tp_rank = get_parallel().tp_rank
             tp_size = get_parallel().tp_size
             intermediate_size_per_partition = divide(intermediate_size, tp_size)
         else:
@@ -448,9 +528,8 @@ class ScaledActivation(nn.Module):
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         param_data = param.data
         if self.input_is_parallel:
-            tp_rank = get_parallel().tp_rank
             shard_size = param_data.shape[0]
-            start_idx = tp_rank * shard_size
+            start_idx = self.tp_rank * shard_size
             loaded_weight = loaded_weight.narrow(0, start_idx, shard_size)
         assert param_data.shape == loaded_weight.shape
         param_data.copy_(loaded_weight)
@@ -481,8 +560,7 @@ def get_act_fn(
     if quant_config is not None and act_fn_name in quant_config.get_scaled_act_names():
         if intermediate_size is None:
             raise ValueError(
-                "intermediate_size must be specified for scaled "
-                "activation functions."
+                "intermediate_size must be specified for scaled activation functions."
             )
         return ScaledActivation(
             act_fn, intermediate_size, input_is_parallel, params_dtype
@@ -495,13 +573,12 @@ def get_cross_encoder_activation_function(config: PretrainedConfig):
         hasattr(config, "sbert_ce_default_activation_function")
         and config.sbert_ce_default_activation_function is not None
     ):
-
         function_name = config.sbert_ce_default_activation_function
         assert function_name.startswith("torch.nn.modules."), (
             "Loading of activation functions is restricted to "
             "torch.nn.modules for security reasons"
         )
-        return resolve_obj_by_qualname(function_name)()
+        return dynamic_import(function_name)()
     else:
         # adapt bge-reranker
         return nn.Identity()
