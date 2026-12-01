@@ -89,7 +89,10 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
 from sglang.multimodal_gen.runtime.layers.rotary_embedding.mrope import (
     FluxPosEmbed as Flux2PosEmbed,
 )
-from sglang.multimodal_gen.runtime.layers.usp import ulysses_exchange_qkv_norm_rope
+from sglang.multimodal_gen.runtime.layers.usp import (
+    can_exchange_qkv_norm_rope,
+    ulysses_exchange_qkv_norm_rope,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     request_allows_lossless,
 )
@@ -259,19 +262,18 @@ def _rocm_lossless() -> bool:
     return _is_rocm and not torch.compiler.is_compiling() and request_allows_lossless()
 
 
-def _flux2_rocm_exchange_qkv(
+def _can_flux2_rocm_exchange_qkv(
     attn: USPAttention,
     segments: list[tuple[torch.Tensor, ...]],
     norms: tuple[nn.Module, ...],
     complex_freqs: Optional[torch.Tensor],
-) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-    """Q/K RMSNorm + RoPE applied inside the Ulysses pack, or None.
+) -> bool:
+    """Whether Q/K RMSNorm + RoPE run inside the Ulysses pack for this call.
 
     ``segments`` lists ``(q, k, v, q_weight, k_weight)`` per token segment of a
-    batch-1 call; callers check ``_rocm_lossless()`` first and then attend with
-    ``qkv_pre_all_to_all=True``.
+    batch-1 call; callers check ``_rocm_lossless()`` first.
     """
-    if not (
+    return (
         complex_freqs is not None
         and attn.sp_attention_mode == "ulysses"
         and not attn.skip_sequence_parallel
@@ -283,8 +285,20 @@ def _flux2_rocm_exchange_qkv(
             for norm in norms
         )
         and len({norm.variance_epsilon for norm in norms}) == 1
-    ):
-        return None
+        and can_exchange_qkv_norm_rope(segments, torch.view_as_real(complex_freqs))
+    )
+
+
+def _flux2_rocm_exchange_qkv(
+    segments: list[tuple[torch.Tensor, ...]],
+    norms: tuple[nn.Module, ...],
+    complex_freqs: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Q/K RMSNorm + RoPE applied inside the Ulysses pack.
+
+    Callers check ``_can_flux2_rocm_exchange_qkv`` first and then attend with
+    ``qkv_pre_all_to_all=True``.
+    """
     return ulysses_exchange_qkv_norm_rope(
         segments, torch.view_as_real(complex_freqs), norms[0].variance_epsilon
     )
@@ -810,7 +824,7 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
         value = value.unflatten(-1, (self.local_heads, -1))
 
         joint_qkv = None
-        exchanged = None
+        use_rocm_exchange = False
         sp_txt_pad = 0
         if self.added_kv_proj_dim is not None:
             encoder_query = encoder_query.unflatten(-1, (self.local_heads, -1))
@@ -853,29 +867,36 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
                 and query.shape[0] == 1
                 and complex_freqs is not None
             ):
-                exchanged = _flux2_rocm_exchange_qkv(
-                    self.attn,
-                    [
-                        (
-                            encoder_query[0],
-                            encoder_key[0],
-                            encoder_value[0],
-                            self.norm_added_q.weight,
-                            self.norm_added_k.weight,
-                        ),
-                        (
-                            query[0],
-                            key[0],
-                            value[0],
-                            self.norm_q.weight,
-                            self.norm_k.weight,
-                        ),
-                    ],
-                    (self.norm_added_q, self.norm_added_k, self.norm_q, self.norm_k),
-                    complex_freqs[: text_seq_len + query.shape[1]],
+                rocm_segments = [
+                    (
+                        encoder_query[0],
+                        encoder_key[0],
+                        encoder_value[0],
+                        self.norm_added_q.weight,
+                        self.norm_added_k.weight,
+                    ),
+                    (
+                        query[0],
+                        key[0],
+                        value[0],
+                        self.norm_q.weight,
+                        self.norm_k.weight,
+                    ),
+                ]
+                rocm_norms = (
+                    self.norm_added_q,
+                    self.norm_added_k,
+                    self.norm_q,
+                    self.norm_k,
                 )
-            if exchanged is not None:
-                pass
+                rocm_freqs = complex_freqs[: text_seq_len + query.shape[1]]
+                use_rocm_exchange = _can_flux2_rocm_exchange_qkv(
+                    self.attn, rocm_segments, rocm_norms, rocm_freqs
+                )
+            if use_rocm_exchange:
+                exchanged = _flux2_rocm_exchange_qkv(
+                    rocm_segments, rocm_norms, rocm_freqs
+                )
             elif joint_qkv is None:
                 if self.use_fused_qkv_epilogue:
                     query, key, value = [
@@ -947,7 +968,7 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
                 allow_inplace=True,
             )
 
-        if exchanged is not None:
+        if use_rocm_exchange:
             hidden_states = self.attn(
                 *exchanged, attn_mask_meta=attn_mask_meta, qkv_pre_all_to_all=True
             )
@@ -1133,20 +1154,24 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
         if complex_freqs is not None:
             complex_freqs = complex_freqs[: query.shape[1]]
 
-        exchanged = None
+        use_rocm_exchange = False
         if (
             _rocm_lossless()
             and attn_mask is None
             and num_replicated_prefix == 0
             and query.shape[0] == 1
         ):
-            exchanged = _flux2_rocm_exchange_qkv(
-                self.attn,
-                [(query[0], key[0], value[0], self.norm_q.weight, self.norm_k.weight)],
-                (self.norm_q, self.norm_k),
-                complex_freqs,
+            rocm_segments = [
+                (query[0], key[0], value[0], self.norm_q.weight, self.norm_k.weight)
+            ]
+            rocm_norms = (self.norm_q, self.norm_k)
+            use_rocm_exchange = _can_flux2_rocm_exchange_qkv(
+                self.attn, rocm_segments, rocm_norms, complex_freqs
             )
-        if exchanged is not None:
+        if use_rocm_exchange:
+            exchanged = _flux2_rocm_exchange_qkv(
+                rocm_segments, rocm_norms, complex_freqs
+            )
             hidden_states = self.attn(
                 *exchanged, attn_mask_meta=attn_mask_meta, qkv_pre_all_to_all=True
             )

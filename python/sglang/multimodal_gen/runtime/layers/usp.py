@@ -636,21 +636,27 @@ def _usp_input_all_to_all_qkv(
     return q.contiguous(), k.contiguous(), v.contiguous()
 
 
+def can_exchange_qkv_norm_rope(segments, rope: torch.Tensor) -> bool:
+    """Whether ``ulysses_exchange_qkv_norm_rope`` can serve these inputs."""
+    world_size = get_ulysses_parallel_world_size()
+    return world_size > 1 and can_use_pack_qkv_norm_rope(segments, rope, world_size)
+
+
 def ulysses_exchange_qkv_norm_rope(
     segments,
     rope: torch.Tensor,
     eps: float,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Ulysses input exchange that applies Q/K RMSNorm + RoPE while packing.
 
     ``segments`` and ``rope`` are as in ``pack_qkv_norm_rope_destination_major``
     (batch 1, segments in token order). Returns ``[1, s_global, h_local, 128]``
     Q/K/V like ``_usp_input_all_to_all_qkv`` on the normalized and rotated
-    inputs, or None when the fused pack cannot serve the call.
+    inputs. Callers check the inputs with ``can_exchange_qkv_norm_rope`` first.
     """
+    if not can_exchange_qkv_norm_rope(segments, rope):
+        raise ValueError("invalid input for ulysses_exchange_qkv_norm_rope")
     world_size = get_ulysses_parallel_world_size()
-    if world_size <= 1 or not can_use_pack_qkv_norm_rope(segments, rope, world_size):
-        return None
     first = segments[0][0]
     rows, head_size = rope.shape[0], first.shape[-1]
     h_local = first.shape[1] // world_size
