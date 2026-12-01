@@ -19,13 +19,8 @@
 # by the data dashboard, and are also uploaded as workflow artifacts for direct
 # download.
 #
-# Use the workflow_dispatch "case_filter" input to run a subset of the matrix
-# without editing it, e.g. case_filter=test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake
-# runs only the Qwen3.5 case; leave it empty or "all" to run every case.
-#
-# TEMPORARY: while the Qwen3.5 case is being validated, PR-triggered runs only
-# execute that case (see the collect-multi-node job condition). Revert that
-# clause to restore "PR runs collect every case".
+# TEMPORARY: the matrix below lists only the Qwen3.5 case while it is being
+# validated. Uncomment the other four entries to restore the full collection.
 #
 name: Release Model Data (NPU)
 
@@ -49,11 +44,6 @@ on:
         required: false
         type: string
         default: 'true'
-      case_filter:
-        description: 'Comma-separated matrix "name" values to run, e.g. "test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake". Leave empty or "all" to run every case.'
-        required: false
-        type: string
-        default: 'all'
 
 concurrency:
   group: npu-release-model-data-${{ github.ref }}
@@ -85,34 +75,29 @@ jobs:
   collect-multi-node:
     name: ${{ matrix.name }}
     needs: [metadata]
-    # case_filter is forwarded to the reusable workflow and evaluated there:
-    # a job-level `if` cannot read the matrix context, so the caller cannot
-    # filter entries itself. Empty or "all" runs every case.
-    #
-    # TEMPORARY: PR-triggered runs only execute the newly added Qwen3.5 case,
-    # so validating this PR does not re-collect the other four cases. Revert
-    # the github.event_name == 'pull_request' branch below once verified.
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
+        # TEMPORARY: only the Qwen3.5 case runs while it is being validated.
+        # Uncomment the four entries below to restore the full collection.
         include:
-          - name: test_npu_deepseek_v4_flash_0731_w8a8_1p1d_16p_mooncake
-            test_type: accuracy
-            # Release data is collected on gsm8k (the case declares its
-            # baseline in dataset_baselines); NPU_ACCURACY_DATASET overrides
-            # the case's own datasets=["gpqa_diamond"].
-            accuracy_dataset: gsm8k
-            test_case: test/registered/npu/basic_function/mooncake/test_npu_deepseek_v4_flash_0731_w8a8_1p1d_16p_mooncake.py
-          - name: test_npu_glm_5_3_w8a8_1p1d_32p_dcp_mooncake
-            test_type: perf
-            test_case: test/registered/npu/basic_function/mooncake/test_npu_glm_5_3_w8a8_1p1d_32p_dcp_mooncake.py
-          - name: test_npu_glm_5_3_w8a8_1p1d_32p_pcp_mooncake
-            test_type: perf
-            test_case: test/registered/npu/basic_function/mooncake/test_npu_glm_5_3_w8a8_1p1d_32p_pcp_mooncake.py
-          - name: test_npu_kimi_k3_w4a8_1p1d_mooncake_dummy
-            test_type: perf
-            test_case: test/registered/npu/basic_function/mooncake/test_npu_kimi_k3_w4a8_1p1d_mooncake_dummy.py
+          # - name: test_npu_deepseek_v4_flash_0731_w8a8_1p1d_16p_mooncake
+          #   test_type: accuracy
+          #   # Release data is collected on gsm8k (the case declares its
+          #   # baseline in dataset_baselines); NPU_ACCURACY_DATASET overrides
+          #   # the case's own datasets=["gpqa_diamond"].
+          #   accuracy_dataset: gsm8k
+          #   test_case: test/registered/npu/basic_function/mooncake/test_npu_deepseek_v4_flash_0731_w8a8_1p1d_16p_mooncake.py
+          # - name: test_npu_glm_5_3_w8a8_1p1d_32p_dcp_mooncake
+          #   test_type: perf
+          #   test_case: test/registered/npu/basic_function/mooncake/test_npu_glm_5_3_w8a8_1p1d_32p_dcp_mooncake.py
+          # - name: test_npu_glm_5_3_w8a8_1p1d_32p_pcp_mooncake
+          #   test_type: perf
+          #   test_case: test/registered/npu/basic_function/mooncake/test_npu_glm_5_3_w8a8_1p1d_32p_pcp_mooncake.py
+          # - name: test_npu_kimi_k3_w4a8_1p1d_mooncake_dummy
+          #   test_type: perf
+          #   test_case: test/registered/npu/basic_function/mooncake/test_npu_kimi_k3_w4a8_1p1d_mooncake_dummy.py
           - name: test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake
             test_type: perf
             test_case: test/registered/npu/basic_function/mooncake/test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake.py
@@ -122,10 +107,6 @@ jobs:
       test_type: ${{ matrix.test_type }}
       test_config_name: ${{ matrix.name }}
       test_case: ${{ matrix.test_case }}
-      # Matrix entries are filtered inside the reusable workflow. On PRs the
-      # TEMPORARY branch restricts collection to the Qwen3.5 case; a manual run
-      # uses the case_filter input ("all" or empty keeps every case).
-      case_filter: ${{ (github.event_name == 'pull_request' && 'test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake') || (github.event_name == 'workflow_dispatch' && inputs.case_filter) || 'all' }}
       # Only the DSV4-Flash accuracy case opts in; perf-only cases keep the
       # empty value and get no dataset env in the pods.
       accuracy_dataset: ${{ matrix.accuracy_dataset || '' }}
