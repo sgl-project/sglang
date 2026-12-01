@@ -287,6 +287,45 @@ def _set_kv_buffer_impl(
             row_dim,
         )
 
+    if (
+        _is_npu
+        and v_row_dim == row_dim
+        and store_dtype in (torch.float16, torch.bfloat16)
+        and k_cache.ndim == 3
+        and v_cache.ndim == 3
+        and k.ndim == 3
+        and v.ndim == 3
+        and k_cache.shape == v_cache.shape
+        and k.shape == v.shape
+        and k.shape[1:] == k_cache.shape[1:]
+        and k_cache.is_contiguous()
+        and v_cache.is_contiguous()
+        and indices.ndim == 1
+        and indices.shape[0] == k.shape[0]
+    ):
+        import torch_npu
+
+        if hasattr(torch_npu, "_npu_reshape_and_cache"):
+            if k.shape[0] == 0:
+                return
+            slots, n_heads, head_dim = k_cache.shape
+            block_size = 128 if slots % 128 == 0 else (64 if slots % 64 == 0 else 1)
+            k_contig = k if k.is_contiguous() else k.contiguous()
+            v_contig = v if v.is_contiguous() else v.contiguous()
+            slot_indices = (
+                indices
+                if indices.dtype == torch.int32 and indices.is_contiguous()
+                else indices.to(torch.int32).contiguous()
+            )
+            torch_npu._npu_reshape_and_cache(
+                k_contig,
+                v_contig,
+                k_cache.view(slots // block_size, block_size, n_heads, head_dim),
+                v_cache.view(slots // block_size, block_size, n_heads, head_dim),
+                slot_indices,
+            )
+            return
+
     from sglang.srt.model_executor.runner import get_is_capture_mode
 
     if get_is_capture_mode() and alt_stream is not None:

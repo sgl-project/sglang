@@ -577,6 +577,32 @@ class AscendAttnBackend(AttentionBackend):
         v = layer.v_head_dim
         return (d == v and d in (128, 192, 256)) or (d == 192 and v == 128)
 
+    def _can_use_fia_paged_bsnd(self, layer: RadixAttention) -> bool:
+        """Check if head_dim=256 FIA can use 128-page-aligned BSND tiling."""
+        return (
+            self.page_size > 0
+            and self.page_size % 128 == 0
+            and layer.qk_head_dim == 256
+            and layer.v_head_dim == 256
+            and layer.tp_k_head_num >= 1
+            and layer.tp_q_head_num % layer.tp_k_head_num == 0
+            and 1 <= (layer.tp_q_head_num // layer.tp_k_head_num) <= 16
+        )
+
+    def _can_use_fia_decode_tnd(
+        self, layer: RadixAttention, attn_mask: Optional[torch.Tensor]
+    ) -> bool:
+        """Check if graph-mode FIA decode can use TND layout instead of BSH."""
+        return (
+            attn_mask is None
+            and not self._is_swa_layer(layer)
+            and layer.qk_head_dim == 256
+            and layer.v_head_dim == 256
+            and layer.tp_k_head_num >= 1
+            and layer.tp_q_head_num % layer.tp_k_head_num == 0
+            and 1 <= (layer.tp_q_head_num // layer.tp_k_head_num) <= 16
+        )
+
     def uses_dcp_partial_attention(self, forward_batch: ForwardBatch) -> bool:
         """Whether this worker returns partial MLA attention for a DCP merge."""
         if self.dcp_size <= 1:
@@ -2743,25 +2769,102 @@ class AscendAttnBackend(AttentionBackend):
                             data[: forward_batch.global_num_token_non_padded_cpu]
                             for data in [q, k, v]
                         ]
-                    attn_output, _ = torch_npu.npu_fused_infer_attention_score(
-                        query=q,
-                        key=k_cache.view(
-                            -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim
-                        ),
-                        value=v_cache.view(
-                            -1, self.page_size, layer.tp_v_head_num * layer.v_head_dim
-                        ),
-                        block_table=self.forward_metadata.block_tables,
-                        block_size=self.page_size,
-                        atten_mask=self.fia_mask,
-                        input_layout="TND",
-                        actual_seq_lengths=self.forward_metadata.seq_lens_list_cumsum,
-                        actual_seq_lengths_kv=self.forward_metadata.seq_lens_cpu_int,
-                        num_key_value_heads=layer.tp_k_head_num,
-                        num_heads=layer.tp_q_head_num,
-                        scale=layer.scaling,
-                        sparse_mode=3,
+                    k_paged = k_cache.view(
+                        -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim
                     )
+                    v_paged = v_cache.view(
+                        -1, self.page_size, layer.tp_v_head_num * layer.v_head_dim
+                    )
+                    use_bsnd_prefill = (
+                        self._can_use_fia_paged_bsnd(layer)
+                        and num_token_padding
+                        == forward_batch.global_num_token_non_padded_cpu
+                        and self.forward_metadata.seq_lens_cpu_int is not None
+                    )
+                    if (
+                        use_bsnd_prefill
+                        and forward_batch.batch_size == 1
+                        and len(self.forward_metadata.seq_lens_list_cumsum) == 1
+                        and q.shape[0] > 0
+                    ):
+                        attn_output, _ = torch_npu.npu_fused_infer_attention_score(
+                            query=q.unsqueeze(0),
+                            key=k_paged,
+                            value=v_paged,
+                            block_table=self.forward_metadata.block_tables,
+                            block_size=self.page_size,
+                            atten_mask=self.fia_mask,
+                            input_layout="BSND",
+                            actual_seq_lengths=[int(q.shape[0])],
+                            actual_seq_lengths_kv=[
+                                int(self.forward_metadata.seq_lens_cpu_int[0].item())
+                            ],
+                            num_key_value_heads=layer.tp_k_head_num,
+                            num_heads=layer.tp_q_head_num,
+                            scale=layer.scaling,
+                            sparse_mode=3,
+                            inner_precise=2,
+                        )
+                    elif (
+                        use_bsnd_prefill
+                        and 2 <= forward_batch.batch_size <= 16
+                        and forward_batch.extend_seq_lens_cpu is not None
+                        and len(forward_batch.extend_seq_lens_cpu)
+                        == forward_batch.batch_size
+                        and self.forward_metadata.seq_lens_cpu_int.numel()
+                        >= forward_batch.batch_size
+                        and sum(forward_batch.extend_seq_lens_cpu) == int(q.shape[0])
+                        and int(q.shape[0]) >= 512 * forward_batch.batch_size
+                    ):
+                        kv_lens_cpu = self.forward_metadata.seq_lens_cpu_int.tolist()
+                        attn_output = torch.empty(
+                            (q.shape[0], layer.tp_q_head_num, layer.v_head_dim),
+                            device=q.device,
+                            dtype=q.dtype,
+                        )
+                        q_off = 0
+                        for seq_idx, q_len in enumerate(
+                            forward_batch.extend_seq_lens_cpu
+                        ):
+                            q_len = int(q_len)
+                            if q_len <= 0:
+                                continue
+                            res_i, _ = torch_npu.npu_fused_infer_attention_score(
+                                query=q[None, q_off : q_off + q_len],
+                                key=k_paged,
+                                value=v_paged,
+                                block_table=self.forward_metadata.block_tables[
+                                    seq_idx : seq_idx + 1
+                                ],
+                                block_size=self.page_size,
+                                atten_mask=self.fia_mask,
+                                input_layout="BSND",
+                                actual_seq_lengths=[q_len],
+                                actual_seq_lengths_kv=[int(kv_lens_cpu[seq_idx])],
+                                num_key_value_heads=layer.tp_k_head_num,
+                                num_heads=layer.tp_q_head_num,
+                                scale=layer.scaling,
+                                sparse_mode=3,
+                                inner_precise=2,
+                            )
+                            attn_output[q_off : q_off + q_len] = res_i[0]
+                            q_off += q_len
+                    else:
+                        attn_output, _ = torch_npu.npu_fused_infer_attention_score(
+                            query=q,
+                            key=k_paged,
+                            value=v_paged,
+                            block_table=self.forward_metadata.block_tables,
+                            block_size=self.page_size,
+                            atten_mask=self.fia_mask,
+                            input_layout="TND",
+                            actual_seq_lengths=self.forward_metadata.seq_lens_list_cumsum,
+                            actual_seq_lengths_kv=self.forward_metadata.seq_lens_cpu_int,
+                            num_key_value_heads=layer.tp_k_head_num,
+                            num_heads=layer.tp_q_head_num,
+                            scale=layer.scaling,
+                            sparse_mode=3,
+                        )
                     attn_output = attn_output.view(
                         -1, layer.tp_q_head_num * layer.v_head_dim
                     )
@@ -3615,21 +3718,59 @@ class AscendAttnBackend(AttentionBackend):
                     learnable_sink=sinks,
                 )
             else:
-                attn_output, _ = torch.ops.npu.npu_fused_infer_attention_score(
-                    query,
-                    k_cache,
-                    v_cache,
-                    block_table=block_table,
-                    block_size=self.page_size,
-                    num_heads=layer.tp_q_head_num,
-                    num_key_value_heads=layer.tp_k_head_num,
-                    input_layout="TND",
-                    atten_mask=mask,
-                    scale=layer.scaling,
-                    actual_seq_lengths=actual_seq_lengths,
-                    actual_seq_lengths_kv=actual_seq_lengths_kv,
-                    sparse_mode=sparse_mode,
+                draft_tokens = self.speculative_num_draft_tokens
+                use_verify_bsnd = (
+                    self._can_use_fia_paged_bsnd(layer)
+                    and forward_batch.forward_mode.is_target_verify()
+                    and not forward_batch.forward_mode.is_draft_extend_v2()
+                    and mask is not None
+                    and sparse_mode == 3
+                    and draft_tokens is not None
+                    and draft_tokens > 0
+                    and query.shape[0] > 0
+                    and query.shape[0] % draft_tokens == 0
+                    and len(actual_seq_lengths_kv) == query.shape[0] // draft_tokens
+                    and block_table.shape[0] == query.shape[0] // draft_tokens
                 )
+                if use_verify_bsnd:
+                    verify_bs = query.shape[0] // draft_tokens
+                    attn_output, _ = torch.ops.npu.npu_fused_infer_attention_score(
+                        query.view(
+                            verify_bs,
+                            draft_tokens,
+                            layer.tp_q_head_num,
+                            layer.qk_head_dim,
+                        ),
+                        k_cache,
+                        v_cache,
+                        block_table=block_table,
+                        block_size=self.page_size,
+                        num_heads=layer.tp_q_head_num,
+                        num_key_value_heads=layer.tp_k_head_num,
+                        input_layout="BSND",
+                        atten_mask=mask,
+                        scale=layer.scaling,
+                        actual_seq_lengths=[draft_tokens] * verify_bs,
+                        actual_seq_lengths_kv=actual_seq_lengths_kv,
+                        sparse_mode=sparse_mode,
+                        inner_precise=0,
+                    )
+                else:
+                    attn_output, _ = torch.ops.npu.npu_fused_infer_attention_score(
+                        query,
+                        k_cache,
+                        v_cache,
+                        block_table=block_table,
+                        block_size=self.page_size,
+                        num_heads=layer.tp_q_head_num,
+                        num_key_value_heads=layer.tp_k_head_num,
+                        input_layout="TND",
+                        atten_mask=mask,
+                        scale=layer.scaling,
+                        actual_seq_lengths=actual_seq_lengths,
+                        actual_seq_lengths_kv=actual_seq_lengths_kv,
+                        sparse_mode=sparse_mode,
+                    )
             attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
             if (
                 not self.graph_mode
@@ -4154,12 +4295,35 @@ class AscendAttnBackend(AttentionBackend):
             v_cache = self.token_to_kv_pool.get_value_buffer(layer.layer_id).view(
                 -1, self.page_size, layer.tp_v_head_num * layer.v_head_dim
             )
-            query = q.reshape(-1, 1, layer.tp_q_head_num * layer.qk_head_dim)
             if seq_lens_cpu_int is None:
                 actual_seq_len_kv = seq_lens_cpu_list
             else:
                 actual_seq_len_kv = seq_lens_cpu_int.cpu().int().tolist()
 
+            if self._can_use_fia_decode_tnd(layer, attn_mask):
+                query_tnd = q.reshape(
+                    -1, layer.tp_q_head_num, layer.qk_head_dim
+                ).contiguous()
+                num_tokens = query_tnd.shape[0]
+                attn_output, _ = torch.ops.npu.npu_fused_infer_attention_score(
+                    query_tnd,
+                    k_cache,
+                    v_cache,
+                    block_table=block_tables,
+                    block_size=self.page_size,
+                    num_heads=layer.tp_q_head_num,
+                    num_key_value_heads=layer.tp_k_head_num,
+                    input_layout="TND",
+                    scale=layer.scaling,
+                    actual_seq_lengths=list(range(1, num_tokens + 1)),
+                    actual_seq_lengths_kv=actual_seq_len_kv,
+                    sparse_mode=0,
+                )
+                return attn_output.view(
+                    num_tokens, layer.tp_q_head_num * layer.v_head_dim
+                )
+
+            query = q.reshape(-1, 1, layer.tp_q_head_num * layer.qk_head_dim)
             num_tokens = query.shape[0]
             workspace = torch_npu._npu_fused_infer_attention_score_get_max_workspace(
                 query,

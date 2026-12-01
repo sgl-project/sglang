@@ -394,6 +394,8 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
                     f"head_num={self.head_num}, head_dim={self.head_dim}, "
                     f"v_head_dim={self.v_head_dim}."
                 )
+            if num_rows == 0:
+                return
 
             if use_scatter_pa:
                 torch_npu.npu_scatter_pa_kv_cache(
@@ -407,6 +409,36 @@ class NPUMHATokenToKVPool(MHATokenToKVPool):
                     ),
                     loc.reshape(-1).to(torch.int32).contiguous(),
                     cache_mode="Norm",
+                )
+            elif (
+                not self.is_modelslim_mxfp8
+                and self.head_dim == self.v_head_dim
+                and self.store_dtype in (torch.float16, torch.bfloat16)
+                and hasattr(torch_npu, "_npu_reshape_and_cache")
+            ):
+                # FIA exposes per-layer [P*ps, 1, H, D] views over the same
+                # [P, ps, H, D] physical storage as paged attention. Route
+                # symmetric FP16/BF16 writes through fused _npu_reshape_and_cache
+                # instead of two separate npu_scatter_nd_update_ launches.
+                loc_i32 = (
+                    loc.reshape(-1)
+                    if loc.dtype == torch.int32
+                    else loc.reshape(-1).to(torch.int32)
+                )
+                torch_npu._npu_reshape_and_cache(
+                    key=cache_k.contiguous().view(
+                        num_rows, self.head_num, self.head_dim
+                    ),
+                    value=cache_v.contiguous().view(
+                        num_rows, self.head_num, self.v_head_dim
+                    ),
+                    key_cache=k_buffer_layer.view(
+                        -1, self.page_size, self.head_num, self.head_dim
+                    ),
+                    value_cache=v_buffer_layer.view(
+                        -1, self.page_size, self.head_num, self.v_head_dim
+                    ),
+                    slot_indices=loc_i32.contiguous(),
                 )
             else:
                 # aclnnScatterNdUpdate on the deployed CANN rejects the otherwise
