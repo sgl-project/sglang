@@ -36,6 +36,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_world_size,
     get_ulysses_parallel_rank,
     get_ulysses_parallel_world_size,
+    model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.layers.attention.autotune import (
     install as install_attention_backend_autotune,
@@ -387,6 +388,63 @@ def supports_skip_softmax(layer: nn.Module) -> bool:
     )
 
 
+# Measured on 2x SM120 SP=2: for B=1 tensors above 1 MiB, unpacked
+# all_gather(..., dim=1) yields a zero-copy view via movedim(0, 1), whereas
+# dim=0 packing makes dim0=2 and forces a transpose copy exceeding one saved
+# PCIe-IPC launch barrier.
+_AUTO_PACK_KV_B1_MAX_BYTES = 1024 * 1024
+
+
+def _should_pack_kv_gather(k: torch.Tensor, v: torch.Tensor) -> bool:
+    if not model_parallel_is_initialized():
+        return False
+    comm = get_sp_group().pcie_ipc_comm
+    if comm is None or k.shape != v.shape:
+        return False
+    tensor_bytes = k.numel() * k.element_size()
+    if k.shape[0] == 1 and tensor_bytes > _AUTO_PACK_KV_B1_MAX_BYTES:
+        return False
+    # Pack only when K+V fits one direct PCIe-IPC all-gather without chunking.
+    return 2 * tensor_bytes <= comm.ag_workspace_bytes
+
+
+def _gather_sharded_kv_pair(
+    *,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    num_replicated_prefix: int = 0,
+    num_replicated_suffix: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if num_replicated_prefix:
+        k_rep, k_shard = k[:, :num_replicated_prefix], k[:, num_replicated_prefix:]
+        v_rep, v_shard = v[:, :num_replicated_prefix], v[:, num_replicated_prefix:]
+    elif num_replicated_suffix:
+        k_rep, k_shard = k[:, -num_replicated_suffix:], k[:, :-num_replicated_suffix]
+        v_rep, v_shard = v[:, -num_replicated_suffix:], v[:, :-num_replicated_suffix]
+    else:
+        k_rep = v_rep = None
+        k_shard, v_shard = k, v
+
+    # Pack along dim=0 so gathering along dim=1 yields contiguous [B, S_full, ...]
+    # slices for both K and V (required by FA3/FA4/Sage/SDPA).
+    batch = k_shard.shape[0]
+    kv_gathered = sequence_model_parallel_all_gather(
+        torch.cat([k_shard, v_shard], dim=0), dim=1
+    )
+    k_gathered, v_gathered = kv_gathered[:batch], kv_gathered[batch:]
+    if num_replicated_prefix:
+        return (
+            torch.cat([k_rep, k_gathered], dim=1),
+            torch.cat([v_rep, v_gathered], dim=1),
+        )
+    if num_replicated_suffix:
+        return (
+            torch.cat([k_gathered, k_rep], dim=1),
+            torch.cat([v_gathered, v_rep], dim=1),
+        )
+    return k_gathered, v_gathered
+
+
 class UlyssesAttention(nn.Module):
     """Ulysses-style SequenceParallelism attention layer."""
 
@@ -482,8 +540,11 @@ class UlyssesAttention(nn.Module):
             if any(x is None for x in (replicated_q, replicated_k, replicated_v)):
                 raise ValueError("Replicated Q, K, and V must be provided together.")
 
-        k = sequence_model_parallel_all_gather(k, dim=1)
-        v = sequence_model_parallel_all_gather(v, dim=1)
+        if _should_pack_kv_gather(k, v):
+            k, v = _gather_sharded_kv_pair(k=k, v=v)
+        else:
+            k = sequence_model_parallel_all_gather(k, dim=1)
+            v = sequence_model_parallel_all_gather(v, dim=1)
 
         local_query_len = q.shape[1]
         if replicated_q is not None:
@@ -1866,16 +1927,24 @@ class USPAttention(nn.Module):
             )
 
         kv_prefix = num_replicated_prefix or num_replicated_kv_prefix
-        k = self._gather_sharded_sequence(
-            k,
-            num_replicated_prefix=kv_prefix,
-            num_replicated_suffix=num_replicated_suffix,
-        )
-        v = self._gather_sharded_sequence(
-            v,
-            num_replicated_prefix=kv_prefix,
-            num_replicated_suffix=num_replicated_suffix,
-        )
+        if _should_pack_kv_gather(k, v):
+            k, v = _gather_sharded_kv_pair(
+                k=k,
+                v=v,
+                num_replicated_prefix=kv_prefix,
+                num_replicated_suffix=num_replicated_suffix,
+            )
+        else:
+            k = self._gather_sharded_sequence(
+                k,
+                num_replicated_prefix=kv_prefix,
+                num_replicated_suffix=num_replicated_suffix,
+            )
+            v = self._gather_sharded_sequence(
+                v,
+                num_replicated_prefix=kv_prefix,
+                num_replicated_suffix=num_replicated_suffix,
+            )
 
         if attn_mask is None and attn_mask_meta is None:
             return self.attn_impl.forward(q, k, v, ctx_attn_metadata)
@@ -2266,8 +2335,11 @@ class USPAttention(nn.Module):
             return self.attn_impl.forward(q, k, v, ctx_attn_metadata)
 
         if self.sp_attention_mode == "kv_gather":
-            k_suffix = sequence_model_parallel_all_gather(k_suffix, dim=1)
-            v_suffix = sequence_model_parallel_all_gather(v_suffix, dim=1)
+            if _should_pack_kv_gather(k_suffix, v_suffix):
+                k_suffix, v_suffix = _gather_sharded_kv_pair(k=k_suffix, v=v_suffix)
+            else:
+                k_suffix = sequence_model_parallel_all_gather(k_suffix, dim=1)
+                v_suffix = sequence_model_parallel_all_gather(v_suffix, dim=1)
             k = torch.cat([k_prefix, k_suffix], dim=1)
             v = torch.cat([v_prefix, v_suffix], dim=1)
             return self.attn_impl.forward(q, k, v, ctx_attn_metadata)
