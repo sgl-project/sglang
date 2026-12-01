@@ -1934,6 +1934,10 @@ class Envs:
     # Stock top-1 EAGLE draft extend under CUDA graphs: the graph writes the top-1 proposal and the
     # DSA seed rows of the selected positions, instead of eager argmax / ones / gather after replay.
     SGLANG_OPT_SPEC_DRAFT_EXTEND_TOP1_IN_GRAPH = EnvBool(False)
+    # Sampled top-k-1 chain verify at acceptance thresholds 1: one top-p target sample per
+    # verify row from a deterministic cluster kernel, drawn alike on every attention-TP rank
+    # (no broadcast), then the fused chain acceptance (speculative/chain_topp_sampling.py).
+    SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING = EnvBool(False)
     # DP attention, vocabulary-parallel LM head: the logits path gathers every DP group's hidden
     # rows by multimem stores of one writer rank per group into a TP-group symmetric buffer,
     # instead of an all-reduce of a zero-filled buffer (NCCL ring past world 16); bit-identical.

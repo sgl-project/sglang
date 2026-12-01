@@ -1952,6 +1952,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Sampled EAGLE verify of a top-k 1 chain at acceptance thresholds 1 without top-k, min-p, per-request seeds or rejection sampling: one cluster kernel draws a top-p target sample per verify row (the AIR top-p set), and the fused chain acceptance accepts drafts while they equal the samples. This has the same distribution as the target-only tree sampler. The draws are deterministic and keyed by the random seed, the DP and attention-DP ranks and the worker address, so the ranks of an attention-TP group draw alike without the rank-0 broadcast, while DP groups and workers draw independently. A forced acceptance length (<code>SGLANG_SIMULATE_ACC_LEN</code>, real draft tokens) keeps the target-argmax bonus.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_SPEC_SKIP_ZERO_STEP_DRAFT_EXTEND</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Skip draft_extend while adaptive spec is at steps=0; saves a draft forward but the draft KV goes stale.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>

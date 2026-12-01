@@ -56,6 +56,7 @@ class SchedulerInternalStateController:
             self._add_step_times,
             self._add_rust_server,
             self._add_env_vars,
+            self._add_chain_topp,
         ):
             contribute(state)
         # A bound signal handler is not msgpack-serializable, and no reader
@@ -145,6 +146,21 @@ class SchedulerInternalStateController:
     def _add_env_vars(self, state: Dict[str, Any]) -> None:
         if envs.SGLANG_EXPOSE_OWN_ENV_VARS.get():
             state["env_vars"] = exportable_env_vars()
+
+    def _add_chain_topp(self, state: Dict[str, Any]) -> None:
+        # Reads the device counters (host sync), per query only.
+        if not envs.SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING.get():
+            return
+        import torch
+
+        from sglang.srt.speculative.chain_topp_sampling import chain_topp_record
+
+        record = chain_topp_record(torch.device("cuda", torch.cuda.current_device()))
+        state["chain_topp_sampling"] = {
+            "attn_dp_rank": get_parallel().attn_dp_rank,
+            "status": "NOT_CALLED" if record is None else "OK",
+            **(record or {}),
+        }
 
     # ------------------------------------------------------------------ update
 

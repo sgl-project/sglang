@@ -36,6 +36,10 @@ from sglang.srt.layers.sampling_renorm import (
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import spec_decode_alloc_lens
 from sglang.srt.runtime_context import get_spec
+from sglang.srt.speculative.chain_topp_sampling import (
+    chain_topp_applies,
+    chain_topp_sample,
+)
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
     gather_full_logits,
@@ -1036,7 +1040,42 @@ def _tree_accept(
         simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
         watermark=watermark,
     )
-    fused_verify = chain and (greedy or sparse or vocab_shard is not None)
+    topp_samples = None
+    if (
+        not greedy
+        and not sparse
+        and vocab_shard is None
+        and not use_rejection_sampling
+        and chain_topp_applies(
+            logits=next_token_logits,
+            temperatures=sampling_info.temperatures,
+            need_top_k=sampling_info.need_top_k_sampling,
+            need_min_p=sampling_info.need_min_p_sampling,
+            has_seed=sampling_info.sampling_seed is not None,
+            chain=_chain_accept_shape(
+                verify_input=verify_input,
+                logits=next_token_logits,
+                watermark=watermark,
+            ),
+            threshold_single=get_spec().speculative_accept_threshold_single,
+            threshold_acc=get_spec().speculative_accept_threshold_acc,
+            simulate_token_mode_ok=SIMULATE_ACC_LEN <= 0
+            or SIMULATE_ACC_TOKEN_MODE == "real-draft-token",
+        )
+    ):
+        topp_samples = chain_topp_sample(
+            logits=next_token_logits,
+            temperatures=sampling_info.temperatures,
+            top_ps=(
+                sampling_info.top_ps if sampling_info.need_top_p_sampling else None
+            ),
+            num_draft=verify_input.draft_token_num,
+            want_argmax=SIMULATE_ACC_LEN > 0,
+        )
+    # The chain top-p branch's chain_accept writes every verify output itself too.
+    fused_verify = (
+        chain and (greedy or sparse or vocab_shard is not None)
+    ) or topp_samples is not None
     predict, accept_index, num_correct_drafts, verify_out = _verify_outputs(
         rows=math.prod(predict_shape),
         bs=bs,
@@ -1172,6 +1211,34 @@ def _tree_accept(
                 tp_group.broadcast(predict, src=0)
                 tp_group.broadcast(accept_index, src=0)
                 tp_group.broadcast(num_correct_drafts, src=0)
+    elif topp_samples is not None:
+        # One top-p target sample per row, then the greedy check against it (exact for
+        # a top-k 1 chain at thresholds 1). A forced acceptance takes the target argmax
+        # as its bonus, as on the reference path: here when its length is on the
+        # device, in the simulation below when the host draws it.
+        target_predict = topp_samples[0].view(bs, verify_input.draft_token_num)
+        bonus_target = (
+            topp_samples[1].view(bs, verify_input.draft_token_num)
+            if SIMULATE_ACC_LEN > 0
+            else target_predict
+        )
+        host_forced = SIMULATE_ACC_LEN > 0 and simulated_acc_len is None
+        finished = _chain_accept(
+            predict=predict,
+            accept_index=accept_index,
+            num_correct_drafts=num_correct_drafts,
+            candidates=candidates,
+            verify_input=verify_input,
+            target_predict=target_predict,
+            bonus_target=bonus_target,
+            simulated_acc_len=simulated_acc_len if SIMULATE_ACC_LEN > 0 else None,
+            real_draft_tokens=SIMULATE_ACC_TOKEN_MODE == "real-draft-token",
+            finish=not host_forced,
+        )
+        if host_forced:
+            target_predict = bonus_target
+        else:
+            accept_lens, accept_index = finished
     else:
         if use_rejection_sampling:
             sampling_fn = chain_speculative_sampling_triton
@@ -1354,6 +1421,20 @@ def _tree_accept(
     return predict, accept_lens, accept_index
 
 
+def _chain_accept_shape(
+    *, verify_input: EagleVerifyInput, logits: torch.Tensor, watermark: bool
+) -> bool:
+    """Whether chain_accept can run ``eagle_sample``'s acceptance: CUDA, a chain draft
+    whose tree width is the accept width, and no watermark."""
+    return (
+        logits.is_cuda
+        and not _is_hip
+        and not watermark
+        and verify_input.tree_topk == 1
+        and verify_input.draft_token_num == verify_input.max_tree_depth
+    )
+
+
 def _chain_accept_applies(
     *,
     verify_input: EagleVerifyInput,
@@ -1368,11 +1449,9 @@ def _chain_accept_applies(
     This requires CUDA, a chain draft whose tree width is the accept width, an
     injected length (if any) already on the device, and no watermark.
     """
-    if not _fused_accept_enabled() or not logits.is_cuda or _is_hip or watermark:
-        return False
-    if verify_input.tree_topk != 1:
-        return False
-    if verify_input.draft_token_num != verify_input.max_tree_depth:
+    if not _fused_accept_enabled() or not _chain_accept_shape(
+        verify_input=verify_input, logits=logits, watermark=watermark
+    ):
         return False
     if simulate_acc_len > 0:
         return simulated_acc_len is not None and simulate_acc_token_mode in (
