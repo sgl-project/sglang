@@ -798,6 +798,9 @@ class Envs:
     SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION = EnvBool(False)
     # Run shared-context attention with the split-KV kernel (prompt split across CTAs).
     SGLANG_USE_BEAM_SHARED_CONTEXT_SPLIT_KV = EnvBool(False)
+    # Beam search without a trie: select with the row logsumexp kernel, on the LM
+    # head's logits instead of an fp32 copy.
+    SGLANG_USE_BEAM_FAST_VOCAB_SELECTION = EnvBool(False)
     # Replay the trie beam selection step as a CUDA graph.
     SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH = EnvBool(False)
     # Replay decode batches made only of beam requests as CUDA graphs.

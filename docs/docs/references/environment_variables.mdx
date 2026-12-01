@@ -1798,6 +1798,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Run shared-context beam attention (<code>SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION=1</code>) with the split-KV kernel, which splits each prompt across CTAs, instead of the default kernel.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_USE_BEAM_FAST_VOCAB_SELECTION</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Beam search on a model without a trie: a faster selection of each step's candidates from the whole vocabulary. It normalizes each row's logits with the row logsumexp kernel and takes the per-row top-k in the logits' dtype, instead of <code>torch.logsumexp</code> and a top-k on an fp32 copy of the logits. Decode batches that hold only beam requests and run shared-context attention then return their logits in the LM head's dtype, without the fp32 copy (not with tensor parallelism or logit softcapping). Same candidates. A score can differ in its last fp32 bits, so beams with nearly equal scores may swap; which of several tokens with equal logits comes first is left to <code>torch.topk</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
   </tbody>
 </table>
 

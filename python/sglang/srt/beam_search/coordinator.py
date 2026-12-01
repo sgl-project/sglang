@@ -53,11 +53,13 @@ from sglang.srt.beam_search.fork import (
     neutral_member_sampling_params,
     remap_kv_mapping,
 )
+from sglang.srt.beam_search.forward_inputs import uses_fast_vocab_selection
 from sglang.srt.beam_search.joint_select import joint_select, select_final_topk
 from sglang.srt.beam_search.trie_config import get_beam_trie_config
 from sglang.srt.beam_search.trie_constraint import BeamTrieConstraint
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.logprob_processor import compute_row_log_normalizer
 from sglang.srt.managers.overlap_utils import FutureMap, RelayPayload
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import (
@@ -104,6 +106,23 @@ def _rows_topk_logprobs(pieces: Sequence[torch.Tensor], num_candidates: int):
     return torch.cat(vals), torch.cat(toks)
 
 
+def _rows_topk_logprobs_with_row_normalizer(
+    pieces: Sequence[torch.Tensor], num_candidates: int
+):
+    # _rows_topk_logprobs with the row logsumexp kernel as normalizer and the
+    # top-k in the logits' dtype; only the selected values become fp32.
+    vals, toks = [], []
+    for piece in pieces:
+        if piece.shape[0] == 0:
+            continue
+        # One program per row, so a row's normalizer does not depend on its piece.
+        row_max, row_log_sum = compute_row_log_normalizer(piece)
+        v, t = torch.topk(piece, num_candidates, dim=-1)
+        vals.append((v.float() - row_max[:, None]) - row_log_sum[:, None])
+        toks.append(t)
+    return torch.cat(vals), torch.cat(toks)
+
+
 class BeamCoordinator(msgspec.Struct, kw_only=True):
     model_config: ModelConfig
     spec_algorithm: SpeculativeAlgorithm
@@ -118,8 +137,10 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
     # Live (non-retired) groups; the O(1) gate for the per-forward relay hook.
     _num_live_groups: int = 0
     _trie_selection_graph_cache: Optional[TrieSelectionGraphCache] = None
+    _use_fast_vocab_selection: bool = False
 
     def __post_init__(self) -> None:
+        self._use_fast_vocab_selection = uses_fast_vocab_selection(self.model_config)
         config = get_beam_trie_config(self.model_config)
         if config is not None:
             self.trie_constraint = BeamTrieConstraint.load(
@@ -550,6 +571,10 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         normalizers=None,
     ):
         if self.trie_constraint is None:
+            if self._use_fast_vocab_selection:
+                return _rows_topk_logprobs_with_row_normalizer(
+                    pieces, group.num_candidates
+                )
             return _rows_topk_logprobs(pieces, group.num_candidates)
         # Admission pins max_new_tokens to num_codebooks, and launch-complete
         # groups leave the batch, so selection depth is always a valid codebook.

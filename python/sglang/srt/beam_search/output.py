@@ -21,7 +21,7 @@ tokenizer processes can import this without pulling the scheduler graph.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
 from sglang.srt.beam_search.types import BeamSearchSequence
 from sglang.srt.managers.incremental_detokenize import DetokenizeHeader
@@ -36,29 +36,37 @@ if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
 
 
-def pack_beam_search_output(req: Req) -> Optional[BeamSearchOutput]:
-    """Top num_return sequences, best score first; None for a group that ended
-    without results. Finish reasons are JSON: the carrier crosses IPC."""
+def _finish_reason_json(result) -> dict:
     # Scheduler-side only; keep schedule_batch out of the module import graph.
     from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
 
+    if result.matched_token is not None:
+        return FINISH_MATCHED_TOKEN(matched=result.matched_token).to_json()
+    return FINISH_LENGTH(length=len(result.tokens)).to_json()
+
+
+def pack_beam_search_output(req: Req) -> Optional[BeamSearchOutput]:
+    """Top num_return sequences, best score first; None for a group that ended
+    without results. Finish reasons are JSON: the carrier crosses IPC."""
     group = req.beam_group
     results = getattr(group, "final_results", None)
     if not results:
         return None
     results = results[: group.num_return]
+    # Beams that finish the same way share one finish reason, which later readers
+    # must not change. Key: (matched stop token, number of tokens).
+    finish_reasons: Dict[Tuple[Optional[int], int], dict] = {}
     sequences = []
     for r in results:
-        if r.matched_token is not None:
-            finish_reason = FINISH_MATCHED_TOKEN(matched=r.matched_token)
-        else:
-            finish_reason = FINISH_LENGTH(length=len(r.tokens))
+        finished_by = (r.matched_token, len(r.tokens))
+        if finished_by not in finish_reasons:
+            finish_reasons[finished_by] = _finish_reason_json(r)
         sequences.append(
             BeamSearchSequence(
                 tokens=r.tokens,
                 cum_logprob=r.cum_logprob,
                 beam_score=r.beam_score,
-                finish_reason=finish_reason.to_json(),
+                finish_reason=finish_reasons[finished_by],
             )
         )
     return BeamSearchOutput(sequences=sequences)

@@ -20,6 +20,10 @@ from sglang.srt.beam_search import (
     materialize_tokens,
     select_final_topk,
 )
+from sglang.srt.beam_search.coordinator import (
+    _rows_topk_logprobs,
+    _rows_topk_logprobs_with_row_normalizer,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -157,6 +161,26 @@ class TestJointSelectDifferential(CustomTestCase):
             ):
                 self.assertAlmostEqual(actual[0], expected[0], places=4, msg=msg)
                 self.assertEqual(actual[1:], expected[1:], msg)
+
+
+class TestRowsTopkLogprobsWithRowNormalizer(CustomTestCase):
+    def test_same_candidates_as_the_default_path(self):
+        """Top-k in the stored dtype plus the (max, log_sum) normalizer must give
+        the candidates and log-probabilities of the default path."""
+        rng = torch.Generator().manual_seed(0)
+        for dtype in (torch.float32, torch.bfloat16):
+            logits = (torch.randn(9, 500, generator=rng) * 3.0).to(dtype)
+            pieces = [logits[:1], logits[1:]]
+            with self.subTest(dtype=dtype):
+                ref_logprobs, ref_tokens = _rows_topk_logprobs(pieces, 16)
+                logprobs, tokens = _rows_topk_logprobs_with_row_normalizer(pieces, 16)
+                torch.testing.assert_close(logprobs, ref_logprobs, rtol=0, atol=1e-5)
+                # bfloat16 rows repeat values, and tied tokens may come in another
+                # order: compare the logits the chosen tokens point at.
+                chosen = logits.float().gather(1, tokens)
+                ref_chosen = logits.float().gather(1, ref_tokens)
+                self.assertTrue(torch.equal(chosen, ref_chosen))
+                self.assertTrue(all(len(set(row)) == 16 for row in tokens.tolist()))
 
 
 class TestHistory(CustomTestCase):
