@@ -680,6 +680,9 @@ class Envs:
     # DSpark: draw the simulated acceptance length (and the sim bonus seed) before the
     # draft launch instead of between the draft and the target verify.
     SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD = EnvBool(False)
+    # GQA DSpark draft attention on ROCm gfx950 (triton draft backend): run the windowed
+    # verify on the FlyDSL split kernel of vLLM's KIMI_K3_FLYDSL_SWA_GQA backend.
+    SGLANG_OPT_DSPARK_DRAFT_FLYDSL_ATTN = EnvBool(False)
     # Sampled DSpark verify accepts draw with block-wise rejection (blockwise_rejection.py:
     # exact in law, counter-based draws agree across TP ranks) instead of the classic kernel.
     SGLANG_OPT_DSV41_BLOCKWISE_REJECTION = EnvBool(

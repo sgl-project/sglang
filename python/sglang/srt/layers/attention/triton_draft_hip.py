@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import TYPE_CHECKING, Optional
 
@@ -11,6 +12,8 @@ from sglang.kernels.ops.attention.mla_window_indices import mla_window_sparse_in
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import is_gfx95_supported
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
@@ -47,11 +50,43 @@ def init_draft_backend(backend: TritonAttnBackend, model_runner: ModelRunner) ->
         from sglang.kernels.ops.attention.verify_mla_draft import verify_mla_draft_fwd
 
         backend.verify_mla_draft_fwd = torch.compiler.disable(verify_mla_draft_fwd)
+    elif (
+        algorithm.is_dspark()
+        and not backend.use_mla
+        and envs.SGLANG_OPT_DSPARK_DRAFT_FLYDSL_ATTN.get()
+    ):
+        _init_dspark_draft_flydsl_attn(backend)
     if algorithm.is_dflash() and backend.use_mla and backend.dcp_size > 1:
         backend.mla_dcp_window_verify = MlaDcpWindowVerify(backend)
         # Each layer applies its own window there, so the backend builds no
         # window rail.
         backend.sliding_window_size = None
+
+
+def _init_dspark_draft_flydsl_attn(backend: TritonAttnBackend) -> None:
+    """Route a GQA DSpark draft's verify attention to the FlyDSL split kernel;
+    calls outside its slice fall back to extend_attention_fwd."""
+    if not is_gfx95_supported():
+        logger.warning("SGLANG_OPT_DSPARK_DRAFT_FLYDSL_ATTN ignored: not a gfx950 GPU.")
+        return
+    from sglang.kernels.ops.attention.dspark_draft_attn_flydsl import (
+        flydsl_import_error,
+        verify_gqa_draft_fwd_flydsl,
+    )
+
+    err = flydsl_import_error()
+    if err is not None:
+        logger.warning(
+            "SGLANG_OPT_DSPARK_DRAFT_FLYDSL_ATTN ignored: FlyDSL unavailable (%s).",
+            err,
+        )
+        return
+    backend.verify_mla_draft_fwd = torch.compiler.disable(verify_gqa_draft_fwd_flydsl)
+    logger.info(
+        "DSpark draft attention on the FlyDSL sliding-window GQA kernel "
+        "(SGLANG_OPT_DSPARK_DRAFT_FLYDSL_ATTN), window_left=%s.",
+        backend.sliding_window_size,
+    )
 
 
 def check_dcp_mla_draft(draft_hf_config) -> None:
