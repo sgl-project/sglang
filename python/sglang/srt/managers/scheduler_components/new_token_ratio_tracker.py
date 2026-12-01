@@ -7,7 +7,7 @@ from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_schedule
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 
 @dataclass(slots=True, kw_only=True)
@@ -44,8 +44,6 @@ class NewTokenRatioTracker:
 
         new_estimate_ratio = (
             total_decoded_tokens + envs.SGLANG_RETRACT_DECODE_STEPS.get() * len(reqs)
-        ) / (
-            total_max_new_tokens + 1
-        )  # avoid zero division
+        ) / (total_max_new_tokens + 1)  # avoid zero division
         new_estimate_ratio = min(1.0, new_estimate_ratio)
         return new_estimate_ratio

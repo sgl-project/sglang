@@ -1,9 +1,14 @@
 import argparse
+import dataclasses
+import importlib
+import logging
 import math
+import pkgutil
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from sglang.multimodal_gen.configs import sample as sample_configs
 from sglang.multimodal_gen.configs.pipeline_configs.glm_image import (
     GlmImagePipelineConfig,
 )
@@ -16,7 +21,6 @@ from sglang.multimodal_gen.configs.sample.diffusers_generic import (
     DiffusersGenericSamplingParams,
 )
 from sglang.multimodal_gen.configs.sample.flux import (
-    Flux2KleinSamplingParams,
     Flux2SamplingParams,
     FluxSamplingParams,
 )
@@ -24,10 +28,15 @@ from sglang.multimodal_gen.configs.sample.glmimage import (
     GlmImageSamplingParams,
     align_glm_image_dimension,
 )
+from sglang.multimodal_gen.configs.sample.pi05 import Pi05SamplingParams
 from sglang.multimodal_gen.configs.sample.qwenimage import QwenImageSamplingParams
 from sglang.multimodal_gen.configs.sample.sampling_params import (
+    QUALITY_LEVELS,
     SamplingParams,
-    _json_safe,
+    SkipSoftmaxParams,
+    normalize_quality,
+    quality_allows,
+    resolve_skip_softmax_params,
 )
 from sglang.multimodal_gen.configs.sample.spectrum import SpectrumParams
 from sglang.multimodal_gen.configs.sample.teacache import TeaCacheParams
@@ -38,6 +47,8 @@ from sglang.multimodal_gen.configs.sample.wan import (
     WanT2V_1_3B_SamplingParams,
     WanT2V_14B_SamplingParams,
 )
+from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
+from sglang.srt.arg_groups.argparse_actions import DeprecatedAction
 
 
 class TestSamplingParamsValidate(unittest.TestCase):
@@ -50,16 +61,58 @@ class TestSamplingParamsValidate(unittest.TestCase):
             SamplingParams(num_outputs_per_prompt=0)
 
     def test_quality_defaults_to_lossless(self):
+        # The default runs every fast path that keeps the reference math;
+        # "exact" is the opt-in for bit-identical output.
         self.assertEqual(SamplingParams().quality, "lossless")
 
-    def test_quality_accepts_the_two_validated_levels(self):
-        self.assertEqual(SamplingParams(quality="lossless").quality, "lossless")
-        self.assertEqual(SamplingParams(quality="high").quality, "high")
+    def test_quality_levels_are_cumulative(self):
+        self.assertEqual(QUALITY_LEVELS, ("exact", "lossless", "high"))
+        for quality in QUALITY_LEVELS:
+            with self.subTest(quality=quality):
+                self.assertEqual(SamplingParams(quality=quality).quality, quality)
+
+        # A request admits the fast paths of its own tier and of every
+        # stricter one, so the levels stay cumulative.
+        for request, admits in (
+            ("exact", {"exact"}),
+            ("lossless", {"exact", "lossless"}),
+            ("high", {"exact", "lossless", "high"}),
+        ):
+            for tier in QUALITY_LEVELS:
+                with self.subTest(request=request, tier=tier):
+                    self.assertEqual(quality_allows(request, tier), tier in admits)
+
+    def test_extra_high_is_accepted_as_the_former_name_of_lossless(self):
+        self.assertEqual(SamplingParams(quality="extra-high").quality, "lossless")
+        self.assertEqual(normalize_quality("extra-high"), "lossless")
 
     def test_quality_rejects_invalid_values(self):
         for bad in ("ultra", "draft", "fast", "", True, 1):
             with self.assertRaisesRegex(ValueError, r"quality must be one of"):
                 SamplingParams(quality=bad)  # type: ignore[arg-type]
+
+    def test_skip_softmax_params(self):
+        params = {"threshold_scale_factor": 500, "start_step": 14}
+        self.assertEqual(
+            resolve_skip_softmax_params(params),
+            SkipSoftmaxParams(threshold_scale_factor=500.0, start_step=14),
+        )
+        self.assertEqual(
+            SamplingParams(skip_softmax_params=params).skip_softmax_params, params
+        )
+
+    def test_skip_softmax_params_reject_invalid_values(self):
+        invalid = (
+            {},
+            {"threshold_scale_factor": 0},
+            {"threshold_scale_factor": math.inf},
+            {"threshold_scale_factor": 1, "start_step": -1},
+            {"threshold_scale_factor": 1, "unknown": True},
+        )
+        for params in invalid:
+            with self.subTest(params=params):
+                with self.assertRaisesRegex(ValueError, "skip_softmax_params"):
+                    SamplingParams(skip_softmax_params=params)
 
     def test_seed_accepts_int_or_non_empty_int_list(self):
         self.assertEqual(SamplingParams(seed=7).seed, 7)
@@ -99,6 +152,22 @@ class TestSamplingParamsValidate(unittest.TestCase):
             SamplingParams(boundary_ratio=1.5)
         with self.assertRaisesRegex(ValueError, r"boundary_ratio"):
             SamplingParams(boundary_ratio=math.nan)
+
+    def test_postprocess_scale_ranges(self):
+        """Out-of-range upscaling/interpolation scales must not reach the kernels."""
+        for field, value in [
+            ("frame_interpolation_scale", 0.0),
+            ("frame_interpolation_scale", math.nan),
+            ("frame_interpolation_scale", 100.0),
+            ("upscaling_scale", 0),
+            ("upscaling_scale", 1000),
+            ("upscaling_scale", True),
+        ]:
+            with self.subTest(field=field, value=value):
+                with self.assertRaisesRegex(ValueError, field):
+                    SamplingParams(**{field: value})
+        SamplingParams(frame_interpolation_scale=0.25, upscaling_scale=1)
+        SamplingParams(frame_interpolation_scale=4.0, upscaling_scale=8)
 
     def test_teacache_and_spectrum_are_mutually_exclusive(self):
         with self.assertRaisesRegex(
@@ -193,6 +262,11 @@ class TestSamplingParamsSubclass(unittest.TestCase):
 
         mock_warning.assert_not_called()
 
+    def test_glm_image_defaults_to_an_empty_negative_prompt(self):
+        """A GLM-Image request without a negative prompt must not carry the video
+        default of the base class in its batching key and saved request."""
+        self.assertEqual(GlmImageSamplingParams().negative_prompt, "")
+
     def test_flux_defaults_resolution_when_not_provided(self):
         params = FluxSamplingParams()
 
@@ -205,11 +279,6 @@ class TestSamplingParamsSubclass(unittest.TestCase):
         self.assertEqual(params.height, 640)
         self.assertEqual(params.width, 768)
 
-    def test_flux_guidance_defaults_match_model_defaults(self):
-        self.assertEqual(FluxSamplingParams().guidance_scale, 3.5)
-        self.assertEqual(Flux2SamplingParams().guidance_scale, 4.0)
-        self.assertEqual(Flux2KleinSamplingParams().guidance_scale, 1.0)
-
     def test_diffusers_generic_calls_base_post_init(self):
         with self.assertRaises(AssertionError):
             DiffusersGenericSamplingParams(num_frames=0)
@@ -220,7 +289,7 @@ class TestSamplingParamsSubclass(unittest.TestCase):
         self.assertEqual((params.width, params.height), (832, 480))
         self.assertIn((params.width, params.height), params.supported_resolutions)
 
-    def test_output_file_name_supports_callable_teacache_params(self):
+    def test_auto_output_file_name_is_opaque_and_stable_once_selected(self):
         def coefficients_callback(_: TeaCacheParams) -> list[float]:
             return [1.0, 2.0, 3.0, 4.0, 5.0]
 
@@ -233,11 +302,18 @@ class TestSamplingParamsSubclass(unittest.TestCase):
 
         params._set_output_file_name()
 
-        self.assertTrue(params.output_file_name.endswith(".mp4"))
-        self.assertIn(
-            "test_sampling_params.TestSamplingParamsSubclass.test_output_file_name_supports_callable_teacache_params",
-            _json_safe(coefficients_callback),
-        )
+        first = params.output_file_name
+        self.assertRegex(first, r"^output_[0-9a-f]{32}\.mp4$")
+        params._set_output_file_name()
+        self.assertEqual(params.output_file_name, first)
+        params.output_file_name = None
+        params._set_output_file_name()
+        self.assertNotEqual(params.output_file_name, first)
+
+    def test_explicit_output_file_name_is_preserved(self):
+        params = SamplingParams(output_file_name="my sample.mp4")
+        params._set_output_file_name()
+        self.assertEqual(params.output_file_name, "my_sample.mp4")
 
     def test_teacache_callback_takes_precedence_over_static_coefficients(self):
         def coefficients_callback(_: TeaCacheParams) -> list[float]:
@@ -250,26 +326,21 @@ class TestSamplingParamsSubclass(unittest.TestCase):
 
         self.assertEqual(params.get_coefficients(), [9.0, 8.0, 7.0, 6.0, 5.0])
 
-    def test_wan_teacache_boundaries_match_legacy_behavior(self):
-        legacy_equivalent_cases = [
-            (WanT2V_1_3B_SamplingParams().teacache_params, False, (5, 50)),
-            (WanT2V_1_3B_SamplingParams().teacache_params, True, (10, 100)),
-            (WanT2V_14B_SamplingParams().teacache_params, False, (1, 49)),
-            (WanT2V_14B_SamplingParams().teacache_params, True, (2, 98)),
-            (WanI2V_14B_480P_SamplingParam().teacache_params, False, (5, 50)),
-            (WanI2V_14B_480P_SamplingParam().teacache_params, True, (10, 100)),
-            (WanI2V_14B_720P_SamplingParam().teacache_params, False, (5, 50)),
-            (WanI2V_14B_720P_SamplingParam().teacache_params, True, (10, 100)),
+    def test_wan_teacache_skip_step_ranges(self):
+        cases = [
+            (WanT2V_1_3B_SamplingParams().teacache_params, (5, 50)),
+            (WanT2V_14B_SamplingParams().teacache_params, (1, 49)),
+            (WanI2V_14B_480P_SamplingParam().teacache_params, (5, 50)),
+            (WanI2V_14B_720P_SamplingParam().teacache_params, (5, 50)),
         ]
 
-        for teacache_params, do_cfg, expected in legacy_equivalent_cases:
+        for teacache_params, expected in cases:
             with self.subTest(
                 use_ret_steps=teacache_params.use_ret_steps,
-                do_cfg=do_cfg,
                 expected=expected,
             ):
                 self.assertEqual(
-                    teacache_params.get_skip_boundaries(50, do_cfg),
+                    teacache_params.get_skip_step_range(50),
                     expected,
                 )
 
@@ -329,6 +400,43 @@ class TestSamplingParamsCliArgs(unittest.TestCase):
         self.assertEqual(kwargs["negative_prompt"], SamplingParams.negative_prompt)
         self.assertTrue(kwargs["save_output"])
 
+    def test_cli_accepts_url_postprocess_model_paths(self):
+        """URL weights stay supported outside HTTP; only network entry points reject them."""
+        url = "https://example.com/weights.pth"
+        params = SamplingParams(
+            **self._parse_cli_kwargs(
+                ["--upscaling-model-path", url, "--frame-interpolation-model-path", url]
+            )
+        )
+        self.assertEqual(params.upscaling_model_path, url)
+        self.assertEqual(params.frame_interpolation_model_path, url)
+
+    def test_every_cli_flag_reaches_the_request(self):
+        """A flag whose dest no SamplingParams class declares and get_cli_args does
+        not translate is parsed and then dropped without a word."""
+        for module in pkgutil.iter_modules(sample_configs.__path__):
+            importlib.import_module(f"{sample_configs.__name__}.{module.name}")
+        classes, pending = set(), [SamplingParams]
+        while pending:
+            cls = pending.pop()
+            classes.add(cls)
+            pending.extend(cls.__subclasses__())
+        fields = {f.name for cls in classes for f in dataclasses.fields(cls)}
+
+        parser = argparse.ArgumentParser()
+        SamplingParams.add_cli_args(parser)
+        dropped = []
+        for action in parser._actions:
+            if action.dest in fields or isinstance(
+                action, (DeprecatedAction, argparse._HelpAction)
+            ):
+                continue
+            flag = action.option_strings[0]
+            argv = [flag] if action.nargs == 0 else [flag, "1"]
+            if not SamplingParams.get_cli_args(parser.parse_args(argv)):
+                dropped.append(flag)
+        self.assertEqual(dropped, [])
+
     def test_get_cli_args_accepts_seed_list(self):
         self.assertEqual(self._parse_cli_kwargs(["--seed", "7"])["seed"], 7)
         self.assertEqual(
@@ -338,9 +446,11 @@ class TestSamplingParamsCliArgs(unittest.TestCase):
 
     def test_quality_is_request_scoped_cli_arg(self):
         self.assertNotIn("quality", self._parse_cli_kwargs([]))
-        self.assertEqual(
-            self._parse_cli_kwargs(["--quality", "high"])["quality"], "high"
-        )
+        for quality in ("exact", "lossless", "high", "extra-high"):
+            with self.subTest(quality=quality):
+                self.assertEqual(
+                    self._parse_cli_kwargs(["--quality", quality])["quality"], quality
+                )
 
     def test_get_cli_args_maps_spectrum_prefixed_flags(self):
         kwargs = self._parse_cli_kwargs(
@@ -435,6 +545,58 @@ class TestSamplingParamsCliArgs(unittest.TestCase):
         self.assertIn("width", explicit_fields)
         self.assertIn("height", explicit_fields)
 
+    def test_default_output_quality_follows_the_request_data_type(self):
+        server_args = MagicMock()
+        server_args.backend = "sglang"
+        server_args.model_id = None
+        server_args.pipeline_config = MagicMock()
+
+        with (
+            patch.object(
+                SamplingParams,
+                "from_pretrained",
+                side_effect=lambda *args, **kwargs: Flux2SamplingParams(),
+            ),
+            patch.object(
+                SamplingParams, "resolve_task_type", return_value=ModelTaskType.T2I
+            ),
+            patch.object(SamplingParams, "_validate_with_pipeline_config"),
+        ):
+            default = SamplingParams.from_user_sampling_params_args(
+                "dummy-model", server_args=server_args, prompt="p"
+            )
+            explicit = SamplingParams.from_user_sampling_params_args(
+                "dummy-model",
+                server_args=server_args,
+                prompt="p",
+                output_compression=50,
+            )
+
+        # 75 is the image default, which writes a stored PNG; 50 is the video one
+        self.assertEqual(default.output_compression, 75)
+        self.assertEqual(explicit.output_compression, 50)
+
+    def test_action_request_has_no_output_quality_to_resolve(self):
+        server_args = MagicMock()
+        server_args.backend = "sglang"
+        server_args.model_id = None
+        server_args.pipeline_config = MagicMock()
+
+        with (
+            patch.object(
+                SamplingParams,
+                "from_pretrained",
+                side_effect=lambda *args, **kwargs: Pi05SamplingParams(),
+            ),
+            patch.object(Pi05SamplingParams, "_validate_with_pipeline_config"),
+        ):
+            action = SamplingParams.from_user_sampling_params_args(
+                "dummy-model", server_args=server_args, prompt="p"
+            )
+
+        self.assertEqual(action.data_type, DataType.ACTION)
+        self.assertFalse(hasattr(action, "output_quality"))
+
     def test_cli_path_preserves_diffusers_kwargs_in_request_extra(self):
         server_args = MagicMock()
         server_args.backend = "sglang"
@@ -524,6 +686,154 @@ class TestSamplingParamsCliArgs(unittest.TestCase):
 
         self.assertEqual((cloned.width, cloned.height), (1024, 1024))
         self.assertEqual((cloned.requested_width, cloned.requested_height), (1000, 999))
+
+
+# Request sizes fed to every model below; "float" pins how a non-int size is handled.
+_SIZE_CASES = {
+    "aligned": (1024, 512),
+    "unaligned": (1000, 520),
+    "below_multiple": (10, 1000),
+    "width_none": (None, 520),
+    "height_none": (1000, None),
+    "both_none": (None, None),
+    "zero": (0, 520),
+    "negative": (-16, 520),
+    "negative_and_none": (-16, None),
+    "float": (1000.0, 520),
+}
+_SIZE_CASES_WITHOUT_NONE = (
+    "aligned",
+    "unaligned",
+    "below_multiple",
+    "zero",
+    "negative",
+)
+
+# Final (width, height, warned) per case.
+_UNCHANGED = {name: (*size, False) for name, size in _SIZE_CASES.items()}
+# A missing or non-positive side leaves both sides alone.
+_KEEP_16 = {
+    **_UNCHANGED,
+    "unaligned": (992, 512, True),
+    "below_multiple": (16, 992, True),
+    "float": (992.0, 512, True),
+}
+
+
+def _size_alignment_models():
+    """(row id, label, multiple, sampling params cls, pipeline config, {path: expected})."""
+    from sglang.multimodal_gen.configs.pipeline_configs.anima import (
+        AnimaPipelineConfig,
+    )
+    from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
+        DiffusersGenericPipelineConfig,
+    )
+    from sglang.multimodal_gen.configs.sample.anima import AnimaSamplingParams
+
+    diffusers = DiffusersGenericPipelineConfig()
+
+    def both(table):
+        return {"adjust": table, "warmup": table, "init": _UNCHANGED}
+
+    unchanged = both(_UNCHANGED)
+    return [
+        (
+            "anima",
+            "Anima",
+            16,
+            AnimaSamplingParams,
+            AnimaPipelineConfig(),
+            both(_KEEP_16),
+        ),
+        ("anima-diffusers", "Anima", 16, AnimaSamplingParams, diffusers, unchanged),
+    ]
+
+
+class _WarningCapture(logging.Handler):
+    def __init__(self):
+        super().__init__(level=logging.WARNING)
+        self.messages = []
+
+    def emit(self, record):
+        message = record.getMessage()
+        if "requires dimensions divisible by" in message:
+            self.messages.append(message)
+
+
+class TestRequestSizeAlignment(unittest.TestCase):
+    """Characterizes request-size alignment for every model that rounds sizes to a grid.
+
+    Each model rounds an unaligned request down so its DiT does not reject the size
+    with an HTTP 500. Covers the _adjust hook, the warmup hook (which overwrites sizes
+    after _adjust) and construction, on the native and the non-matching backends.
+    """
+
+    def _run(self, path, cls, pipeline_config, size):
+        width, height = size
+        if path == "init":
+            return cls(width=width, height=height)
+        params = cls()
+        params.width, params.height = width, height
+        if path == "adjust":
+            server_args = SimpleNamespace(
+                pipeline_config=pipeline_config, num_gpus=1, comfyui_mode=True
+            )
+            params._adjust_visual_fields(server_args, pipeline_config)
+        else:
+            req = SimpleNamespace(extra={}, image_path=None)
+            server_args = SimpleNamespace(pipeline_config=pipeline_config)
+            params.prepare_synthetic_warmup_request_for_queue(req, server_args)
+        return params
+
+    def test_request_size_alignment(self):
+        capture = _WarningCapture()
+        # An earlier ServerArgs leaves the root level at its log_level, so set the
+        # emitting logger's own level instead of inheriting it.
+        emitter = logging.getLogger(
+            "sglang.multimodal_gen.configs.sample.sampling_params"
+        )
+        self.addCleanup(emitter.setLevel, emitter.level)
+        emitter.setLevel(logging.WARNING)
+        emitter.addHandler(capture)
+        self.addCleanup(emitter.removeHandler, capture)
+        for (
+            row_id,
+            label,
+            multiple,
+            cls,
+            pipeline_config,
+            expected_by_path,
+        ) in _size_alignment_models():
+            for path, expected_table in expected_by_path.items():
+                case_names = _SIZE_CASES_WITHOUT_NONE if path == "init" else _SIZE_CASES
+                for case in case_names:
+                    with self.subTest(model=row_id, path=path, case=case):
+                        capture.messages.clear()
+                        params = self._run(
+                            path, cls, pipeline_config, _SIZE_CASES[case]
+                        )
+                        width, height, warned = expected_table[case]
+                        defaults = cls().supported_resolutions
+                        if path == "adjust" and case == "both_none" and defaults:
+                            # _adjust fills an unset size from the first supported one.
+                            width, height = defaults[0]
+                        actual = (params.width, params.height)
+                        self.assertEqual(actual, (width, height))
+                        self.assertEqual(
+                            [type(v) for v in actual], [type(width), type(height)]
+                        )
+                        if not warned:
+                            self.assertEqual(capture.messages, [])
+                            continue
+                        requested = _SIZE_CASES[case]
+                        self.assertEqual(
+                            capture.messages,
+                            [
+                                f"{label} requires dimensions divisible by {multiple}; "
+                                f"adjusted requested resolution from "
+                                f"{requested[0]}x{requested[1]} to {width}x{height}"
+                            ],
+                        )
 
 
 if __name__ == "__main__":

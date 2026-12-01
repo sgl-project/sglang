@@ -21,32 +21,41 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.ops.diffusion import (
-    mount_fused_gate_rmsnorm,
-    mount_fused_linear_gelu,
-    mount_fused_ln_modulate,
-    mount_hunyuan_qknorm,
-    mount_lingbot_video_rmsnorm,
-    mount_ltx2_rms_norm_modulate,
-    mount_nvfp4_bias_gelu,
-    mount_sana_video_linear_attention,
-    unmount_fused_gate_rmsnorm,
-    unmount_fused_linear_gelu,
-    unmount_fused_ln_modulate,
-    unmount_hunyuan_qknorm,
-    unmount_lingbot_video_rmsnorm,
-    unmount_ltx2_rms_norm_modulate,
-    unmount_nvfp4_bias_gelu,
-    unmount_sana_video_linear_attention,
+    FLUX2_NVFP4_SWIGLU_QUANT,
+    FUSED_GATE_RMSNORM,
+    FUSED_LINEAR_GELU,
+    FUSED_LN_MODULATE,
+    HELIOS_GATED_RESIDUAL,
+    HUNYUAN_QKNORM,
+    LINGBOT_VIDEO_GATED_RESIDUAL,
+    LINGBOT_VIDEO_RMSNORM,
+    LTX2_QKNORM_SPLIT_ROPE,
+    LTX2_RMS_NORM_MODULATE,
+    MINIMAX_H3_NORM_MODULATE,
+    NVFP4_BIAS_GELU,
+    QWEN_IMAGE_ADDED_QKV,
+    SANA_VIDEO2_SOFTMAX_ATTENTION,
+    SANA_VIDEO_LINEAR_ATTENTION,
+    WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT,
+    QualityGatedFusion,
 )
 from sglang.multimodal_gen import envs
-from sglang.multimodal_gen.configs.pipeline_configs.base import ModelTaskType, STA_Mode
+from sglang.multimodal_gen.configs.pipeline_configs.base import STA_Mode
 from sglang.multimodal_gen.configs.pipeline_configs.flux import (
     Flux2PipelineConfig,
     FluxPipelineConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.zimage import ZImagePipelineConfig
+from sglang.multimodal_gen.configs.sample.sampling_params import (
+    quality_allows,
+    resolve_skip_softmax_params,
+)
+from sglang.multimodal_gen.configs.task_type import ModelTaskType, get_request_task_type
 from sglang.multimodal_gen.runtime.breakable_cuda_graph import (
     prompt_padding as bcg_utils,
+)
+from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
+    in_warmup_forward,
 )
 from sglang.multimodal_gen.runtime.cache.cache_dit_integration import (
     CacheDitConfig,
@@ -85,19 +94,30 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_classifier_free_guidance_world_size,
     world_group_is_initialized,
 )
+from sglang.multimodal_gen.runtime.distributed.pipeline_parallel import (
+    overlap_stage_outputs,
+)
+from sglang.multimodal_gen.runtime.layers.attention import layer as attention_layer
+from sglang.multimodal_gen.runtime.layers.attention.backends.skip_softmax import (
+    set_request_skip_softmax_params,
+)
 from sglang.multimodal_gen.runtime.layers.attention.layer import (
     LocalAttention,
     UlyssesAttention,
     USPAttention,
     apply_attention_backend_override,
     prepare_attention_backend_override,
+    supports_skip_softmax,
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import get_attn_backend
 from sglang.multimodal_gen.runtime.layers.attention.STA_configuration import (
     configure_sta,
     save_mask_search_results,
 )
-from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    DENOISING_LOOP_STATE,
+    set_forward_context,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
@@ -107,11 +127,15 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
     is_layerwise_offloaded_module,
+    streams_layers_every_forward,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.component_loading import (
+    load_transformer_if_needed,
+    register_loaded_transformer,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
     PipelineStage,
-    StageParallelismType,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.wan_ti2v import (
     blend_wan_ti2v_latents,
@@ -130,14 +154,13 @@ from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
 )
-from sglang.multimodal_gen.runtime.post_training.rollout_denoising_mixin import (
-    RolloutDenoisingMixin,
+from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
+    finalize_rollout_if_enabled,
+    init_rollout_env_if_enabled,
+    prepare_rollout_if_enabled,
+    rollout_step_kwargs,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.component_load import (
-    load_transformer_if_needed,
-    register_loaded_transformer,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import maybe_nvtx_range
 from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
@@ -153,57 +176,61 @@ from sglang.multimodal_gen.runtime.utils.precision import (
 from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.utils.torch_compile import (
     CompiledModuleRegistry,
-    build_torch_compile_kwargs,
-    maybe_enable_inductor_compute_comm_overlap,
-    resolve_torch_compile_mode,
+    apply_inductor_config,
+    resolve_torch_compile_kwargs,
 )
 
 logger = init_logger(__name__)
 
-_QUALITY_FUSION_HANDLERS: tuple[
-    tuple[str, Callable[[nn.Module], bool], Callable[[nn.Module], None]], ...
-] = (
-    (
-        "fused linear+GELU (cublasLt epilogue)",
-        mount_fused_linear_gelu,
-        unmount_fused_linear_gelu,
-    ),
-    (
-        "Wan NVFP4 fused bias+GELU",
-        mount_nvfp4_bias_gelu,
-        unmount_nvfp4_bias_gelu,
-    ),
-    (
-        "fused LN+modulate (affine folding)",
-        mount_fused_ln_modulate,
-        unmount_fused_ln_modulate,
-    ),
-    (
-        "LTX-2 fused RMSNorm+modulate",
-        mount_ltx2_rms_norm_modulate,
-        unmount_ltx2_rms_norm_modulate,
-    ),
-    (
-        "fused gate RMSNorm (BF16-native Triton)",
-        mount_fused_gate_rmsnorm,
-        unmount_fused_gate_rmsnorm,
-    ),
-    (
-        "HunyuanVideo strided QK RMSNorm",
-        mount_hunyuan_qknorm,
-        unmount_hunyuan_qknorm,
-    ),
-    (
-        "LingBot Video fused RMSNorm",
-        mount_lingbot_video_rmsnorm,
-        unmount_lingbot_video_rmsnorm,
-    ),
-    (
-        "SANA-Video BF16-input linear attention",
-        mount_sana_video_linear_attention,
-        unmount_sana_video_linear_attention,
-    ),
+_BATCHED_CFG_MARGIN_BYTES = 1 * 1024**3
+
+# Request-gated DiT fusions and the lowest quality level that may mount each
+# one. A fusion belongs to "lossless" when it keeps the reference math and the
+# precision of every operand and accumulator, changing only where or in which
+# order the rounding happens; one that lowers a precision or quantizes belongs
+# to "high". No entry is tier "exact": the default must keep running the same
+# kernels it runs today, so a by-construction bit-exact fast path has to come
+# with a BitExactFusionGate before it can move there.
+_QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
+    # quantizes FC2's input before the reference BF16 intermediate exists
+    ("high", FLUX2_NVFP4_SWIGLU_QUANT),
+    ("lossless", FUSED_LINEAR_GELU),
+    ("lossless", NVFP4_BIAS_GELU),
+    ("lossless", QWEN_IMAGE_ADDED_QKV),
+    ("lossless", FUSED_LN_MODULATE),
+    ("lossless", LTX2_QKNORM_SPLIT_ROPE),
+    ("lossless", LTX2_RMS_NORM_MODULATE),
+    # Ideogram's reference keeps the norm statistics in fp32; the
+    # BF16-native kernel rounds them, which lowers accumulation precision
+    ("high", FUSED_GATE_RMSNORM),
+    # Wan FlyDSL converts FP32 gate/modulation operands and residuals to BF16.
+    ("high", WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT),
+    ("lossless", HUNYUAN_QKNORM),
+    ("lossless", LINGBOT_VIDEO_RMSNORM),
+    ("lossless", LINGBOT_VIDEO_GATED_RESIDUAL),
+    ("lossless", HELIOS_GATED_RESIDUAL),
+    ("lossless", MINIMAX_H3_NORM_MODULATE),
+    # the first attention GEMM takes BF16 inputs where the reference
+    # promotes them to FP32
+    ("high", SANA_VIDEO_LINEAR_ATTENTION),
+    # the anchor layers' SDPA takes BF16 inputs where the reference promotes
+    # them to FP32, so the probabilities round to BF16 before the PV GEMM
+    ("high", SANA_VIDEO2_SOFTMAX_ATTENTION),
 )
+
+
+def toggle_quality_fusions(transformers: list[nn.Module | None], quality: str) -> None:
+    """Mount the fusions ``quality`` allows on each transformer, unmount the rest."""
+    mounted_fusions: set[str] = set()
+    for transformer in filter(None, transformers):
+        for tier, fusion in _QUALITY_FUSION_HANDLERS:
+            if quality_allows(quality, tier):
+                if fusion.mount(transformer):
+                    mounted_fusions.add(fusion.name)
+            else:
+                fusion.unmount(transformer)
+    for name in sorted(mounted_fusions):
+        logger.debug("Mounted %s for quality=%s", name, quality)
 
 
 def _ensure_tensor_model_output(model_output):
@@ -286,7 +313,7 @@ class DualTransformerExecutionMode(str, Enum):
     PAIRED_PER_STEP = "paired_per_step"
 
 
-class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
+class DenoisingStage(PipelineStage):
     """
     Stage for running the denoising loop in diffusion pipelines.
 
@@ -306,17 +333,17 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
         self.transformer_2 = transformer_2
         # cache-dit state (for delayed mounting and idempotent control)
         self._cache_dit_enabled = False
-        self._cached_num_steps = None
         # Per-request Cache-DiT overrides for the batch being executed
         # (stashed by _maybe_enable_cache_dit; read by the config builders).
         self._cache_dit_request_overrides: dict[str, Any] = {}
         # Overrides key the mounted hooks were built from; None when unmounted.
         self._cache_dit_active_key: tuple | None = None
-        # Whether request-scoped quality="high" fusions are currently mounted.
-        self._quality_fusions_mounted = False
+        # The quality level whose request-scoped fusions are mounted.
+        self._mounted_quality = "exact"
         self._torch_compile_registry = CompiledModuleRegistry()
-        # Breakable CUDA graph runners, one per transformer module (lazy).
-        self._bcg_runners: dict[int, Any] = {}
+        # Breakable CUDA graph runners, lazily created per (module, quality
+        # level); see _maybe_get_bcg_runner for why the level is in the key.
+        self._bcg_runners: dict[tuple[int, str], Any] = {}
 
         hidden_size = self.server_args.pipeline_config.dit_config.hidden_size
         num_attention_heads = (
@@ -352,13 +379,7 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
         self._attn_backend_default = self.attn_backend
         self._attn_metadata_head_size = attn_head_size
         self._attention_backend_active_override: AttentionBackendEnum | None = None
-
-        # cfg
-        self.guidance = None
-
-        # misc
-        self.profiler = None
-        self._is_warmed_up = False
+        self._skip_softmax_forced_fa = False
         self._extra_func_kwarg_names_cache: dict[int, tuple[bool, frozenset[str]]] = {}
 
     def _infer_transformer_attention_backend(self) -> AttentionBackendEnum | None:
@@ -485,6 +506,13 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
                     moved.append(module)
         return moved
 
+    def _explicit_dit_layerwise_offload(self) -> bool:
+        """True when the user asked for layerwise DiT residency, not a compile-only window."""
+        args = self.server_args
+        if args.dit_layerwise_offload:
+            return True
+        return bool(getattr(args, "is_dit_layerwise_offload_selected", False))
+
     def _maybe_torch_compile(self, module: object) -> None:
         """
         Compile a module with torch.compile, and enable inductor overlap tweak if available.
@@ -504,18 +532,21 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
         if self._torch_compile_registry.is_compiled(module):
             return
 
+        dit_config = getattr(self.server_args.pipeline_config, "dit_config", None)
+        if not current_platform.is_npu():
+            apply_inductor_config(
+                getattr(dit_config, "torch_compile_inductor_config", {})
+            )
+        compile_kwargs, mode = resolve_torch_compile_kwargs(
+            "SGLANG_TORCH_COMPILE_MODE",
+            config=dit_config,
+            default="max-autotune-no-cudagraphs",
+            module=module,
+            enable_inductor_compute_comm_overlap=True,
+        )
         if current_platform.is_npu():
-            compile_kwargs = build_torch_compile_kwargs(mode=None)
             logger.info("Compiling transformer with torchair backend on NPU")
         else:
-            maybe_enable_inductor_compute_comm_overlap()
-            dit_config = getattr(self.server_args.pipeline_config, "dit_config", None)
-            mode = resolve_torch_compile_mode(
-                "SGLANG_TORCH_COMPILE_MODE",
-                config=dit_config,
-                default="max-autotune-no-cudagraphs",
-            )
-            compile_kwargs = build_torch_compile_kwargs(mode=mode, module=module)
             logger.info(f"Compiling transformer with mode: {mode}")
 
         if getattr(self.server_args, "regional_compile", False):
@@ -539,13 +570,51 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
         self, num_inference_steps: int | tuple[int, int], batch: Req
     ) -> None:
         """Apply request-dependent transformer acceleration in trace-safe order."""
-        self._maybe_override_attention_backend(batch)
+        skip_softmax_params = resolve_skip_softmax_params(
+            batch.sampling_params.skip_softmax_params
+        )
+        if skip_softmax_params is not None:
+            capability = current_platform.get_device_capability()
+            capability_tuple = (
+                (capability.major, capability.minor) if capability is not None else None
+            )
+            if capability_tuple not in ((9, 0), (10, 0), (10, 3), (10, 7)):
+                found = capability.as_version_str() if capability else "unknown"
+                raise ValueError(
+                    "skip_softmax_params requires Hopper SM90 or Blackwell "
+                    f"SM100/SM103/SM107; found {found}."
+                )
+            if (self.server_args.ring_degree or 1) > 1:
+                raise ValueError(
+                    "skip_softmax_params does not support Ring Attention because "
+                    "the ring merge requires dense per-hop softmax statistics."
+                )
+        set_request_skip_softmax_params(batch, skip_softmax_params)
+        self._maybe_override_attention_backend(
+            batch, force_fa_for_self_attention=skip_softmax_params is not None
+        )
         self._maybe_toggle_quality_fusions(batch)
         self._maybe_enable_cache_dit(num_inference_steps, batch)
+        self._reset_dit_cache_states(batch)
         for transformer in filter(None, [self.transformer, self.transformer_2]):
             self._maybe_torch_compile(transformer)
 
-    def _maybe_override_attention_backend(self, batch: Req) -> None:
+    def _reset_dit_cache_states(self, batch: Req) -> None:
+        """Start every DiT's TeaCache and Spectrum state fresh for this request.
+
+        The DiTs reset themselves at denoising step 0, which a boundary expert
+        (Wan2.2 ``transformer_2``) never sees, so its state would otherwise carry
+        over from the previous request.
+        """
+        for transformer in filter(None, [self.transformer, self.transformer_2]):
+            if batch.enable_teacache and hasattr(transformer, "reset_teacache_state"):
+                transformer.reset_teacache_state()
+            if batch.enable_spectrum and hasattr(transformer, "reset_spectrum_state"):
+                transformer.reset_spectrum_state(batch.spectrum_params)
+
+    def _maybe_override_attention_backend(
+        self, batch: Req, *, force_fa_for_self_attention: bool = False
+    ) -> None:
         """Two-phase per-request backend switch: prepare all layers (may
         raise, mutates nothing), then flip all — a rejected request leaves the
         transformers untouched. Safe at this batch boundary because the field
@@ -553,21 +622,59 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
         target = self._parse_attention_backend_override(
             batch.sampling_params.attention_backend_override
         )
-        if target == self._attention_backend_active_override:
+        if force_fa_for_self_attention and target not in (
+            None,
+            AttentionBackendEnum.FA,
+        ):
+            raise ValueError(
+                "skip_softmax_params requires the FA attention backend; "
+                f"attention_backend_override={target.name.lower()!r} is incompatible."
+            )
+        if (
+            target == self._attention_backend_active_override
+            and force_fa_for_self_attention == self._skip_softmax_forced_fa
+        ):
             return
         layers = self._request_switchable_attention_layers()
         stage_backend = self._attn_backend_default
+        layer_targets: list[tuple[nn.Module, AttentionBackendEnum | None]]
         if target is not None:
             stage_backend = self._validate_attention_backend_override(target, layers)
-            for layer in layers:
-                prepare_attention_backend_override(layer, target)
-        for layer in layers:
-            apply_attention_backend_override(layer, target)
+            layer_targets = [(layer, target) for layer in layers]
+        elif force_fa_for_self_attention:
+            self_attention_layers = [
+                layer for layer in layers if supports_skip_softmax(layer)
+            ]
+            if self_attention_layers:
+                stage_backend = self._validate_attention_backend_override(
+                    AttentionBackendEnum.FA, self_attention_layers
+                )
+            elif layers or self.attn_backend.get_enum() is not AttentionBackendEnum.FA:
+                self._validate_attention_backend_override(
+                    AttentionBackendEnum.FA, self_attention_layers
+                )
+            layer_targets = [
+                (
+                    layer,
+                    (AttentionBackendEnum.FA if supports_skip_softmax(layer) else None),
+                )
+                for layer in layers
+            ]
+        else:
+            layer_targets = [(layer, None) for layer in layers]
+
+        for layer, layer_target in layer_targets:
+            if layer_target is not None:
+                prepare_attention_backend_override(layer, layer_target)
+        for layer, layer_target in layer_targets:
+            apply_attention_backend_override(layer, layer_target)
         self.attn_backend = stage_backend
         self._attention_backend_active_override = target
+        self._skip_softmax_forced_fa = force_fa_for_self_attention
         logger.debug(
-            "Attention backend for this batch: %s (%d layers switched)",
+            "Attention backend for this batch: %s%s (%d layers considered)",
             target.name.lower() if target else "server default",
+            "; FA for self-attention" if force_fa_for_self_attention else "",
             len(layers),
         )
 
@@ -652,46 +759,41 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
         return stage_backend
 
     def _maybe_toggle_quality_fusions(self, batch: Req) -> None:
-        """Mount/unmount the ``quality="high"`` fusions for this batch.
+        """Mount/unmount request-gated kernel fusions for this batch.
 
-        These fusions are numerically equivalent only at half-precision
-        rounding level (not bit-exact), so they are mounted for
-        ``quality="high"`` requests and unmounted otherwise. The
-        ``"lossless"`` default runs the reference path bit-for-bit. ``quality``
-        participates in the dynamic-batch signature, making this transition
-        safe at the batch boundary. Mounting is all-or-nothing per transformer
-        and fusion family; models without marked sites are no-ops.
+        Each fusion declares the lowest quality level that may mount it (see
+        ``_QUALITY_FUSION_HANDLERS``), so a request mounts the fusions of its
+        own tier and of every stricter one; ``"exact"`` mounts none of them
+        and runs the reference path bit-for-bit. ``quality`` participates in
+        the dynamic-batch signature, making this transition safe at the batch
+        boundary. Mounting is all-or-nothing per transformer and fusion
+        family; models without marked sites are no-ops.
+
+        Under breakable CUDA graphs the mounted set is baked into whatever was
+        captured, which is why the runner is keyed by level as well as module
+        (see :meth:`_maybe_get_bcg_runner`): changing level here cannot
+        silently replay another level's kernels.
         """
-        want = getattr(batch.sampling_params, "quality", "lossless") == "high"
-        if want == self._quality_fusions_mounted:
+        quality = getattr(batch.sampling_params, "quality", "lossless")
+        if quality == self._mounted_quality:
             return
-        mounted_fusions: set[str] = set()
-        for transformer in filter(None, [self.transformer, self.transformer_2]):
-            for description, mount, unmount in _QUALITY_FUSION_HANDLERS:
-                if want:
-                    if mount(transformer):
-                        mounted_fusions.add(description)
-                else:
-                    unmount(transformer)
-
-        if want and mounted_fusions and self.server_args.enable_breakable_cuda_graph:
-            for transformer in filter(None, [self.transformer, self.transformer_2]):
-                for _, _, unmount in _QUALITY_FUSION_HANDLERS:
-                    unmount(transformer)
-            descriptions = ", ".join(sorted(mounted_fusions))
-            raise ValueError(
-                "quality='high' cannot be used with breakable CUDA graphs for "
-                f"this model because its request-scoped DiT fusions "
-                f"({descriptions}) do not match the lossless warmup graphs. "
-                "Disable breakable CUDA graphs or use quality='lossless'."
-            )
-
-        self._quality_fusions_mounted = want
-        for description in sorted(mounted_fusions):
-            logger.info("Mounted %s for quality=high", description)
+        toggle_quality_fusions([self.transformer, self.transformer_2], quality)
+        self._mounted_quality = quality
 
     def _cache_dit_dual_model_name(self) -> str:
         return "wan2.2"
+
+    def _cache_dit_has_separate_cfg(self, batch: Req) -> bool:
+        """Whether CFG runs as separate cond/uncond transformer calls per step."""
+        return (
+            batch.do_classifier_free_guidance
+            and not self.server_args.enable_cfg_parallel
+        )
+
+    def _cache_dit_joint_cfg_decision(self) -> bool:
+        """Whether one forward carries the whole CFG pair (see
+        ``enable_cache_on_transformer``)."""
+        return False
 
     def _cache_dit_requested(self) -> bool:
         """Request-independent server default (init-time decisions only)."""
@@ -709,7 +811,6 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
         for transformer in filter(None, [self.transformer, self.transformer_2]):
             disable_cache_on_transformer(transformer)
         self._cache_dit_enabled = False
-        self._cached_num_steps = None
         self._cache_dit_active_key = None
 
     def _cache_dit_secondary_uses_primary_config(self) -> bool:
@@ -866,6 +967,36 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
                 envs.SGLANG_CACHE_DIT_SECONDARY_TS_ORDER,
                 secondary=secondary,
             ),
+            enable_dmd=knob(
+                "enable_dmd",
+                envs.SGLANG_CACHE_DIT_DMD,
+                envs.SGLANG_CACHE_DIT_SECONDARY_DMD,
+                secondary=secondary,
+            ),
+            dmd_history=knob(
+                "dmd_history",
+                envs.SGLANG_CACHE_DIT_DMD_HISTORY,
+                envs.SGLANG_CACHE_DIT_SECONDARY_DMD_HISTORY,
+                secondary=secondary,
+            ),
+            dmd_rank=knob(
+                "dmd_rank",
+                envs.SGLANG_CACHE_DIT_DMD_RANK,
+                envs.SGLANG_CACHE_DIT_SECONDARY_DMD_RANK,
+                secondary=secondary,
+            ),
+            dmd_ridge=knob(
+                "dmd_ridge",
+                envs.SGLANG_CACHE_DIT_DMD_RIDGE,
+                envs.SGLANG_CACHE_DIT_SECONDARY_DMD_RIDGE,
+                secondary=secondary,
+            ),
+            dmd_svd_precision=knob(
+                "dmd_svd_precision",
+                envs.SGLANG_CACHE_DIT_DMD_SVD_PRECISION,
+                envs.SGLANG_CACHE_DIT_SECONDARY_DMD_SVD_PRECISION,
+                secondary=secondary,
+            ),
             num_inference_steps=num_inference_steps,
             steps_computation_mask=steps_computation_mask,
             steps_computation_policy=scm_policy,
@@ -895,8 +1026,12 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
         self._cache_dit_request_overrides = resolve_cache_dit_request_overrides(
             batch.sampling_params.cache_dit_params
         )
+        has_separate_cfg = requested and self._cache_dit_has_separate_cfg(batch)
         desired_key = (
-            cache_dit_overrides_key(self._cache_dit_request_overrides)
+            (
+                cache_dit_overrides_key(self._cache_dit_request_overrides),
+                has_separate_cfg,
+            )
             if requested
             else None
         )
@@ -923,11 +1058,11 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
                     steps_computation_policy=scm_policy,
                 )
             else:
-                scm_preset = None if scm_preset == "none" else scm_preset
                 refresh_context_on_transformer(
                     self.transformer,
                     primary_num_steps,
-                    scm_preset=scm_preset,
+                    steps_computation_mask=steps_computation_mask,
+                    steps_computation_policy=scm_policy,
                 )
             return
 
@@ -1002,6 +1137,7 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
                 model_name=self._cache_dit_dual_model_name(),
                 sp_group=sp_group,
                 tp_group=tp_group,
+                has_separate_cfg=has_separate_cfg,
             )
             logger.info(
                 "cache-dit enabled on dual transformers (steps=%d, %d)",
@@ -1016,7 +1152,8 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
                 model_name="transformer",
                 sp_group=sp_group,
                 tp_group=tp_group,
-                has_separate_cfg=batch.do_classifier_free_guidance,
+                has_separate_cfg=has_separate_cfg,
+                joint_cfg_decision=self._cache_dit_joint_cfg_decision(),
             )
             logger.info(
                 "cache-dit enabled on transformer (steps=%d, Fn=%d, Bn=%d, rdt=%.3f)",
@@ -1027,7 +1164,6 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
             )
 
         self._cache_dit_enabled = True
-        self._cached_num_steps = num_inference_steps
         self._cache_dit_active_key = desired_key
 
     @lru_cache(maxsize=8)
@@ -1058,11 +1194,6 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
             return self._build_guidance(bsz, dtype, device, guidance_val)
         else:
             return None
-
-    @property
-    def parallelism_type(self) -> StageParallelismType:
-        # return StageParallelismType.CFG_PARALLEL if get_global_server_args().enable_cfg_parallel else StageParallelismType.REPLICATED
-        return StageParallelismType.REPLICATED
 
     def _handle_boundary_ratio(
         self,
@@ -1137,13 +1268,18 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
         if freshly_loaded:
             register_loaded_transformer(self, server_args, pipeline)
 
-        if batch.rollout:
-            self._maybe_prepare_rollout(batch)
+        prepare_rollout_if_enabled(
+            batch=batch, pipeline_config=server_args.pipeline_config
+        )
 
         # Prepare extra step kwargs for scheduler
         extra_step_kwargs = self.prepare_extra_func_kwargs(
             scheduler.step,
-            {"generator": batch.generator, "eta": batch.eta, "batch": batch},
+            {
+                "generator": batch.generator,
+                "eta": batch.eta,
+                **rollout_step_kwargs(batch),
+            },
         )
 
         # Setup precision and autocast settings
@@ -1504,7 +1640,8 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
         latent_model_input = ctx.latents.to(ctx.target_dtype)
         if batch.image_latent is not None:
             assert (
-                not server_args.pipeline_config.task_type == ModelTaskType.TI2V
+                get_request_task_type(batch, server_args.pipeline_config)
+                != ModelTaskType.TI2V
             ), "image latents should not be provided for TI2V task"
             latent_model_input = torch.cat(
                 [latent_model_input, batch.image_latent], dim=1
@@ -1628,6 +1765,8 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
         *args,
         **kwargs,
     ):
+        # what the models kept for this loop is freed before decode
+        batch.extra.pop(DENOISING_LOOP_STATE, None)
         # Gather results if using sequence parallelism
         if trajectory_latents:
             trajectory_tensor = torch.stack(trajectory_latents, dim=1)
@@ -1767,6 +1906,11 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
             return 1
         return get_sp_world_size()
 
+    def _tp_world_size(self) -> int:
+        if not model_parallel_is_initialized():
+            return 1
+        return get_tp_group().world_size
+
     def step_profile(self):
         profiler = SGLDiffusionProfiler.get_instance()
         if profiler:
@@ -1879,11 +2023,19 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
                 for module in moved:
                     module.to(device)
             return
-        # prepare for first real request: restore the user-configured residency
-        for module in self._offloaded_dit_modules_for_compile:
-            module.disable_offload()
+        # Compile-only offload is undone so the real request is GPU-resident.
+        # An explicit layerwise request must stay enabled: disable_offload()
+        # clears manager.enabled, and the next use-site then raises
+        # ComponentResidencyError (Wan transformer_2).
+        if not self._explicit_dit_layerwise_offload():
+            for module in self._offloaded_dit_modules_for_compile:
+                module.disable_offload()
         # clear the list for avoid overhead during real request
         self._offloaded_dit_modules_for_compile.clear()
+        # The warmup traced the offload hooks, whose graph breaks inside the
+        # block loop make Dynamo skip the DiT frame for good. Forget it, so
+        # this request compiles whole graphs from the cached autotune results.
+        torch._dynamo.reset()
         yield
 
     def forward(
@@ -1904,20 +2056,46 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
         Run the denoising loop.
         """
         ctx = self._prepare_denoising_loop(batch, server_args)
-        if batch.rollout:
-            self._maybe_init_denoising_env_collection(
-                batch=batch,
-                pipeline_config=server_args.pipeline_config,
-                image_kwargs=ctx.image_kwargs,
-                pos_cond_kwargs=ctx.pos_cond_kwargs,
-                neg_cond_kwargs=ctx.neg_cond_kwargs,
-                guidance=ctx.guidance,
-            )
+        init_rollout_env_if_enabled(
+            batch=batch,
+            image_kwargs=ctx.image_kwargs,
+            pos_cond_kwargs=ctx.pos_cond_kwargs,
+            neg_cond_kwargs=ctx.neg_cond_kwargs,
+            guidance=ctx.guidance,
+        )
+        timesteps_cpu = self._run_denoising_loop(ctx, batch, server_args)
+
+        # collect rollout outputs before finalization gathers or replaces latents
+        finalize_rollout_if_enabled(
+            batch=batch,
+            latents=ctx.latents,
+            num_inference_steps=len(timesteps_cpu),
+            final_timestep=ctx.timesteps.new_zeros(()),
+            pipeline_config=server_args.pipeline_config,
+        )
+        self._finalize_denoising_loop(ctx, batch, server_args)
+        return batch
+
+    def _run_denoising_loop(
+        self,
+        ctx: DenoisingContext,
+        batch: Req,
+        server_args: ServerArgs,
+        *,
+        collect_trajectory: bool = True,
+    ) -> torch.Tensor:
+        """Run a prepared loop, including profiling and DiT residency.
+
+        Clip-based models can reuse this without finalizing the entire request.
+        """
         denoising_start_time = time.time()
         self._before_denoising_loop(ctx, batch, server_args)
         # to avoid device-sync caused by timestep comparison
         timesteps_cpu = ctx.timesteps.cpu()
         num_timesteps = timesteps_cpu.shape[0]
+        progress_step_interval = ctx.extra.get(
+            "progress_step_interval", ctx.scheduler.order
+        )
         # Re-resolve the explicit-range gate so the per-step markers
         # below honor this request's is_warmup state. Layer hooks are
         # registered by the residency manager at the use-site.
@@ -1956,25 +2134,14 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
                             t_host,
                             timesteps_cpu,
                         )
-                        # Capture the raw (pre-scale, pre-I2V-concat) noisy latent
-                        # x_{t_i} for rollout trajectory collection. Must run
-                        # BEFORE _run_denoising_step so ctx.latents is still the
-                        # pre-step value. Gated on batch.rollout to keep the
-                        # non-rollout path strictly untouched.
-                        if batch.rollout:
-                            batch._rollout_loop_step_index = step_index
-                            self._maybe_append_dit_trajectory_step(
-                                batch=batch,
-                                latents=ctx.latents,
-                                timestep_value=step.t_host,
-                                step_index=step_index,
-                            )
                         self._run_denoising_step(ctx, step, batch, server_args)
-                        self._record_trajectory(ctx, step, batch, server_args)
+                        if collect_trajectory:
+                            self._record_trajectory(ctx, step, batch, server_args)
 
+                        self.check_cancelled(batch)
                         if step_index == num_timesteps - 1 or (
                             (step_index + 1) > ctx.num_warmup_steps
-                            and (step_index + 1) % ctx.scheduler.order == 0
+                            and (step_index + 1) % progress_step_interval == 0
                             and progress_bar is not None
                         ):
                             progress_bar.update()
@@ -1994,20 +2161,7 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
             del step
         self._finish_active_component_use()
 
-        # Rollout postprocessing must run BEFORE _finalize_denoising_loop so
-        # the final scheduler.step output (ctx.latents) is still SP-sharded and
-        # can be gathered uniformly alongside the per-step dit_trajectory via
-        # gather_stacked_latents_for_sp.
-        if batch.rollout:
-            self._postprocess_rollout_outputs(
-                batch=batch,
-                latents=ctx.latents,
-                num_inference_steps=num_timesteps,
-                final_timestep=timesteps_cpu.new_zeros(()),
-                server_args=server_args,
-            )
-        self._finalize_denoising_loop(ctx, batch, server_args)
-        return batch
+        return timesteps_cpu
 
     def _get_extra_func_kwarg_names(self, func) -> tuple[bool, frozenset[str]]:
         import functools
@@ -2053,6 +2207,93 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
             return kwargs
         return {k: v for k, v in kwargs.items() if k in param_names}
 
+    def _should_batch_cfg(
+        self, current_model, cfg_policy, latent_model_input, server_args, batch
+    ) -> bool:
+        # A streamed DiT is copied from host once per forward, so one batch-2
+        # forward halves the copies per step. With the DiT resident in eager mode
+        # one batch-2 forward was slightly slower than two serial ones.
+        return (
+            self._dit_streams_when_serving(current_model)
+            and type(cfg_policy) is CFGPolicy
+            and len(cfg_policy.branches) == 2
+            and cfg_policy.branches[0].is_conditional
+            and not cfg_policy.branches[1].is_conditional
+            and isinstance(latent_model_input, torch.Tensor)
+            and latent_model_input.shape[0] == 1
+            # Batching changes the reduction order, so the bit-exact tier stays serial.
+            and batch.sampling_params.quality != "exact"
+            and not server_args.enable_breakable_cuda_graph
+            and not self._cache_dit_enabled
+            and self._sp_world_size() <= 1
+            # Each rank checks its own free memory; under TP two ranks could pick
+            # different paths and run mismatched collectives.
+            and self._tp_world_size() <= 1
+        )
+
+    def _cfg_mask_keeps_attention(
+        self, current_model, batch, server_args, device, dtype
+    ) -> bool:
+        # Unequal prompt lengths add a padding mask. USPAttention serves a masked
+        # call with FA varlen (FA only, SGLANG_VARLEN_FA on) or dense SDPA and
+        # refuses Skip Softmax, so any other selected backend would be replaced
+        # or fail. Autotune can swap the impl behind an unchanged enum.
+        if (
+            batch.sampling_params.skip_softmax_params is not None
+            or server_args.enable_attention_backend_autotune
+        ):
+            return False
+        kept = {AttentionBackendEnum.TORCH_SDPA}
+        # Same device and dtype conditions as the varlen call in USPAttention;
+        # elsewhere (e.g. Ascend) the masked call falls back to SDPA.
+        if (
+            attention_layer._VARLEN_FA_ENABLED
+            and device.type == "cuda"
+            and dtype in (torch.float16, torch.bfloat16)
+        ):
+            kept.add(AttentionBackendEnum.FA)
+        return all(
+            module.backend in kept
+            for module in current_model.modules()
+            if isinstance(module, USPAttention)
+        )
+
+    def _batched_cfg_fits(self, need_bytes: int) -> bool:
+        # Aims to keep a request that just fits with serial CFG from running out of
+        # memory in the batch-2 forward. Same free-memory source and 1 GiB margin as
+        # the component prefetch check (component_residency_strategies.py).
+        device = get_local_torch_device()
+        free_bytes = int(
+            current_platform.get_available_gpu_memory(
+                device_id=device.index or 0, empty_cache=False
+            )
+            * 1024**3
+        )
+        if device.type == "cuda":
+            # The previous step's activations stay in the caching allocator: the
+            # driver reports them as used, but the batch-2 forward can reuse them.
+            free_bytes += torch.cuda.memory_reserved(
+                device
+            ) - torch.cuda.memory_allocated(device)
+        if need_bytes + _BATCHED_CFG_MARGIN_BYTES <= free_bytes:
+            return True
+        logger.info_once(
+            "Running the CFG branches serially: batching them needs about %.2f GiB "
+            "(estimate plus margin) and %.2f GiB is free.",
+            (need_bytes + _BATCHED_CFG_MARGIN_BYTES) / 1024**3,
+            free_bytes / 1024**3,
+        )
+        return False
+
+    def _dit_streams_when_serving(self, module) -> bool:
+        # A DiT offloaded only for the compile warmup is resident afterwards, so
+        # the warmup must trace the serial path that requests will run.
+        if not streams_layers_every_forward(module):
+            return False
+        return self._explicit_dit_layerwise_offload() or not any(
+            m is module for m in self._offloaded_dit_modules_for_compile
+        )
+
     def _predict_noise_with_cfg(
         self,
         current_model: nn.Module,
@@ -2080,6 +2321,7 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
                 current_timestep=timestep_index,
                 attn_metadata=attn_metadata,
                 forward_batch=batch,
+                quality=batch.sampling_params.quality,
             ):
                 raw = self._predict_noise(
                     current_model=current_model,
@@ -2095,6 +2337,59 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
                     server_args.pipeline_config.slice_noise_pred(pred_t[0], latents),
                 )
             return _unwrap(pred_t)
+
+        def predict_batched_fn(cond_branch, uncond_branch):
+            kwargs = server_args.pipeline_config.batch_cfg_branch_kwargs(
+                cond_branch.kwargs, uncond_branch.kwargs
+            )
+            if kwargs is None:
+                return None
+            if kwargs[
+                "encoder_hidden_states_mask"
+            ] is not None and not self._cfg_mask_keeps_attention(
+                current_model,
+                batch,
+                server_args,
+                device=latent_model_input.device,
+                dtype=target_dtype,
+            ):
+                return None
+            # The DiT activations of both rows are not allocated yet at this point,
+            # so the estimate covers both, not only the extra row.
+            row_bytes = server_args.pipeline_config.batch_cfg_row_bytes(
+                latent_model_input.shape[1],
+                kwargs["encoder_hidden_states"].shape[1],
+                target_dtype,
+            )
+            if not self._batched_cfg_fits(2 * row_bytes):
+                return None
+
+            def twice(x):
+                if isinstance(x, torch.Tensor) and x.dim() > 0 and x.shape[0] == 1:
+                    return torch.cat([x, x])
+                return x
+
+            cond_branch.configure_batch(batch)
+            with set_forward_context(
+                current_timestep=timestep_index,
+                attn_metadata=attn_metadata,
+                forward_batch=batch,
+                quality=batch.sampling_params.quality,
+            ):
+                raw = self._predict_noise(
+                    current_model=current_model,
+                    latent_model_input=twice(latent_model_input),
+                    timestep=twice(timestep),
+                    target_dtype=target_dtype,
+                    guidance=twice(guidance),
+                    **kwargs,
+                )
+            cond_t, uncond_t = zip(*(t.chunk(2) for t in _wrap(raw)))
+            if len(cond_t) == 1:
+                slice_pred = server_args.pipeline_config.slice_noise_pred
+                cond_t = (slice_pred(cond_t[0], latents),)
+                uncond_t = (slice_pred(uncond_t[0], latents),)
+            return [_unwrap(cond_t), _unwrap(uncond_t)]
 
         if (
             cfg_gate_state
@@ -2142,6 +2437,7 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
             if (
                 len(cfg_policy.branches) == 2
                 and get_classifier_free_guidance_world_size() == 2
+                and not cfg_policy.parallel_uses_serial_arithmetic
             ):
                 return run_two_branch_cfg_parallel(
                     cfg_policy,
@@ -2153,8 +2449,15 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
             # perform cfg branches in parallel, following the cfg policy
             predictions = run_cfg_parallel(cfg_policy, predict_fn)
         else:
-            # perform cfg branches one-by-one locally
-            predictions = [predict_fn(branch) for branch in cfg_policy.branches]
+            predictions = None
+            if self._should_batch_cfg(
+                current_model, cfg_policy, latent_model_input, server_args, batch
+            ):
+                predictions = predict_batched_fn(*cfg_policy.branches)
+            if predictions is None:
+                # perform cfg branches one-by-one locally
+                with overlap_stage_outputs():
+                    predictions = [predict_fn(branch) for branch in cfg_policy.branches]
 
         return cfg_policy.combine(
             predictions,
@@ -2301,18 +2604,16 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
             )
         elif self.attn_backend.get_enum() == AttentionBackendEnum.FA:
             attn_metadata = self.attn_metadata_builder.build(
-                raw_latent_shape=batch.raw_latent_shape
+                raw_latent_shape=batch.raw_latent_shape,
+                attention_backend_config=server_args.attention_backend_config,
+                ring_degree=server_args.ring_degree,
             )
         elif self.attn_backend.get_enum() in [
             AttentionBackendEnum.BLOCK_SPARSE_ATTN,
             AttentionBackendEnum.RAIN_FUSION_ATTN,
+            AttentionBackendEnum.ASCEND_SPARSE_ATTN,
         ]:
-            sparse_config = server_args.attention_backend_config
-
-            current_timestep = i
-            skip_first_steps = sparse_config.get("skip_first_steps", 10)
-            sparsity = sparse_config.get("sparsity", 0.2)
-
+            sparse_config = server_args.attention_backend_config or {}
             raw_latent_shape = batch.raw_latent_shape
             patch_size = server_args.pipeline_config.dit_config.patch_size
 
@@ -2325,13 +2626,25 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
                 else:
                     patch_size = (patch_size, patch_size, patch_size)
 
-            attn_metadata = self.attn_metadata_builder.build(
-                current_timestep=current_timestep,
-                skip_first_steps=skip_first_steps,
-                sparsity=sparsity,
-                raw_latent_shape=raw_latent_shape,
-                patch_size=patch_size,
-            )
+            if self.attn_backend.get_enum() == AttentionBackendEnum.ASCEND_SPARSE_ATTN:
+                metadata_kwargs = dict(sparse_config)
+                metadata_kwargs.update(
+                    current_timestep=i,
+                    num_steps=None if timesteps is None else len(timesteps),
+                    raw_latent_shape=raw_latent_shape,
+                    patch_size=patch_size,
+                )
+                if metadata_kwargs.get("video_spans") is not None:
+                    metadata_kwargs["raw_latent_shape"] = None
+                attn_metadata = self.attn_metadata_builder.build(**metadata_kwargs)
+            else:
+                attn_metadata = self.attn_metadata_builder.build(
+                    current_timestep=i,
+                    skip_first_steps=sparse_config.get("skip_first_steps", 10),
+                    sparsity=sparse_config.get("sparsity", 0.2),
+                    raw_latent_shape=raw_latent_shape,
+                    patch_size=patch_size,
+                )
         else:
             # attn_metadata can be None for SDPA attention backend
             return None
@@ -2364,19 +2677,6 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
             model_output = current_model(**call_kwargs)
         return _ensure_tensor_model_output(model_output)
 
-    @staticmethod
-    def _bcg_is_warmup() -> bool:
-        """True when the current forward is a warmup request."""
-        from sglang.multimodal_gen.runtime.managers.forward_context import (
-            get_forward_context,
-        )
-
-        try:
-            forward_batch = get_forward_context().forward_batch
-        except Exception:
-            return False
-        return bool(getattr(forward_batch, "is_warmup", False))
-
     def _bcg_run(self, runner, call_kwargs: dict, current_model):
         """Run the DiT through the BCG runner.
 
@@ -2386,7 +2686,7 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
         captured. Serving just replays (or runs eager for an uncaptured
         signature, never capturing).
         """
-        if self._bcg_is_warmup():
+        if in_warmup_forward():
             for bucket in self._bcg_text_buckets():
                 runner.capture(
                     **self._bcg_pad_prompt_kwargs(
@@ -2431,6 +2731,19 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
             return padder(call_kwargs, current_model, buckets)
         return bcg_utils.pad_masked_prompt_kwargs(call_kwargs, buckets)
 
+    def drop_breakable_cuda_graphs(self, reason: str) -> None:
+        """Disable graphs whose weights changed after capture; serving never re-captures."""
+        dropped = sum(len(runner.entries) for runner in self._bcg_runners.values())
+        for runner in self._bcg_runners.values():
+            runner.reset(disabled_reason=reason)
+        if dropped:
+            logger.warning(
+                "[Diffusion BCG] %s after capture: dropped %d graph(s); "
+                "requests run eager until restart.",
+                reason,
+                dropped,
+            )
+
     def _maybe_get_bcg_runner(self, current_model):
         """Return (lazily creating) the breakable CUDA graph runner for
         ``current_model``, or ``None`` if BCG is disabled / inapplicable.
@@ -2439,19 +2752,38 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
             return None
         if not isinstance(current_model, nn.Module):
             return None
-        key = id(current_model)
+        # A captured graph bakes in whichever fusions were mounted when it was
+        # recorded, and the capture signature only covers the tensors -- so a
+        # runner is per (module, quality level). Warmup runs at the default
+        # level and captures its graphs there; a request at another level
+        # finds an empty runner and the eager fallback runs the fusion set it
+        # actually asked for. Sharing one runner would replay the warmup
+        # level's kernels under a different level's name.
+        key = (id(current_model), self._mounted_quality)
         runner = self._bcg_runners.get(key)
         if runner is None:
             from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
                 DiffusionBreakableCudaGraphRunner,
             )
 
+            # Another level already has a runner, so this one arrived after
+            # warmup and will never hold a captured graph.
+            served_another_level = any(
+                model_id == id(current_model) for model_id, _ in self._bcg_runners
+            )
             # DenoisingStage can switch between transformer and transformer_2;
             # each module owns separate graph state and static input buffers.
             runner = DiffusionBreakableCudaGraphRunner(
                 current_model, get_local_torch_device()
             )
             self._bcg_runners[key] = runner
+            if served_another_level:
+                logger.info_once(
+                    "quality=%s has no captured breakable CUDA graphs (warmup "
+                    "captures the server's default level), so its requests run "
+                    "eager.",
+                    self._mounted_quality,
+                )
         return runner
 
     def prepare_sta_param(self, batch: Req, server_args: ServerArgs):
@@ -2459,10 +2791,11 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
         Prepare Sliding Tile Attention (STA) parameters and settings.
         """
         # TODO(kevin): STA mask search, currently only support Wan2.1 with 69x768x1280
+        configured_mode = server_args.attention_backend_config.STA_mode
         try:
-            STA_mode = STA_Mode[server_args.attention_backend_config.STA_mode]
+            STA_mode = STA_Mode[configured_mode]
         except Exception as e:
-            logger.error(f"Passed STA_mode: {STA_mode} doesn't exist")
+            logger.error(f"Passed STA_mode: {configured_mode} doesn't exist")
             raise e
         skip_time_steps = server_args.attention_backend_config.skip_time_steps
         if batch.timesteps is None:
@@ -2551,8 +2884,6 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
                 timesteps=timesteps_num,
             )
         elif STA_mode == STA_Mode.STA_INFERENCE:
-            import sglang.multimodal_gen.envs as envs
-
             config_file = envs.SGLANG_DIFFUSION_ATTENTION_CONFIG
             if config_file is None:
                 raise ValueError("SGLANG_DIFFUSION_ATTENTION_CONFIG is not set")
@@ -2575,6 +2906,10 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
         Args:
             batch: The current batch information.
         """
+        artifact_id = batch.extra.get("sta_search_artifact_id")
+        if artifact_id is None:
+            logger.warning("Skipping STA calibration export: no search artifact ID")
+            return
         size = (batch.width, batch.height)
         if size == (1280, 768):
             # TODO: make it configurable
@@ -2594,14 +2929,14 @@ class DenoisingStage(PipelineStage, RolloutDenoisingMixin):
         if batch.mask_search_final_result_pos is not None and batch.prompt is not None:
             save_mask_search_results(
                 [dict(layer_data) for layer_data in batch.mask_search_final_result_pos],
-                prompt=str(batch.prompt),
+                artifact_id=artifact_id,
                 mask_strategies=sparse_mask_candidates_searching,
                 output_dir=f"output/mask_search_result_pos_{size[0]}x{size[1]}/",
             )
         if batch.mask_search_final_result_neg is not None and batch.prompt is not None:
             save_mask_search_results(
                 [dict(layer_data) for layer_data in batch.mask_search_final_result_neg],
-                prompt=str(batch.prompt),
+                artifact_id=artifact_id,
                 mask_strategies=sparse_mask_candidates_searching,
                 output_dir=f"output/mask_search_result_neg_{size[0]}x{size[1]}/",
             )

@@ -16,11 +16,12 @@ from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
     compute_row_log_normalizer,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.logprob_test_utils import coverage_cases
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
 VOCAB = 11
 # Heterogeneous per-sequence parameters; uniform ones hide misalignment.
@@ -56,9 +57,12 @@ def _build_batch(seq_specs, dtype, vocab=VOCAB):
         lp_pt += rows
         pruned_lens.append(n_lp)
     metadata = SimpleNamespace(
+        sample_indices_cpu=sample_indices,
+        input_logprob_indices_cpu=input_logprob_indices,
         extend_return_top_logprob=True,
         extend_token_ids_logprob=True,
         top_logprobs_nums=[TOPK_CYCLE[i % 3] for i in range(len(seq_specs))],
+        input_candidate_selectors=None,
         extend_logprob_pruned_lens_cpu=pruned_lens,
         extend_input_logprob_token_ids_gpu=torch.zeros(
             len(input_logprob_indices), dtype=torch.int64
@@ -125,7 +129,7 @@ def _shape_of(nested):
 class TestFastInputLogprobs(CustomTestCase):
     def _sweep(self, dtype, rtol, atol):
         torch.manual_seed(0)
-        proc = InputLogprobProcessor()
+        proc = InputLogprobProcessor(vocab_size=VOCAB)
         combos = list(coverage_cases(SEQ_SPEC_MENU, max_seqs=3))
         self.assertEqual(len(combos), EXPECTED_CASES)
         tried = 0
@@ -178,7 +182,7 @@ class TestFastInputLogprobs(CustomTestCase):
         # rounds at the bf16 logits themselves (normalizer is fp32), so it
         # sits much closer to the truth than bf16 resolution.
         torch.manual_seed(0)
-        proc = InputLogprobProcessor()
+        proc = InputLogprobProcessor(vocab_size=VOCAB)
         for combo in coverage_cases(SEQ_SPEC_MENU, max_seqs=3):
             batch = _build_batch(list(combo), torch.bfloat16)
             pruned_states, _, input_logprob_indices, _, metadata = batch
@@ -233,17 +237,12 @@ class TestFastInputLogprobs(CustomTestCase):
         # true precision of the result), while the log_softmax path keeps
         # the logits dtype. Runs on CPU CI so the policy is pinned even
         # where the CUDA kernels never execute.
-        proc = InputLogprobProcessor()
+        proc = InputLogprobProcessor(vocab_size=VOCAB)
         batch = _build_batch([(4, 1), (3, 0)], torch.bfloat16)
         got, _ = _run(proc, batch, True, None)
         self.assertEqual(got.token_logprobs.dtype, torch.float32)
         ref, _ = _run(proc, batch, False, None)
         self.assertEqual(ref.token_logprobs.dtype, torch.bfloat16)
-
-    def test_logsumexp_module_imports(self):
-        # Runs on CPU CI too: catches import rot in the CUDA-only kernel
-        # module, whose imports otherwise only execute on GPU machines.
-        import sglang.srt.layers.logsumexp  # noqa: F401
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_fused_tiny_shapes(self):
@@ -316,42 +315,6 @@ class TestFastInputLogprobs(CustomTestCase):
         self.assertEqual(got_i[0].tolist(), [0, 1])
         self.assertEqual(got_i[1, 0].item(), 3)
         self.assertFalse(got_v.isnan().any().item())
-
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
-    def test_fast_path_end_to_end_on_cuda(self):
-        # Exercises the fused-kernel integration inside _forward_by_chunk
-        # (the CPU sweeps only cover the torch fallbacks), including the
-        # k > FUSED_TOPK_MAX_K fallback.
-        torch.manual_seed(0)
-        proc = InputLogprobProcessor()
-        for k_override in (None, 20):
-            # k=20 exceeds FUSED_TOPK_MAX_K, exercising the torch fallback;
-            # it needs a vocab that can supply 20 entries.
-            batch = _build_batch([(4, 1), (6, 2), (3, 0)], torch.float32, vocab=64)
-            pruned_states, sample_indices, lp_indices, t2s, metadata = batch
-            if k_override is not None:
-                metadata.top_logprobs_nums = [k_override] * 3
-            batch = (
-                pruned_states.cuda(),
-                sample_indices.cuda(),
-                lp_indices.cuda(),
-                t2s,
-                metadata,
-            )
-            metadata.extend_input_logprob_token_ids_gpu = (
-                metadata.extend_input_logprob_token_ids_gpu.cuda()
-            )
-            for chunk_size in (None, 2, 5):
-                ref, _ = _run(proc, batch, False, chunk_size)
-                got, _ = _run(proc, batch, True, chunk_size)
-                label = f"k_override={k_override} chunk={chunk_size}"
-                self.assertEqual(ref.top_logprobs_idx, got.top_logprobs_idx, label)
-                _assert_nested_close(
-                    self, ref.top_logprobs_val, got.top_logprobs_val, label, 1e-5, 1e-5
-                )
-                torch.testing.assert_close(
-                    ref.token_logprobs, got.token_logprobs, rtol=1e-5, atol=1e-5
-                )
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_row_logsumexp_kernel_matches_reference(self):

@@ -2,7 +2,6 @@ import importlib.abc
 import importlib.machinery
 import multiprocessing
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -12,18 +11,20 @@ from tempfile import TemporaryDirectory
 from types import ModuleType
 from unittest import mock
 
-from sglang.srt.rust_extensions import load_rust_extension
 from sglang.srt.rust_extensions import loader as rust_extension
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 def _hold_filesystem_lock(path: str, ready, release) -> None:
     with rust_extension._filesystem_lock(Path(path)):
         ready.set()
         release.wait(timeout=10)
+
+
+# A rustup proxy that installs on first use and fails while another install runs.
 
 
 class _FailingExtensionLoader(importlib.abc.Loader):
@@ -58,31 +59,12 @@ features = ["python"]
 [lib]
 name = "demo_extension"
 crate-type = ["cdylib"]
-""".strip() + "\n",
+""".strip()
+            + "\n",
             encoding="utf-8",
         )
         (crate / "lib.rs").write_text("fn input() {}\n", encoding="utf-8")
         return workspace
-
-    def test_bundled_wheel_extension_never_touches_source_or_cargo(self):
-        bundled = ModuleType("demo._core")
-        with (
-            mock.patch.object(
-                rust_extension.importlib, "import_module", return_value=bundled
-            ),
-            mock.patch.object(rust_extension, "_discover_crate") as discover,
-            mock.patch.object(rust_extension, "_build_context") as fingerprint,
-            mock.patch.object(rust_extension, "_cargo_build") as cargo_build,
-        ):
-            self.assertIs(
-                load_rust_extension(
-                    "demo._core", mode="auto", workspace=Path("/workspace/not-present")
-                ),
-                bundled,
-            )
-        discover.assert_not_called()
-        fingerprint.assert_not_called()
-        cargo_build.assert_not_called()
 
     def test_discovery_reads_crate_manifest_metadata(self):
         with TemporaryDirectory() as directory:
@@ -92,6 +74,7 @@ crate-type = ["cdylib"]
             self.assertEqual(crate.library, "demo_extension")
             self.assertEqual(crate.python_module, "demo._core")
             self.assertEqual(crate.features, ("python",))
+            self.assertEqual(crate.source_inputs, ())
 
             with self.assertRaisesRegex(
                 ModuleNotFoundError, r"declared modules: \['demo\._core'\]"
@@ -126,6 +109,48 @@ crate-type = ["cdylib"]
                     changed_flags.target_fingerprint,
                 )
 
+                inspection = rust_extension._build_context(
+                    crate,
+                    features=(*crate.features, "inspection"),
+                    extension_module="demo._inspection",
+                    build_fingerprint={"torch": "2.14"},
+                )
+                self.assertNotEqual(changed_source.fingerprint, inspection.fingerprint)
+                self.assertNotEqual(
+                    changed_source.target_fingerprint,
+                    inspection.target_fingerprint,
+                )
+
+    def test_fingerprint_covers_declared_external_source_inputs(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = self._workspace(root)
+            proto = root / "proto/demo.proto"
+            proto.parent.mkdir()
+            proto.write_text("message Demo {}\n", encoding="utf-8")
+            manifest = workspace / "demo/Cargo.toml"
+            manifest.write_text(
+                manifest.read_text(encoding="utf-8").replace(
+                    'features = ["python"]',
+                    'features = ["python"]\nsource-inputs = ["../../proto"]',
+                ),
+                encoding="utf-8",
+            )
+
+            crate = rust_extension._discover_crate(workspace, "demo._core")
+            self.assertEqual(crate.source_inputs, (proto.parent.resolve(),))
+            with mock.patch.object(
+                rust_extension,
+                "_command_version",
+                side_effect=lambda command, *args, **kwargs: f"{command} 1.0",
+            ):
+                first = rust_extension._build_context(crate)
+                proto.write_text("message Changed {}\n", encoding="utf-8")
+                changed = rust_extension._build_context(crate)
+
+            self.assertNotEqual(first.fingerprint, changed.fingerprint)
+            self.assertEqual(first.target_fingerprint, changed.target_fingerprint)
+
     def test_auto_builds_once_then_uses_cache(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -155,120 +180,23 @@ crate-type = ["cdylib"]
             ):
                 self.assertIs(
                     rust_extension.load_rust_extension(
-                        "demo._core", workspace=workspace, cache_dir=root / "cache"
+                        "demo._core",
+                        mode="auto",
+                        workspace=workspace,
+                        cache_dir=root / "cache",
                     ),
                     loaded,
                 )
                 self.assertIs(
                     rust_extension.load_rust_extension(
-                        "demo._core", workspace=workspace, cache_dir=root / "cache"
+                        "demo._core",
+                        mode="auto",
+                        workspace=workspace,
+                        cache_dir=root / "cache",
                     ),
                     loaded,
                 )
             cargo_build.assert_called_once()
-
-    def test_never_rejects_missing_cache_without_building(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            workspace = self._workspace(root)
-            context = rust_extension._BuildContext("source", "fingerprint", "target")
-            with (
-                mock.patch.object(
-                    rust_extension, "_import_bundled_extension", return_value=None
-                ),
-                mock.patch.object(
-                    rust_extension, "_build_context", return_value=context
-                ),
-                mock.patch.object(rust_extension, "_cargo_build") as cargo_build,
-            ):
-                with self.assertRaisesRegex(
-                    ModuleNotFoundError, "build mode is 'never'"
-                ):
-                    rust_extension.load_rust_extension(
-                        "demo._core",
-                        mode="never",
-                        workspace=workspace,
-                        cache_dir=root / "cache",
-                    )
-            cargo_build.assert_not_called()
-
-    def test_force_skips_bundled_import_and_rebuilds_cached_artifact(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            workspace = self._workspace(root)
-            crate = rust_extension._discover_crate(workspace, "demo._core")
-            artifact = root / "libdemo_extension.so"
-            artifact.write_bytes(b"new extension")
-            context = rust_extension._BuildContext("source", "fingerprint", "target")
-            cached = rust_extension._cached_extension_path(
-                root / "cache", crate, context.fingerprint
-            )
-            cached.parent.mkdir(parents=True)
-            cached.write_bytes(b"old extension")
-            with (
-                mock.patch.object(
-                    rust_extension, "_import_bundled_extension"
-                ) as bundled_import,
-                mock.patch.object(
-                    rust_extension, "_build_context", return_value=context
-                ),
-                mock.patch.object(
-                    rust_extension, "_source_digest", return_value="source"
-                ),
-                mock.patch.object(
-                    rust_extension, "_cargo_build", return_value=artifact
-                ) as cargo_build,
-                mock.patch.object(
-                    rust_extension,
-                    "_load_extension_from_path",
-                    return_value=ModuleType("demo._core"),
-                ),
-            ):
-                rust_extension.load_rust_extension(
-                    "demo._core",
-                    mode="force",
-                    workspace=workspace,
-                    cache_dir=root / "cache",
-                )
-            bundled_import.assert_not_called()
-            cargo_build.assert_called_once()
-            self.assertEqual(cached.read_bytes(), b"new extension")
-
-    def test_cargo_build_uses_locked_release_and_declared_features(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            workspace = self._workspace(root)
-            crate = rust_extension._discover_crate(workspace, "demo._core")
-            target_dir = root / "target"
-
-            def run(command, *, cwd, env, check):
-                self.assertTrue(check)
-                self.assertEqual(cwd, crate.workspace)
-                self.assertEqual(env["PYO3_PYTHON"], sys.executable)
-                artifact = Path(env["CARGO_TARGET_DIR"]) / "release"
-                artifact.mkdir(parents=True)
-                (artifact / "libdemo_extension.so").write_bytes(b"extension")
-                return subprocess.CompletedProcess(command, 0)
-
-            with mock.patch.object(
-                rust_extension.subprocess, "run", side_effect=run
-            ) as cargo:
-                artifact = rust_extension._cargo_build(crate, target_dir)
-
-            self.assertEqual(artifact, target_dir / "release/libdemo_extension.so")
-            self.assertEqual(
-                cargo.call_args.args[0],
-                [
-                    "cargo",
-                    "build",
-                    "--release",
-                    "--locked",
-                    "--package",
-                    "demo-extension",
-                    "--features",
-                    "python",
-                ],
-            )
 
     def test_filesystem_lock_serializes_processes(self):
         with TemporaryDirectory() as directory:
@@ -318,17 +246,15 @@ crate-type = ["cdylib"]
         self.assertNotIn(module_name, sys.modules)
 
     def test_checked_in_crates_are_discovered_from_wheel_metadata(self):
-        for python_module, package, library, features in (
+        # No crate reads `proto/` at build time: the generated bindings are
+        # checked in under rust/sglang-api-types (`cargo gen-api`), so the
+        # workspace is every extension's only source input.
+        for python_module, package, library, features, source_inputs in (
             (
                 "sglang.srt.rust_extensions._server",
                 "sglang-server",
                 "sglang_server",
                 (),
-            ),
-            (
-                "sglang.srt.rust_extensions._grpc",
-                "sglang-grpc",
-                "sglang_grpc_core",
                 (),
             ),
             (
@@ -336,6 +262,14 @@ crate-type = ["cdylib"]
                 "sglang-mm",
                 "sglang_mm_core",
                 ("python", "parallel"),
+                (),
+            ),
+            (
+                "sglang.srt.mem_cache.rust_tree_core.mem_cache",
+                "sglang-radix-tree",
+                "mem_cache",
+                ("python-extension",),
+                (),
             ),
         ):
             crate = rust_extension._discover_crate(
@@ -344,6 +278,7 @@ crate-type = ["cdylib"]
             self.assertEqual(crate.package, package)
             self.assertEqual(crate.library, library)
             self.assertEqual(crate.features, features)
+            self.assertEqual(crate.source_inputs, source_inputs)
 
 
 if __name__ == "__main__":

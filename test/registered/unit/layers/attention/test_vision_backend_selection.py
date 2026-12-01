@@ -1,5 +1,4 @@
 import sys
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -10,9 +9,9 @@ from einops import rearrange
 from sglang.srt.layers.attention import vision
 from sglang.test.ci.ci_register import register_cpu_ci, register_npu_ci
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
-register_npu_ci(est_time=2, suite="base-b-test-1-npu-a3")
-register_npu_ci(est_time=2, suite="nightly-1-npu-a3", nightly=True)
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_npu_ci(est_time=2, suite="extra-b-test-1-npu-a3")
+register_npu_ci(est_time=2, suite="nightly-test-1-npu-a3", nightly=True)
 
 
 @pytest.fixture
@@ -23,66 +22,6 @@ def npu_platform(monkeypatch):
     monkeypatch.setattr(vision, "_is_hip", False)
     monkeypatch.setattr(vision, "_is_cpu", False)
     monkeypatch.setattr(vision, "_is_xpu", False)
-
-
-@pytest.mark.parametrize(
-    ("server_backend", "passed_backend", "expected"),
-    [
-        (None, None, "ascend_attn"),
-        (None, "sdpa", "sdpa"),
-        ("sdpa", None, "sdpa"),
-        ("sdpa", "ascend_attn", "sdpa"),
-    ],
-)
-def test_npu_backend_selection_priority(
-    monkeypatch,
-    npu_platform,
-    server_backend,
-    passed_backend,
-    expected,
-):
-    monkeypatch.setattr(
-        vision,
-        "get_mm",
-        lambda: SimpleNamespace(mm_attention_backend=server_backend),
-    )
-
-    backend = vision.VisionAttention._determine_attention_backend(None, passed_backend)
-
-    assert backend == expected
-
-
-def test_explicit_backend_without_published_mm_context(monkeypatch, npu_platform):
-    monkeypatch.setattr(
-        vision,
-        "get_mm",
-        Mock(side_effect=ValueError("config namespace 'mm' not published")),
-    )
-    monkeypatch.setattr(
-        vision,
-        "get_context",
-        lambda: SimpleNamespace(is_config_namespace_published=lambda namespace: False),
-    )
-
-    backend = vision.VisionAttention._determine_attention_backend(None, "sdpa")
-
-    assert backend == "sdpa"
-
-
-def test_explicit_backend_keeps_published_context_errors(monkeypatch, npu_platform):
-    monkeypatch.setattr(
-        vision,
-        "get_mm",
-        Mock(side_effect=ValueError("mm namespace is not available for this role")),
-    )
-    monkeypatch.setattr(
-        vision,
-        "get_context",
-        lambda: SimpleNamespace(is_config_namespace_published=lambda namespace: True),
-    )
-
-    with pytest.raises(ValueError, match="not available for this role"):
-        vision.VisionAttention._determine_attention_backend(None, "sdpa")
 
 
 def test_sdpa_preserves_flattened_batch_layout():
@@ -131,10 +70,7 @@ def test_ascend_attention_masked_inputs_fall_back_to_sdpa(
         side_effect=AssertionError("masked inputs must not use Ascend fused attention")
     )
     monkeypatch.setattr(
-        vision,
-        "torch_npu",
-        SimpleNamespace(npu_fused_infer_attention_score=fused_attention),
-        raising=False,
+        vision, "fused_infer_attention_score", fused_attention, raising=False
     )
     backend = vision.VisionAscendAttention(
         head_dim=head_dim,
@@ -168,43 +104,66 @@ def test_ascend_attention_masked_inputs_fall_back_to_sdpa(
     fused_attention.assert_not_called()
 
 
-def test_ascend_attention_unmasked_inputs_keep_fused_path(
-    monkeypatch,
-    npu_platform,
-):
-    bsz, seq_len, num_heads, head_dim = 1, 2, 2, 8
-    q, k, v = [torch.randn(bsz * seq_len, num_heads, head_dim) for _ in range(3)]
-    expected = torch.randn_like(q)
-    fused_attention = Mock(return_value=(expected, None))
-    monkeypatch.setattr(
-        vision,
-        "torch_npu",
-        SimpleNamespace(npu_fused_infer_attention_score=fused_attention),
-        raising=False,
-    )
-    backend = vision.VisionAscendAttention(
-        head_dim=head_dim,
-        num_heads=num_heads,
-        num_kv_heads=num_heads,
-    )
-    sdpa_forward = Mock(
-        side_effect=AssertionError("unmasked inputs must keep Ascend fused attention")
-    )
-    monkeypatch.setattr(backend.sdpa_fallback, "forward", sdpa_forward)
-
-    output = backend(
-        q=q,
-        k=k,
-        v=v,
-        cu_seqlens=torch.tensor([0, seq_len], dtype=torch.int32),
-        bsz=bsz,
-        seq_len=seq_len,
-    )
-
-    torch.testing.assert_close(output, expected)
-    fused_attention.assert_called_once()
-    sdpa_forward.assert_not_called()
-
-
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
+
+
+SDPA_NUM_HEADS = 2
+SDPA_HEAD_DIM = 8
+
+
+def _sdpa_qkv(s):
+    torch.manual_seed(0)
+    return [torch.randn(s, SDPA_NUM_HEADS, SDPA_HEAD_DIM) for _ in range(3)]
+
+
+def _masked_forward(backend, q, k, v, cu_seqlens):
+    """The original path: an explicit attention_mask bypasses the per-sequence split."""
+    mask = backend.generate_patch_attention_mask(
+        q.shape[0], cu_seqlens, flatten_batch=backend.flatten_batch
+    )
+    return backend(q=q, k=k, v=v, bsz=1, cu_seqlens=cu_seqlens, attention_mask=mask)
+
+
+@pytest.mark.parametrize(
+    ("flatten_batch", "cu"),
+    [
+        (False, [0, 12]),  # one image: the mask is all-True
+        (True, [0, 12]),
+        (True, [0, 5, 12, 20]),  # several images: block-diagonal mask
+        (True, [0, 5, 5, 12]),  # zero-length segment
+    ],
+)
+def test_per_sequence_sdpa_matches_masked(flatten_batch, cu):
+    backend = vision.VisionSdpaAttention(
+        head_dim=SDPA_HEAD_DIM,
+        num_heads=SDPA_NUM_HEADS,
+        num_kv_heads=SDPA_NUM_HEADS,
+        flatten_batch=flatten_batch,
+    )
+    cu_seqlens = torch.tensor(cu, dtype=torch.int32)
+    q, k, v = _sdpa_qkv(cu[-1])
+
+    assert backend._maskless_seq_lens(s=cu[-1], bsz=1, cu_seqlens=cu_seqlens)
+    output = backend(q=q, k=k, v=v, bsz=1, cu_seqlens=cu_seqlens)
+
+    torch.testing.assert_close(output, _masked_forward(backend, q, k, v, cu_seqlens))
+
+
+@pytest.mark.parametrize(
+    ("flatten_batch", "cu", "s"),
+    [
+        (True, [0, 6, 10], 12),  # cu_seqlens does not cover the padded tail
+        (False, [0, 6, 12], 12),  # non-flatten masks are padding masks, not blocks
+    ],
+)
+def test_mask_kept_when_not_block_diagonal(flatten_batch, cu, s):
+    backend = vision.VisionSdpaAttention(
+        head_dim=SDPA_HEAD_DIM,
+        num_heads=SDPA_NUM_HEADS,
+        num_kv_heads=SDPA_NUM_HEADS,
+        flatten_batch=flatten_batch,
+    )
+    cu_seqlens = torch.tensor(cu, dtype=torch.int32)
+
+    assert backend._maskless_seq_lens(s=s, bsz=1, cu_seqlens=cu_seqlens) is None

@@ -7,22 +7,15 @@ import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-with patch.dict(
-    sys.modules,
-    {
-        module: MagicMock()
-        for module in (
-            "sgl_kernel",
-            "sgl_kernel.quantization",
-            "sgl_kernel.scalar_type",
-        )
-    },
-):
-    from sglang.srt.layers.attention.flashattention_backend import (
-        FlashAttentionBackend,
-    )
+for _module in ("sgl_kernel", "sgl_kernel.quantization", "sgl_kernel.scalar_type"):
+    sys.modules.setdefault(_module, MagicMock())
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+from sglang.srt.layers.attention import flashattention_backend  # noqa: E402
+from sglang.srt.layers.attention.flashattention_backend import (  # noqa: E402
+    FlashAttentionBackend,
+)
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 def _backend():
@@ -31,60 +24,96 @@ def _backend():
     backend.kv_cache_dtype = torch.float16
     backend.kv_cache_dtype_str = "float8_e4m3fn"
     backend.kv_cache_is_mxfp8 = False
+    backend.fa4_casts_fp8_kv = False
     backend.fa_impl_ver = 3
     backend.num_splits = 4
     return backend
 
 
+def _pool_reading(k_buffer, v_buffer):
+    """A pool whose every layer reads the given K and V through its router."""
+    kv = SimpleNamespace(kv=Mock(return_value=(k_buffer, v_buffer)))
+    return SimpleNamespace(layer_router=SimpleNamespace(read=Mock(return_value=kv)))
+
+
+def _layer():
+    return SimpleNamespace(
+        layer_id=0,
+        tp_k_head_num=2,
+        tp_v_head_num=2,
+        head_dim=16,
+        v_head_dim=16,
+    )
+
+
 class TestFlashAttentionPagedMHA(unittest.TestCase):
-    def test_get_paged_mha_kv_cache_supports_head_groups(self):
+    def test_get_paged_mha_kv_cache_refuses_head_groups_on_a_strided_pool(self):
+        # A unified pool's slots are a whole ENTRY apart, and no view of the
+        # head dim can regroup pages over that stride: refuse it loudly.
+        layer = _layer()
+        H, D, slots = layer.tp_k_head_num, layer.head_dim, 8
+        entry = 64 * H * D  # every layer's K and V share the slot
+        backing = torch.zeros(slots * entry)
+        strided = backing.as_strided((slots, H, D), (entry, D, 1))
+        self.assertFalse(strided.is_contiguous())
+
         backend = _backend()
-        backend.token_to_kv_pool = SimpleNamespace(
-            get_kv_buffer=Mock(
-                return_value=(
-                    torch.empty(8, 2, 16),
-                    torch.empty(8, 2, 16),
-                )
-            )
-        )
-        layer = SimpleNamespace(
-            layer_id=3,
-            tp_k_head_num=2,
-            tp_v_head_num=2,
-            head_dim=16,
-            v_head_dim=16,
-        )
+        backend.token_to_kv_pool = _pool_reading(strided, strided)
 
-        key_cache, value_cache = backend.get_paged_mha_kv_cache(
-            layer,
-            head_group_num=2,
-        )
+        with self.assertRaises(AssertionError) as caught:
+            backend.get_paged_mha_kv_cache(layer, head_group_num=2)
+        self.assertIn("contiguous paged KV", str(caught.exception))
 
-        self.assertEqual(key_cache.shape, (16, 1, 1, 16))
-        self.assertEqual(value_cache.shape, (16, 1, 1, 16))
+        key_cache, _ = backend.get_paged_mha_kv_cache(layer)
+        self.assertEqual(key_cache.shape, (slots, 1, H, D))
 
-    def test_prepare_paged_mha_query_reuses_fa_scaling_policy(self):
+    def test_an_auto_draft_over_an_fp8_target_passes_no_descales(self):
+        """BUG REGRESSION. A draft whose own `auto` KV cache dtype resolves to
+        its compute dtype under an FP8 target holds a BF16 cache, and its layers
+        may still carry KV scales (FP8 weight quantization installs them). It
+        was labelled with the target's FP8 flag, so the backend passed descales
+        for BF16 inputs, which FA4 rejects."""
         backend = _backend()
+        backend.kv_cache_dtype = torch.bfloat16
+        backend.kv_cache_dtype_str = "auto"
         layer = SimpleNamespace(
-            head_dim=16,
-            k_scale=torch.tensor(2.0),
-            v_scale=torch.tensor(4.0),
+            head_dim=128, k_scale=torch.tensor(1.0), v_scale=torch.tensor(1.0)
         )
-        q = torch.ones(2, 16, dtype=torch.bfloat16)
-
-        q, _, _, k_descale, v_descale = backend.prepare_paged_mha_query(
+        q = torch.ones(2, 128, dtype=torch.bfloat16)
+        q_out, _, _, k_descale, v_descale = backend.prepare_paged_mha_query(
             q,
             None,
             None,
             layer,
             logical_batch_size=2,
             kv_head_num=1,
-            is_prefill=True,
+            is_prefill=False,
+            ver=3,
         )
+        self.assertIs(q_out, q)
+        self.assertIsNone(k_descale)
+        self.assertIsNone(v_descale)
 
-        self.assertEqual(q.dtype, torch.float16)
-        self.assertEqual(k_descale.shape, (2, 1))
-        self.assertEqual(v_descale.shape, (2, 1))
+
+def _load_fa4_kernels(*, deterministic):
+    batch_invariance = MagicMock()
+    modules = {
+        "sglang.kernels.ops.attention.flash_attention_v4": MagicMock(),
+        "sglang.kernels.ops.attention.flash_attn": MagicMock(),
+        "sglang.kernels.ops.attention.flash_attn.cute": MagicMock(),
+        "sglang.kernels.ops.attention.flash_attn.cute.batch_invariance": (
+            batch_invariance
+        ),
+    }
+    exec_config = SimpleNamespace(
+        deterministic=SimpleNamespace(enable_deterministic_inference=deterministic)
+    )
+    with (
+        patch.dict(sys.modules, modules),
+        patch.object(flashattention_backend, "get_exec", return_value=exec_config),
+    ):
+        flashattention_backend._load_fa4_kernels((9, 0))
+    return batch_invariance.set_batch_invariant
 
 
 if __name__ == "__main__":

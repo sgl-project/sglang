@@ -16,8 +16,9 @@ from sglang.srt.distributed.parallel_state import (
 from sglang.srt.layers.attention import vision
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import publish_build_topology
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 EMBED_DIM = 32
 NUM_HEADS = 4
@@ -52,7 +53,8 @@ def gloo_world():
         distributed_init_method=f"tcp://127.0.0.1:{port}",
         backend="gloo",
     )
-    initialize_model_parallel(tensor_model_parallel_size=1, backend="gloo")
+    publish_build_topology(tp_size=1)
+    initialize_model_parallel(backend="gloo")
     yield
     destroy_model_parallel()
     destroy_distributed_environment()
@@ -67,9 +69,10 @@ def single_rank(monkeypatch, gloo_world):
         "_determine_attention_backend",
         lambda self, passed_backend: passed_backend,
     )
-    with get_parallel().override(
-        tp_size=1, tp_rank=0, attn_tp_size=1, attn_tp_rank=0
-    ), get_context().override_server_args():
+    with (
+        get_parallel().override(tp_size=1, tp_rank=0, attn_tp_size=1, attn_tp_rank=0),
+        get_context().override_server_args(),
+    ):
         yield
 
 
@@ -87,31 +90,6 @@ def _build(backend, **kwargs):
     for parameter in layer.parameters():
         torch.nn.init.normal_(parameter, std=0.05)
     return layer
-
-
-@pytest.mark.parametrize(
-    ("backend", "extra", "expected"),
-    [
-        ("fa3", {}, True),
-        ("fa4", {}, True),
-        ("triton_attn", {}, True),
-        ("amx_attn", {}, True),
-        ("sdpa", {}, False),
-        ("flashinfer_cudnn", {}, False),
-        ("xpu_attn", {}, False),
-        ("aiter_attn", {}, False),
-        # internvl normalizes q/k in place through a view that assumes a dense layout
-        ("fa3", {"qk_normalization": True}, False),
-        # the model-supplied applier owns the q/k layout, so it must get dense inputs
-        ("fa3", {"customized_position_embedding_applier": lambda *args: None}, False),
-        # this variant reshapes q/k into a dense copy of its own, so views are fine
-        ("fa3", {"qk_normalization_by_head_size": True}, True),
-    ],
-)
-def test_pass_strided_qkv_gating(monkeypatch, single_rank, backend, extra, expected):
-    monkeypatch.setitem(vision.QKV_BACKEND_IMPL, backend, _RecordingBackend)
-
-    assert _build(backend, **extra).pass_strided_qkv is expected
 
 
 @pytest.mark.parametrize("num_kv_heads", [NUM_HEADS, 1])

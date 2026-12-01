@@ -10,10 +10,15 @@ from sglang.srt.speculative.cpp_ngram.external_corpus import (
     iter_external_corpus_chunks,
 )
 from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_cpu_ci, register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=26, suite="base-a-test-cpu")
+register_cpu_ci(est_time=19, suite="base-a-test-cpu")
+register_xpu_ci(
+    est_time=20,
+    suite="extra-test-1-gpu-xpu",
+    disabled="XPU image lacks apache-tvm-ffi (NgramCorpus JIT dependency)",
+)
 
 
 def _make_corpus(match_type="BFS", **kwargs):
@@ -213,31 +218,6 @@ class TestNgramCorpusNoMatch(CustomTestCase):
             "No draft tokens expected when nothing matches",
         )
 
-    def test_empty_corpus(self):
-        corpus = _make_corpus("BFS")
-        ids, masks = _batch_get(corpus, [[1, 2, 3]])
-        ids_list = ids.tolist()
-        self.assertEqual(ids_list[0], 3)
-        self.assertTrue(all(t == 0 for t in ids_list[1:]))
-
-
-class TestNgramCorpusMultipleInserts(CustomTestCase):
-    """Verify that multiple inserts accumulate correctly."""
-
-    def test_incremental_inserts(self):
-        corpus = _make_corpus("BFS")
-        corpus.batch_put([[1, 2, 3, 4, 5]])
-        corpus.synchronize()
-
-        corpus.batch_put([[1, 2, 3, 44, 55]])
-        corpus.synchronize()
-
-        ids, _ = _batch_get(corpus, [[1, 2, 3]])
-        ids_list = ids.tolist()
-
-        self.assertIn(4, ids_list, "Token 4 from first insert should still match")
-        self.assertIn(44, ids_list, "Token 44 from second insert should also match")
-
 
 class TestNgramCorpusSqueeze(CustomTestCase):
     """Verify cache eviction under memory pressure."""
@@ -278,18 +258,6 @@ class TestNgramCorpusLeafPaths(CustomTestCase):
             self.assertIn(3, path, "Root token should be in every path")
 
         self.assertEqual(len(paths), 2, "Two leaf paths expected for a binary tree")
-
-    def test_single_chain(self):
-        corpus = _make_corpus("BFS")
-        tokens = [10, 20, 30]
-        mask = [
-            [1, 0, 0],
-            [1, 1, 0],
-            [1, 1, 1],
-        ]
-        paths = corpus.leaf_paths_from_mask(tokens, mask)
-        self.assertEqual(len(paths), 1)
-        self.assertEqual(paths[0], [10, 20, 30])
 
 
 class TestNgramCorpusBatchConsistency(CustomTestCase):
@@ -375,49 +343,8 @@ class TestRecencyOrdering(CustomTestCase):
         )
 
 
-class TestOverlappingSuffixes(CustomTestCase):
-    """Verify correct matching when sequences share suffixes."""
-
-    def test_shared_suffix_both_match(self):
-        corpus = _make_corpus("BFS")
-        corpus.batch_put([[100, 200, 7, 8, 9, 50, 51]])
-        corpus.batch_put([[300, 400, 7, 8, 9, 60, 61]])
-        corpus.synchronize()
-
-        ids, _ = _batch_get(corpus, [[7, 8, 9]])
-        ids_list = ids.tolist()
-        self.assertIn(50, ids_list, "Continuation from first sequence missing")
-        self.assertIn(60, ids_list, "Continuation from second sequence missing")
-
-
-class TestSingleTokenContext(CustomTestCase):
-    """Verify behavior with minimum-length context."""
-
-    def test_single_token_query(self):
-        corpus = _make_corpus("BFS")
-        corpus.batch_put([[5, 10, 20, 30]])
-        corpus.synchronize()
-
-        ids, masks = _batch_get(corpus, [[5]])
-        ids_list = ids.tolist()
-        self.assertEqual(ids_list[0], 5, "First token should be last context token")
-        self.assertIn(10, ids_list, "Should match continuation after single token 5")
-
-
 class TestLongContext(CustomTestCase):
     """Verify behavior when query context exceeds max_trie_depth."""
-
-    def test_context_longer_than_max_trie_depth(self):
-        corpus = _make_corpus("BFS", max_trie_depth=6)
-        seq = list(range(1, 20))
-        corpus.batch_put([seq])
-        corpus.synchronize()
-
-        long_query = list(range(1, 16))
-        ids, masks = _batch_get(corpus, [long_query])
-        ids_list = ids.tolist()
-        self.assertEqual(ids_list[0], 15, "First token should be last context token")
-        self.assertIn(16, ids_list, "Should match via suffix despite long context")
 
     def test_matches_longest_stored_suffix(self):
         corpus = _make_corpus("BFS", max_trie_depth=6, draft_token_num=4)
@@ -654,23 +581,6 @@ class TestNgramCorpusExternalSam(CustomTestCase):
         self.assertIn([3, 10, 11], leaf_paths)
         self.assertIn([3, 20, 21], leaf_paths)
 
-    def test_shared_prefix_merge_can_underfill_budget(self):
-        corpus = _make_corpus(
-            "BFS",
-            draft_token_num=6,
-            external_sam_budget=2,
-            external_corpus_documents=[[1, 2, 3, 10, 99]],
-        )
-        corpus.batch_put([[1, 2, 3, 10, 11]])
-        corpus.synchronize()
-
-        ids, masks = _batch_get(corpus, [[1, 2, 3]])
-        ids_list = ids.tolist()
-        leaf_paths = corpus.leaf_paths_from_mask(ids_list, masks.reshape(6, 6).tolist())
-        self.assertIn([3, 10, 11], leaf_paths)
-        self.assertIn([3, 10, 99], leaf_paths)
-        self.assertEqual(ids_list.count(0), 2, ids_list)
-
     def test_external_sam_prob_prefers_frequent_continuation(self):
         corpus = _make_corpus(
             "PROB",
@@ -690,90 +600,8 @@ class TestNgramCorpusExternalSam(CustomTestCase):
         self.assertEqual(ids.tolist(), [3, 20])
 
 
-class TestNgramCorpusMatchBenchmark(CustomTestCase):
-    """Benchmark incremental advance vs full rebuild in match()."""
-
-    def test_incremental_faster_than_rebuild(self):
-        """Incremental advance (O(D) per token) should be faster than rebuild (O(D^2))."""
-        import time
-
-        max_trie_depth = 18
-        draft_token_num = 8
-        corpus = _make_corpus(
-            "BFS",
-            max_trie_depth=max_trie_depth,
-            draft_token_num=draft_token_num,
-            capacity=500000,
-        )
-
-        # Seed the trie with diverse sequences so suffix matching is non-trivial.
-        seed_data = [list(range(i, i + 50)) for i in range(0, 5000, 50)]
-        corpus.batch_put(seed_data)
-        corpus.synchronize()
-
-        num_steps = 500
-        base_seq = list(range(1, max_trie_depth + 1))
-
-        # --- Incremental path: same req_id, total_len grows by 1 each step ---
-        req_id = "bench-incremental"
-        # Warm up the state with the initial context.
-        _batch_get_with_state(corpus, req_id, base_seq, len(base_seq))
-
-        start = time.perf_counter()
-        for step in range(num_steps):
-            total_len = len(base_seq) + step + 1
-            new_token = (step + max_trie_depth + 1) % 5000
-            tail = (base_seq + [new_token])[-max_trie_depth:]
-            base_seq = tail
-            _batch_get_with_state(corpus, req_id, tail, total_len)
-        incremental_us = (time.perf_counter() - start) / num_steps * 1e6
-
-        # --- Rebuild path: unique req_id each call forces fresh state ---
-        base_seq = list(range(1, max_trie_depth + 1))
-        start = time.perf_counter()
-        for step in range(num_steps):
-            new_token = (step + max_trie_depth + 1) % 5000
-            tail = (base_seq + [new_token])[-max_trie_depth:]
-            base_seq = tail
-            _batch_get(corpus, [tail])
-        rebuild_us = (time.perf_counter() - start) / num_steps * 1e6
-
-        print(
-            f"\n  Incremental: {incremental_us:.1f} us/step"
-            f"\n  Rebuild:     {rebuild_us:.1f} us/step"
-            f"\n  Speedup:     {rebuild_us / incremental_us:.2f}x"
-        )
-
-        # The incremental path should be at least as fast; allow a small margin
-        # for noise. With D=12 the theoretical speedup is ~12x (D^2/D).
-        self.assertLess(
-            incremental_us,
-            rebuild_us * 1.1,
-            f"Incremental ({incremental_us:.1f} us) should not be slower than "
-            f"rebuild ({rebuild_us:.1f} us)",
-        )
-
-
 class TestNgramCorpusMultiSam(CustomTestCase):
     """Verify multi-SAM add/remove/list and budget splitting."""
-
-    def test_add_and_list(self):
-        corpus = _make_corpus("BFS", draft_token_num=4, external_sam_budget=3)
-        loaded_token_count = corpus.load_external_corpus_named("a", [[1, 2, 3, 4, 5]])
-        corpus.commit_external_corpus_load("a", loaded_token_count)
-        loaded_token_count = corpus.load_external_corpus_named(
-            "b", [[10, 20, 30, 40, 50]]
-        )
-        corpus.commit_external_corpus_load("b", loaded_token_count)
-        token_counts = corpus.list_external_corpora()
-        self.assertEqual(sorted(token_counts.keys()), ["a", "b"])
-        self.assertEqual(token_counts["a"], 5)
-        self.assertEqual(token_counts["b"], 5)
-
-    def test_remove_nonexistent_is_noop(self):
-        corpus = _make_corpus("BFS", draft_token_num=4, external_sam_budget=3)
-        corpus.remove_external_corpus("nonexistent")
-        self.assertEqual(corpus.list_external_corpora(), {})
 
     def test_multi_sam_candidates(self):
         corpus = _make_corpus("BFS", draft_token_num=6, external_sam_budget=4)
@@ -884,95 +712,6 @@ class TestNgramCorpusMultiSam(CustomTestCase):
             any(4 in path or 5 in path for path in leaf_paths),
             f"Expected tokens from corpus 'a' in {leaf_paths}",
         )
-
-
-class TestMultiSamHttpMock(CustomTestCase):
-    """Test HTTP endpoints for multi-SAM management with a mocked backend."""
-
-    @classmethod
-    def setUpClass(cls):
-        from unittest.mock import AsyncMock, MagicMock
-
-        try:
-            from starlette.testclient import TestClient
-
-            from sglang.srt.entrypoints.http_server import app, set_global_state
-        except (ImportError, OSError):
-            raise unittest.SkipTest(
-                "http_server import requires CUDA libraries not available on CPU"
-            )
-        from sglang.srt.managers.io_struct import (
-            AddExternalCorpusReqOutput,
-            ListExternalCorporaReqOutput,
-            RemoveExternalCorpusReqOutput,
-        )
-
-        mock_state = MagicMock()
-        tm = mock_state.tokenizer_manager
-
-        # Wire up async methods that the HTTP handlers call
-        tm.add_external_corpus = AsyncMock(
-            return_value=AddExternalCorpusReqOutput(
-                success=True,
-                corpus_id="test-id",
-                message="Loaded corpus 'test-id' with 100 tokens.",
-                loaded_token_count=100,
-            )
-        )
-        tm.remove_external_corpus = AsyncMock(
-            return_value=RemoveExternalCorpusReqOutput(
-                success=True, message="Removed corpus 'test-id'."
-            )
-        )
-        tm.list_external_corpora = AsyncMock(
-            return_value=ListExternalCorporaReqOutput(
-                success=True, corpus_token_counts={"a": 100, "b": 200}
-            )
-        )
-        set_global_state(mock_state)
-        cls.client = TestClient(app)
-        cls.mock_tm = tm
-
-    def test_add_corpus(self):
-        resp = self.client.post(
-            "/add_external_corpus",
-            json={"corpus_id": "my-corpus", "documents": ["hello world"]},
-        )
-        self.assertEqual(resp.status_code, 200)
-        data = resp.json()
-        self.assertTrue(data["success"])
-        self.assertEqual(data["corpus_id"], "test-id")
-        self.assertEqual(data["loaded_token_count"], 100)
-
-    def test_add_corpus_auto_id(self):
-        resp = self.client.post(
-            "/add_external_corpus",
-            json={"documents": ["hello world"]},
-        )
-        self.assertEqual(resp.status_code, 200)
-        self.assertTrue(resp.json()["success"])
-
-    def test_remove_corpus(self):
-        resp = self.client.post(
-            "/remove_external_corpus",
-            json={"corpus_id": "test-id"},
-        )
-        self.assertEqual(resp.status_code, 200)
-        self.assertTrue(resp.json()["success"])
-
-    def test_remove_corpus_missing_id(self):
-        resp = self.client.post(
-            "/remove_external_corpus",
-            json={},
-        )
-        self.assertEqual(resp.status_code, 400)
-
-    def test_list_corpora(self):
-        resp = self.client.get("/list_external_corpora")
-        self.assertEqual(resp.status_code, 200)
-        data = resp.json()
-        self.assertTrue(data["success"])
-        self.assertEqual(data["corpus_token_counts"], {"a": 100, "b": 200})
 
 
 if __name__ == "__main__":

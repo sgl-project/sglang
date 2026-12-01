@@ -19,6 +19,8 @@ from pydantic import (
     model_validator,
 )
 
+from sglang.srt.entrypoints.openai.protocol import PDRoutingFields
+
 
 class AnthropicError(BaseModel):
     """Error structure for Anthropic API."""
@@ -54,6 +56,7 @@ class AnthropicUsage(BaseModel):
 class TextBlock(BaseModel):
     type: Literal["text"] = "text"
     text: str
+    cache_control: Optional[dict[str, Any]] = None
 
 
 class ImageBlock(BaseModel):
@@ -89,6 +92,50 @@ class ToolReferenceBlock(BaseModel):
     id: Optional[str] = None
 
 
+class McpToolReference(BaseModel):
+    type: Literal["mcp_tool_reference"]
+    server_name: str
+    name: str
+
+
+class McpToolsetReference(BaseModel):
+    type: Literal["mcp_toolset_reference"]
+    server_name: str
+
+
+class ToolDefinition(BaseModel):
+    """A tool given by value: `definition` is a `tools` entry."""
+
+    type: Literal["tool_definition"]
+    definition: dict[str, Any]
+
+
+class ToolAdditionBlock(BaseModel):
+    """Anthropic beta block: a ``system`` message offers a tool from its position
+    on. Rendered through deepseek-recipe, which reads only a ``tool_reference``
+    target."""
+
+    type: Literal["tool_addition"] = "tool_addition"
+    tool: Annotated[
+        Union[
+            ToolReferenceBlock, McpToolReference, McpToolsetReference, ToolDefinition
+        ],
+        Field(discriminator="type"),
+    ]
+    cache_control: Optional[dict[str, Any]] = None
+
+
+class ToolRemovalBlock(BaseModel):
+    """Anthropic beta block: a ``system`` message withdraws a tool."""
+
+    type: Literal["tool_removal"] = "tool_removal"
+    tool: Annotated[
+        Union[ToolReferenceBlock, McpToolReference, McpToolsetReference],
+        Field(discriminator="type"),
+    ]
+    cache_control: Optional[dict[str, Any]] = None
+
+
 class SearchResultBlock(BaseModel):
     type: Literal["search_result"] = "search_result"
     # ``source`` here is a URL/identifier string (unlike ImageBlock.source).
@@ -115,6 +162,8 @@ AnthropicContentBlock = Annotated[
         ToolUseBlock,
         ToolResultBlock,
         ToolReferenceBlock,
+        ToolAdditionBlock,
+        ToolRemovalBlock,
         SearchResultBlock,
         ThinkingBlock,
         RedactedThinkingBlock,
@@ -126,6 +175,8 @@ AnthropicContentBlock = Annotated[
 class AnthropicMessage(BaseModel):
     role: Literal["user", "assistant", "system"]
     content: Union[str, list[AnthropicContentBlock]]
+    clear_at: Optional[Literal["next_user_message", "never"]] = None
+    output_config: Optional[dict[str, Any]] = None
 
 
 # ---------- Tools (discriminated by ``type`` family) ----------
@@ -138,6 +189,7 @@ class AnthropicCustomTool(BaseModel):
     name: str
     description: Optional[str] = None
     input_schema: dict[str, Any]
+    strict: bool = False
     defer_loading: Optional[bool] = None
 
     @field_validator("input_schema")
@@ -250,47 +302,31 @@ class AnthropicToolChoice(BaseModel):
 
     type: Literal["auto", "any", "tool", "none"]
     name: Optional[str] = None
+    disable_parallel_tool_use: bool = False
 
 
 class AnthropicThinkingParam(BaseModel):
     """Anthropic extended-thinking control on the request.
 
-    Mirrors the Anthropic SDK's ``ThinkingConfigParam`` discriminated
-    union of three variants — see ``anthropic-sdk-python``'s
-    ``thinking_config_{enabled,disabled,adaptive}_param.py``:
-
-    * ``enabled`` requires ``budget_tokens`` (≥1024) and accepts
-      ``display``.
-    * ``disabled`` accepts no other fields.
-    * ``adaptive`` (Claude 4.7) accepts ``display`` but not
-      ``budget_tokens``.
-
-    The serving layer treats ``adaptive`` identically to ``enabled``
-    because the local OpenAI-compatible backend has no auto-throttle
-    equivalent. ``budget_tokens`` is accepted on ``enabled`` for SDK
-    compatibility but the backend has no hard-cap knob to honor it; the
-    serving layer logs a WARNING so operators see that the requested
-    budget is not enforced. ``display="omitted"`` is accepted but
-    similarly cannot suppress reasoning mid-stream and is logged.
+    Mirrors the SDK's ``thinking_config_{enabled,disabled,adaptive}_param.py``
+    variants. ``budget_tokens`` and ``display="omitted"``/``"updates"`` are
+    accepted for SDK compatibility but not enforced; the serving layer logs them.
+    Some Anthropic-compatible clients omit ``budget_tokens`` on ``enabled``.
     """
 
     type: Literal["enabled", "disabled", "adaptive"]
     budget_tokens: Optional[int] = None
-    display: Optional[Literal["summarized", "omitted"]] = None
+    display: Optional[Literal["summarized", "omitted", "updates"]] = None
 
     @model_validator(mode="after")
     def _validate_thinking_shape(self):
         # Cross-field rules mirror the SDK's three discriminated variants.
         if self.type == "enabled":
-            if self.budget_tokens is None:
+            if self.budget_tokens is not None and self.budget_tokens < 1024:
                 raise ValueError(
-                    "thinking.budget_tokens is required when "
-                    "thinking.type is 'enabled'"
-                )
-            if self.budget_tokens < 1024:
-                raise ValueError(
-                    "thinking.budget_tokens must be >= 1024 "
-                    "(got {})".format(self.budget_tokens)
+                    "thinking.budget_tokens must be >= 1024 (got {})".format(
+                        self.budget_tokens
+                    )
                 )
         elif self.type == "disabled":
             if self.budget_tokens is not None:
@@ -300,8 +336,7 @@ class AnthropicThinkingParam(BaseModel):
                 )
             if self.display is not None:
                 raise ValueError(
-                    "thinking.display is not allowed when "
-                    "thinking.type is 'disabled'"
+                    "thinking.display is not allowed when thinking.type is 'disabled'"
                 )
         elif self.type == "adaptive":
             if self.budget_tokens is not None:
@@ -326,6 +361,11 @@ class AnthropicTaskBudget(BaseModel):
     remaining: Optional[int] = Field(default=None, ge=0)
 
 
+class AnthropicJSONOutputFormat(BaseModel):
+    type: Literal["json_schema"]
+    schema_: dict[str, Any] = Field(alias="schema")
+
+
 class AnthropicOutputConfig(BaseModel):
     """Claude 4.7 ``output_config`` block.
 
@@ -336,6 +376,7 @@ class AnthropicOutputConfig(BaseModel):
 
     effort: Optional[Literal["minimal", "low", "medium", "high", "xhigh", "max"]] = None
     task_budget: Optional[AnthropicTaskBudget] = None
+    format: Optional[AnthropicJSONOutputFormat] = None
 
 
 class AnthropicCountTokensRequest(BaseModel):
@@ -347,7 +388,7 @@ class AnthropicCountTokensRequest(BaseModel):
     thinking: Optional[AnthropicThinkingParam] = None
     tool_choice: Optional[AnthropicToolChoice] = None
     tools: Optional[list[AnthropicTool]] = None
-    # Claude 4.7 / SDK-compatibility fields. Accepted but no-op on count.
+    # Claude 4.7 / SDK-compatibility fields; betas is accepted but ignored.
     output_config: Optional[AnthropicOutputConfig] = None
     betas: Optional[list[str]] = None
 
@@ -358,7 +399,7 @@ class AnthropicCountTokensResponse(BaseModel):
     input_tokens: int
 
 
-class AnthropicMessagesRequest(BaseModel):
+class AnthropicMessagesRequest(PDRoutingFields):
     """Anthropic Messages API request."""
 
     model: str
@@ -374,6 +415,7 @@ class AnthropicMessagesRequest(BaseModel):
     tools: Optional[list[AnthropicTool]] = None
     top_k: Optional[int] = None
     top_p: Optional[float] = None
+    cache_salt: Optional[str] = None
     # Claude 4.7 fields. The Anthropic SDK / Claude Code attach these even
     # when targeting non-Anthropic backends, so the schema must accept them.
     output_config: Optional[AnthropicOutputConfig] = None

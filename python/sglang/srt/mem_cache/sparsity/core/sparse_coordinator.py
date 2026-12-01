@@ -10,7 +10,7 @@ from sglang.srt.mem_cache.sparsity.backend.backend_adaptor import BackendAdaptor
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 logger = logging.getLogger(__name__)
@@ -25,7 +25,6 @@ class RequestTrackers:
         device: torch.device,
         num_layers: int,
         min_sparse_prompt_len: int,
-        max_context_len: int,
     ):
         self.device = device
         self.num_layers = num_layers
@@ -120,7 +119,6 @@ class SparseCoordinator:
             device,
             end_layer - start_layer + 1,
             self.config.min_sparse_prompt_len,
-            self.req_to_token_pool.max_context_len,
         )
 
         # Initialize algorithm representation pool and context
@@ -142,7 +140,7 @@ class SparseCoordinator:
 
         Registers the request in the state tracker to enable sparse attention processing.
         """
-        if req.kv.req_pool_idx is not None:
+        if req.kv.holds_kv:
             self.states.register(req.kv.req_pool_idx, len(req.origin_input_ids))
 
     def on_request_end(self, req: "Req") -> None:
@@ -150,7 +148,7 @@ class SparseCoordinator:
         Handle request end event. Called when a request is completed or aborted.
         Cleans up request-specific state and releases resources.
         """
-        if req.kv.req_pool_idx is None:
+        if not req.kv.holds_kv:
             return
 
         self.states.clear(req.kv.req_pool_idx)
