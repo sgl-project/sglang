@@ -10,6 +10,7 @@ import resource
 import time
 import weakref
 from collections import defaultdict
+from contextlib import contextmanager
 from functools import lru_cache
 from typing import Callable, Optional, Union
 
@@ -22,8 +23,8 @@ from sglang.srt.mem_cache.storage.mmap import (
     tensor_uses_hugepage,
 )
 from sglang.srt.mem_cache.storage.mmap.mmap_allocator import hugepage_size_requested
-from sglang.srt.runtime_context import get_memory
-from sglang.srt.utils import is_hip
+from sglang.srt.runtime_context import get_context, get_memory
+from sglang.srt.utils import is_hip, numa_utils
 
 logger = logging.getLogger(__name__)
 
@@ -544,6 +545,86 @@ def _alloc_hip_host_tensor(dims: tuple, dtype: torch.dtype) -> torch.Tensor:
     return buffer
 
 
+_host_pool_numa_nodes: dict[int, int | None] = {}
+
+
+def _host_pool_numa_node() -> int | None:
+    """NUMA node of this scheduler's GPU, or None outside a launched server."""
+    context = get_context()
+    if not context.is_config_namespace_published("device"):
+        return None
+    gpu_id = context.config_bag("device").gpu_id
+    if gpu_id is None:
+        return None
+    # A pool is built from many buffers; ask NVML once per GPU.
+    if gpu_id not in _host_pool_numa_nodes:
+        _host_pool_numa_nodes[gpu_id] = numa_utils.gpu_numa_node_for_host_memory(
+            context.server_args, gpu_id
+        )
+    return _host_pool_numa_nodes[gpu_id]
+
+
+def _ranks_per_host() -> int:
+    # base imports this module.
+    from sglang.srt.mem_cache.pool_host.base import ranks_per_host
+
+    return ranks_per_host()
+
+
+_logged_numa_placements: set[tuple[int, str | None]] = set()
+
+
+@contextmanager
+def _on_gpu_numa_node(dims: tuple, dtype: torch.dtype, allocator: HostTensorAllocator):
+    """Place a host pool buffer on its GPU's NUMA node while it is prefaulted.
+
+    The GPU reads a pinned pool by DMA through its own node, and pinned pages
+    never migrate, so the node is decided here rather than left to first touch
+    on whichever CPUs the scheduler was given. The buffer is hard-bound when
+    every local rank's copy fits the node, so it cannot fill a neighbour's
+    node; otherwise it only prefers the node and spills as before.
+    """
+    node = _host_pool_numa_node()
+    if node is None:
+        yield
+        return
+    nbytes = math.prod(dims) * dtype.itemsize
+    hugepage_size = hugepage_size_requested() if allocator.supports_hugetlb() else 0
+    needed = nbytes * _ranks_per_host()
+    # A hugetlb mapping may fall back to plain pages, so both pools must fit.
+    available = [numa_utils.node_available_bytes(node)]
+    if hugepage_size:
+        available.append(numa_utils.node_available_bytes(node, hugepage_size))
+    fits = all(a is not None and needed <= a for a in available)
+    if not fits:
+        known = [a for a in available if a is not None]
+        reason = (
+            f"HiCache host buffer of {nbytes / 1e9:.2f} GB x {_ranks_per_host()} local "
+            f"ranks does not fit NUMA node {node} "
+            f"({min(known) / 1e9:.2f} GB available)"
+            if known
+            else f"Cannot read the free memory of NUMA node {node}"
+        )
+        if envs.SGLANG_CRASH_ON_NUMA_BIND_FAILURE.get():
+            raise RuntimeError(reason)
+        if (node, "unfit") not in _logged_numa_placements:
+            _logged_numa_placements.add((node, "unfit"))
+            logger.warning(
+                "%s; preferring the node without binding, so the buffer may "
+                "spill onto other nodes.",
+                reason,
+            )
+    with numa_utils.allocate_on_node(node, strict=fits) as mode:
+        if (node, mode) not in _logged_numa_placements:
+            _logged_numa_placements.add((node, mode))
+            logger.info(
+                "HiCache host buffers: placing on NUMA node %d (%s).",
+                node,
+                mode or "first touch",
+            )
+        yield
+
+
 def alloc_with_host_register(
     dims: tuple,
     dtype: torch.dtype,
@@ -561,7 +642,8 @@ def alloc_with_host_register(
         assert device == "cpu", f"HiCache host pools are CPU memory; got {device!r}"
         _log_hip_owned_host_pool()
         return _alloc_hip_host_tensor(dims=dims, dtype=dtype)
-    buffer = allocator.allocate(dims, dtype=dtype, device=device)
+    with _on_gpu_numa_node(dims, dtype, allocator):
+        buffer = allocator.allocate(dims, dtype=dtype, device=device)
     if pin_memory:
         _cuda_host_register(buffer, registration_granularity_bytes)
     return buffer
