@@ -274,7 +274,8 @@ class DSANPUIndexerMixin:
         # DSA prefill CP metadata is Ascend-local and is first consumed by this
         # indexer (before the attention backend's forward_extend), so prepare it
         # here rather than in the shared eager runner.
-        attn_backend = get_attn_backend()
+        backend = get_attn_backend()
+        attn_backend = backend
         if hasattr(attn_backend, "prepare_dsa_cp_metadata"):
             attn_backend.prepare_dsa_cp_metadata(forward_batch)
         # Hybrid models (Kimi K2/K3) wrap a full-attn and a linear backend;
@@ -289,6 +290,11 @@ class DSANPUIndexerMixin:
             forward_batch.forward_mode.is_extend()
             and not forward_batch.forward_mode.is_draft_extend_v2()
             and not forward_batch.forward_mode.is_target_verify()
+        )
+        use_fused_lim = (
+            not is_prefill
+            and not (self.num_init_tokens or self.num_local_tokens)
+            and getattr(backend, "use_fused_sparse_kv", False)
         )
 
         bs = q_lora.shape[0]
@@ -329,7 +335,6 @@ class DSANPUIndexerMixin:
                 with torch.npu.stream(indexer_weight_stream):
                     x = x.view(-1, self.hidden_size)
                     weights = self.weights_proj(x.to(self.weights_proj.weight.dtype))[0]
-                    weights.record_stream(indexer_weight_stream)
                     weights_event = indexer_weight_stream.record_event()
             else:
                 x = x.view(-1, self.hidden_size)
@@ -377,7 +382,6 @@ class DSANPUIndexerMixin:
                         bs_q, self.n_heads, self.rope_head_dim
                     )  # [rows, n, d]
                     q = torch.cat([q_pe, q_nope], dim=-1)
-                    q.record_stream(self.alt_stream)
                     q_rope_event = self.alt_stream.record_event()
             else:
                 q_lora = (
@@ -404,7 +408,6 @@ class DSANPUIndexerMixin:
                 with torch.npu.stream(indexer_weight_stream):
                     x = x.view(-1, self.hidden_size)
                     weights = self.weights_proj(x.to(self.weights_proj.weight.dtype))[0]
-                    weights.record_stream(indexer_weight_stream)
                     weights_event = indexer_weight_stream.record_event()
             else:
                 x = x.view(-1, self.hidden_size)
@@ -433,7 +436,6 @@ class DSANPUIndexerMixin:
                 with torch.npu.stream(indexer_weight_stream):
                     x = x.view(-1, self.hidden_size)
                     weights = self.weights_proj(x.to(self.weights_proj.weight.dtype))[0]
-                    weights.record_stream(indexer_weight_stream)
                     weights_event = indexer_weight_stream.record_event()
             else:
                 x = x.view(-1, self.hidden_size)
@@ -587,9 +589,16 @@ class DSANPUIndexerMixin:
             and self.rotary_emb.is_neox_style
             and self.alt_stream is not None
         ):
-            torch.npu.current_stream().wait_event(q_rope_event)
+            forward_stream = torch.npu.current_stream()
+            forward_stream.wait_event(q_rope_event)
+            # LIM relies on the caller to keep auxiliary-stream inputs alive.
+            q.record_stream(forward_stream if use_fused_lim else self.alt_stream)
         if envs.SGLANG_NPU_USE_MULTI_STREAM.get():
-            torch.npu.current_stream().wait_event(weights_event)
+            forward_stream = torch.npu.current_stream()
+            forward_stream.wait_event(weights_event)
+            weights.record_stream(
+                forward_stream if use_fused_lim else indexer_weight_stream
+            )
         if _use_ag_after_qlora and input_on_attn_tp_slices:
             weights = scattered_to_tp_attn_full(weights, forward_batch)
         # Take block tables from the (hybrid-unwrapped) full-attn backend:
@@ -644,8 +653,7 @@ class DSANPUIndexerMixin:
                 actual_seq_lengths_q = shard.actual_seq_lengths_q
                 actual_seq_lengths_kv = shard.actual_seq_lengths_kv
 
-            backend = get_attn_backend()
-            if not is_prefill and getattr(backend, "use_fused_sparse_kv", False):
+            if use_fused_lim:
                 manager = backend.sparse_kv_manager
                 metadata = backend.forward_metadata
                 layer_index = layer_id - manager.start_layer
