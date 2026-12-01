@@ -172,13 +172,7 @@ python3 -m sglang.launch_server \
     --base-gpu-id 0 \
     --prefill-max-requests 40 \
     --max-running-requests 40 \
-    --cuda-graph-bs-decode 4 8 16 20 24 28 32 36 40
-```
-
-The command above runs without speculative decoding. To enable EAGLE speculative decoding, insert these flags before
-the last line of the launch command:
-
-```shell
+    --cuda-graph-bs-decode 4 8 16 20 24 28 32 36 40 \
     --speculative-algorithm EAGLE \
     --speculative-num-steps 2 \
     --speculative-eagle-topk 1 \

@@ -212,19 +212,13 @@ python3 -m sglang.launch_server \
     --load-balance-method round_robin \
     --enable-multimodal \
     --moe-a2a-backend deepep --deepep-mode auto \
-    --watchdog-timeout 9000 \
-    --host 127.0.0.1 --port 8810
-```
-
-The command above runs without speculative decoding. To enable NEXTN speculative decoding with the same checkpoint as the
-draft model, insert these flags before the last line of the launch command:
-
-```shell
     --speculative-draft-model-path "$MODEL_PATH" \
     --speculative-algorithm NEXTN \
     --speculative-num-steps 3 \
     --speculative-eagle-topk 1 \
     --speculative-num-draft-tokens 4 \
+    --watchdog-timeout 9000 \
+    --host 127.0.0.1 --port 8810
 ```
 
   </Tab>
@@ -266,21 +260,15 @@ python3 -m sglang.launch_server \
     --load-format auto \
     --max-running-requests 16 \
     --pre-warm-nccl \
-    --watchdog-timeout 1200 \
-    --cuda-graph-bs-decode 1 8 64 \
-    --host 127.0.0.1 --port 8810
-```
-
-The command above runs without speculative decoding. To enable NEXTN speculative decoding with the same checkpoint as the
-draft model, insert these flags before the last line of the launch command:
-
-```shell
     --speculative-draft-model-path "$MODEL_PATH" \
     --speculative-draft-kv-cache-dtype bf16 \
     --speculative-algorithm NEXTN \
     --speculative-num-steps 4 \
     --speculative-eagle-topk 1 \
     --speculative-num-draft-tokens 5 \
+    --watchdog-timeout 1200 \
+    --cuda-graph-bs-decode 1 8 64 \
+    --host 127.0.0.1 --port 8810
 ```
 
   </Tab>

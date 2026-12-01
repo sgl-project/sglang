@@ -128,7 +128,7 @@ docker exec -it "$NAME" bash
 
 Single-node deployment completes both prefill and decode within the same node (PD mixed mode), suitable for scenarios
 with limited hardware resources. The command below deploys `MiMo-V2-Flash-W8A8` on 8 A3 Series cards (16 dies) with
-TP16 and DP attention.
+TP16, DP attention, and EAGLE speculative decoding (the draft head is bundled in the checkpoint).
 
 ```shell
 # ============================================================
@@ -153,13 +153,7 @@ python3 -m sglang.launch_server \
     --swa-full-tokens-ratio 0.3 \
     --max-running-requests 64 \
     --enable-dp-attention --dp-size 2 \
-    --enable-dp-lm-head
-```
-
-The command above runs without speculative decoding. To enable EAGLE speculative decoding with the draft head bundled in
-the checkpoint, insert these flags before the last line of the launch command:
-
-```shell
+    --enable-dp-lm-head \
     --speculative-algorithm EAGLE \
     --speculative-num-steps 3 \
     --speculative-eagle-topk 1 \

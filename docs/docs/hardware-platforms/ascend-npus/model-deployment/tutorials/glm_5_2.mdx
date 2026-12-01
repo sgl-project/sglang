@@ -186,15 +186,9 @@ python3 -m sglang.launch_server \
         --served-model-name glm-5 \
         --cuda-graph-bs-decode 16 \
         --quantization modelslim \
-        --moe-a2a-backend deepep --deepep-mode auto
-```
-
-The command above runs without speculative decoding. To enable NEXTN speculative decoding with the built-in MTP head,
-insert these flags before the last line of the launch command:
-
-```shell
         --speculative-draft-model-quantization unquant \
         --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \
+        --moe-a2a-backend deepep --deepep-mode auto
 ```
 
   </Tab>
@@ -257,15 +251,9 @@ python3 -m sglang.launch_server \
         --cuda-graph-max-bs-decode 16 \
         --quantization modelslim \
         --moe-a2a-backend deepep --deepep-mode auto \
+        --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \
         --load-balance-method round_robin \
         --host 127.0.0.1 --port 8000
-```
-
-The command above runs without speculative decoding. To enable NEXTN speculative decoding with the built-in MTP head,
-insert these flags before the last line of the launch command:
-
-```shell
-        --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \
 ```
 
   </Tab>

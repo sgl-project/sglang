@@ -166,17 +166,11 @@ python3 -m sglang.launch_server \
     --served-model-name glm-5 \
     --quantization modelslim --dtype bfloat16 \
     --moe-a2a-backend deepep --deepep-mode auto \
-    --disable-shared-experts-fusion
-```
-
-The command above runs without speculative decoding. To enable NEXTN speculative decoding with the built-in MTP head,
-insert these flags before the last line of the launch command:
-
-```shell
+    --disable-shared-experts-fusion \
     --speculative-algorithm NEXTN \
     --speculative-num-steps 3 \
     --speculative-eagle-topk 1 \
-    --speculative-num-draft-tokens 4 \
+    --speculative-num-draft-tokens 4
 ```
 
 ### Multi-node deployment

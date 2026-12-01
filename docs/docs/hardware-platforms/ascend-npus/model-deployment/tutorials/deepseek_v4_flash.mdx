@@ -235,7 +235,7 @@ python3 -m sglang.launch_server \
 
 The 950PR/DT Series (SoC name A5) exposes one device per card, and DeepSeek-V4-Flash can be launched with half of a
 node (4 cards). Use the native `DeepSeek-V4-Flash-0731` checkpoint. The configuration below was validated with
-`--tp-size 4`.
+`--tp-size 4` and DSPARK speculative decoding.
 
 ```bash Command
 # ============================================================
@@ -293,17 +293,11 @@ python3 -m sglang.launch_server \
     --enable-dp-lm-head \
     --disable-radix-cache \
     --attn-dp-size 4 \
-    --reasoning-parser deepseek-v4
-```
-
-The command above runs without speculative decoding. To enable DSPARK speculative decoding, insert these flags before
-the last line of the launch command:
-
-```shell
+    --reasoning-parser deepseek-v4 \
     --speculative-algorithm DSPARK \
     --speculative-draft-attention-backend ascend \
     --speculative-num-draft-tokens 6 \
-    --speculative-dspark-block-size 5 \
+    --speculative-dspark-block-size 5
 ```
 
   </Tab>
