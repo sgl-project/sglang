@@ -1246,9 +1246,8 @@ impl MmVideoSpec {
 
 #[pyo3::pymethods]
 impl MmSpec {
-    /// The parameter list is flat because every family so far shares the
-    /// Qwen-VL processor geometry; a family with different knobs adds its own
-    /// keywords and match arm here.
+    /// Typed configuration for vision families that share the Qwen-VL
+    /// processor geometry. Audio has its own constructor.
     #[new]
     #[pyo3(signature = (*,
         family,
@@ -1304,6 +1303,7 @@ impl MmSpec {
     }
 
     #[staticmethod]
+    #[pyo3(signature = (*, audio_token_id, audio_start_id, audio_end_id, max_bytes, max_frames))]
     pub(crate) fn qwen3_asr(
         audio_token_id: i32,
         audio_start_id: i32,
@@ -1330,9 +1330,8 @@ impl MmSpec {
     }
 }
 
-/// Which `dynamo-multimodal` family serves the model — one variant per
-/// `ProcessorSpec` arm. Exposed to Python as an enum
-/// (`MmFamily.QwenVl`); `RustMmFamily.name` maps onto it at handoff.
+/// Vision families accepted by the geometry-based constructor.
+/// Python maps `RustMmFamily.name` to this enum at handoff.
 #[pyo3::pyclass(
     eq,
     frozen,

@@ -207,7 +207,9 @@ Native gRPC `Generate.audio_data` and the Rust HTTP generate route accept a
 single 16 kHz mono PCM16 WAV up to 30 seconds on the opt-in Qwen3-ASR
 profile. Use a unified single-node server with TP, PP, and DP all set to 1.
 The native launch requires the supported Whisper extractor and tokenizer
-markers, with no `--mm-process-config` or processor override.
+markers, with no `--mm-process-config` or processor override. Provide a prompt
+with exactly one audio start/pad/end span. The native profile does not fill in
+an empty transcription prompt or accept already-expanded pad spans.
 The profile is a pinned validation dependency built over the
 [shared audio primitives](https://github.com/ai-dynamo/frontend-crates/pull/619).
 The shared family owns features, mask, token expansion and positions. SGLang

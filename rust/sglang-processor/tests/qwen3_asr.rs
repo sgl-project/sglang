@@ -43,8 +43,10 @@ fn wav_uses_the_shared_family_and_expands_the_prompt() {
     )
     .unwrap();
     let prompt = [7, 1, 2, 3, 9];
-    let reference: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/mm_parity/qwen3-asr-0.6b.audio.json")).unwrap();
+    let reference: serde_json::Value = serde_json::from_str(include_str!(
+        "fixtures/audio_parity/qwen3-asr-0.6b.audio.json"
+    ))
+    .unwrap();
     let samples = u32::try_from(reference["samples"].as_u64().unwrap()).unwrap();
     let audio = wav(16_000, samples);
     let limits = DecodeLimits {

@@ -28,7 +28,6 @@ from sglang.srt.runtime_context import publish
 from sglang.srt.rust_server.multimodal import (  # noqa: E402
     RustMmAudioSpec,
     RustMmProcessor,
-    _resolve_qwen3_asr_spec,
     rust_mm_family_for,
 )
 from sglang.srt.server_args import ServerArgs
@@ -107,8 +106,13 @@ class TestRustMmGate(CustomTestCase):
             audio_token_id=32, audio_start_token_id=31, audio_end_token_id=33
         )
         host.model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(thinker_config=thinker)
+            hf_config=SimpleNamespace(
+                architectures=["Qwen3ASRForConditionalGeneration"],
+                model_type="qwen3_asr",
+                thinker_config=thinker,
+            )
         )
+        publish(ServerArgs(model_path="dummy", model_impl="sglang"), role="tokenizer")
         parallel = SimpleNamespace(nnodes=1, tp_size=1, pp_size=1, num_dp_ranks=1)
         disagg = SimpleNamespace(disaggregation_mode="null")
         mm = SimpleNamespace(mm_process_config={})
@@ -119,7 +123,7 @@ class TestRustMmGate(CustomTestCase):
             patch(f"{module}.get_mm", return_value=mm),
             envs.SGLANG_EXPERIMENTAL_RUST_AUDIO.override(True),
         ):
-            spec = _resolve_qwen3_asr_spec(host)
+            spec = host.resolve_spec()
             self.assertIsInstance(spec, RustMmAudioSpec)
             self.assertEqual((spec.audio_token_id, spec.max_frames), (32, 480_000))
             for obj, field, value, reason in (
@@ -137,10 +141,20 @@ class TestRustMmGate(CustomTestCase):
             ):
                 with self.subTest(field=field), patch.object(obj, field, value):
                     with self.assertLogs(module, level="WARNING") as log:
-                        self.assertIsNone(_resolve_qwen3_asr_spec(host))
+                        self.assertIsNone(host.resolve_spec())
                     self.assertIn(reason, log.output[0])
+            with (
+                patch(
+                    "sglang.srt.managers.multimodal_processor.get_mm_processor_cls",
+                    return_value=object,
+                ),
+                self.assertLogs(module, level="WARNING") as log,
+            ):
+                self.assertIsNone(host.resolve_spec())
+            self.assertIn("Python processor override", log.output[0])
+
             with envs.SGLANG_EXPERIMENTAL_RUST_AUDIO.override(False):
-                self.assertIsNone(_resolve_qwen3_asr_spec(host))
+                self.assertIsNone(host.resolve_spec())
 
 
 if __name__ == "__main__":

@@ -1301,11 +1301,11 @@ class RustServer:
         ext = cls._load_extension()
         if isinstance(spec, RustMmAudioSpec):
             return ext.MmSpec.qwen3_asr(
-                spec.audio_token_id,
-                spec.audio_start_id,
-                spec.audio_end_id,
-                spec.max_bytes,
-                spec.max_frames,
+                audio_token_id=spec.audio_token_id,
+                audio_start_id=spec.audio_start_id,
+                audio_end_id=spec.audio_end_id,
+                max_bytes=spec.max_bytes,
+                max_frames=spec.max_frames,
             )
         family = {"qwen_vl": ext.MmFamily.QwenVl}[spec.family]
         resample = {"aten_u8": ext.MmResample.AtenU8, "pil": ext.MmResample.Pil}[
