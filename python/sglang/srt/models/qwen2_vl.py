@@ -25,7 +25,7 @@
 
 import logging
 from array import array
-from functools import lru_cache, partial
+from functools import partial
 from typing import Iterable, List, Optional, Tuple, Type
 
 import torch
@@ -34,7 +34,6 @@ from einops import rearrange
 from transformers import Qwen2VLConfig
 from transformers.models.qwen2_vl.configuration_qwen2_vl import Qwen2VLVisionConfig
 
-from sglang.srt.hf_transformers import get_processor
 from sglang.srt.layers.activation import QuickGELU
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
@@ -388,9 +387,6 @@ class Qwen2VisionTransformer(nn.Module):
         # adapter
         x = self.merger(x)
         return x
-
-
-cached_get_processor = lru_cache(get_processor)
 
 
 class Qwen2VLForConditionalGeneration(nn.Module):
