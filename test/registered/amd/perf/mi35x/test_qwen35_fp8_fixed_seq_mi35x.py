@@ -1,10 +1,13 @@
 """MI35x fixed-sequence benchmark for Qwen3.5-397B-A17B FP8 with EAGLE MTP,
 one server cell per run.
 
-The owner's TP4 recipe (aiter unified attention, fp8 KV, page 16, EAGLE 3/1/4,
-AMD monokernel) caps --max-running-requests at the concurrency it is measured
-at, so each concurrency is its own server cell (``tp4-c<conc>``) and runs 1K/1K,
-8K/1K and 70K/300 on it. See ``sglang.test.amd.fixed_seq_common``.
+The owner's TP4 recipe (aiter unified attention, fp8 KV, page 16, EAGLE 3/1/4)
+caps --max-running-requests at the concurrency it is measured at, so each
+concurrency is its own server cell (``tp4-c<conc>``) and runs 1K/1K, 8K/1K and
+70K/300 on it. As in InferenceX's MI355X FP8 AgentX recipe
+(SemiAnalysisAI/InferenceX#5261), concurrency 1 to 8 adds the AMD monokernel,
+which serves steps of 1 to 8 running requests. See
+``sglang.test.amd.fixed_seq_common``.
 
 Registry: nightly-perf-test-8-gpu-amd-mi35x-qwen35-fp8-fixed-seq suite
 """
@@ -36,6 +39,11 @@ ENV = {
     "SGLANG_USE_AITER_UNIFIED_ATTN": "1",
     "SGLANG_USE_AITER": "1",
 }
+# Concurrency served by the monokernel; wider steps keep SGLang's forward.
+MONOKERNEL_MAX_CONC = 8
+# The monokernel's startup check sets this too; kept explicit as the
+# InferenceX recipe does.
+MONOKERNEL_ENV = {"SGLANG_ROCM_SMALLM_FP8_BS": "0"}
 
 
 def _server_args(conc: int) -> list:
@@ -66,18 +74,17 @@ def _server_args(conc: int) -> list:
         "4",
         "--page-size",
         "16",
-        "--enable-amd-monokernel",
-    ]
+    ] + (["--enable-amd-monokernel"] if conc <= MONOKERNEL_MAX_CONC else [])
 
 
 CELLS = {
     f"tp4-c{conc}": Cell(
         tp=4,
         other_args=_server_args(conc),
-        env=ENV,
+        env={**ENV, **MONOKERNEL_ENV} if conc <= MONOKERNEL_MAX_CONC else ENV,
         points=[(w, conc) for w in (WORKLOAD_1K1K, WORKLOAD_8K1K, WORKLOAD_70K300)],
     )
-    for conc in powers_of_two(4, 256)
+    for conc in [1, *powers_of_two(4, 256)]
 }
 
 
