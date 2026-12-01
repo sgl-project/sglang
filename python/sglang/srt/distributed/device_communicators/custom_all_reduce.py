@@ -526,7 +526,7 @@ def _allocator_settings() -> dict:
         return {}
     # torch only gained a direct getter for these in 2.12; the snapshot carries
     # them on every version the ROCm images ship.
-    return torch.cuda.memory._snapshot()["allocator_settings"]
+    return torch.cuda.memory._snapshot().get("allocator_settings", {})
 
 
 @contextmanager
