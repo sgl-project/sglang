@@ -2,6 +2,7 @@
 of any row count up to 16,384, table width and row-metadata offset reuse the warmed variants."""
 
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -86,6 +87,29 @@ class TestPrefillScheduleCompilesBeforeServing(CustomTestCase):
             )
         torch.cuda.synchronize()
         self.assertEqual(variants(), warm)
+
+    def test_page8_only_refresh_skips_the_warm_up(self):
+        # A page8 pool scores on the row-group kernel, which takes no fused schedule.
+        from sglang.kernels.ops.attention.dsv4 import fp4_indexer_schedule_hip as sched
+        from sglang.srt.layers.attention.dsv4.low_ratio_backend_hip import (
+            refresh_low_ratio_prefill_workspaces,
+        )
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        warmed = set(sched._warm_prefill_devices)
+        self.addCleanup(sched._warm_prefill_devices.update, warmed)
+        sched._warm_prefill_devices.clear()
+        meta = SimpleNamespace(
+            page_table=torch.zeros((4, 8), dtype=torch.int32, device=device)
+        )
+        refresh_low_ratio_prefill_workspaces(
+            {1: meta},
+            None,
+            extend_lens=None,
+            max_context_len=2048,
+            page8_ratios=frozenset({1}),
+        )
+        self.assertNotIn(device, sched._warm_prefill_devices)
 
 
 if __name__ == "__main__":

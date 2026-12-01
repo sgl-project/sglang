@@ -245,8 +245,6 @@ def refresh_low_ratio_prefill_workspaces(
     itself)."""
     previous = previous or {}
     workspaces = {}
-    for meta in metadata_by_ratio.values():
-        warm_prefill_schedule(meta.page_table.device)
     for ratio, meta in metadata_by_ratio.items():
         if ratio in page8_ratios:
             if extend_lens is not None:
@@ -259,6 +257,7 @@ def refresh_low_ratio_prefill_workspaces(
                     ),
                 )
             continue
+        warm_prefill_schedule(meta.page_table.device)
         workspaces[ratio] = prepare_fp4_prefill_workspace(
             meta.page_table,
             meta.compressed_seq_lens,
