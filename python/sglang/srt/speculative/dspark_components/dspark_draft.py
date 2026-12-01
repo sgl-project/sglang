@@ -691,10 +691,19 @@ class DraftBlockProposer:
         if draft_sampler is not None:
             draft_sampler.prepare_step(bs=bs, sampling_info=sampling_info)
         deferred_draft_kv = self.deferred_draft_kv
-        if before_forward is None and deferred_draft_kv is not None:
-            before_forward = deferred_draft_kv.before_draft_forward
         if before_forward is not None:
             before_forward(
+                graph_bs=(
+                    graph_runner.capture_bs[
+                        bisect.bisect_left(graph_runner.capture_bs, bs)
+                    ]
+                    if runs_graph
+                    else None
+                ),
+                reqs=batch.reqs,
+            )
+        elif deferred_draft_kv is not None:
+            deferred_draft_kv.before_draft_forward(
                 graph_bs=(
                     graph_runner.capture_bs[
                         bisect.bisect_left(graph_runner.capture_bs, bs)
@@ -707,7 +716,9 @@ class DraftBlockProposer:
         with torch.inference_mode():
             draft_out = self.draft_model_runner.forward(draft_forward_batch)
         # before_draft_forward took runs_graph as whether the graph writes the staging.
-        assert before_forward is None or draft_out.can_run_graph == runs_graph
+        assert (
+            before_forward is None and deferred_draft_kv is None
+        ) or draft_out.can_run_graph == runs_graph
         logits_output = draft_out.logits_output
         raw_hidden = logits_output.hidden_states
         if raw_hidden is None:
