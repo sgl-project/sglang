@@ -305,16 +305,12 @@ def _sanitize_stage(
 
 class VerifyStep(msgspec.Struct):
     """One target verify's sampling state, from `SamplingPipeline.plan_verify`:
-    the facts its fast paths read, the bound watermark, and what the stages read
-    from the draft tree, built after the target forward launches."""
+    the facts its fast paths read and the bound watermark."""
 
     batch: ScheduleBatch
     facts: SamplingFacts
     watermark: Optional[VerifyWatermark]
     watermark_full_mask: bool
-    grammar_mask: Optional[GrammarMask] = None
-    row_prefixes: Optional[List[List[int]]] = None
-    first_row_only_indices: Optional[torch.Tensor] = None
 
     @property
     def needs_host_tree(self) -> bool:
@@ -343,9 +339,10 @@ class VerifyStep(msgspec.Struct):
         (possibly a shard) and the batch's sampling info."""
         maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
         batch = self.batch
+        grammar_mask = row_prefixes = cut_indices = None
         if host_tree is not None:
             if self.facts.grammar:
-                self.grammar_mask = build_grammar_vocab_mask(
+                grammar_mask = build_grammar_vocab_mask(
                     reqs=batch.reqs,
                     tree=host_tree,
                     sampling_info=batch.sampling_info,
@@ -353,22 +350,22 @@ class VerifyStep(msgspec.Struct):
                     barrier=barrier,
                 )
             if self.facts.custom_logit_processor:
-                self.row_prefixes = host_tree.row_prefixes()
-                self.first_row_only_indices = first_row_only_indices(
-                    batch.sampling_info
-                )
+                row_prefixes = host_tree.row_prefixes()
+                cut_indices = first_row_only_indices(batch.sampling_info)
         maybe_detect_inf(logits_output.next_token_logits, "verify: target model logits")
         logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
         if self.facts.edits_logits and not batch.forward_mode.is_idle():
             logits, sampling_info = self._adjust(
                 logits_output.gather_vocab_shard(),
                 draft_tokens,
+                grammar_mask=grammar_mask,
+                row_prefixes=row_prefixes,
                 positions=positions,
                 tree=tree,
             )
         accept = accept_core(logits, sampling_info)
-        if self.first_row_only_indices is not None:
-            accept.restrict_to_first_row(self.first_row_only_indices)
+        if cut_indices is not None:
+            accept.restrict_to_first_row(cut_indices)
         self._commit(accept, logits_output=logits_output)
         return accept
 
@@ -377,6 +374,8 @@ class VerifyStep(msgspec.Struct):
         logits: torch.Tensor,
         draft_tokens: torch.Tensor,
         *,
+        grammar_mask: Optional[GrammarMask],
+        row_prefixes: Optional[List[List[int]]],
         positions: Optional[torch.Tensor] = None,
         tree: Optional[EagleVerifyInput] = None,
     ) -> Tuple[torch.Tensor, SamplingBatchInfo]:
@@ -398,7 +397,7 @@ class VerifyStep(msgspec.Struct):
             draft_tokens=draft_tokens,
             next_child=None if tree is None else tree.retrieve_next_token,
             next_sibling=None if tree is None else tree.retrieve_next_sibling,
-            grammar_mask=self.grammar_mask,
+            grammar_mask=grammar_mask,
         )
         verify_logits = logits
         if self.watermark is not None:
@@ -425,13 +424,13 @@ class VerifyStep(msgspec.Struct):
                 sampling_info, self.watermark.request_filtered_rows
             )
         if self.facts.custom_logit_processor:
-            assert self.row_prefixes is not None, "verify needs the draft row prefixes"
+            assert row_prefixes is not None, "verify needs the draft row prefixes"
             _custom_logit_processor_stage(
                 verify_logits,
                 sampling_info,
                 logprob_logits=None if verify_logits is logits else logits,
                 rows_per_request=draft_tokens.shape[1],
-                row_prefixes=self.row_prefixes,
+                row_prefixes=row_prefixes,
             )
         _sanitize_stage(
             verify_logits, logprob_logits=None if verify_logits is logits else logits

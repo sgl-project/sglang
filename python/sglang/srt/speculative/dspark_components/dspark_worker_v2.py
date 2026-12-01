@@ -1287,7 +1287,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             if folded_accept or region_accept is not None:
                 # Both graph paths require that no stage edits the logits, so
                 # run never cuts the accept they committed.
-                assert verify.first_row_only_indices is None
+                assert not verify.facts.edits_logits
             if region_accept is not None:
                 return region_accept
             return self._verify_executor.accept_and_finalize(

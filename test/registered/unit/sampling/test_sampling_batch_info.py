@@ -170,10 +170,9 @@ class TestSamplingPipelineOrder(CustomTestCase):
         )
 
     def test_verify_runs_the_watermark_before_the_custom_processor(self):
-        """Verify probes the target's logits, also without a host tree, then runs
-        sampling's order; the custom processor, with the rows' draft prefixes,
-        and sanitize also process the unwatermarked logits the watermark keeps
-        for the logprobs."""
+        """Verify probes the target's logits, then runs sampling's order; the
+        custom processor, with the rows' draft prefixes, and sanitize also
+        process the unwatermarked logits the watermark keeps for the logprobs."""
         events = []
         logits = torch.zeros(2, 4)
         watermarked = torch.zeros(2, 4)
@@ -186,7 +185,8 @@ class TestSamplingPipelineOrder(CustomTestCase):
         step = VerifyStep(
             batch=SimpleNamespace(
                 sampling_info=_make_info(
-                    facts=SamplingFacts(custom_logit_processor=True)
+                    facts=SamplingFacts(custom_logit_processor=True),
+                    custom_logit_processor={},
                 ),
                 req_pool_indices=None,
                 return_logprob=False,
@@ -199,7 +199,6 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 commit=lambda accept: None,
             ),
             watermark_full_mask=True,
-            row_prefixes=row_prefixes,
         )
 
         accepted = []
@@ -245,7 +244,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 SimpleNamespace(
                     next_token_logits=logits, gather_vocab_shard=lambda: logits
                 ),
-                host_tree=None,
+                host_tree=SimpleNamespace(row_prefixes=lambda: row_prefixes),
                 barrier=None,
                 draft_tokens=torch.zeros(1, 2, dtype=torch.long),
                 accept_core=accept_core,

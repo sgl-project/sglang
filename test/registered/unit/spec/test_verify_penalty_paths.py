@@ -66,23 +66,22 @@ def _row_counts(logits, tokens):
     return (-logits[:, tokens]).round().long().tolist()
 
 
-def _verify(batch, grammar_mask=None):
+def _verify(batch):
     return VerifyStep(
         batch=batch,
         facts=batch.sampling_info.facts,
         watermark=None,
         watermark_full_mask=True,
-        grammar_mask=grammar_mask,
     )
 
 
-def _run(verify, verify_input, logits_output):
+def _run(verify, verify_input, logits_output, host_tree=None):
     """`VerifyStep.run` up to its accept: each test stops inside the stages."""
     verify.run(
         logits_output,
         draft_tokens=verify_input.draft_token.reshape(-1, verify_input.draft_token_num),
         tree=verify_input,
-        host_tree=None,
+        host_tree=host_tree,
         barrier=None,
         accept_core=None,
     )
@@ -158,7 +157,7 @@ class TestVerifyPenaltyPaths(CustomTestCase):
 
         seen = []
         info.facts = SamplingFacts(
-            all_greedy=True, any_greedy=True, custom_logit_processor=True
+            all_greedy=True, any_greedy=True, grammar=True, custom_logit_processor=True
         )
         info.custom_params = [{"req": 0}, {"req": 1}]
         info.custom_logit_processor = {
@@ -172,16 +171,20 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         )
         batch = SimpleNamespace(
             device="cpu",
+            reqs=None,
             sampling_info=info,
             forward_mode=SimpleNamespace(is_idle=lambda: False),
         )
         logits_output = LogitsProcessorOutput(next_token_logits=logits)
-        verify = _verify(batch, grammar_mask)
-        verify.row_prefixes = HostVerifyTree.from_host(
-            next_child, next_sibling, verify_tokens
-        ).row_prefixes()
-        with self.assertRaises(_Stop):
-            _run(verify, verify_input, logits_output)
+        host_tree = HostVerifyTree.from_host(next_child, next_sibling, verify_tokens)
+        with (
+            patch(
+                "sglang.srt.sampling.sampling_pipeline.build_grammar_vocab_mask",
+                return_value=grammar_mask,
+            ),
+            self.assertRaises(_Stop),
+        ):
+            _run(_verify(batch), verify_input, logits_output, host_tree=host_tree)
         self.assertEqual(len(seen), 1)
         self.assertTrue(torch.equal(seen[0][0], expected[width:]))
         self.assertEqual(
