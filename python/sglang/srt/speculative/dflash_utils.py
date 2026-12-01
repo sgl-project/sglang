@@ -30,6 +30,11 @@ from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
 from sglang.srt.utils import is_cuda, is_npu
 
 _is_cuda = is_cuda()
+_is_npu = is_npu()
+
+if _is_npu:
+    from sgl_kernel_npu.operators import sampler as npu_sampler_ops
+
 if _is_cuda:
     from sglang.kernels.ops.speculative.dflash_simulated_accept import (
         dflash_simulated_accept,
@@ -58,7 +63,7 @@ _DFLASH_VERIFY_SKIP_CUSTOM_MASK_BACKENDS = frozenset(
 
 # DFlash does not run sampling verify on NPU, even where the op exists.
 _DFLASH_SAMPLING_VERIFY_AVAILABLE = (
-    tree_speculative_sampling_target_only is not None and not is_npu()
+    tree_speculative_sampling_target_only is not None and not _is_npu
 )
 
 
@@ -72,13 +77,18 @@ def _dflash_npu_top_k_top_p_renorm_prob(
     top_ks: Optional[torch.Tensor] = None,
     top_ps: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
-    if not is_npu() or probs.device.type != "npu":
+    if not _is_npu or probs.device.type != "npu":
         return None
     try:
         import torch_npu
     except ImportError:
         return None
     if not hasattr(torch_npu, "npu_top_k_top_p"):
+        return None
+
+    from sglang.srt.hardware_backend.npu.utils import is_npu_op_supported
+
+    if not is_npu_op_supported(npu_sampler_ops.top_k_top_p):
         return None
 
     logits = probs.log()
@@ -96,7 +106,7 @@ def _dflash_npu_top_k_top_p_renorm_prob(
         torch.all((npu_top_ks >= 1) & (npu_top_ks <= 1024)).item()
     ):
         return None
-    filtered_logits = torch_npu.npu_top_k_top_p(logits, npu_top_ps, npu_top_ks)
+    filtered_logits = npu_sampler_ops.top_k_top_p(logits, npu_top_ps, npu_top_ks)
     return filtered_logits.softmax(dim=-1)
 
 
