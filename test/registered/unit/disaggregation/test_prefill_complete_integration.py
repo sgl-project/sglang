@@ -644,7 +644,7 @@ class TestAllocationIntegration(CustomTestCase):
         # This is the existing metadata-received transition, not readiness.
         self.prefill.update_status(1, KVPoll.WaitingForInput)
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
-        scheduler.send_kv.assert_called_once_with(req, last=True)
+        scheduler.send_kv.assert_called_once_with(req)
         self.assertFalse(req.pending_bootstrap)
 
     def test_parked_prefill_reclaims_only_one_slot(self):
@@ -849,7 +849,7 @@ class TestAllocationIntegration(CustomTestCase):
         )
         self.pp_step(schedulers)
         for scheduler, req in zip(schedulers, reqs):
-            scheduler.send_kv.assert_called_once_with(req, last=True)
+            scheduler.send_kv.assert_called_once_with(req)
             self.assertFalse(req.pending_bootstrap)
             self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
 

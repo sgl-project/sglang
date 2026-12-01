@@ -195,7 +195,7 @@ def _drive(
             scheduler.process_prefill_chunk(last_batch=None, running_batch=running)
         else:
             scheduler.checkpoint_disagg_prefill(req)
-            scheduler.send_kv(req, last=True)
+            scheduler.send_kv(req)
         steps.append(
             SimpleNamespace(
                 freed=set(allocator.freed),
@@ -289,26 +289,25 @@ class TestPrefillSendProtection(CustomTestCase):
                 )
 
     def test_send_boundaries(self):
-        # end, last, sharing, skip_insert, protected, start, staging, expected
+        # end, sharing, skip_insert, protected, start, staging, expected; end 31
+        # reaches the input's end, so that send is the last.
         cases = [
-            (None, False, True, False, 11, 0, False, 8),
-            (20, False, True, False, 11, 0, False, 8),
-            (8, False, True, False, 20, 0, False, 8),
-            (None, False, True, False, 24, 0, False, 24),
-            (None, False, True, False, 0, 0, False, 0),
-            (None, False, True, False, 4, 12, False, 12),
-            (None, False, False, False, 0, 0, False, 24),
-            (None, False, True, True, 0, 0, False, 24),
-            (31, True, True, False, 0, 0, False, 31),
-            (None, False, True, False, 19, 4, True, 12),
-            (None, False, True, False, 7, 4, True, 4),
-            (31, True, True, False, 0, 4, True, 31),
+            (None, True, False, 11, 0, False, 8),
+            (20, True, False, 11, 0, False, 8),
+            (8, True, False, 20, 0, False, 8),
+            (None, True, False, 24, 0, False, 24),
+            (None, True, False, 0, 0, False, 0),
+            (None, True, False, 4, 12, False, 12),
+            (None, False, False, 0, 0, False, 24),
+            (None, True, True, 0, 0, False, 24),
+            (31, True, False, 0, 0, False, 31),
+            (None, True, False, 19, 4, True, 12),
+            (None, True, False, 7, 4, True, 4),
+            (31, True, False, 0, 4, True, 31),
         ]
-        for end, last, sharing, skip, protected, start, staging, expected in cases:
+        for end, sharing, skip, protected, start, staging, expected in cases:
             with (
-                self.subTest(
-                    case=(end, last, sharing, skip, protected, start, staging)
-                ),
+                self.subTest(case=(end, sharing, skip, protected, start, staging)),
                 get_context().override_server_args(page_size=4, chunked_prefill_size=8),
             ):
                 req = Req("boundary", None, array("q", range(31)), SamplingParams())
@@ -331,23 +330,24 @@ class TestPrefillSendProtection(CustomTestCase):
                     SimpleNamespace(req_to_token=torch.arange(32).reshape(1, -1)),
                 )
                 scheduler.enable_staging = staging
-                scheduler.send_kv(req, last=last, end_idx=end)
+                scheduler.send_kv(req, end_idx=end)
                 self.assertEqual(req.start_send_idx, expected)
                 pages = [p for send in sender.sends for p in send]
                 self.assertEqual(pages, list(range(start // 4, (expected + 3) // 4)))
 
     def test_empty_send_goes_out_only_when_last(self):
         # The last send carries the metadata and state, and the sender concludes
-        # on it, so it goes out even with no pages left.
-        for last, sends in ((False, []), (True, [[]])):
+        # on it, so it goes out even with no pages left. Everything up to
+        # extend_end is already sent; 31 is the input's end.
+        for extend_end, sends in ((24, []), (31, [[]])):
             with (
-                self.subTest(last=last),
+                self.subTest(extend_end=extend_end),
                 get_context().override_server_args(page_size=4, chunked_prefill_size=8),
             ):
-                req = Req("empty", None, array("q", range(24)), SamplingParams())
+                req = Req("empty", None, array("q", range(31)), SamplingParams())
                 req.kv.req_pool_idx = 0
-                req.extend_end = 24
-                req.start_send_idx = req.disagg_decode_prefix_len = 24
+                req.extend_end = extend_end
+                req.start_send_idx = req.disagg_decode_prefix_len = extend_end
                 req.disagg_kv_sender = sender = _Sender()
                 scheduler = _scheduler(
                     SimpleNamespace(supports_prefix_sharing=lambda: False),
@@ -360,7 +360,7 @@ class TestPrefillSendProtection(CustomTestCase):
                     ),
                     SimpleNamespace(req_to_token=torch.arange(32).reshape(1, -1)),
                 )
-                scheduler.send_kv(req, last=last)
+                scheduler.send_kv(req)
                 self.assertEqual(sender.sends, sends)
 
     def test_unaligned_decode_prefix_fails_the_room(self):

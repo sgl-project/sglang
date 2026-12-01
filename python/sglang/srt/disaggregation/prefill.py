@@ -1422,7 +1422,7 @@ class SchedulerDisaggregationPrefillMixin:
                 ):
                     req.disagg_kv_sender.mark_prefill_complete()
                 if not req.pending_bootstrap:
-                    self.send_kv(req, last=True)
+                    self.send_kv(req)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
@@ -1469,7 +1469,7 @@ class SchedulerDisaggregationPrefillMixin:
                     assert req.metadata_buffer_index >= 0, (
                         f"Req {req.rid} does not have metadata buffer allocated"
                     )
-                    self.send_kv(req, last=False, end_idx=req.end_send_idx)
+                    self.send_kv(req, end_idx=req.end_send_idx)
                 req.time_stats.set_last_chunked_prefill_finish_time()
 
         if auxiliary_output is not None:
@@ -1558,7 +1558,7 @@ class SchedulerDisaggregationPrefillMixin:
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
                 if self.handle_pending_bootstrap(req, poll):
-                    self.send_kv(req, last=True)
+                    self.send_kv(req)
                 elif (
                     poll == KVPoll.Bootstrapping
                     and get_disagg().disaggregation_decode_allocation_policy
@@ -1830,7 +1830,7 @@ class SchedulerDisaggregationPrefillMixin:
         """
         for req, poll in zip(parked, polls, strict=True):
             if self.handle_pending_bootstrap(req, poll):
-                self.send_kv(req, last=True)
+                self.send_kv(req)
 
     def process_prefill_chunk(
         self: Scheduler,
@@ -1922,21 +1922,18 @@ class SchedulerDisaggregationPrefillMixin:
             ev = self.device_module.Event()
             ev.record(self.forward_stream)
             req.disagg_kv_sender._early_send_wait_event = ev
-        self.send_kv(req, last=False, end_idx=cached_end)
+        self.send_kv(req, end_idx=cached_end)
 
-    def send_kv(
-        self,
-        req: Req,
-        last: bool = False,
-        end_idx: Optional[int] = None,
-    ) -> None:
+    def send_kv(self, req: Req, end_idx: Optional[int] = None) -> None:
+        """Send the request's KV computed so far, or up to end_idx. The send that
+        reaches the end of the input is the request's last."""
+        if end_idx is None:
+            end_idx = min(req.extend_end, len(req.origin_input_ids))
         computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
-        if last and computer is not None:
+        if computer is not None and end_idx == len(req.origin_input_ids):
             if is_health_check_req(req):
                 digest = signature = 0
             else:
-                if end_idx is None:
-                    end_idx = min(req.extend_end, len(req.origin_input_ids))
                 # Only the pages this prefill sends; decode digests the same
                 # range of its row, past the prefix it promised at bootstrap.
                 start_idx = req.disagg_decode_prefix_len
@@ -1949,24 +1946,17 @@ class SchedulerDisaggregationPrefillMixin:
                 digest = computer.compute(page_indices_gpu, state_indices)
                 signature = self.disagg_prefill_bootstrap_queue.kv_checksum_signature
             self.disagg_metadata_buffers.set_kv_checksum(req, digest, signature)
-        self._send_kv(req, last=last, end_idx=end_idx)
+        self._send_kv(req, end_idx)
 
-    def _send_kv(
-        self: Scheduler,
-        req: Req,
-        last: bool = False,
-        end_idx: Optional[int] = None,
-    ) -> None:
+    def _send_kv(self: Scheduler, req: Req, end_idx: int) -> None:
         """Send the request's KV from start_send_idx up to end_idx to decode. A
-        send that is not the last stops at the protected prefix and a page
-        boundary; the last send carries all KV not yet sent, with its metadata
-        and state."""
+        send ending before the input does stops at the protected prefix and a
+        page boundary; the last send, ending at the input's end, carries all KV
+        not yet sent, with its metadata and state."""
         page_size = self.token_to_kv_pool_allocator.page_size
         start_idx = req.start_send_idx
         transfer_input_len = len(req.origin_input_ids)
-        end_idx = (
-            end_idx if end_idx is not None else min(req.extend_end, transfer_input_len)
-        )
+        last = end_idx == transfer_input_len
 
         if not last:
             end_idx = clamp_kv_send_end(req, self.tree_cache, end_idx=end_idx)

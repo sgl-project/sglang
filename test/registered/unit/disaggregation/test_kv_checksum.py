@@ -414,7 +414,7 @@ class TestPrefillChecksum(unittest.TestCase):
                 lambda *args, **kwargs: None,
             ),
         ):
-            sched.send_kv(req, last=True)
+            sched.send_kv(req)
         return page_indices
 
     def test_health_check_clears_metadata_checksum(self):

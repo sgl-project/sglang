@@ -891,9 +891,9 @@ class TestPrefillResultPolling(CustomTestCase):
                 self.assertEqual(
                     scheduler.send_kv.call_args_list,
                     [
-                        call(req, last=False, end_idx=4),
-                        call(req, last=False, end_idx=8),
-                        call(req, last=True),
+                        call(req, end_idx=4),
+                        call(req, end_idx=8),
+                        call(req),
                     ],
                 )
                 # Pause must not take a cache snapshot that resume repeats.
@@ -993,7 +993,7 @@ class TestPrefillResultPolling(CustomTestCase):
                     scheduler.result_processes,
                     {b.forward_iter: 1 for b in [*chunks, other]},
                 )
-                scheduler.send_kv.assert_called_once_with(other.reqs[0], last=True)
+                scheduler.send_kv.assert_called_once_with(other.reqs[0])
 
     def _run_ranks(self, worker, world_size, *args):
         context = multiprocessing.get_context("spawn")
@@ -1080,9 +1080,7 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                     with self.assertRaises(_ForwardLaunched):
                         Scheduler.run_batch(scheduler, batch)
                 if expect_send:
-                    scheduler.send_kv.assert_called_once_with(
-                        req, last=False, end_idx=128
-                    )
+                    scheduler.send_kv.assert_called_once_with(req, end_idx=128)
                 else:
                     scheduler.send_kv.assert_not_called()
 
