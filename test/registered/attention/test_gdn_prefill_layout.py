@@ -226,16 +226,20 @@ class TestGdnPrefillLayout(CustomTestCase):
 
     def test_fused_prepare_matches_reference(self):
         # Production passes a [T, qkv_dim] transpose of [qkv_dim, T].
-        # Cases cover Qwen3.5 TP2, fp16, non-power-of-two heads, and empty input.
+        # Cases cover Qwen3.5 TP2, Qwen3.8-Flash-Next TP2/TP8 (three value heads
+        # per Q/K head, six value heads at TP8), fp16, non-power-of-two heads, and
+        # empty input.
         cases = (
-            (torch.bfloat16, 8, 17),
-            (torch.float16, 2, 33),
-            (torch.bfloat16, 6, 17),
-            (torch.bfloat16, 8, 0),
+            (torch.bfloat16, 8, 32, 17),
+            (torch.float16, 2, 8, 33),
+            (torch.bfloat16, 6, 24, 17),
+            (torch.bfloat16, 8, 24, 17),
+            (torch.bfloat16, 2, 6, 33),
+            (torch.bfloat16, 8, 32, 0),
         )
-        for dtype, num_qk, tokens in cases:
-            with self.subTest(dtype=dtype, num_qk=num_qk, tokens=tokens):
-                num_v, head = 4 * num_qk, self.HEAD_DIM
+        for dtype, num_qk, num_v, tokens in cases:
+            with self.subTest(dtype=dtype, num_qk=num_qk, num_v=num_v, tokens=tokens):
+                head = self.HEAD_DIM
                 qkv_dim = (2 * num_qk + num_v) * head
                 mixed_qkv = torch.randn(qkv_dim, tokens, dtype=dtype, device="cuda").T
                 b, a = torch.randn(tokens, 2 * num_v, dtype=dtype, device="cuda").chunk(
@@ -277,37 +281,63 @@ class TestGdnContracts(CustomTestCase):
     """Protect launch geometry and the split/chunk normalization contract."""
 
     def test_amd_grid_and_sequence_length_selectors(self):
+        env_names = (
+            "SGLANG_GDN_CHUNK_H_BV",
+            "SGLANG_GDN_CHUNK_H_NUM_WARPS",
+            "SGLANG_GDN_CHUNK_H_NUM_STAGES",
+        )
         with (
             mock.patch.dict(os.environ, {}, clear=False),
             mock.patch.object(chunk_delta_h, "_num_compute_units", return_value=256),
-            mock.patch.object(
-                chunk_delta_h, "_supports_chunk_h_three_stages", return_value=True
-            ),
+            mock.patch.object(chunk_delta_h, "GDN_CHUNK_H_BV", 32),
+            mock.patch.object(chunk_delta_h, "GDN_CHUNK_H_NUM_WARPS", 4),
+            mock.patch.object(chunk_delta_h, "GDN_CHUNK_H_NUM_STAGES", 2),
+            mock.patch.object(chunk_delta_h, "_is_gfx950", return_value=True),
         ):
-            os.environ.pop("SGLANG_GDN_CHUNK_H_BV", None)
-            os.environ.pop("SGLANG_GDN_CHUNK_H_NUM_STAGES", None)
+            for name in env_names:
+                os.environ.pop(name, None)
             select = chunk_delta_h._select_chunk_h_config
+            # (N, H, V, NT, is_varlen, device) -> (BV, num_warps, num_stages).
+            # Qwen3.8-Flash-Next at TP1/TP2/TP8 and Qwen3.5-397B at TP2 / one
+            # 16K chunk, a batch of four 2K chunks, short batches and a
+            # non-varlen sequence.
             self.assertEqual(
                 [
                     select(*args)
                     for args in (
-                        (1, 32, 8, 32, False, 0),
-                        (1, 32, 12, 32, False, 0),
-                        (1, 32, 128, 31, False, 0),
-                        (2, 32, 128, 32, False, 0),
-                        (4, 32, 128, 124, True, 0),
+                        (1, 48, 128, 256, True, 0),
+                        (4, 48, 128, 128, True, 0),
+                        (1, 24, 128, 256, True, 0),
+                        (8, 6, 128, 32, True, 0),
+                        (1, 32, 128, 256, True, 0),
                         (4, 32, 128, 128, True, 0),
+                        (1, 32, 128, 31, False, 0),
                     )
                 ],
-                [(16, 3), (16, 3), (16, 2), (32, 3), (64, 2), (64, 3)],
+                [
+                    (32, 2, 3),
+                    (64, 4, 2),
+                    (16, 4, 3),
+                    (32, 2, 2),
+                    (16, 4, 3),
+                    (64, 4, 3),
+                    (16, 4, 2),
+                ],
             )
-            # Non-gfx950 targets (e.g. MI300 CI) must stay at 2 stages so the
-            # long-prompt launch fits in 64 KiB LDS.
-            with mock.patch.object(
-                chunk_delta_h, "_supports_chunk_h_three_stages", return_value=False
-            ):
-                self.assertEqual(select(1, 32, 8, 32, False, 0), (16, 2))
-                self.assertEqual(select(4, 32, 128, 128, True, 0), (64, 2))
+            # Explicit overrides win on every target.
+            os.environ.update(
+                SGLANG_GDN_CHUNK_H_BV="64",
+                SGLANG_GDN_CHUNK_H_NUM_WARPS="8",
+                SGLANG_GDN_CHUNK_H_NUM_STAGES="1",
+            )
+            self.assertEqual(select(1, 48, 128, 256, True, 0), (64, 8, 1))
+            for name in env_names:
+                os.environ.pop(name)
+            # Other targets (e.g. MI300 CI) keep the configured default, which
+            # fits the long-prompt launch in 64 KiB LDS.
+            with mock.patch.object(chunk_delta_h, "_is_gfx950", return_value=False):
+                self.assertEqual(select(1, 32, 128, 256, True, 0), (32, 4, 2))
+                self.assertEqual(select(4, 32, 128, 128, True, 0), (32, 4, 2))
 
     def _forwarded_norm_switch(self, **kwargs) -> bool:
         from sglang.srt.layers.attention.linear.kernels import gdn_triton

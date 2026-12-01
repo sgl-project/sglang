@@ -36,10 +36,7 @@ def _num_compute_units(device_index: int) -> int:
 
 
 @functools.lru_cache(maxsize=None)
-def _supports_chunk_h_three_stages(device_index: int) -> bool:
-    # MI300 CI (gfx942) OOMs shared memory at num_stages=3 (67584 > 65536).
-    # Keep the longer-sequence staging only on gfx950 (MI355X), where the
-    # measured Qwen3.5 prefill configs fit.
+def _is_gfx950(device_index: int) -> bool:
     props = torch.cuda.get_device_properties(device_index)
     arch = getattr(props, "gcnArchName", "") or getattr(props, "name", "")
     return "gfx950" in arch
@@ -47,29 +44,41 @@ def _supports_chunk_h_three_stages(device_index: int) -> bool:
 
 def _select_chunk_h_config(
     N: int, H: int, V: int, NT: int, is_varlen: bool, device_index: int
-) -> tuple[int, int]:
-    """Select the ROCm GDN launch geometry."""
-    bv_env = os.getenv("SGLANG_GDN_CHUNK_H_BV")
-    if bv_env is None:
-        target = _num_compute_units(device_index)
+) -> tuple[int, int, int]:
+    """Select the ROCm GDN `chunk_h` launch geometry as (BV, num_warps, num_stages).
+
+    Other targets keep the configured default (BV 32, 4 warps, 2 stages); MI300
+    also needs it to fit three stages in 64 KiB LDS. On gfx950 the grid is
+    (cdiv(V, BV), N * H) and every program re-reads k and w for its V slice, so
+    BV is the widest tile that still fills three quarters of the CUs. Narrower
+    tiles only add redundant loads, wider ones leave CUs idle. A long recurrence
+    on a grid that does not already fill the device takes three stages, and the
+    BV=32 tile runs best on two warps.
+    """
+    BV, num_warps, num_stages = (
+        GDN_CHUNK_H_BV,
+        GDN_CHUNK_H_NUM_WARPS,
+        GDN_CHUNK_H_NUM_STAGES,
+    )
+    if _is_gfx950(device_index):
+        num_cus = _num_compute_units(device_index)
         candidates = [bv for bv in _CHUNK_H_BV_CANDIDATES if bv <= V] or [16]
         BV = next(
-            (bv for bv in candidates if triton.cdiv(V, bv) * N * H >= target),
+            (bv for bv in candidates if triton.cdiv(V, bv) * N * H >= num_cus * 3 // 4),
             candidates[-1],
         )
-    else:
-        BV = int(bv_env)
-    stages_env = os.getenv("SGLANG_GDN_CHUNK_H_NUM_STAGES")
-    if stages_env is None:
         chunks_per_seq = NT // max(N, 1) if is_varlen else NT
-        num_stages = (
-            3
-            if chunks_per_seq >= 32 and _supports_chunk_h_three_stages(device_index)
-            else 2
-        )
-    else:
+        programs = triton.cdiv(V, BV) * N * H
+        num_warps = 2 if BV == 32 else 4
+        num_stages = 3 if chunks_per_seq >= 32 and programs <= num_cus else 2
+    # Explicit overrides win over the tuned choice.
+    if (bv_env := os.getenv("SGLANG_GDN_CHUNK_H_BV")) is not None:
+        BV = int(bv_env)
+    if (warps_env := os.getenv("SGLANG_GDN_CHUNK_H_NUM_WARPS")) is not None:
+        num_warps = int(warps_env)
+    if (stages_env := os.getenv("SGLANG_GDN_CHUNK_H_NUM_STAGES")) is not None:
         num_stages = int(stages_env)
-    return BV, num_stages
+    return BV, num_warps, num_stages
 
 
 @triton.autotune(
@@ -413,15 +422,11 @@ def chunk_gated_delta_rule_fwd_h(
     v_new = torch.empty_like(u) if save_new_value else None
 
     if is_hip() and g is not None:
-        BV, num_stages = _select_chunk_h_config(
+        BV, num_warps, num_stages = _select_chunk_h_config(
             N, H, V, NT, cu_seqlens is not None, k.device.index
         )
         kernel = chunk_gated_delta_rule_fwd_kernel_h_blockdim64.fn
-        launch_kwargs = dict(
-            BV=BV,
-            num_warps=GDN_CHUNK_H_NUM_WARPS,
-            num_stages=num_stages,
-        )
+        launch_kwargs = dict(BV=BV, num_warps=num_warps, num_stages=num_stages)
     else:
         kernel, launch_kwargs = chunk_gated_delta_rule_fwd_kernel_h_blockdim64, {}
 
