@@ -27,15 +27,20 @@ from torch.utils._pytree import tree_flatten, tree_map_only
 from sglang.kernels.ops.memory.small_field_copy import SmallFieldCopyPlan
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
-from sglang.srt.speculative.eagle_worker_common import (
+from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
-    make_post_verify_io,
 )
+from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_pipeline import VerifyStep
+from sglang.srt.sampling.verify_accept import VerifyAccept
+from sglang.srt.speculative.eagle_utils import eagle_sample
 
 if TYPE_CHECKING:
+    from sglang.kernels.plugin_kernels.nvidia.spec import LocalKeysFn
     from sglang.srt.managers.schedule_batch import ScheduleBatch
-    from sglang.srt.sampling.sampling_pipeline import VerifyRoute
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +51,14 @@ _NUM_WARMUP = 2
 _MAX_POST_VERIFY_STATES = 64
 # SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD: a round's inputs and its forced length staged in one launch.
 _ONE_LAUNCH_LOAD = envs.SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD.get()
+
+
+class PostVerifyGraphAccept(VerifyAccept, frozen=True, kw_only=True):
+    """A tree accept plus the commit outputs the graphs also computed."""
+
+    new_seq_lens: torch.Tensor
+    bonus_tokens: torch.Tensor
+    prepared_draft_extend_inputs: Optional[tuple]
 
 
 class EaglePostVerifyGraphs:
@@ -73,23 +86,22 @@ class EaglePostVerifyGraphs:
         self,
         *,
         batch: ScheduleBatch,
-        route: VerifyRoute,
         verify_input: Any,
         logits_output: Any,
         can_run_cuda_graph: bool,
         max_top_k: Optional[int] = None,
-    ) -> Optional[tuple]:
-        """(predict, accept_lens, accept_index, new_seq_lens, bonus_tokens,
-        draft-extend inputs) from the post-verify graphs, or None when SGLang's
-        sampling and commit run eagerly. max_top_k: the compact top-k branch's
-        support (compact_verify_max_top_k), None for the dense branch."""
+    ) -> Optional[PostVerifyGraphAccept]:
+        """The accept and commit outputs from the post-verify graphs, or None
+        when the eager accept runs instead. max_top_k: the compact top-k
+        branch's support (compact_verify_max_top_k), None for the dense
+        branch."""
         self.join()
         key = self._key(
-            batch, route, verify_input, logits_output, can_run_cuda_graph, max_top_k
+            batch, verify_input, logits_output, can_run_cuda_graph, max_top_k
         )
         if key is None:
             return None
-        return self._graphs.run(
+        outputs = self._graphs.run(
             key=key,
             inputs=_post_verify_inputs(
                 batch, verify_input, self._verify_state_slots(batch)
@@ -98,6 +110,17 @@ class EaglePostVerifyGraphs:
                 staged, batch, verify_input, logits_output, max_top_k
             ),
             sim_max_len=verify_input.max_tree_depth,
+        )
+        if outputs is None:
+            return None
+        predict, accept_lens, accept_index, new_seq_lens, bonus_tokens, extend = outputs
+        return PostVerifyGraphAccept(
+            tokens=predict,
+            accept_lens=accept_lens,
+            accept_index=accept_index,
+            new_seq_lens=new_seq_lens,
+            bonus_tokens=bonus_tokens,
+            prepared_draft_extend_inputs=extend,
         )
 
     def _verify_state_slots(self, batch: ScheduleBatch) -> Optional[ForwardStateSlots]:
@@ -130,7 +153,6 @@ class EaglePostVerifyGraphs:
     def _key(
         self,
         batch: ScheduleBatch,
-        route: VerifyRoute,
         verify_input: Any,
         logits_output: Any,
         can_run_cuda_graph: bool,
@@ -145,10 +167,10 @@ class EaglePostVerifyGraphs:
             or verify_input.topk != 1
             or batch.hisparse_coordinator is not None
             or verify_input.draft_probs is not None
-            or route.adjusts_logits
-            # the replayed sampling view carries no seeds and no min-p
-            or info.sampling_seed is not None
-            or info.need_min_p_sampling
+            or info.facts.edits_logits
+            # the replayed sampling info carries no seeds and no min-p
+            or info.facts.seeded
+            or info.facts.need_min_p
             # compute_spec_logprobs reads the gathered logits off logits_output
             or (
                 batch.return_logprob
@@ -158,9 +180,9 @@ class EaglePostVerifyGraphs:
             return None
         return (
             len(batch.seq_lens),
-            bool(info.is_all_greedy),
-            bool(info.need_top_k_sampling),
-            bool(info.need_top_p_sampling),
+            bool(info.facts.all_greedy),
+            bool(info.facts.need_top_k),
+            bool(info.facts.need_top_p),
             max_top_k,
             SIMULATE_ACC_LEN > 0,
             batch.mamba_track_indices is not None,
@@ -187,9 +209,14 @@ class EaglePostVerifyGraphs:
             num_requests=len(batch.seq_lens),
             tokens_per_request=verify_input.draft_token_num,
             max_tree_depth=verify_input.max_tree_depth,
-            is_all_greedy=bool(info.is_all_greedy),
-            need_top_k=bool(info.need_top_k_sampling),
-            need_top_p=bool(info.need_top_p_sampling),
+            # Only the facts the key holds: a replay never reads the capture
+            # round's any_greedy, npu eligibility, or max_top_k (the slot's own
+            # max_top_k below is the compact target support's bound).
+            facts=SamplingFacts(
+                all_greedy=info.facts.all_greedy,
+                need_top_k=info.facts.need_top_k,
+                need_top_p=info.facts.need_top_p,
+            ),
             max_top_k=max_top_k,
             unused_sampling_tensor=torch.empty(0, device=batch.device),
             return_logprob=bool(batch.return_logprob),
@@ -212,7 +239,7 @@ class EaglePostVerifyGraphs:
         from sglang.kernels.ops.speculative.eagle import prepare_verify_commit_outputs
 
         predict, accept_lens, accept_index = _sample(
-            slot, self._speculative_runtime_hooks
+            slot, self._speculative_runtime_hooks.local_keys
         )
         new_seq_lens, bonus_tokens, commit_steps, draft_extend_inputs = (
             prepare_verify_commit_outputs(
@@ -264,30 +291,25 @@ class EaglePostVerifyGraphs:
         )
 
 
-def _sample(slot: SimpleNamespace, speculative_runtime_hooks: Any) -> tuple:
-    """Run post-verify through the same bound strategy as the eager path."""
-
+def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
+    """eagle_sample over the slot's staged inputs with the hooks' local keys."""
     staged = slot.staged
     unused = slot.unused_sampling_tensor
     # Only the staged tensors change between replays. Keys exclude min-p,
     # watermark and seeded rounds, and greedy keys read no sampling tensor, so the
     # remaining fields are empty or None: a reader fails rather than seeing the
     # capture round's values.
-    assert slot.is_all_greedy or "temperatures" in staged
+    assert slot.facts.all_greedy or "temperatures" in staged
     sampling_info = SimpleNamespace(
         step_penalties=None,
         logit_bias=None,
         sampling_seed=None,
         watermark=None,
-        is_all_greedy=slot.is_all_greedy,
-        need_top_k_sampling=slot.need_top_k,
-        need_top_p_sampling=slot.need_top_p,
-        need_min_p_sampling=False,
+        facts=slot.facts,
         temperatures=staged.get("temperatures", unused),
         top_ks=staged.get("top_ks", unused),
         top_ps=staged.get("top_ps", unused),
         min_ps=unused,
-        max_top_k=None,
     )
     verify_view = SimpleNamespace(
         draft_token=staged["draft_tokens"],
@@ -301,29 +323,33 @@ def _sample(slot: SimpleNamespace, speculative_runtime_hooks: Any) -> tuple:
         custom_mask=None,
         positions=None,
     )
-    output = speculative_runtime_hooks.post_verify(
-        make_post_verify_io(
-            verify_input=verify_view,
-            sampling_info=sampling_info,
-            sequence_lengths=staged["seq_lens"],
-            request_pool_indices=staged["req_pool_indices"],
-            device=slot.device,
-            logits_output=SimpleNamespace(
-                next_token_logits=slot.logits,
-                next_token_logits_vocab_shard=slot.vocab_shard,
-            ),
-            grammar_mask=None,
-            # Post-verify graph eligibility excludes every watermark round.
-            watermark=None,
-            watermark_full_mask=True,
-            return_logprob=slot.return_logprob,
-            is_idle=False,
-            simulated_accept_length=staged.get("sim_accept_len"),
-            sparse_target_max_top_k=slot.max_top_k,
-            sparse_bonus_argmax=slot.max_top_k is not None,
-        )
+    batch = SimpleNamespace(
+        device=slot.device,
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        seq_lens=staged["seq_lens"],
+        sampling_info=sampling_info,
+        req_pool_indices=staged["req_pool_indices"],
+        return_logprob=slot.return_logprob,
     )
-    return output.token_ids, output.accepted_lengths, output.accepted_indices
+    # Post-verify graph eligibility excludes every stage, seeded, and min-p round,
+    # so the slot's facts hold all that eagle_sample reads.
+    verify = VerifyStep(
+        batch=batch, facts=slot.facts, watermark=None, watermark_full_mask=True
+    )
+    return eagle_sample(
+        verify_view,
+        verify,
+        LogitsProcessorOutput(
+            next_token_logits=slot.logits,
+            next_token_logits_vocab_shard=slot.vocab_shard,
+        ),
+        slot.logits,
+        sampling_info,
+        uno_target_max_top_k=slot.max_top_k,
+        simulated_acc_len=staged.get("sim_accept_len"),
+        sparse_bonus_argmax=slot.max_top_k is not None,
+        local_keys=local_keys,
+    )
 
 
 class _PostVerifyGraphs:
@@ -540,7 +566,7 @@ def _post_verify_inputs(
         "seq_lens": batch.seq_lens,
         "req_pool_indices": batch.req_pool_indices,
     }
-    if not info.is_all_greedy:
+    if not info.facts.all_greedy:
         inputs.update(
             temperatures=info.temperatures, top_ks=info.top_ks, top_ps=info.top_ps
         )

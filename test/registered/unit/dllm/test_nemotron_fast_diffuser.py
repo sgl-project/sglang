@@ -620,11 +620,10 @@ class TestNemotronFastDiffuser(CustomTestCase):
                             "Invalid request session id", child_req.to_finish.message
                         )
                         self.assertEqual(len(session.turns), 1)
-                    import inspect
                     from contextlib import ExitStack
 
                     from sglang.srt.disaggregation.mode import DisaggregationMode
-                    from sglang.srt.managers.schedule_batch import Req
+                    from sglang.srt.managers.req import Req
                     from sglang.srt.managers.scheduler_components.request_retirer import (
                         RequestRetirer,
                     )
@@ -636,20 +635,15 @@ class TestNemotronFastDiffuser(CustomTestCase):
                     noop = lambda *_a, **_kw: None
 
                     def _make_retirer(on_abort):
-                        kw = dict(
+                        return RequestRetirer(
                             tree_cache=SimpleNamespace(finish=noop),
                             beam_coordinator=SimpleNamespace(retire_group=noop),
                             hisparse_coordinator=None,
                             uocr_runtime=None,
+                            sampling_params_pool=SimpleNamespace(release=noop),
                             send_abort_output=on_abort,
                             stream_output=noop,
                         )
-                        if (
-                            "penalty_status_pool"
-                            in inspect.signature(RequestRetirer.__init__).parameters
-                        ):
-                            kw["penalty_status_pool"] = SimpleNamespace(free=noop)
-                        return RequestRetirer(**kw)
 
                     sched_stub = SimpleNamespace(
                         enable_session_radix_cache=False,
@@ -695,7 +689,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
                             return_value=SimpleNamespace(mlx_enable_sampling=False),
                         ),
                         patch(
-                            "sglang.srt.managers.schedule_batch.get_spec",
+                            "sglang.srt.managers.req.get_spec",
                             return_value=SimpleNamespace(speculative_algorithm=None),
                         ),
                         patch(
@@ -1600,6 +1594,7 @@ class TestNemotronFastDiffuser(CustomTestCase):
         result = algorithm.run(runner, context_batch)
         requests = [SimpleNamespace(dllm_algo_state=None) for _ in range(2)]
         scheduler = SimpleNamespace(
+            enable_overlap=False,
             dllm_config=SimpleNamespace(requires_separate_context_encoding=True),
             metrics_reporter=SimpleNamespace(report_prefill_stats=Mock()),
         )

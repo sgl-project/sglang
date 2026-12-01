@@ -47,7 +47,7 @@ class NemotronLabsDiffusionAttentionBackend(FlashAttentionBackend):
                 batch_size, dtype=torch.int32, device=self.device
             ),
             max_seq_len_q=self.block_size,
-            max_seq_len_k=self.max_context_len,
+            max_seq_len_k=self.max_kv_len,
             cu_seqlens_q=torch.arange(
                 batch_size + 1, dtype=torch.int32, device=self.device
             )

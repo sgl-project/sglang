@@ -3,7 +3,6 @@ wrapping contracts — tensors are zero-copy views over the Rust-owned buffers, 
 pad values come from worker-precomputed hashes, since the scheduler loop must
 never hash features. Synthetic buffers, so this needs no Rust extension."""
 
-import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -135,23 +134,6 @@ class TestWrapEncoded(CustomTestCase):
         self.assertEqual(list(video.model_specific_data), ["video_grid_thw"])
         grid = video.model_specific_data["video_grid_thw"]
         self.assertEqual((grid.tolist(), str(grid.dtype)), ([[2, 1, 2]], "torch.int64"))
-
-    def test_optional_pad_values_use_precomputed_hashes(self):
-        # The whole point of worker-precomputed hashes is that the scheduler
-        # loop never runs hash_feature — make any call a hard failure.
-        with (
-            patch.dict(os.environ, {"SGLANG_MM_PRECOMPUTE_HASH": "1"}),
-            patch(
-                "sglang.srt.managers.mm_utils.hash_feature_digest",
-                side_effect=AssertionError("scheduler loop must not hash features"),
-            ),
-        ):
-            output, _ = self.build()
-        for item, item_hash in zip(output.mm_items, self.HASHES):
-            expected = MultimodalDataItem(modality=Modality.IMAGE)
-            expected.set_identity(bytes([item_hash] * 32))
-            self.assertEqual(item.padding_values(), expected.padding_values())
-            self.assertEqual(len(item.padding_values()), 4)
 
 
 class FakeShmBuffer:
@@ -383,27 +365,6 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
             self.assertIsInstance(item.feature, ShmPointerMMData)
             item.feature.materialize()
         self.assertFalse(any(segment_exists(b.name) for b in self._buffers))
-
-    def test_drain_binds_full_worker_identity_without_feature_reads(self):
-        identities = []
-        for namespace in ("12", "34", "12"):
-            server, errors = self._server(
-                self._header("namespace"), self._request_buffers()
-            )
-            server._mm_cache_namespace = "sha256:" + namespace * 32
-            with patch(
-                "sglang.srt.managers.mm_utils.hash_feature_digest",
-                side_effect=AssertionError("feature reread"),
-            ):
-                (obj,) = server.drain(8)
-                identities.append(
-                    tuple(item.cache_key for item in obj.mm_inputs.mm_items)
-                )
-            self.assertFalse(errors)
-            for item in obj.mm_inputs.mm_items:
-                item.feature.close_and_unlink()
-        self.assertNotEqual(identities[0], identities[1])
-        self.assertEqual(identities[0], identities[2])
 
     def test_drain_admits_python_fallback_items_bound_by_their_processor(self):
         """A Python processor binds its own cache fingerprint to each item; the

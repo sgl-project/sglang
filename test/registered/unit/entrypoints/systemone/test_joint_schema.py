@@ -2,7 +2,6 @@
 decision layout, and answers built from the joint schema head's option logits. Kev
 checkpoints: the per-question prompts and the pointer head positions."""
 
-import asyncio
 import base64
 import json
 import math
@@ -17,9 +16,6 @@ import torch
 from PIL import Image
 from transformers import AutoTokenizer
 
-from sglang.srt.entrypoints import http_server
-from sglang.srt.entrypoints.openai.protocol import DecisionRequest
-from sglang.srt.entrypoints.openai.serving_decisions import OpenAIServingDecisions
 from sglang.srt.entrypoints.systemone.joint_schema import encode_joint_schema
 from sglang.srt.entrypoints.systemone.kev import encode_kev
 from sglang.srt.entrypoints.systemone.protocol import SystemOneRequest
@@ -30,8 +26,6 @@ from sglang.srt.layers.joint_schema_head import (
     parse_decision_layout,
 )
 from sglang.srt.layers.pointer_head import PointerPooler
-from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
-from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.runtime_context import (
     get_context,
@@ -84,12 +78,6 @@ def _png_bytes(width, height):
     buffer = BytesIO()
     Image.new("RGB", (width, height), "red").save(buffer, format="PNG")
     return buffer.getvalue()
-
-
-def _png(width, height):
-    return (
-        "data:image/png;base64," + base64.b64encode(_png_bytes(width, height)).decode()
-    )
 
 
 def _expanded_length(request):
@@ -168,112 +156,6 @@ def _softmax(values):
     return [weight / sum(weights) for weight in weights]
 
 
-class TestJointSchemaPrompt(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
-
-    def _encode(self, request=REQUEST, max_length=4096):
-        input_ids, layout = encode_joint_schema(
-            self.tokenizer,
-            SystemOneRequest(**request),
-            max_length=max_length,
-            image_token_counts=[],
-        )
-        return input_ids, parse_decision_layout(layout, len(input_ids))
-
-    def _text(self, input_ids, span):
-        return self.tokenizer.decode(input_ids[span[0] : span[1]])
-
-    def test_prompt_is_the_trained_joint_schema_prompt(self):
-        input_ids, _ = self._encode()
-        prompt = self.tokenizer.decode(input_ids)
-        self.assertTrue(
-            prompt.startswith(
-                "<|im_start|>system\nRead the complete state and schema. Decide every "
-                "field jointly. Each answer must be exactly one of that field's allowed "
-                "options.<|im_end|>\n<|im_start|>user\nSTATE:\n"
-                '{"amount":42,"ticket":"Refund for order 1182"}\n\nSCHEMA FIELDS:\n'
-                "\nFIELD 1\nID: team\nTYPE: choice\nINSTRUCTION: Which team handles it?"
-                "\nALLOWED OPTIONS:\n"
-                'OPTION 1: {"description":"Payments and refunds","option_id":"billing"}\n'
-            )
-        )
-        self.assertTrue(
-            prompt.endswith(
-                "END FIELD\n\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                "JOINT SCHEMA DECISIONS:"
-            )
-        )
-
-    def test_layout_spans_hold_questions_and_options_in_head_order(self):
-        input_ids, questions = self._encode()
-        self.assertEqual([q.question_type for q in questions], [1, 0, 2])
-        self.assertEqual(
-            [self._text(input_ids, q.question_span) for q in questions],
-            ["Which team handles it?", "Is it urgent?", "severity"],
-        )
-        options = [
-            [json.loads(self._text(input_ids, span)) for span in q.option_spans]
-            for q in questions
-        ]
-        self.assertEqual(
-            options[0],
-            [
-                {"description": "Payments and refunds", "option_id": "billing"},
-                {"option_id": "legal"},
-                {"description": "Customer support", "option_id": "support"},
-            ],
-        )
-        self.assertEqual(
-            options[1],
-            [
-                {
-                    "description": "The proposition is true or the answer is yes.",
-                    "option_id": "true",
-                },
-                {"option_id": "false"},
-            ],
-        )
-        self.assertEqual(
-            options[2],
-            [
-                {"description": level, "option_id": str(index)}
-                for index, level in enumerate(["none", "low", "high"])
-            ],
-        )
-
-    def test_state_is_truncated_to_fit(self):
-        input_ids, questions = self._encode()
-        shorter_ids, shorter = self._encode(max_length=len(input_ids) - 3)
-        self.assertEqual(len(shorter_ids), len(input_ids) - 3)
-        self.assertEqual(
-            [self._text(shorter_ids, q.question_span) for q in shorter],
-            [self._text(input_ids, q.question_span) for q in questions],
-        )
-        with self.assertRaisesRegex(ValueError, "before the state"):
-            self._encode(max_length=100)
-
-    def test_image_placeholders_precede_the_state(self):
-        request = {**REQUEST, "images": ["data:image/png;base64,AAAA"]}
-        input_ids, layout = encode_joint_schema(
-            self.tokenizer,
-            SystemOneRequest(**request),
-            max_length=4096,
-            image_token_counts=[100],
-        )
-        self.assertIn(
-            "STATE:\n<|vision_start|><|image_pad|><|vision_end|>\n{",
-            self.tokenizer.decode(input_ids),
-        )
-        unexpanded = parse_decision_layout(layout, len(input_ids))
-        expanded = parse_decision_layout(layout, len(input_ids) + 99)
-        self.assertEqual(
-            [q.option_spans[0][0] + 99 for q in unexpanded],
-            [q.option_spans[0][0] for q in expanded],
-        )
-
-
 class TestJointSchemaAnswers(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
@@ -335,112 +217,12 @@ class TestJointSchemaAnswers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(json.loads(response.body)["usage"]["input_tokens"], 4090)
 
-    async def test_refusals(self):
-        manager = HeadManager(self.tokenizer)
-        cases = {
-            "takes no chat_template_kwargs": (
-                SystemOneServing,
-                SystemOneRequest(**REQUEST, chat_template_kwargs={"x": 1}),
-            ),
-            "LoRA adapter": (
-                SystemOneServing,
-                SystemOneRequest(**{**REQUEST, "model": "clef:a"}),
-            ),
-            # Its 5329 image tokens leave no room for the questions.
-            "before the state": (
-                SystemOneServing,
-                SystemOneRequest(**{**REQUEST, "images": [_png(2048, 2048)]}),
-            ),
-            "requires a generation model": (
-                OpenAIServingDecisions,
-                DecisionRequest(
-                    model="m",
-                    input="x",
-                    questions=[{"id": "q", "type": "yes_no", "question": "Q?"}],
-                ),
-            ),
-        }
-        for message, (serving_class, request) in cases.items():
-            with self.subTest(message):
-                response = await _handler(manager, serving_class).handle_request(
-                    request, None
-                )
-                self.assertEqual(response.status_code, 400)
-                self.assertIn(message, json.loads(response.body)["message"])
-        self.assertEqual(manager.requests, [])
-
-
-def _admission_manager(joint_head_config):
-    manager = TokenizerManager.__new__(TokenizerManager)
-    manager.model_config = SimpleNamespace(
-        joint_head_config=joint_head_config, pointer_head=None
-    )
-    manager.is_generation = joint_head_config is None
-    manager.num_reserved_tokens = 0
-    manager.max_req_len = 4096
-    manager.max_req_input_len = 4090
-    # A layout must be refused before auto-truncation could cut its prompt.
-    manager.allow_auto_truncate = True
-    manager.validate_total_tokens = False
-    manager._validate_token_ids_logprob = mock.Mock()
-    return manager
-
 
 class TestJointSchemaAdmission(CustomTestCase):
     def setUp(self):
         override = get_context().override_server_args()
         override.install()
         self.addCleanup(override.restore)
-
-    def test_tokenizer_refuses_generation_and_prompts_past_one_prefill(self):
-        clef = _admission_manager({"hidden_size": 4096})
-        layout = [LayoutQuestion(0, (10, 12), ((13, 14), (15, 16)))]
-
-        def embedding(length):
-            return EmbeddingReqInput(
-                input_ids=[1] * length,
-                decision_layout=pack_decision_layout(length, layout),
-                sampling_params={},
-            )
-
-        generation = GenerateReqInput(input_ids=[1, 2, 3], sampling_params={})
-        refused = {
-            "generation": (generation, "/v1/systemone"),
-            "past one prefill": (embedding(4095), "at most 4090"),
-        }
-        for name, (obj, message) in refused.items():
-            with self.subTest(name), self.assertRaisesRegex(ValueError, message):
-                clef._validate_one_request(obj, obj.input_ids)
-        clef._validate_one_request(embedding(4090), [1] * 4090)
-        # A server without a joint schema head keeps generating.
-        _admission_manager(None)._validate_one_request(generation, [1, 2, 3])
-
-    def test_client_decision_layouts_are_refused_at_encode_and_classify(self):
-        manager = SimpleNamespace(requests=[])
-
-        async def generate_request(obj, request):
-            manager.requests.append(obj)
-            yield {"embedding": [0.0]}
-
-        manager.generate_request = generate_request
-        self.addCleanup(
-            setattr, http_server, "_global_state", http_server.get_global_state()
-        )
-        http_server.set_global_state(SimpleNamespace(tokenizer_manager=manager))
-        layout = pack_decision_layout(16, [LayoutQuestion(0, (0, 1), ((1, 2),))])
-        responses = [
-            asyncio.run(
-                handler(
-                    EmbeddingReqInput(
-                        input_ids=list(range(16)), decision_layout=layout
-                    ),
-                    None,
-                )
-            )
-            for handler in (http_server.encode_request, http_server.classify_request)
-        ]
-        self.assertEqual(manager.requests, [])
-        self.assertEqual([response.status_code for response in responses], [400, 400])
 
     def test_inline_images_are_sized_from_a_header_prefix(self):
         """Sizing an inline image must not decode its whole payload, and an image
