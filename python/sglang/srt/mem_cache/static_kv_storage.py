@@ -1108,43 +1108,44 @@ def _static_state_entries(
             )
             # Hybrid DSA pools keep their index cache and kpool tail in the
             # full-attention sub-pool rather than in the Mamba state above.
-            if getattr(token_to_kv_pool, "use_dsa", False) and isinstance(
-                token_to_kv_pool.full_kv_pool, NPUMLATokenToKVPool
-            ):
-                from sglang.srt.hardware_backend.npu.disaggregation import (
-                    register_npu_indexer_state,
-                )
-
-                register_npu_indexer_state(
-                    add,
-                    token_to_kv_pool.full_kv_pool,
-                    draft_token_to_kv_pool,
-                    total_kv_layers,
-                )
-            elif getattr(token_to_kv_pool, "use_dsa", False):
+            if getattr(token_to_kv_pool, "use_dsa", False):
                 dsa_pool = token_to_kv_pool.full_kv_pool
-                dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
-                tail_ptrs, tail_lens, tail_item_lens = (
-                    dsa_pool.get_compress_tail_buf_infos()
-                )
-                # The draft's index cache and tail follow the target's in the
-                # same components, as in the plain DSA branch below.
-                if isinstance(draft_token_to_kv_pool, DSATokenToKVPool):
-                    draft_ptrs, draft_lens, draft_item_lens = (
-                        draft_token_to_kv_pool.get_state_buf_infos()
+                if isinstance(dsa_pool, NPUMLATokenToKVPool):
+                    from sglang.srt.hardware_backend.npu.disaggregation import (
+                        register_npu_indexer_state,
                     )
-                    dsa_ptrs = list(dsa_ptrs) + list(draft_ptrs)
-                    dsa_lens = list(dsa_lens) + list(draft_lens)
-                    dsa_item_lens = list(dsa_item_lens) + list(draft_item_lens)
-                    draft_tail_ptrs, draft_tail_lens, draft_tail_item_lens = (
-                        draft_token_to_kv_pool.get_compress_tail_buf_infos()
+
+                    register_npu_indexer_state(
+                        add,
+                        dsa_pool,
+                        draft_token_to_kv_pool,
+                        total_kv_layers,
                     )
-                    tail_ptrs = list(tail_ptrs) + list(draft_tail_ptrs)
-                    tail_lens = list(tail_lens) + list(draft_tail_lens)
-                    tail_item_lens = list(tail_item_lens) + list(draft_tail_item_lens)
-                add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens)
-                if tail_ptrs:
-                    add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+                else:
+                    dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
+                    tail_ptrs, tail_lens, tail_item_lens = (
+                        dsa_pool.get_compress_tail_buf_infos()
+                    )
+                    # The draft's index cache and tail follow the target's in the
+                    # same components, as in the plain DSA branch below.
+                    if isinstance(draft_token_to_kv_pool, DSATokenToKVPool):
+                        draft_ptrs, draft_lens, draft_item_lens = (
+                            draft_token_to_kv_pool.get_state_buf_infos()
+                        )
+                        dsa_ptrs = list(dsa_ptrs) + list(draft_ptrs)
+                        dsa_lens = list(dsa_lens) + list(draft_lens)
+                        dsa_item_lens = list(dsa_item_lens) + list(draft_item_lens)
+                        draft_tail_ptrs, draft_tail_lens, draft_tail_item_lens = (
+                            draft_token_to_kv_pool.get_compress_tail_buf_infos()
+                        )
+                        tail_ptrs = list(tail_ptrs) + list(draft_tail_ptrs)
+                        tail_lens = list(tail_lens) + list(draft_tail_lens)
+                        tail_item_lens = list(tail_item_lens) + list(
+                            draft_tail_item_lens
+                        )
+                    add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens)
+                    if tail_ptrs:
+                        add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
             if isinstance(token_to_kv_pool, QSATokenToKVPool):
                 qsa_ptrs, qsa_lens, qsa_item_lens = (
                     token_to_kv_pool.get_qsa_pending_state_buf_infos()
