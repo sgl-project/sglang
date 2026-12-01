@@ -1570,6 +1570,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return True
 
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
+        # dLLM sampling reads full_logits, which the replayed output does not carry.
+        if forward_batch.forward_mode.is_dllm_extend():
+            return False
+
         # DP check: group verdict from the schedule-time all-gather
         # (min-reduced votes; also requires every rank to hold tokens).
         if (
