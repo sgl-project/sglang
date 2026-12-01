@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 from bisect import bisect_right
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -1294,12 +1295,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 
     # object.__new__ stubs (SWA floor tests) skip __init__
     _dspark_draft_on_bf16 = False
-    _npu_low_ratio_bf16 = False
     # A subclass that adds the draft's KV to the per-token bytes itself sets this,
     # replacing the (T+D)/T inflation.
     _draft_kv_priced_exactly = False
-    _npu_kv_row_bytes: Optional[dict[int, int]] = None
-    _npu_dspark_draft_layers = 0
+    _extra_paged_swa_layers = 0
 
     def __init__(self, kvc: KVCacheConfigurator):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
@@ -1308,12 +1307,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         self.qk_rope_head_dim = cfg.qk_rope_head_dim
         self.indexer_head_dim = cfg.index_head_dim
         self.attn_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
-        if _is_npu:
-            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
-            self._npu_low_ratio_bf16 = not is_npu_arch35() and any(
-                ratio in (1, 2) for ratio in cfg.compress_ratios
-            )
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
             is_unified_kv_fp8,
             is_unified_kv_triton,
@@ -1333,20 +1326,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         # Row width across both unified pools: 1024 B bf16, 640 B fp8.
         self._unified_row_bytes = dsv4_unified_row_bytes(
             self.qk_nope_head_dim, self.qk_rope_head_dim, self._unified_fp8
-        )
-        if self._unified:
-            # Unified_kv stores the whole latent: one bf16 row, or fp8 nope + bf16 rope.
-            self.kv_bytes = self._unified_row_bytes
-        elif get_exec().kernel.dsv4_attn_backend == "trtllm":
-            self.kv_bytes = self.attn_head_dim
-        else:
-            # One FlashMLA-layout latent slot, in bytes.
-            self.kv_bytes = self.qk_nope_head_dim + self.qk_rope_head_dim * 2 + 8
-        # HIP takes the FP4-accurate byte count here. The NVIDIA FP4 path
-        # keeps the FP8 estimate.
-        self.indexer_bytes_per_token = get_dsv4_indexer_bytes_per_token(
-            self.indexer_head_dim,
-            _is_hip and get_exec().kernel.enable_deepseek_v4_fp4_indexer,
         )
         self.context_len = kvc.model_config.context_len
         # PP-local slice; matches DeepSeekV4TokenToKVPool's stage_ratios.
@@ -1401,18 +1380,8 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         }
 
         self.num_layers_total = len(self.stage_compress_ratios)
-        # Low-ratio pools use BF16 rows on A3 and packed FP4 rows elsewhere.
-        self.low_ratio_index_bytes = get_dsv4_indexer_bytes_per_token(
-            self.indexer_head_dim,
-            use_fp4_indexer=not self._npu_low_ratio_bf16,
-            use_bf16_indexer=self._npu_low_ratio_bf16,
-        )
-
-        if _is_npu:
-            # Derive SWA, compressed KV, and C4 indexer row widths from the
-            # Ascend allocation layouts. Apply them after resolving the stage's
-            # compressed KV owners and generic estimates, before sizing pools.
-            self._init_npu_row_bytes(cfg.compress_ratios)
+        # Resolve row widths after the stage's compressed KV owners are known.
+        self._init_row_bytes(cfg.compress_ratios)
 
         # kvc.sliding_window_size is None on a runner without SWA layers.
         self._swa_ring_size = get_swa_ring_size(cfg.window_size, self.is_speculative)
@@ -1523,20 +1492,8 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             if self.encoder_replay and not self.paged_draft_layers
             else self._resolve_swa_cap_tokens()
         )
-        if (
-            self._npu_low_ratio_bf16
-            and kvc.spec_algorithm.is_dspark()
-            and not self.encoder_replay
-        ):
-            # A3 DSpark allocates a BF16 paged SWA pool for every draft stage,
-            # but no compressed KV/indexer pools. Reserve that exact footprint.
-            aux = kvc.spec_aux_config
-            self._npu_dspark_draft_layers = int(
-                aux.dspark_num_stages or aux.dflash_draft_num_layers or 0
-            )
-            assert self._npu_dspark_draft_layers > 0, (
-                "DSpark draft layer count is required"
-            )
+        self._extra_paged_swa_layers = self._get_extra_paged_swa_layers(kvc)
+        if self._extra_paged_swa_layers:
             self._draft_kv_priced_exactly = True
         self.bytes_per_swa_token = self._get_bytes_per_swa_token()
         self.bytes_per_full_token = self._get_bytes_per_full_token()
@@ -1581,42 +1538,27 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
                     "DSV4 compressed attention: online c128 enabled (ring_size=1)"
                 )
 
-    def _init_npu_row_bytes(self, model_ratios) -> None:
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
-            NPUDSV4KVLayout,
+    def _init_row_bytes(self, model_ratios: Sequence[int]) -> None:
+        if self._unified:
+            # Unified_kv stores the whole latent: one bf16 row, or fp8 nope + bf16 rope.
+            self.kv_bytes = self._unified_row_bytes
+        elif get_exec().kernel.dsv4_attn_backend == "trtllm":
+            self.kv_bytes = self.attn_head_dim
+        else:
+            # One FlashMLA-layout latent slot, in bytes.
+            self.kv_bytes = self.qk_nope_head_dim + self.qk_rope_head_dim * 2 + 8
+        # HIP takes the FP4-accurate byte count here. The NVIDIA FP4 path
+        # keeps the FP8 estimate.
+        self.indexer_bytes_per_token = get_dsv4_indexer_bytes_per_token(
+            self.indexer_head_dim,
+            _is_hip and get_exec().kernel.enable_deepseek_v4_fp4_indexer,
         )
-        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+        self.low_ratio_index_bytes = get_dsv4_indexer_bytes_per_token(
+            self.indexer_head_dim, use_fp4_indexer=True
+        )
 
-        arch35 = is_npu_arch35()
-        self._is_v41 = any(
-            ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS for ratio in model_ratios
-        )
-        v4_layout = NPUDSV4KVLayout.V4_FP8 if arch35 else NPUDSV4KVLayout.V4_BF16
-        self._npu_kv_row_bytes = {}
-        for ratio in (0, *self.stage_owner_layers):
-            layout = v4_layout
-            if self._is_v41:
-                if ratio == 0:
-                    layout = (
-                        NPUDSV4KVLayout.V41_SWA_FP8
-                        if arch35
-                        else NPUDSV4KVLayout.V41_BF16
-                    )
-                elif ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS:
-                    layout = (
-                        NPUDSV4KVLayout.V41_CMP_FP4
-                        if arch35
-                        else NPUDSV4KVLayout.V41_BF16
-                    )
-            dim, dtype = layout.kv_info(self.qk_nope_head_dim, self.qk_rope_head_dim)
-            self._npu_kv_row_bytes[ratio] = dim * dtype.itemsize
-        self.kv_bytes = self._npu_kv_row_bytes[0]
-        k, scale, k_dtype, scale_dtype = v4_layout.indexer_kv_info(
-            self.indexer_head_dim
-        )
-        self.indexer_bytes_per_token = (
-            k * k_dtype.itemsize + scale * scale_dtype.itemsize
-        )
+    def _get_extra_paged_swa_layers(self, kvc: KVCacheConfigurator) -> int:
+        return 0
 
     def num_layers(self, ratio: int) -> int:
         """Layers of this stage owning ratio's compressed storage."""
@@ -1685,8 +1627,6 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         return ceil_align(cap + headroom, self.page_size)
 
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
-        if _is_npu:
-            return self._npu_kv_row_bytes[compress_ratio]
         # Unified rings and the trtllm uniform-FP8 pool have no page-internal pad.
         if self._unified or get_exec().kernel.dsv4_attn_backend == "trtllm":
             return self.kv_bytes
@@ -1721,7 +1661,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 
         c4_state_ratio = self.ring_sizes.get(4, 0) / self.page_size
         return self._get_paged_kv_bytes_per_token() * (
-            self.num_swa_layers + self._npu_dspark_draft_layers
+            self.num_swa_layers + self._extra_paged_swa_layers
         ) + (
             c4_state_ratio
             * (c4_state_bytes + c4_indexer_state_bytes)
@@ -1744,43 +1684,8 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         assert ratio == 128, f"unsupported compression ratio: {ratio}"
         return 1 / 128 * self._get_paged_kv_bytes_per_token(128)
 
-    def _get_npu_kv_padding_bytes(self, full_tokens: int) -> float:
-        padding_bytes = 0
-        if self._is_v41 or self.swa_cap_tokens is None:
-            swa_layers = self.num_swa_layers + self._npu_dspark_draft_layers
-            padding_bytes = self.page_size * self.kv_bytes * swa_layers
-
-        if self._is_v41:
-            from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
-                DSV41_INDEX_PAGE_SIZE,
-            )
-
-            # V4.1 uses the upstream SWA and low-ratio reserved-page budget.
-            for ratio in (1, 2):
-                num_layers = self.num_layers(ratio)
-                if not num_layers:
-                    continue
-                # FULL capacity is aligned, so main KV allocates one reserved page.
-                page = self.page_size // ratio
-                main_padding = page * self._get_paged_kv_bytes_per_token(ratio)
-                index_size = (full_tokens + self.page_size) // ratio
-                index_page = DSV41_INDEX_PAGE_SIZE
-                index_rows = ((index_size + index_page + 1) // index_page) * index_page
-                index_padding = (
-                    index_rows - full_tokens // ratio
-                ) * self.low_ratio_index_bytes
-                padding_bytes += (main_padding + index_padding) * num_layers
-            # Keep the upstream A3 V4.1 padding budget unscaled.
-            if self._npu_low_ratio_bf16:
-                return padding_bytes
-
-        return padding_bytes * self._spec_infl
-
     def _get_low_ratio_kv_padding_bytes(self, full_tokens: int) -> float:
-        """Adjust the linear estimate for physical pool sizes."""
-        if _is_npu:
-            return self._get_npu_kv_padding_bytes(full_tokens)
-        # Reserved main/indexer pages beyond the token-scaled low-ratio bytes.
+        """Reserved main/indexer pages beyond the token-scaled low-ratio bytes."""
         if self._unified or get_exec().kernel.dsv4_attn_backend == "trtllm":
             return 0
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
@@ -1903,6 +1808,12 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
 
         return state_rows * state_last_dim * c128_state_dtype_size * num_layers
 
+    def _get_c2_state_row_layout(
+        self, num_req_slots: int, ring_size: int
+    ) -> tuple[int, int]:
+        """Return the request slot count and the row alignment for C2 state."""
+        return num_req_slots, 2
+
     def _get_c2_state_fixed_bytes(self, max_running_requests: int) -> int:
         """Ratio-2 pending-pair state, one fp32 (kv, score) ring per request slot
         on each ratio-2 kv_source layer; mirrors _make_pair_state_pool."""
@@ -1910,17 +1821,10 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         if num_layers == 0:
             return 0
 
-        num_req_slots = self._get_num_req_slots(max_running_requests)
         ring_size = self.ring_sizes[2]
-        row_alignment = 2
-        if self._npu_low_ratio_bf16:
-            from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
-                get_a3_c2_state_bank_count,
-            )
-
-            num_req_slots = get_a3_c2_state_bank_count(num_req_slots)
-            # A3 requests a 3-D view with state_cache_page_size=ring_size.
-            row_alignment = ring_size
+        num_req_slots, row_alignment = self._get_c2_state_row_layout(
+            self._get_num_req_slots(max_running_requests), ring_size
+        )
         state_rows = num_req_slots * ring_size + ring_size + 1
         state_rows = ceil_align(state_rows, row_alignment)
         state_last_dim = 2 * self.attn_head_dim
@@ -2106,6 +2010,12 @@ def create_memory_pool_configurator(
             )
 
             return Ernie5_5PoolConfigurator(kvc)
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dsv4.dsv4_pool_configurator import (
+                DSV4NPUPoolConfigurator,
+            )
+
+            return DSV4NPUPoolConfigurator(kvc)
         return DSV4PoolConfigurator(kvc)
     if kvc.is_hybrid_swa:
         if SWARequestCapPoolConfigurator.is_applicable(kvc):
