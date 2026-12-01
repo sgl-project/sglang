@@ -952,7 +952,7 @@ class TestDisaggregationWire(unittest.TestCase):
             state_types=None,
         )
         for exchange, checksum, expected_aux in (
-            (False, False, None),
+            (False, False, [8, 64, 128, 64, 64]),
             (True, False, [8, 64, 128, 64, 64]),
             (True, True, [8, 64, 128, 64]),
         ):
@@ -968,10 +968,7 @@ class TestDisaggregationWire(unittest.TestCase):
             ):
                 reg_mgr.register_to_bootstrap()
             sent = put_mock.call_args.kwargs["json"]
-            if expected_aux is None:
-                self.assertNotIn("aux_item_lens", sent)
-            else:
-                self.assertEqual(sent["aux_item_lens"], expected_aux)
+            self.assertEqual(sent["aux_item_lens"], expected_aux)
 
         def init_receiver(
             *,
@@ -1029,6 +1026,11 @@ class TestDisaggregationWire(unittest.TestCase):
                 "older prefill missing aux_item_lens",
                 {"prefill_aux": None, "decode_aux": [8, 64, 128, 64]},
                 False,
+            ),
+            (
+                "default prefill, decode with longer rows",
+                {"prefill_aux": [8, 64, 128, 64], "decode_aux": [8, 64, 256, 64]},
+                True,
             ),
             (
                 "prefill extra buffer hidden by decode checksum",
