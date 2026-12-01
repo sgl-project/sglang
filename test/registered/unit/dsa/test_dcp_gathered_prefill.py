@@ -1,6 +1,8 @@
 """The ROCm DSA DCP prefill must weigh the gathered route against the owned one by wire bytes, and gather only page-whole prefixes below that crossing."""
 
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
@@ -10,6 +12,7 @@ from sglang.srt.layers.attention.dsa.dsa_dcp import (
 )
 from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
 from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+from sglang.srt.layers.dcp import comm
 from sglang.srt.layers.dcp.prefill_route import (
     DcpOwnedRoute,
     init_dcp_prefill_crossover,
@@ -66,6 +69,40 @@ class TestDCPUseGatheredPrefill(CustomTestCase):
         # 16 heads * 100 extend tokens * crossover 1.0 = 1600 prefix tokens.
         self.assertTrue(dcp_use_gathered_prefill([1596], 100, 16, 1.0, dcp_size=4))
         self.assertFalse(dcp_use_gathered_prefill([1600], 100, 16, 1.0, dcp_size=4))
+
+
+class _ByteOnlyGroup:
+    """A DCP group whose all-gather, like PyNCCL, has no FP8 dtype."""
+
+    def __init__(self, world_size):
+        self.world_size = world_size
+
+    def all_gather_into_tensor(self, output, input):
+        if input.dtype != torch.uint8 or output.dtype != torch.uint8:
+            raise ValueError(f"Unsupported dtype: {input.dtype}")
+        output.view(self.world_size, -1).copy_(input.reshape(1, -1))
+
+
+class TestDCPGatherFp8Prefix(CustomTestCase):
+    def test_fp8_prefix_crosses_as_bytes(self):
+        parallel = SimpleNamespace(dcp_size=4, dcp_group=_ByteOnlyGroup(4))
+        platform = SimpleNamespace(is_sm100=False)
+        for dtype in (
+            torch.float8_e4m3fn,
+            torch.float8_e4m3fnuz,
+            torch.float8_e5m2,
+        ):
+            with (
+                self.subTest(dtype=dtype),
+                mock.patch.object(comm, "get_parallel", return_value=parallel),
+                mock.patch.object(comm, "get_platform", return_value=platform),
+            ):
+                rows = torch.arange(3 * 576, dtype=torch.uint8).view(3, 1, 576)
+                got = comm._all_gather_dcp_kv_cache(rows.view(dtype))
+                self.assertEqual(got.dtype, dtype)
+                # Every rank sent the same rows, interleaved rank-minor.
+                want = rows.repeat_interleave(4, dim=0)
+                self.assertTrue(torch.equal(got.view(torch.uint8), want))
 
 
 _ROUTE = DcpOwnedRoute(v_head_dim=256, project_before_merge=True, q_all_gather=False)
