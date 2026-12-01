@@ -11,6 +11,7 @@ from sglang.srt.state_capturer.routed_experts_codec import (
     RoutedExpertsEncoder,
     decode_routed_experts,
     is_zstd_routed_experts,
+    merge_routed_experts,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -71,6 +72,24 @@ class TestRoutedExpertsCodec(CustomTestCase):
     def test_rejects_non_host_dtype(self):
         with self.assertRaises(ValueError):
             self.encoder.encode(_routing(2, 2, 2, 8, np.int64))
+
+    def test_pd_merge_takes_prompt_rows_from_prefill(self):
+        prefill = _routing(6, 4, 2, 128, np.uint8, seed=1)
+        decode = _routing(10, 4, 2, 128, np.uint8, seed=2)
+        merged = decode_routed_experts(
+            merge_routed_experts(
+                self.encoder.encode(prefill), self.encoder.encode(decode)
+            )
+        )
+        np.testing.assert_array_equal(merged, np.concatenate([prefill, decode[6:]]))
+
+        short = self.encoder.encode(decode[:4])
+        merged = merge_routed_experts(self.encoder.encode(prefill), short)
+        np.testing.assert_array_equal(decode_routed_experts(merged), prefill)
+
+        other_layers = self.encoder.encode(_routing(10, 3, 2, 128, np.uint8))
+        with self.assertRaises(ValueError):
+            merge_routed_experts(self.encoder.encode(prefill), other_layers)
 
     def test_malformed_payloads_raise_value_error(self):
         rows = _routing(20, 4, 8, 128, np.uint8)

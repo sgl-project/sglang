@@ -35,11 +35,26 @@ def maybe_wrap_ipv6_address(address: str) -> str:
         return address
 
 
+# The magic of sglang's zstd routed-experts payload (routed_experts_codec).
+_ZSTD_ROUTED_EXPERTS_MAGIC = b"SGRE"
+
+
 def _merge_routed_experts(prefill: dict, decode: dict):
     if "routed_experts" not in prefill or "routed_experts" not in decode:
         return False
 
     prefill_bytes = pybase64.b64decode(prefill["routed_experts"], validate=True)
+    if prefill_bytes[:4] == _ZSTD_ROUTED_EXPERTS_MAGIC:
+        # A compressed payload has no fixed-width rows to splice by bytes. Imported
+        # here: sglang_router depends on neither sglang, numpy nor zstandard.
+        from sglang.srt.state_capturer.routed_experts_codec import (
+            merge_routed_experts,
+        )
+
+        decode["routed_experts"] = merge_routed_experts(
+            prefill["routed_experts"], decode["routed_experts"]
+        )
+        return True
     decode_bytes = pybase64.b64decode(decode["routed_experts"], validate=True)
     decode["routed_experts"] = pybase64.b64encode(
         prefill_bytes + decode_bytes[len(prefill_bytes) :]
