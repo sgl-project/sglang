@@ -2,7 +2,10 @@
 //! msgspec (`python/sglang/srt/disaggregation/kv_events.py`), decoded into
 //! `sglang.api.v1` messages.
 
+use std::fmt;
+
 use serde::Deserialize;
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use sglang_api_types::api::v1 as pb;
 
 /// Decode the payload of the batch numbered `sequence_number`.
@@ -33,12 +36,47 @@ struct EventBatch {
 }
 
 /// `KVCacheEvent`, a map tagged with its Python class name.
-#[derive(Deserialize)]
-#[serde(tag = "type")]
 enum Event {
     BlockStored(BlockStored),
     BlockRemoved(BlockRemoved),
     AllBlocksCleared,
+}
+
+/// msgspec writes the `type` tag as the map's first key, so the rest of the map
+/// decodes straight into its variant; `#[serde(tag)]` would buffer the whole
+/// event, token ids included, to look for the tag.
+impl<'de> Deserialize<'de> for Event {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EventVisitor;
+
+        impl<'de> Visitor<'de> for EventVisitor {
+            type Value = Event;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a KV cache event map whose first key is `type`")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Event, A::Error> {
+                const VARIANTS: &[&str] = &["BlockStored", "BlockRemoved", "AllBlocksCleared"];
+                if map.next_key::<&str>()? != Some("type") {
+                    return Err(de::Error::custom("the event's first key is not `type`"));
+                }
+                let tag: &str = map.next_value()?;
+                let rest = de::value::MapAccessDeserializer::new(map);
+                match tag {
+                    "BlockStored" => BlockStored::deserialize(rest).map(Event::BlockStored),
+                    "BlockRemoved" => BlockRemoved::deserialize(rest).map(Event::BlockRemoved),
+                    "AllBlocksCleared" => {
+                        IgnoredAny::deserialize(rest)?;
+                        Ok(Event::AllBlocksCleared)
+                    }
+                    other => Err(de::Error::unknown_variant(other, VARIANTS)),
+                }
+            }
+        }
+
+        deserializer.deserialize_map(EventVisitor)
+    }
 }
 
 /// Fields left at a `None` default are omitted from the map.
@@ -66,11 +104,82 @@ struct BlockRemoved {
 }
 
 /// Token IDs, or `[token, next token]` pairs on EAGLE pages.
-#[derive(Deserialize)]
-#[serde(untagged)]
 enum TokenIds {
     Single(Vec<u64>),
     Pairs(Vec<(u64, u64)>),
+}
+
+/// The first element picks the form, in one pass; `#[serde(untagged)]` would
+/// buffer the whole list and decode it again for each form it tries.
+impl<'de> Deserialize<'de> for TokenIds {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TokenIdsVisitor;
+
+        impl<'de> Visitor<'de> for TokenIdsVisitor {
+            type Value = TokenIds;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a list of token ids or of token id pairs")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<TokenIds, A::Error> {
+                // Arbitrary bound on the preallocation a length prefix can ask for.
+                let capacity = seq.size_hint().unwrap_or(0).min(1 << 20);
+                match seq.next_element::<TokenId>()? {
+                    None => Ok(TokenIds::Single(Vec::new())),
+                    Some(TokenId::Single(first)) => {
+                        let mut ids = Vec::with_capacity(capacity);
+                        ids.push(first);
+                        while let Some(id) = seq.next_element()? {
+                            ids.push(id);
+                        }
+                        Ok(TokenIds::Single(ids))
+                    }
+                    Some(TokenId::Pair(first)) => {
+                        let mut pairs = Vec::with_capacity(capacity);
+                        pairs.push(first);
+                        while let Some(pair) = seq.next_element()? {
+                            pairs.push(pair);
+                        }
+                        Ok(TokenIds::Pairs(pairs))
+                    }
+                }
+            }
+        }
+
+        deserializer.deserialize_seq(TokenIdsVisitor)
+    }
+}
+
+/// The first element of `token_ids`: an id, or an `[id, id]` pair.
+enum TokenId {
+    Single(u64),
+    Pair((u64, u64)),
+}
+
+impl<'de> Deserialize<'de> for TokenId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TokenIdVisitor;
+
+        impl<'de> Visitor<'de> for TokenIdVisitor {
+            type Value = TokenId;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a token id or a pair of token ids")
+            }
+
+            fn visit_u64<E: de::Error>(self, id: u64) -> Result<TokenId, E> {
+                Ok(TokenId::Single(id))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<TokenId, A::Error> {
+                let pair = Deserialize::deserialize(de::value::SeqAccessDeserializer::new(seq))?;
+                Ok(TokenId::Pair(pair))
+            }
+        }
+
+        deserializer.deserialize_any(TokenIdVisitor)
+    }
 }
 
 impl Event {
@@ -126,5 +235,19 @@ impl BlockStored {
                 })
                 .collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The decoder relies on msgspec writing `type` first: an event in another
+    /// key order is rejected, not read as some other event.
+    #[test]
+    fn an_event_whose_first_key_is_not_type_is_rejected() {
+        let event = serde_json::json!({"block_hashes": [1], "type": "BlockRemoved"});
+        let payload = rmp_serde::to_vec(&(1.5, [event], 0)).unwrap();
+        assert!(decode_batch(0, &payload).is_err());
     }
 }
