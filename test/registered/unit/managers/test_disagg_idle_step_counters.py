@@ -3,6 +3,7 @@
 import importlib.util
 import sys
 import unittest
+from collections import deque
 from contextlib import nullcontext
 from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
