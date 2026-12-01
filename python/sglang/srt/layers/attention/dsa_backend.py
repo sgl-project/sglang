@@ -2061,14 +2061,17 @@ class DeepseekSparseAttnBackend(
             kv_dtype=self.token_to_kv_pool.dtype,
             project_before_merge=route.project_before_merge,
             q_all_gather=route.q_all_gather,
+            ag_rs_merge=route.ag_rs_merge,
+            dcp_size=self.attn_dcp_size,
         )
         logger.info(
             "dsa dcp gathered prefill: crossover %.3f prefix tokens per "
             "extend token and gathered head (project_before_merge=%s, "
-            "q_all_gather=%s)",
+            "q_all_gather=%s, ag_rs_merge=%s)",
             self.dcp_gathered_prefill_crossover,
             route.project_before_merge,
             route.q_all_gather,
+            route.ag_rs_merge,
         )
 
     def _plan_dcp_gathered_prefill(

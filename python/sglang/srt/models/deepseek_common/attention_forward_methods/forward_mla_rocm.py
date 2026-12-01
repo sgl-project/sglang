@@ -1293,6 +1293,7 @@ class DeepseekMLARocmForwardMixin:
             v_head_dim=self.v_head_dim,
             project_before_merge=self._dcp_project_before_merge(),
             q_all_gather=not self._dcp_q_replicated(),
+            ag_rs_merge=get_parallel().dcp_comm_backend not in ("a2a", "fi_a2a"),
         )
 
     def _dcp_q_replicated(self: DeepseekV2AttentionMLA) -> bool:

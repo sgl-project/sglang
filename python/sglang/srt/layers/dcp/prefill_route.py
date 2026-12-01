@@ -32,6 +32,8 @@ class DcpOwnedRoute:
     project_before_merge: bool
     # The query is all-gathered rather than built from replicated q_b_proj.
     q_all_gather: bool
+    # The merge is an fp32 reduce-scatter plus an LSE all-gather, not one a2a.
+    ag_rs_merge: bool
 
 
 def _leaf_backends(backend) -> Iterator:

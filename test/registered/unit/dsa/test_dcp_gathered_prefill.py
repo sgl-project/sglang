@@ -47,8 +47,54 @@ class TestDCPGatheredPrefillCrossover(CustomTestCase):
                     **_GLM52,
                     project_before_merge=project_before_merge,
                     q_all_gather=q_all_gather,
+                    ag_rs_merge=False,
+                    dcp_size=4,
                 )
                 self.assertAlmostEqual(got, want, places=3)
+
+    def test_glm52_ag_rs_routes(self):
+        # fp32 reduce-scatter of kv_lora_rank plus dcp_size fp32 LSE shares.
+        for dcp_size, q_all_gather, want in (
+            (4, False, 3.583),
+            (4, True, 4.583),
+            (8, False, 3.611),
+        ):
+            with self.subTest(dcp_size=dcp_size, q_all_gather=q_all_gather):
+                got = dcp_gathered_prefill_crossover(
+                    **_GLM52,
+                    project_before_merge=False,
+                    q_all_gather=q_all_gather,
+                    ag_rs_merge=True,
+                    dcp_size=dcp_size,
+                )
+                self.assertAlmostEqual(got, want, places=3)
+
+    def test_a2a_ignores_dcp_size(self):
+        got = {
+            dcp_gathered_prefill_crossover(
+                **_GLM52,
+                project_before_merge=True,
+                q_all_gather=False,
+                ag_rs_merge=False,
+                dcp_size=dcp_size,
+            )
+            for dcp_size in (2, 4, 8)
+        }
+        self.assertEqual(len(got), 1)
+
+    def test_ag_rs_gathers_long_prefix_owned_a2a_keeps(self):
+        # 24,576 prefix tokens, 128 new tokens, 64 gathered heads at DCP4.
+        for ag_rs_merge, want in ((True, True), (False, False)):
+            with self.subTest(ag_rs_merge=ag_rs_merge):
+                crossover = dcp_gathered_prefill_crossover(
+                    **_GLM52,
+                    project_before_merge=False,
+                    q_all_gather=False,
+                    ag_rs_merge=ag_rs_merge,
+                    dcp_size=4,
+                )
+                got = dcp_use_gathered_prefill([24576], 128, 64, crossover, dcp_size=4)
+                self.assertEqual(got, want)
 
 
 class TestDCPUseGatheredPrefill(CustomTestCase):
@@ -105,7 +151,9 @@ class TestDCPGatherFp8Prefix(CustomTestCase):
                 self.assertTrue(torch.equal(got.view(torch.uint8), want))
 
 
-_ROUTE = DcpOwnedRoute(v_head_dim=256, project_before_merge=True, q_all_gather=False)
+_ROUTE = DcpOwnedRoute(
+    v_head_dim=256, project_before_merge=True, q_all_gather=False, ag_rs_merge=False
+)
 
 
 class _Leaf:
@@ -152,7 +200,10 @@ class TestInitDCPPrefillCrossover(CustomTestCase):
     def test_leaf_gets_first_mla_route(self):
         leaf = _Leaf()
         other = DcpOwnedRoute(
-            v_head_dim=128, project_before_merge=False, q_all_gather=True
+            v_head_dim=128,
+            project_before_merge=False,
+            q_all_gather=True,
+            ag_rs_merge=True,
         )
         self._init(_model(_ROUTE, other), leaf)
         self.assertEqual(leaf.calls, [dict(route=_ROUTE, partial_dtype=torch.bfloat16)])

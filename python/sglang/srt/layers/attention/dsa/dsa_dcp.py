@@ -131,12 +131,23 @@ def dcp_gathered_prefill_crossover(
     kv_dtype: torch.dtype,
     project_before_merge: bool,
     q_all_gather: bool,
+    ag_rs_merge: bool,
+    dcp_size: int,
 ) -> float:
     """Prefix tokens per extend token and gathered head at which the two DCP
-    prefill routes put the same bytes on the wire; width and bandwidth cancel."""
+    prefill routes put the same bytes on the wire. Every collective but the
+    ag_rs LSE gather moves (W-1)/W of its volume, so the bandwidth cancels and
+    the width ``dcp_size`` survives only under ``ag_rs_merge``."""
     latent = kv_lora_rank + qk_rope_head_dim
     partial_width = v_head_dim if project_before_merge else kv_lora_rank
-    owned = (partial_width + _lse_pack_dim(partial_dtype)) * partial_dtype.itemsize
+    if ag_rs_merge:
+        # cp_lse_ag_out_rs_mla reduce-scatters the partials in fp32 and
+        # all-gathers the fp32 LSE on its own: a rank receives W-1 whole LSE
+        # copies, W times the (W-1)/W share every other term is counted in.
+        fp32 = torch.float32.itemsize
+        owned = (partial_width + dcp_size) * fp32
+    else:
+        owned = (partial_width + _lse_pack_dim(partial_dtype)) * partial_dtype.itemsize
     if q_all_gather:
         # The query crosses in the KV dtype (see "Gather the DSA DCP Q in the
         # FP8 KV dtype"), one latent-wide row per head per extend token.
