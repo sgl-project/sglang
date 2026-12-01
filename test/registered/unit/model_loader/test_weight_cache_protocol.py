@@ -904,28 +904,33 @@ class TestLoadSpecRecordsTheWeightFiles(CustomTestCase):
 
 
 class TestDaemonServesOnlyCheckpointLoads(CustomTestCase):
-    def test_formats_of_processed_or_missing_weights_are_refused(self):
-        from sglang.srt.configs.load_config import LoadFormat
-        from sglang.srt.weight_cache.daemon import check_daemon_load_format
+    def test_a_format_that_selects_no_checkpoint_file_still_has_a_fingerprint(self):
+        """The daemon serves every load format. A store (presharded,
+        sharded_state), a remote source and dummy read no file of the
+        checkpoint directory: their fingerprint is the format alone, so a
+        daemon and an engine match only when they name the same format."""
+        from sglang.srt.runtime_context import get_context
+        from sglang.srt.weight_cache import daemon as daemon_module
+        from sglang.srt.weight_cache.config import weight_files_of
 
-        for fmt in ("auto", "SAFETENSORS", LoadFormat.PT):
-            check_daemon_load_format(fmt)
-        for fmt in (
-            LoadFormat.NPCACHE,  # a cache that may be stale
-            SimpleNamespace(value="auto"),  # not a built-in format
-            "presharded",
-            "PRESHARDED",
-            LoadFormat.SHARDED_STATE,
-            LoadFormat.REMOTE,
-            LoadFormat.REMOTE_INSTANCE,
-            LoadFormat.DUMMY,
-            "layered",
-        ):
-            with (
-                self.subTest(fmt=fmt),
-                self.assertRaisesRegex(ValueError, "checkpoint"),
-            ):
-                check_daemon_load_format(fmt)
+        self.assertFalse(hasattr(daemon_module, "check_daemon_load_format"))
+        published = get_context().override_server_args(model_path="dummy")
+        published.install()
+        self.addCleanup(published.restore)
+        formats = ("presharded", "sharded_state", "remote", "remote_instance", "dummy")
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "model.safetensors")
+            with open(path, "wb") as f:
+                f.write(b"s" * 8)
+            before = {fmt: weight_files_of(folder, None, fmt) for fmt in formats}
+            with open(path, "ab") as f:
+                f.write(b"more")
+            after = {fmt: weight_files_of(folder, None, fmt) for fmt in formats}
+            auto = weight_files_of(folder, None, "auto")
+        self.assertEqual(before, after)  # no checkpoint file is in it
+        self.assertEqual(len(set(before.values())), len(formats))
+        self.assertNotIn("", before.values())
+        self.assertNotIn(auto, before.values())
 
     def test_daemon_starts_with_a_local_runai_checkpoint(self):
         from sglang.srt.configs.model_config import ModelConfig

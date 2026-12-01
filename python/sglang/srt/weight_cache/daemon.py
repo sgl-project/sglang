@@ -95,34 +95,6 @@ if TYPE_CHECKING:
 CLIENT_CONNECTION_TIMEOUT = 30.0
 
 
-# The formats that read the checkpoint itself. Others hold weights a writer
-# already processed (presharded, sharded_state, remote, ...), under its own
-# expert placement and packing, or none at all (dummy): no engine can check
-# those against its own load.
-_CHECKPOINT_LOAD_FORMATS = frozenset(
-    {"auto", "pt", "safetensors", "fastsafetensors", "runai_streamer"}
-)
-
-
-def check_daemon_load_format(load_format) -> None:
-    """Refuse a --load-format whose weights the daemon cannot vouch for: one
-    outside the formats that read the checkpoint, npcache (a cache of it that may
-    be stale), or a loader that is not a built-in format at all."""
-    if not isinstance(load_format, str):  # LoadFormat is a str enum
-        raise ValueError(
-            "The weight cache daemon serves only built-in load formats that read "
-            f"the checkpoint, not {load_format!r}."
-        )
-    name = str(getattr(load_format, "value", load_format)).lower()
-    if name not in _CHECKPOINT_LOAD_FORMATS:
-        raise ValueError(
-            f"The weight cache daemon does not serve --load-format {name}: it "
-            "serves weights it loads from the checkpoint "
-            f"({', '.join(sorted(_CHECKPOINT_LOAD_FORMATS))}), whose processing "
-            "every engine reproduces."
-        )
-
-
 @dataclasses.dataclass
 class WeightCacheDaemonArgs:
     """Daemon-private worker identity and standalone launcher controls.
@@ -360,7 +332,6 @@ class WeightCacheDaemon:
                 "(--elastic-ep-backend): a recovering or joining engine rank "
                 "serves another expert shard than this daemon holds."
             )
-        check_daemon_load_format(self.load_format)
 
         # The initialized groups are the authority for rank identity. This
         # avoids maintaining a second copy of the model-parallel hierarchy.

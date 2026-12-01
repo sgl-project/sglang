@@ -65,7 +65,9 @@ def weight_files_of(path: str, revision, load_format: str) -> str:
     """A digest of the weight files ``load_format`` reads from the local
     checkpoint directory ``path`` (names, sizes, modification times), as the
     loader's own selection picks them; empty for a path that is not a local
-    directory."""
+    directory. A format that selects no checkpoint file (a store such as
+    presharded or sharded_state, a remote source, dummy) gives the digest of
+    its name alone: two such loads match when their formats do."""
     if not os.path.isdir(path):
         return ""
 
@@ -80,6 +82,8 @@ def weight_files_of(path: str, revision, load_format: str) -> str:
                 path, revision, fall_back_to_pt=True
             )
     except RuntimeError:  # no weight file of this format here: the load fails
+        files = []
+    except ValueError:  # this format does not read the checkpoint's files
         files = []
     digest = hashlib.sha256(load_format.encode())
     for name in sorted(os.path.relpath(f, path) for f in files):
