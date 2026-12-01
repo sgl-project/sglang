@@ -414,8 +414,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.enable_trace = get_observability().enable_trace
         # Set by teardown() to make worker threads exit (P<->D role switch).
         self._stopped = False
-        # Rooms whose sends wait for decode's transfer info
-        # (`hold_sends_until_transfer_info`), each with the sends held so far.
+        # Sends that arrived while their room was Bootstrapping, held until
+        # decode's transfer info is complete.
         self._held_sends: Dict[int, List[TransferKVChunk]] = {}
         self._worker_threads: List[threading.Thread] = []
         # Checked in every role, so a bad value fails startup rather than a
@@ -4029,7 +4029,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             wait_event=wait_event,
             indices_event=indices_event,
         )
-        if self._held_sends and self._hold_send(kv_chunk):
+        if (
+            self.check_status(bootstrap_room) == KVPoll.Bootstrapping
+            or bootstrap_room in self._held_sends
+        ) and self._hold_send(kv_chunk):
             return
 
         if bootstrap_room not in self.transfer_infos:
@@ -4051,20 +4054,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         shard_idx = session_port_sum % len(self.transfer_queues)
         self.transfer_queues[shard_idx].put(kv_chunk)
 
-    def hold_sends_until_transfer_info(self, room: int) -> None:
-        """Hold the room's next sends until decode's transfer info is complete
-        (scheduler thread). Only a parked request's last send is held."""
-        with self._status_lock:
-            if self.request_status.get(room, KVPoll.Failed) == KVPoll.Failed:
-                return
-            self._held_sends.setdefault(room, [])
-
     def _hold_send(self, kv_chunk: TransferKVChunk) -> bool:
+        """Hold a send that arrives before decode's transfer info is complete.
+        Only a parked request's last send does: every other send waits for the
+        bootstrap to finish."""
         room = kv_chunk.room
         with self._status_lock:
             held = self._held_sends.get(room)
             if held is None:
-                return False
+                if self.request_status.get(room) != KVPoll.Bootstrapping:
+                    return False
+                held = self._held_sends[room] = []
             kv_chunk.send_record = self.send_record(room)
             held.append(kv_chunk)
             # Counted before the bootstrap thread can queue it.
@@ -4289,9 +4289,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
 class MooncakeKVSender(CommonKVSender):
     supports_host_tensor_indices = True
-
-    def hold_sends_until_transfer_info(self) -> None:
-        self.kv_mgr.hold_sends_until_transfer_info(self.bootstrap_room)
 
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
     def send(

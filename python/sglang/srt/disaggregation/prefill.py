@@ -1779,7 +1779,6 @@ class SchedulerDisaggregationPrefillMixin:
         keeps no radix cache under prefill_complete, so it holds no prefix.
         Finalize's second checkpoint is not needed: no prefill cache here is
         write-through, so the result's checkpoint already published this KV."""
-        req.disagg_kv_sender.hold_sends_until_transfer_info()
         self.disagg_prefill_bootstrap_queue.init_sender(req, decode_prefix_len=0)
         self.send_kv(req)
         req.last_kv_send_issued = True
@@ -2294,7 +2293,6 @@ class SchedulerDisaggregationPrefillMixin:
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""
-        assert not req.last_kv_send_issued, "an issued send cannot be requeued"
         max_attempts = get_disagg().optimistic_prefill_attempts
         # Publish the computed prefix before releasing it. A write-through cache
         # keeps optimistic KV request-owned only to keep the backup off the

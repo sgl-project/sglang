@@ -235,11 +235,6 @@ class BaseKVSender(ABC):
     def pop_decode_prefix_len(self) -> int:
         return 0
 
-    def hold_sends_until_transfer_info(self) -> None:
-        """Hold the next sends until decode's transfer info is complete, then
-        queue them from the thread that receives it."""
-        raise NotImplementedError
-
     def get_max_transfer_tokens(self) -> Optional[int]:
         """Optional page-aligned limit for one scheduler KV send."""
         return None
