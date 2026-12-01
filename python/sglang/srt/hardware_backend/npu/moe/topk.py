@@ -13,6 +13,7 @@ from sglang.srt.layers.moe.topk import (
     _zero_topk_weights_padded_region,
     apply_routing_simulation,
     capture_routed_experts_if_allowed,
+    fused_topk_torch_native,
     routing_simulation_enabled,
     select_experts,
 )
@@ -55,22 +56,43 @@ def fused_topk_npu(
         )
         topk_weights = topk_weights.to(torch.float32)
 
-    # Fast path: simple top-k without grouped routing and bias
-    elif not use_grouped_topk and correction_bias is None:
-        topk_weights, topk_ids, _ = torch.ops.npu.npu_moe_gating_top_k_softmax(
-            router_logits,
-            k=topk_config.top_k,
+    elif (
+        not use_grouped_topk
+        and correction_bias is None
+        and (
+            topk_config.scoring_func == "softmax"
+            or (topk_config.scoring_func == "sigmoid" and not renormalize)
         )
-
-        if renormalize:
-            from sgl_kernel_npu.operators.norm import l1_norm
-
-            topk_weights = l1_norm(
-                topk_weights
-                if topk_config.num_shared_topk_slots == 0
-                else topk_weights[:, :-1]
+    ):
+        if topk_config.scoring_func == "sigmoid":
+            # The fused sigmoid operator normalizes even when renorm is zero.
+            topk_weights, topk_ids = fused_topk_torch_native(
+                hidden_states,
+                router_logits,
+                topk_config.top_k,
+                False,
+                scoring_func="sigmoid",
             )
-        topk_weights = topk_weights.to(torch.float32)
+            topk_ids = topk_ids.to(torch.int32)
+        else:
+            topk_weights, topk_ids, _ = torch.ops.npu.npu_moe_gating_top_k_softmax(
+                router_logits, k=topk_config.top_k
+            )
+            if renormalize:
+                from sgl_kernel_npu.operators.norm import l1_norm
+
+                topk_weights = l1_norm(
+                    topk_weights
+                    if topk_config.num_shared_topk_slots == 0
+                    else topk_weights[:, :-1]
+                )
+            topk_weights = topk_weights.to(torch.float32)
+        if (
+            topk_config.apply_routed_scaling_factor_on_output
+            and topk_config.routed_scaling_factor is not None
+        ):
+            routed_slots = topk_config.top_k - topk_config.num_shared_topk_slots
+            topk_weights[:, :routed_slots] *= topk_config.routed_scaling_factor
 
     # Support grouped top-k or correction bias or sigmoid or routed_scaling_factor
     elif (
