@@ -44,12 +44,15 @@ class BaseKVCacheMethod(QuantizeMethodBase):
         )
         layer.k_scale._skip_weight_check = True
         layer.v_scale._skip_weight_check = True
+        # KV-shared layers that read this layer's cache; see share_kv_cache_scales.
+        layer._kv_scale_readers = []
+        layer._uses_shared_kv_scales = False
 
     def apply(self, layer: torch.nn.Module) -> torch.Tensor:
         raise RuntimeError(f"{self.__class__.__name__}.apply should not be called.")
 
     def process_weights_after_loading(self, layer) -> None:
-        if getattr(layer, "_uses_shared_kv_scales", False):
+        if layer._uses_shared_kv_scales:
             return
         if layer.k_scale > 0.0 and layer.v_scale > 0.0:
             # We prefer to use separate k_scale and v_scale if present
@@ -83,23 +86,20 @@ class BaseKVCacheMethod(QuantizeMethodBase):
         layer.v_scale.copy_(v_scale)
         layer.k_scale_float = k_scale
         layer.v_scale_float = v_scale
-        for reader in getattr(layer, "_kv_scale_readers", ()):
+        for reader in layer._kv_scale_readers:
             reader.k_scale.copy_(k_scale)
             reader.v_scale.copy_(v_scale)
             reader.k_scale_float = k_scale
             reader.v_scale_float = v_scale
 
 
-def share_kv_cache_scales(owner: torch.nn.Module, reader: torch.nn.Module) -> None:
+def share_kv_cache_scales(*, owner: torch.nn.Module, reader: torch.nn.Module) -> None:
     """Bind a KV-shared reader's k/v scales to the donor layer that owns its cache."""
     if not (
-        isinstance(getattr(owner, "quant_method", None), BaseKVCacheMethod)
-        and isinstance(getattr(reader, "quant_method", None), BaseKVCacheMethod)
+        isinstance(owner.quant_method, BaseKVCacheMethod)
+        and isinstance(reader.quant_method, BaseKVCacheMethod)
     ):
         return
     reader._uses_shared_kv_scales = True
-    readers = getattr(owner, "_kv_scale_readers", None)
-    if readers is None:
-        owner._kv_scale_readers = [reader]
-    elif reader not in readers:
-        readers.append(reader)
+    if reader not in owner._kv_scale_readers:
+        owner._kv_scale_readers.append(reader)

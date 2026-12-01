@@ -1710,11 +1710,8 @@ class TestTritonAttention(CustomTestCase):
                 torch.testing.assert_close(o.float(), expected, atol=tol, rtol=tol)
 
     def test_shared_kv_fp8_extend_backend_parity(self):
-        """KV-shared layers (k=None, v=None) with FP8 KV cache must run
-        end-to-end through TritonAttnBackend.forward_extend and match the
-        dequantized reference across full/sliding-window, zero-prefix/prefix-hit,
-        and unit/non-unit scales.
-        """
+        """Shared-KV extend (k=None, v=None) on an FP8 cache must match the dequantized
+        reference end to end through TritonAttnBackend.forward_extend."""
         from types import SimpleNamespace
 
         from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
@@ -1805,6 +1802,7 @@ class TestTritonAttention(CustomTestCase):
                     ("use_dense_fp8_chunked_prefill", False),
                     ("allow_bidirectional_attention_in_extend", False),
                     ("page_size", 1),
+                    ("use_mla", False),
                     ("use_sliding_window_kv_pool", False),
                     ("window_write_sub_pools", ()),
                     ("dllm_attention", None),

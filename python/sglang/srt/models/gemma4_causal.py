@@ -1010,7 +1010,9 @@ class Gemma4TextModel(PreTrainedModel):
                 and donor_idx is not None
                 and self.start_layer <= donor_idx < self.end_layer
             ):
-                share_kv_cache_scales(self.layers[donor_idx].self_attn.attn, attn.attn)
+                share_kv_cache_scales(
+                    owner=self.layers[donor_idx].self_attn.attn, reader=attn.attn
+                )
 
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)

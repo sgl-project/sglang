@@ -106,37 +106,64 @@ def handle_mxfp8_kv_cache_compatibility(server_args: Any) -> None:
     """MXFP8 KV cache runs on SM100+ (Blackwell) and, for Inkling 2, on SM90
     through a BF16 copy of the cache for prefill."""
     cfg = resolving_view(server_args)
-    if cfg.kv_cache_dtype != "mxfp8":
+    target_mxfp8 = cfg.kv_cache_dtype == "mxfp8"
+    draft_kv_dtype = cfg.speculative_draft_kv_cache_dtype
+    draft_mxfp8 = draft_kv_dtype == "mxfp8" or (draft_kv_dtype is None and target_mxfp8)
+    if not target_mxfp8 and not draft_mxfp8:
         return
+    # Name the flag that requested MXFP8: a BF16 target with an explicit MXFP8
+    # draft only reaches these errors through the draft flag.
+    target_flag = "--kv-cache-dtype mxfp8"
+    draft_flag = (
+        "--speculative-draft-kv-cache-dtype mxfp8"
+        if draft_kv_dtype == "mxfp8"
+        else target_flag
+    )
+    flag = target_flag if target_mxfp8 else draft_flag
     platform = get_platform()
     if not (platform.is_blackwell or platform.is_sm90):
         raise ValueError(
-            "--kv-cache-dtype mxfp8 requires an SM90 (Hopper) or SM100+ "
+            f"{flag} requires an SM90 (Hopper) or SM100+ "
             "(Blackwell) GPU."
         )
     # On SM90 only Inkling 2's relative-bias decode kernel reads MXFP8 pages.
     if platform.is_sm90:
+        if draft_mxfp8:
+            raise ValueError(f"{draft_flag} for a speculative draft requires Blackwell.")
         architectures = model_config_of(server_args).hf_config.architectures or ()
         if not any(arch in INKLING2_ARCHS for arch in architectures):
             raise ValueError(
-                "--kv-cache-dtype mxfp8 on SM90 (Hopper) supports only Inkling 2 "
+                f"{flag} on SM90 (Hopper) supports only Inkling 2 "
                 "models."
             )
     # The SM90 / SM120 kernels read the per-layer pools' interleaved scales; the
     # unified pool stores them token-major.
     if mxfp8_kv_via_bf16(platform=platform) and cfg.enable_unified_memory:
         raise ValueError(
-            f"--kv-cache-dtype mxfp8 on SM{platform.device_sm} does not support "
+            f"{flag} on SM{platform.device_sm} does not support "
             "--enable-unified-memory."
         )
-    if "triton" in attention_backends_of(resolved_view(server_args)) or (
-        cfg.speculative_draft_attention_backend == "triton"
-        and cfg.speculative_draft_kv_cache_dtype in (None, "mxfp8")
-    ):
-        raise ValueError(
-            "--kv-cache-dtype mxfp8 is not supported with the Triton attention "
-            "backend (Triton kernels do not apply MXFP8 per-block scales)."
+    target_backends = attention_backends_of(resolved_view(server_args))
+    draft_backend = cfg.speculative_draft_attention_backend
+    draft_uses_triton = (
+        draft_backend == "triton"
+        if draft_backend is not None
+        else "triton" in target_backends
+    )
+    if target_mxfp8 and "triton" in target_backends:
+        triton_flag = target_flag
+    elif draft_mxfp8 and draft_uses_triton:
+        triton_flag = (
+            draft_flag
+            if draft_kv_dtype == "mxfp8"
+            else f"{target_flag} (inherited by the speculative draft)"
         )
+    else:
+        return
+    raise ValueError(
+        f"{triton_flag} is not supported with the Triton attention "
+        "backend (Triton kernels do not apply MXFP8 per-block scales)."
+    )
 
 
 def handle_platform_kv_cache_dtype_compatibility(server_args: Any) -> None:

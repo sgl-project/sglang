@@ -658,7 +658,9 @@ class Gemma3nTextModel(PreTrainedModel):
             attn = layer.self_attn
             donor_idx = attn.kv_shared_layer_index
             if attn.is_kv_shared_layer and donor_idx is not None:
-                share_kv_cache_scales(self.layers[donor_idx].self_attn.attn, attn.attn)
+                share_kv_cache_scales(
+                    owner=self.layers[donor_idx].self_attn.attn, reader=attn.attn
+                )
 
         # Per-layer input embeddings
         self.hidden_size = config.hidden_size

@@ -404,10 +404,11 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     finalize_cuda_graph_prefill_max_context(server_args)
 
-    # Capability adjustments can late-force a different attention backend or
-    # disable chunked prefill. Re-run the idempotent sharding gate over the
-    # final resolving view.
+    # Capability adjustments and speculative resolution can late-force a
+    # different attention backend or disable chunked prefill. Re-run the
+    # idempotent sharding and MXFP8 gates over the final resolving view.
     run_hook(handle_kv_cache_sharding, server_args)
+    run_hook(handle_mxfp8_kv_cache_compatibility, server_args)
 
     # The chunk size is final here, after attention-DP division and alignment.
     finalize_prefill_token_budget(server_args)

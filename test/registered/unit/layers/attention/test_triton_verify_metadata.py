@@ -178,6 +178,7 @@ def _make_extend_backend(
     backend.use_dense_fp8_chunked_prefill = False
     backend.allow_bidirectional_attention_in_extend = False
     backend.page_size = 1
+    backend.use_mla = False
     backend.use_sliding_window_kv_pool = False
     backend.window_write_sub_pools = ()
     kb = torch.zeros((1, 1, 4)) if k_buffer is None else k_buffer
@@ -285,7 +286,13 @@ def test_unified_target_verify_uses_resolved_metadata(with_spec_info):
 
 
 def _run_shared_kv_extend(
-    k_buffer, v_buffer, cache_loc, q_dtype, scales=(None, None), layer=None
+    k_buffer,
+    v_buffer,
+    cache_loc,
+    q_dtype,
+    scales=(None, None),
+    layer=None,
+    prefix_len=0,
 ):
     extend_len = cache_loc.numel()
     k_scale, v_scale = scales
@@ -308,6 +315,13 @@ def _run_shared_kv_extend(
     backend.forward_metadata.qo_indptr = torch.tensor(
         [0, extend_len], dtype=torch.int32
     )
+    if prefix_len > 0:
+        backend.forward_metadata.kv_indptr = torch.tensor(
+            [0, prefix_len], dtype=torch.int32
+        )
+        backend.forward_metadata.kv_indices = torch.arange(
+            prefix_len, dtype=torch.int64
+        )
     backend.extend_attention_fwd = record_extend
 
     if layer is None:
@@ -339,12 +353,8 @@ def _run_shared_kv_extend(
 def test_shared_kv_fp8_extend_dequantizes_and_restores_scales(
     kv_dtype, q_dtype, scales
 ):
-    """Regression: stage 2 of extend_attention_fwd requires unscaled K/V in q.dtype.
-
-    Passing FP8 shared-KV rows directly crashes Triton compilation on mixed-dtype
-    tl.dot, omitting non-unit scale restoration mismatches stage 1's descaled
-    prefix rows, and in-place rescaling would corrupt the shared KV pool.
-    """
+    """Shared-KV extend on an FP8 cache must pass K/V in q.dtype with scales restored,
+    and must leave the shared KV pool unmodified."""
     k_scale, v_scale = scales
     base = torch.arange(32, dtype=torch.float32).reshape(8, 1, 4)
     k_buf = (base * 0.25).to(kv_dtype)
@@ -367,32 +377,27 @@ def test_shared_kv_fp8_extend_dequantizes_and_restores_scales(
 
 
 def test_shared_kv_matching_dtype_skips_scale_reapplication():
-    """Negative-branch contract: matching KV/Q dtypes must not reapply checkpoint scales.
-
-    Without the dtype-mismatch guard, a quantized checkpoint served with a bf16
-    KV cache would silently rescale already-unquantized shared-KV rows.
-    """
+    """A KV cache in q's dtype holds unscaled K/V, so neither the shared-KV read-back
+    nor the cached-prefix descales may apply checkpoint scales."""
     base = torch.arange(32, dtype=torch.bfloat16).reshape(8, 1, 4)
     k_buf, v_buf = base * 0.25, base * -0.5
     cache_loc = torch.tensor([3, 0, 6, 1], dtype=torch.int64)
 
-    rec = _run_shared_kv_extend(k_buf, v_buf, cache_loc, torch.bfloat16, (2.5, 0.5))
+    rec = _run_shared_kv_extend(
+        k_buf, v_buf, cache_loc, torch.bfloat16, (2.5, 0.5), prefix_len=2
+    )
 
     assert rec["k_extend"].dtype == torch.bfloat16
     assert rec["v_extend"].dtype == torch.bfloat16
+    assert rec["k_descale"] == 1.0 and rec["v_descale"] == 1.0
     torch.testing.assert_close(rec["k_extend"], k_buf[cache_loc])
     torch.testing.assert_close(rec["v_extend"], v_buf[cache_loc])
 
 
 @pytest.mark.parametrize("owner_first", (True, False))
 def test_gemma_shared_kv_binds_donor_scales_for_one_token_extend(owner_first):
-    """Regression: KV-shared Gemma layers must inherit their donor's KV scales.
-
-    With a donor v_scale of 0.5 and no scale on the shared layer, leaving the
-    reader at default scale 1.0 returns 2x V even on a 1-token Triton prefill
-    (and stale reader scales in Gemma 3n must also be overwritten regardless of
-    weight-processing order).
-    """
+    """A KV-shared Gemma layer must read its donor's cache with the donor's KV scales,
+    whichever layer is processed first."""
     import socket
     from unittest.mock import patch
 
@@ -534,54 +539,162 @@ def test_gemma_shared_kv_binds_donor_scales_for_one_token_extend(owner_first):
         assert rec["k_descale"] == 1.0 and rec["v_descale"] == 0.5
         torch.testing.assert_close(rec["k_extend"], k_true.to(torch.bfloat16))
         torch.testing.assert_close(rec["v_extend"], v_true.to(torch.bfloat16))
+
+        # On a BF16 KV pool the donor stores K/V unchanged, so a cached-prefix
+        # hit on the shared reader must use unit descales (not donor v_scale=0.5).
+        bf16_k = torch.cat((k_true, k_true), dim=0).to(torch.bfloat16)
+        bf16_v = torch.cat((v_true, v_true), dim=0).to(torch.bfloat16)
+        bf16_rec = _run_shared_kv_extend(
+            bf16_k,
+            bf16_v,
+            torch.tensor([1], dtype=torch.int64),
+            torch.bfloat16,
+            layer=reader,
+            prefix_len=1,
+        )
+        assert bf16_rec["k_descale"] == 1.0 and bf16_rec["v_descale"] == 1.0
+        torch.testing.assert_close(bf16_rec["k_extend"], k_true.to(torch.bfloat16))
+        torch.testing.assert_close(bf16_rec["v_extend"], v_true.to(torch.bfloat16))
     finally:
         destroy_model_parallel()
         destroy_distributed_environment()
         reset_context()
 
 
-def test_mxfp8_kv_cache_rejects_triton_backend():
-    """Regression: Triton kernels do not apply MXFP8 per-32-element block scales.
+def test_mxfp8_kv_cache_rejects_triton_backend(tmp_path):
+    """Startup must reject MXFP8 KV cache wherever Triton reads an MXFP8 pool,
+    including draft pools and late attention-backend overrides."""
+    import json
+    from unittest.mock import patch
 
-    Startup validation must reject --kv-cache-dtype mxfp8 whenever Triton is
-    selected (base, prefill, decode, or draft inheriting mxfp8) while allowing FA4.
-    """
     from sglang.srt.arg_groups.kv_cache_hook import handle_mxfp8_kv_cache_compatibility
     from sglang.srt.runtime_context import override_platform
     from sglang.srt.server_args import ServerArgs
 
-    with override_platform(
-        is_cuda=True, is_blackwell=True, is_sm100=True, is_sm120=False
-    ):
+    blackwell = dict(
+        is_cuda=True,
+        is_hip=False,
+        is_blackwell=True,
+        is_sm100=True,
+        is_sm100_or_sm110=True,
+        is_sm120=False,
+    )
+    with override_platform(**blackwell):
         for kwargs in (
-            dict(attention_backend="triton", page_size=128),
-            dict(attention_backend="fa4", prefill_attention_backend="triton"),
-            dict(attention_backend="fa4", decode_attention_backend="triton"),
-            dict(attention_backend="fa4", speculative_draft_attention_backend="triton"),
+            dict(kv_cache_dtype="mxfp8", attention_backend="triton", page_size=128),
             dict(
+                kv_cache_dtype="mxfp8",
+                attention_backend="fa4",
+                prefill_attention_backend="triton",
+            ),
+            dict(
+                kv_cache_dtype="mxfp8",
+                attention_backend="fa4",
+                decode_attention_backend="triton",
+            ),
+            dict(
+                kv_cache_dtype="mxfp8",
+                attention_backend="fa4",
+                speculative_draft_attention_backend="triton",
+            ),
+            dict(
+                kv_cache_dtype="mxfp8",
                 attention_backend="fa4",
                 speculative_draft_attention_backend="triton",
                 speculative_draft_kv_cache_dtype="mxfp8",
             ),
+            # Python Engine with BF16 target + explicit MXFP8 draft on Triton
+            # (explicit draft backend or inherited from Triton target).
+            dict(
+                kv_cache_dtype="bf16",
+                attention_backend="fa4",
+                speculative_draft_attention_backend="triton",
+                speculative_draft_kv_cache_dtype="mxfp8",
+            ),
+            dict(
+                kv_cache_dtype="bf16",
+                attention_backend="triton",
+                speculative_draft_kv_cache_dtype="mxfp8",
+            ),
         ):
-            args = ServerArgs(model_path="dummy", kv_cache_dtype="mxfp8", **kwargs)
-            with pytest.raises(ValueError, match="Triton"):
+            args = ServerArgs(model_path="dummy", **kwargs)
+            # Every case whose draft flag is set is rejected for the draft pool,
+            # so the error must name that flag rather than --kv-cache-dtype.
+            flag = (
+                "--speculative-draft-kv-cache-dtype mxfp8"
+                if kwargs.get("speculative_draft_kv_cache_dtype") == "mxfp8"
+                else "--kv-cache-dtype mxfp8"
+            )
+            with pytest.raises(ValueError, match=f"^{flag}.*Triton"):
                 handle_mxfp8_kv_cache_compatibility(args)
 
-        handle_mxfp8_kv_cache_compatibility(
-            ServerArgs(
-                model_path="dummy", kv_cache_dtype="mxfp8", attention_backend="fa4"
-            )
-        )
-        handle_mxfp8_kv_cache_compatibility(
-            ServerArgs(
-                model_path="dummy",
+        for kwargs in (
+            dict(kv_cache_dtype="mxfp8", attention_backend="fa4"),
+            dict(
                 kv_cache_dtype="mxfp8",
                 attention_backend="fa4",
                 speculative_draft_attention_backend="triton",
                 speculative_draft_kv_cache_dtype="bf16",
+            ),
+            dict(
+                kv_cache_dtype="bf16",
+                attention_backend="triton",
+                speculative_draft_attention_backend="fa4",
+                speculative_draft_kv_cache_dtype="mxfp8",
+            ),
+        ):
+            handle_mxfp8_kv_cache_compatibility(
+                ServerArgs(model_path="dummy", **kwargs)
+            )
+
+        # Late backend override: HRM-Text prefix_lm passes the early MXFP8 gate
+        # as FA4 and then switches to Triton in handle_model_capability_adjustments.
+        hrm_dir = tmp_path / "hrm_text"
+        hrm_dir.mkdir()
+        (hrm_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "architectures": ["HrmTextForCausalLM"],
+                    "model_type": "llama",
+                    "hidden_size": 16,
+                    "intermediate_size": 32,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 2,
+                    "num_hidden_layers": 2,
+                    "vocab_size": 128,
+                    "max_position_embeddings": 2048,
+                    "prefix_lm": True,
+                }
             )
         )
+        with patch(
+            "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+            return_value=183000,
+        ):
+            hrm_args = ServerArgs(
+                model_path=str(hrm_dir),
+                device="cuda",
+                kv_cache_dtype="mxfp8",
+                attention_backend="fa4",
+            )
+            with pytest.raises(ValueError, match="Triton"):
+                hrm_args.resolve_once()
+
+    with override_platform(
+        is_cuda=True, is_hip=False, is_blackwell=False, is_sm100=False, is_sm120=False
+    ):
+        with pytest.raises(
+            ValueError, match="^--speculative-draft-kv-cache-dtype mxfp8.*Blackwell"
+        ):
+            handle_mxfp8_kv_cache_compatibility(
+                ServerArgs(
+                    model_path="dummy",
+                    kv_cache_dtype="bf16",
+                    attention_backend="fa4",
+                    speculative_draft_attention_backend="fa4",
+                    speculative_draft_kv_cache_dtype="mxfp8",
+                )
+            )
 
 
 if __name__ == "__main__":
