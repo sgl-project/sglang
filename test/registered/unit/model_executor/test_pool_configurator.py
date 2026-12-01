@@ -2255,15 +2255,25 @@ class TestDSV4LowRatioBudget(CustomTestCase):
 
     @contextlib.contextmanager
     def _planner(
-        self, layout, option, page_size, index_page_size, ratios, sources, stage=None
+        self,
+        layout,
+        option,
+        page_size,
+        index_page_size,
+        ratios,
+        sources,
+        stage=None,
+        *,
+        npu=False,
     ):
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
-        from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+        from sglang.srt.model_executor import pool_configurator
 
         mr = _make_model_runner(
             self,
             num_layers=len(ratios),
             page_size=page_size,
+            is_hybrid_swa=True,
             sliding_window_size=128,
             max_running_requests=2,
         )
@@ -2286,20 +2296,23 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         mr.model_config.qk_rope_head_dim = 64
         mr.model_config.index_head_dim = 128
         mr.model_config.compress_ratios = ratios
+        mr.model_config.mla_layer_ids = []
         mr.model_config.window_size = 128
+        mr.model_config.hf_config.architectures = ["DeepseekV4ForCausalLM"]
         mr.model_config.hf_config.kv_source_layer_ids = sources
         if stage is not None:
             mr.layer_info.start_layer, mr.layer_info.end_layer = stage
             mr.pp_size = 2
         module = "sglang.srt.mem_cache.deepseek_v4_memory_pool"
         with (
+            patch.object(pool_configurator, "_is_npu", npu),
             patch(
                 f"{module}.select_dsv4_kv_layout",
                 return_value=(KVLayout(layout), option),
             ),
             patch(f"{module}.DSV41_INDEX_PAGE_SIZE", index_page_size),
         ):
-            planner = DSV4PoolConfigurator(mr)
+            planner = pool_configurator.create_memory_pool_configurator(mr)
             # Isolate global KV and its request-scoped pair state. SWA's existing
             # ratio/cap/replay tests above cover its separate budget contract.
             planner.swa_cap_tokens = 0
@@ -2397,12 +2410,10 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             )
 
     def test_npu_v4_budget_uses_bf16_kv_rows(self):
-        configurator = "sglang.srt.model_executor.pool_configurator"
-        npu_utils = "sglang.srt.hardware_backend.npu.utils"
+        npu_configurator = "sglang.srt.hardware_backend.npu.dsv4.dsv4_pool_configurator"
         with (
-            patch(f"{configurator}._is_npu", True),
-            patch(f"{npu_utils}.is_npu_arch35", return_value=False),
-            self._planner("v4", None, 128, 128, [4, 128], []) as planner,
+            patch(f"{npu_configurator}.is_npu_arch35", return_value=False),
+            self._planner("v4", None, 128, 128, [4, 128], [], npu=True) as planner,
         ):
             planner.swa_cap_tokens = 1280
             planner.bytes_per_full_token = planner._get_bytes_per_full_token()
@@ -2419,17 +2430,17 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             planner.swa_cap_tokens = None
             planner.swa_ratio = 0.1
             self.assertEqual(
-                planner._get_npu_kv_padding_bytes(12800),
+                planner._get_low_ratio_kv_padding_bytes(12800),
                 128 * 1024 * 2,
             )
 
     def test_npu_v41_budget_uses_distinct_swa_and_compressed_rows(self):
-        configurator = "sglang.srt.model_executor.pool_configurator"
-        npu_utils = "sglang.srt.hardware_backend.npu.utils"
+        npu_configurator = "sglang.srt.hardware_backend.npu.dsv4.dsv4_pool_configurator"
         with (
-            patch(f"{configurator}._is_npu", True),
-            patch(f"{npu_utils}.is_npu_arch35", return_value=True),
-            self._planner("v41", None, 128, 128, [1, 2, 2], [0, 1]) as planner,
+            patch(f"{npu_configurator}.is_npu_arch35", return_value=True),
+            self._planner(
+                "v41", None, 128, 128, [1, 2, 2], [0, 1], npu=True
+            ) as planner,
         ):
             planner.swa_cap_tokens = 384
             planner.bytes_per_full_token = planner._get_bytes_per_full_token()
@@ -2444,6 +2455,17 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             self.assertEqual(
                 planner.calculate_pool_sizes(budget - 1, 128).max_total_num_tokens, 384
             )
+
+    def test_a3_v41_c2_state_uses_padded_slots_and_ring_alignment(self):
+        npu_configurator = "sglang.srt.hardware_backend.npu.dsv4.dsv4_pool_configurator"
+        with (
+            patch(f"{npu_configurator}.is_npu_arch35", return_value=False),
+            patch(f"{npu_configurator}.get_a3_c2_state_bank_count", return_value=6),
+            self._planner("v41", None, 128, 128, [2], [0], npu=True) as planner,
+        ):
+            planner.ring_sizes[2] = 8
+            # Six banks, one guard ring, and one guard row round to eight rings.
+            self.assertEqual(planner._get_c2_state_fixed_bytes(2), 64 * 2 * 512 * 4)
 
     def test_no_low_ratio_owners_add_no_padding(self):
         from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
