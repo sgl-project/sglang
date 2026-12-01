@@ -273,33 +273,100 @@ class ScoreCachedTokensTest(unittest.TestCase):
         )
         self.assertEqual(ext_gen.cached_tokens, 30)
 
-        emb_manager = TokenizerManagerScoreMixin()
+        from sglang.srt.managers.io_struct import (
+            BatchEmbeddingOutput,
+            RequestOutputStats,
+        )
+        from sglang.srt.managers.tokenizer_manager import ReqState, TokenizerManager
+        from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
+        from sglang.srt.runtime_context import get_context
+
+        override = get_context().override_server_args(speculative_algorithm=None)
+        override.install()
+        self.addCleanup(override.restore)
+
+        emb_manager = TokenizerManager.__new__(TokenizerManager)
         emb_manager.is_generation = False
+        emb_manager._config_updates = []
+        emb_manager.server_args = SimpleNamespace(weight_version="1")
+        emb_manager.rid_to_state = {}
+        emb_manager.enable_metrics = False
+        emb_manager.enable_lora = False
+        emb_manager.dump_requests_folder = ""
+        emb_manager.crash_dump_folder = ""
+
+        def _stats(prompt_tokens: int, cached_tokens: int) -> RequestOutputStats:
+            return RequestOutputStats(
+                prompt_tokens=prompt_tokens,
+                cached_tokens=cached_tokens,
+                cached_tokens_details=None,
+                retraction_count=0,
+                image_tokens=0,
+                audio_tokens=0,
+                video_tokens=0,
+                time_stats=None,
+            )
+
+        def _receive_embedding_batch(rids, embeddings, stats_list):
+            states = []
+            for rid in rids:
+                obj = SimpleNamespace(
+                    rid=rid,
+                    stream=False,
+                    return_logprob=False,
+                    lora_path=None,
+                    log_metrics=False,
+                )
+                state = ReqState(
+                    out_list=[],
+                    finished=False,
+                    event=asyncio.Event(),
+                    obj=obj,
+                    time_stats=APIServerReqTimeStats(),
+                )
+                emb_manager.rid_to_state[rid] = state
+                states.append(state)
+            batch = BatchEmbeddingOutput(
+                rids=rids,
+                http_worker_ipcs=[None] * len(rids),
+                finished_reasons=[{"type": "length"}] * len(rids),
+                embeddings=embeddings,
+                request_stats=stats_list,
+                placeholder_tokens_idx=None,
+                placeholder_tokens_val=None,
+            )
+            asyncio.run(emb_manager._handle_batch_output(batch))
+            self.assertEqual(emb_manager.rid_to_state, {})
+            return [state.out_list[0] for state in states]
+
+        ext_outputs = _receive_embedding_batch(
+            ["ext-emb"], [[[0.2, 0.8]]], [_stats(20, 14)]
+        )
         ext_emb = emb_manager._process_multi_item_extraction_results(
-            results={
-                "embedding": [[0.2, 0.8]],
-                "meta_info": {
-                    "id": "ext-emb",
-                    "prompt_tokens": 20,
-                    "cached_tokens": 14,
-                },
-            },
+            results=ext_outputs[0],
             per_item_anchor_counts=[1],
             apply_softmax=False,
         )
         self.assertEqual(ext_emb.cached_tokens, 14)
 
+        multi_emb_outputs = _receive_embedding_batch(
+            ["multi-emb"], [[[0.1, 0.9], [0.2, 0.8]]], [_stats(30, 12)]
+        )
+        multi_emb = emb_manager._process_multi_item_scoring_results(
+            results=multi_emb_outputs[0],
+            items=["item"],
+            label_token_ids=None,
+            apply_softmax=False,
+        )
+        self.assertEqual(multi_emb.cached_tokens, 12)
+
+        single_outputs = _receive_embedding_batch(
+            ["emb-0", "emb-1", "emb-cold"],
+            [[0.3, 0.7], [0.6, 0.4], [0.5, 0.5]],
+            [_stats(20, 4), _stats(20, 6), _stats(20, 0)],
+        )
         single_emb = emb_manager._process_single_item_scoring_results(
-            results=[
-                {
-                    "embedding": [0.3, 0.7],
-                    "meta_info": {"prompt_tokens": 20, "cached_tokens": 4},
-                },
-                {
-                    "embedding": [0.6, 0.4],
-                    "meta_info": {"prompt_tokens": 20, "cached_tokens": 6},
-                },
-            ],
+            results=single_outputs,
             label_token_ids=None,
             apply_softmax=False,
         )
