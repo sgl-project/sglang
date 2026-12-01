@@ -96,6 +96,40 @@ class TestWholeExtendLayout(CustomTestCase):
         expected = torch.full((40,), 300 - 40 - SWA_WINDOW, dtype=torch.int32)
         torch.testing.assert_close(floor, expected)
 
+    def test_window_floor_keeps_reads_after_the_cache_hit(self):
+        # Rows of a request that resumed at 700 never read below it; a request
+        # with no carried floor keeps its plain window.
+        _, _, floor = late_layer_tail_layout(
+            extend_lens_cpu=[300, 40, 300],
+            seq_lens_cpu=[1000, 740, 1000],
+            tail_len=SWA_WINDOW,
+            device=CPU,
+            whole_extend=[True, False, True],
+            window_floors=[700, 700, 0],
+        )
+        torch.testing.assert_close(
+            floor[:340], torch.full((340,), 700, dtype=torch.int32)
+        )
+        torch.testing.assert_close(
+            floor[340:], torch.full((300,), 700 - SWA_WINDOW, dtype=torch.int32)
+        )
+
+    def test_window_floor_carries_to_the_next_chunk(self):
+        # Chunks of 64 and then 40 tokens after a hit at 1024: the second chunk's
+        # window would reach back to 1000 or 960, below the hit.
+        for whole in (True, False):
+            _, _, floor = late_layer_tail_layout(
+                extend_lens_cpu=[40],
+                seq_lens_cpu=[1024 + 64 + 40],
+                tail_len=SWA_WINDOW,
+                device=CPU,
+                whole_extend=[whole],
+                window_floors=[1024],
+            )
+            torch.testing.assert_close(
+                floor, torch.full((40,), 1024, dtype=torch.int32)
+            )
+
 
 class TestPrefillGraphTailCapacity(CustomTestCase):
     """The backend's graph check and the DP vote's view of it agree: no DP rank

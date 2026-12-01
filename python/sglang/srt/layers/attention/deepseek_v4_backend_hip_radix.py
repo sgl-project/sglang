@@ -2266,6 +2266,7 @@ class DeepseekV4HipRadixBackend(
             tail_len=SWA_WINDOW,
             device=device,
             whole_extend=late_layer_whole_extend(forward_batch, dspark=self.is_dspark),
+            window_floors=forward_batch.late_window_floors_cpu,
         )
         contiguous_start = (
             extend_lens_cpu[0] - tail_lens_cpu[0] if len(extend_lens_cpu) == 1 else None

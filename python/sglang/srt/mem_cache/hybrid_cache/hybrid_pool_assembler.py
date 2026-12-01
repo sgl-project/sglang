@@ -810,7 +810,15 @@ def build_deepseek_v4_hicache_stack(
     swa_info = swa.buffer_info if swa is not None else None
     mtp_swa_device_buffers = []
     swa_layer_mapping = {}
+    host_swa_layer_ids: tuple[int, ...] = ()
+    host_swa_buffers = []
     if swa_info is not None:
+        host_swa_layer_ids = tuple(kvcache.host_swa_layer_ids())
+        host_swa_buffers = [
+            buffer
+            for layer_id, buffer in zip(swa.layer_ids, swa_info.buffers)
+            if layer_id in host_swa_layer_ids
+        ]
         _require_single_row_dsv4_swa_pages(
             logical_page_size=kvcache.swa_page_size,
             physical_page_size=swa_info.page_slots,
@@ -829,11 +837,11 @@ def build_deepseek_v4_hicache_stack(
             if draft_swa is None:
                 raise ValueError("Packed DSV4 draft requires paged SWA storage")
             mtp_swa_device_buffers.extend(draft_swa.buffer_info.buffers)
-        # Map the SWA layers alone; the MLA layers own no SWA buffer.
+        # Map the backed-up SWA layers alone; the MLA layers own no SWA buffer.
         swa_layer_mapping = with_packed_draft_layer_mapping(
-            _dsv4_transfer_layer_mapping(swa.layer_ids, kvcache.start_layer),
+            _dsv4_transfer_layer_mapping(host_swa_layer_ids, kvcache.start_layer),
             transfer_layer_start=transfer_layer_id_max,
-            target_device_layer_num=len(swa.layer_ids),
+            target_device_layer_num=len(host_swa_layer_ids),
             draft_layer_num=len(mtp_swa_device_buffers),
         )
 
@@ -856,6 +864,22 @@ def build_deepseek_v4_hicache_stack(
         swa_page_size=kvcache.swa_page_size,
         c128_attn_allocator=c128_attn_allocator,
     )
+    drops_late_swa = swa is not None and len(host_swa_buffers) < len(swa.layer_ids)
+    if drops_late_swa:
+        # Spend the bytes of the rows left out on more windows.
+        draft_layers = len(mtp_swa_device_buffers)
+        swa_num_host_pages = (
+            swa_num_host_pages
+            * (len(swa.layer_ids) + draft_layers)
+            // (len(host_swa_buffers) + draft_layers)
+        )
+        logger.info(
+            "DeepSeek-V4 HiCache backs up the SWA rows of %d of %d layers "
+            "(decoder SWA bounded replay) in %d host pages",
+            len(host_swa_buffers),
+            len(swa.layer_ids),
+            swa_num_host_pages,
+        )
 
     reserve_dsv4_paged_host_memory(
         infos=infos,
@@ -868,6 +892,9 @@ def build_deepseek_v4_hicache_stack(
     logical_host_pool = LogicalHostPool(
         num_host_pages * page_size, page_size, layout=get_memory().hicache_mem_layout
     )
+    if drops_late_swa:
+        # Storage keys must not mix SWA pages with and without the late layers.
+        logical_host_pool.storage_format_tag = "early-swa"
     entries = [
         build_pool_entry(
             name=PoolName.KV,
@@ -883,7 +910,7 @@ def build_deepseek_v4_hicache_stack(
         swa_host_pool = DeepSeekV4PagedHostPool(
             pool_name=str(PoolName.SWA),
             device_buffers=[
-                *swa_info.buffers,
+                *host_swa_buffers,
                 *mtp_swa_device_buffers,
             ],
             item_bytes=swa_info.page_bytes,

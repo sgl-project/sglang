@@ -26,7 +26,13 @@ from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.runtime_context import get_serving, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_memory,
+    get_serving,
+    get_spec,
+)
 from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
@@ -35,6 +41,19 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
 logger = logging.getLogger(__name__)
+
+
+def hicache_drops_late_swa_rows() -> bool:
+    """Whether HiCache keeps no SWA rows of the decoder SWA bounded replay tail, which
+    rebuilds its window from each extend. PD decode resumes a restored request with
+    no extend, and encoder replay keeps no SWA in the tree at all."""
+    features = get_exec().features
+    return (
+        features.enable_decoder_swa_bounded_replay
+        and not features.enable_encoder_swa_bounded_replay
+        and get_memory().enable_hierarchical_cache
+        and get_disagg().disaggregation_mode != "decode"
+    )
 
 
 def get_cp_sharded_padded_kv_segments(value):

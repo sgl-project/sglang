@@ -641,6 +641,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     extend_prefix_lens_cpu: Optional[List[int]] = None
     extend_seq_lens_cpu: Optional[List[int]] = None
     extend_logprob_start_lens_cpu: Optional[List[int]] = None
+    # ScheduleBatch.late_window_floors.
+    late_window_floors_cpu: Optional[List[int]] = None
     extend_input_logprob_token_ids_gpu: Optional[torch.Tensor] = None
 
     # For MLU mixed batches: number of leading prefill requests, derived from
@@ -1262,6 +1264,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if ret.positions is None:
                 ret.positions = positions
             ret.extend_logprob_start_lens_cpu = extend_logprob_start_lens
+            ret.late_window_floors_cpu = batch.late_window_floors
 
         if model_runner.ngram_embedding_manager.enabled:
             ret._init_ngram_embedding_info(batch, device)
@@ -2149,6 +2152,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if self.extend_logprob_start_lens_cpu is not None:
             self.extend_logprob_start_lens_cpu = self.extend_logprob_start_lens_cpu + (
                 [0] * (bs - len(self.extend_logprob_start_lens_cpu))
+            )
+        if self.late_window_floors_cpu is not None:
+            self.late_window_floors_cpu = self.late_window_floors_cpu + (
+                [0] * (bs - len(self.late_window_floors_cpu))
             )
 
         if self.rids_int is not None:

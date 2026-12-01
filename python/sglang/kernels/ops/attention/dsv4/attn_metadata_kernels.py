@@ -467,68 +467,54 @@ def late_layer_tail_layout(
     tail_len: int,
     device: torch.device,
     whole_extend: Optional[list[bool]] = None,
+    window_floors: Optional[list[int]] = None,
 ) -> tuple[torch.Tensor, list[int], torch.Tensor]:
-    """Tail rows of each prefill extend: its last min(tail_len, extend_len) tokens,
-    or its whole extend where whole_extend is set.
-    Returns (token indices into the extend, per-request tail lengths, per-row
-    absolute window floor). The floor is seq_len - tail_len, so a tail shorter
-    than tail_len reads rows the request wrote before this extend. A whole
-    extend keeps every row's plain window."""
-    if whole_extend is not None and any(whole_extend):
-        return _whole_extend_tail_layout(
-            extend_lens_cpu=extend_lens_cpu,
-            seq_lens_cpu=seq_lens_cpu,
-            tail_len=tail_len,
-            device=device,
-            whole_extend=whole_extend,
+    """Tail rows of each prefill extend (its last min(tail_len, extend_len) tokens,
+    or all of it where whole_extend is set), per-request tail lengths and per-row
+    absolute window floors: seq_len - tail_len (a whole extend's start - tail_len),
+    raised to the request's window_floors entry."""
+    tail_lens_cpu = late_layer_tail_lens(extend_lens_cpu, tail_len, whole_extend)
+    num_reqs = len(extend_lens_cpu)
+    floors_cpu = [
+        max(s - t - tail_len if whole else s - tail_len, carried, 0)
+        for t, s, whole, carried in zip(
+            tail_lens_cpu,
+            seq_lens_cpu,
+            whole_extend or [False] * num_reqs,
+            window_floors or [0] * num_reqs,
+            strict=True,
         )
-    tail_lens_cpu = late_layer_tail_lens(extend_lens_cpu, tail_len)
-    if len(extend_lens_cpu) == 1:
-        n, t, s = extend_lens_cpu[0], tail_lens_cpu[0], seq_lens_cpu[0]
-        floor = torch.full((t,), max(0, s - tail_len), dtype=torch.int32, device=device)
+    ]
+    if whole_extend is not None and any(whole_extend):
+        token_indices, floor, start = [], [], 0
+        for n, t, row_floor in zip(extend_lens_cpu, tail_lens_cpu, floors_cpu):
+            token_indices.append(torch.arange(start + n - t, start + n))
+            floor.append(torch.full((t,), row_floor, dtype=torch.int32))
+            start += n
+        return (
+            torch.cat(token_indices).to(device, non_blocking=True),
+            tail_lens_cpu,
+            torch.cat(floor).to(device, non_blocking=True),
+        )
+    if num_reqs == 1:
+        n, t = extend_lens_cpu[0], tail_lens_cpu[0]
+        floor = torch.full((t,), floors_cpu[0], dtype=torch.int32, device=device)
         return torch.arange(n - t, n, device=device), tail_lens_cpu, floor
-    # One H2D copy for the three length vectors; launch count does not grow with bs.
+    # One H2D copy for the three vectors; launch count does not grow with bs.
     lens = async_h2d(
-        [extend_lens_cpu, tail_lens_cpu, seq_lens_cpu], dtype=torch.int64, device=device
+        [extend_lens_cpu, tail_lens_cpu, floors_cpu], dtype=torch.int64, device=device
     )
-    extend_lens, tail_lens, seq_lens = lens[0], lens[1], lens[2]
+    extend_lens, tail_lens, floors = lens[0], lens[1], lens[2]
     total = sum(tail_lens_cpu)
     req = torch.repeat_interleave(
-        torch.arange(len(tail_lens_cpu), device=device), tail_lens, output_size=total
+        torch.arange(num_reqs, device=device), tail_lens, output_size=total
     )
     offs = (
         torch.arange(total, device=device)
         - (torch.cumsum(tail_lens, 0) - tail_lens)[req]
     )
     token_indices = (torch.cumsum(extend_lens, 0) - tail_lens)[req] + offs
-    floor = (seq_lens - tail_len).clamp_min(0)[req].to(torch.int32)
-    return token_indices, tail_lens_cpu, floor
-
-
-def _whole_extend_tail_layout(
-    *,
-    extend_lens_cpu: list[int],
-    seq_lens_cpu: list[int],
-    tail_len: int,
-    device: torch.device,
-    whole_extend: list[bool],
-) -> tuple[torch.Tensor, list[int], torch.Tensor]:
-    tail_lens_cpu = late_layer_tail_lens(extend_lens_cpu, tail_len, whole_extend)
-    token_indices, floor, start = [], [], 0
-    for n, t, s, whole in zip(
-        extend_lens_cpu, tail_lens_cpu, seq_lens_cpu, whole_extend
-    ):
-        token_indices.append(torch.arange(start + n - t, start + n))
-        # A whole extend's rows sit at s - t or later, so its floor never cuts
-        # their plain window.
-        row_floor = max(0, s - t - tail_len) if whole else max(0, s - tail_len)
-        floor.append(torch.full((t,), row_floor, dtype=torch.int32))
-        start += n
-    return (
-        torch.cat(token_indices).to(device, non_blocking=True),
-        tail_lens_cpu,
-        torch.cat(floor).to(device, non_blocking=True),
-    )
+    return token_indices, tail_lens_cpu, floors[req].to(torch.int32)
 
 
 def build_causal_swa_page_indices(

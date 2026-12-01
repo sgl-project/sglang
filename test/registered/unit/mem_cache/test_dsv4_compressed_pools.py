@@ -456,6 +456,95 @@ class TestV41KVPoolLayouts(CustomTestCase):
             self.assertIs(actual, expected)
         self.assertEqual(len(swa.host_pool.device_buffers), 5)
 
+    def test_host_swa_keeps_early_layers_under_decoder_replay(self):
+        from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
+        from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
+
+        override = get_context().override_server_args(
+            page_size=PAGE_SIZE,
+            enable_decoder_swa_bounded_replay=True,
+            enable_hierarchical_cache=True,
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        # Layer 3 is the last kv-source layer: layers 3 and 4 form the decoder tail.
+        pool = self.make_pool([0, 2, 2, 1, 1], [1, 3], KVLayout.V41)
+        draft = self.make_pool([0, 0], [], KVLayout.V41)
+        self.assertEqual(pool.host_swa_layer_ids(), [0, 1, 2])
+        self.assertEqual(draft.host_swa_layer_ids(), [0, 1])
+        params = SimpleNamespace(
+            page_size=PAGE_SIZE,
+            token_to_kv_pool_allocator=SimpleNamespace(
+                swa_attn_allocator=SimpleNamespace(
+                    alloc=lambda n: None, free=lambda indices: None
+                )
+            ),
+            mtp_draft_device_pools=(draft,),
+            tp_cache_group=None,
+            attn_cp_cache_group=None,
+            attn_tp_cache_group=None,
+            pp_cache_group=None,
+        )
+        memory = SimpleNamespace(
+            hicache_mem_layout="layer_first",
+            hicache_write_policy="write_through",
+            hicache_io_backend="kernel",
+            hicache_host_memory_mode="cache",
+        )
+        with (
+            patch.object(assembler, "get_memory", return_value=memory),
+            patch.object(
+                assembler, "_deepseek_v4_num_host_pages", return_value=(3, 10, 0)
+            ),
+            patch.object(assembler, "_get_allocator_type", return_value="default"),
+            patch.object(
+                assembler,
+                "DeepSeekV4PagedHostPool",
+                partial(DeepSeekV4PagedHostPool, pin_memory=False),
+            ),
+            patch.object(assembler, "HybridCacheController"),
+        ):
+            group, _ = assembler.build_deepseek_v4_hicache_stack(
+                params=params,
+                kvcache=pool,
+                load_cache_event=None,
+                storage_backend=None,
+            )
+        swa = group.entry_map[PoolName.SWA]
+        # Target transfer layers 0-4, then the two draft layers at 5 and 6.
+        self.assertEqual(
+            [swa.layer_mapper(layer) for layer in range(7)], [0, 1, 2, None, None, 3, 4]
+        )
+        self.assertEqual(
+            swa.host_pool.device_buffers,
+            [*pool.swa_kv_pool.kv_buffer[:3], *draft.swa_kv_pool.kv_buffer],
+        )
+        # The 7-layer page's bytes hold 10 * 7 // 5 of the 5-layer pages.
+        self.assertEqual(swa.host_pool.num_host_pages, 14)
+        self.assertEqual(
+            group.entry_map[PoolName.KV].host_pool.storage_format_tag, "early-swa"
+        )
+
+    def test_host_keeps_late_swa_rows_where_nothing_rebuilds_them(self):
+        from sglang.srt.mem_cache.common import hicache_drops_late_swa_rows
+
+        replay = dict(
+            enable_decoder_swa_bounded_replay=True, enable_hierarchical_cache=True
+        )
+        for fields, drops in (
+            ({}, True),
+            ({"enable_hierarchical_cache": False}, False),
+            ({"enable_encoder_swa_bounded_replay": True}, False),
+            ({"disaggregation_mode": "decode"}, False),
+        ):
+            with (
+                self.subTest(**fields),
+                get_context().override_server_args(
+                    page_size=PAGE_SIZE, **{**replay, **fields}
+                ),
+            ):
+                self.assertEqual(hicache_drops_late_swa_rows(), drops)
+
     def test_draft_swa_sidecar_moves_whole_v41_pages(self):
         """A separate V4.1 draft SWA sidecar must not take the token-granular copy,
         which assumes the 576-byte V4 value plus 8-byte scale row."""

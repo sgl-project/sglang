@@ -2261,6 +2261,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             extend_prefix_lens_cpu=forward_batch.extend_prefix_lens_cpu,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             extend_logprob_start_lens_cpu=forward_batch.extend_logprob_start_lens_cpu,
+            late_window_floors_cpu=forward_batch.late_window_floors_cpu,
             top_logprobs_nums=forward_batch.top_logprobs_nums,
             input_candidate_selectors=forward_batch.input_candidate_selectors,
             token_ids_logprobs=forward_batch.token_ids_logprobs,

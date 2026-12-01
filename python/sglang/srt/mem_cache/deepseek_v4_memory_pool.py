@@ -42,6 +42,7 @@ from sglang.srt.mem_cache.base_hisparse_memory_pool import (
     HiSparseDevicePoolMappingMixin,
 )
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+from sglang.srt.mem_cache.common import hicache_drops_late_swa_rows
 from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
     DSV4CheckpointBufferInfo,
     DSV4CompressedBufferInfo,
@@ -105,6 +106,12 @@ def resolve_compress_state_ring_size(compress_ratio: int) -> int:
         else spec.speculative_num_draft_tokens or 0
     )
     return get_compress_state_ring_size(compress_ratio, num_draft_tokens)
+
+
+def decoder_tail_start_layer(kv_source_layer_ids: Sequence[int]) -> int:
+    """First layer of the decoder SWA bounded replay tail: the last kv-source layer,
+    which writes its compressed KV for every row before running the tail."""
+    return max(kv_source_layer_ids)
 
 
 def collect_sources_by_ratio(
@@ -2162,6 +2169,15 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     def swa_layer_ids(self) -> list[int]:
         """Global ids of this stage's layers that own an SWA buffer, in buffer order."""
         return list(self.stage_layer_ids)
+
+    def host_swa_layer_ids(self) -> list[int]:
+        """SWA layers HiCache backs up: those before the decoder tail when
+        hicache_drops_late_swa_rows, else all."""
+        layer_ids = self.swa_layer_ids()
+        if not (hicache_drops_late_swa_rows() and self.kv_source_layers):
+            return layer_ids
+        late_layer_start = decoder_tail_start_layer(self.kv_source_layers)
+        return [layer_id for layer_id in layer_ids if layer_id < late_layer_start]
 
     def _swa_local_layer_id(self, layer_id: int) -> int:
         """Convert absolute model layer_id to SWA-pool-local (PP-stage-local) index."""

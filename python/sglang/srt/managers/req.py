@@ -399,6 +399,9 @@ class Req(ReqDllmMixin):
         # The index of the extend / decode batch
         self.extend_batch_idx = 0
         self.decode_batch_idx = 0
+        # Under hicache_drops_late_swa_rows, the first position the decoder tail's
+        # window may read: where this request's first extend since a cache hit began.
+        self.late_window_floor = 0
 
         # For multi-http worker
         self.http_worker_ipc = http_worker_ipc

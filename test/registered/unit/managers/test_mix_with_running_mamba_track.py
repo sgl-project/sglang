@@ -146,6 +146,7 @@ class TestMixWithRunningMambaTrack(unittest.TestCase):
             extend_lens=[300, 40],
             extend_num_tokens=340,
             extend_logprob_start_lens=[0, 0],
+            late_window_floors=[128, 0],
             return_logprob=False,
             is_prefill_only=True,
         )
@@ -199,6 +200,8 @@ class TestMixWithRunningMambaTrack(unittest.TestCase):
                     batch.mamba_prefill_track_mask_cpu, [True, False, False, False]
                 )
                 self.assertEqual(batch.mamba_track_seqlens_cpu, [428, -1, -1, -1])
+                # Decode tails read only rows their own extends wrote.
+                self.assertEqual(batch.late_window_floors, [128, 0, 0, 0])
                 self.assertEqual(
                     batch.mamba_track_mask.tolist(), [True, False, False, False]
                 )
