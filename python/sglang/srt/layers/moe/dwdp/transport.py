@@ -75,6 +75,9 @@ def _copy_local_weights_to_handles(
         reservation.close(release_handles=False)
 
         param.untyped_storage().resize_(0)
+        # Release freed PyTorch caching-allocator blocks back to the CUDA driver so
+        # subsequent cuMemCreate calls reuse the freed HBM instead of doubling peak usage.
+        torch.cuda.empty_cache()
 
         handles[(layer_idx, name)] = handle
         sizes[(layer_idx, name)] = phys_size

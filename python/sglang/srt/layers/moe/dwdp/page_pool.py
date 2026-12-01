@@ -18,7 +18,7 @@ from sglang.srt.utils.cuda_vmm_utils import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_PAGE_SIZE_MULTIPLIER = 8
+DEFAULT_PAGE_SIZE_MULTIPLIER = 32
 
 
 class PagePool:
@@ -92,6 +92,8 @@ class PagePool:
         offset: int,
         size: int,
         page_offset: int = 0,
+        *,
+        set_access: bool = True,
     ) -> None:
         aligned_size = align_up(size, self._page_size)
         num_pages_needed = aligned_size // self._page_size
@@ -102,6 +104,7 @@ class PagePool:
                 offset + i * self._page_size,
                 self._page_size,
                 handle,
+                set_access=set_access,
             )
 
     def release(self) -> None:

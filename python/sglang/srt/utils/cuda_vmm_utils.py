@@ -621,7 +621,9 @@ class VmmReservation:
         self._mappings.append((address, size, handle))
         return handle
 
-    def map_existing(self, offset: int, size: int, handle) -> None:
+    def map_existing(
+        self, offset: int, size: int, handle, *, set_access: bool = True
+    ) -> None:
         """Map a caller-owned physical allocation into this reservation."""
         if self._closed:
             raise RuntimeError("VmmReservation.map_existing after close")
@@ -635,15 +637,16 @@ class VmmReservation:
                 "cuMemMap(existing)",
             )
             mapped = True
-            check_drv(
-                drv.cuMemSetAccess(
-                    address,
-                    size,
-                    self._access_descs,
-                    len(self._access_descs),
-                ),
-                "cuMemSetAccess(existing)",
-            )
+            if set_access:
+                check_drv(
+                    drv.cuMemSetAccess(
+                        address,
+                        size,
+                        self._access_descs,
+                        len(self._access_descs),
+                    ),
+                    "cuMemSetAccess(existing)",
+                )
         except BaseException as error:
             if mapped:
                 try:
@@ -657,6 +660,22 @@ class VmmReservation:
             raise
 
         self._mappings.append((address, size, None))
+
+    def set_access(self, offset: int = 0, size: Optional[int] = None) -> None:
+        """Apply device access permissions to a mapped range in one driver call."""
+        if self._closed:
+            raise RuntimeError("VmmReservation.set_access after close")
+        drv = _get_cuda_driver()
+        sz = int(self.size - offset if size is None else size)
+        check_drv(
+            drv.cuMemSetAccess(
+                self.base + int(offset),
+                sz,
+                self._access_descs,
+                len(self._access_descs),
+            ),
+            "cuMemSetAccess(range)",
+        )
 
     def close(self, *, release_handles: bool = True) -> None:
         """Unmap allocations, optionally release retained handles, and free VA."""

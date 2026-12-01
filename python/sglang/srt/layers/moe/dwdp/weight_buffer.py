@@ -126,10 +126,13 @@ class WeightBuffer:
                     offset=0,
                     size=layout.pre_size,
                     page_offset=page_pool_offset,
+                    set_access=False,
                 )
                 page_pool_offset += layout.pre_pages
 
-            reservation.map_existing(layout.pre_size, layout.mnnvl_size, handle)
+            reservation.map_existing(
+                layout.pre_size, layout.mnnvl_size, handle, set_access=False
+            )
 
             if layout.post_size > 0:
                 self._page_pool.map_pages(
@@ -138,8 +141,11 @@ class WeightBuffer:
                     offset=layout.pre_size + layout.mnnvl_size,
                     size=layout.post_size,
                     page_offset=page_pool_offset,
+                    set_access=False,
                 )
                 page_pool_offset += layout.post_pages
+
+            reservation.set_access(0, layout.total_size)
 
             tensor_start = va_base + layout.pre_padding
             full_tensor = tensor_from_pointer(
