@@ -212,6 +212,9 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                 raise TokenizerNotSupportedError(
                     f"Tokenizer type {type(tokenizer).__name__} is not supported by XGrammar"
                 )
+            # GrammarMatcher reads override_stop_tokens when it is given and
+            # tokenizer_info.stop_token_ids only when it is None, so extending
+            # the override is enough.
             if model_eos_token_ids:
                 override_stop_tokens = sorted(
                     set(override_stop_tokens or ()) | set(model_eos_token_ids)
