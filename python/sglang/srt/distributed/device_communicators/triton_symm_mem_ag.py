@@ -453,6 +453,36 @@ def _bf16x2_plus_zero(word):
 
 
 @triton.jit
+def _block0_wait(tid, pid, delay_ns):
+    # Block 0 spins on %globaltimer for at least delay_ns; returns tid, so the wait stays
+    # ahead of the code that uses it.
+    return tl.inline_asm_elementwise(
+        """
+        {
+            .reg .pred %p0, %p1;
+            .reg .u64 %t0, %t1, %d;
+            setp.eq.s32 %p0, $2, 0;
+            @!%p0 bra end;
+            cvt.u64.u32 %d, $3;
+            mov.u64 %t0, %globaltimer;
+            spin:
+            mov.u64 %t1, %globaltimer;
+            sub.u64 %t1, %t1, %t0;
+            setp.lt.u64 %p1, %t1, %d;
+            @%p1 bra spin;
+            end:
+            mov.u32 $0, $1;
+        }
+        """,
+        "=r,r,r,r",
+        args=[tid, pid + tid * 0, delay_ns + tid * 0],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
 def _dp_rows_gather_kernel(
     local_ptr,
     comm_ptr,
@@ -470,6 +500,7 @@ def _dp_rows_gather_kernel(
     RANK: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
     WRITES: tl.constexpr,
+    WRITER_DELAY_NS: tl.constexpr,
 ) -> None:
     # Entry barrier: no peer stores into this rank's buffer before its last copy-out ended.
     _blockwise_barrier(signal_pad_ptr, RANK, WORLD_SIZE, sem="relaxed")
@@ -479,15 +510,20 @@ def _dp_rows_gather_kernel(
     tid = _get_flat_tid()
     stride = tl.num_programs(axis=0) * BLOCK_SIZE
     if WRITES:
-        start = tl.load(start_ptr).to(tl.int64)
-        write_chunks = tl.load(num_ptr).to(tl.int64) * ROW_CHUNKS
-        block_start = pid * BLOCK_SIZE
-        while block_start < write_chunks:
+        if WRITER_DELAY_NS > 0:
+            tid = _block0_wait(tid, pid, WRITER_DELAY_NS)
+        first = tl.load(start_ptr).to(tl.int64) * ROW_CHUNKS
+        end = first + tl.load(num_ptr).to(tl.int64) * ROW_CHUNKS
+        # Each block stores only the gathered chunks its own copy-out reads, since the barrier
+        # below orders a block's stores only for the same block on every rank.
+        block_start = (first // stride) * stride + pid * BLOCK_SIZE
+        while block_start < end:
             chunk = block_start + tid
-            mask = chunk < write_chunks
-            in_ptr = local_ptr.to(tl.pointer_type(tl.uint64)) + chunk * 2
-            dst = start * ROW_CHUNKS + chunk
-            mc_ptr = multicast_ptr.to(tl.int64).to(tl.pointer_type(tl.uint64)) + dst * 2
+            mask = (chunk >= first) & (chunk < end)
+            in_ptr = local_ptr.to(tl.pointer_type(tl.uint64)) + (chunk - first) * 2
+            mc_ptr = (
+                multicast_ptr.to(tl.int64).to(tl.pointer_type(tl.uint64)) + chunk * 2
+            )
             x, y, z, w = _local_ld_128(in_ptr, mask)
             _multimem_st_128(mc_ptr, x, y, z, w, mask)
             block_start += stride
@@ -525,11 +561,14 @@ def dp_rows_gather_inner(
     num: torch.Tensor,
     counts: torch.Tensor,
     writes: bool,
+    writer_delay_ns: int = 0,
 ) -> None:
     """``global_tokens`` [R, H] bf16 = the SUM_LEN DP gather by all-reduce: rows
     ``[start, start + num)`` from each DP group's writer rank (``writes``), rows past
     ``sum(counts)`` zero, -0.0 as +0.0. ``start`` / ``num`` / ``counts`` are device
-    tensors (``counts``: every DP group's row count); one launch, no host sync."""
+    tensors (``counts``: every DP group's row count); one launch, no host sync.
+    ``writer_delay_ns`` is for tests: a writer's block 0 waits that long before its
+    stores, so a copy-out that does not wait for every store it reads shows."""
     rows, hidden = global_tokens.shape
     assert hidden == state.hidden_dim and rows <= state.max_token_num
     assert global_tokens.is_contiguous() and local_tokens.is_contiguous()
@@ -552,6 +591,7 @@ def dp_rows_gather_inner(
         RANK=hdl.rank,
         WORLD_SIZE=hdl.world_size,
         WRITES=1 if writes else 0,
+        WRITER_DELAY_NS=writer_delay_ns,
         num_warps=_BLOCK_THREADS // 32,
     )
 
