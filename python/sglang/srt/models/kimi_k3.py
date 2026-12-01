@@ -32,6 +32,9 @@ from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import layernorm_sp, zero_copy_context
 from sglang.srt.layers.activation import SiluAndMul, SituAndMul
+from sglang.srt.layers.attention.dsa.utils import (
+    maybe_prefetch_next_kimi_full_attention_kv,
+)
 from sglang.srt.layers.attn_residual import aggregate_stream, get_cw
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
@@ -129,12 +132,6 @@ from sglang.srt.models.deepseek_common.attention_forward_methods.forward_methods
     AttnForwardMethod,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA, MoEGate
-from sglang.srt.models.kimi_k3_amd.moe import (
-    KimiK3MoEHipMixin,
-    link_hip_paths,
-    prepare_hip_paths,
-    row_shard_bank_hooks_hip,
-)
 from sglang.srt.models.kimi_k3_vl import (
     KimiK3MultiModalProjector,
     KimiK3VisionTower,
@@ -184,6 +181,12 @@ if _is_gfx95:
         k3_bf16_gemm_hip,
         kda_f_b_gemm_hip,
         mono_output_gate_hip,
+    )
+    from sglang.srt.models.kimi_k3_amd.moe import (
+        KimiK3MoEHip,
+        link_hip_paths,
+        prepare_hip_paths,
+        row_shard_bank_hooks_hip,
     )
 
 # (n, k) -> ((m_lo, m_hi, tactic), ...); tactic None = the ladder pick.
@@ -584,7 +587,7 @@ def _replicates_shared_experts() -> bool:
     return _uses_ep_a2a() and _shared_experts_tp_size() in (None, 1)
 
 
-class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
+class KimiK3MoE(nn.Module):
     """K3 MoE with Latent MoE (experts run in moe_hidden_size space)."""
 
     def __init__(
@@ -734,7 +737,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         self._ep_a2a = _uses_ep_a2a()
 
         # Defer the trtllm-gen finalize (top-k weighted unpermute) into the
-        # push all-reduce's staging pass (k3_ar_fusion.finalize_all_reduce_push_norm)
+        # push all-reduce's staging pass (k3_ar_fusion.moe_finalize_all_reduce_norm)
         # so the rank-local latent never materializes. Sizes beyond the push
         # window fall back to the in-op finalize at runtime.
         self._defer_moe_finalize = (
@@ -867,6 +870,8 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             and self.routed_expert_up_proj.weight.dtype == torch.bfloat16
             and self.routed_expert_up_proj.weight.is_contiguous()
         )
+        # gfx950's paths, switched on post-load by prepare_hip_paths
+        self._hip = KimiK3MoEHip(self) if _is_gfx95 else None
 
     def get_moe_weights(self):
         return [
@@ -1641,7 +1646,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         )
 
     def _forward_routed(self, hidden_states, router_logits, routed_input, latent):
-        if _is_gfx95 and self._forward_routed_a8w4(
+        if _is_gfx95 and self._hip.forward_routed_a8w4(
             hidden_states, router_logits, routed_input, latent
         ):
             return
@@ -1811,7 +1816,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
                 not scatters
                 and self._defer_moe_finalize
                 and self.fuse_ar_norm
-                and k3_ar_fusion.finalize_push_fits(num_tokens)
+                and k3_ar_fusion.moe_finalize_all_reduce_norm_fits(num_tokens)
             )
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
@@ -1841,15 +1846,13 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
                 with torch.cuda.stream(self.alt_stream):
                     self._forward_shared(gate_up, shared_output)
                     # low-SM pull so the side-stream AR leaves the SMs to the
-                    # routed GEMMs it overlaps (K3 dims are fixed; tuned here)
+                    # routed GEMMs it overlaps
                     if scatters:
                         shared_output = k3_sp_collective.sp_reduce_scatter(
                             shared_output, k3_sp_collective.SP_RS_OVERLAP_BLOCKS
                         )
                     else:
-                        k3_ar_fusion.all_reduce_low_sm(
-                            shared_output, num_blocks=4, unroll=8
-                        )
+                        k3_ar_fusion.all_reduce_low_sm(shared_output)
             current_stream.wait_stream(self.alt_stream)
             # The latent AR must stay serialized after the shared AR (both
             # reuse the v2 pull semaphores); the join above does it.
@@ -1859,7 +1862,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
                 # finalize folded into the push AR's staging pass; the norm
                 # covers every latent row
                 fused_norm = True
-                k3_ar_fusion.finalize_all_reduce_push_norm(
+                k3_ar_fusion.moe_finalize_all_reduce_norm(
                     latent,
                     deferred.gemm2_out,
                     deferred.expanded_idx_to_permuted_idx,
@@ -1868,7 +1871,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
                 )
             elif self.fuse_ar_norm:
                 fused_norm = True
-                k3_ar_fusion.all_reduce_norm(
+                k3_ar_fusion.all_reduce_norm_prefix(
                     latent.view(-1, self.moe_hidden_size),
                     *self._get_fused_norm_params(),
                     num_tokens=num_tokens,
@@ -1896,7 +1899,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
                 shared_output = k3_sp_collective.sp_reduce_scatter(shared_output)
             elif self.fuse_ar_norm and k3_ar_fusion.enabled():
                 fused_norm = True
-                k3_ar_fusion.all_reduce_norm(
+                k3_ar_fusion.all_reduce_norm_prefix(
                     buf.view(-1, k3_ar_fusion.NORM_DIM),
                     *self._get_fused_norm_params(),
                     num_tokens=num_tokens,
@@ -1990,9 +1993,9 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         cp_shard_rows: the rows are gathered rank-major over the attention-CP
         group, and only this rank's CP rows of the output are returned."""
         num_tokens, hidden_size = hidden_states.shape
-        if _is_gfx95 and self._row_front_out is not None:
+        if _is_gfx95 and self._hip.row_front_out is not None:
             # the FFN read already ran the front on this rank's rows (shard_front)
-            return self._forward_row_front(prefix_sum)
+            return self._hip.forward_row_front(prefix_sum)
         hidden_states = hidden_states.view(-1, hidden_size)
         if get_forward().sp_active:
             return self._forward_sp_rows(hidden_states, prefix_sum, valid_token_count)
@@ -2004,7 +2007,7 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             hidden_states.shape[0] > 0 or self._front_fp8 is not None
         ) and self._eligible_for_fused_front:
             if _is_gfx95:  # its row-sharded tail may return this rank's rows
-                return self._forward_fused_hip(hidden_states, prefix_sum=prefix_sum)
+                return self._hip.forward_fused(hidden_states, prefix_sum=prefix_sum)
             out = self._forward_fused(hidden_states, prefix_sum=prefix_sum)
         else:
             out = self._forward_unfused(
@@ -2608,7 +2611,8 @@ class KimiK3DeltaAttention(nn.Module):
             return
         layer = self.attn
         w = layer.conv_weights
-        if _is_npu:
+        # The kernel is JIT-compiled CUDA, and covered() only checks shapes.
+        if not get_platform().is_cuda:
             return
         from sglang.kernels.ops.attention import kda_fused_decode
 
@@ -3265,6 +3269,7 @@ class KimiK3DecoderLayer(nn.Module):
         self.hidden_size = config.hidden_size
         self.layer_idx = layer_idx
         self._is_moe_layer = _is_moe_layer(config, layer_idx)
+        self.next_full_attention_layer_id = None
         # SP-MoE: with an EP a2a backend and attention TP, a MoE layer runs on
         # this rank's attention-TP shard of the rows.
         self._sp_moe = self._is_moe_layer and _shards_moe_rows()
@@ -3457,6 +3462,9 @@ class KimiK3DecoderLayer(nn.Module):
         if qkv_latent_func is not None:
             get_attn_tp_context().clear_attn_inputs()
 
+        maybe_prefetch_next_kimi_full_attention_kv(
+            forward_batch, self.next_full_attention_layer_id
+        )
         return result
 
     def forward(
@@ -3630,6 +3638,17 @@ class KimiK3LinearModel(nn.Module):
                 config, idx, sp_collective=sp_collective
             ),
         )
+        local_full_layers = [
+            i
+            for i in config.full_attention_layer_ids
+            if self.start_layer <= i < self.end_layer
+        ]
+        for layer_id, next_layer_id in zip(local_full_layers, local_full_layers[1:]):
+            self.layers[layer_id].next_full_attention_layer_id = next_layer_id
+        # A leading KDA layer can prefetch the first local Full Attention layer.
+        if local_full_layers and self.start_layer < local_full_layers[0]:
+            first_layer = self.layers[self.start_layer]
+            first_layer.next_full_attention_layer_id = local_full_layers[0]
         if self.kda_dwdp is not None:
             self.kda_dwdp.build()
         if _is_gfx95:
