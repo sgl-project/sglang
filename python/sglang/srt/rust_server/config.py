@@ -77,7 +77,7 @@ def supports_pd_shutdown_drain() -> bool:
         and bool(get_serving().admin_api_key)
         and get_disagg().disaggregation_mode in ("prefill", "decode")
         and parallel.nnodes == 1
-        and parallel.tp_size == 1
+        and parallel.attn_tp_size == 1
         and parallel.pp_size == 1
         and parallel.num_dp_ranks == 1
         and parallel.attn_cp_size == 1

@@ -531,68 +531,46 @@ def test_pd_drain_scheduler_idle_covers_held_deferred_and_transfer_lists():
 
 
 @pytest.mark.parametrize(
-    "mode,backend,deferred,tp,pp,dp,nnodes,supported",
+    "mode,options,supported",
     [
-        ("prefill", "mooncake", True, 1, 1, 1, 1, True),
-        ("decode", "mooncake", True, 1, 1, 1, 1, True),
-        ("decode", "nixl", True, 1, 1, 1, 1, False),
-        ("prefill", "mori", True, 1, 1, 1, 1, False),
-        ("prefill", "mooncake", False, 1, 1, 1, 1, False),
-        ("prefill", "mooncake", True, 2, 1, 1, 1, False),
-        ("decode", "mooncake", True, 1, 2, 1, 1, False),
-        ("decode", "mooncake", True, 1, 1, 2, 1, False),
-        ("decode", "mooncake", True, 1, 1, 1, 2, False),
-        ("null", "mooncake", True, 1, 1, 1, 1, False),
+        ("prefill", {}, True),
+        ("decode", {}, True),
+        ("null", {}, False),
+        ("decode", {"disaggregation_transfer_backend": "nixl"}, False),
+        ("prefill", {"disaggregation_transfer_backend": "mori"}, False),
+        ("prefill", {"tp_size": 2}, False),
+        ("decode", {"tp_size": 2, "attn_cp_size": 2}, False),
+        ("decode", {"pp_size": 2}, False),
+        ("decode", {"dp_size": 2}, False),
+        ("decode", {"nnodes": 2}, False),
+        ("prefill", {"enable_pd_role_switch": True}, False),
+        ("prefill", {"grpc_port": None}, False),
+        ("prefill", {"admin_api_key": None}, False),
     ],
 )
-def test_pd_shutdown_capability_fails_closed(
-    mode, backend, deferred, tp, pp, dp, nnodes, supported
-):
-    from unittest.mock import patch
-
+def test_pd_shutdown_capability_fails_closed(mode, options, supported):
     from sglang.srt.environ import envs
-    from sglang.srt.rust_server import config
+    from sglang.srt.runtime_context import get_context
+    from sglang.srt.rust_server.config import supports_pd_shutdown_drain
 
+    fields = {
+        "disaggregation_mode": mode,
+        "disaggregation_transfer_backend": "mooncake",
+        "grpc_port": 30001,
+        "admin_api_key": "admin",
+        **options,
+    }
     with (
-        patch.object(
-            config,
-            "get_parallel",
-            return_value=SimpleNamespace(
-                nnodes=nnodes,
-                tp_size=tp,
-                pp_size=pp,
-                num_dp_ranks=dp,
-                attn_cp_size=1,
-            ),
-        ),
-        patch.object(
-            config,
-            "get_disagg",
-            return_value=SimpleNamespace(
-                disaggregation_mode=mode,
-                disaggregation_transfer_backend=backend,
-                enable_pd_role_switch=False,
-            ),
-        ),
-        patch.object(
-            config,
-            "get_serving",
-            return_value=SimpleNamespace(grpc_port=30001, admin_api_key="admin"),
-        ),
+        get_context().override_server_args(**fields),
         envs.SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC.override(True),
-        envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.override(deferred),
+        envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.override(True),
     ):
-        assert config.supports_pd_shutdown_drain() is supported
-        with envs.SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC.override(False):
-            assert not config.supports_pd_shutdown_drain()
-        config.get_serving.return_value.admin_api_key = None
-        assert not config.supports_pd_shutdown_drain()
-        config.get_serving.return_value.admin_api_key = "admin"
-        config.get_serving.return_value.grpc_port = None
-        assert not config.supports_pd_shutdown_drain()
-        config.get_serving.return_value.grpc_port = 30001
-        config.get_disagg.return_value.enable_pd_role_switch = True
-        assert not config.supports_pd_shutdown_drain()
+        assert supports_pd_shutdown_drain() is supported
+        if supported:
+            with envs.SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC.override(False):
+                assert not supports_pd_shutdown_drain()
+            with envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.override(False):
+                assert not supports_pd_shutdown_drain()
 
 
 def test_pd_shutdown_waits_for_worker_cleanup_and_remembers_unproven_writes():

@@ -649,6 +649,7 @@ pub struct DeploymentInfo {
     /// not report it; P/D Shutdown must not assume that means one stage.
     pub pp_size: u32,
     /// Private Python launch capability; absent/unknown stays false.
+    #[serde(skip_serializing)]
     pub pd_shutdown_supported: bool,
     /// Local drain budget from the launcher's deferred KV release timeout.
     #[serde(skip_serializing)]
@@ -1476,6 +1477,22 @@ mod tests {
         };
         assert_eq!(sa.bind(), "[::]:30001");
         assert_eq!(ServerArgs::default().bind(), "127.0.0.1:30000");
+    }
+
+    #[test]
+    fn pd_shutdown_launch_fields_stay_out_of_server_info() {
+        let info: DeploymentInfo = serde_json::from_value(serde_json::json!({
+            "pd_shutdown_supported": true,
+            "pd_quiescence_timeout_ms": 5000,
+            "tp_size": 1
+        }))
+        .unwrap();
+        assert!(info.pd_shutdown_supported);
+        assert_eq!(info.pd_quiescence_timeout_ms, Some(5000));
+        let public = serde_json::to_value(info).unwrap();
+        assert!(public.get("pd_shutdown_supported").is_none());
+        assert!(public.get("pd_quiescence_timeout_ms").is_none());
+        assert_eq!(public["tp_size"], 1);
     }
 
     #[test]
