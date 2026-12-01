@@ -119,7 +119,6 @@ def _verify(batch):
         batch=batch,
         facts=batch.sampling_info.facts,
         watermark=None,
-        watermark_full_mask=True,
     )
 
 

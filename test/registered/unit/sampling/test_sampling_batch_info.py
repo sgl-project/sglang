@@ -194,7 +194,6 @@ class TestSamplingPipelineOrder(CustomTestCase):
             watermark=SimpleNamespace(
                 apply=apply_watermark, request_filtered_rows=None
             ),
-            watermark_full_mask=True,
         )
 
         module = "sglang.srt.sampling.sampling_pipeline"

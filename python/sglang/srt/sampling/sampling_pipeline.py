@@ -175,12 +175,7 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
             watermark = self.watermark.bind_verify(
                 info.watermark, full_mask=watermark_full_mask
             )
-        return VerifyStep(
-            batch=batch,
-            facts=info.facts,
-            watermark=watermark,
-            watermark_full_mask=watermark_full_mask,
-        )
+        return VerifyStep(batch=batch, facts=info.facts, watermark=watermark)
 
     def compute_logprobs_only(
         self, logits_output: LogitsProcessorOutput, forward_batch: ForwardBatch
@@ -308,7 +303,6 @@ class VerifyStep(msgspec.Struct, frozen=True):
     batch: ScheduleBatch
     facts: SamplingFacts
     watermark: Optional[VerifyWatermark]
-    watermark_full_mask: bool
 
     @property
     def needs_host_tree(self) -> bool:
@@ -329,6 +323,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
         a vocab shard) and the batch's info. Call after the target forward
         launches, so the host work on `host_tree` overlaps it."""
         maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
+        maybe_detect_inf(logits_output.next_token_logits, "verify: model logits")
         batch = self.batch
         grammar_mask = row_prefixes = None
         if host_tree is not None:
@@ -342,7 +337,6 @@ class VerifyStep(msgspec.Struct, frozen=True):
                 )
             if self.facts.custom_logit_processor:
                 row_prefixes = host_tree.row_prefixes()
-        maybe_detect_inf(logits_output.next_token_logits, "verify: target model logits")
         logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
         if self.facts.edits_logits and not batch.forward_mode.is_idle():
             logits, sampling_info = self._run_stages(
@@ -385,8 +379,8 @@ class VerifyStep(msgspec.Struct, frozen=True):
         *,
         grammar_mask: Optional[GrammarMask],
         row_prefixes: Optional[List[List[int]]],
-        positions: Optional[torch.Tensor] = None,
-        verify_input: Optional[EagleVerifyInput] = None,
+        positions: Optional[torch.Tensor],
+        verify_input: Optional[EagleVerifyInput],
     ) -> Tuple[torch.Tensor, SamplingBatchInfo]:
         """The stages over a verify's logits, in sampling's order. The watermark
         may return a watermarked copy and keep the unwatermarked logits for the
@@ -426,7 +420,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
                 sampling_info=sampling_info,
                 req_pool_indices=batch.req_pool_indices,
                 draft_token_num=draft_tokens.shape[1],
-                # compute_spec_logprobs reads the unwatermarked logits after verify.
+                # commit's logprobs read the unwatermarked logits.
                 keep_logits=batch.return_logprob,
                 **geometry,
             )
