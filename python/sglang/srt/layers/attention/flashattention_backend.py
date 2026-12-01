@@ -274,6 +274,11 @@ class FlashAttentionBackend(AttentionBackend):
                 num_draft_tokens=int(self.speculative_num_draft_tokens)
             )
         self.speculative_step_id = speculative_step_id
+        self.dllm_block_size = (
+            model_runner.decode_num_tokens_per_req()
+            if get_exec().dllm.dllm_algorithm is not None
+            else None
+        )
 
         self.local_attn_builder = self._maybe_init_local_attn_builder(model_runner)
         # Read directly by MusaFlashAttentionBackend's copied forward paths.
@@ -1354,9 +1359,14 @@ class FlashAttentionBackend(AttentionBackend):
                         metadata, metadata_expand
                     )
 
-        elif forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed(
-            include_draft_extend_v2=True
+        elif (
+            forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed(
+                include_draft_extend_v2=True
+            )
+            or forward_batch.forward_mode.is_dllm_extend()
         ):
+            # A dLLM block reads its prefix plus the whole block; the layers'
+            # ENCODER_ONLY type makes the kernel call non-causal.
             metadata.cache_seqlens_int32 = seqlens_in_batch.to(torch.int32)
             metadata.max_seq_len_k = eager_max_k
             metadata.cu_seqlens_k = torch.nn.functional.pad(
@@ -3040,6 +3050,8 @@ class FlashAttentionBackend(AttentionBackend):
                     device=self.device,
                 )
 
+        self.dllm_extend_metadata = self._alloc_dllm_extend_buffers(max_bs=max_bs)
+
         if self.topk > 1:
             self.target_verify_metadata_topk_normal = {
                 "cache_seqlens": torch.zeros(
@@ -3135,6 +3147,47 @@ class FlashAttentionBackend(AttentionBackend):
         else:
             # For decoder-only models, skip encoder_metadata allocation
             self.encoder_metadata = {}
+
+    def _alloc_dllm_extend_buffers(self, *, max_bs: int) -> dict:
+        if self.dllm_block_size is None:
+            return {}
+        block = self.dllm_block_size
+        buffers = {
+            "cache_seqlens": torch.zeros(max_bs, dtype=torch.int32, device=self.device),
+            # Every request denoises exactly one block of `block` query rows.
+            "cu_seqlens_q": torch.arange(
+                0,
+                max_bs * block + 1,
+                step=block,
+                dtype=torch.int32,
+                device=self.device,
+            ),
+            "cu_seqlens_k": torch.zeros(
+                max_bs + 1, dtype=torch.int32, device=self.device
+            ),
+            "page_table": torch.zeros(
+                max_bs, self.max_num_pages, dtype=torch.int32, device=self.device
+            ),
+        }
+        if self.use_sliding_window_kv_pool:
+            buffers["swa_page_table"] = torch.zeros(
+                max_bs, self.max_num_pages, dtype=torch.int32, device=self.device
+            )
+        return buffers
+
+    def _bind_dllm_extend_buffers(
+        self, *, metadata: FlashAttentionMetadata, bs: int, num_tokens: int
+    ) -> None:
+        buffers = self.dllm_extend_metadata
+        metadata.cache_seqlens_int32 = buffers["cache_seqlens"][:bs]
+        metadata.max_seq_len_q = self.dllm_block_size
+        metadata.cu_seqlens_q = buffers["cu_seqlens_q"][: bs + 1]
+        metadata.cu_seqlens_k = buffers["cu_seqlens_k"][: bs + 1]
+        metadata.page_table = buffers["page_table"][:bs, :]
+        if self.use_sliding_window_kv_pool:
+            metadata.swa_page_table = buffers["swa_page_table"][:bs, :]
+            metadata.swa_out_cache_loc = self.cuda_graph_swa_out_cache_loc[:num_tokens]
+        buffers[bs] = metadata
 
     def _bind_metadata_buffers(
         self,
@@ -3322,6 +3375,11 @@ class FlashAttentionBackend(AttentionBackend):
                     ][: bs * self.speculative_num_draft_tokens]
                     self.target_verify_metadata_topk_swa[bs] = metadata_swa
                     metadata.swa_spec_metadata = metadata_swa
+
+        elif forward_mode.is_dllm_extend():
+            self._bind_dllm_extend_buffers(
+                metadata=metadata, bs=bs, num_tokens=num_tokens
+            )
 
         elif forward_mode.is_draft_extend_v2():
             num_tokens_per_req = spec_info.num_tokens_per_req
@@ -3742,11 +3800,22 @@ class FlashAttentionBackend(AttentionBackend):
                     page_indices // self.page_size
                 )
 
+        elif forward_mode.is_dllm_extend():
+            metadata = self.dllm_extend_metadata[bs]
+            # seq_lens already counts the block being denoised.
+            self._set_decode_page_metadata(
+                plan=plan,
+                metadata=metadata,
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                seq_len_delta=0,
+            )
+
         else:
             raise ValueError(
                 f"FA3 `_apply_cuda_graph_metadata` only supports the modes the "
                 f"full cuda-graph runner captures (decode / idle / target_verify "
-                f"/ draft_extend / draft_extend_v2). Got {forward_mode=}. "
+                f"/ draft_extend / draft_extend_v2 / dllm_extend). Got {forward_mode=}. "
                 f"Piecewise / breakable capture must route through "
                 f"`init_forward_metadata(fb)` (the eager entry) instead of "
                 f"`init_forward_metadata_out_graph(fb, in_capture=True)`."

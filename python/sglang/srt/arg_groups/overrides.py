@@ -2041,6 +2041,10 @@ def _gguf_quantization(view: Any) -> dict:
     return {}
 
 
+# CUDA backends whose DLLM_EXTEND CUDA graph metadata is covered by a dLLM test.
+_DLLM_CUDA_GRAPH_ATTENTION_BACKENDS = ("flashinfer", "fa3")
+
+
 @register_post_process
 def _dllm_attention_backend(view: Any) -> dict:
     if view.dllm_algorithm is None:
@@ -2081,7 +2085,7 @@ def _dllm_attention_backend(view: Any) -> dict:
             )
             return {"attention_backend": "ascend"}
     elif view.cuda_graph_config.decode.backend != Backend.DISABLED:
-        if view.attention_backend != "flashinfer":
+        if view.attention_backend not in _DLLM_CUDA_GRAPH_ATTENTION_BACKENDS:
             logger.warning(
                 "Attention backend is set to flashinfer because of enabling cuda graph in diffusion LLM inference"
             )
