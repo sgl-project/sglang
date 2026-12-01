@@ -328,7 +328,9 @@ struct NoText;
 
 impl TextEncoder for NoText {
     fn encode(&self, _text: &str) -> dynamo_multimodal::Result<Vec<i32>> {
-        Err(MmError::internal("media expansion requested a text encoder but none was supplied"))
+        Err(MmError::internal(
+            "media expansion requested a text encoder but none was supplied",
+        ))
     }
 }
 

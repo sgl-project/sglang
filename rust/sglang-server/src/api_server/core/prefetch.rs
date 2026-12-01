@@ -59,8 +59,10 @@ pub async fn prefetch_all(
 ) -> Result<(), MediaError> {
     // The per-modality limits and the processor's check reject before a
     // single byte is fetched.
-    let plan = |mm: &Option<Box<MmData>>| -> Result<Vec<(String, MmModality)>, MediaError> {
-        let Some(mm) = mm.as_deref() else {
+    let plan = |mm: Option<&MmData>,
+                ids: Option<&[i64]>|
+     -> Result<Vec<(String, MmModality)>, MediaError> {
+        let Some(mm) = mm else {
             return Ok(Vec::new());
         };
         let modalities = [
@@ -85,7 +87,9 @@ pub async fn prefetch_all(
             }
         }
         if let Some(processor) = processor {
-            processor.check_media(mm).map_err(MediaError::Client)?;
+            processor
+                .check_media_with_prompt(mm, ids)
+                .map_err(MediaError::Client)?;
         }
         Ok(modalities
             .iter()
@@ -98,7 +102,7 @@ pub async fn prefetch_all(
     };
     let plans = requests
         .iter()
-        .map(|r| plan(&r.mm))
+        .map(|r| plan(r.mm.as_deref(), r.input_ids.as_deref()))
         .collect::<Result<Vec<_>, MediaError>>()?;
     let byte_limit = effective_byte_limit(processor.and_then(|p| p.media_byte_limit()));
     let fetches = plans.into_iter().map(|sources| async {
@@ -748,6 +752,41 @@ mod tests {
             matches!(&err, MediaError::Client(message) if message.contains("media fetch")),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn native_audio_checks_supplied_ids_before_fetching_a_plain_ref() {
+        use crate::message::config::MmSpec;
+        use crate::multi_modality::worker::MmContext;
+
+        let ctx = MmContext::new(MmSpec::qwen3_asr(2, 1, 3, 64, 480_000), None).unwrap();
+        // Each fetch consumes the next response. The refused prompt must consume neither.
+        let addr = serve(vec![b"first".to_vec(), b"second".to_vec()]);
+        let request = |input_ids: Option<Vec<i64>>| GenerateRequest {
+            text: input_ids.is_none().then(|| "text prompt".into()),
+            input_ids,
+            mm: Some(Box::new(MmData {
+                audio_data: vec![MmItem::Ref {
+                    url: format!("http://{addr}/audio.wav"),
+                    hints: Default::default(),
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let mut invalid = [request(Some(vec![7]))];
+        let error = prefetch_all(&mut invalid, &[], Some(&ctx.processor), &fixture_policy())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, MediaError::Client(message) if message.contains("placeholder")));
+
+        for (ids, expected) in [(Some(vec![1, 2, 3]), &b"first"[..]), (None, &b"second"[..])] {
+            let mut valid = [request(ids)];
+            prefetch_all(&mut valid, &[], Some(&ctx.processor), &fixture_policy())
+                .await
+                .unwrap();
+            assert_eq!(valid[0].mm.as_ref().unwrap().prefetched, [expected]);
+        }
     }
 
     #[tokio::test]

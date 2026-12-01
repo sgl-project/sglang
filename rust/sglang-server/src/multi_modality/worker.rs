@@ -109,6 +109,16 @@ pub trait MmProcessor: Send + Sync {
         Ok(())
     }
 
+    /// Validate media with any token ids already supplied by the caller. Text
+    /// prompts have no ids during prefetch; the worker sees them after tokenization.
+    fn check_media_with_prompt(
+        &self,
+        mm: &MmData,
+        _input_ids: Option<&[i64]>,
+    ) -> Result<(), String> {
+        self.check_media(mm)
+    }
+
     /// A processor may lower the whole-request media budget before fetch.
     /// The prefetch layer charges I/O sources. Processors overriding this
     /// hook can pass its return value to [`crate::resolve_media_work_with_budget`]
@@ -292,15 +302,23 @@ impl MmProcessor for BuiltinMmProcessor {
         Ok(())
     }
 
-    fn process(&self, input_ids: TokenIds, mm: MmData) -> Result<MmProcessOutput, MediaError> {
-        self.check_media(&mm).map_err(MediaError::Client)?;
-        if let Some(audio) = &self.audio
-            && !audio.accepts_prompt(&input_ids)
+    fn check_media_with_prompt(
+        &self,
+        mm: &MmData,
+        input_ids: Option<&[i64]>,
+    ) -> Result<(), String> {
+        self.check_media(mm)?;
+        if let (Some(audio), Some(ids)) = (&self.audio, input_ids)
+            && !audio.accepts_prompt(ids)
         {
-            return Err(MediaError::Client(
-                "native audio expects one start/pad/end placeholder".into(),
-            ));
+            return Err("native audio expects one start/pad/end placeholder".into());
         }
+        Ok(())
+    }
+
+    fn process(&self, input_ids: TokenIds, mm: MmData) -> Result<MmProcessOutput, MediaError> {
+        self.check_media_with_prompt(&mm, Some(&input_ids))
+            .map_err(MediaError::Client)?;
         let media = crate::resolve_media_work_with_budget(input_ids, mm, self.media_byte_limit())?;
         let input_ids = (media.input_ids.iter())
             .map(|&id| {
@@ -443,6 +461,9 @@ impl MmContext {
         use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
 
         let audio = match (spec.audio, &spec.pipeline) {
+            (None, ProcessorSpec::Qwen3Asr(_)) => {
+                return Err("an audio processor requires audio limits".into());
+            }
             (None, _) => None,
             (Some(limits), ProcessorSpec::Qwen3Asr(profile)) => Some(AudioInput {
                 limits,
@@ -1503,6 +1524,16 @@ mod tests {
         assert_eq!(meta["items"][0]["modality"].as_str(), Some("audio"));
         assert!(meta["token_ids"].is_nil());
         assert_eq!(meta["mrope_delta"].as_i64(), Some(0));
+    }
+
+    #[test]
+    fn native_audio_requires_decode_limits_at_startup() {
+        let mut spec = MmSpec::qwen3_asr(2, 1, 3, 64, 480_000);
+        spec.audio = None;
+        assert_eq!(
+            MmContext::new(spec, None).err().as_deref(),
+            Some("an audio processor requires audio limits")
+        );
     }
 
     #[test]
