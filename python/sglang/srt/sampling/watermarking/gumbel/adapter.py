@@ -12,9 +12,9 @@ from sglang.srt.utils.device import async_h2d
 from ..batch_layout import seed_and_commit_masks
 from ..config import (
     MAX_WATERMARK_CONTEXT_WINDOW,
-    MAX_WATERMARKED_CONTEXTS_PER_REQUEST,
     WatermarkRequestConfig,
     parse_watermark_key,
+    validate_max_contexts,
 )
 from ..interface import SampleWatermark, VerifyWatermark
 from .detector import hash_context
@@ -188,9 +188,10 @@ def build_prefill(
 
 
 def _retracted_context_hashes(req: Req, features: ExecFeatures) -> list[int]:
-    """The distinct contexts the retracted request watermarked, in order, at most
-    ``MAX_WATERMARKED_CONTEXTS_PER_REQUEST``; ``init_from_prompt`` keeps as many
-    as the state holds."""
+    """Rebuild distinct context hashes up to the configured budget.
+
+    ``init_from_prompt`` clips the restored history to the request-pool row width.
+    """
     request_config = req.sampling_params.watermark
     _, context_window, request_enabled = resolve_watermark_request(
         request_config,
@@ -215,7 +216,7 @@ def _retracted_context_hashes(req: Req, features: ExecFeatures) -> list[int]:
             continue
         seen.add(context_hash)
         history.append(_as_signed_int32(context_hash))
-        if len(history) == MAX_WATERMARKED_CONTEXTS_PER_REQUEST:
+        if len(history) == features.watermark_max_contexts:
             break
     return history
 
@@ -244,6 +245,7 @@ def make_engine(
         max_num_reqs=max_num_reqs,
         context_window=features.watermark_context_window,
         max_contexts_per_req=max_contexts_per_req,
+        max_contexts=features.watermark_max_contexts,
         vocab_size=vocab_size,
         key_b=features.watermark_key_b,
         mixing_probability=features.watermark_mixing_probability,
@@ -400,6 +402,7 @@ class GumbelVerify(VerifyWatermark):
 
 
 def check_server_args(cfg: ResolvingConfig) -> None:
+    validate_max_contexts(cfg.watermark_max_contexts)
     if cfg.watermark_key is not None:
         parse_watermark_key(cfg.watermark_key)
     if cfg.watermark_key_b is not None:

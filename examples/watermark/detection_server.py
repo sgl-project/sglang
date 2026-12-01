@@ -14,7 +14,10 @@ from sglang.srt.sampling.watermarking import (
     WatermarkDetector,
     WatermarkStatistics,
 )
-from sglang.srt.sampling.watermarking.config import load_watermark_config
+from sglang.srt.sampling.watermarking.config import (
+    DEFAULT_MAX_CONTEXTS,
+    load_watermark_config,
+)
 
 
 class DetectionRequest(BaseModel):
@@ -129,7 +132,11 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--watermark-config", required=True)
     parser.add_argument("--tokenizer")
-    parser.add_argument("--max-contexts", type=int, default=4096)
+    parser.add_argument(
+        "--max-contexts",
+        type=int,
+        help="Override the context budget in --watermark-config.",
+    )
     parser.add_argument("--p-value-threshold", type=probability, default=0.01)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
@@ -149,7 +156,11 @@ def main(args: argparse.Namespace) -> None:
         context_window=(
             config.context_window if config.context_window is not None else 4
         ),
-        max_contexts=args.max_contexts,
+        max_contexts=(
+            args.max_contexts
+            if args.max_contexts is not None
+            else config.max_contexts or DEFAULT_MAX_CONTEXTS
+        ),
     )
     uvicorn.run(
         create_app(

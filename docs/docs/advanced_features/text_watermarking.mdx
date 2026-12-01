@@ -28,10 +28,10 @@ A position is watermarked only when all of the following hold; otherwise the req
 - The request is not greedy. `temperature=0` is normalized to `top_k=1`, and `top_k=1` positions are never watermarked.
 - The context is not empty.
 - The context has not already been watermarked earlier in the same request. Runtime identifies a context by its 32-bit context hash.
-- The request has watermarked fewer than `min(4,096, per-request token-pool capacity)` contexts.
+- The request has watermarked fewer than `min(max_contexts, per-request token-pool capacity)` contexts.
 - The largest truncated probability is at most the server's `max_probability`. The default `1.0` disables this gate.
 
-Only a watermarked position enters the request's context history. A position skipped by the probability gate therefore leaves its context eligible for a later, higher-entropy occurrence, and once a request reaches its context budget the remaining tokens use ordinary sampling. The repeated-context rule keeps a repeated context from forcing the same token indefinitely.
+Only a watermarked position enters the request's context history. A position skipped by the probability gate leaves its context eligible for a later, higher-entropy occurrence. Subsequent decode steps use ordinary sampling once the history is full. The repeated-context rule keeps a repeated context from forcing the same token indefinitely.
 
 The context for a position is the last `h` tokens before it, where `h` is the request's context window, taken from the prompt followed by the tokens generated so far. The first generated token therefore uses the last `h` prompt tokens. A context is shorter than `h` only when fewer than `h` tokens precede the position.
 
@@ -83,7 +83,7 @@ To match generation, a detector must follow these rules:
 
 1. Use the exact prompt token IDs that preceded the completion and the request's context window `h`. With prompt IDs, the first completion token's context is the last `h` prompt tokens. Without prompt IDs, the first `h` completion tokens have unknown contexts and are skipped.
 2. Score each distinct context once. The detector compares exact context token tuples, whereas generation compares 32-bit context hashes. After a hash collision, generation skips a later distinct context that the detector still scores. That extra score is an ordinary null sample, so the mismatch can only weaken detection, never create evidence.
-3. Stop after the generation request's context budget and report a prefix test. The default detector budget is 4,096 distinct contexts. If the server's per-request token-pool capacity is lower, pass that lower value as `max_contexts`; scoring the unforced tail adds null samples that dilute the statistic without adding evidence. With a maximum-probability gate below `1.0`, the model-free detector cannot identify skipped positions, so this fixed prefix is conservative and may omit signal from later forced positions.
+3. Stop after the generation request's context budget and report a prefix test. The default detector budget is 4,096 distinct contexts. Pass the server's effective budget as `max_contexts` when it differs from the default. Scoring the unforced tail adds null samples and dilutes the statistic. With a maximum-probability gate below `1.0`, the model-free detector cannot identify skipped positions, so this fixed prefix is conservative and may omit signal from later forced positions.
 
 Positions that generation left unforced (greedy positions, and positions skipped by `max_probability`) are indistinguishable from ordinary text to the detector, which scores them as null samples; they dilute the statistic but cannot produce false evidence.
 
@@ -98,6 +98,7 @@ A low p-value is evidence that the text carries the keyed watermark. It is not a
   "key": "0123456789abcdef",
   "key_b": "fedcba9876543210",
   "context_window": 4,
+  "max_contexts": 4096,
   "mixing_probability": 0.5,
   "max_probability": 1.0,
   "default_enabled": true,
@@ -118,10 +119,13 @@ python -m sglang.launch_server \
 | `key` | unset | Server key (key A), 1 to 16 hex digits, for requests that enable watermarking without their own key. |
 | `key_b` | unset | Enables dual-key mode with a second server key. Requires `key`. |
 | `context_window` | `4` | Default context window and the maximum that a request may select, from 1 to 64 tokens. |
+| `max_contexts` | `4096` | Positive integer. Maximum number of distinct context hashes stored per request, clipped to the request-pool row width. |
 | `mixing_probability` | `0.5` | In dual-key mode, the probability of selecting key A for each context. Must be strictly between 0 and 1; a non-default value requires `key_b`. |
 | `max_probability` | `1.0` | Skips watermarking when the largest truncated probability exceeds this value. Must be greater than 0 and at most 1; `1.0` disables the gate. |
 | `default_enabled` | `false` | Watermarks requests that omit the `watermark` field with the server key. Requests may opt out. Requires `key`. |
 | `enforce_all` | `false` | Watermarks requests that omit the `watermark` field and rejects `{"enabled": false}`. Requires `key`. |
+
+The engine reserves four bytes per context for each request-pool row and a four-byte position index per context shared across rows. Raising the effective budget from 4,096 to 32,768 adds 112 KiB of history per row. Duplicate checks scan the recorded history and can take longer on long requests.
 
 Every field is optional and any other field is rejected. The config must be a JSON object of at most 4,096 bytes. A value that starts with `{` is parsed as inline JSON; any other value is read as a path to a regular file, and SGLang logs a warning when that file is readable by group or other users. Inline JSON is visible in the process command line, including `/proc/*/cmdline` on Linux, so pass keys through a file. `--watermark-config` requires `--enable-watermark`. A server key alone does not watermark every request; without `default_enabled` or `enforce_all`, requests must opt in.
 
@@ -191,13 +195,13 @@ WatermarkDetector(
     key_b=None,               # hex key B for dual-key mode
     mixing_probability=0.5,   # must match the server's mixing_probability
     context_window=4,         # the request's effective window, 1 to 64
-    max_contexts=4096,        # prefix-test length, 1 to 4096
+    max_contexts=4096,        # match the server's effective context budget
 )
 ```
 
 - `detect_tokens(token_ids, *, prompt_token_ids=())` scores completion token IDs.
 - `detect_text(text, tokenizer, *, prompt_token_ids=())` first encodes the text with `tokenizer.encode(text, add_special_tokens=False)`. Any object with that method works, including Hugging Face tokenizers.
-- `detect(token_ids, *, key, key_b=None, prompt_token_ids=(), mixing_probability=0.5, context_window=4)` is a one-call shortcut.
+- `detect(token_ids, *, key, key_b=None, prompt_token_ids=(), mixing_probability=0.5, context_window=4, max_contexts=4096)` is a one-call shortcut.
 
 Token IDs must be unsigned 32-bit integers; any iterable of Python or NumPy integers is accepted.
 
@@ -313,7 +317,7 @@ detector = WatermarkDetector("0123456789abcdef", context_window=4)
 result = detector.detect_text(text, TokenizerAdapter("Qwen/Qwen3-8B"), prompt_token_ids=prompt_ids)
 ```
 
-A detector written from scratch instead of reusing this package must implement the [hash contract](#hash-contract) and all three [detection rules](#detection): prompt alignment, exact-tuple deduplication, and the 4,096-context prefix.
+A detector written from scratch instead of reusing this package must implement the [hash contract](#hash-contract) and all three [detection rules](#detection): prompt alignment, exact-tuple deduplication, and the configured distinct-context prefix.
 
 ## Compatibility
 
@@ -360,7 +364,7 @@ In speculative decoding, verification clones the target logits before forcing, s
 - Short completions provide few distinct contexts and therefore weak statistical power.
 - Paraphrasing, rewriting, translation, and re-tokenization can weaken or remove the signal.
 - Detection needs the matching key or keys, mixing probability, context window, and tokenizer, and is strongest with the exact prompt token IDs.
-- A request watermarks at most `min(4,096, per-request token-pool capacity)` distinct contexts; later tokens use ordinary sampling.
+- A request records up to `min(max_contexts, per-request token-pool capacity)` distinct context hashes. Speculative verification checks all draft positions against the history at the start of the step. A step that fills the history can force additional accepted positions in that same step.
 - The hashes are MurmurHash3, a keyed but non-cryptographic mix. There is no indistinguishability or unforgeability guarantee, and anyone holding the key can both detect and forge the watermark.
 - Speculative decoding can accept fewer draft tokens when a draft proposal does not match the watermarked target token. The impact depends on tree width and workload.
 - Mixed batches choose the selector path from the batch-wide maximum top-k. A transient unlimited-top-k request can keep that batch on the full-sort path until its sampling metadata is rebuilt.

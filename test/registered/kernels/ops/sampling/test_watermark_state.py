@@ -31,6 +31,7 @@ register_amd_ci(
 _FEATURES = SimpleNamespace(
     watermark_key="0123456789abcdef",
     watermark_context_window=2,
+    watermark_max_contexts=4096,
     watermark_default_enabled=True,
     watermark_enforce_all=False,
 )

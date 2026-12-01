@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Optional, Sequence
 
 import torch
 
-from ..config import MAX_WATERMARKED_CONTEXTS_PER_REQUEST, parse_watermark_key
+from ..config import DEFAULT_MAX_CONTEXTS, parse_watermark_key, validate_max_contexts
 from .algorithm import force_watermark_tokens, hash_contexts
 
 if TYPE_CHECKING:
@@ -23,6 +23,7 @@ class WatermarkState:
         key_b: Optional[str] = None,
         mixing_probability: float = 0.5,
         max_probability: float = 1.0,
+        max_contexts: int = DEFAULT_MAX_CONTEXTS,
     ) -> None:
         self.default_key_b = parse_watermark_key(key_b) if key_b is not None else None
         if not 0 < mixing_probability < 1:
@@ -37,7 +38,7 @@ class WatermarkState:
         self.max_probability = max_probability
         self.context_window = context_window
         history_capacity = min(
-            max_contexts_per_req, MAX_WATERMARKED_CONTEXTS_PER_REQUEST
+            max_contexts_per_req, validate_max_contexts(max_contexts)
         )
         self.token_ids = torch.zeros(
             (max_num_reqs, context_window), dtype=torch.int32, device=device
