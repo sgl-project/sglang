@@ -57,7 +57,7 @@ ARG TRITON_X86_64="https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/t
 
 ARG SGLANG_TAG=main
 
-ARG SGLANG_KERNEL_NPU_TAG=2026.11.0.post17
+ARG SGLANG_KERNEL_NPU_TAG=2026.11.0.post18
 
 ARG PIP_INDEX_URL="https://pypi.org/simple/"
 ARG PIP_INSTALL="python3 -m pip install --no-cache-dir"
@@ -136,7 +136,7 @@ RUN set -eux; \
            exit 1 ;; \
     esac; \
     ${PIP_INSTALL} \
-        "memfabric-hybrid==1.5.0.dev20261124" \
+        "memfabric-hybrid==1.5.0.dev20261127" \
         -i https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/; \
     command -v mfcli; \
     mfcli kernel install --soc-version "$MF_SOC_VERSION"
