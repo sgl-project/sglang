@@ -2087,7 +2087,6 @@ class TritonAttnBackend(AttentionBackend):
                     self.forward_metadata.max_extend_len,
                     layer.scaling,
                     sliding_window_size,
-                    self.req_to_token_pool.size,
                 )
                 return o
 

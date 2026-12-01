@@ -255,24 +255,6 @@ def _draft_swa_stage2(
     )
 
 
-_SCRATCH = {}
-
-
-def _scratch(max_bs, hq, n_splits, l_pad, dv, device):
-    key = (hq, n_splits, l_pad, dv, str(device))
-    cur = _SCRATCH.get(key)
-    if cur is None or cur[0].shape[0] < max_bs:
-        out = torch.empty(
-            (max_bs, hq, n_splits, l_pad, dv), dtype=torch.float32, device=device
-        )
-        lse = torch.empty(
-            (max_bs, hq, n_splits, l_pad), dtype=torch.float32, device=device
-        )
-        cur = (out, lse)
-        _SCRATCH[key] = cur
-    return cur
-
-
 # Rows of the GQA-packed tile (G q heads x L_PAD block tokens): tl.arange needs
 # a power of two and tl.dot at least 16; 128 bounds the per-program tile.
 _MIN_ROWS, _MAX_ROWS = 16, 128
@@ -340,7 +322,6 @@ def draft_swa_verify_fwd(
     max_len_extend,
     sm_scale,
     sliding_window_size,
-    max_bs,
     n_splits=None,
     block_n=64,
     num_warps=4,
@@ -354,8 +335,10 @@ def draft_swa_verify_fwd(
     l_pad = triton.next_power_of_2(int(max_len_extend))
     if n_splits is None:
         n_splits = 16 if bs <= 8 else 8
-    max_bs = max(int(max_bs or bs), bs)
-    att_out, att_lse = _scratch(max_bs, hq, n_splits + 1, l_pad, dv, q.device)
+    att_lse = torch.empty(
+        (bs, hq, n_splits + 1, l_pad), dtype=torch.float32, device=q.device
+    )
+    att_out = att_lse.new_empty((*att_lse.shape, dv))
     sw = (
         int(sliding_window_size)
         if sliding_window_size and sliding_window_size > 0
