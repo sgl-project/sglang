@@ -861,6 +861,25 @@ install_extra_deps() {
     fi
     $PIP_CMD install ${MOONCAKE_PKG} ${EXTRA_NVIDIA_SPECS} py-spy scipy huggingface_hub[hf_xet] pytest $PIP_INSTALL_SUFFIX
 
+# >>> TEMP -- DO NOT MERGE: validate original manual NIXL cases in CI.
+# This draft intentionally overlays the known-good Mooncake wheel and NIXL
+# packages. Remove this block before turning the test registration into a
+# normal upstream change.
+if [ "$(uname -m)" = "x86_64" ]; then
+    MOONCAKE_WHEEL_ZIP_URL="https://nightly.link/kvcache-ai/Mooncake/actions/artifacts/12965717956.zip"
+    MOONCAKE_WHEEL_DIR="$(mktemp -d)"
+    curl -fSL --retry 3 --retry-delay 2 \
+        -o "${MOONCAKE_WHEEL_DIR}/wheel.zip" "${MOONCAKE_WHEEL_ZIP_URL}"
+    python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" \
+        "${MOONCAKE_WHEEL_DIR}/wheel.zip" "${MOONCAKE_WHEEL_DIR}"
+    $PIP_CMD uninstall -y mooncake-transfer-engine-cuda13 mooncake-transfer-engine || true
+    $PIP_CMD install "${MOONCAKE_WHEEL_DIR}"/*.whl --no-deps --force-reinstall $PIP_INSTALL_SUFFIX
+fi
+NIXL_VERSION="1.5.2"
+$PIP_CMD install "nixl==${NIXL_VERSION}" "${NIXL_BIN_NAME}==${NIXL_VERSION}" \
+    --no-deps --force-reinstall $PIP_INSTALL_SUFFIX
+# <<< TEMP -------------------------------------------------------------------
+
     $PIP_CMD install "helion==1.4.0" $PIP_INSTALL_SUFFIX
 
     NIXL_INSTALLED=$(pip show nixl 2>/dev/null | grep "^Version:" | awk '{print $2}' || echo "")
