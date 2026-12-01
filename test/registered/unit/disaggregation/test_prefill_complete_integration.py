@@ -229,6 +229,7 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
 
     def test_encoder_failure_before_sender_wakes_decode_in_either_order(self):
+        enter_scope(self, get_parallel().override(pp_rank=0))
         override = get_context().override_server_args(
             language_only=True, encoder_transfer_backend="zmq_to_scheduler"
         )
