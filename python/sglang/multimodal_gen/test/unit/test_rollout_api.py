@@ -412,6 +412,26 @@ class TestRolloutRequestFields(unittest.TestCase):
             RolloutRequest(prompt="x", rollout_noise_levle=0.5)
         self.assertIn("rollout_noise_levle", str(raised.exception))
 
+    def test_a_named_field_is_a_base_sampling_field_or_a_rollout_api_control(self):
+        """A model's own field named on the request is a second place for it, beside extra."""
+        import dataclasses
+
+        from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
+            RolloutRequest,
+        )
+
+        base_fields = {field.name for field in dataclasses.fields(SamplingParams)}
+        # Read by the rollout API itself; the sampling params never see them.
+        rollout_api_fields = {
+            "rollout_video_dtype",
+            "rollout_return_outputs_via_store",
+            "extra_sampling_params",
+        }
+        self.assertEqual(
+            set(RolloutRequest.model_fields) - base_fields, rollout_api_fields
+        )
+
 
 class TestBuildSamplingKwargs(unittest.TestCase):
     def _make_request(self, **overrides):
@@ -434,6 +454,25 @@ class TestBuildSamplingKwargs(unittest.TestCase):
         self.assertEqual({name: kwargs[name] for name in named}, named)
         # Unset, the key stays out and the model's own default applies.
         self.assertFalse(named.keys() & _build_sampling_kwargs(self._make_request()))
+
+    def test_every_named_base_sampling_field_is_forwarded(self):
+        """A field named on the request and missing from the builder is accepted, then dropped."""
+        import dataclasses
+
+        from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
+            RolloutRequest,
+        )
+        from sglang.multimodal_gen.runtime.entrypoints.post_training.rollout_api import (
+            _build_sampling_kwargs,
+        )
+
+        base_fields = {field.name for field in dataclasses.fields(SamplingParams)}
+        named = base_fields & set(RolloutRequest.model_fields)
+        # model_construct skips validation, so one marker shape fits every field's type.
+        markers = {name: (name,) for name in named}
+        kwargs = _build_sampling_kwargs(RolloutRequest.model_construct(**markers))
+        self.assertEqual({name: kwargs[name] for name in named}, markers)
 
     def test_a_field_still_sent_through_extra_reaches_the_sampling_kwargs(self):
         """Clients written before a field was named keep sending it in extra_sampling_params."""
