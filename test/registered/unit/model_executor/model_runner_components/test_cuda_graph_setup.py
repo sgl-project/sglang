@@ -150,5 +150,30 @@ def test_shared_kv_layers_keep_distinct_graph_entries():
         index_attention_layers_by_global_id([owner, duplicate], [None, None])
 
 
+def test_releasing_stock_decode_graph_clears_captured_buffers():
+    import weakref
+
+    import torch
+
+    from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+        release_decode_cuda_graph,
+    )
+    from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
+        FullCudaGraphBackend,
+    )
+
+    backend = object.__new__(FullCudaGraphBackend)
+    backend._graphs = {}
+    backend._outputs = {2: torch.full((2,), 19)}
+    backend._capture_inputs = {}
+    backend._output_buffer = backend._pool = None
+    output = weakref.ref(backend._outputs[2])
+    # Stock runners have no DSpark registry or plugin lifecycle to invoke.
+    runner = SimpleNamespace(backend=backend)
+    release_decode_cuda_graph(decode_runner=runner, eager_runner=object())
+    assert output() is None
+    assert backend._outputs == {}
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

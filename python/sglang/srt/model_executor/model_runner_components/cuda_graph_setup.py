@@ -395,6 +395,9 @@ def release_decode_cuda_graph(
     the cyclic GC, which never frees them once the heap is frozen."""
     current_platform.synchronize()
     if decode_runner is not None and decode_runner is not eager_runner:
+        owners = getattr(decode_runner, "_dspark_graph_owners", None)
+        if owners is not None:
+            owners.release_runner(id(decode_runner))
         decode_runner.backend.cleanup()
         current_platform.synchronize()
 
