@@ -106,6 +106,7 @@ def test_qsa_graph_request_updates(mode, batch_size, heads, runtime_context):
     index_q = torch.ones(rows, 4, 128, device="npu", dtype=k.dtype)
     pool = SimpleNamespace(
         qsa_compress_ratio=4,
+        qsa_ring_size=8,
         qsa_block_topk=512,
         qsa_index_kv_heads=1,
         qsa_index_head_dim=128,
