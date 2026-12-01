@@ -66,7 +66,6 @@ def _w4a16_prefill_kernel(
     rk8 = tl.arange(0, BK8)
     mask_m = rm < M
     mask_n = rn < N
-    K8 = K // 8
     G = K // GROUP
     acc = tl.zeros((BM, BN), tl.float32)
     for g in range(0, G):

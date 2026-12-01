@@ -329,7 +329,6 @@ def _fused_gather_attn_dsv4_kernel(
     """Fused gather+dequant+attention kernel for DSV4."""
     LOG2E: tl.constexpr = 1.4426950408889634
     D_NOPE: tl.constexpr = 448
-    D_ROPE: tl.constexpr = 64
     TILE_SIZE: tl.constexpr = 64
     BYTES_PER_TOKEN_DATA: tl.constexpr = 576
     BYTES_PER_TOKEN_SCALE: tl.constexpr = 8
@@ -910,7 +909,6 @@ def _fused_gather_attn_dsv4_dual_scope_kernel(
     """
     LOG2E: tl.constexpr = 1.4426950408889634
     D_NOPE: tl.constexpr = 448
-    D_ROPE: tl.constexpr = 64
     TILE_SIZE: tl.constexpr = 64
     BYTES_PER_TOKEN_DATA: tl.constexpr = 576
     BYTES_PER_TOKEN_SCALE: tl.constexpr = 8
