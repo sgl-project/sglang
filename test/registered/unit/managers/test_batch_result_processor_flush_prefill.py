@@ -117,7 +117,7 @@ def _result(batch):
     )
 
 
-def _run(cls, *, hisparse=False, auxiliary=False):
+def _run(cls, *, hisparse=False, hicache=False, auxiliary=False):
     """One prefill result through ``cls``; returns the log of KV calls, free group
     and send."""
     log = []
@@ -140,6 +140,13 @@ def _run(cls, *, hisparse=False, auxiliary=False):
             lease_checkpoint_state_slots=lambda reqs: nullcontext()
         ),
         hisparse_coordinator=hisparse_coordinator,
+        hisparse_hicache_backend=(
+            SimpleNamespace(
+                admit_request=lambda req: log.append(("hicache_admit", req.rid))
+            )
+            if hicache
+            else None
+        ),
         request_retirer=release_only_retirer(
             tree_cache=Mock(), hisparse_coordinator=hisparse_coordinator
         ),
@@ -188,6 +195,21 @@ class TestFlushPrefill(CustomTestCase):
                     log.index(("release", "r0", True)), log.index("consume")
                 )
                 self.assertLess(log.index("consume"), log.index(SEND))
+
+    def test_hicache_admits_only_after_the_tree_checkpoint(self):
+        """Sparse decode admission must see the completed prefix checkpoint."""
+        self.assertEqual(
+            _run(SchedulerBatchResultProcessor, hicache=True),
+            [
+                "free_group_begin",
+                KV_CALLS[0],
+                KV_CALLS[1],
+                ("hicache_admit", "r1"),
+                KV_CALLS[2],
+                "free_group_end",
+                SEND,
+            ],
+        )
 
 
 class TestPrebuiltFirstToken(CustomTestCase):
