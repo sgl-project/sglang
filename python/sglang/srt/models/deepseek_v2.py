@@ -2908,6 +2908,10 @@ class DeepseekV2DecoderLayer(nn.Module):
                 # weight_scale still unavailable — default to bf16 (safe fallback).
                 fmt = ""
             self._gfx95_quant_format = fmt
+        # LoRA wraps the projection after __init__, and its kernels take bf16
+        # activations, not the fused norm's (quantized, scale) tuple.
+        if fmt and getattr(self.self_attn.fused_qkv_a_proj_with_mqa, "set_lora", False):
+            return ""
         return fmt
 
     @staticmethod

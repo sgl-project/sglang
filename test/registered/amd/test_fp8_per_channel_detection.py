@@ -1,6 +1,6 @@
 """CPU unit tests for AMD fp8 weight-scale handling (no GPU required).
 
-Two independent regression surfaces, guarded cheaply without a nightly run:
+Independent regression surfaces, guarded cheaply without a nightly run:
 
 - ``_is_block_scale_fp8``: distinguishes block-scale fp8 (weight_scale [N, K/128],
   compatible with fused gfx95 group-quant kernels) from per-channel fp8
@@ -8,6 +8,9 @@ Two independent regression surfaces, guarded cheaply without a nightly run:
 - ``Fp8LinearMethod.process_weights_after_loading`` on the e4m3fnuz aiter
   per-token path: a static activation input_scale must be doubled alongside
   weight_scale (see TestFnuzAiterPerTokenInputScale).
+- LoRA on the gfx95 fused fp8 paths: an adapter on ``kv_b_proj`` or
+  ``fused_qkv_a_proj_with_mqa`` keeps bf16 activations (see
+  TestKvBLoraKeepsVOutputBf16 and TestQkvALoraTakesBf16Input).
 """
 
 import unittest
@@ -329,6 +332,34 @@ class TestKvBLoraKeepsVOutputBf16(CustomTestCase):
                     )
                     self.assertEqual(isinstance(got, tuple), not kv_b_lora)
                     torch.testing.assert_close(got[0] if not kv_b_lora else got, want)
+
+
+class TestQkvALoraTakesBf16Input(CustomTestCase):
+    """The QKV-A LoRA kernels assert on tensor methods of their input
+    (``x.is_contiguous()``), so the norm in front of a LoRA-wrapped
+    fused_qkv_a_proj_with_mqa must emit bf16, not a (quantized, scale) tuple. The
+    format is detected in __init__, before LoRA wraps the projection."""
+
+    def test_wrapped_projection_resolves_to_bf16(self):
+        from sglang.srt.lora.layers import ReplicatedLinearWithLoRA
+        from sglang.srt.models.deepseek_v2 import DeepseekV2DecoderLayer
+
+        for fmt in ("fp8", "mxfp4"):
+            for adapter_loaded in (False, True):
+                wrapper = ReplicatedLinearWithLoRA.__new__(ReplicatedLinearWithLoRA)
+                torch.nn.Module.__init__(wrapper)
+                wrapper.set_lora = False
+                if adapter_loaded:
+                    wrapper.set_lora_info(torch.zeros(1, 4, 8), torch.zeros(1, 8, 4))
+                layer = SimpleNamespace(
+                    _gfx95_quant_format=fmt,
+                    self_attn=SimpleNamespace(fused_qkv_a_proj_with_mqa=wrapper),
+                )
+                with self.subTest(fmt=fmt, adapter_loaded=adapter_loaded):
+                    self.assertEqual(
+                        DeepseekV2DecoderLayer._resolve_gfx95_quant_format(layer),
+                        "" if adapter_loaded else fmt,
+                    )
 
 
 if __name__ == "__main__":
