@@ -385,9 +385,6 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
 
-        x = dispatch_output.hidden_states
-        topk_output = dispatch_output.topk_output
-
         moe_runner_config = self.moe_runner_config
 
         if self.runner.runner_backend.is_aiter():

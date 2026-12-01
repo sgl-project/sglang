@@ -2194,7 +2194,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 layer.intermediate_pad = padded_inter - inter_per_part
                 layer.hidden_pad = 0
                 if padded_inter != inter_per_part:
-                    pad_amount = padded_inter - inter_per_part
                     fp4_block_k = 32
 
                     # Pad w13_weight: (E, 2*inter, K_packed) → (E, 2*padded, K_packed)

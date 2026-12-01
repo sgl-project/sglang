@@ -2801,7 +2801,6 @@ class DeepseekV4HipRadixBackend(
 
         if q.ndim == 4:
             q = q.squeeze(1)
-        device = q.device
         positions = forward_batch.positions.to(torch.int64)
         T = q.shape[0]
         positions = positions[:T]
