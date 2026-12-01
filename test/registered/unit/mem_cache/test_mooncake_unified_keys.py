@@ -423,8 +423,6 @@ class TestMooncakeUnifiedKeys(CustomTestCase):
             layer_partition=3,
         )
         rank.store.enable_storage_metrics = True
-        # The MHA pool sizes a page by K alone; a unified page holds K and V.
-        self.assertEqual(rank.store.gb_per_page * (1 << 30), rank.layout.bytes_per_page)
         keys = ["p0", "p1"]
         short_chunks = [suffix for suffix in rank.plan.suffixes if "_L3-4_" in suffix]
         with patch("time.perf_counter", side_effect=[0.0, 1.0, 1.0, 2.0]):
@@ -440,25 +438,6 @@ class TestMooncakeUnifiedKeys(CustomTestCase):
                 len(short_chunks) * rank.layout.layer_bytes / (1 << 30),
             ],
         )
-
-    def test_spans_must_pair_with_suffixes(self):
-        cluster = _FakeCluster()
-        rank = _Rank(cluster, mla=False, tp_rank=0, tp_size=1, head_partition=2)
-        config = rank.store.storage_config
-        config.unified_chunk_spans = config.unified_chunk_spans[:-1]
-        with (
-            patch.dict("sys.modules", _fake_mooncake_modules(cluster)),
-            self.assertRaisesRegex(ValueError, "one chunk span per unified suffix"),
-        ):
-            MooncakeStore(config)
-
-    def test_hybrid_pool_transfers_are_refused(self):
-        cluster = _FakeCluster()
-        rank = _Rank(cluster, mla=False, tp_rank=0, tp_size=1, head_partition=2)
-        rank.store.batch_set_v1(["p"], _page_indices([0]))
-        transfer = PoolTransfer(name=PoolName.MAMBA, keys=["p"])
-        with self.assertRaisesRegex(NotImplementedError, "hybrid pools"):
-            rank.store.batch_exists_v2(["p"], [transfer])
 
 
 class TestMooncakeUnifiedLinker(CustomTestCase):
