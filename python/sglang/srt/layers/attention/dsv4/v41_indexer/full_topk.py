@@ -23,6 +23,7 @@ from .scoring import (
     dense_prefill_topk,
     get_deep_gemm_decode_data,
     get_deep_gemm_prefill_data,
+    get_low_ratio_index_k,
     prefill_requests,
     select_decode,
     sharded_dense_prefill_topk,
@@ -84,9 +85,13 @@ class FullTopKIndexer:
             return
         out = inputs.out_raw_indices[: data.num_rows]
         shard = inputs.row_shard
-        if self.use_prefill_lite_topk and _lite_topk_wins(
-            data.num_rows if shard is None else shard.rows_per_rank(data.num_rows),
-            max(data.lens_per_request),
+        if (
+            self.use_prefill_lite_topk
+            and data.q_sf is not None
+            and _lite_topk_wins(
+                data.num_rows if shard is None else shard.rows_per_rank(data.num_rows),
+                max(data.lens_per_request),
+            )
         ):
             if shard is None:
                 self._prefill_lite_topk(inputs, data, out)
@@ -101,9 +106,7 @@ class FullTopKIndexer:
                 out.copy_(shard.gather(local, data.num_rows))
             data.write_page_indices(inputs)
             return
-        kv = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
-            inputs.layer_id, data.k_slots
-        )
+        kv = get_low_ratio_index_k(self.token_to_kv_pool, inputs, data.k_slots)
         if shard is None:
             dense_prefill_topk(
                 data, kv, out=out, two_level=envs.SGLANG_OPT_DSV41_TOPK_CANDIDATES.get()
