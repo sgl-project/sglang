@@ -2110,12 +2110,10 @@ class MoriKVManager(CommonKVManager):
             dcp_rank,
             packed_state_layer_ids,
             packed_kv_layer_ids,
-            (
-                struct.pack(
-                    f"<{len(self.kv_args.aux_item_lens)}Q", *self.kv_args.aux_item_lens
-                )
-                if self.exchange_aux_item_lens
-                else b""
+            # Sent at every layout so a prefill can tell a same-build decode
+            # from one that predates the frame (which sends it empty).
+            struct.pack(
+                f"<{len(self.kv_args.aux_item_lens)}Q", *self.kv_args.aux_item_lens
             ),
         ]
 
