@@ -105,6 +105,8 @@ class NonCudaDecoderMixin:
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # The all-to-all backend this module is built for; its methods read this.
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self._next_layer = None
         self.local_boundary = None
         self.next_boundary = None
@@ -402,7 +404,7 @@ class NonCudaDecoderMixin:
         state.hidden_states_after_input_norm = hidden_states
         state.attn_x_quant = x_quant
         # mori's op_output slices final_hidden_states[:num_tokens].
-        if get_moe_a2a_backend().is_mori():
+        if self.moe_a2a_backend.is_mori():
             state.num_tokens = attn_residual.shape[0]
         state.update(
             dict(
