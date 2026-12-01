@@ -54,8 +54,7 @@ _ONE_LAUNCH_LOAD = envs.SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD.get()
 
 
 class PostVerifyGraphAccept(VerifyAccept, frozen=True, kw_only=True):
-    """A tree accept the post-verify graphs made, with the commit outputs they
-    also computed."""
+    """A tree accept plus the commit outputs the graphs also computed."""
 
     new_seq_lens: torch.Tensor
     bonus_tokens: torch.Tensor
