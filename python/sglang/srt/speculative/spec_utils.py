@@ -11,7 +11,9 @@ import torch
 from huggingface_hub import snapshot_download
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
+from sglang.kernels.ops.sampling import can_softmax_sample
 from sglang.kernels.ops.sampling import softmax as sampling_softmax
+from sglang.kernels.ops.sampling import softmax_sample as sampling_softmax_sample
 from sglang.kernels.ops.speculative.cache_locs import (
     fill_front_out_cache_loc_func,
     generate_draft_decode_window_kv_indices,
@@ -55,8 +57,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.async_probe import maybe_detect_oob
 from sglang.srt.utils.common import fast_topk
-from sglang.srt.utils.device import async_d2h as _async_d2h
-from sglang.srt.utils.nvtx_utils import profile_range
+from sglang.srt.utils.nvtx_utils import forward_nvtx_range
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -66,10 +67,12 @@ _is_xpu = is_xpu()
 if TYPE_CHECKING:
     from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
-    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+    from sglang.srt.managers.req import Req
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+    from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 
 
 if _is_cuda:
@@ -233,6 +236,18 @@ def renorm_draft_probs(
     return sampling_softmax(next_token_logits, temperatures=sampling_info.temperatures)
 
 
+def use_fused_draft_sample(vocab_size: int) -> bool:
+    """Whether `sample_draft_proposal(..., fused=True)` applies: opted in
+    (SGLANG_OPT_USE_FUSED_DRAFT_SAMPLE), not deterministic inference (seeded draws),
+    Gumbel sampling on, and a device / vocabulary `softmax_sample` serves."""
+    return (
+        envs.SGLANG_OPT_USE_FUSED_DRAFT_SAMPLE.get()
+        and not get_exec().deterministic.enable_deterministic_inference
+        and envs.SGLANG_OPT_USE_GUMBEL_SAMPLE.get()
+        and can_softmax_sample(vocab_size)
+    )
+
+
 def sample_draft_proposal(
     next_token_logits: torch.Tensor,
     temperatures: torch.Tensor,
@@ -241,6 +256,7 @@ def sample_draft_proposal(
     sampling_seed: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
     draft_step: int = 0,
+    fused: bool = False,
 ):
     """Leviathan draft proposal: q = softmax(logits / T), X ~ q.
 
@@ -262,6 +278,9 @@ def sample_draft_proposal(
     (p - q)+ it resamples from is p itself. Both arms commit the target argmax,
     which is what greedy means. Drop that renorm and this stops holding.
     """
+    if fused:
+        # One fused kernel; callers pass the `use_fused_draft_sample` decision.
+        return sampling_softmax_sample(next_token_logits, temperatures, top_ks=top_ks)
     probs = sampling_softmax(next_token_logits, temperatures=temperatures)
     topk_p, topk_index = fast_sample(
         probs,
@@ -339,18 +358,16 @@ def check_simulate_acc_token_mode() -> None:
 TREE_TRAVERSE_TIME_THRESHOLD = 1  # TODO: set this properly
 
 
-def draft_kv_indices_buffer_width(
-    num_seqs: int, topk: int, max_context_len: int
-) -> int:
+def draft_kv_indices_buffer_width(num_seqs: int, topk: int, max_kv_len: int) -> int:
     """Per-step row width of the EAGLE draft-decode kv_indices buffer.
 
-    num_seqs * topk branches each attend up to max_context_len KV slots; the topk
+    num_seqs * topk branches each attend up to max_kv_len KV slots; the topk
     factor is mandatory -- dropping it under-allocates and overflows the row (#27338, #27460).
     """
-    assert num_seqs * topk * max_context_len < 2**31, (
+    assert num_seqs * topk * max_kv_len < 2**31, (
         "kv_indices flat offset would overflow int32; reduce batch/topk/context"
     )
-    return num_seqs * topk * max_context_len
+    return num_seqs * topk * max_kv_len
 
 
 def draft_kv_indices_used_len(
@@ -855,68 +872,10 @@ def generate_token_bitmask(
     return allocate_token_bitmask, grammar
 
 
-class GrammarTree:
-    """The verify tree the grammar bitmask is built over, on the host.
-
-    ``from_device`` starts an async copy, so build it before the target verify
-    launch; ``from_host`` is for algorithms that build the tree there (NGRAM).
-    """
-
-    def __init__(self, host: Tuple[torch.Tensor, ...], done_event):
-        self._host = host
-        self._done = done_event
-
-    @classmethod
-    def from_device(
-        cls,
-        retrieve_next_token: torch.Tensor,
-        retrieve_next_sibling: torch.Tensor,
-        draft_token: torch.Tensor,
-    ) -> GrammarTree:
-        tensors = (retrieve_next_token, retrieve_next_sibling, draft_token)
-        host = tuple(_async_d2h(t) for t in tensors)
-        # Sources may be mixed -- an algorithm can synthesize part of the tree on
-        # the host -- so the event has to key off whichever one is on device.
-        device = next((t.device for t in tensors if t.device.type != "cpu"), None)
-        if device is None:
-            return cls(host, None)
-        done = torch.get_device_module(device).Event()
-        done.record()
-        return cls(host, done)
-
-    @classmethod
-    def from_host(
-        cls,
-        retrieve_next_token: torch.Tensor,
-        retrieve_next_sibling: torch.Tensor,
-        draft_token: torch.Tensor,
-    ) -> GrammarTree:
-        return cls((retrieve_next_token, retrieve_next_sibling, draft_token), None)
-
-    @classmethod
-    def from_linear_chain(cls, verify_ids_2d: torch.Tensor) -> GrammarTree:
-        """Degenerate tree for chain-verify algorithms: node i's only child is i + 1.
-
-        ``verify_ids_2d`` is (bs, chain_len) with column 0 the already-committed
-        token, so mask rows line up with the target's logits rows one-for-one.
-        Only the ids need a copy; the links are fixed by the shape.
-        """
-        bs, chain_len = verify_ids_2d.shape
-        next_token = torch.full((bs, chain_len), -1, dtype=torch.int64)
-        next_token[:, :-1] = torch.arange(1, chain_len, dtype=torch.int64)
-        next_sibling = torch.full((bs, chain_len), -1, dtype=torch.int64)
-        return cls.from_device(next_token, next_sibling, verify_ids_2d)
-
-    def resolve(self) -> Tuple[torch.Tensor, ...]:
-        if self._done is not None:
-            self._done.synchronize()
-        return self._host
-
-
 def build_grammar_vocab_mask(
     *,
     reqs: List[Req],
-    tree: GrammarTree,
+    tree: HostVerifyTree,
     sampling_info: SamplingBatchInfo,
     device,
     barrier: Optional[Callable[[], None]],
@@ -940,8 +899,6 @@ def build_grammar_vocab_mask(
     # non_blocking is safe: the bitmask is pinned (see xgrammar_backend), and stream
     # order keeps the copy ahead of the sampler's apply_vocab_mask.
     vocab_mask = vocab_mask.to(device, non_blocking=True)
-    # Otherwise the extend stage's leftover mask is applied instead.
-    sampling_info.grammar_mask = None
     return GrammarMask(grammar, vocab_mask)
 
 
@@ -1006,10 +963,11 @@ def _draft_without_cp(tp_context):
 
 
 def spec_stage_span(name: str):
-    """Profiler span for a coarse speculative-decoding stage (``draft`` /
-    ``draft_extend`` / ``verify``).
+    """Profiler span for a coarse speculative-decoding draft stage (``draft`` /
+    ``draft_extend``). The target verify forward is covered by the ``step[VERIFY ...]``
+    span in ``ModelRunner.forward``.
     """
-    return profile_range(name)
+    return forward_nvtx_range(name)
 
 
 def move_accept_tokens_to_target_kvcache(
@@ -1468,7 +1426,7 @@ def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
             mamba_track_grid(batch.tree_cache.page_size),
             max_speculative_num_draft_tokens(),
         )
-    if batch.spec_algorithm.is_dflash_family():
+    if batch.spec_algorithm.uses_block_verify():
         batch.spec_info.prepare_for_decode(batch)
     elif batch.spec_algorithm.is_uno():
         from sglang.srt.speculative.uno_info import UnoDraftInput

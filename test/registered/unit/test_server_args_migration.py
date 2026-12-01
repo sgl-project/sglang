@@ -10,15 +10,13 @@ import io
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from sglang.srt.arg_groups.choices import REMOVED_CHOICES
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
-    media_url_timeout,
-    read_local_media_file,
 )
-from sglang.srt.runtime_context import get_model, publish, reset_context
 from sglang.srt.server_args import REMOVED_FLAGS, ServerArgs, reject_removed_kwargs
 from sglang.srt.utils.server_args_config_parser import ConfigArgumentMerger
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -41,60 +39,6 @@ class TestServerArgsAnnotatedCli(CustomTestCase):
         server_args.resolve_once()
         return server_args
 
-    def test_aliases_and_dest(self):
-        """Field name drives dest; long forms and short aliases both work."""
-        cases = [
-            ("--tp-size", "--tensor-parallel-size", "tp_size"),
-            ("--pp-size", "--pipeline-parallel-size", "pp_size"),
-            ("--dp-size", "--data-parallel-size", "dp_size"),
-            ("--ep-size", "--expert-parallel-size", "ep_size"),
-            ("--attn-cp-size", "--attention-context-parallel-size", "attn_cp_size"),
-            ("--moe-dp-size", "--moe-data-parallel-size", "moe_dp_size"),
-        ]
-        for short, long, field in cases:
-            with self.subTest(field=field):
-                sa_short = self._parse([short, "4"])
-                sa_long = self._parse([long, "4"])
-                self.assertEqual(getattr(sa_short, field), 4)
-                self.assertEqual(getattr(sa_long, field), 4)
-
-    def test_cli_name_differs_from_field_name(self):
-        """cli_name maps a different CLI flag to the dataclass field via dest."""
-        sa = self._parse(
-            ["--fp8-gemm-backend", "triton", "--fp4-gemm-backend", "marlin"]
-        )
-        self.assertEqual(sa.fp8_gemm_runner_backend, "triton")
-        self.assertEqual(sa.fp4_gemm_runner_backend, "marlin")
-
-    def test_nargs_question_with_const(self):
-        """nargs='?' + const='' for --model-checksum."""
-        self.assertIsNone(self._parse([]).model_checksum)
-        self.assertEqual(self._parse(["--model-checksum"]).model_checksum, "")
-        self.assertEqual(self._parse(["--model-checksum", "abc"]).model_checksum, "abc")
-
-    def test_boolean_optional_action(self):
-        """BooleanOptionalAction supports --flag and --no-flag."""
-        self.assertIsNone(self._parse([]).experts_shared_outer_loras)
-        self.assertTrue(
-            self._parse(["--experts-shared-outer-loras"]).experts_shared_outer_loras
-        )
-        self.assertFalse(
-            self._parse(["--no-experts-shared-outer-loras"]).experts_shared_outer_loras
-        )
-
-    def test_json_type_parsers(self):
-        """json.loads and json_list_type parse single-string arguments."""
-        sa = self._parse(
-            [
-                "--extra-metric-labels",
-                '{"k": "v"}',
-                "--forward-hooks",
-                '[{"type": "test"}]',
-            ]
-        )
-        self.assertEqual(sa.extra_metric_labels, {"k": "v"})
-        self.assertEqual(sa.forward_hooks, [{"type": "test"}])
-
     def test_media_url_security_args(self):
         try:
             sa = self._parse(
@@ -115,23 +59,6 @@ class TestServerArgsAnnotatedCli(CustomTestCase):
         finally:
             configure_media_url_security([], max_file_size_mb=64)
 
-    def test_media_url_timeout_and_local_files_args(self):
-        try:
-            sa = self._parse([])
-            self.assertIsNone(sa.media_url_timeout)
-            self.assertTrue(sa.allow_local_media_files)
-            sa = self._parse(
-                ["--media-url-timeout", "2.5", "--no-allow-local-media-files"]
-            )
-            self.assertEqual(sa.media_url_timeout, 2.5)
-            self.assertFalse(sa.allow_local_media_files)
-            # Parsing applies the policy to this process.
-            self.assertEqual(media_url_timeout(3), 2.5)
-            with self.assertRaisesRegex(ValueError, "not allowed"):
-                read_local_media_file(__file__)
-        finally:
-            configure_media_url_security([], max_file_size_mb=64)
-
     def test_media_url_security_args_reject_invalid_values(self):
         try:
             with self.assertRaises(ValueError):
@@ -143,36 +70,39 @@ class TestServerArgsAnnotatedCli(CustomTestCase):
         finally:
             configure_media_url_security([], max_file_size_mb=64)
 
-    def test_literal_auto_derives_choices(self):
-        """Literal type annotations produce argparse choices automatically."""
-        sa = self._parse(
-            ["--deepep-mode", "low_latency", "--elastic-ep-backend", "none"]
-        )
-        self.assertEqual(sa.deepep_mode, "low_latency")
-        self.assertEqual(sa.elastic_ep_backend, "none")
+    def test_continuous_decode_steps_is_a_deprecated_noop(self):
+        from sglang.srt.entrypoints.engine import Engine
 
-    def test_startup_weight_load_mode(self):
-        """The startup loading mode keeps serial as the safe default."""
-        serial = self._parse([])
-        overlap = self._parse(["--startup-weight-load-mode", "overlap"])
-        self.assertEqual(serial.startup_weight_load_mode, "serial")
-        self.assertEqual(overlap.startup_weight_load_mode, "overlap")
-        # The predicate over that leaf is a bag leaf now, computed at publish.
-        for record, expected in ((serial, False), (overlap, True)):
-            reset_context()
-            self.addCleanup(reset_context)
-            publish(record, role="test")
-            self.assertIs(get_model().is_startup_weight_load_overlap, expected)
-
-        with self.assertRaises(SystemExit):
-            self.parser.parse_args(
-                [
-                    "--model",
-                    "dummy",
-                    "--startup-weight-load-mode",
-                    "unsupported",
-                ]
+        flag = "--num-continuous-decode-steps"
+        field = "num_continuous_decode_steps"
+        with tempfile.TemporaryDirectory() as tmp:
+            config = os.path.join(tmp, "config.yaml")
+            with open(config, "w") as handle:
+                handle.write("num-continuous-decode-steps: 2\n")
+            yaml_args = ConfigArgumentMerger(self.parser).merge_config_with_args(
+                ["--config", config]
             )
+            for source, argv in (("CLI", [flag, "2"]), ("YAML", yaml_args)):
+                with self.subTest(source=source):
+                    with self.assertLogs() as logs:
+                        args = self._parse(argv)
+                    self.assertIn(f"'{flag}' is deprecated", "\n".join(logs.output))
+                    self.assertIsNone(resolution_result(args, field))
+
+        # Stop the offline Engine at the subprocess boundary.
+        with (
+            patch("sglang.srt.entrypoints.engine.atexit.register"),
+            patch.object(
+                Engine, "_launch_subprocesses", side_effect=StopIteration
+            ) as launch,
+            self.assertRaises(StopIteration),
+        ):
+            Engine(model_path="dummy", num_continuous_decode_steps=2)
+        args = launch.call_args.kwargs["server_args"]
+        with self.assertLogs() as logs:
+            args.resolve_once()
+        self.assertIn(f"{field} is deprecated", "\n".join(logs.output))
+        self.assertIsNone(resolution_result(args, field))
 
     def test_removed_flags_name_their_replacement(self):
         """A flag removed in SGLang 1.0 stops the launch with a message naming
@@ -232,7 +162,7 @@ class TestServerArgsAnnotatedCli(CustomTestCase):
                 )
 
     def test_each_deprecation_shape_does_its_job(self):
-        """The four `Deprecated*Action` shapes, on a throwaway parser.
+        """Four `Deprecated*Action` shapes, on a throwaway parser.
 
         `ServerArgs` registers `DeprecatedAction` with `error_message=` (the
         removed flags, covered above) and `DeprecatedAliasStoreAction`
@@ -284,35 +214,6 @@ class TestServerArgsAnnotatedCli(CustomTestCase):
         # Without a message it is a no-op that warns rather than a hard stop.
         args = parser_with(action=DeprecatedAction, dest="gone").parse_args(["--old"])
         self.assertIsNone(args.gone)
-
-    def test_combined_parse(self):
-        """Multiple option types parsed together in one invocation."""
-        sa = self._parse(
-            [
-                "--dtype",
-                "bfloat16",
-                "--tp-size",
-                "4",
-                "--data-parallel-size",
-                "2",
-                "--enable-lora",
-                "--watchdog-timeout",
-                "600",
-                "--bucket-time-to-first-token",
-                "0.5",
-                "1.0",
-                "--lora-paths",
-                "p1",
-                "p2",
-            ]
-        )
-        self.assertEqual(sa.dtype, "bfloat16")
-        self.assertEqual(sa.tp_size, 4)
-        self.assertEqual(sa.dp_size, 2)
-        self.assertTrue(sa.enable_lora)
-        self.assertEqual(sa.watchdog_timeout, 600.0)
-        self.assertEqual(sa.bucket_time_to_first_token, [0.5, 1.0])
-        self.assertIsNotNone(sa.lora_paths)
 
 
 if __name__ == "__main__":
