@@ -7,7 +7,6 @@ use std::time::Instant;
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::message::finish_reason::{FinishKind, FinishReason};
 use crate::message::ids::Rid;
 use crate::message::request::{GenerateRequest, PromptTokenIdsSlot, RequestKind};
 use crate::message::response::ResponseItem;
@@ -140,7 +139,7 @@ impl CoreHandle {
         tokio::select! {
             biased;
             cancellation = generation.cancelled() => {
-                if cancellation == Cancellation::Error {
+                if matches!(cancellation, Cancellation::Error | Cancellation::Retired) {
                     return Err(CoreError::Cancelled("request aborted".into()));
                 }
                 // Submission observes the same cancellation and ends the call
@@ -589,16 +588,6 @@ impl CoreCall {
     }
 
     fn generation_event(&self, item: ResponseItem) -> CoreEvent {
-        // The scheduler's plain FINISH_ABORT may reach the stream before
-        // its separate retirement receipt. Both orders use the established
-        // native cancellation error. Preserve natural finishes and failures.
-        if let ResponseItem::Done(output) = &item
-            && let Some(reason) = &output.finish_reason
-            && matches!(reason, FinishReason::Known(FinishKind::Abort(abort)) if abort.status_code.is_none())
-            && self.runtime.admission.retirement_requested()
-        {
-            return CoreEvent::Failed(translate_runtime_error(Error::Disconnected));
-        }
         let mut event = generation_event(item);
         let output = match &mut event {
             CoreEvent::Delta(output) | CoreEvent::Finished(output) => Some(output),
@@ -696,6 +685,9 @@ pub struct Aborted {
 pub(super) enum Cancellation {
     /// End now with a cancelled error; the runtime is told to drop the request.
     Error,
+    /// An accepted generation retired. Its deregistration is ordered after queued
+    /// scheduler output on its detokenizer shard. Read that output before ending.
+    Retired,
     /// End now on a frontend abort output: Intake never claimed the request.
     Unstarted,
     /// The scheduler was asked to abort the request and keeps its response
@@ -812,11 +804,15 @@ impl Generations {
             }
             entry
         };
-        if pending.is_none() {
+        let cancellation = if pending.is_some() {
+            Cancellation::Error // no detokenizer sink exists for a fenced admission
+        } else {
             let _ = entry.admission.cancel_requires_abort();
-        }
-        // Notify the call before Local deregistration can tear down its sink.
-        let _ = entry.cancelled.send((Cancellation::Error, false));
+            Cancellation::Retired
+        };
+        // Local deregistration reaches the generation's own detokenizer shard
+        // after outputs already dispatched there, even if the receipt used another.
+        let _ = entry.cancelled.send((cancellation, false));
         let _ = abort_tx.send(AbortSource::Local(rid.clone()));
         true
     }
@@ -1001,7 +997,7 @@ impl PendingGeneration {
     /// Resolves once an explicit cancellation selects the generation.
     pub(crate) async fn cancelled(&mut self) -> Aborted {
         let ending = match self.generation.cancelled().await {
-            Cancellation::Error => AbortEnding::CancelledError,
+            Cancellation::Error | Cancellation::Retired => AbortEnding::CancelledError,
             Cancellation::Unstarted | Cancellation::Scheduler => AbortEnding::AbortFinishReason,
         };
         Aborted {
@@ -1844,16 +1840,15 @@ mod tests {
         assert_eq!(ended().await.ok(), Some(DrainEnd::Drained));
     }
 
-    /// An `/abort_request` that ends a call before Intake claims it records
-    /// no finished request: the request never ran, as for an abort the
-    /// scheduler answers from its queue.
+    /// Frontend-fenced aborts and scheduler aborts normalized to a stream error
+    /// must not increment the successful request counter in either read path.
     #[tokio::test]
-    async fn unstarted_abort_request_records_no_finished_request() {
+    async fn explicit_abort_paths_record_no_finished_request() {
         let dir = std::env::temp_dir().join(format!("core-unstarted-abort-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let config = crate::message::config::MetricsConfig::for_dir(&dir);
         let metrics = Arc::new(FrontendMetrics::new(&config, DisaggregationMode::Null).unwrap());
-        let (intake_tx, _intake_rx) = flume::bounded(0);
+        let (intake_tx, intake_rx) = flume::bounded(0);
         let handle = CoreHandle::new(
             intake_tx,
             flume::unbounded().0,
@@ -1879,6 +1874,39 @@ mod tests {
         let mut call = submit.await.unwrap();
         assert!(matches!(call.recv().await, Some(CoreEvent::Finished(_))));
         drop(call);
+
+        for drain_ready in [false, true] {
+            let (call, intake) = tokio::join!(
+                handle.generate(public_request("forwarded"), ReceivedAs::without_headers()),
+                intake_rx.recv_async(),
+            );
+            let mut call = call.unwrap();
+            let request = accept_intake(intake.unwrap());
+            handle
+                .inner
+                .generations
+                .capture_for_retirement("forwarded")
+                .unwrap();
+            request
+                .sink
+                .try_send(ResponseItem::Done(ChunkEvent {
+                    finish_reason: Some(
+                        serde_json::from_value(serde_json::json!({"type":"abort"})).unwrap(),
+                    ),
+                    completion_tokens: 1,
+                    ..Default::default()
+                }))
+                .unwrap();
+            let event = if drain_ready {
+                let mut events = vec![];
+                call.drain_ready(&mut events);
+                assert_eq!(events.len(), 1);
+                events.pop().unwrap()
+            } else {
+                call.recv().await.unwrap()
+            };
+            assert!(matches!(event, CoreEvent::Failed(CoreError::Cancelled(_))));
+        }
 
         metrics.flush().unwrap();
         let files = crate::utils::prometheus::read_dir_files(&dir).unwrap();

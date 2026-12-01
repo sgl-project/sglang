@@ -18,6 +18,7 @@ use crate::message::io_struct::{
 };
 use crate::message::request::RequestKind;
 use crate::message::response::ResponseItem;
+use crate::tokenizer_manager::wiring::RequestAdmission;
 
 const CAPACITY: usize = 256;
 const RETENTION: Duration = Duration::from_secs(300);
@@ -34,6 +35,7 @@ struct Operation {
     /// Original admission time; waiting clients must not extend this deadline.
     created: Instant,
     outcome: SharedOutcome,
+    admission: Option<RequestAdmission>,
 }
 
 /// Bounded capture/replay registry owned by [`super::handle::CoreInner`].
@@ -67,17 +69,35 @@ impl Operations {
             let expired = self.entries.remove(key);
             self.expirations.pop_front();
             if let Some(op) = expired {
-                // A waiter can outlive pruning. Preserve any result already published.
-                op.outcome.send_if_modified(|value| {
-                    if value.is_some() {
-                        return false;
-                    }
-                    *value = Some(Err(retirement_expired()));
-                    true
-                });
+                publish_outcome(
+                    &op.outcome,
+                    op.admission.as_ref(),
+                    Err(retirement_expired()),
+                );
             }
         }
     }
+}
+
+/// Publish once across the background operation and expiry pruning. Drop this
+/// operation's claim on the stream convention before waking failed waiters.
+fn publish_outcome(
+    outcome: &SharedOutcome,
+    admission: Option<&RequestAdmission>,
+    result: RetirementResult,
+) {
+    outcome.send_if_modified(|value| {
+        if value.is_some() {
+            return false;
+        }
+        if result.is_err()
+            && let Some(admission) = admission
+        {
+            admission.release_retirement_request();
+        }
+        *value = Some(result);
+        true
+    });
 }
 
 impl Default for RetirementRegistry {
@@ -146,6 +166,7 @@ impl CoreHandle {
                                 public_rid: public_rid.to_owned(),
                                 created,
                                 outcome: outcome.clone(),
+                                admission: Some(admission.clone()),
                             },
                         );
                         drop(ops);
@@ -157,13 +178,7 @@ impl CoreHandle {
                             Some(&admission),
                             &self.inner.abort_tx,
                         ) {
-                            outcome.send_if_modified(|value| {
-                                if value.is_some() {
-                                    return false;
-                                }
-                                *value = Some(Ok(true));
-                                true
-                            });
+                            publish_outcome(&outcome, Some(&admission), Ok(true));
                         } else {
                             // Keep the scheduler's key distinct from both the
                             // client key and Python HTTP receipt operations.
@@ -172,6 +187,7 @@ impl CoreHandle {
                             self.spawn_retirement(
                                 captured,
                                 scheduler_cancellation_id,
+                                admission,
                                 created,
                                 outcome,
                             );
@@ -197,6 +213,7 @@ impl CoreHandle {
                                 public_rid: public_rid.to_owned(),
                                 created,
                                 outcome: tx,
+                                admission: None,
                             },
                         );
                         drop(ops);
@@ -270,6 +287,7 @@ impl CoreHandle {
         &self,
         captured: Rid,
         scheduler_cancellation_id: String,
+        admission: RequestAdmission,
         created: Instant,
         outcome: SharedOutcome,
     ) {
@@ -285,15 +303,7 @@ impl CoreHandle {
                 Ok(result) if Instant::now() < deadline => result,
                 _ => Err(retirement_expired()),
             };
-            // Retain the value with zero receivers, but never overwrite an
-            // expiry already published by a pruning client.
-            outcome.send_if_modified(|value| {
-                if value.is_some() {
-                    return false;
-                }
-                *value = Some(result);
-                true
-            });
+            publish_outcome(&outcome, Some(&admission), result);
         });
     }
 
@@ -335,17 +345,21 @@ impl CoreHandle {
                             "cancellation retirement receipt identity mismatch".into(),
                         ));
                     }
-                    if output.status != CancellationRetirementStatus::Unknown
-                        || output.reason != "receipt_capacity"
+                    if output.status == CancellationRetirementStatus::Unknown
+                        && output.reason == "receipt_capacity"
                     {
-                        break output;
+                        // A definitive refusal: no cancellation reached the target.
+                        return Err(CoreError::Overloaded(
+                            "scheduler cancellation receipt table is full".into(),
+                        ));
                     }
+                    break output;
                 }
                 Err(CoreError::Overloaded(_)) | Ok(None) => {}
                 Err(error) => return Err(error),
             }
             // Keep the original generation and operation binding across ring
-            // backpressure, lost replies and a full scheduler receipt table.
+            // backpressure or lost replies whose scheduler outcome is unknown.
             let jitter = *jitter.get_or_insert_with(|| {
                 let mut hash = DefaultHasher::new();
                 scheduler_cancellation_id.hash(&mut hash);
@@ -557,6 +571,7 @@ mod tests {
                 public_rid: "request".into(),
                 created,
                 outcome: outcome.clone(),
+                admission: None,
             },
         );
         ops.expire(created + RETENTION);

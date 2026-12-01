@@ -4,7 +4,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicU8, AtomicUsize, Ordering},
 };
 
 use crate::message::detok::DetokMsg;
@@ -68,7 +68,7 @@ pub struct RequestAdmission {
 
 struct AdmissionState {
     state: AtomicU8,
-    retirement_requested: AtomicBool,
+    retirement_requests: AtomicUsize,
 }
 
 impl RequestAdmission {
@@ -76,7 +76,7 @@ impl RequestAdmission {
         Self {
             inner: Arc::new(AdmissionState {
                 state: AtomicU8::new(ADMISSION_PENDING),
-                retirement_requested: AtomicBool::new(false),
+                retirement_requests: AtomicUsize::new(0),
             }),
         }
     }
@@ -85,12 +85,19 @@ impl RequestAdmission {
     /// the scheduler can produce an abort terminal for it.
     pub(crate) fn request_retirement(&self) {
         self.inner
-            .retirement_requested
-            .store(true, Ordering::Release);
+            .retirement_requests
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Release one unsuccessful wait without affecting other waits on this generation.
+    pub(crate) fn release_retirement_request(&self) {
+        self.inner
+            .retirement_requests
+            .fetch_sub(1, Ordering::AcqRel);
     }
 
     pub(crate) fn retirement_requested(&self) -> bool {
-        self.inner.retirement_requested.load(Ordering::Acquire)
+        self.inner.retirement_requests.load(Ordering::Acquire) != 0
     }
 
     /// Claim the request for Intake. `false` means cancellation won the race.
