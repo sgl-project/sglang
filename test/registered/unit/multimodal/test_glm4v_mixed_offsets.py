@@ -276,6 +276,45 @@ class _FakeVideoReader:
         return np.zeros((len(indices), 2, 2, 3), dtype=np.uint8)
 
 
+@pytest.mark.parametrize("tp_rank", [0, 1])
+def test_glm5next_epd_dp_encoder_exports_global_frame_metadata(monkeypatch, tp_rank):
+    from sglang.srt.disaggregation.encoder import preprocessor as preprocessor_module
+
+    preprocessor = preprocessor_module.EncoderPreprocessor.__new__(
+        preprocessor_module.EncoderPreprocessor
+    )
+    preprocessor.model_type = "glm5_next"
+    preprocessor.preproc_executor = None
+    preprocessor.io_executor = None
+    parallel = SimpleNamespace(
+        attn_tp_rank=tp_rank,
+        attn_tp_size=2,
+        attn_tp_group=SimpleNamespace(cpu_group=object()),
+    )
+    monkeypatch.setattr(preprocessor_module, "get_parallel", lambda: parallel)
+    monkeypatch.setattr(
+        preprocessor_module.torch.distributed, "all_reduce", lambda *_, **__: None
+    )
+
+    video = _FakeVideoReader(seconds=2)
+    global_indices = [2, 3, 10, 11, 22, 23, 50, 51]
+
+    async def load_videos(_):
+        return await preprocessor._dp_sharded_decode_single_video(
+            video,
+            {},
+            video_processor_kwargs={},
+            precomputed_indices=global_indices,
+        )
+
+    preprocessor._flatten_and_load_videos = load_videos
+    preprocessor.video_processor = lambda **_: {"video_grid_thw": [[2, 2, 4]]}
+    result = asyncio.run(preprocessor._process_video_items(["video"], None))
+    assert result["glm_video_metadata"] == [
+        _glm_video_metadata(60, 30.0, 2.0, global_indices)
+    ]
+
+
 def _video_defaults(processor, **server_video_config):
     return {**glm_processor_video_config(processor), **server_video_config}
 

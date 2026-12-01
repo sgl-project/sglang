@@ -36,6 +36,7 @@ from sglang.srt.multimodal.media_io import (
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.glm4v import (
     _glm_effective_presize_budget,
+    _glm_video_metadata,
     _merge_glm_video_configs,
     glm_budget_kwargs,
     glm_decode_frames_at,
@@ -503,6 +504,10 @@ class EncoderPreprocessor:
 
         video_processor_kwargs["do_sample_frames"] = False
         video_processor_kwargs["return_metadata"] = True
+        # Each rank decodes a shard, but prefill needs timestamps for the full clip.
+        video_processor_kwargs["video_metadata"] = [
+            _glm_video_metadata(len(vr), video_fps, duration, global_indices)
+        ]
         # Preserve the same per-frame spatial budget as the unsharded request.
         if global_indices and local_indices:
             budget = video_config.get("max_image_tokens")
