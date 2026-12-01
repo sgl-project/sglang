@@ -307,6 +307,11 @@ class SchedulerWeightUpdaterManager:
             rejection = runner.weight_updater.load_rejection(op)
             if rejection is not None:
                 return rejection
+            error = _unsupported_derived_weight_cache_error(
+                runner.weight_updater.get_model()
+            )
+            if error is not None:
+                return error
         return None
 
     def update_weights_from_distributed(
