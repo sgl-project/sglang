@@ -265,19 +265,23 @@ class SchedulerWeightUpdaterManager:
             success, message = False, traceback.format_exc()
             logger.error(message)
 
+        success, message = self._gather_tp_result(success, message)
+        return PullWeightsReqOutput(success=success, message=message)
+
+    def _gather_tp_result(self, success: bool, message: str) -> Tuple[bool, str]:
         tp_size = (
             torch.distributed.get_world_size(group=self.tp_cpu_group)
             if torch.distributed.is_initialized()
             else 1
         )
-        if tp_size > 1:
-            results = [None] * tp_size
-            torch.distributed.all_gather_object(
-                results, (success, message), group=self.tp_cpu_group
-            )
-            success = all(ok for ok, _ in results)
-            message = "; ".join(msg for ok, msg in results if not ok) or message
-        return PullWeightsReqOutput(success=success, message=message)
+        if tp_size == 1:
+            return success, message
+        results = [None] * tp_size
+        torch.distributed.all_gather_object(
+            results, (success, message), group=self.tp_cpu_group
+        )
+        success = all(ok for ok, _ in results)
+        return success, "; ".join(msg for ok, msg in results if not ok) or message
 
     def init_weights_update_group(self, recv_req: InitWeightsUpdateGroupReqInput):
         """Initialize the online model parameter update group."""
@@ -846,14 +850,7 @@ class SchedulerWeightUpdaterManager:
                 success, message = False, traceback.format_exc()
                 logger.error(message)
 
-        tp_size = torch.distributed.get_world_size(group=self.tp_cpu_group)
-        if tp_size > 1:
-            results = [None] * tp_size
-            torch.distributed.all_gather_object(
-                results, (success, message), group=self.tp_cpu_group
-            )
-            success = all(ok for ok, _ in results)
-            message = "; ".join(msg for ok, msg in results if not ok) or message
+        success, message = self._gather_tp_result(success, message)
         return SaveShardedModelReqOutput(success=success, message=message)
 
 
