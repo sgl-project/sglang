@@ -918,6 +918,9 @@ class Envs:
     # DSA top-k seeds) replay a CUDA graph with refreshed step-0 indexer metadata
     # instead of falling back to eager execution.
     SGLANG_EAGLE_DRAFT_NOSEED_CUDA_GRAPH = EnvBool(False)
+    # Enable deferred decode pre-allocation and non-blocking admission under
+    # overlap scheduling independently of SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.
+    SGLANG_DISAGG_DECODE_NONBLOCKING_ADMIT = EnvBool(False)
 
     # ===================================================================
     # Distributed and model-parallel runtime
