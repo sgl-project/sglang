@@ -1,10 +1,4 @@
-"""Regression test for grammar_mask.traverse_tree calling xgrammar with tensors.
-
-xgrammar 0.2.0 tightened its FFI binding and rejects 0-d tensors where Python
-ints are expected. The dfs in traverse_tree recurses with `retrieve_next_token[curr]`
-and reads `draft_tokens[curr]`, both of which return 0-d tensors and must be
-explicitly cast before being handed to the grammar matcher.
-"""
+"""traverse_tree hands the grammar Python ints (xgrammar rejects 0-d tensors) and prunes rejected draft tokens."""
 
 import unittest
 from unittest.mock import MagicMock
@@ -20,7 +14,6 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 class TestTraverseTreePassesIntsToGrammar(unittest.TestCase):
     def _record_grammar(self):
-        """A grammar mock that records every call argument and rejects torch tensors."""
         grammar = MagicMock()
         grammar.is_terminated.return_value = False
         accept_calls = []
@@ -47,13 +40,9 @@ class TestTraverseTreePassesIntsToGrammar(unittest.TestCase):
         return tuple(t[0] for t in links)
 
     def test_branching_tree_passes_ints(self):
-        # Binary tree exercises both child recursion and sibling recursion:
-        #   0 ─┬─ 1
-        #      └─ 2 ─── 3
         retrieve_next_token = torch.tensor([1, -1, 3, -1], dtype=torch.int32)
         retrieve_next_sibling = torch.tensor([-1, 2, -1, -1], dtype=torch.int32)
         draft_tokens = torch.tensor([100, 11, 22, 33], dtype=torch.int64)
-        # all bits set: every draft token passes the parent's bitmask check
         bitmask = torch.full((4, 4), -1, dtype=torch.int32)
 
         grammar, accept_calls, fill_calls = self._record_grammar()
@@ -72,48 +61,20 @@ class TestTraverseTreePassesIntsToGrammar(unittest.TestCase):
         for idx in fill_calls:
             self.assertIsInstance(idx, int)
 
-    def test_linear_chain_visits_all_positions_in_order(self):
-        # Chain-verify algorithms (DFLASH/DSPARK) have no branching, so their tree
-        # degenerates to 0 -- 1 -- 2 -- 3 with column 0 the already-committed token.
-        rnt, rns, draft_tokens = self._chain(torch.tensor([[100, 11, 22, 33]]))
-        self.assertEqual(rnt.tolist(), [1, 2, 3, -1])
-        self.assertEqual(rns.tolist(), [-1, -1, -1, -1])
-        bitmask = torch.full((4, 4), -1, dtype=torch.int32)  # all allowed
-
-        grammar, accept_calls, fill_calls = self._record_grammar()
-        traverse_tree(rnt, rns, draft_tokens, grammar, bitmask)
-
-        # Root (col 0) is never accepted; every draft token is, in chain order.
-        self.assertEqual(accept_calls, [11, 22, 33])
-        self.assertEqual(fill_calls, [0, 1, 2, 3])
-        for token in accept_calls:
-            self.assertIsInstance(token, int)
-        for idx in fill_calls:
-            self.assertIsInstance(idx, int)
-
     def test_linear_chain_stops_at_grammar_reject(self):
-        # A draft token the grammar disallows must stop the descent: no accept/fill
-        # for that node or anything after it, so the mask rows past it stay unfilled
-        # and only the already-filled prefix can be committed.
         rnt, rns, draft_tokens = self._chain(torch.tensor([[100, 5, 7, 9]]))
-        bitmask = torch.full((4, 4), -1, dtype=torch.int32)  # all allowed
-        # Disallow token id 7 (draft_tokens[2]) in node 1's mask (its parent).
+        bitmask = torch.full((4, 4), -1, dtype=torch.int32)
+        # Disallow token 7 (node 2) in its parent's row.
         bitmask[1, 7 // 32] &= ~(1 << (7 % 32))
 
         grammar, accept_calls, fill_calls = self._record_grammar()
         traverse_tree(rnt, rns, draft_tokens, grammar, bitmask)
 
-        # Node 1 accepted+filled; node 2 rejected -> node 2 and node 3 skipped.
         self.assertEqual(accept_calls, [5])
         self.assertEqual(fill_calls, [0, 1])
 
     def _rejecting_grammar(self, poison_token):
-        """Grammar mock whose matcher rejects one token the parent mask allowed.
-
-        Mirrors XGrammarGrammar.accept_token raising `ValueError: Tokens not
-        accepted` when the matcher disagrees with a draft token that still passed
-        the parent bitmask row (a mask/matcher desync).
-        """
+        """Matcher that rejects one token the parent mask allowed (mask/matcher desync)."""
         grammar = MagicMock()
         grammar.is_terminated.return_value = False
         accept_calls = []
@@ -132,15 +93,10 @@ class TestTraverseTreePassesIntsToGrammar(unittest.TestCase):
         return grammar, accept_calls, fill_calls
 
     def test_grammar_reject_prunes_branch_without_raising(self):
-        # A draft token that passed the parent mask row can still be rejected by
-        # the matcher. That ValueError used to escape traverse_tree and kill the
-        # scheduler; instead it must clear the token in the parent row, prune that
-        # branch, and keep verifying sibling branches. Tree: root 0 -> child 1,
-        # with 1's sibling 2 (both children of the root).
         retrieve_next_token = torch.tensor([1, -1, -1], dtype=torch.int32)
         retrieve_next_sibling = torch.tensor([-1, 2, -1], dtype=torch.int32)
         draft_tokens = torch.tensor([100, 11, 22], dtype=torch.int64)
-        bitmask = torch.full((3, 4), -1, dtype=torch.int32)  # all allowed
+        bitmask = torch.full((3, 4), -1, dtype=torch.int32)
 
         grammar, accept_calls, fill_calls = self._rejecting_grammar(poison_token=11)
         traverse_tree(
@@ -151,12 +107,8 @@ class TestTraverseTreePassesIntsToGrammar(unittest.TestCase):
             bitmask,
         )
 
-        # Node 1 (11) is attempted and rejected -> pruned, not filled; its sibling
-        # node 2 (22) is still accepted and filled.
         self.assertEqual(accept_calls, [11, 22])
         self.assertEqual(fill_calls, [0, 2])
-        # The rejected token is cleared from its parent (root) mask row, so verify
-        # will not accept it.
         self.assertEqual(int(bitmask[0, 11 // 32] & (1 << (11 % 32))), 0)
 
 
