@@ -2493,8 +2493,8 @@ class KVCacheConfigurator:
             and self.kv_cache_dtype == torch.int8
             and dsa_cp_layer_shard_rank is not None
         ):
-            # The layer-split pool allocates its indexer cache in the main KV
-            # store dtype; the INT8 record keeps a BF16 indexer.
+            # The layer-split pool uses FP32 indexer scales for packed KV;
+            # the INT8 indexer requires FP16 scales.
             raise ValueError(
                 "--kv-cache-dtype int8 is not supported with "
                 "--enable-dsa-cache-layer-split. Disable the layer split or use "
