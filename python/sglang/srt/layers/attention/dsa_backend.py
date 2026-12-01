@@ -1168,7 +1168,7 @@ class DeepseekSparseAttnBackend(
             hisparse_enabled=self.hisparse_coordinator is not None,
         )
 
-        if self.dsa_prefill_impl == "triton_sparse_mla":
+        if "triton_sparse_mla" in (self.dsa_prefill_impl, self.dsa_decode_impl):
             num_q_heads = self.num_q_heads
             if self._is_hy4_flash_ada:
                 swa_heads = (
@@ -1182,6 +1182,18 @@ class DeepseekSparseAttnBackend(
                 index_kpool=self.dsa_index_kpool,
                 allow_sm89=self._is_hy4_flash_ada,
             )
+            if self.dsa_decode_impl == "triton_sparse_mla":
+                if self.dsa_prefill_impl == "trtllm":
+                    raise ValueError(
+                        "dsa_decode_backend='triton_sparse_mla' cannot be paired "
+                        "with dsa_prefill_backend='trtllm' because trtllm fuses "
+                        "RoPE and skips eager RoPE during decode."
+                    )
+                if get_parallel().attn_dcp_size > 1:
+                    raise ValueError(
+                        "dsa_decode_backend='triton_sparse_mla' does not support "
+                        f"attn_dcp_size > 1 (got {get_parallel().attn_dcp_size})."
+                    )
 
         # Q8KV8 per-call device-tensor caches, populated lazily on the first
         # Q8KV8 dispatch (no-ops for other backends).
@@ -2936,17 +2948,21 @@ class DeepseekSparseAttnBackend(
             if topk_transform_method == TopkTransformMethod.RAGGED:
                 if topk_indices is not None:
                     topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
-                topk_indices_offset = metadata.topk_indices_offset
-                assert topk_indices_offset is not None
-                mask = topk_indices != -1
-                topk_indices_offset = (
-                    topk_indices_offset.unsqueeze(1)
-                    if topk_indices_offset.ndim == 1
-                    else topk_indices_offset
-                )
-                topk_indices = torch.where(
-                    mask, topk_indices + topk_indices_offset, topk_indices
-                )
+                # Hy4-Flash's custom indexers already add topk_indices_offset
+                # when producing RAGGED indices; avoid applying it twice when
+                # SGLANG_DSA_FUSE_TOPK=0.
+                if not self._is_hy4_flash_ada:
+                    topk_indices_offset = metadata.topk_indices_offset
+                    assert topk_indices_offset is not None
+                    mask = topk_indices != -1
+                    topk_indices_offset = (
+                        topk_indices_offset.unsqueeze(1)
+                        if topk_indices_offset.ndim == 1
+                        else topk_indices_offset
+                    )
+                    topk_indices = torch.where(
+                        mask, topk_indices + topk_indices_offset, topk_indices
+                    )
             elif topk_transform_method == TopkTransformMethod.PAGED:
                 assert metadata.dsa_extend_seq_lens_list is not None
                 page_table_1 = transform_index_page_table_prefill(
