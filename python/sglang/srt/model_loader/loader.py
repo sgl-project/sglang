@@ -2041,6 +2041,12 @@ class PreshardedModelLoader(DefaultModelLoader):
             # distinguish raw canonical scales from in-place swizzled atoms.
             # Name the swizzled families so adding MXFP4/MXFP8 later bumps the key.
             shard_config["lora_cutedsl_swizzled_blockscale"] = "nvfp4"
+        if (
+            model_config.quantization == "w4afp8"
+            and runner_backend.is_flashinfer_cutlass()
+        ):
+            # FlashInfer stores FC1 up-first and SM90-interleaved at native shapes.
+            shard_config["w4afp8_moe_layout"] = "flashinfer_sm90"
         return shard_config
 
     @staticmethod
