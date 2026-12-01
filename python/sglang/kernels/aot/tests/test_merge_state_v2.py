@@ -195,7 +195,7 @@ def test_merge_attn_states(
 
             avg_time = total_time / repeat_times
             return avg_time, output_fn, output_lse_fn
-        except Exception as e:
+        except Exception:
             return 0, output_fn, output_lse_fn
 
     # 0. Run the Torch kernel
