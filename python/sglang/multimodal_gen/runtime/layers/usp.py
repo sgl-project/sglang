@@ -701,6 +701,25 @@ def ulysses_exchange_qkv_norm_rope(
     )
 
 
+def can_exchange_qkv_rownorm_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    rope: torch.Tensor,
+    *,
+    batch_size: int = 1,
+) -> bool:
+    """Whether ``ulysses_exchange_qkv_rownorm_rope`` can serve these inputs."""
+    world_size = get_ulysses_parallel_world_size()
+    return (
+        world_size > 1
+        and q.shape[0] % batch_size == 0
+        and can_use_pack_qkv_rownorm_rope(q, k, v, q_weight, k_weight, rope, world_size)
+    )
+
+
 def ulysses_exchange_qkv_rownorm_rope(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -711,21 +730,19 @@ def ulysses_exchange_qkv_rownorm_rope(
     eps: float,
     *,
     batch_size: int = 1,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``ulysses_exchange_qkv_norm_rope`` with the RMSNorm spanning all heads.
 
     Arguments are as in ``pack_qkv_rownorm_rope_destination_major``, with the
-    rows covering ``batch_size`` sequences batch-major; returns None when the
-    fused pack cannot serve the call.
+    rows covering ``batch_size`` sequences batch-major. Callers check the inputs
+    with ``can_exchange_qkv_rownorm_rope`` first.
     """
-    world_size = get_ulysses_parallel_world_size()
-    if world_size <= 1 or not can_use_pack_qkv_rownorm_rope(
-        q, k, v, q_weight, k_weight, rope, world_size
+    if not can_exchange_qkv_rownorm_rope(
+        q, k, v, q_weight, k_weight, rope, batch_size=batch_size
     ):
-        return None
+        raise ValueError("invalid input for ulysses_exchange_qkv_rownorm_rope")
+    world_size = get_ulysses_parallel_world_size()
     rows, heads, head_size = q.shape
-    if rows % batch_size != 0:
-        return None
     packed = pack_qkv_rownorm_rope_destination_major(
         q,
         k,

@@ -67,7 +67,10 @@ from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     RotaryEmbedding,
     apply_flashinfer_rope_qk_inplace,
 )
-from sglang.multimodal_gen.runtime.layers.usp import ulysses_exchange_qkv_rownorm_rope
+from sglang.multimodal_gen.runtime.layers.usp import (
+    can_exchange_qkv_rownorm_rope,
+    ulysses_exchange_qkv_rownorm_rope,
+)
 from sglang.multimodal_gen.runtime.layers.visual_embedding import (
     ModulateProjection,
     PatchEmbed,
@@ -871,16 +874,27 @@ class WanTransformerBlock(nn.Module):
             fill_all,
         )
 
-    def _attend_rocm_exchanged(
+    def _rocm_exchange_inputs(
+        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # [rows, heads, head_dim] views of q/k/v, batch-major over the rows.
+        batch_size = query.shape[0]
+        heads_shape = (-1, self.local_num_heads, self.dim_head)
+        return tuple(
+            x.reshape(batch_size, -1, x.shape[-1]).view(heads_shape)
+            for x in (query, key, value)
+        )
+
+    def _can_attend_rocm_exchanged(
         self,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
         rope_cos_sin_cache: torch.Tensor | None,
-    ) -> torch.Tensor | None:
-        """Self-attention whose Q/K RMSNorm + RoPE run inside the Ulysses pack on
-        ROCm at the lossless tier; None, with q/k/v untouched, when it cannot."""
-        if not (
+    ) -> bool:
+        """Whether self-attention runs Q/K RMSNorm + RoPE inside the Ulysses pack,
+        which is the ROCm path at the lossless tier."""
+        return (
             _is_rocm
             and rope_cos_sin_cache is not None
             and request_allows_lossless()
@@ -897,23 +911,32 @@ class WanTransformerBlock(nn.Module):
             and not torch.compiler.is_compiling()
             and not torch.cuda.is_current_stream_capturing()
             and not is_in_breakable_cuda_graph()
-        ):
-            return None
-        batch_size = query.shape[0]
-        heads_shape = (-1, self.local_num_heads, self.dim_head)
+            and can_exchange_qkv_rownorm_rope(
+                *self._rocm_exchange_inputs(query, key, value),
+                self.norm_q.weight,
+                self.norm_k.weight,
+                rope_cos_sin_cache,
+                batch_size=query.shape[0],
+            )
+        )
+
+    def _attend_rocm_exchanged(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        rope_cos_sin_cache: torch.Tensor,
+    ) -> torch.Tensor:
+        """Self-attention whose Q/K RMSNorm + RoPE run inside the Ulysses pack.
+        Callers check ``_can_attend_rocm_exchanged`` first."""
         exchanged = ulysses_exchange_qkv_rownorm_rope(
-            *(
-                x.reshape(batch_size, -1, x.shape[-1]).view(heads_shape)
-                for x in (query, key, value)
-            ),
+            *self._rocm_exchange_inputs(query, key, value),
             self.norm_q.weight,
             self.norm_k.weight,
             rope_cos_sin_cache,
             self.norm_q.variance_epsilon,
-            batch_size=batch_size,
+            batch_size=query.shape[0],
         )
-        if exchanged is None:
-            return None
         return self.attn1(*exchanged, qkv_pre_all_to_all=True)
 
     def _qk_block_tables(
@@ -1089,18 +1112,21 @@ class WanTransformerBlock(nn.Module):
                 hidden_states, ff_output, ff_gate, shift_msa, scale_msa
             )
         query, key, value = self._project_qkv(norm_hidden_states)
-        attn_output = self._attend_rocm_exchanged(query, key, value, rope_cos_sin_cache)
-        if attn_output is None:
-            attn_output = self._attend_qk_filled(query, key, value, rope_cos_sin_cache)
-        if attn_output is None:
-            attn_output = self._self_attention(
-                query,
-                key,
-                value,
-                freqs_cis,
-                rope_cos_sin_cache,
-                complex_freqs=complex_freqs,
+        if self._can_attend_rocm_exchanged(query, key, value, rope_cos_sin_cache):
+            attn_output = self._attend_rocm_exchanged(
+                query, key, value, rope_cos_sin_cache
             )
+        else:
+            attn_output = self._attend_qk_filled(query, key, value, rope_cos_sin_cache)
+            if attn_output is None:
+                attn_output = self._self_attention(
+                    query,
+                    key,
+                    value,
+                    freqs_cis,
+                    rope_cos_sin_cache,
+                    complex_freqs=complex_freqs,
+                )
         attn_output = attn_output.flatten(2)
         return self._cross_and_ffn(
             hidden_states,
