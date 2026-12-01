@@ -564,5 +564,90 @@ class TestCoverageWarning(unittest.TestCase):
         self.assertNotIn("Coverage warning", report)
 
 
+class TestQuotaReserve(unittest.TestCase):
+    """The scan leaves part of the shared installation quota to CI jobs."""
+
+    RESET = 10_000  # epoch seconds the fake quota resets at
+
+    def _guard(self, quotas, max_wait=900, check_every=1):
+        guard = rur.QuotaReserve(0.4, max_wait, check_every=check_every)
+        clock = [self.RESET - 600.0]  # 10 minutes before the reset
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        self.enterContext(patch.object(rur, "read_core_quota", side_effect=quotas))
+        self.enterContext(patch.object(rur.time, "time", side_effect=lambda: clock[0]))
+        self.enterContext(patch.object(rur.time, "sleep", side_effect=sleep))
+        self.enterContext(redirect_stdout(io.StringIO()))
+        return guard, sleeps
+
+    def test_quota_above_reserve_is_only_read_every_n_requests(self):
+        guard, sleeps = self._guard([(15000, 9000, self.RESET)] * 3, check_every=50)
+        for _ in range(101):
+            guard.before_request()
+        self.assertEqual(rur.read_core_quota.call_count, 3)  # requests 1, 51, 101
+        self.assertEqual(sleeps, [])
+
+    def test_low_quota_pauses_until_reset_then_continues(self):
+        guard, sleeps = self._guard(
+            [(15000, 5000, self.RESET), (15000, 15000, self.RESET + 3600)]
+        )
+        guard.before_request()
+        self.assertEqual(sleeps, [605.0])
+        self.assertFalse(guard.stopped)
+        self.assertEqual(guard.wait_budget, 900 - 605.0)
+
+    def test_reset_past_wait_budget_stops_the_scan(self):
+        guard, sleeps = self._guard([(15000, 5000, self.RESET)], max_wait=300)
+        with self.assertRaises(rur.QuotaReserveReached):
+            guard.before_request()
+        # Later requests fail without reading the quota again.
+        with self.assertRaises(rur.QuotaReserveReached):
+            guard.before_request()
+        self.assertEqual(rur.read_core_quota.call_count, 1)
+        self.assertEqual(sleeps, [])
+
+    def test_unreadable_quota_does_not_block_the_scan(self):
+        guard, sleeps = self._guard([None])
+        guard.before_request()
+        self.assertEqual(sleeps, [])
+        self.assertFalse(guard.stopped)
+
+    def test_stopped_scan_makes_no_api_request(self):
+        guard, _ = self._guard([(15000, 5000, self.RESET)], max_wait=0)
+        with (
+            patch.object(rur, "_quota_reserve", guard),
+            patch.object(rur.subprocess, "run") as run,
+            self.assertRaises(rur.QuotaReserveReached),
+        ):
+            rur.run_gh_command(["repos/o/r/actions/runs/1/jobs"])
+        run.assert_not_called()
+
+    def test_run_listing_keeps_newest_runs_when_stopped(self):
+        page = {
+            "total_count": 500,
+            "workflow_runs": [
+                {"id": i, "created_at": _iso(NOW - timedelta(minutes=i + 1))}
+                for i in range(100)
+            ],
+        }
+        with (
+            patch.object(
+                rur,
+                "run_gh_command",
+                side_effect=[page, rur.QuotaReserveReached("stop")],
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            runs, truncated = rur.get_workflow_runs(
+                "o/r", since=NOW - timedelta(hours=24)
+            )
+        self.assertEqual(len(runs), 100)
+        self.assertTrue(truncated)
+
+
 if __name__ == "__main__":
     unittest.main()
