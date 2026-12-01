@@ -29,6 +29,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.verify_accept import BlockAccept
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -1116,9 +1117,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._verify_inputs_ready.record()
 
         sampling_info = batch.sampling_info
-        verify = self.target_worker.model_runner.sampling_pipeline.plan_verify(
-            batch, watermark_full_mask=False
-        )
         facts = batch.sampling_info.facts
         # Simulated acceptance overrides num_correct_drafts; the bonus is drawn at that
         # row with the request's sampling params. SGLANG_SIMULATE_ACC_GREEDY also runs
@@ -1194,6 +1192,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             if self.num_folded_verify_ids_steps == 1:
                 logger.info("Verify ids read from the draft graph output (first step).")
 
+        verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
+            batch, VerifyRows.block(verify_ids_2d, positions=verify_window.positions_2d)
+        )
         # Must stay ahead of the target verify launch below.
         host_tree = (
             HostVerifyTree.from_block(verify_ids_2d) if verify.needs_host_tree else None
@@ -1263,11 +1264,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
         target_logits, info = verify.adjust(
-            logits_output,
-            draft_tokens=verify_ids_2d,
-            positions=verify_window.positions_2d,
-            host_tree=host_tree,
-            barrier=grammar_barrier,
+            logits_output, host_tree=host_tree, barrier=grammar_barrier
         )
         # Without a stage, adjust returns the batch's info, which would replace
         # a simulated greedy accept's stand-in.

@@ -73,6 +73,7 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingF
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.sampling.verify_accept import BlockAccept
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
@@ -3577,8 +3578,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tokens[:, 0].copy_(block_ids[:, 0])
             draft_tokens[:, 1:].copy_(draft_next)
 
-        verify = self.target_worker.model_runner.sampling_pipeline.plan_verify(
-            batch, watermark_full_mask=False
+        verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
+            batch, VerifyRows.block(draft_tokens)
         )
         # Must stay ahead of the target verify launch below.
         host_tree = (
@@ -3678,10 +3679,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
 
         logits, info = verify.adjust(
-            logits_output,
-            draft_tokens=draft_tokens,
-            host_tree=host_tree,
-            barrier=grammar_barrier,
+            logits_output, host_tree=host_tree, barrier=grammar_barrier
         )
         accept = self._accept_block(
             candidates=draft_tokens,
