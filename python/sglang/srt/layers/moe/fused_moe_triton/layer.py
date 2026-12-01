@@ -113,6 +113,10 @@ def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
     # The LoRA MoE runner applies routed scaling in its own finalize.
     if runner_backend is not None and runner_backend.is_lora():
         return False
+    # KT runs the wrapped method's runner for its GPU experts, so the wrapped
+    # method decides where the scale goes.
+    if isinstance(quant_method, KTEPWrapperMethod):
+        quant_method = quant_method.gpu_method
     return (
         getattr(quant_method, "fuse_routed_scaling_factor_in_topk", False)
         or (
