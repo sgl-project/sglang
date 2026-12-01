@@ -907,6 +907,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Enqueue and abort-mark ownership stay empty until the opt-in is used.
         self._cancel_retirement_enqueues: Dict[str, ReqState] = {}
         self._cancel_retirement_abort_marks: Dict[str, ReqState] = {}
+        self._cancel_retirement_abort_mark_ids: Dict[str, str] = {}
         self._cancel_retirement_deferred_aborts: Dict[str, ReqState] = {}
         self.encoder_dispatch_ready: Dict[str, threading.Event] = {}
         self.event_loop = None
@@ -2240,6 +2241,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 self.enable_cancel_retirement_receipts
                 and isinstance(tokenized_obj, TokenizedGenerateReqInput)
                 and state is not None
+                and isinstance(send_future, asyncio.Future)
+                and not send_future.done()
             ):
                 # No await occurs between the dispatch fence and this marker.
                 # A pending send is not proven non-admission: if it completes,
@@ -3068,6 +3071,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             cancellation_id, None
                         )
                         if marked_state is state:
+                            self._cancel_retirement_abort_mark_ids.pop(
+                                cancellation_id, None
+                            )
                             replay = self._restore_rejected_abort(
                                 rid, instance_id, state
                             )
@@ -3097,13 +3103,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     marked_abort = self._mark_abort_sent_and_observe(state)
                     if marked_abort:
                         self._cancel_retirement_abort_marks[cancellation_id] = state
+                        self._cancel_retirement_abort_mark_ids[cancellation_id] = (
+                            instance_id
+                        )
 
                         def _release_abort_mark(_):
                             self._cancel_retirement_abort_marks.pop(
                                 cancellation_id, None
                             )
-                            self._cancel_retirement_deferred_aborts.pop(
-                                instance_id, None
+                            self._cancel_retirement_abort_mark_ids.pop(
+                                cancellation_id, None
                             )
 
                         # Bound marker ownership to the same five-minute receipt,
@@ -3175,9 +3184,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             if state is not None:
                 if state.abort_sent:
                     instance_id = state.request_instance_id
-                    wait_marks = getattr(self, "_cancel_retirement_abort_marks", {})
                     if instance_id and any(
-                        marked_state is state for marked_state in wait_marks.values()
+                        marked_instance_id == instance_id
+                        for marked_instance_id in self._cancel_retirement_abort_mark_ids.values()
                     ):
                         # Keep disconnect/plain-abort intent independent of the
                         # wait-owned marker. A scheduler rejection may replay it
