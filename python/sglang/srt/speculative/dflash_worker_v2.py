@@ -71,7 +71,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
-from sglang.srt.sampling.verify_accept import ChainAccept
+from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
@@ -2830,7 +2830,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         bs: int,
         target_predict: Optional[torch.Tensor] = None,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
-    ) -> ChainAccept:
+    ) -> BlockAccept:
         """With cutoff_verify_lens, request i accepts at most
         cutoff_verify_lens[i] - 1 drafts and takes its bonus from the last row
         it verified; cap_trim_lens counts the accepted drafts the cutoff cut."""
@@ -2954,7 +2954,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         if new_seq_lens is None:
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
 
-        return ChainAccept(
+        return BlockAccept(
             correct_len=accept_len,
             bonus=bonus,
             commit_lens=commit_lens,

@@ -27,7 +27,7 @@ from sglang.srt.runtime_context import (
     mamba_track_grid,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.verify_accept import ChainAccept
+from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -634,7 +634,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self,
         *,
         features: torch.Tensor,
-        accept: ChainAccept,
+        accept: BlockAccept,
         layout: Optional[RaggedVerifyLayout],
     ) -> None:
         bs = features.shape[0]

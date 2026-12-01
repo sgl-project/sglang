@@ -14,7 +14,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import get_exec, get_schedule, get_spec
-from sglang.srt.sampling.verify_accept import ChainAccept
+from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -235,7 +235,7 @@ class DFlyWorkerV2(BaseSpecWorker):
                 self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus)
                 self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, out_tokens)
         accept = verify.commit(
-            ChainAccept(
+            BlockAccept(
                 correct_len=num_correct_drafts,
                 bonus=bonus,
                 commit_lens=commit_lens,

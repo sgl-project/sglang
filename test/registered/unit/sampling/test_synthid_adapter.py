@@ -11,7 +11,7 @@ from sglang.srt.arg_groups.validation_hook import check_watermark_server_args
 from sglang.srt.environ import envs
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL, SamplingParams
-from sglang.srt.sampling.verify_accept import ChainAccept
+from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.sampling.watermarking.config import load_watermark_config
 from sglang.srt.sampling.watermarking.redaction import redact_watermark_secrets
 from sglang.srt.sampling.watermarking.synthid import adapter
@@ -321,7 +321,7 @@ class TestSynthIDEngine(CustomTestCase):
         accept_tokens = torch.tensor([[1, 0, 0], [4, 5, 0], [10, 11, 12]])
         accept_lens = torch.tensor([1, 2, 3], dtype=torch.int32)
         verify.commit(
-            ChainAccept(
+            BlockAccept(
                 correct_len=accept_lens - 1,
                 bonus=torch.tensor([1, 5, 12]),
                 commit_lens=accept_lens,

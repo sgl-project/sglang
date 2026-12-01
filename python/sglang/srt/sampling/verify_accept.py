@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 class VerifyAccept(msgspec.Struct):
     """A verify's accept as `VerifyStep` reads it, in one of two shapes:
-    `TreeAccept` and `ChainAccept`."""
+    `TreeAccept` and `BlockAccept`."""
 
     @property
     def accept_lens(self) -> torch.Tensor:
@@ -84,8 +84,8 @@ class TreeAccept(VerifyAccept, frozen=True):
         )
 
 
-class ChainAccept(VerifyAccept):
-    """A chain verify's (DFlash, DSpark, DFly) accept, per request: the first
+class BlockAccept(VerifyAccept):
+    """A block verify's (DFlash, DSpark, DFly) accept, per request: the first
     ``correct_len`` drafts match the target, ``bonus`` follows them, and the
     first ``commit_lens`` tokens of ``out_tokens`` [bs, width] commit:
     ``correct_len + 1``, or one for a request that ``restrict_to_first_row``
@@ -144,7 +144,7 @@ class ChainAccept(VerifyAccept):
         width = self.out_tokens.shape[1]
         next_token_logits = logits_output.next_token_logits
         assert next_token_logits.shape[0] == bs * width, (
-            f"chain layout expects {bs * width} logits rows, got "
+            f"block layout expects {bs * width} logits rows, got "
             f"{next_token_logits.shape[0]}"
         )
         compute_spec_logprobs(

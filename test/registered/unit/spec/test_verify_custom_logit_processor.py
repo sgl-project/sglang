@@ -18,7 +18,7 @@ from sglang.srt.sampling.sampling_batch_info import (
     SamplingFacts,
 )
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
-from sglang.srt.sampling.verify_accept import ChainAccept
+from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
@@ -127,7 +127,7 @@ class TestFirstRowOnlyAccept(CustomTestCase):
     def test_first_row_only_chain_commits_one_token_and_counts_the_uncut_accept(self):
         """Request 0 accepted 2 drafts and was cut to one token, request 1 accepted
         none, request 2 is not first-row-only."""
-        accept = ChainAccept(
+        accept = BlockAccept(
             correct_len=torch.tensor([2, 0, 2]),
             bonus=torch.tensor([23, 31, 43]),
             cap_trim_lens=torch.tensor([1, 0, 0], dtype=torch.int32),

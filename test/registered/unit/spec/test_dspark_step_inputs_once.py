@@ -162,7 +162,7 @@ class TestInGraphBlockAcceptLens(unittest.TestCase):
     commit_lens + cap_trim_lens."""
 
     def test_matches_eager_sum(self):
-        from sglang.srt.sampling.verify_accept import ChainAccept
+        from sglang.srt.sampling.verify_accept import BlockAccept
         from sglang.srt.speculative.dspark_components.dspark_verify import (
             build_chain_accept,
         )
@@ -182,7 +182,7 @@ class TestInGraphBlockAcceptLens(unittest.TestCase):
             sync_site=list(SpecTpSyncSite)[0],
         )
         eager = build_chain_accept(**kw)
-        out = ChainAccept(
+        out = BlockAccept(
             correct_len=torch.zeros(bs, dtype=torch.int64),
             bonus=torch.zeros(bs, dtype=torch.int64),
             cap_trim_lens=torch.zeros(bs, dtype=torch.int32),

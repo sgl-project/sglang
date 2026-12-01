@@ -331,7 +331,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
         gathered first), else the model's logits (possibly a shard) and the
         batch's sampling info. Call after the target verify launches, so the
         host work on `host_tree` overlaps the forward. `draft_tokens` is
-        [bs, width]. A tree verify passes its verify input as `tree`; a chain
+        [bs, width]. A tree verify passes its verify input as `tree`; a block
         verify passes `positions` where a watermark may run (it reads them)."""
         maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
         batch = self.batch
@@ -398,7 +398,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
         a watermarked copy, keeping the unwatermarked ones for the logprobs (the
         custom logit processor then runs on both, as in sampling), and its
         request-filtered rows accept with top_p=1 and min_p=0. `draft_tokens` is
-        [bs, width]. A chain verify passes `positions` [bs, width], read by the
+        [bs, width]. A block verify passes `positions` [bs, width], read by the
         watermark; a tree verify passes its verify input as `tree` instead: the
         penalty walks its `retrieve_next_token` / `retrieve_next_sibling`, and
         the watermark reads its flat draft tokens, positions, and custom mask."""
