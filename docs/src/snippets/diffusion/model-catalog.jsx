@@ -404,6 +404,15 @@ export const DiffusionModelCatalog = ({ category }) => {
       modelIds: ["lerobot/pi05_base", "lerobot/pi05_libero_base"],
       cookbook: "/cookbook/vla/OpenPI/Pi0.5",
     },
+    {
+      name: "Motubrain 2.0",
+      modelIds: [
+        "GensPI/Motubrain2.0-Base",
+        "GensPI/Motubrain2.0-Distill",
+        "GensPI/Motubrain2.0-Base-AgileX-Piper",
+      ],
+      cookbook: "/cookbook/vla/GensPI/Motubrain-2.0",
+    },
   ],
   };
 
