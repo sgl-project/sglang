@@ -170,6 +170,16 @@ def _log_spec_drop_wide_page_table() -> None:
     )
 
 
+@functools.cache
+def _log_attn_out_in_place_engaged() -> None:
+    from sglang.srt.utils.log_utils import log_info_on_rank0
+
+    log_info_on_rank0(
+        logger,
+        "SGLANG_OPT_DSA_ATTN_OUT_IN_PLACE: prefill sparse MLA writes into the attention output buffer",
+    )
+
+
 def prepare_kv_for_attention(
     attn_mla,
     forward_batch: ForwardBatch,
@@ -5062,6 +5072,8 @@ class DeepseekSparseAttnBackend(
                 heads=kernel_heads,
                 head_dim=self.kv_lora_rank,
             )
+            if out_target is not None:
+                _log_attn_out_in_place_engaged()
 
         if (self.attn_dcp_size > 1 and not self.dsa_shards_index_k) or dcp_partial:
             out, lse = dcp_trtllm_sparse_attention(
