@@ -42,7 +42,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodeHiCacheTransferMixin,
     DecodePrefixMatch,
 )
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -600,10 +600,7 @@ class TestDecodeLockRefScenarios(CustomTestCase):
             model_config=None,
             enable_overlap=False,
             spec_algorithm=None,
-            sampling_params_pool=SimpleNamespace(write=lambda reqs: None),
-            penalty_status_pool=SimpleNamespace(
-                alloc=lambda reqs: None, reset_history=lambda reqs: None
-            ),
+            sampling_params_pool=SimpleNamespace(admit=lambda reqs: None),
         )
         with patch("sglang.srt.disaggregation.decode.ScheduleBatch.init_new"):
             SchedulerDisaggregationDecodeMixin._get_new_prebuilt_batch(

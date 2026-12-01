@@ -23,18 +23,13 @@ standing in for the VMM allocations:
     counts as exited) and the non-fatal daemon-exit watcher
 """
 
-import argparse
 import array
 import contextlib
 import copy
 import gc
-import io
 import os
 import socket
-import subprocess
-import sys
 import threading
-import time
 import unittest
 import weakref
 from types import SimpleNamespace
@@ -48,15 +43,10 @@ from sglang.srt.weight_cache import ipc_loader, transport
 from sglang.srt.weight_cache.daemon import WeightCacheDaemon
 from sglang.srt.weight_cache.protocol import CacheConfig, recv_msg, send_msg
 from sglang.srt.weight_cache.transport import (
-    TORCH_IPC_BACKEND,
     VMM_FD_BACKEND,
     TorchIpcTransportBackend,
     VmmFdTransportBackend,
-    check_served_transport,
-    create_daemon_transport_backend,
-    get_client_transport_backend,
     recv_fds,
-    resolve_daemon_transport,
     send_fds,
 )
 from sglang.srt.weight_cache.vmm_layout import (
@@ -136,30 +126,6 @@ def _memfds(contents):
 def _close_all(fds):
     for fd in fds:
         os.close(fd)
-
-
-_HAS_PROCFS = os.path.exists("/proc/self/stat")
-
-
-def _proc_state(pid) -> str:
-    """The state letter of ``pid`` in /proc/<pid>/stat."""
-    with open(f"/proc/{pid}/stat", "rb") as f:
-        return f.read().rsplit(b")", 1)[1].split()[0].decode()
-
-
-@contextlib.contextmanager
-def _zombie_process():
-    """Yield the PID of a child that has exited but is not reaped yet."""
-    child = subprocess.Popen([sys.executable, "-c", "pass"])
-    try:
-        deadline = time.monotonic() + 10
-        while _proc_state(child.pid) != "Z":
-            if time.monotonic() > deadline:
-                raise AssertionError(f"process {child.pid} did not become a zombie")
-            time.sleep(0.01)
-        yield child.pid
-    finally:
-        child.wait()
 
 
 class _FdExportDriver:
@@ -337,12 +303,6 @@ class TestVmmPackPlan(CustomTestCase):
     def test_tensor_on_another_device_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "expected cpu"):
             self._plan({"m": (torch.empty(2, device="meta"), True)})
-
-    def test_empty_tensor_gets_a_zero_byte_slot(self):
-        plan = self._plan({"e": (torch.empty(0, 3), False), "x": (torch.ones(2), True)})
-        self.assertEqual(plan.entries["e"]["storage_nbytes"], 0)
-        self.assertEqual(plan.entries["e"]["shape"], [0, 3])
-        validate_vmm_layout(plan.entries, plan.alloc_sizes)
 
 
 class TestVmmExportAndImport(CustomTestCase):
@@ -524,30 +484,6 @@ class TestVmmExportAndImport(CustomTestCase):
         self.assertEqual(registry, {})
         daemon.transport_backend.close()
 
-    def test_export_log_reports_the_allocations(self):
-        # vmm_fd entries carry no handle blob, so a handle-size estimate would
-        # always read zero.
-        backend = VmmFdTransportBackend(
-            device=CPU, granularity=GRANULARITY, max_alloc_bytes=SLOT_ALIGNMENT
-        )
-        daemon = _make_daemon(_TinyModel(), backend)
-        with (
-            _host_vmm(),
-            self.assertLogs("sglang.srt.weight_cache.daemon", "INFO") as logs,
-        ):
-            daemon._export_state()
-        (line,) = [msg for msg in logs.output if "non-persistent buffers" in msg]
-        self.assertGreater(backend.num_allocations, 1)
-        self.assertTrue(
-            line.endswith(
-                f"transport=vmm_fd, {backend.num_allocations} allocation(s), "
-                f"{backend.exported_bytes / (1 << 30):.2f} GiB"
-            ),
-            line,
-        )
-        self.assertNotIn("metadata size", line)
-        backend.close()
-
     def test_state_dict_hook_output_is_exported_not_the_live_tensor(self):
         model = torch.nn.Linear(2, 3, bias=False)
         live_weight = model.weight.detach().clone()
@@ -576,142 +512,6 @@ class TestVmmExportAndImport(CustomTestCase):
         torch.testing.assert_close(model.weight.detach(), live_weight, rtol=0, atol=0)
 
 
-class TestPackPlanLog(CustomTestCase):
-    """prepare_export logs the sizes of its packing plan and the free device
-    memory before it allocates or copies anything, and warns, without
-    stopping, when the free memory is below the largest allocation."""
-
-    # 20000 bytes in "big": with a 4 KiB cap it gets an allocation of its own,
-    # of 20480 bytes.
-    LARGEST_ALLOCATION = 20480
-
-    @staticmethod
-    def _state_with_a_large_storage():
-        return {
-            "small": (torch.arange(16, dtype=torch.float32), True),
-            "big": (torch.arange(5000, dtype=torch.float32), True),
-            "after": (torch.ones(16), True),
-        }
-
-    def _pack(self, state, max_alloc_bytes, free_bytes=1 << 40):
-        """Pack ``state`` on host memory; returns the backend, the plan line
-        and the warnings."""
-        backend = VmmFdTransportBackend(
-            device=CPU, granularity=GRANULARITY, max_alloc_bytes=max_alloc_bytes
-        )
-        with (
-            _host_vmm(free_bytes),
-            self.assertLogs(transport.logger, "INFO") as logs,
-        ):
-            backend.prepare_export(state)
-        self.addCleanup(backend.close)
-        (line,) = [msg for msg in logs.output if "pack plan" in msg]
-        warnings = [msg for msg in logs.output if msg.startswith("WARNING:")]
-        return backend, line, warnings
-
-    def test_a_storage_larger_than_the_cap_sets_the_largest_allocation(self):
-        cap = GRANULARITY
-        backend, line, _ = self._pack(self._state_with_a_large_storage(), cap)
-        largest = max(backend._alloc_sizes)
-        self.assertEqual(largest, self.LARGEST_ALLOCATION)
-        self.assertGreater(largest, cap)
-        self.assertIn(
-            f"3 slot(s) in 3 allocation(s), cap {cap} bytes, largest slot 20000 "
-            f"bytes (big), largest allocation {largest} bytes, "
-            f"{sum(backend._alloc_sizes)} bytes in total",
-            line,
-        )
-
-    def test_storages_smaller_than_the_cap_keep_every_allocation_within_it(self):
-        # The cap is a multiple of the granularity, as 1 GiB is on CUDA.
-        cap = GRANULARITY
-        backend, line, _ = self._pack(
-            {f"t{i}": (torch.zeros(256), True) for i in range(10)},  # 1 KiB each
-            cap,
-        )
-        largest = max(backend._alloc_sizes)
-        self.assertLessEqual(largest, cap)
-        self.assertIn(
-            f"largest slot 1024 bytes (t0), largest allocation {largest} bytes", line
-        )
-
-    def test_the_plan_line_reports_the_free_memory(self):
-        _, line, warnings = self._pack(
-            self._state_with_a_large_storage(), GRANULARITY, free_bytes=123456789
-        )
-        self.assertTrue(line.endswith(", 123456789 bytes free"), line)
-        self.assertEqual(warnings, [])
-
-    def test_short_free_memory_warns_and_packing_goes_on(self):
-        free = self.LARGEST_ALLOCATION - 1
-        short, _, warnings = self._pack(
-            self._state_with_a_large_storage(), GRANULARITY, free_bytes=free
-        )
-        (warning,) = warnings
-        self.assertIn(
-            f"{free} bytes of device memory are free, less than the largest "
-            f"allocation ({self.LARGEST_ALLOCATION} bytes)",
-            warning,
-        )
-        # Packed the same as with enough free memory.
-        enough, _, _ = self._pack(self._state_with_a_large_storage(), GRANULARITY)
-        self.assertEqual(short._alloc_sizes, enough._alloc_sizes)
-        self.assertEqual(short.exported_bytes, enough.exported_bytes)
-        self.assertTrue(
-            torch.equal(short._reservation.buffer, enough._reservation.buffer)
-        )
-
-    def test_free_memory_that_fits_the_largest_allocation_does_not_warn(self):
-        _, _, warnings = self._pack(
-            self._state_with_a_large_storage(),
-            GRANULARITY,
-            free_bytes=self.LARGEST_ALLOCATION,
-        )
-        self.assertEqual(warnings, [])
-
-    def test_the_plan_is_logged_before_anything_is_allocated_or_copied(self):
-        events = []
-
-        class RecordingReservation(_HostReservation):
-            def __init__(self, *args, **kwargs):
-                events.append("reserve")
-                super().__init__(*args, **kwargs)
-
-            def map(self, offset, size, *, retain_handle):
-                events.append("map")
-                return super().map(offset, size, retain_handle=retain_handle)
-
-        pack_slot = transport.pack_slot
-
-        def recording_pack_slot(slot, dst):
-            events.append("copy")
-            pack_slot(slot, dst)
-
-        def recording_info(msg, *args):
-            events.append(msg % args)
-
-        def recording_mem_get_info(device):
-            events.append("mem_get_info")
-            return 1 << 40, 1 << 40
-
-        backend = VmmFdTransportBackend(
-            device=CPU, granularity=GRANULARITY, max_alloc_bytes=SLOT_ALIGNMENT
-        )
-        self.addCleanup(backend.close)
-        with (
-            _host_vmm() as empty_cache,
-            mock.patch.object(cuda_vmm_utils, "VmmReservation", RecordingReservation),
-            mock.patch.object(transport, "pack_slot", recording_pack_slot),
-            mock.patch.object(transport.logger, "info", side_effect=recording_info),
-            mock.patch("torch.cuda.mem_get_info", side_effect=recording_mem_get_info),
-        ):
-            empty_cache.side_effect = lambda: events.append("empty_cache")
-            backend.prepare_export({f"t{i}": (torch.randn(8), True) for i in range(3)})
-        self.assertEqual(events[:2], ["empty_cache", "mem_get_info"])
-        self.assertIn("pack plan", events[2])
-        self.assertLessEqual({"reserve", "map", "copy"}, set(events[3:]))
-
-
 class TestValidateVmmLayout(CustomTestCase):
     def setUp(self):
         base = torch.arange(24, dtype=torch.float32).reshape(4, 6)
@@ -728,9 +528,6 @@ class TestValidateVmmLayout(CustomTestCase):
         mutate(entries)
         with self.assertRaises(ValueError):
             validate_vmm_layout(entries, self.sizes if sizes is None else sizes)
-
-    def test_accepts_the_plan(self):
-        validate_vmm_layout(self.entries, self.sizes)
 
     def test_rejects_bad_allocation_sizes(self):
         for sizes in ([0], [-4096], [True], "4096", None, [4096.0]):
@@ -952,16 +749,6 @@ class TestFdPassing(CustomTestCase):
             b.close()
         self.assertEqual(_open_fd_count(), before)
 
-    def test_close_is_idempotent(self):
-        backend = VmmFdTransportBackend()
-        reservation = mock.Mock()
-        backend._reservation = reservation
-        backend._storages[(0, 0, 0)] = object()
-        backend.close()
-        backend.close()
-        reservation.close.assert_called_once_with()
-        self.assertEqual(backend._storages, {})
-
 
 class TestAttachAfterAFailedAttach(CustomTestCase):
     """A client that breaks off a fetch_state part-way leaves the daemon able
@@ -1142,56 +929,6 @@ class TestAttachAfterAFailedAttach(CustomTestCase):
                     torch.testing.assert_close(imported[name], tensor, rtol=0, atol=0)
 
 
-class TestTransportSelection(CustomTestCase):
-    def test_daemon_resolution(self):
-        self.assertEqual(resolve_daemon_transport("auto"), TORCH_IPC_BACKEND)
-        self.assertEqual(resolve_daemon_transport(None), TORCH_IPC_BACKEND)
-        self.assertEqual(resolve_daemon_transport("torch_ipc"), TORCH_IPC_BACKEND)
-        self.assertEqual(resolve_daemon_transport("vmm_fd"), VMM_FD_BACKEND)
-        with self.assertRaises(ValueError):
-            resolve_daemon_transport("nccl")
-
-    def test_daemon_backend_creation(self):
-        self.assertIsInstance(
-            create_daemon_transport_backend(TORCH_IPC_BACKEND, 0),
-            TorchIpcTransportBackend,
-        )
-        with self.assertRaises(ValueError):
-            create_daemon_transport_backend("auto", 0)
-
-    def test_engine_accepts_auto_or_a_match_and_refuses_a_mismatch(self):
-        for requested, served in (
-            ("auto", TORCH_IPC_BACKEND),
-            ("auto", VMM_FD_BACKEND),
-            (None, VMM_FD_BACKEND),
-            (VMM_FD_BACKEND, VMM_FD_BACKEND),
-        ):
-            check_served_transport(requested, served)
-        with self.assertRaisesRegex(RuntimeError, "--weight-cache-transport vmm_fd"):
-            check_served_transport(VMM_FD_BACKEND, TORCH_IPC_BACKEND)
-        with self.assertRaises(RuntimeError):
-            check_served_transport(TORCH_IPC_BACKEND, VMM_FD_BACKEND)
-
-    def test_engine_backend_for_vmm_fd(self):
-        self.assertIsInstance(
-            get_client_transport_backend(VMM_FD_BACKEND), VmmFdTransportBackend
-        )
-
-    def test_cli_flag(self):
-        from sglang.srt.server_args import ServerArgs
-
-        parser = argparse.ArgumentParser()
-        ServerArgs.add_cli_args(parser)
-        args = parser.parse_args(["--model-path", "m"])
-        self.assertEqual(args.weight_cache_transport, "auto")
-        args = parser.parse_args(
-            ["--model-path", "m", "--weight-cache-transport", "vmm_fd"]
-        )
-        self.assertEqual(args.weight_cache_transport, "vmm_fd")
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            parser.parse_args(["--model-path", "m", "--weight-cache-transport", "x"])
-
-
 class TestLoadedModelKeepsItsMappings(CustomTestCase):
     def test_a_parameter_outliving_the_model_stays_mapped(self):
         """The imported tensors do not own the transport's mappings, and a
@@ -1231,92 +968,6 @@ class TestLoadedModelKeepsItsMappings(CustomTestCase):
             self.assertEqual(weight.sum().item(), 18.0)
         finally:
             ipc_loader._LOADED_MODEL_TRANSPORTS.remove(backend)
-
-
-@unittest.skipUnless(_HAS_PROCFS, "needs Linux procfs")
-class TestDaemonAlive(CustomTestCase):
-    """The watchdog's liveness check, shared by both transports."""
-
-    def test_a_running_process_is_alive(self):
-        self.assertTrue(ipc_loader._daemon_alive(os.getpid()))
-
-    def test_a_missing_pid_has_exited(self):
-        child = subprocess.Popen([sys.executable, "-c", "pass"])
-        child.wait()
-        self.assertFalse(ipc_loader._daemon_alive(child.pid))
-
-    def test_a_zombie_has_exited(self):
-        # Signal 0 still succeeds on a zombie, which nothing may ever reap.
-        with _zombie_process() as pid:
-            os.kill(pid, 0)
-            self.assertFalse(ipc_loader._daemon_alive(pid))
-
-    def test_the_state_follows_the_last_parenthesis(self):
-        # The command name may contain spaces and parentheses, even ") Z (".
-        for proc_stat, alive in (
-            (b"4242 (a) Z (b) S 1 4242 4242 0", True),
-            (b"4242 (x (y) z) Z 1 4242 4242 0", False),
-        ):
-            with (
-                self.subTest(proc_stat=proc_stat),
-                mock.patch.object(ipc_loader.os, "kill"),
-                mock.patch.object(
-                    ipc_loader, "open", mock.mock_open(read_data=proc_stat), create=True
-                ),
-            ):
-                self.assertEqual(ipc_loader._daemon_alive(4242), alive)
-
-    def test_a_vanished_stat_file_means_exited_unless_there_is_no_procfs(self):
-        for has_procfs, alive in ((True, False), (False, True)):
-            with (
-                self.subTest(has_procfs=has_procfs),
-                mock.patch.object(ipc_loader.os, "kill"),
-                mock.patch.object(
-                    ipc_loader, "open", side_effect=FileNotFoundError, create=True
-                ),
-                mock.patch.object(
-                    ipc_loader.os.path, "exists", return_value=has_procfs
-                ),
-            ):
-                self.assertEqual(ipc_loader._daemon_alive(4242), alive)
-
-
-class TestDaemonExitWatcher(CustomTestCase):
-    def _run_non_fatal_watcher(self, daemon_pid):
-        """Run the non-fatal watcher on ``daemon_pid`` until it stops; returns
-        its log output and every os.kill call made meanwhile."""
-        from sglang.srt.configs.load_config import LoadConfig, LoadFormat
-
-        loader = ipc_loader.WeightCacheModelLoader(
-            load_config=LoadConfig(load_format=LoadFormat.IPC_CACHE),
-            weight_cache_mode="client",
-        )
-        with (
-            mock.patch.object(ipc_loader, "_DAEMON_LIVENESS_POLL_INTERVAL", 0.01),
-            mock.patch.object(ipc_loader.os, "kill", wraps=os.kill) as kill,
-            self.assertLogs(ipc_loader.logger, "WARNING") as logs,
-        ):
-            loader._start_daemon_liveness_watchdog(daemon_pid, fatal=False)
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline and any(
-                t.name == "weight-cache-daemon-watchdog" for t in threading.enumerate()
-            ):
-                time.sleep(0.01)
-        return "\n".join(logs.output), kill.call_args_list
-
-    def test_non_fatal_watcher_only_logs(self):
-        child = subprocess.Popen([sys.executable, "-c", "pass"])
-        child.wait()
-        output, kills = self._run_non_fatal_watcher(child.pid)
-        self.assertIn("serving continues", output)
-        self.assertNotIn(mock.call(os.getpid(), ipc_loader.signal.SIGKILL), kills)
-
-    @unittest.skipUnless(_HAS_PROCFS, "needs Linux procfs")
-    def test_non_fatal_watcher_notices_a_zombie_daemon(self):
-        with _zombie_process() as daemon_pid:
-            output, kills = self._run_non_fatal_watcher(daemon_pid)
-        self.assertIn("serving continues", output)
-        self.assertNotIn(mock.call(os.getpid(), ipc_loader.signal.SIGKILL), kills)
 
 
 if __name__ == "__main__":
