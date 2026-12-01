@@ -2229,7 +2229,9 @@ class SchedulerDisaggregationPrefillMixin:
                 indices_event = self.device_module.Event()
                 indices_event.record(self.device_module.current_stream())
             segment_is_last = last and is_final_segment
-            if not sender.should_send_kv(len(page_indices), segment_is_last):
+            # The last send goes out even when empty: it carries the metadata
+            # and state, and the sender concludes on it.
+            if len(page_indices) == 0 and not segment_is_last:
                 continue
             send_state_indices = state_indices if segment_is_last else None
             # The engine reads these rows by physical id until it is done.

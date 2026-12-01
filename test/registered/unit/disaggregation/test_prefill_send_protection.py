@@ -3,11 +3,13 @@
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
 
+from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.common.conn import CommonKVSender
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
@@ -64,9 +66,6 @@ class _Sender:
 
     def get_max_transfer_tokens(self):
         return None
-
-    def should_send_kv(self, num_pages, last):
-        return num_pages > 0 or last
 
     def send(self, page_indices, state_indices=None, num_kv_tokens=None):
         pages = np.asarray(page_indices).reshape(-1).tolist()
@@ -336,6 +335,49 @@ class TestPrefillSendProtection(CustomTestCase):
                 self.assertEqual(req.start_send_idx, expected)
                 pages = [p for send in sender.sends for p in send]
                 self.assertEqual(pages, list(range(start // 4, (expected + 3) // 4)))
+
+    def test_empty_send_goes_out_only_when_last(self):
+        # The last send carries the metadata and state, and the sender concludes
+        # on it, so it goes out even with no pages left.
+        for last, sends in ((False, []), (True, [[]])):
+            with (
+                self.subTest(last=last),
+                get_context().override_server_args(page_size=4, chunked_prefill_size=8),
+            ):
+                req = Req("empty", None, array("q", range(24)), SamplingParams())
+                req.kv.req_pool_idx = 0
+                req.extend_end = 24
+                req.start_send_idx = req.disagg_decode_prefix_len = 24
+                req.disagg_kv_sender = sender = _Sender()
+                scheduler = _scheduler(
+                    SimpleNamespace(supports_prefix_sharing=lambda: False),
+                    SimpleNamespace(
+                        page_size=4,
+                        translate_kv_indices_for_transfer=lambda x: x,
+                        storage=SimpleNamespace(
+                            record_network_transfer=lambda *args, **kwargs: None
+                        ),
+                    ),
+                    SimpleNamespace(req_to_token=torch.arange(32).reshape(1, -1)),
+                )
+                scheduler.send_kv(req, last=last)
+                self.assertEqual(sender.sends, sends)
+
+    def test_unaligned_decode_prefix_fails_the_room(self):
+        for prefix, fails in ((8, False), (6, True)):
+            with self.subTest(prefix=prefix):
+                manager = SimpleNamespace(
+                    req_to_decode_prefix_len={7: prefix},
+                    kv_args=SimpleNamespace(page_size=4),
+                    record_failure=Mock(),
+                    update_status=Mock(),
+                )
+                sender = SimpleNamespace(kv_mgr=manager, bootstrap_room=7)
+                self.assertEqual(CommonKVSender.pop_decode_prefix_len(sender), prefix)
+                if fails:
+                    manager.update_status.assert_called_once_with(7, KVPoll.Failed)
+                else:
+                    manager.update_status.assert_not_called()
 
 
 if __name__ == "__main__":

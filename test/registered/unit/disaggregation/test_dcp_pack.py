@@ -171,7 +171,6 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             supports_host_tensor_indices=True,
             kv_mgr=manager,
             get_max_transfer_tokens=lambda: None,
-            should_send_kv=lambda num_pages, last: True,
             send=Mock(),
         )
         req = SimpleNamespace(

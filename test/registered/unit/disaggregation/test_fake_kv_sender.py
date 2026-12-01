@@ -38,21 +38,11 @@ class TestFakeKVSender(unittest.TestCase):
         """Push the armed deadline `by` seconds past the timeout."""
         sender.waiting_since -= sender.waiting_timeout + by
 
-    def test_zero_page_last_send_still_goes_out(self):
-        """A zero-page last send must not be gated out: skipping it leaves the
-        sender in WaitingForInput forever and pins the prefill inflight queue."""
-        self.assertTrue(self.sender.should_send_kv(0, last=True))
-        self.assertFalse(self.sender.should_send_kv(0, last=False))
-        self.assertTrue(self.sender.should_send_kv(3, last=False))
-
     def test_fully_cached_request_concludes(self):
         """Regression: a request whose last send carries no pages still reaches
         a terminal poll state instead of accumulating in the inflight queue."""
         self.sender.init(0, 0)
-        page_indices = np.array([], dtype=np.int32)
-        # Mirrors the send_kv gate in SchedulerDisaggregationPrefillMixin.
-        if self.sender.should_send_kv(len(page_indices), last=True):
-            self.sender.send(page_indices)
+        self.sender.send(np.array([], dtype=np.int32))
         self.assertEqual(self.sender.poll(), KVPoll.Success)
 
     def test_poll_does_not_read_the_timeout_off_the_manager(self):

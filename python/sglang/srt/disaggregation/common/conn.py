@@ -2546,7 +2546,21 @@ class CommonKVSender(BaseKVSender):
             )
 
     def pop_decode_prefix_len(self) -> int:
-        return self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, 0)
+        decode_prefix_len = self.kv_mgr.req_to_decode_prefix_len.pop(
+            self.bootstrap_room, 0
+        )
+        # send() finds the last send by counting pages from the decode prefix,
+        # which reaches the total only from a page-aligned start; fail the room
+        # instead of leaving it waiting for a last send that never comes.
+        page_size = self.kv_mgr.kv_args.page_size
+        if decode_prefix_len % page_size != 0:
+            self.kv_mgr.record_failure(
+                self.bootstrap_room,
+                f"decode prefix length {decode_prefix_len} is not aligned to "
+                f"page size {page_size}",
+            )
+            self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+        return decode_prefix_len
 
     def get_max_transfer_tokens(self) -> Optional[int]:
         if self.kv_mgr._dcp_pack_max_tokens is None:
@@ -2560,9 +2574,6 @@ class CommonKVSender(BaseKVSender):
             ):
                 return self.kv_mgr._dcp_pack_max_tokens
         return None
-
-    def should_send_kv(self, num_pages: int, last: bool) -> bool:
-        return num_pages > 0 or last
 
     def get_transfer_metric(self) -> KVTransferMetric:
         total_bytes = self._transfer_num_kv_indices * self.kv_mgr.kv_item_lens_sum
