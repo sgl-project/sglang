@@ -132,6 +132,51 @@ class TestMegaMhcSeams(CustomTestCase):
                     nxt=ffn,
                 )
 
+    def test_decode_and_verify_rows_match_the_unfused_seams(self):
+        """Under SGLANG_OPT_DSV41_MEGA_MHC_DECODE the decode and verify steps take the
+        prefill seams, so both launches must also hold at their row counts."""
+        hc, nxt = _sublayer(seed=3), _sublayer(seed=4)
+        for rows in (1, 5, 256):
+            g = torch.Generator(device="cpu").manual_seed(rows)
+            residual = torch.randn(rows, HC, H, generator=g).to(
+                device="cuda", dtype=torch.bfloat16
+            )
+            carried_pre = torch.rand(rows, HC, generator=g).to(device="cuda")
+            y = torch.randn(rows, H, generator=g).to(
+                device="cuda", dtype=torch.bfloat16
+            )
+            with self.subTest(rows=rows):
+                expected = (
+                    mhc.combine(
+                        hc=hc, state=mhc.HcState(streams=residual, pre=carried_pre)
+                    ),
+                    mhc.mix_stats(hc=hc, x=residual),
+                )
+                opened = mhc.mega_closed_seam(
+                    hc=hc,
+                    state=mhc.HcState(streams=residual, pre=carried_pre),
+                    extend=True,
+                )
+                _assert_seam_close((opened.input.rows, opened.stats), expected)
+                pre, post_mix, comb = opened.stats
+                out = mhc._hip_flydsl_mega_mhc(
+                    y=y,
+                    residual=residual,
+                    pre=pre,
+                    post_mix=post_mix,
+                    comb=comb,
+                    nxt=nxt,
+                )
+                _assert_fused_seam_close(
+                    out,
+                    y=y,
+                    residual=residual,
+                    pre=pre,
+                    post_mix=post_mix,
+                    comb=comb,
+                    nxt=nxt,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
