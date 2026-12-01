@@ -104,6 +104,7 @@ from sglang.srt.models.qwen4_exp_ple_table import (
     make_ple_file_rss_trimmer,
 )
 from sglang.srt.runtime_context import (
+    get_exec,
     get_forward,
     get_parallel,
     linear_attn_parallel_group,
@@ -2290,6 +2291,8 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         super().__init__(config, quant_config, prefix, is_nextn)
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
+        self._dflash_completed_layer_ids: tuple[int, ...] = ()
+        self._last_dflash_hc_hidden_states: Optional[torch.Tensor] = None
         self.has_ple = any(
             self.layers[layer_id].ple is not None
             for layer_id in range(self.start_layer, self.end_layer)
@@ -2403,6 +2406,20 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 )
 
             normalized_input = norms.output
+            if i in self._dflash_completed_layer_ids:
+                if shards_rows:
+                    raise ValueError(
+                        "Qwen4Exp DFlash aux hidden state capture does not "
+                        "support context-parallel row sharding."
+                    )
+                if self.hc_count > 1:
+                    aux_hidden_states.append(
+                        hidden_states.unflatten(
+                            -1, (self.hc_count, self.hidden_size)
+                        ).mean(dim=-2)
+                    )
+                else:
+                    aux_hidden_states.append(hidden_states)
 
         if breakable_ple:
             _breakable_commit_ple_batch(batch=ple_batch)
@@ -2432,6 +2449,11 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 if capture is not None and capture.need_capture()
                 else None
             )
+        if self._dflash_completed_layer_ids:
+            self._last_dflash_hc_hidden_states = (
+                hc_hidden_states if not forward_batch.forward_mode.is_idle() else None
+            )
+            return hidden_states, aux_hidden_states
         if not forward_batch.forward_mode.is_idle():
             return hidden_states, hc_hidden_states
 
@@ -2480,6 +2502,7 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         input_deepstack_embeds: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         self.last_hc_hidden_states = None
+        self._last_dflash_hc_hidden_states = None
         # mm routine passes input_ids=None; PLE needs the real ids.
         if input_ids is None:
             input_ids = forward_batch.input_ids
@@ -2492,6 +2515,15 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         )
         if isinstance(model_output, PPProxyTensors):
             return model_output
+        if self._dflash_completed_layer_ids:
+            hidden_states, aux_hidden_states = model_output
+            if self._last_dflash_hc_hidden_states is not None:
+                self.last_hc_hidden_states = self._captured_hc_hidden_states(
+                    self._last_dflash_hc_hidden_states,
+                    input_ids,
+                    forward_batch,
+                )
+            return hidden_states, aux_hidden_states
         if isinstance(model_output, tuple):
             hidden_states, self.last_hc_hidden_states = model_output
             self.last_hc_hidden_states = self._captured_hc_hidden_states(
@@ -2534,6 +2566,18 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             self.visual.deepstack_visual_indexes if self.visual is not None else []
         )
 
+    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
+        if not self.pp_group.is_last_rank:
+            return
+        if layer_ids is None:
+            raise ValueError(
+                "DFLASH requires explicit layer_ids for aux hidden capture."
+            )
+        self.capture_aux_hidden_states = True
+        self.model._dflash_completed_layer_ids = tuple(layer_ids)
+        for layer in self.model.layers:
+            layer._is_layer_to_capture = False
+
     def get_embed_and_head(self):
         embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None
         head = self.lm_head.weight if self.pp_group.is_last_rank else None
@@ -2557,7 +2601,13 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         )
         hc_hidden_states = self.model.last_hc_hidden_states
         if hc_hidden_states is not None and isinstance(output, LogitsProcessorOutput):
-            output.hidden_states = hc_hidden_states
+            if not self.capture_aux_hidden_states:
+                output.hidden_states = hc_hidden_states
+            if (
+                get_exec().features.enable_return_mtp_hidden_states
+                and forward_batch.capture_hidden_mode.is_full()
+            ):
+                output.mtp_target_hidden_states = hc_hidden_states
         return output
 
     def _load_qwen4_exp_ple_buffer(
