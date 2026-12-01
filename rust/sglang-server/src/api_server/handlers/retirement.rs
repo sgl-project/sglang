@@ -59,11 +59,13 @@ impl Operations {
     }
 
     fn expire(&mut self, now: Instant) {
-        while let Some((_, key)) = self
-            .expirations
-            .pop_front_if(|(deadline, _)| *deadline <= now)
-        {
-            if let Some(op) = self.entries.remove(&key) {
+        while let Some((deadline, key)) = self.expirations.front() {
+            if *deadline > now {
+                break;
+            }
+            let expired = self.entries.remove(key);
+            self.expirations.pop_front();
+            if let Some(op) = expired {
                 // A waiter can outlive pruning. Preserve any result already published.
                 op.outcome.send_if_modified(|value| {
                     if value.is_some() {
