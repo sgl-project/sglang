@@ -1424,7 +1424,7 @@ class SchedulerDisaggregationPrefillMixin:
                     get_disagg().disaggregation_decode_allocation_policy
                     == "prefill_complete"
                 ):
-                    if req.pending_bootstrap and self._can_hold_parked_kv_send(req):
+                    if req.pending_bootstrap and self._can_hold_parked_kv_send():
                         self.issue_last_kv_send(req)
                     req.disagg_kv_sender.mark_prefill_complete()
                 if not req.pending_bootstrap:
@@ -1766,16 +1766,12 @@ class SchedulerDisaggregationPrefillMixin:
                 f"Unexpected poll state {poll} for req {req.rid} in handle_pending_bootstrap"
             )
 
-    def _can_hold_parked_kv_send(self: Scheduler, req: Req) -> bool:
+    def _can_hold_parked_kv_send(self: Scheduler) -> bool:
         """Whether a parked request's last send can wait in the KV manager for
         decode's transfer info. PP resolves parked requests on a cross-stage
         poll, and unified memory may move the rows a held send pins until
         decode admits the request."""
-        return (
-            get_parallel().pp_size == 1
-            and not get_memory().enable_unified_memory
-            and req.disagg_kv_sender.supports_held_sends
-        )
+        return get_parallel().pp_size == 1 and not get_memory().enable_unified_memory
 
     def issue_last_kv_send(self: Scheduler, req: Req) -> None:
         """Issue a parked request's last send before decode's transfer info

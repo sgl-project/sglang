@@ -231,7 +231,6 @@ class TestPrefillCompleteResult(CustomTestCase):
     def test_parked_result_issues_its_last_send(self):
         scheduler = _Scheduler()
         req = _Req()
-        req.disagg_kv_sender.supports_held_sends = True
         req.to_finish = None
         req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
         move([req], scheduler.prefill_launched_reqs)

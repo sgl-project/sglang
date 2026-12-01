@@ -4289,7 +4289,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
 class MooncakeKVSender(CommonKVSender):
     supports_host_tensor_indices = True
-    supports_held_sends = True
 
     def hold_sends_until_transfer_info(self) -> None:
         self.kv_mgr.hold_sends_until_transfer_info(self.bootstrap_room)

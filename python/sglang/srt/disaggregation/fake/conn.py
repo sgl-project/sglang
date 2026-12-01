@@ -113,6 +113,10 @@ class FakeKVSender(BaseKVSender):
         # They have no decode peer to admit or notify.
         pass
 
+    def hold_sends_until_transfer_info(self) -> None:
+        # Nothing is transferred: the send concludes at the next poll.
+        pass
+
     def init(
         self,
         num_kv_indices: int,

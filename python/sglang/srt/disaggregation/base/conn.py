@@ -200,9 +200,6 @@ class BaseKVManager(ABC):
 
 
 class BaseKVSender(ABC):
-    # Implements hold_sends_until_transfer_info.
-    supports_held_sends = False
-
     @abstractmethod
     def __init__(
         self,
