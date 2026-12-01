@@ -17,6 +17,10 @@ from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     _mha_device_pool_entry,
     resolve_hybrid_device_pool_group,
 )
+from sglang.srt.mem_cache.page_interleave import (
+    PageInterleavePlacement,
+    PageShardSpec,
+)
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -310,6 +314,43 @@ class TestDevicePoolGroup(CustomTestCase):
         self.assertEqual(resolved[0].keys, ["b", "d"])
         self.assertEqual(resolved[0].host_indices.tolist(), [120, 121, 124, 125])
         self.assertEqual(resolved[0].hit_policy, PoolHitPolicy.TRAILING_PAGES)
+
+    def test_owned_pages_from_start_owner_match_the_owner_mask(self):
+        """Slicing by the host rotation must pick exactly the pages whose
+        locations the rank owns, for any unreduced start owner."""
+        page_size, num_pages = 2, 7
+        for shard_size in (2, 3):
+            placement = PageInterleavePlacement(
+                PageShardSpec(
+                    shard_rank=0,
+                    shard_size=shard_size,
+                    page_size=page_size,
+                    max_prefix_tokens=0,
+                    chunk_tokens=0,
+                )
+            )
+            for start_owner in range(2 * shard_size):
+                logical_pages = [
+                    shard_size * (9 - j) + (start_owner + j) % shard_size
+                    for j in range(num_pages)
+                ]
+                locs = torch.tensor(
+                    [p * page_size + o for p in logical_pages for o in range(page_size)]
+                )
+                keys = [f"k{j}" for j in range(num_pages)]
+                for rank in range(shard_size):
+                    with self.subTest(n=shard_size, start=start_owner, rank=rank):
+                        entry = DevicePoolEntry.__new__(DevicePoolEntry)
+                        entry.name, entry.page_size = PoolName.KV, page_size
+                        entry.placement, entry.shard_rank = placement, rank
+                        owned_keys, owned = entry.owned_pages(keys, locs, start_owner)
+                        mask = placement.owner_of(locs[::page_size]) == rank
+                        self.assertEqual(
+                            owned_keys, [k for k, m in zip(keys, mask.tolist()) if m]
+                        )
+                        self.assertEqual(
+                            owned.tolist(), placement.filter_local(locs, rank).tolist()
+                        )
 
 
 class TestHybridDevicePoolAssembler(CustomTestCase):

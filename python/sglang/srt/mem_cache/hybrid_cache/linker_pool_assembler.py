@@ -103,7 +103,7 @@ class DevicePoolEntry:
         return self._index_mapper(indices) if self._index_mapper else indices
 
     def owned_pages(
-        self, keys: list[str], indices: torch.Tensor
+        self, keys: list[str], indices: torch.Tensor, start_owner: int
     ) -> tuple[list[str], torch.Tensor]:
         """Keys and pool-local indices of the pages this shard rank owns."""
         pages = indices.reshape(-1, self.page_size)
@@ -111,9 +111,11 @@ class DevicePoolEntry:
             raise ValueError(
                 f"Pool {self.name} got {len(keys)} keys for {len(pages)} pages."
             )
-        owned = self.placement.owner_of(pages[:, 0]) == self.shard_rank
-        owned_keys = [key for key, keep in zip(keys, owned.tolist()) if keep]
-        return owned_keys, self.placement.local_index(pages[owned].flatten())
+        # Owners follow the host-tracked rotation, so slicing needs no device read.
+        shard_size = self.placement.spec.shard_size
+        first = (self.shard_rank - start_owner) % shard_size
+        owned = pages[first::shard_size].flatten()
+        return keys[first::shard_size], self.placement.local_index(owned)
 
     def _rows(self, indices: torch.Tensor) -> list[int]:
         slots = indices.detach().to(device="cpu", dtype=torch.int64).flatten()
@@ -268,9 +270,14 @@ class DevicePoolGroup:
             indices = source.device_indices
             keys = list(source.keys)
             if entry.placement is not None and indices is not None:
+                if source.start_owner is None:
+                    raise ValueError(
+                        f"Pool {name} is page-interleaved but the transfer has "
+                        "no start owner."
+                    )
                 # May leave no keys; the transfer stays so every rank takes
                 # the same queue/ACK path.
-                keys, indices = entry.owned_pages(keys, indices)
+                keys, indices = entry.owned_pages(keys, indices, source.start_owner)
             resolved.append(
                 replace(
                     source,

@@ -820,10 +820,9 @@ class UnifiedCacheLinkerWrapper:
         allocator = cache.token_to_kv_pool_allocator
         page = cache.page_size
         num_tokens = len(hit.tail_hashes) * page
-        # Every rotation fits once each class has one page beyond an even split.
-        demand = num_tokens + allocator.shard_size * page
-        if allocator.available_size() < demand:
-            cache.evict_for_alloc(KVDemand(full_tokens=demand))
+        # available_size is set by the tightest class, so every rotation fits.
+        if allocator.available_size() < num_tokens:
+            cache.evict_for_alloc(KVDemand(full_tokens=num_tokens))
         if hit.device_hit_len:
             rotation_base = cache.rotation_base_of(req.last_node)
             if rotation_base is None:
@@ -839,6 +838,7 @@ class UnifiedCacheLinkerWrapper:
             name=PoolName.KV,
             device_indices=slots.to(torch.int64),
             keys=list(hit.tail_hashes),
+            start_owner=start_class,
         )
 
     def _update_load(
@@ -875,6 +875,16 @@ class UnifiedCacheLinkerWrapper:
             )
             if transfers is None:
                 continue
+            if self.kv_sharded:
+                start_owner = self.cache.tree_core.rotation_phase_of(node_id)
+                transfers = [
+                    (
+                        replace(t, start_owner=start_owner)
+                        if t.name == PoolName.KV
+                        else t
+                    )
+                    for t in transfers
+                ]
             if self._skipped_windows:
                 skipped = {window.pool_name for window in self._skipped_windows}
                 transfers = [t for t in transfers if t.name not in skipped]
@@ -919,6 +929,11 @@ class UnifiedCacheLinkerWrapper:
                     transfer,
                     keys=transfer.keys[drop:],
                     device_indices=transfer.device_indices[drop * page :],
+                    start_owner=(
+                        None
+                        if transfer.start_owner is None
+                        else transfer.start_owner + drop
+                    ),
                 )
             kept.append(transfer)
         return kept
