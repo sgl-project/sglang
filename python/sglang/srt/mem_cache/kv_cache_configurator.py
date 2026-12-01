@@ -194,8 +194,7 @@ def replayssm_ring_memory_charge(
 ) -> tuple[int, int]:
     """Return ``(fixed_bytes, per_slot_bytes)`` for the ReplaySSM ring.
 
-    GDN replay is request scratch. KDA replay stays on every mamba slot unless
-    host-only checkpoints are on, in which case the ring follows live requests:
+    Speculative replay rings follow live requests:
     ``max(1, max_running_requests // attn_dp_size) + pre_alloc_rows + 1`` (the
     pool's padding slot). On PD decode the request-scoped ring is allocated over
     the decode pre-allocation slots too, so ``pre_alloc_rows`` charges them with
@@ -1749,9 +1748,7 @@ class KVCacheConfigurator:
                 )
             ),
             enable_linear_lossless_verify=self._linear_lossless_verify_enabled(),
-            replayssm_request_ring=(
-                host_only_mamba_checkpoint() and self.hybrid_kda_config is not None
-            ),
+            replayssm_request_ring=self.hybrid_kda_config is not None,
             allocate_intermediate_ssm=self.allocate_intermediate_ssm,
             max_verify_batch_size=max_verify_batch_size(max_num_reqs),
         )
@@ -1821,9 +1818,7 @@ class KVCacheConfigurator:
                 )
             ),
             enable_linear_lossless_verify=self._linear_lossless_verify_enabled(),
-            replayssm_request_ring=(
-                host_only_mamba_checkpoint() and self.hybrid_kda_config is not None
-            ),
+            replayssm_request_ring=self.hybrid_kda_config is not None,
             allocate_intermediate_ssm=self.allocate_intermediate_ssm,
         )
         return req_to_token_pool
@@ -3910,9 +3905,7 @@ class KVCacheConfigurator:
         else:
             replayssm_ring_per_req = 0
         replayssm_ring_per_req = int(replayssm_ring_per_req * pp_layer_scale)
-        request_scoped = replayssm_active and (
-            self.hybrid_kda_config is None or host_only_mamba_checkpoint()
-        )
+        request_scoped = replayssm_active
         disagg = get_disagg()
         is_pd_decode = (
             disagg.disaggregation_mode == "decode" or disagg.enable_pd_role_switch
