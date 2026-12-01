@@ -54,6 +54,14 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 server_args, "handle_pd_disaggregation", optimistic_prefill_attempts=1
             )
 
+    # Resolved in every mode: a server can switch to decode at runtime.
+    if cfg.disaggregation_decode_first_token_stream is None:
+        declare_resolution(
+            server_args,
+            "handle_pd_disaggregation",
+            disaggregation_decode_first_token_stream="first_decode",
+        )
+
     if cfg.disaggregation_mode == "prefill" and cfg.dcp_size > 1:
         logger.warning(
             "DCP on a PD prefill server is supported when prefill and decode "
@@ -213,10 +221,10 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         unsupported.append("aggregated serving")
     if cfg.disaggregation_transfer_backend != "mooncake":
         unsupported.append("transfer backends other than Mooncake")
-    if cfg.pp_size != 1 or cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
-        unsupported.append("pipeline or attention context parallelism")
-    if cfg.tp_size != cfg.attn_dp_size:
-        unsupported.append("attention tensor parallelism greater than one")
+    if cfg.attn_cp_size != 1:
+        unsupported.append("attention context parallelism")
+    if cfg.disaggregation_mode == "decode" and cfg.pp_size != 1:
+        unsupported.append("decode pipeline parallelism")
     if cfg.decoupled_spec_role != "null":
         unsupported.append("decoupled speculation")
     if cfg.enable_pd_role_switch:

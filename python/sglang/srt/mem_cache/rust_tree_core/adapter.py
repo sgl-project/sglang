@@ -85,7 +85,7 @@ from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import assert_int64_array
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.hicache_storage import PoolTransferResult
     from sglang.srt.mem_cache.unified_cache.cache_action import (
@@ -1035,6 +1035,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def set_host_memory_buffer_only(self) -> None:
         self._binding.set_host_memory_buffer_only()
 
+    def set_mamba_path_cap_counts_host(self, enabled: bool) -> None:
+        self._binding.set_mamba_path_cap_counts_host(enabled)
+
     @property
     def is_host_memory_buffer_only(self) -> bool:
         return self._binding.is_host_memory_buffer_only()
@@ -1293,6 +1296,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def rotation_base_of(self, node_id: NodeId) -> Optional[int]:
         return self._binding.rotation_base_of(node_id)
+
+    def rotation_phase_of(self, node_id: NodeId) -> Optional[int]:
+        return self._binding.rotation_phase_of(node_id)
 
     def dfs_weight_order(self, node_ids: Sequence[NodeId]) -> list[int]:
         return self._binding.dfs_weight_order(list(node_ids))
