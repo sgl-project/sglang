@@ -154,6 +154,22 @@ def is_layer_skipped_awq(
     return False
 
 
+def _shared_experts_kept_unquantized(
+    modules_to_not_convert: List[str],
+) -> bool:
+    """True when the exclusion list keeps shared experts in BF16 while the
+    routed experts of the same MLP stay quantized.
+
+    Checkpoint entries are usually scoped substrings such as
+    ``.shared_experts.``; if any entry also targets the routed ``.experts``,
+    both sides are unquantized and fusion is safe.
+    """
+    entries = [name for name in modules_to_not_convert if name]
+    shared = any("shared_experts" in name for name in entries)
+    routed = any("experts" in name and "shared_experts" not in name for name in entries)
+    return shared and not routed
+
+
 class AWQConfig(QuantizationConfig):
     """Config class for AWQ.
 
@@ -193,6 +209,11 @@ class AWQConfig(QuantizationConfig):
 
     def get_name(self) -> str:
         return "awq"
+
+    def can_fuse_shared_expert(self) -> bool:
+        """A BF16 shared expert cannot share the quantized routed-expert
+        buffers; fusing it would run that always-on slot uninitialized."""
+        return not _shared_experts_kept_unquantized(self.modules_to_not_convert)
 
     def get_supported_act_dtypes(self) -> List[torch.dtype]:
         return [torch.float16] if not _is_npu else [torch.float16, torch.bfloat16]
@@ -414,6 +435,10 @@ class AWQMarlinConfig(QuantizationConfig):
     @classmethod
     def get_name(cls) -> str:
         return "awq_marlin"
+
+    def can_fuse_shared_expert(self) -> bool:
+        """Same rule as ``AWQConfig``: keep the gate aligned for Marlin AWQ."""
+        return not _shared_experts_kept_unquantized(self.modules_to_not_convert)
 
     @classmethod
     def get_supported_act_dtypes(cls) -> list[torch.dtype]:

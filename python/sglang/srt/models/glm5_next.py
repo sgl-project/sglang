@@ -106,6 +106,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _device_sm,
     _is_cuda,
     _use_aiter_gfx95,
+    quant_blocks_shared_experts_fusion,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP as Glm5NextMLP
@@ -1553,17 +1554,15 @@ class Glm5NextForConditionalGeneration(nn.Module):
             return "No shared experts are defined in the config."
         if getattr(text_config, "n_shared_experts", None) != 1:
             return "Shared experts fusion requires exactly one shared expert."
-        if quant_config is not None and quant_config.get_name() == "modelopt_fp4":
-            first_sparse_layer = getattr(text_config, "first_k_dense_replace", 0)
-            for layer_id in range(first_sparse_layer, text_config.num_hidden_layers):
-                moe_prefix = f"model.layers.{layer_id}.mlp"
-                if quant_config.is_layer_excluded(
-                    f"{moe_prefix}.shared_experts"
-                ) and not quant_config.is_layer_excluded(f"{moe_prefix}.experts"):
-                    return (
-                        "ModelOpt FP4 keeps shared experts unquantized while routed "
-                        "experts are quantized."
-                    )
+        if quant_blocks_shared_experts_fusion(quant_config):
+            quant_name = (
+                quant_config.get_name() if quant_config is not None else "unknown"
+            )
+            return (
+                "Shared experts are kept unquantized while routed experts are "
+                f"quantized ({quant_name}); fusing them would populate the shared "
+                "expert slot with weights it cannot load."
+            )
         if get_parallel().moe_ep_size > 1:
             return (
                 "Shared experts fusion is not supported together with expert "
