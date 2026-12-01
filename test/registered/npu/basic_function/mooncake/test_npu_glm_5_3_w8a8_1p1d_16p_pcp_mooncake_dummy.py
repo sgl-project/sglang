@@ -1,9 +1,9 @@
 """Dummy-weight GLM-5.3-w8a8 PCP 1P1D PD-separation test on two A3 nodes.
 
 The real PCP release case needs four nodes (prefill TP8 x PP4 + attn-CP8 over
-two nodes, decode TP32 over two nodes). This case instead builds a
-structurally truncated, randomly initialized copy so the same prefill/decode
-code paths run on one node per pool:
+two nodes, decode TP32 over two nodes). This case builds a structurally
+truncated, randomly initialized copy and keeps the prefill shape identical
+(two prefill nodes, TP8 x PP4, attn-CP8), while decode runs TP16 on one node:
 
 * ``--load-format dummy`` skips the checkpoint and random-initializes weights;
 * ``--json-model-override-args`` shrinks the routed-expert layout (288 -> 32
@@ -22,16 +22,19 @@ L2 host / L3 Mooncake HiCache tiers through the same GSP workload and pool
 geometry as the real-weight case (3 groups x 32 prompts x 32k input at
 concurrency 32, ``--hicache-ratio 1.2``, 65536 device tokens).
 
-The parallel strategy follows the production case except for prefill CP, which
-is commented out for now: with dummy bf16 weights the CP interleave path traps
-in an NPU AIV host->device copy during model init (EE1011 unregistered host
-pointer -> MTE invalid GM address -> aicore exception / ACL 507015) and kills
-the prefill scheduler. Prefill keeps TP8 x PP2 and the PP prefill event loop,
-decode keeps the attention-DP layout. Restore the CP flags once that bug is
-fixed; only the topology shrinks to the 16 cards of one node per pool
-(prefill TP8 x PP2, decode TP16).
+Release wiring: ``.github/workflows/release-model-data-npu.yml`` collects THIS
+dummy case as the GLM-5.3 perf entry; the 32p real-weight case stays out of
+that workflow.
 
-Resource assumption: ``prefill_size=1``, ``decode_size=1``, ``router_size=1``
+Repro configuration: prefill runs the production shape (2 nodes, TP8 x PP4,
+attn-CP8 with the interleave strategy) on dummy bf16 weights. That shape is
+what may reproduce the prefill-CP trap: an NPU AIV host->device copy at model
+init (EE1011 unregistered host pointer -> MTE invalid GM address -> aicore
+exception / ACL 507015) that kills the prefill scheduler. If this runs, the
+trigger needs the single-node PP2 shape; if it traps, the bug is bf16 +
+prefill CP regardless of the node count. Decode keeps TP16 on one node.
+
+Resource assumption: ``prefill_size=2``, ``decode_size=1``, ``router_size=1``
 (16 cards per A3 node). Tune the ``DUMMY_*`` knobs below if the dummy model
 still does not fit.
 """
@@ -71,11 +74,11 @@ register_npu_ci(
 )
 
 # Multi-node topology, read by run_npu_e2e_test.py with ast.literal_eval (the
-# case is never imported on the CPU runner): 1P1D with one router node and 16
-# NPUs per prefill/decode instance.
+# case is never imported on the CPU runner): 1P1D with one router node, two
+# prefill nodes (TP8 x PP4) and one decode node (TP16).
 NPU_TEST_RESOURCE_INFO = {
     "prefill_decode_deployment": "separation",
-    "prefill_size": 1,
+    "prefill_size": 2,
     "decode_size": 1,
     "router_size": 1,
 }
@@ -182,21 +185,20 @@ GLM_5_3_PCP_PD_SEP_PREFILL_ARGS = [
     *GLM_5_3_PCP_PD_SEP_COMMON_ARGS,
     "--disaggregation-mode",
     "prefill",
-    # Production runs TP8 x PP4 across two nodes. One node keeps the same TP8
-    # shape with PP2 (8 x 2 = 16 cards).
+    # Production prefill shape: TP8 x PP4 across two nodes, attn-CP8 with the
+    # interleave strategy. Kept identical here so the dummy bf16 weights hit
+    # the same prefill-CP path that is suspected of the AIV copy trap.
+    "--nnodes",
+    2,
     "--tp-size",
     8,
     "--pp-size",
-    2,
-    # Prefill CP is temporarily disabled: the dummy bf16 weights make the CP
-    # interleave path trap in an AIV host->device copy at model init (EE1011
-    # unregistered host pointer -> aicore exception / ACL 507015), which kills
-    # the prefill scheduler. Re-enable once that NPU bug is fixed.
-    # "--attn-cp-size",
-    # 8,
-    # "--enable-prefill-cp",
-    # "--cp-strategy",
-    # "interleave",
+    4,
+    "--attn-cp-size",
+    8,
+    "--enable-prefill-cp",
+    "--cp-strategy",
+    "interleave",
     "--mem-fraction-static",
     0.88,
     "--max-running-requests",
