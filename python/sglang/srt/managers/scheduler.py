@@ -336,6 +336,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
+    resolve_idle_coalesce_target_bs,
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
@@ -2825,6 +2826,15 @@ class Scheduler(
                 attn_dp_enabled=self.attn_dp_enabled,
                 mm_feature_transport=get_mm().mm_feature_transport,
             )
+        idle_coalesce_ms = get_schedule().idle_prefill_coalesce_ms
+        idle_coalesce_target_bs = (
+            resolve_idle_coalesce_target_bs(
+                get_schedule().prefill_max_requests,
+                self.max_running_requests,
+            )
+            if idle_coalesce_ms > 0.0
+            else 0
+        )
         self.request_receiver = receiver_factory(
             recv_from_tokenizer=self.recv_from_tokenizer,
             recv_skipper=self.recv_skipper,
@@ -2837,7 +2847,43 @@ class Scheduler(
             rust_server_mode=envs.SGLANG_RUST_SERVER.get(),
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
+            idle_coalesce_ms=idle_coalesce_ms,
+            idle_coalesce_target_bs=idle_coalesce_target_bs,
+            can_coalesce_idle=(
+                self._can_coalesce_idle_ingress if idle_coalesce_ms > 0.0 else None
+            ),
         )
+
+    def _can_coalesce_idle_ingress(self) -> bool:
+        """Local, side-effect-free idle check for rank-0 ZMQ ingress coalescing.
+
+        Unlike ``is_fully_idle()``, this never calls ``wait_fenced_writes()`` or
+        other cross-rank operations because peer TP ranks are already waiting in
+        ``_broadcast_reqs_across_ranks``.
+        """
+        if self.pause_state.paused:
+            return False
+        if not self.running_batch.is_empty():
+            return False
+        if self.last_batch is not None and not self.last_batch.is_empty():
+            return False
+        if self.enable_overlap and self._pending_results(ignore_idle_batches=True) != 0:
+            return False
+        if not self._pp_microbatches_drained():
+            return False
+        if self.request_receiver.has_pending():
+            return False
+        lists = self.request_lists()
+        busy_lists = lists.keys() - {
+            ListKind.DECODING,
+            ListKind.PREFILL_LAUNCHED,
+            ListKind.DLLM,
+            ListKind.PD_HELD,
+            ListKind.UOCR_PARKED,
+            ListKind.UOCR_RELEASED,
+            ListKind.DEFERRED,
+        }
+        return not any(lists.get(name) for name in busy_lists)
 
     def init_dp_attn_adapter(self) -> None:
         self.dp_attn_adapter = SchedulerDPAttnAdapter(
