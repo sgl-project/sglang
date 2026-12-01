@@ -80,6 +80,7 @@ class TestEplbMinRebalancingUtilizationThresholdBase(CustomTestCase):
                 "SGLANG_ENABLE_JIT_DEEPGEMM": "0",
                 "SGLANG_EXPERT_LOCATION_UPDATER_CANARY": "1",
                 "HCCL_BUFFSIZE": "1024",
+                "SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT": "1",
                 "TRANSFORMERS_VERBOSITY": "error",
                 **os.environ,
                 "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
