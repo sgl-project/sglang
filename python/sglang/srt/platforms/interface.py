@@ -354,6 +354,35 @@ class SRTPlatform(DeviceMixin):
         """
         pass
 
+    def post_load_draft_model(self, model: torch.nn.Module) -> None:
+        """Called once after a speculative draft model's weights are loaded."""
+        pass
+
+    def maybe_project_mxfp8_lm_head(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: torch.nn.Module,
+        *,
+        is_draft: bool = True,
+        force: bool = False,
+    ) -> Optional[torch.Tensor]:
+        """Optional platform-accelerated online MXFP8 LM-head projection; None falls back."""
+        return None
+
+    def maybe_project_mxfp8_draft_linear(
+        self,
+        x: torch.Tensor,
+        weight_holder: Optional[torch.nn.Module] = None,
+        *,
+        weight: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        """Optional platform-accelerated online MXFP8 projection for draft auxiliary heads."""
+        return None
+
+    def prefer_native_dtype_verify_logits(self) -> bool:
+        """Whether speculative verify/draft logits can stay in native BF16/FP16."""
+        return False
+
     # ------------------------------------------------------------------
     # Teardown
     # ------------------------------------------------------------------
