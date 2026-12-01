@@ -6575,6 +6575,132 @@ class PresetCatalogContractTest(unittest.TestCase):
             },
         )
 
+    def test_oam_810e_whole_node_caps_memory_at_1600gi(self):
+        with tempfile.TemporaryDirectory() as temp:
+            result = dict(fast_result(), model="glm-5.3")
+            root = Path(temp)
+            workspace = root / "checkout"
+            staging = root / "staging"
+            retained = root / "retained"
+            tools = root / "bin"
+            backend = workspace / ".ppu-infra/cluster-run/scripts"
+            payloads = workspace / "wheels"
+            for folder in (staging, retained, tools, backend, payloads):
+                folder.mkdir(parents=True)
+            scripts = workspace / "scripts/ci/ppu"
+            shutil.copytree(REPO_ROOT / "scripts/ci/ppu", scripts)
+            shutil.copytree(DEFAULT_POLICY_ROOT, workspace / "test/ppu/policy")
+            (scripts / "recipe_bundle.py").write_text("# Verified separately\n")
+            (payloads / "recipe-manifest.json").write_text(
+                json.dumps({"recipe_tree_sha256": result["recipe_tree_sha256"]})
+            )
+            summary = {
+                "outcome": "pass",
+                "parser_checked": True,
+                "sse_verified": True,
+                "cold_start_s": 3.0,
+                "queue_s": 0,
+                "layer_override": None,
+                "config_digest": result["config_digest"],
+            }
+            (workspace / "fixture.json").write_text(json.dumps(summary))
+            (tools / "git").write_text(
+                '#!/bin/bash\ncase "$1" in -C) echo 96e25147971f5d2a04d828f8ad508cae38a4fa8a;; '
+                f"*) echo {result['source_sha']};; esac\n"
+            )
+            kube_content = json.dumps(
+                {
+                    "status": {
+                        "containerStatuses": [
+                            {
+                                "name": "worker",
+                                "imageID": "docker-pullable://registry.internal/team/sglang"
+                                + result["runtime_image"],
+                            }
+                        ]
+                    }
+                }
+            )
+            (tools / "kubectl").write_text(
+                f"#!/bin/bash\nif [[ \"$*\" == *'get pod '* ]]; then echo '{kube_content}'; fi\n"
+            )
+            (tools / "timeout").write_text('#!/bin/bash\nshift\nexec "$@"\n')
+            for tool in tools.iterdir():
+                tool.chmod(0o700)
+            captured_opts = root / "captured-container-options.txt"
+            (backend / "submit.sh").write_text(
+                f'printf "%s" "$CONTAINER_OPTIONS" > "{captured_opts}"\n'
+                'printf "job_status=scheduled\\nstart_time=1\\ndeadline=2\\nqueue_duration_seconds=3\\n" >> "$GITHUB_OUTPUT"\n'
+            )
+            (backend / "monitor.sh").write_text(
+                'mkdir -p "$PPU_CI_WORKER_ARTIFACT_DIR/results"\n'
+                'cp fixture.json "$PPU_CI_WORKER_ARTIFACT_DIR/results/summary.json"\n'
+                'echo job_status=succeeded >> "$GITHUB_OUTPUT"\n'
+            )
+            (backend / "cleanup.sh").write_text(
+                'unlink "$SOURCE_STAGE_DIR"\necho job_status=succeeded >> "$GITHUB_OUTPUT"\n'
+            )
+            cases = [
+                (
+                    "glm-5.3-flash-810e-w8a8",
+                    "OAM-810E",
+                    "16",
+                    'shm_size: "128Gi"\nmemory: "1600Gi"',
+                ),
+                ("kimi-k2.6-810e-w4a8", "OAM-810E", "8", 'shm_size: "128Gi"'),
+                ("glm-5.3", "ZW-M890P", "8", 'shm_size: "128Gi"'),
+            ]
+            for idx, (model_key, board, ppu_count, expected_opts) in enumerate(
+                cases, 1
+            ):
+                with self.subTest(model=model_key, board=board, ppu_count=ppu_count):
+                    (workspace / "ppu-public/recipe.json").unlink(missing_ok=True)
+                    captured_opts.unlink(missing_ok=True)
+                    export_env = {
+                        "PATH": os.pathsep.join(
+                            (
+                                str(tools),
+                                str(Path(sys.executable).parent),
+                                os.environ["PATH"],
+                            )
+                        ),
+                        "TIER": "fast_sanity",
+                        "MODEL_KEY": model_key,
+                        "PPU_CI_BOARD": board,
+                        "RECIPE_PPU_COUNT": ppu_count,
+                        "PPU_PUBLIC_SUMMARY": str(root / "gha-summary"),
+                        "GITHUB_WORKSPACE": str(workspace),
+                        "RUNNER_TEMP": str(root / "runner-temp"),
+                        "GITHUB_RUN_ID": str(200 + idx),
+                        "GITHUB_RUN_ATTEMPT": "1",
+                        "PPU_CI_K8S_CONFIG_SHA256": "",
+                        "PPU_CI_K8S_LOADED_CONFIG_SHA256": "",
+                        "PPU_CI_PRIVATE_RESULTS_ROOT": str(retained),
+                        "PPU_CI_K8S_PRIVATE_WORKER_ROOT": str(retained),
+                        "PPU_CI_K8S_STAGE_ROOT": str(staging),
+                        "PPU_CI_SOURCE_SHA": result["source_sha"],
+                        "PPU_CI_JIT_ROOT": str(root / "jit"),
+                        "PPU_CI_HF_CACHE_ROOT": str(root / "cache"),
+                        "PPU_CI_GLM53_MODEL_REVISION": "c" * 40,
+                        "PPU_CI_DSV4_FLASH_MODEL_REVISION": "d" * 40,
+                        "PPU_CI_K8S_RUNTIME_DIGEST": "registry.internal/team/sglang"
+                        + result["runtime_image"],
+                    }
+                    process = subprocess.run(
+                        ["bash", str(scripts / "run_recipe_cluster.sh")],
+                        cwd=workspace,
+                        env=export_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                    self.assertEqual(
+                        process.returncode, 0, process.stdout + process.stderr
+                    )
+                    self.assertEqual(
+                        captured_opts.read_text(encoding="utf-8"), expected_opts
+                    )
+
     def test_cluster_keepalive_emits_safe_heartbeat_and_cleans_up_sleep(self):
         import signal
         import time

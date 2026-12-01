@@ -187,6 +187,9 @@ case "$mode" in
         export INPUT_HOST_VOLUMES="$PPU_CI_JIT_ROOT:/recipe-jit"
         export PPU_CI_RECIPE_IMAGE_KEY
         export CONTAINER_OPTIONS='shm_size: "128Gi"'
+        if [[ "$PPU_CI_BOARD" == OAM-810E && "$RECIPE_PPU_COUNT" == 16 ]]; then
+            export CONTAINER_OPTIONS="${CONTAINER_OPTIONS}"$'\nmemory: "1600Gi"'
+        fi
         phase wheel_verification
         if [[ "$SKIP_WHEEL_INSTALL" == true ]]; then
             [[ -n "${PPU_CI_RUNTIME_IMAGE_TAG:-}${PPU_CI_RUNTIME_IMAGE_DIGEST:-}" ]]
