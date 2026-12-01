@@ -90,7 +90,6 @@ def _least_distortion_fit(
     ideal_w: float,
     image_h: int,
     image_w: int,
-    patch_size: int,
     minimum: int,
     maximum: int,
 ) -> tuple[int, int]:
@@ -152,7 +151,6 @@ def find_resize_target(
             ideal_w,
             image_h,
             image_w,
-            patch_size,
             minimum_tokens,
             maximum_tokens,
         )
