@@ -39,7 +39,10 @@ from sglang.multimodal_gen.runtime.models.parameter import (
     RowvLLMParameter,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.platforms.aiter import USE_AITER_GFX1250
+from sglang.multimodal_gen.runtime.platforms.aiter import (
+    USE_AITER_GFX95,
+    USE_AITER_GFX1250,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 # yapf: enable
@@ -242,12 +245,89 @@ class LinearMethodBase(QuantizeMethodBase):
         raise NotImplementedError
 
 
+# gfx950 asm bf16 GEMM over a B pre-shuffled into 16x16 tiles
+_AITER_PRESHUFFLED_GEMM = "_ZN5aiter36bf16gemm_bf16_tn_256x256_bpreshuffleE"
+
+
+def preshuffle_linear_for_aiter_gemm(layer: torch.nn.Module) -> bool:
+    """Shuffle an unquantized bf16 linear's weight in place for the gfx950 asm
+    GEMM; ``apply_unquantized_linear`` then routes it there. The weight no
+    longer reads as a plain matrix, so call this only after the last load."""
+    weight = getattr(layer, "weight", None)
+    if (
+        not USE_AITER_GFX95
+        or not envs.SGLANG_DIFFUSION_AITER_PRESHUFFLED_GEMM
+        or not isinstance(getattr(layer, "quant_method", None), UnquantizedLinearMethod)
+        or getattr(layer, "bias", None) is not None
+        or weight is None
+        or weight.dtype != torch.bfloat16
+        or weight.dim() != 2
+        or getattr(weight, "aiter_preshuffled", False)
+    ):
+        return False
+    n, k = weight.shape
+    # the asm kernel tiles N by 256 and loads K in 64-element steps
+    if n % 256 or k % 64:
+        return False
+    from aiter.ops.shuffle import shuffle_weight
+
+    weight.data = shuffle_weight(weight.data, layout=(16, 16))
+    weight.aiter_preshuffled = True
+    return True
+
+
+def _aiter_preshuffled_linear(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor:
+    import aiter
+
+    # the kernel takes A's row stride, so a column slice goes in without a copy
+    x_2d = x.reshape(-1, x.shape[-1])
+    if x_2d.stride(-1) != 1:
+        x_2d = x_2d.contiguous()
+    out = x_2d.new_empty(x_2d.shape[0], weight.shape[0])
+    aiter.gemm_a16w16_asm(
+        x_2d,
+        weight,
+        out,
+        bias=bias,
+        kernelName=_AITER_PRESHUFFLED_GEMM,
+        bpreshuffle=True,
+    )
+    return out.view(*x.shape[:-1], weight.shape[0])
+
+
+def restore_plain_linear_weights(module: torch.nn.Module) -> None:
+    """Undo ``preshuffle_linear_for_aiter_gemm`` on every linear in ``module``
+    before something writes its weights as plain rows (a LoRA merge, a weight
+    update); those layers go back to the default GEMM."""
+    if not USE_AITER_GFX95:
+        return
+    for layer in module.modules():
+        weight = getattr(layer, "weight", None)
+        if not getattr(weight, "aiter_preshuffled", False):
+            continue
+        if weight.dim() != 2:
+            raise NotImplementedError(
+                f"{type(layer).__name__} is offloaded with a weight pre-shuffled "
+                "for the gfx950 asm GEMM; set SGLANG_DIFFUSION_AITER_PRESHUFFLED_GEMM=0 "
+                "to merge LoRA or update weights under layerwise offload."
+            )
+        n, k = weight.shape
+        # inverse of aiter's (16, 16) bf16 shuffle: 16 x 32 tiles of 4 x 8 values
+        tiles = weight.data.view(n // 16, k // 32, 4, 16, 8)
+        weight.data = tiles.permute(0, 3, 1, 2, 4).contiguous().view(n, k)
+        weight.aiter_preshuffled = False
+
+
 def apply_unquantized_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply a plain linear projection with the runtime's reference semantics."""
+    if getattr(weight, "aiter_preshuffled", False):
+        return _aiter_preshuffled_linear(x, weight, bias)
     if x.device.type == "mps":
         if x.dtype == weight.dtype and (bias is None or bias.dtype == x.dtype):
             return F.linear(x, weight, bias)

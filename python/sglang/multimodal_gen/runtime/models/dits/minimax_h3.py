@@ -107,6 +107,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
     UnquantizedLinearMethod,
+    preshuffle_linear_for_aiter_gemm,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
@@ -3252,6 +3253,12 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             )
         if self.adaln_cache is not None:
             self.adaln_cache.load(self.video_patch_proj.weight.device)
+        # out_proj and fc2 (5376 outputs) run faster on the default GEMM
+        for module in self.modules():
+            if isinstance(module, MiniMaxH3Attention):
+                preshuffle_linear_for_aiter_gemm(module.qkv_proj)
+            elif isinstance(module, MiniMaxH3MLP):
+                preshuffle_linear_for_aiter_gemm(module.fc1)
 
     def _time_embedding(self, timesteps: torch.Tensor) -> torch.Tensor:
         if self.adaln_t_table is None:

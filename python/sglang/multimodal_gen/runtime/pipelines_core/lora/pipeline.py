@@ -17,6 +17,7 @@ from sglang.multimodal_gen.runtime.cache.conditioning import (
     invalidate_conditioning_caches,
 )
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
+from sglang.multimodal_gen.runtime.layers.linear import restore_plain_linear_weights
 from sglang.multimodal_gen.runtime.layers.lora.linear import (
     BaseLayerWithLoRA,
     replace_submodule,
@@ -626,6 +627,9 @@ class LoRAPipeline(ComposedPipelineBase):
             return
         self._reject_lora_on_packed_weights()
         self.lora_initialized = True
+        for module_name in ("transformer", "transformer_2", "fake_score_transformer"):
+            if (module := self.modules.get(module_name)) is not None:
+                restore_plain_linear_weights(module)
 
         # Convert transformer
         converted_count = self.convert_module_lora_layers(
