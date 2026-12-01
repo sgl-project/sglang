@@ -82,7 +82,8 @@ from sglang.srt.layers.moe import initialize_moe_config
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.dp_attn import prepare_mlp_sync_batch_raw
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -509,12 +510,8 @@ def extend(reqs, model_runner):
         spec_algorithm=SpeculativeAlgorithm.NONE,
     )
     batch.prepare_for_extend()
-    sampling_params_pool = model_runner.sampling_params_pool
-    sampling_params_pool.write(reqs)
-    batch.sampling_info.set_rows(
-        sampling_params_pool.gather(batch.req_pool_indices, batch.req_pool_indices_cpu)
-    )
-    batch.sampling_info.set_step_state(reqs)
+    model_runner.sampling_params_pool.write(reqs)
+    _set_sampling_step_state(batch, model_runner)
     _maybe_prepare_mlp_sync_batch(batch, model_runner)
     if batch.input_ids is None and batch.prefill_input_ids_cpu is not None:
         batch.input_ids = batch.prefill_input_ids_cpu.to(
@@ -536,6 +533,7 @@ def extend(reqs, model_runner):
 def decode(input_token_ids, batch, model_runner):
     batch.input_ids = input_token_ids.to(torch.int64)
     batch.prepare_for_decode()
+    _set_sampling_step_state(batch, model_runner)
     _maybe_prepare_mlp_sync_batch(batch, model_runner)
     forward_batch = ForwardBatch.init_new(
         batch,
@@ -545,6 +543,17 @@ def decode(input_token_ids, batch, model_runner):
     logits_output = model_runner.forward(forward_batch).logits_output
     next_token_ids = model_runner.sample(logits_output, forward_batch)
     return next_token_ids, logits_output.next_token_logits
+
+
+def _set_sampling_step_state(batch: ScheduleBatch, model_runner):
+    """As the scheduler does at each launch."""
+    batch.sampling_info.set_step_state(
+        batch.reqs,
+        model_runner.sampling_params_pool.gather(
+            batch.req_pool_indices, batch.req_pool_indices_cpu
+        ),
+        num_prefill_rows=batch.num_prefill_rows(),
+    )
 
 
 def _maybe_prepare_mlp_sync_batch(batch: ScheduleBatch, model_runner):
