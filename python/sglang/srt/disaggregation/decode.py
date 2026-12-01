@@ -3999,7 +3999,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
     def _device_release_state(self, decode_req, required_acks, deadline, now):
         receiver = decode_req.kv_receiver
-        strict = envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.get()
+        strict = getattr(decode_req.req, "decode_retirement_requested", False)
         generation = None
         if strict:
             if decode_req.awaiting_publish or decode_req.pending_metadata is not None:

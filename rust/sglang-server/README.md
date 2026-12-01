@@ -16,6 +16,14 @@ Opt-in `wait_for_retirement_ms` (0..30000) with a nonempty `cancellation_id` (â‰
 
 **Supported scope.** Enable with `SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS=1`. This covers unified single-rank text serving and the Decode worker's receive/drain queues in text P/D with Mooncake device KV and deferred release. Decode supports one rank or single-node TP=DCP=2 or 4 with DP/PP/CP=1. With receipts enabled, a deadline cannot authorize page reuse. Each participating rank must finish local cleanup. Prefill retirement, other Decode stages, host or staged KV transfer, multimodal requests, and other distributed topologies are outside this scope. Existing cache and execution restrictions still apply.
 
+A supported receipt binds the exact Decode request before cancellation. If its
+published device pages still have an outstanding writer, the transfer queue holds
+them past the ordinary release deadline, even if the receipt itself expires.
+A permanently lost ACK requires fencing the old Prefill writer and restarting
+the affected Decode instance to reclaim those pages. Ordinary transfer failures
+retain the configured release deadline.
+
+
 **Semantics.** Capture exactly one original internal rid under the public ID before cancel. Retries reuse that capture. Ambiguous duplicate public IDs and `abort_all` are refused for the wait mode. A wait timeout returns `success=true`, `retirement_confirmed=false`. Retry the same `cancellation_id` within the five-minute retention window (capacity 256). Unknown or lost receipts return `FailedPrecondition` / `Unavailable`. A positive Decode receipt requires a nonempty set of matching transfer-drain ACKs and completed local KV, metadata and receiver release. The Decode receipt covers the Decode worker's ownership, independent of Prefill request retirement. A Generate terminal outcome, channel closure, transfer release deadline, or load counter cannot establish retirement.
 
 **Dependencies.** [PR #50617](https://github.com/sgl-project/sglang/pull/50617) provides the scheduler retirement machinery. [PR #50042](https://github.com/sgl-project/sglang/pull/50042) exposes that machinery in native `api.v1` for single-rank text serving. The Decode transfer receipt builds on #50042. Rust HTTP waiting remains unsupported.
