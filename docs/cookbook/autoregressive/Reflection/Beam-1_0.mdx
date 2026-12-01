@@ -20,7 +20,7 @@ For RTX PRO 6000, build the local `lmsysorg/sglang:beam-sm120-local` image used 
 
 ```bash Command
 docker build -t lmsysorg/sglang:beam-sm120-local -f - . <<'EOF'
-FROM lmsysorg/sglang@sha256:2207e32ab09acb8ee120abd9a6ef0dba17c1570d19117f306b08b9e3faf42cc6
+FROM lmsysorg/sglang@sha256:1f2a1a575a425bb9aeb842019d32e122ae21550816fd02488fb8c98849d6f0b4
 COPY python/sglang /opt/beam-source/sglang
 ENV PYTHONPATH=/opt/beam-source
 EOF
