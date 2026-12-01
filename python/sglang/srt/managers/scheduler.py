@@ -2063,6 +2063,17 @@ class Scheduler(
                 priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
             )
         )
+        if (
+            (is_cuda() or _is_hip)
+            and not self._gpu_work_on_forward_stream()
+            and self.copy_stream.cuda_stream == self.forward_stream.cuda_stream
+        ):
+            # CUDA/HIP streams come from a fixed round-robin pool: a readback stream
+            # that aliases forward_stream queues the next step's GPU work behind the
+            # copy. copy_done still gates every host read of the result.
+            self.copy_stream = allocate_distinct_stream(
+                self.device_module, (self.forward_stream,)
+            )
         self.copy_stream_ctx: CudaStreamContext = self.device_module.stream(
             self.copy_stream
         )
