@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -10,7 +11,7 @@ from pathlib import Path
 import grpc
 import requests
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
-from sglang.srt.utils import kill_process_tree
+
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import (
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
@@ -20,12 +21,14 @@ from sglang.test.test_utils import (
     find_available_port,
     is_rust_server_built,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=50, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=80, stage="extra-a", runner_config="1-gpu-small")
 
 
 @unittest.skipUnless(is_rust_server_built(), "embedded Rust server extension not built")
+@unittest.skipUnless(shutil.which("protoc"), "protoc not installed")
 class TestNativeShutdown(CustomTestCase):
     def test_rpc_waits_for_open_generation_then_launcher_exits(self):
         proto_root = Path(__file__).resolve().parents[3] / "proto"
@@ -72,7 +75,7 @@ class TestNativeShutdown(CustomTestCase):
                 "SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC": "1",
             },
         )
-        self.addCleanup(kill_process_tree, engine.pid)
+        self.addCleanup(terminate_and_kill_process_tree, engine)
         with (
             requests.Session() as http,
             grpc.insecure_channel(f"127.0.0.1:{port}") as channel,
