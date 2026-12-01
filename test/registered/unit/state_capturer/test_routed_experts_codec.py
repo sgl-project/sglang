@@ -91,6 +91,7 @@ class TestRoutedExpertsCodec(CustomTestCase):
             )
             + frame,
             "short header": data[:10],
+            "trailing bytes": data + data[header.size :],
         }
         for name, raw in cases.items():
             with self.subTest(name), self.assertRaises(ValueError):

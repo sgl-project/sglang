@@ -100,7 +100,9 @@ def decode_routed_experts(payload: str) -> np.ndarray:
     nbytes = num_tokens * num_layers * topk * dtype.itemsize
     try:
         raw = zstandard.ZstdDecompressor().decompress(
-            memoryview(data)[_HEADER.size :], max_output_size=nbytes
+            memoryview(data)[_HEADER.size :],
+            max_output_size=nbytes,
+            allow_extra_data=False,
         )
     except zstandard.ZstdError as exc:
         raise ValueError(f"corrupt routed experts zstd frame: {exc}") from exc
