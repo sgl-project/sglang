@@ -10,7 +10,7 @@ silently reroute them.
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from transformers import Qwen2VLImageProcessor, Qwen3VLVideoProcessor
 
@@ -85,9 +85,10 @@ class TestRustMmGate(CustomTestCase):
     def test_qwen3_asr_native_launch_requires_the_resolved_audio_contract(self):
         host = RustMmProcessor.__new__(RustMmProcessor)
         tokens = ["<|audio_pad|>", "<|audio_start|>", "<|audio_end|>"]
-        tokenizer = Mock()
-        tokenizer.convert_tokens_to_ids.return_value = [32, 31, 33]
-        tokenizer.convert_ids_to_tokens.return_value = tokens
+        tokenizer = SimpleNamespace(
+            convert_tokens_to_ids=lambda _: [32, 31, 33],
+            convert_ids_to_tokens=lambda _: tokens,
+        )
         extractor = type("WhisperFeatureExtractor", (), {})()
         vars(extractor).update(
             sampling_rate=16_000,
@@ -127,9 +128,9 @@ class TestRustMmGate(CustomTestCase):
                 (mm, "mm_process_config", {"audio": {}}, "--mm-process-config"),
                 (extractor, "sampling_rate", 8000, "Whisper extractor"),
                 (
-                    tokenizer.convert_ids_to_tokens,
-                    "return_value",
-                    ["unknown"],
+                    tokenizer,
+                    "convert_ids_to_tokens",
+                    lambda _: ["unknown"],
                     "audio markers",
                 ),
                 (thinker, "audio_token_id", 99, "token IDs differ"),
