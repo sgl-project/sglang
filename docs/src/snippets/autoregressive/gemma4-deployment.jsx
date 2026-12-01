@@ -25,7 +25,7 @@ export const Gemma4Deployment = () => {
       getDynamicItems: (values) => {
         const size = values.modelSize;
         const showMI300X = size === '31b' || size === '26b-a4b';
-        const showXeon = ['e2b', 'e4b', '31b', '26b-a4b'].includes(size);
+        const showXeon = ['e2b', 'e4b', '12b', '31b', '26b-a4b'].includes(size);
         return [
           { id: 'h200', label: 'H200', default: true },
           { id: 'b200', label: 'B200', default: false },
@@ -92,12 +92,16 @@ export const Gemma4Deployment = () => {
       '26b-a4b': { tp: 1, mem: 0.80 },
     },
     arc_b: {
+      e2b: { tp: 1, mem: 0.80 },
+      e4b: { tp: 1, mem: 0.80 },
+      '12b': { tp: 4, mem: 0.80 },
       '31b': { tp: 4, mem: 0.80 },
       '26b-a4b': { tp: 4, mem: 0.75 },
     },
     xeon: {
       e2b: { tp: 1, mem: 0.9 },
       e4b: { tp: 1, mem: 0.9 },
+      '12b': { tp: 6, mem: 0.9 },
       '31b': { tp: 4, mem: 0.5 },
       '26b-a4b': { tp: 2, mem: 0.5 },
     },
@@ -163,6 +167,7 @@ export const Gemma4Deployment = () => {
 
     if (hardware === 'arc_b') {
       cmd += ` \\\n  --device xpu`;
+      cmd += ` \\\n  --attention-backend intel_xpu`;
     }
 
     cmd += ` \\\n  --mem-fraction-static ${mem}`;
@@ -230,7 +235,7 @@ export const Gemma4Deployment = () => {
 
   const handleRadioChange = (optionName, value) => {
     setValues((prev) => {
-      if (prev.hardware === 'arc_b' && optionName === 'modelSize' && !['31b', '26b-a4b'].includes(value)) {
+      if (prev.hardware === 'arc_b' && optionName === 'modelSize' && !['e2b', 'e4b', '12b', '31b', '26b-a4b'].includes(value)) {
         return prev;
       }
       if (prev.hardware === 'arc_b' && optionName === 'checkpoint' && value !== 'standard') {
@@ -242,7 +247,7 @@ export const Gemma4Deployment = () => {
 
       const next = { ...prev, [optionName]: value };
       if (optionName === 'hardware' && value === 'arc_b') {
-        if (!['31b', '26b-a4b'].includes(next.modelSize)) {
+        if (!['e2b', 'e4b', '12b', '31b', '26b-a4b'].includes(next.modelSize)) {
           next.modelSize = '31b';
         }
         next.checkpoint = 'standard';
@@ -429,7 +434,7 @@ export const Gemma4Deployment = () => {
                   const isArcBModelLocked =
                     values.hardware === 'arc_b' &&
                     option.name === 'modelSize' &&
-                    !['31b', '26b-a4b'].includes(item.id);
+                    !['e2b', 'e4b', '12b', '31b', '26b-a4b'].includes(item.id);
                   const isArcBCheckpointLocked =
                     values.hardware === 'arc_b' &&
                     option.name === 'checkpoint' &&
@@ -442,13 +447,9 @@ export const Gemma4Deployment = () => {
                     values.hardware === 'xeon' &&
                     option.name === 'checkpoint' &&
                     item.id === 'qat';
-                  const isXeon12bLocked =
-                    values.hardware === 'xeon' &&
-                    option.name === 'modelSize' &&
-                    item.id === '12b';
                   const isDisabled = Boolean(
                     item.disabled || isArcBModelLocked || isArcBCheckpointLocked ||
-                    isArcBSpeculativeLocked || isXeonQatLocked || isXeon12bLocked
+                    isArcBSpeculativeLocked || isXeonQatLocked
                   );
                   return (
                     <label
