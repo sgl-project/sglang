@@ -1,13 +1,11 @@
 # Key-model performance/accuracy data collection for NPU releases.
 #
-# Runs the curated release cases serially through the multi-node template:
-#   * GLM-5.3-W8A8 1P1D 16p DCP dummy with the L3 Mooncake store (perf:
-#     host/storage HiCache hit rates);
+# Runs the curated release case through the multi-node template:
 #   * GLM-5.3-W8A8 1P1D 16p PCP dummy with the L3 Mooncake store (perf:
 #     host/storage HiCache hit rates).
-# Both run on 2 NPU nodes (1 prefill + 1 decode) plus one router node and load
+# It runs on 2 NPU nodes (1 prefill + 1 decode) plus one router node and loads
 # random dummy weights instead of the 32p checkpoint; the dummy-specific
-# overrides (expert shrink, HiCache layout) live in each case file. Metrics
+# overrides (expert shrink, HiCache layout) live in the case file. Metrics
 # land in the versioned shared-disk layout (/root/.cache/tests/output/...)
 # consumed by the data dashboard, and are also uploaded as workflow artifacts
 # for direct download.
@@ -100,13 +98,13 @@ jobs:
           retention-days: 1
 
   # Multi-node PD separation over 2 NPU nodes (1 prefill + 1 decode) and one
-  # router node. Both cases are the GLM-5.3-W8A8 1P1D 16p dummy variants: they
-  # random-initialize the weights and shrink the routed-expert layout, so the
-  # release-relevant HiCache work (DCP/PCP parallel path, L2 host + L3 Mooncake
-  # tiers) runs quickly without loading the 32p checkpoint. Each case declares
+  # router node. The case is the GLM-5.3-W8A8 1P1D 16p PCP dummy variant: it
+  # random-initializes the weights and shrinks the routed-expert layout, so the
+  # release-relevant HiCache work (PCP parallel path, L2 host + L3 Mooncake
+  # tiers) runs quickly without loading the 32p checkpoint. The case declares
   # its own topology and starts the L3 Mooncake store on its prefill side; PD
-  # KV transfer also uses the Mooncake backend. max-parallel: 1 keeps the two
-  # cases serial.
+  # KV transfer also uses the Mooncake backend. max-parallel: 1 keeps cases
+  # serial if more are added later.
   collect-multi-node:
     name: ${{ matrix.name }}
     needs: [metadata, prepare-sgl-router]
@@ -115,9 +113,6 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - name: test_npu_glm_5_3_w8a8_1p1d_16p_dcp_mooncake_dummy
-            test_type: perf
-            test_case: test/registered/npu/basic_function/mooncake/test_npu_glm_5_3_w8a8_1p1d_16p_dcp_mooncake_dummy.py
           - name: test_npu_glm_5_3_w8a8_1p1d_16p_pcp_mooncake_dummy
             test_type: perf
             test_case: test/registered/npu/basic_function/mooncake/test_npu_glm_5_3_w8a8_1p1d_16p_pcp_mooncake_dummy.py

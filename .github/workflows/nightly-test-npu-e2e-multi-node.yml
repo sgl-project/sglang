@@ -406,13 +406,30 @@ jobs:
             ls -1 /root/.cache/tests/logs/log 2>/dev/null | head -n 20 || true
           fi
 
+      - name: Resolve metrics artifact case dir
+        if: always()
+        id: metrics_case
+        run: |
+          # Do not reuse run_test's `name` output: this containerised runner
+          # drops a step's outputs when the step fails, which used to leave the
+          # upload path as the shared perf/ dir and pull every other case
+          # written in the same attempt into this case's artifact.
+          tc_name="${{ inputs.test_case }}"
+          tc_name=${tc_name##*/}
+          tc_name=${tc_name%.*}
+          if [ -z "${tc_name}" ]; then
+            echo "Cannot derive the case directory from test_case='${{ inputs.test_case }}'" >&2
+            exit 1
+          fi
+          echo "name=${tc_name}" >> "$GITHUB_OUTPUT"
+
       - name: Upload metrics artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: npu-metrics-${{ inputs.test_config_name }}-attempt-${{ github.run_attempt }}
           path: |
-            /root/.cache/tests/output/*-${{ github.run_id }}-${{ github.run_attempt }}/*/${{ inputs.test_type }}/${{ steps.run_test.outputs.name }}
+            /root/.cache/tests/output/*-${{ github.run_id }}-${{ github.run_attempt }}/*/${{ inputs.test_type }}/${{ steps.metrics_case.outputs.name }}
             /root/.cache/tests/output/*-${{ github.run_id }}-${{ github.run_attempt }}/*/${{ inputs.test_type }}/commit_id
           if-no-files-found: ignore
           retention-days: 7
