@@ -24,6 +24,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from sglang.kernels.ops.diffusion import apply_group_norm_silu
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_decode_parallel_group_coordinator,
     get_decode_parallel_rank,
     get_decode_parallel_world_size,
 )
@@ -506,10 +507,38 @@ class Flux3ImageVAE(AutoEncoder):
 # to the serial VAE. The encoder is never sharded (decode-only).
 
 
+def _sharded_group_norm_swish(x: Tensor, norm: nn.GroupNorm, act: nn.Module) -> Tensor:
+    """GroupNorm + SiLU on this rank's rows, with the group statistics reduced
+    over the decode-parallel ranks: mean first, then the squared deviations from
+    it, in fp32, rounded once at the output."""
+    group = get_decode_parallel_group_coordinator()
+    batch, channels = x.shape[:2]
+    groups = norm.num_groups
+    xf = x.float().unflatten(1, (groups, channels // groups))
+    dims = (2, 3, 4)
+    count = torch.tensor([xf[0, 0].numel()], dtype=torch.float32, device=x.device)
+    sums = group.all_reduce(torch.cat([xf.sum(dim=dims).flatten(), count]))
+    total = sums[-1]
+    mean = (sums[:-1] / total).view(batch, groups, 1, 1, 1)
+    centered = xf - mean
+    var = group.all_reduce((centered * centered).sum(dim=dims)) / total
+    normed = centered * torch.rsqrt(var + norm.eps).view(batch, groups, 1, 1, 1)
+    normed = normed.flatten(1, 2)
+    if norm.affine:
+        normed = normed * norm.weight.float().view(
+            1, -1, 1, 1
+        ) + norm.bias.float().view(1, -1, 1, 1)
+    return act(normed).to(x.dtype)
+
+
 def _sp_norm_act(self, x: Tensor, norm: nn.Module) -> Tensor:
-    """Spatial-parallel ``_norm_act``: gather the full height, run
-    GroupNorm+SiLU on the full tensor (correct global stats), then restore the
-    exact original per-rank shards."""
+    """Spatial-parallel ``_norm_act``. When the VAE fast paths are on (non-exact
+    requests) the group statistics are all-reduced, so each rank normalizes only
+    its rows; otherwise gather the full height, run GroupNorm+SiLU on the full
+    tensor, and re-chunk."""
+    gate = self.fast_path_gate
+    if isinstance(norm, nn.GroupNorm) and gate is not None and gate.enabled:
+        return _sharded_group_norm_swish(x, norm, self.act)
     x, heights = gather_variable_height(x)
     x = _group_norm_swish(x.contiguous(), norm, self.act, self.fast_path_gate)
     return chunk_height_by_sizes(x, heights)
