@@ -104,6 +104,11 @@ class PostVerifyGraphAccept(TreeAccept, frozen=True, kw_only=True):
     bonus_tokens: torch.Tensor
     prepared_draft_extend_inputs: Optional[tuple]
 
+    def restrict_to_first_row(self, indices: torch.Tensor) -> None:
+        # The graphs replay only rounds no stage edits, and their commit
+        # outputs would not follow the cut.
+        raise AssertionError("a post-verify graph accept is never cut")
+
 
 def accept_draft_tree(
     verify: VerifyStep,
