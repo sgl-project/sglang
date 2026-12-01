@@ -2766,6 +2766,17 @@ class DeepseekSparseAttnBackend(
 
         self.forward_metadata = metadata
 
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        if (
+            getattr(self.token_to_kv_pool, "layers_mapping", None) is not None
+            and forward_batch.out_cache_loc is not None
+        ):
+            self._swa_write_loc = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                forward_batch.out_cache_loc
+            )
+            self._swa_write_loc_meta = self.forward_metadata
+            self._swa_write_loc_src = forward_batch.out_cache_loc
+
     def _is_swa_layer(self, layer_id: int) -> bool:
         mapping = getattr(self.token_to_kv_pool, "layers_mapping", None)
         return mapping is not None and mapping[layer_id][1]
