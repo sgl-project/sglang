@@ -248,6 +248,16 @@ sglang serve --model-path Wan-AI/Wan2.2-T2V-A14B-Diffusers
 - `--vae-cpu-offload`: Use CPU offload for VAE. Enable if run out of memory.
 - `--pin-cpu-memory`: Pin memory for CPU offload. Only added as a temp workaround if it throws "CUDA error: invalid argument".
 
+On CPU, `--enable-torch-compile` enables the experimental diffusion CPU compile
+runner for the repeated DiT forward only. The denoising loop, scheduler, text
+encoder, and VAE remain outside the compiled callable. Dynamic shape inputs are
+explicitly marked on the latent batch/spatiotemporal axes and conditioning
+sequence axes. It is disabled by default; use
+`SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC=0` to compare against static-shape
+compilation. This path is intended for CPU validation and benchmarking, and is
+not a replacement for the documented multi-GPU Wan2.2 deployment
+configurations above.
+
 #### 4.2.3 Supported LoRA Registry
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>

@@ -403,6 +403,42 @@ class TestWarmupReqCfgParallel(unittest.TestCase):
         self.assertTrue(req.extra["server_based_warmup"])
         self.assertEqual(req.extra["warmup_total"], 1)
 
+    def test_diff_generator_runs_server_warmup_for_local_compile(self):
+        generator = object.__new__(DiffGenerator)
+        server_args = MagicMock()
+        server_args.warmup_mode = "server"
+        server_args.warmup_resolutions = None
+        server_args.warmup_steps = 1
+        server_args.enable_cfg_parallel = False
+        server_args.enable_torch_compile = True
+        server_args.pipeline_config.task_type = ModelTaskType.T2V
+        server_args.pipeline_config.adjust_num_frames.side_effect = lambda value: value
+        generator.server_args = server_args
+        generator._send_to_scheduler_and_wait_for_response = MagicMock(
+            return_value=OutputBatch(error=None)
+        )
+
+        sampling_defaults = SamplingParams(num_frames=81, num_inference_steps=50)
+        with patch(
+            "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+            return_value=sampling_defaults,
+        ):
+            generator._run_client_warmup_if_needed()
+
+        self.assertEqual(
+            generator._send_to_scheduler_and_wait_for_response.call_count, 2
+        )
+        req = generator._send_to_scheduler_and_wait_for_response.call_args_list[0].args[
+            0
+        ]
+        self.assertTrue(req.is_warmup)
+        self.assertTrue(req.extra["server_based_warmup"])
+        prewarm_req = generator._send_to_scheduler_and_wait_for_response.call_args_list[
+            1
+        ].args[0]
+        self.assertFalse(prewarm_req.is_warmup)
+        self.assertTrue(prewarm_req.extra["server_internal_prewarm"])
+
     def test_server_based_warmup_uses_model_default_negative_prompt(self):
         server_args = MagicMock()
         server_args.warmup_steps = 1

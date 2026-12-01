@@ -18,8 +18,14 @@ logger = init_logger(__name__)
 flash_attn_varlen_func = torch.ops.sgl_kernel.flash_attn_varlen_func
 
 
-@lru_cache(maxsize=128)
 def _get_cu_seqlens(bsz: int, seqlen: int) -> torch.Tensor:
+    if torch.compiler.is_compiling():
+        return torch.arange(0, (bsz + 1) * seqlen, step=seqlen, dtype=torch.int32)
+    return _cached_get_cu_seqlens(bsz, seqlen)
+
+
+@lru_cache(maxsize=128)
+def _cached_get_cu_seqlens(bsz: int, seqlen: int) -> torch.Tensor:
     return torch.arange(0, (bsz + 1) * seqlen, step=seqlen, dtype=torch.int32)
 
 

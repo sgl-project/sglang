@@ -517,7 +517,7 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
 
         # Keep autograd semantics identical to the old path. The diffusion
         # runtime enters here for inference, where grad is disabled.
-        if torch.is_grad_enabled():
+        if torch.is_grad_enabled() or torch.compiler.is_compiling():
             return param.float().to(device=device)
 
         key = (
@@ -799,7 +799,10 @@ class _ScaleResidualNormScaleShift(CustomOp):
                 )
         return self.forward_native(residual, x, gate, shift, scale)
 
-    @torch.compile(disable=current_platform.is_npu() or current_platform.is_rocm())
+    @torch.compile(
+        disable=current_platform.is_npu() or current_platform.is_rocm(),
+        dynamic=current_platform.is_cpu(),
+    )
     def forward_native(
         self,
         residual: torch.Tensor,

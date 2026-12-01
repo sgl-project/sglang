@@ -26,6 +26,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_sp_group,
     get_sp_world_size,
     get_tp_world_size,
+    parallel_state,
     sequence_model_parallel_all_gather,
 )
 from sglang.multimodal_gen.runtime.distributed.pipeline_parallel import (
@@ -1605,17 +1606,27 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         **kwargs,
     ) -> torch.Tensor:
         text_source = encoder_hidden_states
-        forward_batch = get_forward_context().forward_batch
-        if forward_batch is not None:
-            sequence_shard_enabled = (
-                forward_batch.enable_sequence_shard and self.sp_size > 1
-            )
-        else:
+        if getattr(self, "_cpu_compile_safe_context", False):
+            forward_batch = None
             sequence_shard_enabled = False
-        self.enable_teacache = (
-            forward_batch is not None and forward_batch.enable_teacache
-        )
-        enable_spectrum = forward_batch is not None and forward_batch.enable_spectrum
+            enable_teacache = False
+            enable_spectrum = False
+        else:
+            forward_batch = get_forward_context().forward_batch
+            if forward_batch is not None:
+                sequence_shard_enabled = (
+                    forward_batch.enable_sequence_shard and self.sp_size > 1
+                )
+            else:
+                sequence_shard_enabled = False
+            enable_teacache = (
+                forward_batch is not None and forward_batch.enable_teacache
+            )
+            enable_spectrum = (
+                forward_batch is not None and forward_batch.enable_spectrum
+            )
+
+        self.enable_teacache = enable_teacache
 
         orig_dtype = hidden_states.dtype
         if not isinstance(encoder_hidden_states, torch.Tensor):
@@ -1748,9 +1759,14 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 [encoder_hidden_states_image, encoder_hidden_states], dim=1
             )
 
+        amp_supported = (
+            True
+            if getattr(self, "_cpu_compile_safe_context", False)
+            else current_platform.is_amp_supported()
+        )
         encoder_hidden_states = (
             encoder_hidden_states.to(orig_dtype)
-            if not current_platform.is_amp_supported()
+            if not amp_supported
             else encoder_hidden_states
         )  # cast to orig_dtype if amp is not supported
 
@@ -1815,26 +1831,39 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                     **text_kv_kwargs[-1],
                 )
             else:
-                hidden_states = run_stage_blocks(
-                    self,
-                    self.blocks,
-                    hidden_states,
-                    lambda index, block, hidden: block(
-                        hidden,
-                        encoder_hidden_states,
-                        timestep_proj,
-                        freqs_cis,
-                        rope_cos_sin_cache=rope_cos_sin_cache,
-                        complex_freqs=complex_freqs,
-                        **text_kv_kwargs[index],
-                    ),
-                )
+                if parallel_state._PP is None or parallel_state._PP.world_size == 1:
+                    for block, kv_kwargs in zip(self.blocks, text_kv_kwargs):
+                        hidden_states = block(
+                            hidden_states,
+                            encoder_hidden_states,
+                            timestep_proj,
+                            freqs_cis,
+                            rope_cos_sin_cache=rope_cos_sin_cache,
+                            complex_freqs=complex_freqs,
+                            **kv_kwargs,
+                        )
+                else:
+                    hidden_states = run_stage_blocks(
+                        self,
+                        self.blocks,
+                        hidden_states,
+                        lambda index, block, hidden: block(
+                            hidden,
+                            encoder_hidden_states,
+                            timestep_proj,
+                            freqs_cis,
+                            rope_cos_sin_cache=rope_cos_sin_cache,
+                            complex_freqs=complex_freqs,
+                            **text_kv_kwargs[index],
+                        ),
+                    )
             # if teacache is enabled, we need to cache the original hidden states
             if self.enable_teacache:
                 self.maybe_cache_states(hidden_states, original_hidden_states)
             if enable_spectrum:
                 self.spectrum_record_features(hidden_states)
-        self.cnt += 1
+        if not getattr(self, "_cpu_compile_safe_context", False):
+            self.cnt += 1
 
         if sequence_shard_enabled:
             hidden_states = hidden_states.contiguous()

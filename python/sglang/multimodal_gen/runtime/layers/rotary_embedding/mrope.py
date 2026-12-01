@@ -235,8 +235,20 @@ class OneDRotaryEmbedding(torch.nn.Module):
 
         return freqs_cos.float(), freqs_sin.float()
 
-    @functools.lru_cache(maxsize=16)
     def forward_from_grid(
+        self, seq_len: int, start_pos: int, device_str: str
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if getattr(self, "_cpu_compile_safe_context", False):
+            return self._forward_from_grid_uncached(seq_len, start_pos, device_str)
+        return self._forward_from_grid_cached(seq_len, start_pos, device_str)
+
+    @functools.lru_cache(maxsize=16)
+    def _forward_from_grid_cached(
+        self, seq_len: int, start_pos: int, device_str: str
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._forward_from_grid_uncached(seq_len, start_pos, device_str)
+
+    def _forward_from_grid_uncached(
         self, seq_len: int, start_pos: int, device_str: str
     ) -> tuple[torch.Tensor, torch.Tensor]:
         device = torch.device(device_str)
@@ -421,6 +433,10 @@ class NDRotaryEmbedding(torch.nn.Module):
         # Caching wrapper: use grid parameters directly as the key.
         # grid_tuple = _to_tuple(grid_size, dim=self.ndim)
         device_str = str(device) if device is not None else "cpu"
+        if getattr(self, "_cpu_compile_safe_context", False):
+            return self._forward_from_grid_uncached(
+                grid_size, shard_dim, start_frame, device_str
+            )
         return self._forward_cached_from_grid(
             grid_size, shard_dim, start_frame, device_str
         )
@@ -433,15 +449,30 @@ class NDRotaryEmbedding(torch.nn.Module):
         start_frame: int,
         device_str: str,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._forward_from_grid_uncached(
+            grid_size, shard_dim, start_frame, device_str
+        )
+
+    def _forward_from_grid_uncached(
+        self,
+        grid_size: tuple[int, ...],
+        shard_dim: int,
+        start_frame: int,
+        device_str: str,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Computes embeddings for a structured grid, using a highly efficient
         implementation that avoids materializing the full position tensor.
         This method is wrapped by an LRU cache.
         """
         device = torch.device(device_str)
-        sp_group = get_sp_group()
-        sp_rank = sp_group.rank_in_group
-        sp_world_size = sp_group.world_size
+        if getattr(self, "_cpu_compile_safe_context", False):
+            sp_rank = 0
+            sp_world_size = 1
+        else:
+            sp_group = get_sp_group()
+            sp_rank = sp_group.rank_in_group
+            sp_world_size = sp_group.world_size
 
         sizes = _to_tuple(grid_size, dim=self.ndim)
         starts = (0,) * self.ndim
