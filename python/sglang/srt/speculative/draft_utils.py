@@ -3,7 +3,11 @@ from typing import Optional
 
 from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
 from sglang.srt.layers.attention.qsa.config import QSAProfile
-from sglang.srt.runtime_context import attention_backends, get_spec
+from sglang.srt.runtime_context import (
+    attention_backends,
+    get_spec,
+    max_speculative_num_draft_tokens,
+)
 from sglang.srt.utils.device import (
     is_hip,
     is_musa,
@@ -37,12 +41,14 @@ class DraftBackendFactory:
         speculative_num_steps: int,
         seed_dsa_topk_from_draft_extend: bool = False,
         qsa_profile: Optional[QSAProfile] = None,
+        draft_extend_num_front_tokens: int = 0,
     ):
         self.draft_model_runner = draft_model_runner
         self.topk = topk
         self.speculative_num_steps = speculative_num_steps
         self.seed_dsa_topk_from_draft_extend = seed_dsa_topk_from_draft_extend
         self.qsa_profile = qsa_profile
+        self.draft_extend_num_front_tokens = draft_extend_num_front_tokens
         # The draft runner's own backend, not the process-wide config.
         self.draft_attn_backend = draft_model_runner.draft_attention_backend
 
@@ -122,6 +128,17 @@ class DraftBackendFactory:
 
     def create_draft_extend_backend(self):
         if self.qsa_profile is not None:
+            # Include adaptive capacity and the multi-layer boundary-KV front.
+            width = (
+                max_speculative_num_draft_tokens() or 1
+            ) + self.draft_extend_num_front_tokens
+            ratio = self.draft_model_runner.token_to_kv_pool.qsa_compress_ratio
+            if width > ratio:
+                raise NotImplementedError(
+                    "Qwen QSA draft extension requires maximum draft-extend width "
+                    f"<= the draft pool's compress ratio ({ratio}); got {width} "
+                    f"(including {self.draft_extend_num_front_tokens} front tokens)"
+                )
             return self._create_qwen_qsa_draft_extend_backend()
 
         backend_map = {

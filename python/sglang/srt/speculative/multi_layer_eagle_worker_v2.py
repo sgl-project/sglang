@@ -398,6 +398,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                 self.topk,
                 self.speculative_num_steps,
                 qsa_profile=qsa_profile,
+                draft_extend_num_front_tokens=self.draft_extend_num_front_tokens,
             )
             self.draft_extend_attn_backend_list.append(
                 draft_backend_factory.create_draft_extend_backend()

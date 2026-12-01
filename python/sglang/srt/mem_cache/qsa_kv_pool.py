@@ -93,8 +93,10 @@ class QSATokenToKVPool(HybridLinearKVPool):
         num_layers: int,
         compressed_dtype: torch.dtype = torch.bfloat16,
     ) -> int:
-        """Per-token QSA index-cache cost: compressed keys only;
-        the per-request pending ring is budgeted with the other per-request buffers."""
+        """Per-token cost of compressed keys only. The pending ring is allocated
+        per request slot and reported by get_kv_size_bytes(), but is not reserved
+        before token-pool sizing.
+        """
         index_k_bytes = _index_k_bytes(
             kv_heads=kv_heads, head_dim=head_dim, dtype=compressed_dtype
         )

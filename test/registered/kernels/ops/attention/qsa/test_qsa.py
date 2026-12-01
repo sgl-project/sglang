@@ -391,7 +391,7 @@ def test_qsa_glue_fetches_indexer_metadata_without_model_unwrap():
         raise AssertionError("QSA must fail when no indexer metadata exists")
 
 
-def test_qsa_draft_extend_backend_decision_follows_profile():
+def test_qsa_draft_extend_backend_decision_follows_profile(qsa_spec_config):
     from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
     from sglang.srt.speculative.draft_utils import DraftBackendFactory
 
@@ -399,6 +399,9 @@ def test_qsa_draft_extend_backend_decision_follows_profile():
         runner = SimpleNamespace(
             model_config=SimpleNamespace(hf_config=config),
             draft_attention_backend=None,
+            token_to_kv_pool=SimpleNamespace(
+                qsa_compress_ratio=config.indexer_compress_ratio
+            ),
         )
         return DraftBackendFactory(
             draft_model_runner=runner,
@@ -556,6 +559,86 @@ def test_qsa_pending_pool_allocation_and_transfer(draft_tokens, qsa_spec_config)
         buf.nbytes for buf in [*buffers, *pool.qsa_compressed_k_buffer_pool]
     )
     assert v_size == base_v
+
+
+@pytest.mark.parametrize(
+    ("ratio", "active", "maximum", "front", "supported"),
+    [
+        (2, 4, 4, 0, False),
+        (2, 2, 4, 0, False),
+        (2, 2, 2, 1, False),
+        (4, 4, 4, 0, True),
+        (2, 2, 2, 0, True),
+    ],
+    ids=[
+        "smaller-draft-ratio",
+        "adaptive-maximum",
+        "widened-front",
+        "same-ratio",
+        "safe-smaller-ratio",
+    ],
+)
+def test_qsa_draft_extend_width_is_checked_before_state_writes(
+    ratio, active, maximum, front, supported, qsa_spec_config
+):
+    from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
+    from sglang.srt.speculative.draft_utils import DraftBackendFactory
+
+    config = _compressed_config_namespace(
+        indexer_compress_ratio=ratio, indexer_budget=ratio * 512
+    )
+    pool = QSATokenToKVPool(
+        size=64,
+        dtype=torch.bfloat16,
+        page_size=4,
+        head_num=1,
+        head_dim=16,
+        full_attention_layer_ids=[0],
+        device="cpu",
+        mamba_pool=None,
+        qsa_index_kv_heads=1,
+        qsa_index_head_dim=16,
+        qsa_compress_ratio=ratio,
+        qsa_token_topk=ratio * 512,
+        num_request_slots=3,
+    )
+    buffers = [*pool.qsa_key_state_buffer_pool, pool.qsa_rope_position_buffer]
+    for buf in buffers:
+        buf.fill_(-7)
+    before = [buf.clone() for buf in buffers]
+    runner = SimpleNamespace(
+        token_to_kv_pool=pool,
+        model_config=SimpleNamespace(hf_config=config),
+        draft_attention_backend=None,
+        device="cpu",
+    )
+    factory = DraftBackendFactory(
+        runner,
+        topk=1,
+        speculative_num_steps=active - 1,
+        qsa_profile=parse_qsa_profile(config),
+        draft_extend_num_front_tokens=front,
+    )
+    with qsa_spec_config.override(
+        speculative_num_draft_tokens=active,
+        max_speculative_num_draft_tokens=maximum,
+    ):
+        if supported:
+            backend = factory.create_draft_extend_backend()
+            assert backend.token_to_kv_pool is pool
+            # The ordinary ratio-4 target keeps accepting the same window too.
+            if ratio == 4:
+                backend._require_chain_speculation(
+                    ForwardMode.TARGET_VERIFY,
+                    SimpleNamespace(topk=1, draft_token_num=active),
+                )
+        else:
+            with pytest.raises(
+                NotImplementedError, match="draft pool's compress ratio"
+            ):
+                factory.create_draft_extend_backend()
+    for actual, expected in zip(buffers, before):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("draft_tokens", [1, 2, 3, 4])
