@@ -16,15 +16,16 @@ from sglang.kernels.ops.speculative.verify_sampling import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-from sglang.srt.layers.sampler import (
-    apply_custom_logit_processor,
-    top_p_normalize_probs_torch,
+from sglang.srt.layers.sampler import top_p_normalize_probs_torch
+from sglang.srt.layers.sampling_renorm import (
+    min_p_renorm_prob,
+    top_k_renorm_prob,
+    top_p_renorm_prob,
 )
-from sglang.srt.layers.sampling_renorm import top_k_renorm_prob, top_p_renorm_prob
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
 from sglang.srt.runtime_context import get_spec
-from sglang.srt.sampling.sampling_batch_info import apply_acc_penalties
+from sglang.srt.sampling.penalties import uses_penalty
 from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
 from sglang.srt.utils import is_cuda, is_npu
 
@@ -40,6 +41,8 @@ _DFLASH_ATTENTION_MODES = frozenset({"gqa", "mha", "mla"})
 logger = logging.getLogger(__name__)
 
 _DFLASH_CHAIN_VERIFY_BUFFERS: dict[tuple[Optional[int], int], dict[str, Any]] = {}
+# Buffers a growth replaced: a CUDA graph captured on them keeps writing there.
+_DFLASH_CHAIN_VERIFY_RETIRED: list[dict[str, Any]] = []
 _DFLASH_VERIFY_SKIP_CUSTOM_MASK_BACKENDS = frozenset(
     {
         "FlashInferAttnBackend",
@@ -221,78 +224,6 @@ def resolve_dflash_verify_mask_policy(attn_backend: Any) -> tuple[str, bool]:
     return backend_name, (backend_name not in _DFLASH_VERIFY_SKIP_CUSTOM_MASK_BACKENDS)
 
 
-def apply_dflash_verify_logits_adjustments(
-    *,
-    next_token_logits: torch.Tensor,
-    sampling_info: Any,
-    draft_token_num: int,
-) -> None:
-    """Apply sampling-time logit adjustments for DFlash verify in place.
-
-    Per-request penalties are broadcast over the verify block instead of
-    allocating a repeated `[bs * draft_token_num, vocab]` penalty tensor every step.
-    """
-    if sampling_info is None:
-        return
-    if next_token_logits.ndim != 2:
-        raise ValueError(
-            f"next_token_logits must be 2D, got shape={tuple(next_token_logits.shape)}."
-        )
-    if draft_token_num <= 0:
-        raise ValueError(f"draft_token_num must be positive, got {draft_token_num}.")
-
-    bs = len(sampling_info)
-    if next_token_logits.shape[0] != bs * draft_token_num:
-        raise ValueError(
-            "next_token_logits row count mismatch for DFlash verify adjustments. "
-            f"Expected {bs * draft_token_num}, got {next_token_logits.shape[0]}."
-        )
-
-    if sampling_info.has_custom_logit_processor:
-        apply_custom_logit_processor(
-            next_token_logits,
-            sampling_info,
-            num_tokens_in_batch=draft_token_num,
-        )
-
-    grammar_mask = getattr(sampling_info, "grammar_mask", None)
-    logit_bias = getattr(sampling_info, "logit_bias", None)
-
-    logits_3d: Optional[torch.Tensor] = None
-
-    def get_logits_3d() -> torch.Tensor:
-        nonlocal logits_3d
-        if logits_3d is None:
-            logits_3d = next_token_logits.reshape(bs, draft_token_num, -1)
-        return logits_3d
-
-    # Workers get the scheduler's copy_for_forward() copy, so penalties arrive only
-    # as the acc_* buffers; same order as SamplingBatchInfo.apply_logits_bias.
-    apply_acc_penalties(next_token_logits, sampling_info, draft_token_num)
-
-    if grammar_mask is not None:
-        vocab_mask_bias = torch.zeros(
-            (bs, next_token_logits.shape[1]),
-            dtype=torch.float32,
-            device=next_token_logits.device,
-        )
-        grammar_mask.apply(vocab_mask_bias)
-        get_logits_3d().add_(
-            vocab_mask_bias[:, None, :].to(dtype=next_token_logits.dtype)
-        )
-
-    if logit_bias is not None:
-        if (
-            logit_bias.device != next_token_logits.device
-            or logit_bias.dtype != next_token_logits.dtype
-        ):
-            logit_bias = logit_bias.to(
-                device=next_token_logits.device,
-                dtype=next_token_logits.dtype,
-            )
-        get_logits_3d().add_(logit_bias[:, None, :])
-
-
 def _get_or_create_chain_verify_buffers(
     *,
     bs: int,
@@ -305,6 +236,8 @@ def _get_or_create_chain_verify_buffers(
     cached = _DFLASH_CHAIN_VERIFY_BUFFERS.get(key)
     cap_bs = 0 if cached is None else int(cached["cap_bs"])
     if cap_bs < bs:
+        if cached is not None:
+            _DFLASH_CHAIN_VERIFY_RETIRED.append(cached)
         new_cap = max(int(bs), cap_bs * 2 if cap_bs > 0 else int(bs))
         retrieve_index = torch.arange(
             new_cap * draft_token_num, dtype=torch.int64, device=device
@@ -424,6 +357,19 @@ def get_dflash_attention_sliding_window_size(config: Any) -> Optional[int]:
 
     # HF sliding windows include the current token; SGLang stores window_left.
     return int(sliding_window) - 1
+
+
+def dflash_draft_window_pages(draft_hf_config: Any, *, page_size: int) -> int:
+    """Trailing pages of draft KV a sliding-window-only DFLASH/DSPARK draft
+    reads; 0 when any draft layer attends to the whole prompt, so a PD sender
+    must ship every draft page."""
+    layer_types = get_dflash_layer_types(draft_hf_config)
+    if not layer_types or any(t != "sliding_attention" for t in layer_types):
+        return 0
+    window = get_dflash_attention_sliding_window_size(draft_hf_config)
+    # Two spare pages cover the partial last page and draft queries placed
+    # at or before the last prompt token.
+    return -(-window // page_size) + 2
 
 
 def _cfg_get(config: Any, key: str, default: Any = None) -> Any:
@@ -1229,8 +1175,8 @@ def build_speculative_verify_target_probs(
     from sglang.srt.utils import is_cuda
 
     device = next_token_logits.device
-    need_top_k = bool(getattr(sampling_info, "need_top_k_sampling", True))
-    need_top_p = bool(getattr(sampling_info, "need_top_p_sampling", False))
+    need_top_k = sampling_info.facts.need_top_k
+    need_top_p = sampling_info.facts.need_top_p
     expanded_temperature = torch.repeat_interleave(
         sampling_info.temperatures, draft_token_num, dim=0
     )
@@ -1299,11 +1245,40 @@ def build_speculative_verify_target_probs(
                 target_probs,
                 torch.repeat_interleave(sampling_info.top_ks, draft_token_num, dim=0),
             )
+    if sampling_info.facts.need_min_p:
+        target_probs = min_p_renorm_prob(
+            target_probs,
+            torch.repeat_interleave(sampling_info.min_ps, draft_token_num, dim=0),
+        )
     return target_probs.view(bs, draft_token_num, -1).contiguous()
 
 
-def validate_dflash_request(req: Req, enable_overlap: bool) -> Optional[str]:
+def commit_accept(candidates, accept_len, bonus_tokens):
+    out_tokens = torch.empty_like(candidates, dtype=torch.int64)
+    out_tokens[:, :-1].copy_(candidates[:, 1:])
+    out_tokens[:, -1].fill_(0)
+    out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus_tokens[:, None])
+    return out_tokens, accept_len.to(torch.int32) + 1
+
+
+def validate_dflash_request(
+    req: Req, enable_overlap: bool, bound_runtime: bool, supports_grammar: bool = True
+) -> Optional[str]:
+    """bound_runtime is the same on every rank, so every rank rejects alike."""
     if enable_overlap and req.return_hidden_states:
         return "DFLASH speculative decoding does not support return_hidden_states yet."
+    params = req.sampling_params
+    if not supports_grammar and any(
+        x is not None
+        for x in (params.json_schema, params.regex, params.ebnf, params.structural_tag)
+    ):
+        return "This speculative algorithm does not support constrained decoding."
+
+    if bound_runtime and uses_penalty(req.sampling_params):
+        return (
+            "DFLASH speculative decoding with the megakernel decode runtime does "
+            "not support sampling penalties (frequency_penalty, presence_penalty, "
+            "repetition_penalty, min_new_tokens)."
+        )
 
     return None

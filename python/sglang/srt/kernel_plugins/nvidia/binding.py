@@ -51,6 +51,10 @@ from sglang.srt.arg_groups.model_override_base import model_config_of, resolving
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.binding import msa_serves
 from sglang.srt.kernel_plugins.nvidia.eagle_binding import EagleBinding
+from sglang.srt.layers.attention.linear.utils import (
+    pp_spec_stable_rows_enabled,
+    select_verify_intermediate_state_indices,
+)
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.plugins import GENERAL_PLUGINS_GROUP
@@ -69,6 +73,7 @@ from sglang.srt.runtime_context import (
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
+    from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.layers.attention.graph_variants import AttentionGraphVariants
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -167,6 +172,8 @@ class MlaPoolView:
 class KdaStateView:
     conv: tuple[torch.Tensor, ...]
     temporal: torch.Tensor
+    # The target-verify scratch (one convolution window and the per-draft-token SSM
+    # states), indexed by KdaStepView.verify_scratch_indices; empty without it.
     intermediate_conv_window: tuple[torch.Tensor, ...] = ()
     intermediate_ssm: Optional[torch.Tensor] = None
 
@@ -204,12 +211,15 @@ class MlaStepView:
     block_table: torch.Tensor
     sequence_lengths: torch.Tensor
     write_slots: torch.Tensor
+    # Token rows per request: 1 for a decode step, the draft tokens for a target verify.
     tokens_per_request: int = 1
 
 
 @dataclass(frozen=True)
 class KdaStepView:
     state_indices: torch.Tensor
+    # [requests] int32: each request's row in the verify scratch; None outside a
+    # target verify.
     verify_scratch_indices: Optional[torch.Tensor] = None
 
     def track_decode_state(self, layer_id: int) -> None:
@@ -221,6 +231,8 @@ class KdaStepView:
 class HybridStepView:
     mla: MlaStepView
     kda: KdaStepView
+    # [tokens, width] the DFlash-family draft's input taps a target verify writes;
+    # None outside a target verify.
     aux_hidden_states: Optional[torch.Tensor] = None
 
 
@@ -253,6 +265,9 @@ class KvPoolView:
 
     def get_swa_key_buffer_radix(self, layer_id: int) -> torch.Tensor:
         return self.pool.get_swa_key_buffer_radix(layer_id)
+
+    def get_swa_key_layout(self) -> KVLayout:
+        return self.pool.get_swa_key_layout()
 
     def get_swa_key_page_size(self) -> int:
         return self.pool.get_swa_key_page_size()
@@ -520,8 +535,6 @@ class MegakernelBinding:
         return view
 
     def _check_verify_ownership(self) -> None:
-        from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
-
         if (
             pp_spec_stable_rows_enabled()
             or self._verify_backend.accept_lens_pool is not None
@@ -531,10 +544,6 @@ class MegakernelBinding:
             )
 
     def _verify_step(self, backend, batch, full):
-        from sglang.srt.layers.attention.linear.utils import (
-            select_verify_intermediate_state_indices,
-        )
-
         linear = backend.linear_attn_backend
         if linear is not self._verify_backend or self._verify_aux_width <= 0:
             raise RuntimeError(
@@ -1111,6 +1120,19 @@ def install_megakernel(
     tokens = _tokens_per_request()
     tensor_verify = tokens > 1 and spec.tensor_verify_build is not None
     reasons = _requirement_reasons(spec=spec, hf_config=hf_config)
+    # The draft's own forward serves a draft spec this server or GPU does not meet; all
+    # ranks decline together, skipping the collectives below.
+    if is_draft and (
+        unmet := sorted(set().union(*_gather_tp(reasons + _residency_reasons(spec))))
+    ):
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "NVIDIA megakernel: %s does not serve this setup (%s); the draft "
+                "keeps its own forward",
+                spec.name,
+                "; ".join(unmet),
+            )
+        return
     reasons += _layout_reasons()
     if not tensor_verify:
         reasons += _model_disable_reasons(spec=spec, model=model, hf_config=hf_config)
@@ -1487,15 +1509,20 @@ def _model_disable_reasons(
         reasons += spec.model_disable_reasons(model, hf_config)
     if "forward" in model.__dict__:
         reasons.append("the model's forward is already replaced on this instance")
+    return reasons + _residency_reasons(spec)
+
+
+def _residency_reasons(spec: MegakernelSpec) -> list[str]:
+    """This rank's GPU cannot keep the spec's persistent grids resident."""
     sms = torch.cuda.get_device_properties(
         torch.cuda.current_device()
     ).multi_processor_count
     if sms < spec.requires.resident_blocks:
-        reasons.append(
+        return [
             f"{Feature.PARTITIONED_GPU.value}: {sms} SMs, the persistent grids need "
             f"{spec.requires.resident_blocks}"
-        )
-    return reasons
+        ]
+    return []
 
 
 class _Dispatch:
@@ -1688,7 +1715,11 @@ def megakernel_can_run_graph(
     model: torch.nn.Module, forward_batch: ForwardBatch
 ) -> bool:
     installed = _installed(model)
-    if installed is None or not _decode_entry_kind(installed.built):
+    if (
+        installed is None
+        or installed.tensor_entry is None
+        or not _decode_entry_kind(installed.built)
+    ):
         return True
     return installed.tensor_entry.can_run_graph(installed.built, forward_batch)
 
