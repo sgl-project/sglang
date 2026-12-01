@@ -437,7 +437,8 @@ def pre_alloc_fill_len(req: Req) -> int:
 
 
 def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
-    """Downgrade Success → Transferring for requests whose metadata hasn't landed.
+    """Downgrade Success → Transferring for requests whose metadata hasn't landed,
+    and to Failed when the backend dropped one of the request's metadata rows.
 
     Mutates `polls` in-place. Called before all-reduce so that MIN across TP
     ranks naturally prevents any rank from committing before all ranks are ready.
@@ -452,6 +453,10 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
             ].item()
             if actual_room == 0:
                 polls[i] = int(KVPoll.Transferring)
+            elif decode_req.kv_receiver.dropped_aux_row():
+                # The room marker landed after a row the receiver had cached
+                # Success for was dropped, so the row holds stale data.
+                polls[i] = int(KVPoll.Failed)
 
 
 def kv_layout_signature(kv_args: KVArgs) -> int:

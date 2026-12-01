@@ -45,6 +45,7 @@ from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
+    _apply_metadata_gate,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     get_qsa_pending_state_indices,
@@ -3020,6 +3021,27 @@ class TestAscendHybridLayerSplitMetadata(CustomTestCase):
         )
         with patch("sglang.srt.mem_cache.memory_pool._is_npu", True):
             self.assertEqual(pool.get_kv_layer_ids(), [])
+
+
+class TestMetadataGateDroppedAuxRow(CustomTestCase):
+    def test_gate_fails_a_room_whose_aux_row_was_dropped(self):
+        """A receiver that cached Success must not commit a dropped row once the
+        room marker lands."""
+        buffers = SimpleNamespace(bootstrap_room=torch.tensor([[9], [9], [0]]))
+        decode_reqs = [
+            SimpleNamespace(
+                req=SimpleNamespace(bootstrap_host="127.0.0.1"),
+                metadata_buffer_index=index,
+                kv_receiver=SimpleNamespace(dropped_aux_row=lambda d=dropped: d),
+            )
+            for index, dropped in enumerate((False, True, True))
+        ]
+        polls = [int(KVPoll.Success)] * 3
+        _apply_metadata_gate(polls, decode_reqs, buffers)
+        self.assertEqual(
+            polls,
+            [int(KVPoll.Success), int(KVPoll.Failed), int(KVPoll.Transferring)],
+        )
 
 
 if __name__ == "__main__":
