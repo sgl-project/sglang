@@ -759,10 +759,14 @@ class Scheduler(
         # so the registry is accepting once this returns.) Must also precede
         # the request receiver, which reads self.recv_from_tokenizer to pick
         # its ingress transport.
-        self.maybe_init_rust_server(port_args)
+        track_pd_shutdown = self.maybe_init_rust_server(port_args)
 
         # Init prefill-decodedisaggregation
         self.init_disaggregation()
+        if track_pd_shutdown:
+            kv_manager = self._pd_drain_kv_manager()
+            assert kv_manager is not None
+            kv_manager.enable_shutdown_drain()
 
         # Init overlap schedule
         self.init_overlap()
@@ -2709,23 +2713,28 @@ class Scheduler(
             and get_parallel().attn_cp_rank == 0
         )
 
+    def _pd_drain_kv_manager(self):
+        queue = (
+            self.disagg_prefill_bootstrap_queue
+            if self.disaggregation_mode == DisaggregationMode.PREFILL
+            else self.disagg_decode_prealloc_queue
+        )
+        return queue.kv_manager if queue is not None else None
+
     def _pd_drain_scheduler_idle(self) -> bool:
         """Prefill/Decode drain quiescence: ``is_fully_idle`` plus every
         request list empty, including lists that idle skips (PD_HELD,
         DEFERRED) so a held or deferred request cannot close the listener."""
         if not self.is_fully_idle(require_empty_request_lists=True):
             return False
-        queue = (
-            self.disagg_prefill_bootstrap_queue
-            if self.disaggregation_mode == DisaggregationMode.PREFILL
-            else self.disagg_decode_prealloc_queue
-        )
-        return queue is not None and queue.kv_manager.is_shutdown_quiescent()
+        kv_manager = self._pd_drain_kv_manager()
+        return kv_manager is not None and kv_manager.is_shutdown_quiescent()
 
-    def maybe_init_rust_server(self, port_args: PortArgs) -> None:
+    def maybe_init_rust_server(self, port_args: PortArgs) -> bool:
         """Start the embedded Rust server (rank 0) if ``SGLANG_RUST_SERVER`` is
         set, and point the ingress receiver at it. All the plumbing lives in
-        ``RustServer`` (scheduler_components/rust_scheduler.py)."""
+        ``RustServer`` (scheduler_components/rust_scheduler.py). Return whether
+        to enable native P/D shutdown tracking once KV managers exist."""
 
         hosts_listener = self._hosts_rust_server()
         # A collective: every rank takes part so the listener ranks learn
@@ -2745,14 +2754,14 @@ class Scheduler(
             # Always define the attribute: init_output_streamer and the
             # process_input_requests hook read self.rust_server unconditionally.
             self.rust_server = None
-            return
+            return False
 
-        rust_server = self.get_rust_server_class().launch(
-            self, frontend_cpu_share=frontend_cpu_share
-        )
         # Prefill/Decode only: the native drain waits for a fresh idle report
         # that includes PD_HELD / DEFERRED (is_fully_idle skips those lists).
         pd_serving = supports_pd_shutdown_drain()
+        rust_server = self.get_rust_server_class().launch(
+            self, frontend_cpu_share=frontend_cpu_share
+        )
         rust_server.install_sigterm_drain(
             notify=drain_notify_name(port_args.instance_id),
             hold_drain_end=self._holds_rust_drain_end(),
@@ -2767,6 +2776,7 @@ class Scheduler(
         self.idle_sleeper = RustServerIdleSleeper(
             rust_server, can_empty_cache=lambda: not self.pause_state.paused
         )
+        return pd_serving
 
     def dump_requests_before_crash(self) -> None:
         """The embedded Rust server's ``--crash-dump-folder`` dump, written

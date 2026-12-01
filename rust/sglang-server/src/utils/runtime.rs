@@ -223,9 +223,10 @@ impl Runtime {
     pub fn recv_requests(&self, max: usize) -> Vec<crate::message::request::SchedulerRequest> {
         // Popped requests still hold their pipeline guards until this returns.
         let requests = self.to_scheduler_rx.drain(max);
-        if requests
-            .iter()
-            .any(|request| request.pipeline_guard.is_some())
+        if self.core.tracks_scheduler_idle()
+            && requests
+                .iter()
+                .any(|request| request.pipeline_guard.is_some())
         {
             self.core.report_scheduler_idle(false);
         }

@@ -159,11 +159,7 @@ impl DrainState {
     /// after the drain began. Ignored for unified serving and for
     /// force/unhealthy drains.
     pub(crate) fn report_scheduler_idle(&self, idle: bool) {
-        if !self.requires_scheduler_idle
-            || !self.is_draining()
-            || self.is_latched()
-            || self.scheduler_idle.load(Ordering::SeqCst) == idle
-        {
+        if !self.tracks_scheduler_idle() || self.scheduler_idle.load(Ordering::SeqCst) == idle {
             return;
         }
         let admission = self.admission_guard();
@@ -175,6 +171,10 @@ impl DrainState {
         if changed {
             self.changed.notify_waiters();
         }
+    }
+
+    pub(crate) fn tracks_scheduler_idle(&self) -> bool {
+        self.requires_scheduler_idle && self.is_draining() && !self.is_latched()
     }
 
     fn invalidate_scheduler_idle(&self) {

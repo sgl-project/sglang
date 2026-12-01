@@ -2,11 +2,7 @@
 
 import json
 import os
-import shutil
-import subprocess
-import tempfile
 import unittest
-from pathlib import Path
 
 import grpc
 import requests
@@ -27,35 +23,42 @@ from sglang.test.test_utils import (
 register_cuda_ci(est_time=80, stage="extra-a", runner_config="1-gpu-small")
 
 
+def _shutdown_messages():
+    definition = descriptor_pb2.FileDescriptorProto(
+        name="shutdown.proto", package="sglang.api.v1", syntax="proto3"
+    )
+    field = descriptor_pb2.FieldDescriptorProto
+    shapes = (
+        ("ShutdownRequest", [("expected_instance_id", field.TYPE_STRING)]),
+        (
+            "ShutdownResponse",
+            [
+                ("instance_id", field.TYPE_STRING),
+                ("accepted", field.TYPE_BOOL),
+                ("already_requested", field.TYPE_BOOL),
+            ],
+        ),
+    )
+    for name, fields in shapes:
+        message = definition.message_type.add(name=name)
+        for number, (key, kind) in enumerate(fields, 1):
+            message.field.add(
+                name=key, number=number, type=kind, label=field.LABEL_OPTIONAL
+            )
+    pool = descriptor_pool.DescriptorPool()
+    pool.Add(definition)
+    return tuple(
+        message_factory.GetMessageClass(
+            pool.FindMessageTypeByName(f"sglang.api.v1.{name}")
+        )
+        for name, _ in shapes
+    )
+
+
 @unittest.skipUnless(is_rust_server_built(), "embedded Rust server extension not built")
-@unittest.skipUnless(shutil.which("protoc"), "protoc not installed")
 class TestNativeShutdown(CustomTestCase):
     def test_rpc_waits_for_open_generation_then_launcher_exits(self):
-        proto_root = Path(__file__).resolve().parents[3] / "proto"
-        with tempfile.TemporaryDirectory() as directory:
-            descriptors = Path(directory) / "shutdown.pb"
-            subprocess.run(
-                [
-                    "protoc",
-                    "-I",
-                    str(proto_root),
-                    f"--descriptor_set_out={descriptors}",
-                    str(proto_root / "sglang/api/v1/shutdown.proto"),
-                ],
-                check=True,
-                timeout=30,
-            )
-            (definition,) = descriptor_pb2.FileDescriptorSet.FromString(
-                descriptors.read_bytes()
-            ).file
-        pool = descriptor_pool.DescriptorPool()
-        pool.Add(definition)
-        request_type = message_factory.GetMessageClass(
-            pool.FindMessageTypeByName("sglang.api.v1.ShutdownRequest")
-        )
-        response_type = message_factory.GetMessageClass(
-            pool.FindMessageTypeByName("sglang.api.v1.ShutdownResponse")
-        )
+        request_type, response_type = _shutdown_messages()
         port = find_available_port(30001)
         engine = popen_launch_server(
             DEFAULT_SMALL_MODEL_NAME_FOR_TEST,

@@ -199,7 +199,7 @@ class TestMooncakeAbortNotification(
 
     def test_partial_chunk_then_cancel_does_not_strand_shutdown(self):
         manager = _manager()
-        manager._track_partial_room_quiescence = True
+        manager.enable_shutdown_drain()
         self._prepare_worker(manager)
         completed = []
 

@@ -580,7 +580,8 @@ pub struct Request {
     pub kind: RequestKind,
     /// Prefill/Decode pipeline drain guard: follows this request through
     /// Intake/Tokenizer/MM and into [`SchedulerRequest`] until native
-    /// `recv_requests` hands it to Python. `None` outside P/D serving.
+    /// `recv_requests` hands it to Python. Only generation requests on
+    /// engines with the native P/D drain gate carry a guard.
     pub(crate) pipeline_guard: Option<crate::utils::inflight::InFlight>,
 }
 

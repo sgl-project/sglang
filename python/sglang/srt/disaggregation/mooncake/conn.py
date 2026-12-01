@@ -378,6 +378,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_deferred_decode_kv_release = True
     _track_partial_room_quiescence = False
 
+    def enable_shutdown_drain(self) -> None:
+        self._track_partial_room_quiescence = True
+
     def __init__(
         self,
         args: KVArgs,
@@ -392,10 +395,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             enable_custom_mem_pool, custom_mem_pool_type
         )
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
-        if envs.SGLANG_RUST_SERVER.get():
-            from sglang.srt.rust_server.config import supports_pd_shutdown_drain
-
-            self._track_partial_room_quiescence = supports_pd_shutdown_drain()
         self.init_engine()
         self.transport = MooncakeTransport(engine=self.engine)
         # Staging rings and DCP pack buffers by base address: they reach

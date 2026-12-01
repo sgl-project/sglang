@@ -297,6 +297,10 @@ impl CoreHandle {
         self.inner.drain.report_scheduler_idle(idle);
     }
 
+    pub(crate) fn tracks_scheduler_idle(&self) -> bool {
+        self.inner.drain.tracks_scheduler_idle()
+    }
+
     /// Set the graceful-close timeout once, at boot; the first value wins.
     pub(crate) fn set_graceful_close_timeout(&self, timeout: Duration) {
         let _ = self.inner.graceful_close_timeout.set(timeout);
@@ -376,8 +380,8 @@ impl CoreHandle {
         generation: Option<Generation>,
     ) -> Result<RuntimeCall, CoreError> {
         let generation_work = matches!(kind, RequestKind::Generate(_));
-        // Read-only control and tokenization calls do not own scheduler KV or
-        // start a new generation. Polling must not move the quiescence deadline.
+        // Non-generation requests do not start generation work. Polling must
+        // not move the quiescence deadline.
         let pipeline_guard = (generation_work
             && self.inner.is_disaggregation
             && self.inner.metadata.deployment_info.pd_shutdown_supported)

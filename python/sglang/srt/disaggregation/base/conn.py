@@ -164,6 +164,10 @@ class BaseKVManager(ABC):
     enable_deferred_decode_kv_release: bool = False
     supports_host_destination: bool = False
 
+    def enable_shutdown_drain(self) -> None:
+        """Enable backend tracking needed by native P/D shutdown."""
+        raise NotImplementedError("This backend does not support P/D shutdown drain")
+
     def is_shutdown_quiescent(self) -> bool:
         """Whether backend work outside scheduler lists has provably settled.
         Native P/D Shutdown is opt-in; an unknown backend supplies no proof.
