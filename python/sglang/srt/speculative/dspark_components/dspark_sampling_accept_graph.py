@@ -40,14 +40,13 @@ import torch
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import RejectionNoise
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.sampling.sampling_pipeline import VerifyRoute
+from sglang.srt.sampling.verify_accept import ChainAccept
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
-    AcceptOuts,
     DsparkVerifyEpilogue,
     StaticVerifyIO,
     accept_draft_tokens,
-    build_accept_outs,
+    build_chain_accept,
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 
@@ -94,9 +93,9 @@ def sampling_accept_commit_lens(
         draft_block=draft_block,
         # params.temperatures is the batch's, clamped at 1e-5
         # (resolve_draft_params_by_slot).
+        # Default facts: only steps without logit edits or truncated sampling
+        # reach here.
         sampling_info=GraphSamplingInfo(temperatures=params.temperatures[:bs]),
-        # Only steps without logit adjustments or truncated sampling reach here.
-        route=VerifyRoute(adjusts_logits=False, need_truncated_sampling=False),
         draft_input=None,
         gamma=stride - 1,
         verify_num_draft_tokens=stride,
@@ -107,7 +106,7 @@ def sampling_accept_commit_lens(
     if epilogue.simulated_correct_len is not None:
         bonus = epilogue.sim_bonus(io.logits, bs).to(bonus.dtype).view_as(bonus)
         bonus_logits = None
-    commit_lens = build_accept_outs(
+    commit_lens = build_chain_accept(
         correct_len=correct_len,
         bonus=bonus,
         cap_trim_lens=cap_trim_lens,
@@ -159,7 +158,7 @@ class DsparkSamplingAcceptGraph:
         # Set by run(): whether this step's region committed the engram history.
         self.committed_engram = False
 
-    def run(self, *, bs: int, target_logits: torch.Tensor) -> Optional[AcceptOuts]:
+    def run(self, *, bs: int, target_logits: torch.Tensor) -> Optional[ChainAccept]:
         """This step's accept through the region, or None when the step must take the
         eager path. Reads only host state every TP rank holds identically."""
         if self.disabled:
