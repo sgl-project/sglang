@@ -353,8 +353,9 @@ def test_fnuz_compatible_rejects_nan_bytes_and_top_scales():
 @pytest.mark.skipif(not _GFX942, reason="the FNUZ tile is gfx942's path")
 @pytest.mark.parametrize("tokens", [1, 8, 60, 300])
 def test_expert_gemm_fnuz_matches_software_bitwise(tokens):
-    """On weights fnuz_compatible accepts (with -0 bytes), the expert GEMM through the
-    FNUZ tile is bitwise the software dequantization's, at decode and prefill tiles."""
+    """On weights fnuz_compatible accepts (with -0 bytes, and a column of only -0), the
+    expert GEMM through the FNUZ tile is bitwise the software dequantization's, at
+    decode and prefill tiles."""
     from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
     from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
 
@@ -362,6 +363,7 @@ def test_expert_gemm_fnuz_matches_software_bitwise(tokens):
     nexp, num_experts, n, k, top_k, start = 16, 64, 512, 1024, 8, 16
     w = (torch.randn(nexp, n, k, device="cuda") * 8).to(torch.float8_e4m3fn)
     w.view(torch.uint8)[:, :, ::7] = 0x80
+    w.view(torch.uint8)[:, 5] = 0x80  # an output column whose every product is -0
     s = torch.randint(100, 150, (nexp, n, k // 32), device="cuda", dtype=torch.uint8)
     assert experts_hip.fnuz_compatible(w, "weight")
     xq = experts_sm90.fake_quantize_mxfp8(
