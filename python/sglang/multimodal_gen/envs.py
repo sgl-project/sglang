@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     SGLANG_EXTERNAL_MODEL_PACKAGE: str = ""
     SGLANG_DIFFUSION_DISABLE_SP_PAD_MASK: bool = False
     SGLANG_DIFFUSION_DISABLE_STAGE_NAN_CHECK: bool = False
+    SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG: bool = False
     SGLANG_DIFFUSION_DISABLE_MAPPED_COURIER: bool = False
     SGLANG_DIFFUSION_HOST_SPILL_DIR: str = os.path.expanduser(
         "~/.cache/sglang/diffusion/host_spill"
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_TEST_FORCE_HOST_AVAILABLE_GIB: float | None = None
     SGLANG_DIFFUSION_TEST_CAP_DEVICE_MEMORY_GIB: float | None = None
     SGLANG_TEST_NUM_INFERENCE_STEPS: int | None = None
+    SGLANG_DIFFUSION_CI_DIAGNOSTICS: bool = False
     SGLANG_DIFFUSION_STAGE_LOGGING: bool = False
     SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY: bool = False
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS: int = 64
@@ -300,6 +302,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_DIFFUSION_DISABLE_STAGE_NAN_CHECK": _lazy_bool(
         "SGLANG_DIFFUSION_DISABLE_STAGE_NAN_CHECK"
     ),
+    # Encode large compressed PNG outputs with Pillow on one thread instead of
+    # the strip-parallel encoder; pixels are identical either way.
+    "SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG": _lazy_bool(
+        "SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG"
+    ),
     # Select a built-in platform or an installed platform entry point.
     # Empty means automatic plugin activation followed by built-in detection.
     "SGLANG_DIFFUSION_PLATFORM_OVERRIDE": _lazy_str(
@@ -349,6 +356,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_TEST_NUM_INFERENCE_STEPS": _lazy_int("SGLANG_TEST_NUM_INFERENCE_STEPS"),
     # If set, sgl_diffusion will enable stage logging, which will print the time
     # taken for each stage
+    "SGLANG_DIFFUSION_CI_DIAGNOSTICS": _lazy_bool("SGLANG_DIFFUSION_CI_DIAGNOSTICS"),
     "SGLANG_DIFFUSION_STAGE_LOGGING": _lazy_bool("SGLANG_DIFFUSION_STAGE_LOGGING"),
     # Kill-switch for the warmup-calibrated auto residency promotion that runs
     # under `--performance-mode auto` with server warmup. Set to disable the

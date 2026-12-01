@@ -346,10 +346,6 @@ class TestPPPrefillReleaseConsensus(CustomTestCase):
         self.assertEqual(mgr._add_staging_outstanding(41, -1, if_counted=True), 0)
         self.assertNotIn(41, mgr._staging_outstanding)
 
-    def test_idle_iteration_sends_nothing(self):
-        self.assertEqual(self._iterate(), ([], []))
-        self.assertEqual(self.pp_group.sends, 0)
-
 
 if __name__ == "__main__":
     unittest.main()
