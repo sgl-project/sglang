@@ -34,10 +34,28 @@ def install_transport_hooks():
 
     original_get_kv_class = utils.get_kv_class
     original_init = mooncake_transfer_engine.maybe_init_shared_mooncake_transfer_engine
+    fake_manager = original_get_kv_class(
+        utils.TransferBackend.FAKE, utils.KVClassType.MANAGER
+    )
+
+    class SimulationKVManager(fake_manager):
+        # 默认 early 模式没有延迟 bootstrap 状态，且不会产生 room waiters。
+        deferred_bootstrap = None
+
+        def __init__(
+            self, args, disaggregation_mode, server_args, is_mla_backend=False
+        ):
+            if server_args.disaggregation_decode_allocation_policy != "early":
+                raise ValueError(
+                    "PD simulation requires decode allocation policy 'early'"
+                )
+            super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
 
     def simulated_kv_class(transfer_backend, class_type):
         if class_type == utils.KVClassType.BOOTSTRAP_SERVER:
             return _SimulationBootstrapServer
+        if class_type == utils.KVClassType.MANAGER:
+            return SimulationKVManager
         return original_get_kv_class(utils.TransferBackend.FAKE, class_type)
 
     def maybe_init_engine(*, gpu_id):

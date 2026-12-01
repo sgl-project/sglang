@@ -400,6 +400,8 @@ Requirements:
 - Prefill 的 ServerArgs 仍使用合法的生产后端名称，以保留上游参数校验。
   simulator 启动入口仅在仿真进程中切换为无网络 manager/sender/receiver，
   不初始化真实 Mooncake engine；CPU PD 仿真不需要安装 Mooncake 或 GPU 驱动。
+- `disaggregation_decode_allocation_policy` 仅支持默认的 `early`；
+  `prefill_complete` 的延迟分配与 bootstrap 通知尚未建模，使用时会明确报错。
 - The decode instance always uses the `fake` backend, so decode radix cache is
   unavailable and the whole prompt is transferred.
 

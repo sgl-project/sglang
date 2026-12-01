@@ -25,9 +25,15 @@ def transport_modules(monkeypatch):
         KVARGS="args",
     )
 
+    class FakeManager:
+        def __init__(
+            self, args, disaggregation_mode, server_args, is_mla_backend=False
+        ):
+            self.kv_args = args
+
     def get_kv_class(backend, kind):
         calls.append((backend, kind))
-        return backend, kind
+        return FakeManager if kind == classes.MANAGER else (backend, kind)
 
     def init_engine(*, gpu_id):
         calls.append(("engine", gpu_id))
@@ -69,8 +75,16 @@ def test_simulator_uses_fake_classes_without_engine(transport_modules):
     utils, engine, mode, calls, _, _ = transport_modules
     disaggregation.install_transport_hooks()
     disaggregation.install_transport_hooks()
-    for kind in ("args", "manager", "sender", "receiver"):
+    for kind in ("args", "sender", "receiver"):
         assert utils.get_kv_class("mooncake", kind) == ("fake", kind)
+    manager_class = utils.get_kv_class("mooncake", "manager")
+    manager = manager_class(
+        "args",
+        "prefill",
+        SimpleNamespace(disaggregation_decode_allocation_policy="early"),
+    )
+    assert manager.kv_args == "args"
+    assert manager.deferred_bootstrap is None
     bootstrap = utils.get_kv_class("mooncake", "bootstrap")(host="localhost", port=0)
     bootstrap.shutdown()
     for role in ("prefill", "decode"):
@@ -80,6 +94,22 @@ def test_simulator_uses_fake_classes_without_engine(transport_modules):
     mode.disaggregation_mode = "null"
     engine.maybe_init_shared_mooncake_transfer_engine(gpu_id=0)
     assert calls[-1] == ("engine", 0)
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_simulated_manager_rejects_unmodelled_allocation(transport_modules, role):
+    utils, _, _, _, original, _ = transport_modules
+    original_manager = original("fake", "manager")
+    disaggregation.install_transport_hooks()
+    manager_class = utils.get_kv_class("mooncake", "manager")
+    assert issubclass(manager_class, original_manager)
+    assert not hasattr(original_manager, "deferred_bootstrap")
+    with pytest.raises(ValueError, match="decode allocation policy 'early'"):
+        manager_class(
+            None,
+            role,
+            SimpleNamespace(disaggregation_decode_allocation_policy="prefill_complete"),
+        )
 
 
 @pytest.mark.parametrize("method", ["_poll_with_metadata_gate", "_poll_with_staging"])
