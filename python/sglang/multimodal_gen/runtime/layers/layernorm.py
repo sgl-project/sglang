@@ -4,6 +4,7 @@
 # Adapted from vllm: https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/model_executor/layers/layernorm.py
 """Custom normalization layers."""
 
+import functools
 from typing import Optional, Tuple, Union
 
 import torch
@@ -103,6 +104,26 @@ if not _is_cpu:
     from sglang.kernels.ops.diffusion import norm_infer, rms_norm_fn
 
 _QK_NORM_ROPE_DICT: dict[tuple[int, bool], RotaryEmbedding] = {}
+
+
+@functools.lru_cache(maxsize=None)
+def _has_sgl_kernel_op(name: str) -> bool:
+    try:
+        import sgl_kernel  # noqa: F401
+    except ImportError:
+        available = False
+    else:
+        available = hasattr(torch.ops.sgl_kernel, name)
+    if not available:
+        from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+        init_logger(__name__).warning(
+            "torch.ops.sgl_kernel.%s is missing from this sgl-kernel build. "
+            "This layer will use the native path. On a GPU host, platform "
+            "detection may have fallen back to CPU.",
+            name,
+        )
+    return available
 
 
 # Copied and adapted from sglang
@@ -871,15 +892,21 @@ class _ScaleResidualNormScaleShift(CustomOp):
         shift: torch.Tensor,
         scale: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        weight = getattr(self.norm, "weight", None)
-        bias = getattr(self.norm, "bias", None)
-
         if isinstance(gate, torch.Tensor):
             gate_tensor = gate
         elif gate == 1:
             gate_tensor = None
         else:
             return self.forward_native(residual, x, gate, shift, scale)
+
+        if not _has_sgl_kernel_op("fused_scale_residual_norm_scale_shift_cpu"):
+            modulated, residual_output = self.forward_native(
+                residual, x, gate, shift, scale
+            )
+            return modulated.to(x.dtype), residual_output.to(x.dtype)
+
+        weight = getattr(self.norm, "weight", None)
+        bias = getattr(self.norm, "bias", None)
 
         scale = expand_scale_shift_cpu_param(scale, x)
         shift = expand_scale_shift_cpu_param(shift, x)
@@ -1040,6 +1067,9 @@ class _NormScaleShift(CustomOp):
         shift: torch.Tensor,
         scale: torch.Tensor,
     ) -> torch.Tensor:
+        if not _has_sgl_kernel_op("fused_norm_scale_shift_cpu"):
+            return self.forward_native(x, shift, scale)
+
         weight = getattr(self.norm, "weight", None)
         bias = getattr(self.norm, "bias", None)
 
