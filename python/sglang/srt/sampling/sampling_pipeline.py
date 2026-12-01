@@ -10,9 +10,10 @@ Two entries run it:
   in one call;
 - verify: `SamplingPipeline.plan_verify` returns a `VerifyStep` before the
   target forward launches; its facts pick the verify's fast paths. After the
-  launch the verify worker calls `build_row_inputs`, the stages
-  (`VerifyStep.adjust`, inside `eagle_sample` for a tree), its accept core,
-  and `commit`.
+  launch a tree verify (EAGLE, NGRAM) makes one call, `VerifyStep.run`, which
+  takes its accept core as a function; a chain verify (DFlash, DSpark) calls
+  `build_row_inputs`, the stages (`VerifyStep.adjust`), its accept core, the
+  first-row restriction (`restrict_chain_accept_to_first_row`), and `commit`.
 
 Each stage reads its step state from `SamplingBatchInfo`, which the scheduler
 builds at each launch (`set_step_state`). A verify differs only in what each
@@ -25,9 +26,10 @@ and the grammar mask.
 
 Each entry probes the model's logits for NaN before the stages, where no mask
 can hide a NaN yet: decode in `SamplingPipeline.sample`, verify (a vocab shard
-included) in `VerifyStep.build_row_inputs`. The sanitize, which heals NaN and
-inf only under SGLANG_SANITIZE_NAN_LOGITS, ends the stages on every path; in
-that mode the `sanitize` fact turns off the fast paths that skip the stages.
+included) in `VerifyStep.build_row_inputs`; `VerifyStep.run` also probes them for
+inf. The sanitize, which heals NaN and inf only under SGLANG_SANITIZE_NAN_LOGITS,
+ends the stages on every path; in that mode the `sanitize` fact turns off the
+fast paths that skip the stages.
 """
 
 from __future__ import annotations
@@ -44,9 +46,16 @@ from sglang.srt.sampling.custom_logit_processor import (
     apply_custom_logit_processor,
     first_row_only_indices,
 )
-from sglang.srt.sampling.grammar_mask import apply_grammar_mask
+from sglang.srt.sampling.grammar_mask import (
+    apply_grammar_mask,
+    build_grammar_vocab_mask,
+)
 from sglang.srt.sampling.logit_bias import apply_logit_bias
-from sglang.srt.utils.async_probe import maybe_detect_nan, sanitize_nan_logits
+from sglang.srt.utils.async_probe import (
+    maybe_detect_inf,
+    maybe_detect_nan,
+    sanitize_nan_logits,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.constrained.base_grammar_backend import GrammarMask
@@ -312,6 +321,34 @@ class VerifyStep(msgspec.Struct):
     def needs_host_tree(self) -> bool:
         return self.facts.grammar or self.facts.custom_logit_processor
 
+    def run(
+        self,
+        logits_output: LogitsProcessorOutput,
+        *,
+        tree: EagleVerifyInput,
+        host_tree: Optional[HostVerifyTree],
+        barrier: Optional[Callable[[], None]],
+        accept_core: Callable[[torch.Tensor, SamplingBatchInfo], VerifyAccept],
+    ) -> VerifyAccept:
+        """`accept_core(logits, sampling_info)` gets the stages' output when a stage
+        edits the logits (full logits, a vocab shard gathered first), else the
+        model's logits (possibly a shard) and the batch's sampling info."""
+        self.build_row_inputs(host_tree, logits_output=logits_output, barrier=barrier)
+        maybe_detect_inf(logits_output.next_token_logits, "verify: target model logits")
+        batch = self.batch
+        logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
+        if self.facts.edits_logits and not batch.forward_mode.is_idle():
+            draft_tokens = tree.draft_token.reshape(
+                len(batch.seq_lens), tree.draft_token_num
+            )
+            logits, sampling_info = self.adjust(
+                logits_output.gather_vocab_shard(), draft_tokens, tree=tree
+            )
+        result = accept_core(logits, sampling_info)
+        self.restrict_tree_accept_to_first_row(result.accept_lens, result.accept_index)
+        self.commit(result, logits_output=logits_output)
+        return result
+
     def build_row_inputs(
         self,
         tree: Optional[HostVerifyTree],
@@ -324,9 +361,6 @@ class VerifyStep(msgspec.Struct):
         maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
         if tree is None:
             return
-        # Lazy: spec_utils imports the scheduler stack.
-        from sglang.srt.speculative.spec_utils import build_grammar_vocab_mask
-
         batch = self.batch
         if self.facts.grammar:
             self.grammar_mask = build_grammar_vocab_mask(
