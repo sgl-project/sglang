@@ -50,11 +50,16 @@ that collisions are impossible.
   `--trust-mm-content-hashes` disabled for untrusted clients; enabling it allows
   preprocessing-cache lookup before verifying the supplied media.
 - Embedding caching and batch deduplication retain the full identity. KV caching
-  namespaces each request by its ordered media identities and `cache_salt`, so a
-  short placeholder collision cannot reuse another image's KV state. Requests
-  with identical media can still share prefixes; requests with different media
-  do not share even their common text prefix. This can increase prefill cost for
-  workloads with long shared instructions and changing images.
+  keeps only `cache_salt` when every pad-sentinel token in the prompt lies in a
+  span of the request's own media, padded with the four 62-bit sentinels derived
+  from that media's identity (spans of at least four tokens). The padded prompt
+  then separates different media: requests share their common text prefix and
+  earlier media, and a turn that appends an image reuses the previous turn; the
+  first token of a span is separated by one 62-bit sentinel. Otherwise KV caching
+  namespaces the request by its ordered media identities and `cache_salt`, so a
+  short placeholder collision cannot reuse another image's KV state; sentinel
+  tokens without matching media get a namespace of their own. Set
+  `SGLANG_FORCE_MM_KV_NAMESPACE=1` to namespace every multimodal request.
 - Pin model revisions when sharing encoder caches. Clear caches or restart when
   replacing weights or processor implementations in place; a configuration
   fingerprint is not a checksum of all model weights.

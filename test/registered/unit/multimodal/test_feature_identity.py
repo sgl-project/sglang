@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.mm_utils import get_new_expanded_mm_items, hash_feature_digest
 from sglang.srt.managers.req import Req
@@ -192,6 +193,8 @@ class TestFeatureIdentity(CustomTestCase):
                 # Simulate a short sentinel collision; full identities differ.
                 b.pad_values = (a.pad_values[0], *b.pad_values[1:])
                 b.pad_value = b.pad_values[0]
+                # Real spans, so b's overridden sentinels must fail the identity check.
+                a.offsets = b.offsets = [(text_len, text_len + media_len - 1)]
                 keys = []
                 for index, item in enumerate((a, b, a)):
                     req = Req(
@@ -230,6 +233,98 @@ class TestFeatureIdentity(CustomTestCase):
                     core.match_prefix(MatchPrefixParams(key=keys[2])).device_prefix_len,
                     cached_len,
                 )
+
+    def test_appended_media_reuses_prefix_when_padding_binds_identity(self):
+        """A turn that appends an image must reuse the previous turn's KV.
+
+        Media whose padding cannot carry its full identity, or the force flag,
+        falls back to the media namespace and forfeits that reuse.
+        """
+        cases = (
+            # (padding, media_len) of the first and appended item, force, reused
+            ((("wide", 32), ("wide", 32)), False, True),
+            ((("wide", 32), ("wide", 32)), True, False),
+            ((("wide", 32), ("wide", 1)), False, False),
+            ((("wide", 32), ("scalar", 32)), False, False),
+        )
+        grid = itertools.product(("python", "rust"), (1, 16), cases)
+        for backend, page_size, (layout, force, reused) in grid:
+            with self.subTest(
+                backend=backend, page=page_size, layout=layout, force=force
+            ):
+                items = (_item(torch.zeros(8)), _item(torch.ones(8)))
+                turns, ids = [], []
+                for marker, (item, (padding, media_len)) in enumerate(
+                    zip(items, layout)
+                ):
+                    item.set_pad_value()
+                    start = len(ids) + 16
+                    item.offsets = [(start, start + media_len - 1)]
+                    media = (
+                        item.padding_sequence(media_len)
+                        if padding == "wide"
+                        else [item.pad_value] * media_len
+                    )
+                    ids = ids + [marker + 1] * 16 + media + [marker + 3] * 16
+                    turns.append((ids, list(items[: marker + 1])))
+                keys = []
+                with envs.SGLANG_FORCE_MM_KV_NAMESPACE.override(force):
+                    for index, (turn_ids, turn_items) in enumerate(turns):
+                        req = Req(
+                            rid=str(index),
+                            origin_input_text=None,
+                            origin_input_ids=turn_ids,
+                            sampling_params=SamplingParams(),
+                            cache_salt="tenant",
+                        )
+                        req.extend_image_inputs(MultimodalInputs(mm_items=turn_items))
+                        keys.append(
+                            RadixKey(
+                                array("q", req.origin_input_ids),
+                                cache_salt=req.cache_salt,
+                            )
+                        )
+                if reused:
+                    # Skipping the media namespace must keep tenant isolation.
+                    self.assertEqual({key.cache_salt for key in keys}, {"tenant"})
+                core = _tree_core(backend, page_size=page_size)
+                cached_len = len(keys[0]) // page_size * page_size
+                _pump_insert(
+                    core, InsertParams(key=keys[0], value=torch.arange(cached_len))
+                )
+                self.assertEqual(
+                    core.match_prefix(MatchPrefixParams(key=keys[1])).device_prefix_len,
+                    cached_len if reused else 0,
+                )
+
+    def test_unowned_sentinel_ids_never_share_the_user_namespace(self):
+        """KV stored under an item's sentinels must be computed from that item.
+
+        A prompt carrying sentinels without owning the item (raw client ids, an
+        append to an aborted session turn) must stay out of the item's namespace.
+        """
+        x, y = _item(torch.zeros(8)), _item(torch.ones(8))
+        x.set_pad_value()
+        y.set_pad_value()
+        x.offsets, y.offsets = [(16, 47)], [(64, 95)]
+        owned = [1] * 16 + x.padding_sequence(32) + [2] * 16
+        foreign = owned + y.padding_sequence(32) + [3] * 16
+
+        def salt(ids, items):
+            req = Req(
+                rid="r",
+                origin_input_text=None,
+                origin_input_ids=ids,
+                sampling_params=SamplingParams(),
+                cache_salt="tenant",
+            )
+            if items:
+                req.extend_image_inputs(MultimodalInputs(mm_items=items))
+            return req.cache_salt
+
+        self.assertEqual(salt(owned, [x]), "tenant")
+        self.assertNotEqual(salt(owned, []), "tenant")
+        self.assertNotEqual(salt(foreign, [y]), "tenant")
 
     def test_ocr_config_updates_finalized_identity(self):
         keys = []

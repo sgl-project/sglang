@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import logging
+from array import array
 from functools import lru_cache
 from typing import (
     Callable,
@@ -17,12 +18,14 @@ from typing import (
     List,
     Literal,
     Optional,
+    Sequence,
     Tuple,
     TypeAlias,
     Union,
 )
 
 import msgspec
+import numpy as np
 import torch
 
 from sglang.srt.environ import envs
@@ -368,6 +371,40 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
             getattr(proxy, "consumer_count", requested_count),
         )
         return min(requested_count, proxy_count)
+
+
+def padded_prompt_binds_media(
+    input_ids: Optional[Sequence[int]], mm_items: Sequence[MultimodalDataItem]
+) -> bool:
+    """Whether every pad-sentinel id sits in an own item span padded from its identity.
+
+    Only then was all KV stored under those ids computed from the media they name.
+    """
+    if input_ids is None:
+        return not mm_items
+    ids = (
+        np.frombuffer(input_ids, dtype=np.int64)
+        if isinstance(input_ids, array) and input_ids.typecode == "q"
+        else np.asarray(input_ids, dtype=np.int64)
+    )
+    if not mm_items:
+        return ids.size == 0 or int(ids.max()) < MM_PAD_SHIFT_VALUE
+    unbound = ids >= MM_PAD_SHIFT_VALUE
+    for item in mm_items:
+        if not item.offsets:
+            return False
+        # Recompute from the identity so scalar or overridden padding never qualifies.
+        sentinels = np.asarray(_compute_pad_values(item.cache_key), dtype=np.int64)
+        for start, end in item.offsets:
+            span = ids[start : end + 1]
+            if (
+                span.size != end - start + 1
+                or span.size < sentinels.size
+                or not np.array_equal(span, np.resize(sentinels, span.size))
+            ):
+                return False
+            unbound[start : end + 1] = False
+    return not unbound.any()
 
 
 class MultimodalProcessorOutput(
