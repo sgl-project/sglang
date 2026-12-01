@@ -289,11 +289,8 @@ class BlockStored(KVCacheEvent):
     # label] runs of multimodal tokens whose item carried a caller routing
     # label. Labels are routing metadata only and never affect hashes or reuse.
     mm_routing_spans: Optional[list[list[tuple[int, int, str]]]] = None
-    # Who owns the residency. None is the framework's own GPU/host memory;
-    # a storage backend that publishes its own pages
-    # (HiCacheStorage.publishes_kv_events) names itself, so a consumer keeps
-    # the two inventories apart. A consumer that does not understand an owner
-    # must not apply the event to the framework's inventory.
+    # None is the framework's own GPU/host memory; a publishing storage backend
+    # names itself. Consumers that do not know the owner must skip the event.
     ownership: Optional[str] = None
 
 

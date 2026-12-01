@@ -117,15 +117,16 @@ class HiCacheStorageExtraInfo:
     # PP0's entries, kept only where the local backend also opts in. Lookups
     # and other prefetches decide on each rank.
     # Decode-side lookups carry request_id "__storage_hit_query__".
-    # If the backend's publishes_kv_events is True, the writes of a tree
-    # backup and the lookups and reads of a prefetch also carry, independent
-    # of kv_hints:
+    # If the backend's publishes_kv_events is True and this rank's
+    # kv_event_shard is in range, the writes of a tree backup and the reads
+    # (not the lookups) of a prefetch also carry, independent of kv_hints:
     #   "kv_event_metadata": maps each storage page key to the single-page
     #       BlockStored the framework would publish for that page (hash,
     #       parent, token ids, cache salt, LoRA name), without session or
     #       multimodal routing labels. A missing page, or an empty map, means
-    #       "do not advertise that page". Hit queries outside a prefetch,
-    #       decode-offload backups and PP > 1 carry none.
+    #       "do not advertise that page". A prefetch read's map covers its hit
+    #       pages. Decode-offload backups and PP > 1 carry none. In buffer
+    #       mode, only the KV pool's write (with its sidecars) carries it.
     extra_info: Optional[dict] = None
 
 
@@ -439,7 +440,8 @@ class HiCacheStorage(ABC):
     # Which attention shard this rank's events describe, in
     # [0, kv_event_shard_count), and how many shards must all hold a page
     # before it is published. Ranks whose shard is out of range (e.g.
-    # replicas of a shard) are ignored.
+    # replicas of a shard) are ignored, but the publishing rank (attention
+    # TP and CP rank 0) must be in range: its events carry the identities.
     kv_event_shard = 0
     kv_event_shard_count = 1
 

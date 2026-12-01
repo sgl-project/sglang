@@ -121,7 +121,7 @@ class _UnifiedBufferBackupEntry(msgspec.Struct):
     freed at the storage-write ack (host memory is never a cache tier).
     ``keys_by_pool`` are the keys the write stores, learned at the ack.
     ``kv_event_metadata`` is captured at staging, while the node still
-    exists, for a backend that publishes KV events.
+    exists, for intents that make a page ready on a publishing shard.
     """
 
     intent: _UnifiedBackupIntent
@@ -1159,9 +1159,17 @@ class BufferModePipeline:
             lock_params=lock_params,
             occupied_units=occupied_units,
             keys_by_pool=keys_by_pool,
+            # Trailing-window writes (SWA, Mamba) skip identities: the writes that make
+            # a page ready, KV or an all-pages pool beside a logical KV, carry them.
             kv_event_metadata=(
                 cache.storage_kv_event_metadata(snapshot.node_id)
-                if cache.storage_kv_events_enabled
+                if cache.builds_storage_kv_event_metadata
+                and (
+                    intent.pool == PoolName.KV
+                    or any(
+                        t.hit_policy != PoolHitPolicy.TRAILING_PAGES for t in transfers
+                    )
+                )
                 else None
             ),
         )

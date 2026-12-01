@@ -194,11 +194,10 @@ connect-mode publisher, an IPC endpoint or a loopback bind.
 
 The KVCR-owned events go out on the worker's ordinary KV event stream: the
 `/owner/<id>` topic suffix only separates engine incarnations, so any
-subscriber to the configured topic (or to all topics) receives them. Only
-Dynamo's state agent reads their `ownership` today; sgl-router and
-sgl-kv-indexer ignore it and would file KVCR DRAM pages as the worker's own
-HiCache host pages. Do not combine `publish_inventory` with sgl-router KV
-event routing.
+subscriber to the configured topic (or to all topics) receives them.
+sgl-router and sgl-kv-indexer skip events that carry an `ownership`, so they
+keep routing on the worker's own GPU and HiCache pages; Dynamo's state agent
+is what reads them.
 
 What SGLang reports at startup (`scheduler_infos` of the engine):
 
@@ -213,6 +212,10 @@ What SGLang reports at startup (`scheduler_infos` of the engine):
 - `kv_event_sources`: per DP replica, the publisher's endpoint, `topic`
   (the configured topic plus `/owner/<sha256 of the owner>`), `block_size`
   and `format`.
+
+Only the Python engine's `scheduler_infos` carries these: the Rust frontend's
+gRPC `GetServerInfo` reports `kv_event_sources` without `format` and has no
+`kv_hint_sources`, so attach owners from `scheduler_infos`.
 
 Events are `BlockStored`/`BlockRemoved` with `ownership: "kvcr"` and medium
 `CPU_PINNED`, published from KVCR's native residency (not from an acknowledged
@@ -254,8 +257,11 @@ hinted pages from that peer's KVCR DRAM. See Dynamo's SGLang README
 ("KVCR-owned inventory") and router docs ("KV Fetch Hints").
 
 Limits of this version: with remote hints or inventory, each worker runs on one
-node (`--nnodes 1`; peers may be on other hosts) with one tokenizer worker, and
-the backend must be configured at launch (no runtime attach or detach).
+node (`--nnodes 1`; peers may be on other hosts), and the backend must be
+configured at launch (no runtime attach or detach). Dynamo's state agent also
+requires one tokenizer worker for inventory: with `--tokenizer-worker-num` above
+1, Dynamo serves each tokenizer worker as its own router instance (gateway
+mode), and it rejects the attach.
 Inventory is process-local and starts empty: each page is announced once, so
 pages stored before the worker attaches to the state agent stay unknown to the
 router, and a dropped event (a ZMQ sequence gap) stops the inventory until the

@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections import defaultdict, deque
+from typing import Optional
 
 import msgspec
 
@@ -13,57 +15,87 @@ from sglang.srt.disaggregation.kv_events import BlockRemoved, BlockStored
 logger = logging.getLogger(__name__)
 
 
+def page_rows(events: list) -> list[Optional[tuple[int, bool, int]]]:
+    """A shard's events as the (block hash, stored, identity digest) rows it
+    sends the publisher; None marks an event the reducer cannot use."""
+    rows = []
+    for event in events:
+        if isinstance(event, BlockStored) and len(event.block_hashes) == 1:
+            encoded = msgspec.msgpack.encode(event)
+            digest = hashlib.blake2b(encoded, digest_size=8).digest()
+            rows.append((event.block_hashes[0], True, int.from_bytes(digest, "little")))
+        elif isinstance(event, BlockRemoved):
+            rows.extend((block_hash, False, 0) for block_hash in event.block_hashes)
+        else:
+            rows.append(None)
+    return rows
+
+
 class StorageEventReducer:
     """Join per-shard backend residency into one page-level event stream.
 
     A page is stored once every shard in ``range(shard_count)`` holds it and
-    removed as soon as any shard drops it. Input and output events are
-    single-page BlockStored/BlockRemoved as HiCacheStorage.take_kv_events
-    describes; stores are ordered parent before child.
+    removed as soon as any shard drops it. Shards report page_rows(); the
+    publisher's own shard also passes its events, single-page
+    BlockStored/BlockRemoved as HiCacheStorage.take_kv_events describes, whose
+    identities are published. The stores of one update are ordered parent
+    before child.
 
     Fails closed: an event it cannot use is dropped, and a page whose shards
-    disagree on its identity is withheld (and removed if it was published)
-    until every shard has dropped it. Either is logged, not raised, since this
-    runs on the scheduler thread; only cyclic prefix metadata, which no tree
-    can produce, raises.
+    disagree on its identity digest is withheld (and removed if it was
+    published) until every shard has dropped it. Each cause is logged once,
+    not raised, since this runs on the scheduler thread; only cyclic prefix
+    metadata, which no tree can produce, raises.
     """
 
     def __init__(self, shard_count: int):
         self.shard_count = shard_count
         self._resident = {}
+        # The publisher's own identity of each page; shards compare digests.
         self._metadata = {}
+        self._digests = {}
         self._published = set()
         self._conflicted = set()
-        self._warned = False
+        self._warned = set()
 
-    def _warn(self, message: str) -> None:
-        if not self._warned:
-            self._warned = True
-            logger.warning("%s; withholding the affected pages.", message)
+    def _warn(self, cause: str) -> None:
+        if cause not in self._warned:
+            self._warned.add(cause)
+            logger.warning("%s; withholding the affected pages (logged once).", cause)
 
-    def update(self, batches: dict[int, list]) -> list:
-        if set(batches) != set(range(self.shard_count)):
-            # Fixed by the topology, so this is a bug, not a runtime condition.
+    def update(
+        self, rows_by_shard: dict[int, list], *, local_shard: int, local_events: list
+    ) -> list:
+        # Fixed by the topology, so these are bugs, not runtime conditions.
+        if set(rows_by_shard) != set(range(self.shard_count)):
             raise ValueError("Storage inventory does not cover every attention shard")
+        if local_shard not in rows_by_shard:
+            raise ValueError("The storage inventory publisher has no shard")
+        # The publisher's rows come from its own events, so each store has its identity.
+        rows_by_shard = {**rows_by_shard, local_shard: page_rows(local_events)}
+        local_stores = {
+            event.block_hashes[0]: event
+            for event in local_events
+            if isinstance(event, BlockStored) and len(event.block_hashes) == 1
+        }
         touched = set()
-        for shard, events in batches.items():
-            for event in events:
-                if not isinstance(event, (BlockStored, BlockRemoved)) or (
-                    isinstance(event, BlockStored) and len(event.block_hashes) != 1
-                ):
+        for shard, rows in rows_by_shard.items():
+            for row in rows:
+                if row is None:
                     self._warn("Unsupported storage inventory event")
                     continue
-                for block_hash in event.block_hashes:
-                    touched.add(block_hash)
-                    resident = self._resident.setdefault(block_hash, set())
-                    if isinstance(event, BlockStored):
-                        previous = self._metadata.setdefault(block_hash, event)
-                        if previous != event:
-                            self._warn("Attention shards disagree on page metadata")
-                            self._conflicted.add(block_hash)
-                        resident.add(shard)
-                    else:
-                        resident.discard(shard)
+                block_hash, is_stored, digest = row
+                touched.add(block_hash)
+                resident = self._resident.setdefault(block_hash, set())
+                if not is_stored:
+                    resident.discard(shard)
+                    continue
+                if self._digests.setdefault(block_hash, digest) != digest:
+                    self._warn("Attention shards disagree on page metadata")
+                    self._conflicted.add(block_hash)
+                if shard == local_shard:
+                    self._metadata.setdefault(block_hash, local_stores[block_hash])
+                resident.add(shard)
         result = []
         for block_hash in sorted(touched):
             resident = self._resident[block_hash]
@@ -95,9 +127,10 @@ class StorageEventReducer:
             if not resident:
                 del self._resident[block_hash]
                 self._metadata.pop(block_hash, None)
+                self._digests.pop(block_hash, None)
                 self._conflicted.discard(block_hash)
-        # Native completions may arrive out of order. A trie consumer must see
-        # each parent before its newly stored children, independent of hash order.
+        # Out-of-order completions: parent first lets the recorder coalesce a chain.
+        # An orphan still publishes; Dynamo indexes kvcr pages by (parent, page) edge.
         stores = {
             event.block_hashes[0]: event
             for event in result

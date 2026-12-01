@@ -942,7 +942,7 @@ class KVCRStore(HiCacheStorage):
         if self._inventory is None:
             yield
             return
-        extra = getattr(extra_info, "extra_info", None) or {}
+        extra = (extra_info.extra_info if extra_info is not None else None) or {}
         retained = self._inventory.register(
             extra.get("kv_event_metadata") or {}, blocks
         )

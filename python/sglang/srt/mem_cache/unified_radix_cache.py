@@ -87,7 +87,7 @@ from sglang.srt.mem_cache.kv.plan import (
 )
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
-from sglang.srt.mem_cache.storage_events import StorageEventReducer
+from sglang.srt.mem_cache.storage_events import StorageEventReducer, page_rows
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.unified_cache.cache_action import (
@@ -188,9 +188,8 @@ COMPONENT_REGISTRY: dict[str, type[TreeComponent]] = {
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
 
-# A drain is an object gather over the attention groups whatever its size, so
-# residency events coalesce for up to this long instead of gathering on every
-# step that has some.
+# A drain is an object gather over the attention groups whatever its size,
+# so residency events coalesce this long instead of gathering every step.
 _STORAGE_KV_EVENT_DRAIN_INTERVAL_S = 0.1
 
 
@@ -237,6 +236,15 @@ class UnifiedRadixCache(BasePrefixCache):
     # Whether storage can hold Full KV past its last SWA window, a gap the cache
     # then heals: a buffer-mode Full + SWA cache, resolved in init_hicache.
     _heals_storage_swa_gap: bool = False
+    # Joins the per-shard residency of a backend that publishes KV events;
+    # set by _init_storage_kv_events for a backend configured at launch.
+    _storage_event_reducer: Optional[StorageEventReducer] = None
+    # Whether the reducer joins this rank's shard; a replica's pages go unread.
+    _storage_kv_event_shard_in_range: bool = False
+    # When this rank last drained; the first pending events are due at once.
+    _storage_events_drained_at: float = float("-inf")
+    # The attention groups the drain gathers over, resolved on first use.
+    _storage_event_groups: Optional[list] = None
 
     def __init__(
         self,
@@ -802,31 +810,28 @@ class UnifiedRadixCache(BasePrefixCache):
             and controller.storage_backend.consumes_kv_hints()
         )
 
-    # Joins the per-shard residency of a backend that publishes KV events;
-    # set by _init_storage_kv_events for a backend configured at launch.
-    _storage_event_reducer: Optional[StorageEventReducer] = None
-    # When this rank last drained; the first pending events are due at once.
-    _storage_events_drained_at: float = float("-inf")
-    # The attention groups the drain gathers over, resolved on first use.
-    _storage_event_groups: Optional[list] = None
-
     def _init_storage_kv_events(self) -> None:
         cc = self.cache_controller
         backend = cc.storage_backend if cc is not None else None
         if backend is None or not backend.publishes_kv_events:
             return
         if self.pp_size > 1 or self.cache_controller.storage_config.dcp_size > 1:
-            # PP tickets and the PP sync placeholders carry neither the event
-            # metadata nor the residency column, and the shard math and page
-            # identities assume one tree page per published block.
+            # PP tickets/placeholders carry no event metadata or column,
+            # and the shard math assumes one tree page per published block.
             raise ValueError(
                 "A HiCache storage backend that publishes KV events requires "
                 "--pp-size 1 and no decode context parallelism."
             )
-        # Fixed for the worker's lifetime: a backend attached at runtime never
-        # publishes (StorageAttachment rejects it), so every rank keeps the
-        # same sync row.
+        in_range = backend.kv_event_shard < backend.kv_event_shard_count
+        if self.tree_core.kv_events.enabled and not in_range:
+            # The publisher's own pages are the identities it publishes.
+            raise ValueError(
+                "The rank that publishes KV events must report an in-range "
+                "kv_event_shard."
+            )
+        # Fixed for the worker's lifetime: runtime attach of a publisher is rejected.
         self._storage_event_reducer = StorageEventReducer(backend.kv_event_shard_count)
+        self._storage_kv_event_shard_in_range = in_range
 
     @property
     def storage_kv_events_enabled(self) -> bool:
@@ -835,6 +840,11 @@ class UnifiedRadixCache(BasePrefixCache):
             self._storage_event_reducer is not None
             and self.cache_controller.storage_backend is not None
         )
+
+    @property
+    def builds_storage_kv_event_metadata(self) -> bool:
+        """Whether this rank's backup and prefetch IO carries page identities."""
+        return self.storage_kv_events_enabled and self._storage_kv_event_shard_in_range
 
     def storage_kv_event_metadata(self, node_id: NodeId) -> dict:
         """The node's storage page identities, for a backend that publishes them."""
@@ -2724,9 +2734,9 @@ class UnifiedRadixCache(BasePrefixCache):
         aux_xfers = [x for xfers in spec.comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
 
-        # Passed only when the backend publishes, keeping every other call shape.
+        # Passed only when this shard publishes, keeping every other call shape.
         event_kwargs = {}
-        if self.storage_kv_events_enabled:
+        if self.builds_storage_kv_event_metadata:
             event_kwargs["kv_event_metadata"] = self.storage_kv_event_metadata(node_id)
         operation_id = self.cache_controller.write_storage(
             spec.host_value,
@@ -2965,12 +2975,14 @@ class UnifiedRadixCache(BasePrefixCache):
 
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
-        # Passed only when the backend publishes, keeping every other call shape.
+        # Built after the hit query, for its hit pages only; passed only when
+        # this shard publishes, keeping every other call shape.
         event_kwargs = {}
-        if self.storage_kv_events_enabled:
-            event_kwargs["kv_event_metadata"] = (
-                self.tree_core.kv_events.prefetch_storage_metadata(
-                    prefetch_key, matched_prefix_tokens, last_hash
+        if self.builds_storage_kv_event_metadata:
+            recorder = self.tree_core.kv_events
+            event_kwargs["kv_event_metadata_builder"] = lambda tokens: (
+                recorder.prefetch_storage_metadata(
+                    prefetch_key[:tokens], matched_prefix_tokens, last_hash
                 )
             )
         submission = self.cache_controller.submit_prefetch(
@@ -4460,14 +4472,11 @@ class UnifiedRadixCache(BasePrefixCache):
         # Piggybacked TP check: [digest, -digest] MIN-reduces to [min, -max],
         # equal iff reclaim victim order and live prefetch set matched on every rank.
         digest = self._hicache_sync_digest()
-        # A KV-event-publishing backend adds one column, 0 if this rank has
-        # residency events due and 1 otherwise: its MIN is 0 iff any rank is
-        # due, and then every rank joins the drain's gather. Pending events are
-        # due once the last drain is an interval old, or at once when the drain
-        # gathers nothing. Non-negative, as the shm exchange requires. Absent
-        # otherwise, so the row is unchanged.
+        # Publishing backends add a 0/1 column, 0 when this rank's events are due;
+        # its MIN is 0 iff any rank is due, so all ranks enter the same drain.
         event_column = ()
         if self.storage_kv_events_enabled:
+            # Coalesce for an interval, unless the drain needs no collective.
             due = self.cache_controller.storage_backend.pending_kv_events() and (
                 not self._storage_event_gather_groups()
                 or time.monotonic() - self._storage_events_drained_at
@@ -4573,7 +4582,8 @@ class UnifiedRadixCache(BasePrefixCache):
         Every rank calls it in the same sync step. It gathers this DP
         replica's attention groups to the rank that publishes KV events (CP
         first, then TP among CP rank 0); a rank that is not a group's root
-        drops out after sending.
+        drops out after sending. Shards send compact page rows, and the
+        publisher publishes its own shard's identities.
         """
         self._storage_events_drained_at = time.monotonic()
         backend = self.cache_controller.storage_backend
@@ -4581,7 +4591,7 @@ class UnifiedRadixCache(BasePrefixCache):
         events = backend.take_kv_events()
         # Replicas of a shard are out of range; they send nothing.
         batches = (
-            {backend.kv_event_shard: events}
+            {backend.kv_event_shard: page_rows(events)}
             if backend.kv_event_shard < reducer.shard_count
             else {}
         )
@@ -4596,11 +4606,13 @@ class UnifiedRadixCache(BasePrefixCache):
             if gathered is None:
                 return
             batches = {
-                shard: events for batch in gathered for shard, events in batch.items()
+                shard: rows for batch in gathered for shard, rows in batch.items()
             }
         if not self.tree_core.kv_events.enabled:
             return
-        for event in reducer.update(batches):
+        for event in reducer.update(
+            batches, local_shard=backend.kv_event_shard, local_events=events
+        ):
             self.tree_core.kv_events.enqueue(event)
 
     def _can_fence_write_back_on_streams(self) -> bool:

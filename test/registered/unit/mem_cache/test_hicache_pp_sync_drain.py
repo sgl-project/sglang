@@ -3,21 +3,43 @@
 import time
 import unittest
 from collections import deque
+from pathlib import Path
 from queue import Queue
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 import torch.distributed
 
-from sglang.srt.mem_cache.storage_events import StorageEventReducer
+from sglang.srt.disaggregation.kv_events import (
+    BlockRemoved,
+    BlockStored,
+    StorageMedium,
+)
+from sglang.srt.mem_cache.events import KVCacheEventRecorder
+from sglang.srt.mem_cache.storage_events import StorageEventReducer, page_rows
 from sglang.srt.mem_cache.unified_radix_cache import (
     UnifiedRadixCache,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+register_cpu_ci(est_time=40, suite="base-a-test-cpu")
+
+_ATTN_TP, _ATTN_CP = 2, 2
+
+
+def _page(block_hash, parent=None):
+    return BlockStored(
+        block_hashes=[block_hash],
+        parent_block_hash=parent,
+        token_ids=[block_hash, block_hash],
+        block_size=2,
+        lora_id=None,
+        medium=StorageMedium.CPU,
+        ownership="kvcr",
+    )
 
 
 class _FakeWork:
@@ -146,8 +168,13 @@ class TestStorageKvEventSync(CustomTestCase):
                 cache._all_reduce.assert_not_called()
 
     def test_shared_memory_table_fits_the_column(self):
-        # A dense storage row is 8 values; the event column needs a 9th.
-        for backend, width in ((_PublishingBackend(), 9), (None, 8)):
+        # A dense storage row is 8 values; the event column needs a 9th, on
+        # a replica (out-of-range shard) too.
+        for backend, width in (
+            (_PublishingBackend(), 9),
+            (_PublishingBackend(shard=1), 9),
+            (None, 8),
+        ):
             with self.subTest(width=width):
                 cache = self._make_cache(backend)
                 cache.attn_cp_group = cache.attn_tp_group = None
@@ -266,35 +293,23 @@ class TestStorageKvEventSync(CustomTestCase):
     def test_follower_sends_to_the_publisher_and_keeps_nothing(self):
         # A follower that skipped the collective would hang the publisher.
         backend = _PublishingBackend(shard=1, shard_count=2)
-        backend.take_kv_events.return_value = ["event"]
+        backend.take_kv_events.return_value = [_page(5)]
         recorder = SimpleNamespace(enabled=False)
         cache, sizes = self._gathering_cache(backend, recorder)
         sent = self._drain(cache, sizes, rank=1, roots={"tp": 0}, peers={})
-        self.assertEqual(sent, [("tp", 0, {1: ["event"]})])
+        # Compact rows only: the publisher holds every identity it publishes.
+        self.assertEqual(sent, [("tp", 0, {1: page_rows([_page(5)])})])
 
     def test_publisher_reduces_shards_and_enqueues(self):
-        from sglang.srt.disaggregation.kv_events import BlockStored, StorageMedium
-        from sglang.srt.mem_cache.events import KVCacheEventRecorder
-
-        stored = BlockStored(
-            block_hashes=[5],
-            parent_block_hash=None,
-            token_ids=[1, 2],
-            block_size=2,
-            lora_id=None,
-            medium=StorageMedium.CPU,
-            ownership="owner",
-        )
         backend = _PublishingBackend(shard=0, shard_count=2)
-        backend.take_kv_events.return_value = [stored]
+        backend.take_kv_events.return_value = [_page(5)]
         recorder = KVCacheEventRecorder(enabled=True, page_size=2)
         cache, sizes = self._gathering_cache(backend, recorder, tp_size=3)
         # Shard 1 also holds the page; rank 2 replicates a shard out of range
         # and sends nothing.
-        self._drain(
-            cache, sizes, rank=0, roots={"tp": 0}, peers={"tp": [{1: [stored]}, {}]}
-        )
-        self.assertEqual(recorder.take(), [stored])
+        peers = {"tp": [{1: page_rows([_page(5)])}, {}]}
+        self._drain(cache, sizes, rank=0, roots={"tp": 0}, peers=peers)
+        self.assertEqual(recorder.take(), [_page(5)])
 
     def test_cp_gathers_to_cp_rank_0_before_tp(self):
         backend = _PublishingBackend(shard=2, shard_count=4)
@@ -322,6 +337,71 @@ class TestStorageKvEventSync(CustomTestCase):
                     self._drain(cache, sizes, rank=shard, roots={}, peers={}), []
                 )
                 backend.take_kv_events.assert_called_once()
+
+
+def _drain_tp2_cp2(rank: int, init_file: str) -> None:
+    world = _ATTN_TP * _ATTN_CP
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=Path(init_file).as_uri(),
+        rank=rank,
+        world_size=world,
+    )
+    try:
+        # parallel_state's layout: attention TP ranks are contiguous, CP strides by TP.
+        cp_groups = [
+            torch.distributed.new_group(list(range(tp, world, _ATTN_TP)))
+            for tp in range(_ATTN_TP)
+        ]
+        tp_groups = [
+            torch.distributed.new_group(list(range(cp * _ATTN_TP, (cp + 1) * _ATTN_TP)))
+            for cp in range(_ATTN_CP)
+        ]
+        cp_rank, tp_rank = divmod(rank, _ATTN_TP)
+        backend = SimpleNamespace(kv_event_shard=rank, kv_event_shard_count=world)
+        cache = object.__new__(UnifiedRadixCache)
+        cache.cache_controller = SimpleNamespace(storage_backend=backend)
+        # Only the publisher (attention TP and CP rank 0) records KV events.
+        recorder = KVCacheEventRecorder(enabled=rank == 0, page_size=2)
+        cache.tree_core = SimpleNamespace(kv_events=recorder)
+        cache.attn_cp_group, cache.attn_tp_group = (
+            cp_groups[tp_rank],
+            tp_groups[cp_rank],
+        )
+        cache.tp_group, cache.tp_world_size = torch.distributed.group.WORLD, world
+        cache._storage_event_reducer = StorageEventReducer(world)
+        # Drain 1: every shard stores page 1, only shards 0-2 store page 2.
+        # Drain 2: shard 3 drops page 1, so it is removed; page 2 stays unpublished.
+        removed = BlockRemoved(
+            block_hashes=[1], medium=StorageMedium.CPU, ownership="kvcr"
+        )
+        rounds = (
+            [_page(1)] + ([_page(2, 1)] if rank < 3 else []),
+            [removed] if rank == 3 else [],
+        )
+        published = []
+        for events in rounds:
+            backend.take_kv_events = lambda events=events: list(events)
+            UnifiedRadixCache._drain_storage_kv_events(cache)
+            published.append(recorder.take())
+        expected = [[_page(1)], [removed]] if rank == 0 else [[], []]
+        assert published == expected, (rank, published)
+        # Followers returned after sending: one more collective still pairs up.
+        torch.distributed.barrier()
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+class TestRealDrain(CustomTestCase):
+    """The drain's gathers on a real gloo TP2 x CP2 layout, not a mock."""
+
+    def test_tp2_cp2_drain_publishes_joined_pages_on_the_root_only(self):
+        with TemporaryDirectory() as directory:
+            fork_ranks(
+                _drain_tp2_cp2,
+                args=(str(Path(directory) / "gloo-init"),),
+                nprocs=_ATTN_TP * _ATTN_CP,
+            )
 
 
 def _round(holder: _Holder, *, sends: int) -> list[_FakeWork]:

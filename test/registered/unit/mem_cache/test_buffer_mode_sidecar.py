@@ -606,11 +606,27 @@ class TestBufferModeSidecar(unittest.TestCase):
             key=RadixKey(array("q", [1, 2])),
             prefix_keys=None,
         )
-        for publishes in (False, True):
-            with self.subTest(publishes=publishes):
+        trailing = PoolTransfer(
+            name=PoolName.SWA,
+            host_indices=torch.arange(2),
+            keys=["page-0"],
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        )
+        all_pages = PoolTransfer(
+            name=PoolName.DEEPSEEK_V4_C4, host_indices=torch.arange(2), keys=["page-0"]
+        )
+        for publishes, pool, transfers, carries in (
+            (False, PoolName.KV, [], False),
+            (True, PoolName.KV, [], True),
+            # Trailing-window writes skip identities...
+            (True, PoolName.SWA, [trailing], False),
+            # ...but an all-pages pool beside a logical KV anchor carries them.
+            (True, PoolName.DEEPSEEK_V4_C4, [all_pages], True),
+        ):
+            with self.subTest(publishes=publishes, pool=pool):
                 metadata = {"page-0": object()}
                 cache = MagicMock()
-                cache.storage_kv_events_enabled = publishes
+                cache.builds_storage_kv_event_metadata = publishes
                 cache.storage_kv_event_metadata.return_value = metadata
                 cache.cache_controller.write.return_value = torch.arange(2)
                 cache.cache_controller.write_storage.return_value = 5
@@ -625,22 +641,22 @@ class TestBufferModeSidecar(unittest.TestCase):
                 pipeline._kv_shard_host_pool = lambda: None
                 pipeline.host_allocation_units = lambda host_indices, transfers: 2
                 pipeline._release_queued_span = lambda intent: None
-                intent = SimpleNamespace(snapshot=snapshot, pool=PoolName.KV)
+                intent = SimpleNamespace(snapshot=snapshot, pool=pool)
 
                 self.assertTrue(
                     pipeline._stage_backup_intent(
-                        intent, torch.arange(2), [], {PoolName.KV: ["page-0"]}
+                        intent, torch.arange(2), transfers, {pool: ["page-0"]}
                     )
                 )
                 (ack_id,) = pipeline.ongoing_write_through
-                if publishes:
+                if carries:
                     cache.storage_kv_event_metadata.assert_called_once_with(7)
                 else:
                     cache.storage_kv_event_metadata.assert_not_called()
                 pipeline.finish_backup_ack(ack_id)
 
                 kwargs = cache.cache_controller.write_storage.call_args.kwargs
-                if publishes:
+                if carries:
                     self.assertIs(kwargs["kv_event_metadata"], metadata)
                 else:
                     self.assertNotIn("kv_event_metadata", kwargs)

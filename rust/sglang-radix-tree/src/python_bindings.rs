@@ -45,6 +45,54 @@ fn catch_native_panic<T>(operation: impl FnOnce() -> PyResult<T>) -> PyResult<T>
     }
 }
 
+/// The tagged tuples `_kv_event_from_tagged` reads by position; every
+/// placement-event path converts through here so the layouts cannot diverge.
+fn kv_events_to_py<A>(py: Python<'_>, events: Vec<KvCacheEvent<A>>) -> PyResult<Py<PyList>>
+where
+    for<'py> Vec<A>: IntoPyObject<'py>,
+{
+    let list = PyList::empty(py);
+    for event in events {
+        let item: Py<PyAny> = match event {
+            KvCacheEvent::BlockStored {
+                block_hashes,
+                parent_block_hash,
+                token_ids,
+                block_size,
+                medium,
+                cache_salt,
+                session_id,
+                extra_key,
+            } => (
+                "block_stored",
+                block_hashes,
+                parent_block_hash,
+                token_ids,
+                block_size,
+                medium.as_str(),
+                cache_salt.map(|salt| salt.to_string()),
+                session_id.map(|session_id| session_id.to_string()),
+                extra_key.map(|extra_key| extra_key.to_string()),
+            )
+                .into_py_any(py)?,
+            KvCacheEvent::BlockRemoved {
+                block_hashes,
+                medium,
+                extra_key,
+            } => (
+                "block_removed",
+                block_hashes,
+                medium.as_str(),
+                extra_key.map(|extra_key| extra_key.to_string()),
+            )
+                .into_py_any(py)?,
+            KvCacheEvent::AllBlocksCleared => ("all_blocks_cleared",).into_py_any(py)?,
+        };
+        list.append(item)?;
+    }
+    Ok(list.unbind())
+}
+
 /// Map a Python ComponentType value onto the Rust enum.
 fn parse_component_type(component_type: u8) -> PyResult<ComponentType> {
     match component_type {
@@ -2150,35 +2198,7 @@ macro_rules! tree_core_methods {
                 let (keys, events) = py
                     .detach(|| self.core().storage_event_metadata(node_id))
                     .map_err(node_access_error)?;
-                let list = PyList::empty(py);
-                for event in events {
-                    if let KvCacheEvent::BlockStored {
-                        block_hashes,
-                        parent_block_hash,
-                        token_ids,
-                        block_size,
-                        medium,
-                        cache_salt,
-                        session_id,
-                        extra_key,
-                    } = event
-                    {
-                        list.append(
-                            (
-                                "block_stored",
-                                block_hashes,
-                                parent_block_hash,
-                                token_ids,
-                                block_size,
-                                medium.as_str(),
-                                cache_salt.map(|value| value.to_string()),
-                                session_id.map(|value| value.to_string()),
-                                extra_key.map(|value| value.to_string()),
-                            ).into_py_any(py)?,
-                        )?;
-                    }
-                }
-                Ok((keys, list.unbind()))
+                Ok((keys, kv_events_to_py(py, events)?))
             }
 
             /// Drain the queued placement events as tagged tuples.
@@ -2187,54 +2207,7 @@ macro_rules! tree_core_methods {
                 for<'py> Vec<K::Atom>: IntoPyObject<'py>,
             {
                 let events = py.detach(|| self.core().take_events());
-                let list = PyList::empty(py);
-                for event in events {
-                    match event {
-                        KvCacheEvent::BlockStored {
-                            block_hashes,
-                            parent_block_hash,
-                            token_ids,
-                            block_size,
-                            medium,
-                            cache_salt,
-                            session_id,
-                            extra_key,
-                        } => {
-                            let item: Py<PyAny> = (
-                                "block_stored",
-                                block_hashes,
-                                parent_block_hash,
-                                token_ids,
-                                block_size,
-                                medium.as_str(),
-                                cache_salt.map(|salt| salt.to_string()),
-                                session_id.map(|session_id| session_id.to_string()),
-                                extra_key.map(|extra_key| extra_key.to_string()),
-                            )
-                                .into_py_any(py)?;
-                            list.append(item)?;
-                        }
-                        KvCacheEvent::BlockRemoved {
-                            block_hashes,
-                            medium,
-                            extra_key,
-                        } => {
-                            let item: Py<PyAny> = (
-                                "block_removed",
-                                block_hashes,
-                                medium.as_str(),
-                                extra_key.map(|extra_key| extra_key.to_string()),
-                            )
-                                .into_py_any(py)?;
-                            list.append(item)?;
-                        }
-                        KvCacheEvent::AllBlocksCleared => {
-                            let item: Py<PyAny> = ("all_blocks_cleared",).into_py_any(py)?;
-                            list.append(item)?;
-                        }
-                    }
-                }
-                Ok(list.unbind())
+                kv_events_to_py(py, events)
             }
 
             /// Drop the subtree rooted at an unbacked D-leaf; not dropped when a lock

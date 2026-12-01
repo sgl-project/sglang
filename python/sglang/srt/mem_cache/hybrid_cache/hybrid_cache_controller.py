@@ -214,9 +214,12 @@ class PrefetchOperation(StorageOperation):
         assume_stored: bool = False,
         *,
         storage_read_metadata: Optional[dict[str, Any]] = None,
-        kv_event_metadata: Optional[dict] = None,
+        kv_event_metadata_builder: Optional[Callable[[int], dict]] = None,
     ):
         self.storage_read_metadata = storage_read_metadata
+        # Builds kv_event_metadata for the first N tokens of the span, once
+        # the hit query knows N; only for a shard that publishes KV events.
+        self.kv_event_metadata_builder = kv_event_metadata_builder
         self.handle = handle
         self.request_id = handle.rid
         self._lock = threading.Lock()
@@ -236,7 +239,6 @@ class PrefetchOperation(StorageOperation):
             last_hash,
             prefix_keys=prefix_keys,
             pool_transfers=pool_transfers,
-            kv_event_metadata=kv_event_metadata,
         )
         self.pool_transfers_done = not bool(pool_transfers)
         # The hit query's verdict per pool, as the chain prefix length (in
@@ -331,6 +333,12 @@ def _storage_read_extra(operation: PrefetchOperation) -> Optional[dict]:
     if event_metadata is not None:
         fields["kv_event_metadata"] = event_metadata
     return fields or None
+
+
+def _build_kv_event_metadata(operation: PrefetchOperation, hit_tokens: int) -> None:
+    # Only the reads carry identities, so a miss builds none.
+    if operation.kv_event_metadata_builder is not None and hit_tokens:
+        operation.kv_event_metadata = operation.kv_event_metadata_builder(hit_tokens)
 
 
 def _storage_write_extra(operation: StorageOperation) -> Optional[dict]:
@@ -1344,7 +1352,7 @@ class HybridCacheController(BaseHiCacheController):
         assume_stored: bool = False,
         *,
         storage_read_metadata: Optional[dict[str, Any]] = None,
-        kv_event_metadata: Optional[dict] = None,
+        kv_event_metadata_builder: Optional[Callable[[int], dict]] = None,
     ) -> PrefetchOperation:
         operation = PrefetchOperation(
             handle,
@@ -1354,7 +1362,7 @@ class HybridCacheController(BaseHiCacheController):
             pool_transfers=extra_pools,
             assume_stored=assume_stored,
             storage_read_metadata=storage_read_metadata,
-            kv_event_metadata=kv_event_metadata,
+            kv_event_metadata_builder=kv_event_metadata_builder,
         )
         self.prefetch_queue.put(operation)
         return operation
@@ -1384,7 +1392,7 @@ class HybridCacheController(BaseHiCacheController):
         assume_stored: bool = False,
         *,
         storage_read_metadata: Optional[dict[str, Any]] = None,
-        kv_event_metadata: Optional[dict] = None,
+        kv_event_metadata_builder: Optional[Callable[[int], dict]] = None,
     ) -> PrefetchSubmission:
         if self.pp_prefetch_command_group is None:
             return PrefetchSubmission(
@@ -1396,7 +1404,7 @@ class HybridCacheController(BaseHiCacheController):
                     extra_pools=pool_transfers,
                     assume_stored=assume_stored,
                     storage_read_metadata=storage_read_metadata,
-                    kv_event_metadata=kv_event_metadata,
+                    kv_event_metadata_builder=kv_event_metadata_builder,
                 )
             )
         # PP tickets carry no kv_event_metadata: a backend that publishes KV
@@ -1715,18 +1723,9 @@ class HybridCacheController(BaseHiCacheController):
         return operation.id
 
     def _storage_hit_query(self, operation) -> tuple[list[str], int]:
-        # A publishing backend's metadata is keyed by this same chain, already
-        # hashed on the scheduler thread; reuse it when it covers every page.
-        metadata = operation.kv_event_metadata
-        if (
-            metadata is not None
-            and len(metadata) == len(operation.token_ids) // self.page_size
-        ):
-            hash_value = list(metadata)
-        else:
-            hash_value = get_storage_hash_str(
-                operation.token_ids, operation.last_hash, page_size=self.page_size
-            )
+        hash_value = get_storage_hash_str(
+            operation.token_ids, operation.last_hash, page_size=self.page_size
+        )
         operation.all_hash_values = hash_value
 
         if operation.assume_stored:
@@ -1736,6 +1735,7 @@ class HybridCacheController(BaseHiCacheController):
             kv_hit_pages = len(hash_value)
             operation.pool_storage_result.update_kv_hit_pages(kv_hit_pages)
             operation.query_pool_hit_pages = {}
+            _build_kv_event_metadata(operation, kv_hit_pages * self.page_size)
             return hash_value, kv_hit_pages * self.page_size
 
         # Carry caller_id/caller_role + the exported span ids (when present)
@@ -1770,6 +1770,7 @@ class HybridCacheController(BaseHiCacheController):
             if transfer.name in pool_hits:
                 operation.query_pool_hit_pages[transfer.name] = pool_hits[transfer.name]
 
+        _build_kv_event_metadata(operation, kv_hit_pages * self.page_size)
         return (
             hash_value[:kv_hit_pages],
             kv_hit_pages * self.page_size,

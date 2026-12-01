@@ -39,6 +39,7 @@ from sglang.srt.mem_cache.storage_key_binding import verified_storage_span
 from sglang.srt.mem_cache.utils import (
     compute_node_event_hash_values,
     compute_node_hash_values,
+    get_event_hash_str,
     get_storage_hash_str,
     hash_str_to_int64,
 )
@@ -63,10 +64,33 @@ class _StorageEventSpan(msgspec.Struct):
     event_hash_value: Optional[list[str]] = None
 
 
-# Root of the placeholder chain that links a prefetched span to last_hash.
-# Never read or mutated; built from the first span's key to avoid importing
-# RadixKey here.
-_PLACEHOLDER_ROOT: Optional[_StorageEventSpan] = None
+def _continuing_span(
+    key: RadixKey,
+    *,
+    hash_value: list[str],
+    event_hash_value: Optional[list[str]] = None,
+    parent_hash: Optional[str] = None,
+    parent_event_hash: Optional[str] = None,
+) -> _StorageEventSpan:
+    """A detached span whose first page links to the given parent page hashes.
+
+    _parent_block_hash treats a parent whose own parent is None as the root, so
+    an empty placeholder grandparent makes the anchor count as a real page.
+    """
+    parent = None
+    if parent_hash is not None or parent_event_hash is not None:
+        empty = key[:0]
+        parent = _StorageEventSpan(
+            empty,
+            parent=_StorageEventSpan(empty),
+            hash_value=None if parent_hash is None else [parent_hash],
+            event_hash_value=(
+                None if parent_event_hash is None else [parent_event_hash]
+            ),
+        )
+    return _StorageEventSpan(
+        key, parent=parent, hash_value=hash_value, event_hash_value=event_hash_value
+    )
 
 
 class LoRANameTable:
@@ -391,14 +415,27 @@ class KVCacheEventRecorder:
     def record_store(
         self, node: Any, medium=None, *, session_id: Optional[str] = None
     ) -> None:
-        # One BlockStored per ``page_size`` chunk.
         # ``medium`` defaults to StorageMedium.GPU but callers may override
         # for lower-tier insertions (e.g. StorageMedium.CPU for host/L2 cache).
         if not self.enabled:
             return
-        if medium is None:
-            medium = StorageMedium.GPU
+        for event in self._page_stores(
+            node,
+            medium=StorageMedium.GPU if medium is None else medium,
+            session_id=session_id,
+            routing_spans=self.dynamo_format,
+        ):
+            self.enqueue(event)
 
+    def _page_stores(
+        self,
+        node: Any,
+        *,
+        medium: StorageMedium,
+        session_id: Optional[str],
+        routing_spans: bool,
+    ) -> list[BlockStored]:
+        """One parent-linked BlockStored per ``page_size`` chunk of ``node``."""
         event_hash_values = self._node_event_hash_values(node)
         namespace_seed = self._namespace_seed(node)
         parent_block_hash = self._parent_block_hash(node)
@@ -412,6 +449,7 @@ class KVCacheEventRecorder:
             else self.lora_names.get(node.key.extra_key)
         )
 
+        events = []
         page_index = 0
         logical_len = len(node.key)
         is_bigram = node.key.is_bigram
@@ -431,7 +469,7 @@ class KVCacheEventRecorder:
                 namespace_seed=namespace_seed,
             )
 
-            self.enqueue(
+            events.append(
                 BlockStored(
                     block_hashes=[block_hash],
                     parent_block_hash=parent_block_hash,
@@ -444,7 +482,7 @@ class KVCacheEventRecorder:
                     lora_name=lora_name,
                     mm_routing_spans=(
                         mm_routing_spans(page_tokens, len(page_tokens), 1)
-                        if self.dynamo_format and not is_bigram
+                        if routing_spans and not is_bigram
                         else None
                     ),
                 )
@@ -452,6 +490,7 @@ class KVCacheEventRecorder:
 
             parent_block_hash = block_hash
             page_index += 1
+        return events
 
     def record_remove(self, node: Any, medium=None) -> None:
         # One BlockRemoved per radix node.
@@ -492,22 +531,11 @@ class KVCacheEventRecorder:
         works with events disabled, because every attention shard, not only
         the publishing rank, describes the pages it hands its backend.
         """
-        recorder = KVCacheEventRecorder(
-            enabled=False,
-            page_size=self.page_size,
-            dynamo_format=self.dynamo_format,
-            lora_names=self.lora_names,
+        pages = self._page_stores(
+            node, medium=StorageMedium.CPU, session_id=None, routing_spans=False
         )
-        # Enabled only after construction, so a throwaway recorder never turns
-        # on this process's multimodal routing-label registry.
-        recorder.enabled = True
-        recorder.record_store(node, medium=StorageMedium.CPU)
-        keys = (
-            node.hash_value
-            if node.hash_value is not None
-            else compute_node_hash_values(node, self.page_size)
-        )
-        return self.metadata_for_events(keys, recorder.take())
+        # _page_stores fills node.hash_value when it was not yet set.
+        return dict(zip(node.hash_value, pages, strict=True))
 
     @staticmethod
     def metadata_for_events(keys: Iterable[str], events: list) -> dict:
@@ -516,25 +544,26 @@ class KVCacheEventRecorder:
         Keeps only the page's identity, so every shard builds equal metadata:
         session attribution and multimodal routing labels are dropped.
         """
-        keys = iter(keys)
-        metadata = {}
+        pages = []
         for event in events:
             parent = event.parent_block_hash
             for index, block_hash in enumerate(event.block_hashes):
-                metadata[next(keys)] = BlockStored(
-                    block_hashes=[block_hash],
-                    parent_block_hash=parent,
-                    token_ids=event.token_ids[
-                        index * event.block_size : (index + 1) * event.block_size
-                    ],
-                    block_size=event.block_size,
-                    lora_id=event.lora_id,
-                    medium=event.medium,
-                    cache_salt=event.cache_salt,
-                    lora_name=event.lora_name,
+                pages.append(
+                    BlockStored(
+                        block_hashes=[block_hash],
+                        parent_block_hash=parent,
+                        token_ids=event.token_ids[
+                            index * event.block_size : (index + 1) * event.block_size
+                        ],
+                        block_size=event.block_size,
+                        lora_id=event.lora_id,
+                        medium=event.medium,
+                        cache_salt=event.cache_salt,
+                        lora_name=event.lora_name,
+                    )
                 )
                 parent = block_hash
-        return metadata
+        return dict(zip(keys, pages, strict=True))
 
     def prefetch_storage_metadata(
         self,
@@ -546,8 +575,9 @@ class KVCacheEventRecorder:
 
         Un-namespaced spans extend ``last_hash`` directly, as the controller
         keys its reads; only namespaced spans replay and verify the prefix, and
-        are empty when it does not reproduce ``last_hash``. The backend still
-        proves actual residency before it publishes a page.
+        are empty when it does not reproduce ``last_hash``. Either way only the
+        span's own pages are built. The backend still proves actual residency
+        before it publishes a page.
         """
         if key.extra_key is None and key.cache_salt is None:
             # Un-namespaced event IDs are the storage chain itself, so a page's
@@ -555,26 +585,13 @@ class KVCacheEventRecorder:
             prefix = matched_prefix_tokens or ()
             if len(prefix) % self.page_size or (last_hash is None) != (not prefix):
                 return {}
-            anchor = None
-            if last_hash is not None:
-                # _parent_block_hash treats a parent whose own parent is None as
-                # the root, so a placeholder grandparent links the first page to
-                # last_hash. The placeholder keys are never read.
-                global _PLACEHOLDER_ROOT
-                if _PLACEHOLDER_ROOT is None:
-                    _PLACEHOLDER_ROOT = _StorageEventSpan(key[:0])
-                anchor = _StorageEventSpan(
-                    _PLACEHOLDER_ROOT.key,
-                    parent=_PLACEHOLDER_ROOT,
-                    hash_value=[last_hash],
-                )
             return self.storage_metadata(
-                _StorageEventSpan(
+                _continuing_span(
                     key,
-                    parent=anchor,
                     hash_value=get_storage_hash_str(
                         key, last_hash, page_size=self.page_size
                     ),
+                    parent_hash=last_hash,
                 )
             )
         span = verified_storage_span(
@@ -583,10 +600,19 @@ class KVCacheEventRecorder:
         if span is None:
             return {}
         full_key, storage_hashes, prefix_pages = span
-        metadata = self.storage_metadata(
-            _StorageEventSpan(full_key, hash_value=storage_hashes)
+        # The namespaced event chain starts at the root, so it is replayed in
+        # full, but only the span's pages become events.
+        event_hashes = get_event_hash_str(full_key, page_size=self.page_size)
+        return self.storage_metadata(
+            _continuing_span(
+                key,
+                hash_value=storage_hashes[prefix_pages:],
+                event_hash_value=event_hashes[prefix_pages:],
+                parent_event_hash=(
+                    event_hashes[prefix_pages - 1] if prefix_pages else None
+                ),
+            )
         )
-        return {page: metadata[page] for page in storage_hashes[prefix_pages:]}
 
     def record_all_cleared(self) -> None:
         if not self.enabled:

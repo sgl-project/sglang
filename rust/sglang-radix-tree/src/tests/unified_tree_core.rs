@@ -3457,14 +3457,24 @@ fn storage_metadata_does_not_publish_a_framework_or_backend_store() {
     tc.enable_kv_cache_events = false;
     let (keys, metadata) = tc.storage_event_metadata(leaf).unwrap();
     assert_eq!(keys.len(), 2);
-    assert_eq!(metadata.len(), 1);
-    assert!(matches!(
-        &metadata[0],
-        KvCacheEvent::BlockStored {
-            medium: StorageMedium::Cpu,
-            ..
-        }
-    ));
+    // One uncoalesced event per storage page, chained parent to child.
+    let pages: Vec<_> = metadata
+        .iter()
+        .map(|event| match event {
+            KvCacheEvent::BlockStored {
+                block_hashes,
+                parent_block_hash,
+                token_ids,
+                medium: StorageMedium::Cpu,
+                ..
+            } => (block_hashes.clone(), *parent_block_hash, token_ids.clone()),
+            other => panic!("unexpected storage metadata event: {other:?}"),
+        })
+        .collect();
+    assert_eq!(pages.len(), 2);
+    assert_eq!((pages[0].1, pages[0].2.as_slice()), (None, &[1, 2][..]));
+    assert_eq!(pages[1].1, Some(pages[0].0[0]));
+    assert_eq!(pages[1].2, vec![7, 8]);
     assert_eq!(tc.take_events(), pending);
     assert!(!tc.enable_kv_cache_events);
     assert!(tc.take_events().is_empty());

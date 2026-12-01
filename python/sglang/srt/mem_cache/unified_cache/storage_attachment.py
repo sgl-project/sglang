@@ -197,11 +197,8 @@ class StorageAttachment:
             return False, f"Failed to attach storage backend '{storage_backend}': {e}"
 
         if _publishes_kv_events(controller):
-            # The KV event topic and the router sources are fixed when the
-            # scheduler starts, so such a backend only works from launch. Its
-            # class decides only once built, hence attach-then-detach. If the
-            # rollback fails it stays attached but never publishes: the cache
-            # enables publishing only for a launch-time backend.
+            # The KV event topic and router sources are fixed at scheduler start;
+            # a failed rollback leaves it attached but silent (no launch-time reducer).
             (
                 cache.prefetch_stop_policy,
                 controller.write_policy,

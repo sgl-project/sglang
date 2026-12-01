@@ -1917,6 +1917,71 @@ def test_dynamo_format_events_match_python_hashes_and_name_the_adapter():
     ]
 
 
+@pytest.mark.parametrize("dynamo_format", [False, True])
+@pytest.mark.parametrize("is_eagle", [False, True])
+@pytest.mark.parametrize(
+    "salt, adapter",
+    [
+        (None, None),
+        ("tenant-a", None),
+        (None, "adapter-a"),
+        ("tenant-a", "adapter-a"),
+    ],
+)
+def test_backup_and_prefetch_storage_identities_match_across_tree_cores(
+    dynamo_format, is_eagle, salt, adapter
+):
+    """A backup (tree node, native on Rust) and a prefetch (Python span rebuild)
+    give a page one wire identity, even on a non-publishing shard."""
+    lora_id = "a" * 32
+    extra_key = None if adapter is None else "user-" + lora_id
+    tokens = array("q", range(1, 9 + is_eagle))
+    key = RadixKey(tokens, extra_key=extra_key, cache_salt=salt, is_bigram=is_eagle)
+    storage_keys = get_storage_hash_str(key, page_size=2)
+    backups = {}
+    for backend in ("python", "rust"):
+        lora_names = KvEventLoraNames()
+        if adapter is not None:
+            lora_names.register(lora_id=lora_id, lora_name=adapter)
+            lora_names.register(SimpleNamespace(extra_key=extra_key, lora_id=lora_id))
+        core = _tree_core(
+            backend,
+            enable_kv_cache_events=False,
+            page_size=2,
+            dynamo_kv_event_format=dynamo_format,
+            kv_event_lora_names=lora_names,
+            is_eagle=is_eagle,
+        )
+        # Two inserts split the path, so the leaf links to a non-root parent.
+        parent = _pump_insert(
+            core,
+            InsertParams(key=key[:4], value=torch.arange(10, 14, dtype=torch.int64)),
+        ).last_device_node
+        leaf = _pump_insert(
+            core, InsertParams(key=key, value=torch.arange(10, 18, dtype=torch.int64))
+        ).last_device_node
+        backup = core.storage_event_metadata(parent) | core.storage_event_metadata(leaf)
+        assert list(backup) == storage_keys
+        for prefix_pages in range(4):
+            split = 2 * prefix_pages
+            prefetch = core.kv_events.prefetch_storage_metadata(
+                RadixKey(
+                    tokens[split:],
+                    extra_key=extra_key,
+                    cache_salt=salt,
+                    is_bigram=is_eagle,
+                ),
+                tokens[:split].tolist(),
+                storage_keys[prefix_pages - 1] if prefix_pages else None,
+            )
+            assert prefetch == {
+                page: backup[page] for page in storage_keys[prefix_pages:]
+            }
+        assert core.take_events() == []
+        backups[backend] = backup
+    assert backups["rust"] == backups["python"]
+
+
 @pytest.mark.parametrize("backend", ["python", "rust"])
 @pytest.mark.parametrize("dynamo_format", [False, True])
 @pytest.mark.parametrize("is_eagle", [False, True])

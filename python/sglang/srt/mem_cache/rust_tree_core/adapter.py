@@ -117,7 +117,11 @@ def _radix_key_buffer(key: RadixKey) -> array:
 
 
 def _kv_event_from_tagged(
-    event: tuple, lora_names: KvEventLoraNames, dynamo_format: bool = False
+    event: tuple,
+    lora_names: KvEventLoraNames,
+    dynamo_format: bool = False,
+    *,
+    routing_spans: bool = True,
 ):
     """Build the Python KV cache event for one of the binding's tagged tuples.
 
@@ -153,7 +157,7 @@ def _kv_event_from_tagged(
             lora_name=lora_name,
             mm_routing_spans=(
                 mm_routing_spans(event[3], event[4], len(event[1]))
-                if dynamo_format
+                if dynamo_format and routing_spans
                 else None
             ),
         )
@@ -933,7 +937,10 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         keys, tagged = self._binding.storage_event_metadata(node_id)
         events = [
             _kv_event_from_tagged(
-                event, self.kv_events.lora_names, self.kv_events.dynamo_format
+                event,
+                self.kv_events.lora_names,
+                self.kv_events.dynamo_format,
+                routing_spans=False,
             )
             for event in tagged
         ]

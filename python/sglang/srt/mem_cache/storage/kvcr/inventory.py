@@ -41,6 +41,7 @@ class KVCRInventory:
 
     def __init__(self):
         self.namespace = None
+        self._namespace_key = None
         self.required_pools = frozenset()
         self._metadata = {}
         self._resident = {}
@@ -50,6 +51,7 @@ class KVCRInventory:
 
     def configure(self, namespace: str, required_pools) -> None:
         self.namespace = namespace
+        self._namespace_key = namespace.encode()
         self.required_pools = frozenset(required_pools)
         if not self.required_pools:
             raise ValueError("KVCR inventory requires a physical ALL_PAGES pool")
@@ -57,14 +59,15 @@ class KVCRInventory:
     def _parse(self, physical_key: bytes):
         """(page, pool) of one of this shard's block keys, else None."""
         parts = physical_key.split(b"#")
-        if len(parts) != 3:
+        if len(parts) != 3 or parts[1] != self._namespace_key:
             return None
-        page, namespace, pool = (part.decode("ascii") for part in parts)
-        return (page, pool) if namespace == self.namespace else None
+        return parts[0].decode("ascii"), parts[2].decode("ascii")
 
     def register(self, metadata: dict, keys) -> set:
         """Hold the identities of an IO's pages; returns what release() takes."""
         retained = set()
+        if not metadata:
+            return retained
         for physical_key in keys:
             parsed = self._parse(physical_key)
             if parsed is None or parsed[0] in retained:
@@ -78,12 +81,9 @@ class KVCRInventory:
             # The first identity stays while held: a published page must be
             # removed under the hash it was stored with.
             if page not in self._metadata:
+                # Shares this IO's lists; the reducer copies them before any coalescing.
                 self._metadata[page] = msgspec.structs.replace(
-                    event,
-                    block_hashes=list(event.block_hashes),
-                    token_ids=list(event.token_ids),
-                    medium=KVCR_MEDIUM,
-                    ownership=KVCR_OWNERSHIP,
+                    event, medium=KVCR_MEDIUM, ownership=KVCR_OWNERSHIP
                 )
             self._pending[page] += 1
             retained.add(page)

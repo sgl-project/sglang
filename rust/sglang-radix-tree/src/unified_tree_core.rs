@@ -4081,6 +4081,18 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         if !self.enable_kv_cache_events {
             return;
         }
+        for event in self.store_events_(node_id, medium, session_id) {
+            self.enqueue_kv_event_(event);
+        }
+    }
+
+    /// One parent-linked BlockStored per page of `node_id`; hashes lazily if needed.
+    fn store_events_(
+        &mut self,
+        node_id: NodeIdx_,
+        medium: StorageMedium,
+        session_id: Option<&str>,
+    ) -> Vec<KvCacheEvent<K::Atom>> {
         if self.arena.node(node_id).hash_value.is_none() {
             let hash_values = self.arena.compute_node_hash_values(node_id, self.page_size);
             self.arena.node_mut(node_id).hash_value = Some(hash_values);
@@ -4093,7 +4105,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             self.ensure_namespaced_event_hashes_(node_id);
         }
         let namespace_seed = self.namespace_seed_(node_id);
-        let events = {
+        {
             let node = self.arena.node(node_id);
             let mut parent_block_hash = node
                 .parent
@@ -4149,9 +4161,6 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 }
             }
             events
-        };
-        for event in events {
-            self.enqueue_kv_event_(event);
         }
     }
 
@@ -4216,20 +4225,16 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         std::mem::take(&mut self.kv_event_queue)
     }
 
-    /// Reuse the event hasher without mixing a prospective storage claim into
-    /// the framework queue. Native backend inventory decides residency later.
+    /// The storage keys of `node_id` and the per-page BlockStored each would
+    /// publish as. Never queued: native backend inventory decides residency later.
     pub fn storage_event_metadata(
         &mut self,
         node_id: NodeId,
     ) -> Result<(Vec<String>, Vec<KvCacheEvent<K::Atom>>), NodeAccessError> {
         let node = self.arena.resolve(node_id)?;
-        let pending = self.take_events();
-        let enabled = std::mem::replace(&mut self.enable_kv_cache_events, true);
-        self.record_store_event_(node, StorageMedium::Cpu, None);
-        self.enable_kv_cache_events = enabled;
-        let metadata = std::mem::replace(&mut self.kv_event_queue, pending);
+        let events = self.store_events_(node, StorageMedium::Cpu, None);
         let keys = self.arena.node(node).hash_value.clone().unwrap_or_default();
-        Ok((keys, metadata))
+        Ok((keys, events))
     }
 
     /// Mark the SWA host pool as wired; pools attach after tree construction.

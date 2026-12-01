@@ -71,7 +71,7 @@ from sglang.srt.mem_cache.storage.kvcr.kvcr_store import (
     _allocate_dram_pool,
     _bool_option,
 )
-from sglang.srt.mem_cache.storage_events import StorageEventReducer
+from sglang.srt.mem_cache.storage_events import StorageEventReducer, page_rows
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.utils import (
@@ -381,7 +381,9 @@ class TestKVCRStorage(CustomTestCase):
         self.assertEqual([b.kv_event_shard for b in backends], [0, 1, 2, 3])
         self.assertEqual([b.kv_event_shard_count for b in backends], [4] * 4)
         batches = {backend.kv_event_shard: [] for backend in backends}
-        self.assertEqual(StorageEventReducer(4).update(batches), [])
+        self.assertEqual(
+            StorageEventReducer(4).update(batches, local_shard=0, local_events=[]), []
+        )
 
     def test_whole_page_components_round_trip_to_different_slots(self):
         """A restore must move every unequal-sized component, not only primary KV."""
@@ -480,10 +482,12 @@ class TestKVCRStorage(CustomTestCase):
             for key, expected in ((a, 8), (b, 0)):
                 operation = StorageOperation(None, key)
                 operation.assume_stored = False
+                operation.kv_event_metadata_builder = None
                 self.assertEqual(controller._storage_hit_query(operation)[1], expected)
             head = get_storage_hash_str(a[:4], page_size=2)
             tail = StorageOperation(None, a[4:], last_hash=head[-1], prefix_keys=head)
             tail.assume_stored = False
+            tail.kv_event_metadata_builder = None
             found, count = controller._storage_hit_query(tail)
             self.assertEqual(found, hashes[2:])
             self.assertEqual(count, 4)
@@ -1411,6 +1415,14 @@ class TestKVCRInventory(CustomTestCase):
         inventory.update(_residency([b"page#ns#kv"]))
         self.assertEqual(inventory.take(), [])
 
+    def test_io_without_identities_skips_its_keys(self):
+        inventory = self._inventory("kv")
+        # Decode-side writes and reads without a prefetch carry no identities.
+        with patch.object(inventory, "_parse", side_effect=AssertionError):
+            self.assertEqual(inventory.register({}, [b"page#ns#kv"]), set())
+        inventory.update(_residency([b"page#ns#kv"]))
+        self.assertEqual(inventory.take(), [])
+
     def test_published_page_is_removed_under_its_stored_identity(self):
         inventory = self._inventory("kv")
         inventory.register({"page": _owned_store(17)}, [b"page#ns#kv"])
@@ -1438,11 +1450,17 @@ class TestKVCRInventory(CustomTestCase):
         inventory.release(held)
         reducer = StorageEventReducer(1)
         recorder = KVCacheEventRecorder(enabled=True, page_size=2)
-        for event in reducer.update({0: inventory.take()}):
+        stores = inventory.take()
+        for event in reducer.update(
+            {0: page_rows(stores)}, local_shard=0, local_events=stores
+        ):
             recorder.enqueue(event)
         self.assertEqual(recorder.take()[0].block_hashes, [17, 18])
         inventory.update(_residency(keys[:1], removed=True))
-        removals = reducer.update({0: inventory.take()})
+        evictions = inventory.take()
+        removals = reducer.update(
+            {0: page_rows(evictions)}, local_shard=0, local_events=evictions
+        )
         self.assertEqual([event.block_hashes for event in removals], [[17]])
 
 
@@ -1975,10 +1993,17 @@ class TestKVCRInventoryPublication(CustomTestCase):
         # and the publisher's wire: [topic, u64 BE seq, [ts, events, dp_rank]].
         transport = self._running(backend)
         reducer = StorageEventReducer(backend.kv_event_shard_count)
+
+        def drain():
+            local = backend.take_kv_events()
+            shard = backend.kv_event_shard
+            rows = {shard: page_rows(local)}
+            return reducer.update(rows, local_shard=shard, local_events=local)
+
         self._write(backend, self.keys[:1], self._metadata(self.keys[:1]))
-        events = reducer.update({backend.kv_event_shard: backend.take_kv_events()})
+        events = drain()
         transport.evict([block_key(self.keys[0], backend._namespace, "kv")])
-        events += reducer.update({backend.kv_event_shard: backend.take_kv_events()})
+        events += drain()
         with zmq.Context() as context, context.socket(zmq.SUB) as subscriber:
             subscriber.setsockopt_string(zmq.SUBSCRIBE, topic)
             subscriber.connect(f"tcp://127.0.0.1:{port}")
@@ -2792,12 +2817,9 @@ class TestRealKVCR(CustomTestCase):
         # The first IO starts real KVCR: registration, binds, local DRAM deposit.
         self.assertEqual(backend.batch_set_v1(keys, torch.arange(4), info), [True] * 2)
         self.assertIsNotNone(backend._runner)
-        # Real InventoryEvent/CacheTier through inventory_sink.
-        events, deadline = [], time.monotonic() + 5
-        while len(events) < 2 and time.monotonic() < deadline:
-            events += backend.take_kv_events()
-            if len(events) < 2:
-                time.sleep(0.01)
+        # Real InventoryEvent/CacheTier through inventory_sink. KVCR reports DRAM
+        # residency before it completes the deposit, while the write holds identities.
+        events = backend.take_kv_events()
         self.assertEqual(sorted(e.block_hashes[0] for e in events), [100, 101])
         for event in events:
             self.assertIsInstance(event, BlockStored)
