@@ -360,6 +360,21 @@ def test_quick_allreduce_first_min_bytes_malformed_keeps_quick_allreduce(
     assert "is ignored" in caplog.text
 
 
+@pytest.mark.parametrize("quantization", ["NONE", "INT5"])
+def test_quick_allreduce_first_min_bytes_without_quick_allreduce_warns(
+    monkeypatch, caplog, quantization
+):
+    from sglang.srt.distributed.device_communicators import quick_all_reduce
+
+    monkeypatch.setenv("ROCM_QUICK_REDUCE_QUANTIZATION", quantization)
+    monkeypatch.setenv("SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES", "1048576")
+    quick_reduce = _quick_all_reduce_before_init(monkeypatch)
+    with caplog.at_level("WARNING", logger=quick_all_reduce.logger.name):
+        quick_reduce.init_quick_all_reduce()
+    assert quick_reduce.disabled
+    assert "QuickReduce is not enabled" in caplog.text
+
+
 @pytest.mark.parametrize(
     "tp,cp,dp,pp,shared", [(8, 8, 1, 1, 8), (16, 8, 2, 2, 8), (8, 4, 1, 2, 4)]
 )

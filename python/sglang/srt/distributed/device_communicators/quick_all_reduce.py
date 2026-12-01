@@ -178,6 +178,15 @@ class QuickAllReduce:
             os.environ.get("ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16", 1)
         )
         regime_str = os.environ.get("ROCM_QUICK_REDUCE_QUANTIZATION", "NONE")
+        quick_reduce_enabled = (
+            regime_str in QuickReduceRegime.__members__ and regime_str != "NONE"
+        )
+        if self.rank == 0 and self.first_min_bytes > 0 and not quick_reduce_enabled:
+            logger.warning(
+                "SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES is set but QuickReduce is "
+                "not enabled (ROCM_QUICK_REDUCE_QUANTIZATION=%s), so it has no effect.",
+                regime_str,
+            )
         if regime_str not in QuickReduceRegime.__members__:
             logger.warning(
                 "Custom quick allreduce: "
