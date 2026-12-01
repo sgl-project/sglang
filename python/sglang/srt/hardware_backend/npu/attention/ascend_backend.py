@@ -1533,15 +1533,14 @@ class AscendAttnBackend(AttentionBackend):
             topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
         seq_lengths_kv = dcp_metadata.dcp_kv_indptr[1:]
         sparse_mode = 3
-        packed_plan = None
-        if dsa_token_shard_plan is None:
-            # The shard's shortened cumulative lengths describe the TND layout;
-            # packed rows are the collective's own order and cannot address a
-            # token-sliced query, so the packed read stands down per forward.
-            packed_plan = dcp_packed_read_plan(
-                forward_batch,
-                topk_indices.shape[-1] if topk_indices is not None else None,
-            )
+        # Token sharding slices only the query and its top-k; the gathered KV
+        # stays full-width, so a packed read still owns the KV length and causal
+        # mode. In particular, plan.rows includes any rank-padding rows that the
+        # position-ordered dcp_kv_indptr does not.
+        packed_plan = dcp_packed_read_plan(
+            forward_batch,
+            topk_indices.shape[-1] if topk_indices is not None else None,
+        )
         if packed_plan is not None:
             # C1: the buffer is the all-gather's own rank-major output, so a
             # row's index no longer says anything about its position -- and

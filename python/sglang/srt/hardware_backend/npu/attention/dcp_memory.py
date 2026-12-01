@@ -37,9 +37,11 @@ def runtime_gather_reserve_bytes(
                 (layer.kv_lora_rank + layer.qk_rope_head_dim)
                 * projection.element_size(),
             )
+    # DCP owns and gathers prefix rows over dcp_size ranks, not attn_tp_size.
+    dcp_size = get_parallel().dcp_size
     # Packed prefixes can pad one virtual page beyond a request's context.
     if context_tokens:
-        context_tokens += page_size * get_parallel().attn_tp_size
+        context_tokens += page_size * dcp_size
     # Two prefetch slots, by layer parity, are always held.
     slots = 2
     # A single-request extend admits the packed read (one copy of the prefix);
@@ -49,9 +51,9 @@ def runtime_gather_reserve_bytes(
     prefix_bytes = context_tokens * prefill_requests * prefix_row_bytes * slots * copies
     local_sends = (
         (2 + slots) * context_tokens * prefill_requests * prefix_row_bytes
-        + get_parallel().attn_tp_size
+        + dcp_size
         - 1
-    ) // get_parallel().attn_tp_size
+    ) // dcp_size
     # Native EP kernels also need non-Torch memory.
     native_headroom = (1 << 30) if get_parallel().moe_ep_size > 1 else 0
     return row_bytes + prefix_bytes + local_sends + native_headroom
