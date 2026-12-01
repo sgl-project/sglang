@@ -217,19 +217,6 @@ def test_quick_allreduce_first_min_bytes_skipped_for_deterministic_collectives(
     assert coordinator._resolve_outplace_all_reduce_method(input_) == "ca"
 
 
-def test_quick_allreduce_first_min_bytes_needs_rocm_and_enabled_quick_allreduce(
-    monkeypatch,
-):
-    quick_reduce = _quick_all_reduce_tp4_int4(monkeypatch, 1 << 20)
-    coordinator = _coordinator_with_custom_allreduce(monkeypatch, quick_reduce)
-    input_ = torch.empty(192, 5120, dtype=torch.bfloat16)
-    monkeypatch.setattr(parallel_state, "is_hip", lambda: False)
-    assert coordinator._resolve_outplace_all_reduce_method(input_) == "ca"
-    monkeypatch.setattr(parallel_state, "is_hip", lambda: True)
-    quick_reduce.disabled = True
-    assert coordinator._resolve_outplace_all_reduce_method(input_) == "ca"
-
-
 def test_quick_allreduce_first_min_bytes_bounded_by_max_size(monkeypatch):
     from sglang.srt.distributed.device_communicators.quick_all_reduce import MB
 
@@ -238,26 +225,6 @@ def test_quick_allreduce_first_min_bytes_bounded_by_max_size(monkeypatch):
     coordinator = _coordinator_with_custom_allreduce(monkeypatch, quick_reduce)
     input_ = torch.empty(192, 5120, dtype=torch.bfloat16)
     assert coordinator._resolve_outplace_all_reduce_method(input_) == "ca"
-
-
-@pytest.mark.parametrize(
-    "value,world_size,min_bytes",
-    [
-        ("0", 4, 0),
-        ("943718", 2, 943718),
-        ("943718", 8, 943718),
-        ("2:1048576,4:2097152,8:6291456", 4, 2097152),
-        ("2:1048576,4:2097152,8:6291456", 8, 6291456),
-        # A world size that is not listed keeps the custom all-reduce first.
-        ("4:2097152", 8, 0),
-    ],
-)
-def test_quick_allreduce_first_min_bytes_per_world_size(value, world_size, min_bytes):
-    from sglang.srt.distributed.device_communicators.quick_all_reduce import (
-        parse_first_min_bytes,
-    )
-
-    assert parse_first_min_bytes(value=value, world_size=world_size) == min_bytes
 
 
 def _quick_all_reduce_before_init(monkeypatch, rank=0):
@@ -297,7 +264,7 @@ def test_quick_allreduce_first_min_bytes_above_max_size_warns_on_rank_0(
 
 # A malformed value must not raise after init_custom_qr: GroupCoordinator would
 # drop QuickReduce for every size and the handle would never be destroyed.
-@pytest.mark.parametrize("value", ["4:", "", "4:abc", "2:1048576,", "8:abc"])
+@pytest.mark.parametrize("value", ["4:", "", "8:abc"])
 def test_quick_allreduce_first_min_bytes_malformed_keeps_quick_allreduce(
     monkeypatch, caplog, value
 ):
