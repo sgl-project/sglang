@@ -144,6 +144,47 @@ class TestVideoDecoderCleanup(CustomTestCase):
 
 
 class TestEncodeRequestInputEdges(CustomTestCase):
+    def test_inflight_retry_keeps_original_part_owner(self):
+        from sglang.srt.disaggregation.encoder import http_server
+
+        async def run():
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            calls = []
+
+            async def dispatch(request):
+                calls.append(request["req_id"])
+                entered.set()
+                await release.wait()
+                return "done"
+
+            first = dict(
+                req_id="r_local_part_0",
+                modality="image",
+                mm_items=["A"],
+                num_parts=2,
+                part_idx=0,
+            )
+            other = dict(first, req_id="r_local_part_1", part_idx=1)
+            with patch.object(http_server, "_dispatch_encode_part", dispatch):
+                original = asyncio.create_task(http_server.handle_encode_request(first))
+                await entered.wait()
+                try:
+                    retry = await http_server.handle_encode_request(first)
+                    self.assertEqual(retry.status_code, 409)
+                    second = asyncio.create_task(
+                        http_server.handle_encode_request(other)
+                    )
+                    await asyncio.sleep(0)
+                    self.assertEqual(calls, [first["req_id"], other["req_id"]])
+                finally:
+                    release.set()
+                self.assertEqual(await original, "done")
+                self.assertEqual(await second, "done")
+                self.assertEqual(await http_server.handle_encode_request(first), "done")
+
+        asyncio.run(run())
+
     def test_scalar_hashes_are_rejected_before_dispatch(self):
         request = {
             "req_id": "r",

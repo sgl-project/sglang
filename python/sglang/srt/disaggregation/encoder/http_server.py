@@ -68,6 +68,7 @@ HEALTH_CHECK_TIMEOUT = 30
 # Minimal WAV: 16kHz mono 16-bit PCM, 160 samples (0.01s) of silence
 MINIMUM_WAV_SILENCE_BASE64 = "UklGRmQBAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YUABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
 
+_active_encode_parts: set[str] = set()
 encoder: Optional[MMEncoder] = None
 send_sockets: List[zmq.Socket] = []
 encoder_scheduler: Optional[EncoderScheduler] = None
@@ -297,6 +298,21 @@ async def handle_encode_request(request: dict):
                 "req_id": request.get("req_id"),
             },
         )
+    req_id = request["req_id"]
+    # Both ingresses dispatch on this event loop. Reserve before the first await.
+    if req_id in _active_encode_parts:
+        return ORJSONResponse(
+            status_code=HTTPStatus.CONFLICT,
+            content={"message": "encoder part is already in flight", "req_id": req_id},
+        )
+    _active_encode_parts.add(req_id)
+    try:
+        return await _dispatch_encode_part(request)
+    finally:
+        _active_encode_parts.remove(req_id)
+
+
+async def _dispatch_encode_part(request: dict):
     req_id = request["req_id"]
     start_time = time.monotonic()
     time_stats_json = request.pop("time_stats_json", None)
