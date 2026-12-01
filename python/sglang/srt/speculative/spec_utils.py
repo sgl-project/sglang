@@ -41,6 +41,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.runtime_context import (
     get_exec,
+    get_memory,
     get_parallel,
     get_spec,
     mamba_track_grid,
@@ -1160,6 +1161,22 @@ def commit_mamba_states_after_verify(
             last_correct_step_indices=last_correct_step_indices,
             max_spec_len=draft_token_num,
             fold_every_commit=spec_state.temporal.dtype != torch.float32,
+            # A narrower current tier can be followed by the widest tier
+            # while the request still owns the same recurrent history.
+            next_verify_width_bound=(
+                max_speculative_num_draft_tokens()
+                if (
+                    spec_state.temporal.dtype == torch.float32
+                    and get_spec().speculative_adaptive
+                    and get_spec().speculative_algorithm == "EAGLE"
+                    and get_spec().speculative_eagle_topk == 1
+                    and get_parallel().pp_size == 1
+                    and get_memory().disable_radix_cache
+                    and not get_memory().enable_unified_memory
+                    and envs.SGLANG_RAGGED_VERIFY_MODE.get() == "static"
+                )
+                else None
+            ),
             mamba_track_indices=replay_track_indices,
             mamba_steps_to_track=mamba_steps_to_track,
             src_indices_raw=src_indices_raw,
