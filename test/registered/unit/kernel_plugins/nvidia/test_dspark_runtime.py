@@ -98,9 +98,7 @@ class TestDSparkRuntime(CustomTestCase):
         with self.assertRaisesRegex(TypeError, "gamma"):
             mod.DSparkBinding(worker, frozenset({"gamma"})).pull("gamma")
         with self.assertRaises(AttributeError):
-            mod.DSparkBinding(_Worker(), frozenset({"mask_token_id"})).pull(
-                "mask_token_id"
-            )
+            mod.DSparkBinding(_Worker(), frozenset({"draft_model"})).pull("draft_model")
         for attrs in ({"bindings": {"unknown"}}, {"guards": {"unknown": True}}):
             runtime = type("UnknownDeclaration", (FakeDSparkRuntime,), attrs)
             with (
@@ -248,7 +246,7 @@ class TestDSparkRuntime(CustomTestCase):
                     self.assertIs(dispatch.decode_round(_batch()), result)
                     self.assertIsNone(dispatch.decode_round(_batch(serve=False)))
 
-    def test_capture_replay_commit_join_then_pure_decline(self):
+    def test_capture_replay_join_then_pure_decline(self):
         key = mod.GraphKey(1, "target_verify", 2, "static")
         dispatch = self._bind(
             built=SimpleNamespace(
@@ -279,9 +277,6 @@ class TestDSparkRuntime(CustomTestCase):
         worker = self._worker(dispatch)
         self.assertIs(worker.forward_batch_generation(batch), result)
         self.assertTrue(runtime.pending)
-        self.assertEqual(runtime.events.count("commit"), 1)
-        with self.assertRaisesRegex(RuntimeError, "commit"):
-            runtime.graphs.commit(key, hidden, lambda: runtime.events.append("commit"))
         stock_result = GenerationBatchResult()
         worker._decode_idle_result = Mock(
             side_effect=lambda **kwargs: runtime.events.append("stock") or stock_result
@@ -292,7 +287,6 @@ class TestDSparkRuntime(CustomTestCase):
         dispatch.finish_previous_round()
         self.assertFalse(runtime.pending)
         self.assertEqual(runtime.events.count("join"), 1)
-        self.assertEqual(runtime.events.count("commit"), 1)
         self.assertEqual(runtime.events[-2:], ["join", "stock"])
 
     def test_same_scheduler_facts_agree_despite_rank_local_state_and_tensors(self):

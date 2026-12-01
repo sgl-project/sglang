@@ -1148,7 +1148,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         bs,
         num_tokens,
         attention_variant,
-        glue_key,
         in_capture=False,
     ):
         def build_view():
@@ -1166,28 +1165,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 is_encoder_decoder=self.is_encoder_decoder,
             )
 
-        def prepare_metadata():
-            self._init_replay_attn_metadata(
-                forward_batch,
-                raw_bs=raw_bs,
-                bs=bs,
-                num_tokens=num_tokens,
-                glue_key=glue_key,
-                early_staged=False,
-                attention_variant=attention_variant,
-            )
-
         return GraphMetadataView(
             self.buffer_registry,
             self.buffers,
-            tuple(self.capture_bs),
             self.captured_req_width,
             raw_bs,
             bs,
             attention_variant,
-            glue_key,
             build_view,
-            prepare_metadata,
             self._record_in_graph_metadata_prep_done,
         )
 
@@ -1633,7 +1618,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 bs=bs,
                 num_tokens=num_tokens,
                 attention_variant=attention_variant,
-                glue_key=shape_key,
                 in_capture=True,
             )
             if owners is not None
@@ -2048,7 +2032,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             bs=bs,
             num_tokens=num_tokens,
             attention_variant=attention_variant,
-            glue_key=glue_key,
         )
         captured = self._dspark_metadata_phases[shape_key]
         phase = self._graph_metadata_phase(
