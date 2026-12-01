@@ -158,15 +158,12 @@ def run_attention(
     qkv: torch.Tensor,
     positions: torch.Tensor,
     forward_batch,
-    push=None,
     last_only=False,
 ) -> Optional[torch.Tensor]:
     if is_cp_active(forward_batch):
         return None
     if not forward_batch.forward_mode.is_target_verify():
-        return run_prefill_attention(
-            module, qkv, positions, forward_batch, push, last_only
-        )
+        return run_prefill_attention(module, qkv, positions, forward_batch, last_only)
     from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 
     spec = forward_batch.spec_info
@@ -248,24 +245,7 @@ def _prefill_args(module, forward_batch):
     )
 
 
-def sp_o_proj_push_plan(module, num_tokens: int) -> Optional[tuple]:
-    o = module.o_proj
-    b = getattr(o, "_sp_a2a_push", None)
-    if (
-        b is None
-        or not module._fused_attn
-        or getattr(o, "_sp_full_weight", None) is None
-        or num_tokens < o._sp_full_weight_min_tokens
-    ):
-        return None
-    return (
-        b.o_proj_push_plan(num_tokens, module.q_size)
-        if get_forward().sp_active
-        else None
-    )
-
-
-def _run_pfa(module, qkv, positions, out, a, push=None, last_only=False) -> None:
+def _run_pfa(module, qkv, positions, out, a, last_only=False) -> None:
     page_table, cache_loc, k_cache, v_cache, cache_seqlens, cu_seqlens_q, ext, seq = a
     n, window = sum(ext), module._fused_cfg["window"]
     if n > 0:
@@ -285,17 +265,14 @@ def _run_pfa(module, qkv, positions, out, a, push=None, last_only=False) -> None
             window=window,
             cos_sin=module.rotary_emb.cos_sin_cache if window else None,
             positions=positions[:n] if window else None,
-            push=push,
             last_only=last_only,
         )
-    elif push:
-        module.o_proj._sp_a2a_push.push_rows(push, push[4], push[5])
-    if not (push or last_only) and n < out.shape[0]:
+    if not last_only and n < out.shape[0]:
         out[n:].zero_()
 
 
 @eager_on_graph
-def _eager_prefill_attention(module, qkv, positions, out, push=None) -> None:
+def _eager_prefill_attention(module, qkv, positions, out) -> None:
     from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 
     forward_batch = get_forward_batch()
@@ -305,7 +282,7 @@ def _eager_prefill_attention(module, qkv, positions, out, push=None) -> None:
         raise RuntimeError(
             "fused prefill attention: batch not covered inside a prefill graph"
         )
-    _run_pfa(module, qkv, positions, out, a, push)
+    _run_pfa(module, qkv, positions, out, a)
 
 
 def _capturing() -> bool:
@@ -320,10 +297,8 @@ def run_prefill_attention(
     qkv: torch.Tensor,
     positions: torch.Tensor,
     forward_batch,
-    push=None,
     last_only=False,
 ) -> Optional[torch.Tensor]:
-    """With ``push`` (sp_o_proj_push_plan) a non-None result means the rows went to their owners."""
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
     # a full prefill graph would freeze the host lengths the extend kernel sizes its launch from
@@ -341,7 +316,7 @@ def run_prefill_attention(
     ext, seq = a[6:]
     out = qkv.new_empty((len(ext) if last_only else qkv.shape[0], module.q_size))
     if _capturing():
-        _eager_prefill_attention(module, qkv, positions, out, push)
+        _eager_prefill_attention(module, qkv, positions, out)
         return out
     window, n = module._fused_cfg["window"], sum(ext)
     kv = [min(k, window + e) if window else k for e, k in zip(ext, seq)]
@@ -349,5 +324,5 @@ def run_prefill_attention(
         e * k for e, k in zip(ext, kv)
     ) < PREFILL_MIN_MEAN_EXTEND * sum(kv):
         return None
-    _run_pfa(module, qkv, positions, out, a, push, last_only)
+    _run_pfa(module, qkv, positions, out, a, last_only)
     return out

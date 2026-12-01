@@ -88,6 +88,8 @@ class SPExpertBuffers:
         self.shard_ptrs = [t.data_ptr() for t in shards]
         self.recv_ptrs = [t.data_ptr() for t in self.peers]
         self._recv_ptr_table = torch.tensor(self.recv_ptrs, device=device)
+        # sp_push_route's start time: never marked, so every rank's route time reads as the
+        # 2 s cap and the dynamic guests weigh ranks equally
         self.route_ns, self._attn_done = (
             self.routes[0, -1].zero_(),
             torch.zeros(1, dtype=torch.int64, device=device),
@@ -133,47 +135,6 @@ class SPExpertBuffers:
             *(ctypes.c_longlong(v // 8) for v in (n, base + self.rank * n, src_stride)),
             self.rank,
         )
-
-    def push_all_to_all(self, x: torch.Tensor) -> Optional[torch.Tensor]:
-        rows, k = x.shape[0] // self.tp, x.shape[1]
-        kf = k * self.tp
-        if rows > self.rows or not self._fits(x, rows * kf, self.recv.numel()):
-            return None
-        self._push(
-            "sp_push_a2a",
-            (_blocks(x, self.tp), self.tp),
-            x,
-            self._recv_ptr_table,
-            rows,
-            k // 8,
-            kf // 8,
-            self.rank,
-        )
-        return self.recv.view(-1)[: rows * kf].view(rows, kf)
-
-    def o_proj_push_plan(self, num_tokens: int, k: int) -> Optional[tuple]:
-        """Where the extend kernel writes o_proj input so recv holds push_all_to_all's result."""
-        rows, kf = -(-num_tokens // self.tp), k * self.tp
-        if not self._push_ok or rows * kf > self.recv.numel() or k % 8:
-            return None
-        return self._recv_ptr_table, rows, kf, self.rank * k, 0, rows * self.tp
-
-    def pushed_input(self, plan: tuple) -> torch.Tensor:
-        rows, kf = plan[1:3]
-        self.recv_hdl.barrier(channel=0)
-        _launch("sp_mark", 1, self._attn_done)
-        return self.recv.view(-1)[: rows * kf].view(rows, kf)
-
-    def push_rows(self, plan: tuple, base: int, n: int) -> None:
-        """Zero tokens base .. base + n - 1 per ``plan`` (no attention rows here)."""
-        rows, kf, col = plan[1:4]
-        while n > 0:
-            o, r = divmod(base, rows)
-            m = min(n, rows - r)
-            self.peers[o].view(-1)[: rows * kf].view(rows, kf)[
-                r : r + m, col : col + kf // self.tp
-            ].zero_()
-            base, n = base + m, n - m
 
     def push_all_gather(self, x: torch.Tensor) -> Optional[torch.Tensor]:
         """View of the recv upper half (lower half: route rows), or None."""
@@ -276,18 +237,6 @@ class SPExpertBuffers:
 
 _PUSH_SRC = r"""
 #include "ptx.cuh"
-extern "C" __global__ void __launch_bounds__(512) sp_push_a2a(const uint4* __restrict__ x,
-    const u64* __restrict__ dst, int rows, int k16, int kf16, int me) {
-  const int p = (blockIdx.y + me) % gridDim.y;  // rotated by sender: the senders spread over the receivers
-  uint4* d = AS(uint4, dst[p]) + me * k16;
-  const uint4* s = x + (i64)p * rows * k16;
-  const i64 n = (i64)rows * k16;
-  for (i64 i = blockIdx.x * 512LL + threadIdx.x; i < n; i += gridDim.x * 512LL) {
-    const i64 r = i / k16;
-    d[r * kf16 + (i - r * k16)] = s[i];
-  }
-}
-
 extern "C" __global__ void __launch_bounds__(512) sp_push_ag(const uint4* __restrict__ x,
     const u64* __restrict__ dst, i64 n16, i64 off16, i64 src16, int me) {
   const int p = (blockIdx.y + me) % gridDim.y;
@@ -297,7 +246,6 @@ extern "C" __global__ void __launch_bounds__(512) sp_push_ag(const uint4* __rest
 }
 
 DEVI u64 gtime() { u64 t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
-extern "C" __global__ void sp_mark(u64* t) { if (threadIdx.x == 0) *t = gtime(); }
 
 extern "C" __global__ void __launch_bounds__(512) sp_push_route(const uint4* __restrict__ ids, const uint4* __restrict__ w,
     const u64* __restrict__ dst, const u64* __restrict__ t0, int n16, int off16, int half16, int ns_at) {
@@ -339,15 +287,13 @@ extern "C" __global__ void __launch_bounds__(512) sp_slot_sum(const uint4* __res
 @functools.cache
 def _push_function(device_index: int):
     with torch.cuda.device(device_index):
-        module = cu.build_module("sp_push_a2a.cu", _PUSH_SRC, cu.SM90A_OPTS)
+        module = cu.build_module("sp_push.cu", _PUSH_SRC, cu.SM90A_OPTS)
         return {
             n: cu.function(module, n)
             for n in (
-                "sp_push_a2a",
                 "sp_push_ag",
                 "sp_push_route",
                 "sp_slot_sum",
-                "sp_mark",
                 "sp_push_embed",
             )
         }

@@ -93,7 +93,6 @@ from sglang.srt.layers.muse_spark.muse_spark_layers import (
     MuseSpark1xRMSNorm,
     MuseSpark1xRMSNormWithInputScale,
     QKVOGateParallelLinear,
-    refill_cached,
 )
 from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
     init_fused_w4a16_runtime,
@@ -256,33 +255,6 @@ def _hopper_kernels_enabled() -> bool:
 
 # Measured on H200 TP8: SP sizes for async-TP GEMMs / the o_proj all-to-all
 _SP_ASYNC_TP_MIN_TOKENS = 4096
-_SP_O_PROJ_A2A_MIN_TOKENS = 256
-
-
-_SP_O_PROJ_DIRECT_UPDATE_ERROR = (
-    "load_format='direct' does not refresh Muse Spark's replicated SP o_proj; "
-    "update weights with the default load format."
-)
-
-
-@torch.no_grad()
-def _replicate_sp_o_proj(layers) -> None:
-    group = get_parallel().tp_group
-    if group.world_size == 1:
-        return
-    for layer in layers:
-        o_proj = layer.self_attn.o_proj
-        shard = o_proj.weight.data
-        gathered = shard.new_empty((group.world_size, *shard.shape))
-        group.all_gather_into_tensor(gathered, shard.contiguous())
-        o_proj._sp_full_weight = refill_cached(
-            getattr(o_proj, "_sp_full_weight", None),
-            gathered.permute(1, 0, 2).reshape(shard.shape[0], -1).contiguous(),
-        )
-        o_proj._sp_full_weight_min_tokens = _SP_O_PROJ_A2A_MIN_TOKENS
-        # post_load_weights rebuilds the replica; a direct copy would bypass it
-        o_proj._direct_weight_update_error = _SP_O_PROJ_DIRECT_UPDATE_ERROR
-        del gathered
 
 
 def _sp_gather_routing(
@@ -327,14 +299,6 @@ def _sp_gathered_experts(
     return layernorm_sp.sp_reduce_scatter(
         run_experts(experts_input, topk_scores, topk_ids)
     )
-
-
-@functools.cache
-def _rows_all_gather():
-    """Last layer: the logits rows of attention output, gathered along the hidden dim."""
-    from sglang.srt.distributed.device_communicators import triton_symm_mem_ag as ag
-
-    return ag.MultimemAllGatherer(ag.recommended_max_tokens(include_prefill=False))
 
 
 def _sp_rows(shard: torch.Tensor, rows: torch.Tensor, buffers=None) -> torch.Tensor:
@@ -647,23 +611,10 @@ class MuseSpark1xAttention(nn.Module):
         qkv, _ = self.qkv_proj(hidden_states)
         if rows is not None:
             get_forward().set("sp_active", False)
-        push = glue.sp_o_proj_push_plan(self, qkv.shape[0])
         attn_out = glue.run_attention(
-            self, qkv, positions, forward_batch, push, rows is not None
+            self, qkv, positions, forward_batch, last_only=rows is not None
         )
         if attn_out is not None:
-            if push:
-                return bf16_gemm_dispatch(
-                    self.o_proj._sp_a2a_push.pushed_input(push),
-                    self.o_proj._sp_full_weight,
-                    None,
-                )
-            if (
-                rows is not None
-                and (full_w := getattr(self.o_proj, "_sp_full_weight", None))
-                is not None
-            ):
-                return torch.mm(_rows_all_gather()(attn_out), full_w.t())
             return self.o_proj(attn_out)[0]
         split_sizes = [self.q_size, self.kv_size, self.kv_size]
         if self.use_o_gate:
@@ -1614,12 +1565,11 @@ class MuseSpark1xModel(nn.Module):
             for i, layer in enumerate(self.layers):
                 qkv, o = linears = [layer.self_attn.qkv_proj, layer.self_attn.o_proj]
                 # small SP forwards reuse the experts' receive buffers; never set with _sp_use_cutlass (elif below)
-                (
-                    qkv._sp_ag_matmul,
-                    qkv._sp_ag_parity,
-                    qkv._sp_ag_push,
-                    o._sp_a2a_push,
-                ) = sp_ag, i % 2, sp_buffers, sp_buffers
+                qkv._sp_ag_matmul, qkv._sp_ag_parity, qkv._sp_ag_push = (
+                    sp_ag,
+                    i % 2,
+                    sp_buffers,
+                )
                 layer._sp_ag_next = sp_ag and (sp_ag, (i + 1) % 2)
                 if layer.is_moe_layer:
                     layer.mlp.sp_gathers, layer.mlp.sp_buffers = True, sp_buffers
@@ -2208,8 +2158,6 @@ class MuseSparkTextForCausalLM(nn.Module):
 
     @torch.no_grad()
     def post_load_weights(self) -> None:
-        if layernorm_sp.layernorm_sp_enabled() and _hopper_kernels_enabled():
-            _replicate_sp_o_proj(self.model.language_model.layers)
         for layer in self.model.language_model.layers:
             for residual in (
                 layer.post_attention_residual_gate,

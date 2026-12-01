@@ -453,21 +453,6 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
     padded = ceil_align(num_tokens, tp_size)
     if padded != num_tokens:
         x = torch.nn.functional.pad(x, (0, 0, 0, padded - num_tokens))
-    full_weight = getattr(linear, "_sp_full_weight", None)
-    if (
-        full_weight is not None
-        and bias is None
-        and num_tokens >= linear._sp_full_weight_min_tokens
-    ):
-        push = getattr(linear, "_sp_a2a_push", None)
-        if push is None or (full_input := push.push_all_to_all(x)) is None:
-            rows = x.shape[0] // tp_size
-            received = torch.empty_like(x)
-            get_parallel().tp_group.all_to_all_single(received.view(-1), x.view(-1))
-            full_input = (
-                received.view(tp_size, rows, -1).transpose(0, 1).reshape(rows, -1)
-            )
-        return torch.mm(full_input, full_weight.t())
     if num_tokens >= getattr(
         linear, "_sp_fused_min_tokens", 0
     ) and sp_fused_matmul_eligible(linear):
