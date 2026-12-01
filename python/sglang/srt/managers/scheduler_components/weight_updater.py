@@ -832,8 +832,9 @@ class SchedulerWeightUpdaterManager:
 
     def save_sharded_model(self, recv_req: SaveShardedModelReqInput):
         """Save this rank's weights; the reply reports success only once every TP rank saved."""
+        weight_exporter = self.tp_worker.model_runner.weight_exporter
+        saved = False
         if GPU_MEMORY_TYPE_WEIGHTS in self.offload_tags:
-            success = False
             message = (
                 "Cannot save the model while its weights are released; "
                 "call resume_memory_occupation first."
@@ -841,16 +842,22 @@ class SchedulerWeightUpdaterManager:
         else:
             try:
                 os.makedirs(recv_req.path, exist_ok=True)
-                self.tp_worker.model_runner.weight_exporter.save_sharded_model(
+                weight_exporter.save_sharded_model(
                     path=recv_req.path,
                     max_size=recv_req.max_size,
                 )
-                success, message = True, "Success."
+                saved, message = True, "Success."
             except Exception:
-                success, message = False, traceback.format_exc()
+                message = traceback.format_exc()
                 logger.error(message)
 
-        success, message = self._gather_tp_result(success, message)
+        success, message = self._gather_tp_result(saved, message)
+        # Failed ranks already cleaned up; no rank may leave a partial checkpoint.
+        if saved and not success:
+            try:
+                weight_exporter.remove_sharded_model(recv_req.path)
+            except Exception:
+                logger.exception("Failed to remove this rank's partial save")
         return SaveShardedModelReqOutput(success=success, message=message)
 
 
