@@ -958,14 +958,6 @@ class RustServer:
             )
             self.server.push_error(obj.rid, f"invalid request: {e}")
             raise
-        # Rust text generations reuse the internal rid as the retirement
-        # instance identity; HTTP mints its own unique token instead. Omit a
-        # long filler tail on the Rust hot-path wire (field defaults to None).
-        if (
-            isinstance(obj, TokenizedGenerateReqInput)
-            and obj.request_instance_id is None
-        ):
-            obj.request_instance_id = obj.rid
         return obj
 
     def _attach_buffers(self, obj, buffers: dict) -> None:

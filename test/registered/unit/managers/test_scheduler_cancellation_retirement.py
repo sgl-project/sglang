@@ -52,6 +52,7 @@ from sglang.srt.runtime_context import (  # noqa: E402
     get_server_args,
 )
 from sglang.srt.sampling.sampling_params import SamplingParams  # noqa: E402
+from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 from sglang.test.scheduler_test_utils import empty_request_lists  # noqa: E402
 
@@ -116,11 +117,15 @@ def make_cpu_scheduler(send_output, *, cache_enabled=False, legacy_cache=False):
     scheduler.ipc_channels = SimpleNamespace(
         send_to_tokenizer=SimpleNamespace(send_output=send_output)
     )
+    scheduler.sampling_params_pool = SamplingParamsPool(
+        num_rows=8, vocab_size=32, device="cpu"
+    )
     scheduler.request_retirer = RequestRetirer(
         tree_cache=scheduler.tree_cache,
         beam_coordinator=scheduler.beam_coordinator,
         hisparse_coordinator=None,
         uocr_runtime=None,
+        sampling_params_pool=scheduler.sampling_params_pool,
         send_abort_output=scheduler.send_abort_output,
         stream_output=Mock(),
     )
@@ -586,7 +591,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         self.assertIsNone(http_shaped.target_rid)
 
         scheduler = self._scheduler()
-        target = self._req(scheduler, rid="internal-gen", instance="internal-gen")
+        target = self._req(scheduler, rid="internal-gen", instance=None)
         move([target], scheduler.waiting_queue)
 
         def bind_pre_release_observer(expected_req, completed_baseline):

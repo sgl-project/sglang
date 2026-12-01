@@ -7156,7 +7156,12 @@ class Scheduler(
             req
             for req in candidates
             if req.rid == target_rid
-            and req.request_instance_id == recv_req.request_instance_id
+            and (
+                req.request_instance_id
+                if req.request_instance_id is not None or recv_req.target_rid is None
+                else req.rid  # Rust control addresses its unique internal RID.
+            )
+            == recv_req.request_instance_id
             and recv_req.request_instance_id
         ]
         if len(matches) != 1:

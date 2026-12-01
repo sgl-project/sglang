@@ -1109,8 +1109,8 @@ impl SglangService for GrpcService {
                 .await
                 .map_err(native_api::status)?;
             return Ok(Response::new(api::AbortResponse {
-                success: outcome.success,
-                retirement_confirmed: outcome.retirement_confirmed,
+                success: true,
+                retirement_confirmed: outcome,
             }));
         }
         Ok(Response::new(api::AbortResponse {

@@ -1175,9 +1175,8 @@ class TestRustServerExtension(CustomTestCase):
         with open(RUST_CUSTOMIZED_INFO_FIXTURE) as f:
             self.assertEqual(json.load(f), build_rust_customized_info_fixture())
 
-    def test_admit_fills_rust_generation_request_instance_id_from_rid(self):
-        """Decoded Rust generations reuse the internal rid as request_instance_id;
-        an already-set HTTP instance id is left unchanged."""
+    def test_admit_preserves_generation_request_instance_id_from_the_wire(self):
+        """The scheduler resolves a missing Rust instance ID only for cancellation."""
         import msgspec
 
         from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
@@ -1207,7 +1206,7 @@ class TestRustServerExtension(CustomTestCase):
             {"input_ids": array("q", [1, 2, 3]).tobytes()},
         )
         self.assertEqual(admitted.rid, rid)
-        self.assertEqual(admitted.request_instance_id, rid)
+        self.assertIsNone(admitted.request_instance_id)
 
         http_wire = TokenizedGenerateReqInput(
             rid=rid,

@@ -1,6 +1,6 @@
 //! Process-local opt-in cancellation retirement waits for api.v1 Abort.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::generate::{CaptureError, CapturedGeneration};
+use super::generate::CaptureError;
 use super::handle::{CoreHandle, translate_runtime_error};
 use crate::api_server::core::CoreError;
 use crate::message::ids::Rid;
@@ -26,14 +26,8 @@ const MAX_RETRY_DELAY_MS: u64 = 1_000;
 const DISABLED: &str =
     "cancellation retirement receipts require SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS=1";
 
-/// Narrow outcome for an opt-in retirement wait.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AbortWaitResult {
-    pub(crate) success: bool,
-    pub(crate) retirement_confirmed: bool,
-}
-
-type SharedOutcome = Arc<watch::Sender<Option<Result<AbortWaitResult, CoreError>>>>;
+type RetirementResult = Result<bool, CoreError>;
+type SharedOutcome = Arc<watch::Sender<Option<RetirementResult>>>;
 
 struct Operation {
     public_rid: String,
@@ -44,36 +38,49 @@ struct Operation {
 
 /// Bounded capture/replay registry owned by [`super::handle::CoreInner`].
 pub(super) struct RetirementRegistry {
-    ops: Mutex<HashMap<String, Operation>>,
+    ops: Mutex<Operations>,
     /// Published after the embedded scheduler finishes configuring its owners.
     /// Until then, wait-mode requests fail closed.
     scope_error: RwLock<Option<&'static str>>,
 }
 
-impl RetirementRegistry {
-    fn expire_locked(ops: &mut HashMap<String, Operation>, now: Instant) {
-        ops.retain(|_, op| {
-            if now.saturating_duration_since(op.created) < RETENTION {
-                return true;
+#[derive(Default)]
+struct Operations {
+    entries: HashMap<String, Operation>,
+    // Insertion order is deadline order. Replays never refresh a deadline.
+    expirations: VecDeque<(Instant, String)>,
+}
+
+impl Operations {
+    fn insert(&mut self, key: String, op: Operation) {
+        self.expirations
+            .push_back((op.created + RETENTION, key.clone()));
+        self.entries.insert(key, op);
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while let Some((_, key)) = self
+            .expirations
+            .pop_front_if(|(deadline, _)| *deadline <= now)
+        {
+            if let Some(op) = self.entries.remove(&key) {
+                // A waiter can outlive pruning. Preserve any result already published.
+                op.outcome.send_if_modified(|value| {
+                    if value.is_some() {
+                        return false;
+                    }
+                    *value = Some(Err(retirement_expired()));
+                    true
+                });
             }
-            // A waiter may still hold this channel when a retry prunes the
-            // registry before the background timer is polled.
-            op.outcome.send_if_modified(|value| {
-                if value.is_some() {
-                    return false;
-                }
-                *value = Some(Err(retirement_expired()));
-                true
-            });
-            false
-        });
+        }
     }
 }
 
 impl Default for RetirementRegistry {
     fn default() -> Self {
         Self {
-            ops: Mutex::new(HashMap::new()),
+            ops: Mutex::new(Operations::default()),
             scope_error: RwLock::new(Some(
                 "cancellation retirement capability has not been published by the scheduler",
             )),
@@ -89,7 +96,7 @@ impl CoreHandle {
         public_rid: &str,
         cancellation_id: &str,
         wait_ms: u32,
-    ) -> Result<AbortWaitResult, CoreError> {
+    ) -> RetirementResult {
         if public_rid.is_empty() {
             return Err(CoreError::InvalidArgument(
                 "wait_for_retirement_ms requires an exact nonempty rid".into(),
@@ -112,8 +119,8 @@ impl CoreHandle {
 
         let rx = {
             let mut ops = self.inner.retirements.ops.lock().unwrap();
-            RetirementRegistry::expire_locked(&mut ops, Instant::now());
-            if let Some(existing) = ops.get(cancellation_id) {
+            ops.expire(Instant::now());
+            if let Some(existing) = ops.entries.get(cancellation_id) {
                 if existing.public_rid != public_rid {
                     return Err(CoreError::FailedPrecondition(
                         "cancellation_id is already bound to another request".into(),
@@ -123,7 +130,7 @@ impl CoreHandle {
             } else {
                 match self.inner.generations.capture_one(public_rid) {
                     Ok(captured) => {
-                        if ops.len() >= CAPACITY {
+                        if ops.entries.len() >= CAPACITY {
                             return Err(CoreError::Overloaded(
                                 "cancellation receipt capacity reached; retry later".into(),
                             ));
@@ -134,7 +141,7 @@ impl CoreHandle {
                         // Server-minted id, distinct from the client key and from Python
                         // HTTP receipt operations sharing the scheduler registry.
                         let scheduler_cancellation_id = format!("rust-{}", Rid::new().as_str());
-                        let request_instance_id = captured.rid.as_str().to_owned();
+                        let request_instance_id = captured.as_str().to_owned();
                         ops.insert(
                             cancellation_id.to_owned(),
                             Operation {
@@ -145,17 +152,32 @@ impl CoreHandle {
                         );
                         drop(ops);
                         self.notify_named_abort(public_rid);
-                        self.spawn_retirement(
-                            captured,
-                            scheduler_cancellation_id,
-                            request_instance_id,
-                            created,
-                            outcome,
-                        );
+                        // The ingress gate can prove non-admission synchronously.
+                        // Publish it before answering even a zero-duration poll.
+                        if self.inner.generations.fence_pending(&captured) {
+                            self.inner
+                                .generations
+                                .notify_retired(&captured, &self.inner.abort_tx);
+                            outcome.send_if_modified(|value| {
+                                if value.is_some() {
+                                    return false;
+                                }
+                                *value = Some(Ok(true));
+                                true
+                            });
+                        } else {
+                            self.spawn_retirement(
+                                captured,
+                                scheduler_cancellation_id,
+                                request_instance_id,
+                                created,
+                                outcome,
+                            );
+                        }
                         rx
                     }
                     Err(capture_err) => {
-                        if ops.len() >= CAPACITY {
+                        if ops.entries.len() >= CAPACITY {
                             return Err(CoreError::Overloaded(
                                 "cancellation receipt capacity reached; retry later".into(),
                             ));
@@ -211,12 +233,10 @@ impl CoreHandle {
 
     /// Test-only: published outcome without expiring or subscribing.
     #[cfg(test)]
-    pub(crate) fn retirement_outcome(
-        &self,
-        cancellation_id: &str,
-    ) -> Option<Result<AbortWaitResult, CoreError>> {
+    pub(crate) fn retirement_outcome(&self, cancellation_id: &str) -> Option<RetirementResult> {
         let ops = self.inner.retirements.ops.lock().unwrap();
-        ops.get(cancellation_id)
+        ops.entries
+            .get(cancellation_id)
             .and_then(|op| op.outcome.borrow().clone())
     }
 
@@ -224,7 +244,8 @@ impl CoreHandle {
     #[cfg(test)]
     pub(crate) fn retirement_receiver_count(&self, cancellation_id: &str) -> usize {
         let ops = self.inner.retirements.ops.lock().unwrap();
-        ops.get(cancellation_id)
+        ops.entries
+            .get(cancellation_id)
             .map(|op| op.outcome.receiver_count())
             .unwrap_or(0)
     }
@@ -250,7 +271,7 @@ impl CoreHandle {
 
     fn spawn_retirement(
         &self,
-        captured: CapturedGeneration,
+        captured: Rid,
         scheduler_cancellation_id: String,
         request_instance_id: String,
         created: Instant,
@@ -287,27 +308,14 @@ impl CoreHandle {
 
     async fn run_retirement(
         &self,
-        captured: CapturedGeneration,
+        captured: Rid,
         scheduler_cancellation_id: String,
         request_instance_id: String,
         deadline: Instant,
-    ) -> Result<AbortWaitResult, CoreError> {
+    ) -> RetirementResult {
         if Instant::now() >= deadline {
             return Err(retirement_expired());
         }
-        // Pending admission can be fenced without a scheduler receipt: Intake
-        // never claimed the request. Native/MM configs are rejected above.
-        if self.inner.generations.fence_pending(&captured.rid) {
-            let _ = self
-                .inner
-                .generations
-                .notify_retired(&captured.rid, &self.inner.abort_tx);
-            return Ok(AbortWaitResult {
-                success: true,
-                retirement_confirmed: true,
-            });
-        }
-
         // Already accepted: do not send legacy Abort first — its priority lane
         // can remove the request before the independent receipt observer runs.
         let mut jitter = None;
@@ -319,7 +327,7 @@ impl CoreHandle {
                     correlation.as_str().to_owned(),
                     scheduler_cancellation_id.clone(),
                     request_instance_id.clone(),
-                    Some(captured.rid.as_str().to_owned()),
+                    Some(captured.as_str().to_owned()),
                 ));
             match self.submit_retirement_control(control).await {
                 Ok(Some(bytes)) => break (correlation, bytes),
@@ -358,11 +366,8 @@ impl CoreHandle {
                 let _ = self
                     .inner
                     .generations
-                    .notify_retired(&captured.rid, &self.inner.abort_tx);
-                Ok(AbortWaitResult {
-                    success: true,
-                    retirement_confirmed: true,
-                })
+                    .notify_retired(&captured, &self.inner.abort_tx);
+                Ok(true)
             }
             CancellationRetirementStatus::Unsupported => {
                 Err(CoreError::Unimplemented(if output.reason.is_empty() {
@@ -403,9 +408,9 @@ impl CoreHandle {
 
     async fn wait_retirement(
         &self,
-        mut rx: watch::Receiver<Option<Result<AbortWaitResult, CoreError>>>,
+        mut rx: watch::Receiver<Option<RetirementResult>>,
         wait_ms: u32,
-    ) -> Result<AbortWaitResult, CoreError> {
+    ) -> RetirementResult {
         if let Some(done) = rx.borrow().clone() {
             return done;
         }
@@ -419,10 +424,7 @@ impl CoreHandle {
                 }
                 Ok(Err(_)) => return Err(CoreError::Unavailable),
                 Err(_) => {
-                    return Ok(AbortWaitResult {
-                        success: true,
-                        retirement_confirmed: false,
-                    });
+                    return Ok(false);
                 }
             }
         }
@@ -512,10 +514,9 @@ mod tests {
         assert!(abort_rx.try_recv().is_err());
         core.set_cancel_retirement_scope("");
         assert!(
-            core.abort_and_wait("fence-me", "op-fence", 1_000)
+            core.abort_and_wait("fence-me", "op-fence", 0)
                 .await
                 .unwrap()
-                .retirement_confirmed
         );
     }
 
@@ -526,7 +527,7 @@ mod tests {
         let result = tokio::time::timeout(
             Duration::from_millis(1),
             core.run_retirement(
-                CapturedGeneration { rid: Rid::new() },
+                Rid::new(),
                 "op-closed".into(),
                 "instance".into(),
                 Instant::now() + RETENTION,
@@ -541,11 +542,10 @@ mod tests {
         let (core, intake_rx, abort_rx) = handle(false);
         let _pending = core.hold_generation("fence-me");
         let result = core
-            .abort_and_wait("fence-me", "op-fence", 1_000)
+            .abort_and_wait("fence-me", "op-fence", 0)
             .await
             .unwrap();
-        assert!(result.success);
-        assert!(result.retirement_confirmed);
+        assert!(result);
         assert!(intake_rx.try_recv().is_err());
         // Positive proof: Local cleanup only, never Guard/Request.
         assert!(matches!(
@@ -560,16 +560,17 @@ mod tests {
         let (tx, rx) = watch::channel(None);
         let outcome = Arc::new(tx);
         let created = Instant::now();
-        let mut ops = HashMap::from([(
+        let mut ops = Operations::default();
+        ops.insert(
             "op".into(),
             Operation {
                 public_rid: "request".into(),
                 created,
                 outcome: outcome.clone(),
             },
-        )]);
-        RetirementRegistry::expire_locked(&mut ops, created + RETENTION);
-        assert!(ops.is_empty());
+        );
+        ops.expire(created + RETENTION);
+        assert!(ops.entries.is_empty());
         assert!(matches!(
             rx.borrow().as_ref(),
             Some(Err(CoreError::FailedPrecondition(_)))
@@ -581,12 +582,7 @@ mod tests {
         let (core, _, _) = handle(false);
         let _a = core.hold_generation("a");
         let _b = core.hold_generation("b");
-        assert!(
-            core.abort_and_wait("a", "shared-key", 1_000)
-                .await
-                .unwrap()
-                .retirement_confirmed
-        );
+        assert!(core.abort_and_wait("a", "shared-key", 1_000).await.unwrap());
         let err = core
             .abort_and_wait("b", "shared-key", 1_000)
             .await
@@ -689,7 +685,6 @@ mod tests {
         }
         assert_eq!(core.retirement_receiver_count("op-keep"), 0);
         let confirmed = core.abort_and_wait("keep", "op-keep", 1_000).await.unwrap();
-        assert!(confirmed.success);
-        assert!(confirmed.retirement_confirmed);
+        assert!(confirmed);
     }
 }

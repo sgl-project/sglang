@@ -540,9 +540,6 @@ impl Intake {
         let target = retirement.target_rid().unwrap_or(retirement.get_rid());
         let target_rid = Rid::from(target);
         *self.request_states.get_mut(&target_rid)? = RequestState::Aborted;
-        if let Some(cancellation) = self.mm_cancellations.remove(&target_rid) {
-            cancellation.cancel();
-        }
         CancellationRetirementOutput {
             rid: retirement.get_rid().to_owned(),
             cancellation_id: retirement.cancellation_id().to_owned(),

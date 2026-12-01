@@ -704,14 +704,6 @@ struct Entry {
     cancelled: oneshot::Sender<(Cancellation, bool)>,
 }
 
-/// One live generation captured by public ID for an opt-in retirement wait.
-/// Keeps the original internal rid; retries must not
-/// recapture by public ID.
-#[derive(Clone)]
-pub(super) struct CapturedGeneration {
-    pub(super) rid: Rid,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CaptureError {
     NotFound,
@@ -754,14 +746,14 @@ impl Generations {
 
     /// Snapshot exactly one live generation for `public_rid` without removing
     /// it. Opt-in retirement refuses ambiguous duplicates.
-    pub(super) fn capture_one(&self, public_rid: &str) -> Result<CapturedGeneration, CaptureError> {
+    pub(super) fn capture_one(&self, public_rid: &str) -> Result<Rid, CaptureError> {
         let entries = self.0.lock().unwrap();
         let Some(group) = entries.get(public_rid) else {
             return Err(CaptureError::NotFound);
         };
         let mut requests = group.keys();
         match (requests.next(), requests.next()) {
-            (Some(rid), None) => Ok(CapturedGeneration { rid: rid.clone() }),
+            (Some(rid), None) => Ok(rid.clone()),
             (Some(_), Some(_)) => Err(CaptureError::Ambiguous),
             _ => Err(CaptureError::NotFound),
         }
@@ -797,20 +789,14 @@ impl Generations {
     /// sends [`AbortSource::Local`] for detok/local cleanup only — never a
     /// scheduler Guard/Request abort that could hit a newer request.
     pub(super) fn notify_retired(&self, rid: &Rid, abort_tx: &flume::Sender<AbortSource>) -> bool {
-        let selected = self.detach_exact(rid);
-        let mut matched = false;
-        for entries in selected {
-            for (rid, entry) in entries {
-                matched = true;
-                // Mark cancelled whether pending was already fenced or accepted.
-                let _ = entry.admission.cancel_requires_abort();
-                // Notify the call before Local deregistration so the response
-                // sink is not torn down into a truncated 500.
-                let _ = entry.cancelled.send((Cancellation::Error, false));
-                let _ = abort_tx.send(AbortSource::Local(rid));
-            }
-        }
-        matched
+        let Some(entry) = self.detach_exact(rid) else {
+            return false;
+        };
+        let _ = entry.admission.cancel_requires_abort();
+        // Notify the call before Local deregistration can tear down its sink.
+        let _ = entry.cancelled.send((Cancellation::Error, false));
+        let _ = abort_tx.send(AbortSource::Local(rid.clone()));
+        true
     }
 
     /// The entries an abort of `rid`, or of all, selects, taken out of the
@@ -823,20 +809,14 @@ impl Generations {
         }
     }
 
-    fn detach_exact(&self, rid: &Rid) -> Vec<HashMap<Rid, Entry>> {
+    fn detach_exact(&self, rid: &Rid) -> Option<Entry> {
         let mut entries = self.0.lock().unwrap();
-        let Some(group) = entries.get_mut(rid.client_facing()) else {
-            return Vec::new();
-        };
-        let Some(entry) = group.remove(rid) else {
-            return Vec::new();
-        };
+        let group = entries.get_mut(rid.client_facing())?;
+        let entry = group.remove(rid)?;
         if group.is_empty() {
             entries.remove(rid.client_facing());
         }
-        let mut selected = HashMap::new();
-        selected.insert(rid.clone(), entry);
-        vec![selected]
+        Some(entry)
     }
 
     /// End the `selected` entries' generations as `ending` says;
