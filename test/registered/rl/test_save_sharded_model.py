@@ -26,6 +26,7 @@ register_cuda_ci(est_time=120, stage="extra-a", runner_config="1-gpu-small")
 _MODEL_NAME = "Qwen/Qwen3-0.6B"
 _TP_SIZE = 1
 _UPDATED_LAYER = "model.layers.5.mlp"
+_PART_BYTES = 256 * 1024**2
 _UP_PROJ_SHAPE = (3072, 1024)  # intermediate_size, hidden_size
 _UPDATED_VALUE = 0.001
 
@@ -85,10 +86,12 @@ class TestSaveShardedModel(CustomTestCase):
         self.assertEqual(res.status_code, 200, res.text)
 
     def _assert_saved_up_proj(self, save_dir: str, value: float):
+        key = f"{_UPDATED_LAYER}.gate_up_proj.weight"
         for rank in range(_TP_SIZE):
-            file = f"{save_dir}/model-rank-{rank}-part-0.safetensors"
-            with safe_open(file, framework="pt") as f:
-                gate_up = f.get_tensor(f"{_UPDATED_LAYER}.gate_up_proj.weight")
+            for file in glob.glob(f"{save_dir}/model-rank-{rank}-part-*.safetensors"):
+                with safe_open(file, framework="pt") as f:
+                    if key in f.keys():
+                        gate_up = f.get_tensor(key)
             up = gate_up[gate_up.shape[0] // 2 :]
             self.assertTrue(torch.all(up == value), f"rank {rank}")
 
@@ -131,16 +134,28 @@ class TestSaveShardedModel(CustomTestCase):
         self.assertEqual(res.status_code, 400, res.text)
         self.assertFalse(res.json()["success"])
 
-        # A stale part from an earlier, larger save must not survive.
+        res = self._post("/save_sharded_model", {"path": save_dir, "max_size": 0})
+        self.assertEqual(res.status_code, 400, res.text)
+
+        # A stale part from an earlier, larger save must not survive; the save
+        # is split into parts so the reload below covers a multi-part checkpoint.
         os.makedirs(save_dir)
-        open(f"{save_dir}/model-rank-0-part-9.safetensors", "w").close()
-        res = self._post("/save_sharded_model", {"path": save_dir})
+        open(f"{save_dir}/model-rank-0-part-99.safetensors", "w").close()
+        res = self._post(
+            "/save_sharded_model", {"path": save_dir, "max_size": _PART_BYTES}
+        )
         self.assertEqual(res.status_code, 200, res.text)
         self.assertEqual(res.json(), {"success": True, "message": "Success."})
-        self.assertEqual(
-            sorted(os.path.basename(f) for f in glob.glob(f"{save_dir}/*.safetensors")),
-            [f"model-rank-{rank}-part-0.safetensors" for rank in range(_TP_SIZE)],
-        )
+        for rank in range(_TP_SIZE):
+            parts = glob.glob(f"{save_dir}/model-rank-{rank}-part-*.safetensors")
+            self.assertGreater(len(parts), 1)
+            self.assertEqual(
+                sorted(parts),
+                sorted(
+                    f"{save_dir}/model-rank-{rank}-part-{i}.safetensors"
+                    for i in range(len(parts))
+                ),
+            )
         self._assert_saved_up_proj(save_dir, _UPDATED_VALUE)
         self.assertEqual(self._greedy(), expected)
         self._stop()
