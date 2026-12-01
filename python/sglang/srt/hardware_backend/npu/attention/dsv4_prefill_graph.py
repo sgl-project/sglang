@@ -66,10 +66,6 @@ _KERNEL_METADATA_KEYS = (
 # Arbitrary floor; the live metadata ops emit far fewer than this.
 _MIN_KERNEL_METADATA_INTS = 1024
 
-# The V4.1 writer, indexer prologue and compressed top-k lengths use -1 as
-# the skip sentinel (unlike V4's legacy 0 sentinel).
-_DSV41_SLOT_SKIP = -1
-
 
 def compress_capacity(num_tokens: int, ratio: int, max_reqs: int) -> int:
     """Output rows the fused compressor reserves for one token bucket."""
@@ -209,6 +205,25 @@ class _Dsv4PrefillGraphMetadataBase(abc.ABC):
         _copy_1d(self.seqused, live.seqused)
         _copy_1d(self.start_pos, live.start_pos)
 
+    def _allocate_kernel_metadata(self, backend, *, seed, keys) -> None:
+        metadata_ints = _MIN_KERNEL_METADATA_INTS
+        for tensor in seed.kernel_metadata.values():
+            metadata_ints = max(metadata_ints, tensor.numel())
+        int32 = {"dtype": torch.int32, "device": backend.device}
+        self.kernel_metadata = {
+            key: torch.zeros(metadata_ints, **int32) for key in keys
+        }
+
+    def _neutralize_sequence_scalars(self) -> None:
+        # One dummy query, zero valid tokens: captured kernels stay legal on an
+        # idle DP rank without touching request state.
+        self.actual_q.fill_(1)
+        self.actual_q_pa.zero_()
+        self.actual_q_pa[-1:].fill_(1)
+        self.actual_kv.fill_(1)
+        self.seqused.zero_()
+        self.start_pos.zero_()
+
     def _copy_kernel_metadata(self, source, *, strict: bool = False) -> None:
         if strict and set(source) != set(self.kernel_metadata):
             raise RuntimeError(
@@ -323,12 +338,7 @@ class Dsv4PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             )
             self.c128_page_table = torch.zeros((max_reqs, groups), **int32)
 
-        metadata_ints = _MIN_KERNEL_METADATA_INTS
-        for tensor in seed.kernel_metadata.values():
-            metadata_ints = max(metadata_ints, tensor.numel())
-        self.kernel_metadata = {
-            key: torch.zeros(metadata_ints, **int32) for key in _KERNEL_METADATA_KEYS
-        }
+        self._allocate_kernel_metadata(backend, seed=seed, keys=_KERNEL_METADATA_KEYS)
 
         for ratio in self.ratios:
             pool = backend._dsv4_state_pools_by_ratio[ratio]
@@ -369,14 +379,7 @@ class Dsv4PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             self._refresh_state_tables(backend, forward_batch)
 
     def _fill_idle(self, backend) -> None:
-        # Keep captured kernels legal on an idle DP rank without touching
-        # request state: one dummy query, zero valid tokens, page 0.
-        self.actual_q.fill_(1)
-        self.actual_q_pa.zero_()
-        self.actual_q_pa[-1:].fill_(1)
-        self.actual_kv.fill_(1)
-        self.seqused.zero_()
-        self.start_pos.zero_()
+        self._neutralize_sequence_scalars()
         for ratio in self.ratios:
             self.positions[ratio].zero_()
             self.locs[ratio].zero_()
@@ -492,7 +495,9 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         for ratio in self.ratios:
             capacity = compress_capacity(num_tokens, ratio, max_reqs)
             self.positions[ratio] = torch.zeros(capacity, **int64)
-            self.locs[ratio] = torch.full((capacity,), _DSV41_SLOT_SKIP, **int32)
+            self.locs[ratio] = torch.full(
+                (capacity,), backend._DSV41_SLOT_SKIP, **int32
+            )
             self.cmp_topk_length[ratio] = torch.zeros((num_tokens, 1), **int32)
 
         page_size = int(backend.page_size)
@@ -532,12 +537,7 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
                 "DSV4.1 prefill graph capture has no kernel metadata; the eager "
                 "V4.1 metadata builder must run before allocation"
             )
-        metadata_ints = _MIN_KERNEL_METADATA_INTS
-        for tensor in seed.kernel_metadata.values():
-            metadata_ints = max(metadata_ints, tensor.numel())
-        self.kernel_metadata = {
-            key: torch.zeros(metadata_ints, **int32) for key in keys
-        }
+        self._allocate_kernel_metadata(backend, seed=seed, keys=keys)
 
     def _fill_rows(
         self,
@@ -613,6 +613,10 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             live.dsv4_cycle_state_block_table[: self.max_reqs],
         )
 
+        self._refresh_dispatch_metadata(backend)
+
+    def _refresh_dispatch_metadata(self, backend) -> None:
+        """Rebuild the QLI/QSLI/candidate tables from the refreshed buffers."""
         dispatch = backend._dsv41_attention_dispatch_metadata(
             cu_seqlens_q=self.actual_q_pa,
             win_lengths=self.win_topk_length,
@@ -647,19 +651,14 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
     def _fill_idle(self, backend) -> None:
         # Defensive only: the first delivery sends an all-idle DP group eager.
         # Keep every row legal without touching a real request bank or page.
-        self.actual_q.fill_(1)
-        self.actual_q_pa.zero_()
-        self.actual_q_pa[-1:].fill_(1)
-        self.actual_kv.fill_(1)
-        self.seqused.zero_()
-        self.start_pos.zero_()
+        self._neutralize_sequence_scalars()
         self.live_mask.zero_()
         self.positions_token.zero_()
         self.out_loc_scratch.zero_()
         self.swa_loc.zero_()
         for ratio in self.ratios:
             self.positions[ratio].zero_()
-            self.locs[ratio].fill_(_DSV41_SLOT_SKIP)
+            self.locs[ratio].fill_(backend._DSV41_SLOT_SKIP)
             self.cmp_topk_length[ratio].zero_()
         self.win_sparse_indices.fill_(-1)
         self.win_sparse_indices[:, :, 0] = 0
@@ -671,19 +670,7 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             dst.zero_()
         self.cycle_state_block_table.zero_()
 
-        dispatch = backend._dsv41_attention_dispatch_metadata(
-            cu_seqlens_q=self.actual_q_pa,
-            win_lengths=self.win_topk_length,
-            cmp_lengths_by_ratio={
-                ratio: self.cmp_topk_length[ratio] for ratio in self.ratios
-            },
-        ) | backend._dsv41_index_dispatch_metadata(
-            cu_seqlens_q=self.actual_q_pa,
-            kv_lens=self.actual_kv,
-            positions=self.positions_token,
-            batch_size=self.max_reqs,
-        )
-        self._copy_kernel_metadata(dispatch, strict=True)
+        self._refresh_dispatch_metadata(backend)
 
     def _bind(self, metadata: ForwardMetadata) -> None:
         self._bind_common(metadata)

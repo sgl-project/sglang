@@ -2469,10 +2469,10 @@ class LowRatioCompressAscendBackendMixin:
         """Fill capacity-sized ratio-1/2 rows from one live token layout.
 
         Ratio 1 keeps token order (mask in place); ratio 2 stable-compacts
-        completed groups.  The destination is the captured bucket buffer, so
-        every caller (eager builder, prefill refresh) produces identical row
-        layouts over the whole capacity, with dead rows carrying the skip
-        sentinel.
+        completed groups.  Eager build, aclgraph replay and prefill-graph
+        refresh all pass their fixed destination buffers here, so every caller
+        produces identical row layouts over the whole capacity, with dead rows
+        carrying the skip sentinel.
         """
         if positions.numel() != out_loc.numel():
             raise RuntimeError(
@@ -2546,25 +2546,23 @@ class LowRatioCompressAscendBackendMixin:
             safe_req = req.clamp(max=bs - 1)
             valid = (req < bs) & (rows % width < fm.seqused[safe_req])
             out_loc = torch.where(valid, out_loc, torch.zeros_like(out_loc))
-        keep, pos_values, slot_values = self._dsv41_ratio_row_values(
-            positions, out_loc, ratio, int(self.page_size)
-        )
         if ratio == 1:
-            # Ratio 1 has no fused compressor: row i is token i, so mask in
-            # place instead of compacting to keep the row order.
-            pos_row = pos_values.clone()
-            pos_row.masked_fill_(~keep, 0)
-            slot_row = slot_values.to(torch.int32)
-            slot_row.masked_fill_(~keep, self._DSV41_SLOT_SKIP)
+            # Ratio 1 has no fused compressor: one row per token.
+            pos_row = torch.empty(n, dtype=torch.int64, device=device)
+            slot_row = torch.empty(n, dtype=torch.int32, device=device)
         else:
-            # The fused compressor emits min(n, n // ratio + bs) rows: live
-            # groups compacted in (request, position) order, pad rows last.
+            # The fused compressor emits min(n, n // ratio + bs) rows.
             pad = min(n, n // ratio + bs)
             pos_row = torch.empty(pad, dtype=torch.int64, device=device)
             slot_row = torch.empty(pad, dtype=torch.int32, device=device)
-            self._stable_compact_1d(pos_row, pos_values, keep, fill=0)
-            self._stable_compact_1d(
-                slot_row, slot_values, keep, fill=self._DSV41_SLOT_SKIP
+        if pos_row.numel():
+            self._dsv41_fill_ratio_rows(
+                ratio=ratio,
+                positions=positions,
+                out_loc=out_loc,
+                live_mask=None,
+                pos_dst=pos_row,
+                loc_dst=slot_row,
             )
         setattr(fm, f"positions_cmp_padding_c{ratio}", pos_row)
         setattr(fm, f"c{ratio}_loc", slot_row)
@@ -2824,28 +2822,14 @@ class LowRatioCompressAscendBackendMixin:
             out_loc[:m] = raw_out_loc[:m]
         positions = torch.clamp(live - 1, min=0)
         for ratio in self._dsv41_low_ratios():
-            keep, pos_values, slot_values = self._dsv41_ratio_row_values(
-                positions, out_loc, ratio, int(self.page_size), row_live=live
+            self._dsv41_fill_ratio_rows(
+                ratio=ratio,
+                positions=positions,
+                out_loc=out_loc,
+                live_mask=live,
+                pos_dst=getattr(fm, f"positions_cmp_padding_c{ratio}"),
+                loc_dst=getattr(fm, f"c{ratio}_loc"),
             )
-            pos_dst = getattr(fm, f"positions_cmp_padding_c{ratio}")
-            slot_dst = getattr(fm, f"c{ratio}_loc")
-            if ratio == 1:
-                # Per-token rows (native projection): identity, not compacted.
-                pos_dst.copy_(
-                    torch.where(keep, pos_values, torch.zeros_like(pos_values))
-                )
-                slot_dst.copy_(
-                    torch.where(
-                        keep,
-                        slot_values,
-                        torch.full_like(slot_values, self._DSV41_SLOT_SKIP),
-                    ).to(slot_dst.dtype)
-                )
-            else:
-                self._stable_compact_1d(pos_dst, pos_values, keep, fill=0)
-                self._stable_compact_1d(
-                    slot_dst, slot_values, keep, fill=self._DSV41_SLOT_SKIP
-                )
 
     def _refresh_graph_dsv41_index_page_tables(self, fm) -> None:
         """Re-derive the indexer-K page-table expansion into the captured buffers.
@@ -2912,28 +2896,14 @@ class LowRatioCompressAscendBackendMixin:
             else fm.seqused
         ).repeat_interleave(w)
         for ratio in self._dsv41_low_ratios():
-            keep, pos_values, slot_values = self._dsv41_ratio_row_values(
-                positions, out_loc, ratio, int(self.page_size), row_live=row_live
+            self._dsv41_fill_ratio_rows(
+                ratio=ratio,
+                positions=positions,
+                out_loc=out_loc,
+                live_mask=row_live,
+                pos_dst=getattr(fm, f"positions_cmp_padding_c{ratio}"),
+                loc_dst=getattr(fm, f"c{ratio}_loc"),
             )
-            pos_dst = getattr(fm, f"positions_cmp_padding_c{ratio}")
-            slot_dst = getattr(fm, f"c{ratio}_loc")
-            if ratio == 1:
-                # Per-token rows (native projection): identity, not compacted.
-                pos_dst.copy_(
-                    torch.where(keep, pos_values, torch.zeros_like(pos_values))
-                )
-                slot_dst.copy_(
-                    torch.where(
-                        keep,
-                        slot_values,
-                        torch.full_like(slot_values, self._DSV41_SLOT_SKIP),
-                    ).to(slot_dst.dtype)
-                )
-            else:
-                self._stable_compact_1d(pos_dst, pos_values, keep, fill=0)
-                self._stable_compact_1d(
-                    slot_dst, slot_values, keep, fill=self._DSV41_SLOT_SKIP
-                )
 
     def _clear_graph_dsv41_verify_metadata(self, ctx) -> None:
         """DP-idle verify replay: neutralize the V4.1 metadata.
@@ -3162,13 +3132,11 @@ class DeepseekV4AscendAttnBackend(
         return Dsv4PrefillGraphMetadata
 
     def _supports_dsv41_prefill_graph_capture(self) -> bool:
-        """V4.1: capture the low-ratio source and attention as one dataflow."""
-        if not is_npu_arch35():
-            raise ValueError(
-                "DeepSeek-V4.1 prefill graph needs arch35 (the fused ratio-2 "
-                "compressor and the V4.1 KV epilogs); disable "
-                "--cuda-graph-backend-prefill=breakable on this device."
-            )
+        """V4.1: capture the low-ratio source and attention as one dataflow.
+
+        The caller has already rejected non-arch35 devices; this method owns
+        the remaining topology and candidate-spec constraints.
+        """
         parallel = get_parallel()
         if parallel.pp_size != 1:
             raise ValueError(
