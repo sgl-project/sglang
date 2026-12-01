@@ -512,30 +512,51 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGenera
 # bare substring / glob entry (`attn.qkv`, `*attn.qkv*`). The fused
 # `attn.qkv_proj` and the text model's `self_attn.*` do not match.
 _VISION_QKV_NAME_RE = re.compile(r"(?<!\w)attn\.qkv(?!\w)")
-# Appended after `attn.qkv` in a `re:` entry: an optional `_proj` the matched
-# name may carry only on a vision block (`blocks.<n>.attn.qkv_proj`). The text
+# `attn.qkv` inside a `re:` entry, dot escaped or not, unless a word character
+# or a quantifier follows it.
+_VISION_QKV_PATTERN_RE = re.compile(r"(?<!\w)attn\\?\.qkv(?![\w{*+?])")
+# Guards the fused copy of a widened `re:` entry: it may only match a vision
+# block's QKV (`blocks.<n>.attn.qkv_proj`, as a module or tensor name). The text
 # model (`self_attn.qkv_proj`) and audio tower (`layers.<n>.attn.qkv_proj`) fuse
 # split `q/k/v_proj` checkpoint layers, which a pattern on `attn.qkv` never named.
-# Its dots are `[.]` so a second mapping pass does not widen the suffix itself.
-_VISION_QKV_FUSED_SUFFIX = (
-    r"(?:(?:(?<=blocks[.]\d[.]attn[.]qkv)|(?<=blocks[.]\d\d[.]attn[.]qkv)"
-    r"|(?<=blocks[.]\d\d\d[.]attn[.]qkv))_proj)?"
-)
-# `attn.qkv` inside a `re:` entry, dot escaped or not, unless a word character,
-# a quantifier or an already-appended suffix follows it.
-_VISION_QKV_PATTERN_RE = re.compile(
-    r"(?<!\w)attn\\?\.qkv(?![\w{*+?]|" + re.escape(_VISION_QKV_FUSED_SUFFIX) + ")"
-)
+# Its dots are `[.]` so a second mapping pass finds no `attn.qkv` in it.
+_VISION_QKV_GUARD = r"(?=(?:.*[.])?blocks[.]\d+[.]attn[.]qkv_proj(?:[.]|$))"
+_LEADING_FLAGS_RE = re.compile(r"\(\?[aiLmsux]+\)")
+
+
+def _widen_vision_qkv_regex(pattern: str) -> str:
+    r"""Let a regex on the checkpoint's `attn.qkv` also match the fused vision QKV.
+
+    The result is `(?:pattern)|guard(?:fused)`, where `fused` spells each
+    `attn.qkv` as `attn.qkv_proj`. The original branch keeps every name the
+    pattern already matched (`(?:attn\.qkv|mlp\.gate_up)_proj$`), and the fused
+    branch has a fixed-width `qkv_proj`, so a lookbehind such as
+    `(?<=attn\.qkv)$` stays valid. A pattern the union cannot compile (for
+    example one with named groups) is left as it was.
+    """
+    if _VISION_QKV_GUARD in pattern:
+        return pattern
+    fused = _VISION_QKV_PATTERN_RE.sub(lambda m: m.group(0) + "_proj", pattern)
+    if fused == pattern:
+        return pattern
+    # Global inline flags must stay at the start of the whole pattern.
+    flags_match = _LEADING_FLAGS_RE.match(pattern)
+    flags = flags_match.group(0) if flags_match else ""
+    widened = (
+        f"{flags}(?:{pattern[len(flags) :]})"
+        f"|{_VISION_QKV_GUARD}(?:{fused[len(flags) :]})"
+    )
+    try:
+        re.compile(widened)
+    except re.error:
+        return pattern
+    return widened
 
 
 class _Qwen3OmniQuantNameMapper(WeightsMapper):
     def _map_name(self, key: str) -> Optional[str]:
         if key.startswith("re:"):
-            # Only widen a regex: an empty suffix keeps every name the pattern
-            # already matched (`re:.*(?:attn\.qkv|mlp\.gate_up)_proj$`).
-            key = _VISION_QKV_PATTERN_RE.sub(
-                lambda m: m.group(0) + _VISION_QKV_FUSED_SUFFIX, key
-            )
+            key = "re:" + _widen_vision_qkv_regex(key[3:])
         else:
             key = _VISION_QKV_NAME_RE.sub("attn.qkv_proj", key, count=1)
         return super()._map_name(key)

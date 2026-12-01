@@ -201,6 +201,10 @@ class TestQwen3OmniQuantNames(CustomTestCase):
             r"re:.*attn\.qkv.*": vision_qkv
             | {text_qkv, *(n for n in layers if "audio" in n)},
             "re:" + fnmatch.translate("*attn.qkv"): vision_qkv,
+            # `attn.qkv` inside a lookbehind, which must stay fixed-width
+            r"re:visual\..*(?<=attn\.qkv)$": vision_qkv,
+            # global inline flags stay at the start of the widened pattern
+            r"re:(?i)visual.*attn\.qkv$": vision_qkv,
             # already written against fused names: matches stay exactly as they were
             r"re:.*(?:attn\.qkv|mlp\.gate_up)_proj$": vision_qkv
             | {text_qkv, text_gate_up, *(n for n in layers if "audio" in n)},
