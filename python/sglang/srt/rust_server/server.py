@@ -917,9 +917,9 @@ class RustServer:
         out = []
         if self._scheduler_idle is None:
             requests = self.server.recv_requests(limit)
-            drain_state = 0
+            previous_idle = None
         else:
-            requests, drain_state = self.server.recv_requests_with_drain_state(limit)
+            requests, previous_idle = self.server.recv_requests_with_drain_state(limit)
         for req in requests:
             buffers = dict(req.buffers)
             # Rust holds the unlink duty for every shm segment until this loop
@@ -932,11 +932,12 @@ class RustServer:
                 continue
             settle_shm_buffers(buffers, admitted=True)
             out.append(obj)
-        # Prefill/Decode pre-close gate: report idle only while draining, with
-        # an empty poll, a true scheduler_idle callback, and no pending out.
-        # Skip the heavy callback on non-draining iterations.
-        if self._scheduler_idle is not None and drain_state & DRAIN_DRAINING:
-            self.server.report_scheduler_idle(not out and self._scheduler_idle())
+        # Compare with the Rust gate on this poll: an admission can invalidate
+        # a previous idle report without a Python scheduler step.
+        if previous_idle is not None and self._scheduler_idle is not None:
+            idle = not out and self._scheduler_idle()
+            if idle != previous_idle:
+                self.server.report_scheduler_idle(idle)
         if (
             self._broadcasts_shutdown
             and not self._shutdown_sent

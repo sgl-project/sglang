@@ -51,6 +51,7 @@ class _FakeServer:
         self.held = False
         self.release_calls = 0
         self.releases = 0
+        self.scheduler_idle = False
         self.idle_reports = []
         self.pending = []
         self.read_fd, self.write_fd = os.pipe()
@@ -62,7 +63,7 @@ class _FakeServer:
         return out
 
     def recv_requests_with_drain_state(self, limit):
-        return self.recv_requests(limit), self.drain_state()
+        return self.recv_requests(limit), self.scheduler_idle if self.drains else None
 
     def drain_complete(self):
         return self.complete
@@ -77,6 +78,7 @@ class _FakeServer:
         return state | (DRAIN_CLOSED if self.closed else 0)
 
     def report_scheduler_idle(self, idle):
+        self.scheduler_idle = idle
         self.idle_reports.append(idle)
 
     def hold_drain_end(self):
@@ -425,6 +427,11 @@ def test_pd_drain_reports_scheduler_idle_only_while_draining(pd_fake_server):
     assert server.drain(8) == []
     assert calls == [True]
     assert fake.idle_reports == [True]
+    assert server.drain(8) == []
+    assert fake.idle_reports == [True]  # unchanged since the last poll
+    fake.scheduler_idle = False  # Rust admitted work and invalidated the report
+    assert server.drain(8) == []
+    assert fake.idle_reports == [True, True]
 
 
 def test_pd_drain_pending_out_and_busy_callback_report_busy(pd_fake_server):
@@ -434,10 +441,11 @@ def test_pd_drain_pending_out_and_busy_callback_report_busy(pd_fake_server):
     server.install_sigterm_drain(scheduler_idle=lambda: False)
     fake.begin_drain(False)
     assert server.drain(8) == []
-    assert fake.idle_reports == [False]
+    assert fake.idle_reports == []  # Rust already knows the scheduler is busy
 
-    fake.idle_reports = []
     server._scheduler_idle = lambda: True
+    assert server.drain(8) == []
+    assert fake.idle_reports == [True]
 
     # A newly received request is not in the scheduler lists yet. An old
     # idle snapshot must not close the listener before it is admitted.
@@ -449,7 +457,7 @@ def test_pd_drain_pending_out_and_busy_callback_report_busy(pd_fake_server):
     server._admit = lambda header, buffers: object()
     out = server.drain(8)
     assert len(out) == 1
-    assert fake.idle_reports == [False]
+    assert fake.idle_reports == [True, False]
 
 
 def test_pd_drain_scheduler_idle_covers_held_deferred_and_transfer_lists():
@@ -500,6 +508,11 @@ def test_pd_drain_scheduler_idle_covers_held_deferred_and_transfer_lists():
         ListKind.PD_RECEIVING: IndexedReqList(ListKind.PD_RECEIVING),
     }
     assert Scheduler._pd_drain_scheduler_idle(_idle_scheduler(empty))
+    running = _idle_scheduler(empty)
+    running.running_batch.is_empty.return_value = False
+    assert not Scheduler._pd_drain_scheduler_idle(running)
+    running.request_lists.assert_not_called()
+    running.request_receiver.has_pending.assert_not_called()
 
     for kind in (
         ListKind.PD_HELD,

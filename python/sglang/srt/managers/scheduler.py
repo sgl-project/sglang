@@ -6431,6 +6431,10 @@ class Scheduler(
             and self._pp_microbatches_drained()
         )
 
+        if require_empty_request_lists and not idle:
+            # An active batch already rules out P/D drain; skip the queue scan.
+            return False
+
         lists = self.request_lists()
         if require_empty_request_lists:
             busy_lists = set(lists)
