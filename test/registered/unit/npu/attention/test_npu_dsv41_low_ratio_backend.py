@@ -75,7 +75,10 @@ from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
     DeepseekV4AscendAttnBackend,
     LowRatioCompressAscendBackendMixin,
 )
-from sglang.srt.hardware_backend.npu.dsv4 import dsv4_memory_pool
+from sglang.srt.hardware_backend.npu.dsv4 import (
+    dsv4_memory_pool,
+    npu_request_window,
+)
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
     DSV4NPUTokenToKVPool,
@@ -697,6 +700,19 @@ class TestWindowIndices(unittest.TestCase):
                             floor=floor,
                         )
                         self.assertIsInstance(layout, WindowLayout)
+                        self.assertTrue(
+                            torch.equal(
+                                layout.write_loc,
+                                torch.arange(
+                                    layout.history_loc.numel(),
+                                    layout.size,
+                                    dtype=torch.int32,
+                                ),
+                            )
+                        )
+                        self.assertEqual(
+                            layout.size, layout.history_loc.numel() + positions.numel()
+                        )
                         self.assertEqual(layout.kv_lens[counts.index(0)].item(), 0)
                         logical_positions = torch.cat((layout.history_pos, layout.pos))
                         for row, position in enumerate(positions.tolist()):
@@ -721,7 +737,7 @@ class TestWindowIndices(unittest.TestCase):
                         staged = window.buffer(0).view(torch.uint8)
                         staged.index_copy_(
                             0,
-                            layout.write_loc.long(),
+                            layout.workspace_write_loc.long(),
                             positions.byte()[:, None].expand(-1, width),
                         )
                         window.commit(0)
@@ -774,7 +790,7 @@ class TestWindowIndices(unittest.TestCase):
             )
             self.assertEqual(layout.lengths.tolist(), [8, 8, 8, 0, 0, 0, 0, 0, 0])
             self.assertTrue(torch.equal(layout.commit_mask, live))
-            self.assertTrue((layout.write_loc[~live] == 127).all())
+            self.assertTrue((layout.workspace_write_loc[~live] == 127).all())
             self.assertTrue((layout.commit_dst[~live] == window.sink_row).all())
             pointers = {
                 name: getattr(layout, name).data_ptr()
@@ -802,6 +818,27 @@ class TestWindowIndices(unittest.TestCase):
                     torch.equal(getattr(layout, name), getattr(refreshed, name))
                 )
             self.assertEqual(layout.req.tolist(), [2] * 3 + [3] * 3 + [0] * 3)
+            window.activate(layout)
+            with (
+                patch.object(
+                    npu_request_window, "get_is_capture_mode", return_value=True
+                ),
+                patch.object(
+                    npu_request_window,
+                    "resolve_level",
+                    return_value=npu_request_window.InvariantCheckLevel.WARN,
+                ),
+                patch.object(npu_request_window, "expect") as validate,
+            ):
+                window.buffer(0)
+                self.assertEqual(window.prepared, (0, True))
+                validate.assert_not_called()
+                with patch.object(
+                    npu_request_window, "get_is_capture_mode", return_value=False
+                ):
+                    window.buffer(0)
+                self.assertEqual(window.prepared, (0, False))
+                validate.assert_called_once()
 
             controller = NPURequestWindowController(
                 window=window,
@@ -824,17 +861,64 @@ class TestWindowIndices(unittest.TestCase):
                     seq_lens_cpu=torch.tensor([10 + width, 0, 0]),
                 )
                 fm = SimpleNamespace()
+                active = window.layout
+                prepared = window.prepared
                 controller.init_forward(fm, fb)
+                self.assertIs(window.layout, active)
+                self.assertEqual(window.prepared, prepared)
+                self.assertIs(fm.swa_loc, fm.request_window_layout.workspace_write_loc)
+                backend = _low_ratio_backend(window=8)
+                backend.request_window = window
+                backend.request_window_controller = controller
+                backend.forward_metadata = fm
+                self.assertIs(backend.get_swa_out_cache_loc(fb), fm.swa_loc)
                 self.assertIs(window.layout, fm.request_window_layout)
-                self.assertIs(fm.swa_loc, window.layout.write_loc)
                 self.assertTrue((fm.swa_loc[width:] == 127).all())
                 self.assertTrue((window.layout.lengths[width:] == 0).all())
+
+                tail_fb = SimpleNamespace(**vars(fb))
+                tail_fb.positions = fb.positions + 1
+                tail_fm = SimpleNamespace()
+                controller.init_forward(tail_fm, tail_fb)
+                self.assertIs(window.layout, fm.request_window_layout)
+                tail_fm.late_layer_tail = SimpleNamespace(positions=tail_fb.positions)
+                tail_fm.full_out_cache_loc = tail_fb.out_cache_loc
+                backend.enable_decoder_swa_bounded_replay = True
+                backend._build_npu_forward_metadata = MagicMock(return_value=fm)
+                backend._build_late_layer_tail_metadata = MagicMock(
+                    return_value=tail_fm
+                )
+                window.activate(tail_fm.request_window_layout)
+                backend.init_forward_metadata(
+                    SimpleNamespace(forward_mode=dsv4_backend.ForwardMode.EXTEND)
+                )
+                self.assertIs(window.layout, fm.request_window_layout)
+                positions = fb.positions
+                saved = backend.enter_late_layer_tail(fb)
+                self.assertIs(window.layout, tail_fm.request_window_layout)
+                backend.exit_late_layer_tail(saved, fb)
+                self.assertIs(window.layout, fm.request_window_layout)
+                self.assertIs(fb.positions, positions)
+                idle_fb = SimpleNamespace(
+                    forward_mode=dsv4_backend.ForwardMode.IDLE,
+                    out_cache_loc=torch.zeros(1),
+                )
+                idle_loc = torch.tensor([8])
+                with patch.object(
+                    window, "activate_idle", return_value=idle_loc
+                ) as activate_idle:
+                    self.assertIs(backend.get_swa_out_cache_loc(idle_fb), idle_loc)
+                    activate_idle.assert_called_once_with(1)
 
                 fb.req_pool_indices = torch.tensor([1, 2, 3])
                 fb.out_cache_loc.fill_(4)
                 fb.num_padding = 1
+                active = window.layout
                 controller.init_graph_metadata(fm, fb)
+                self.assertIs(window.layout, active)
                 graph_layout = fm.request_window_layout
+                controller.activate(fm)
+                self.assertIs(window.layout, graph_layout)
                 pointers = {
                     name: getattr(graph_layout, name).data_ptr()
                     for name in graph_layout.__struct_fields__
@@ -861,7 +945,9 @@ class TestWindowIndices(unittest.TestCase):
                     )
                     self.assertTrue(torch.equal(graph_layout.commit_mask, live))
                     self.assertTrue((graph_layout.lengths[~live] == 0).all())
-                    self.assertTrue((graph_layout.write_loc[~live] == 127).all())
+                    self.assertTrue(
+                        (graph_layout.workspace_write_loc[~live] == 127).all()
+                    )
                     self.assertTrue(
                         (graph_layout.commit_dst[~live] == window.sink_row).all()
                     )
@@ -1548,7 +1634,11 @@ class TestLowRatioAttentionBody(unittest.TestCase):
                     seq_lens=torch.tensor([65536 + rows], dtype=torch.int32),
                 )
                 backend.forward_metadata = fm
+                active = window.layout
                 controller.init_forward(fm, batch)
+                self.assertIs(window.layout, active)
+                backend.get_swa_out_cache_loc(batch)
+                self.assertIs(window.layout, fm.request_window_layout)
                 self.assertEqual(int(window.layout.commit_mask.sum()), min(rows, 256))
                 self.assertEqual(
                     fm.swa_page_table.shape[1], window.layout.group_pages_max
@@ -1889,7 +1979,7 @@ class TestEagerGraphMetadataParity(unittest.TestCase):
         backend.speculative_num_draft_tokens = 3
         backend._dsv4_has_low_ratio = False
         backend.request_window_controller = SimpleNamespace(
-            refresh_graph_in_graph=MagicMock()
+            refresh_graph_in_graph=MagicMock(), activate=MagicMock()
         )
         layout = SimpleNamespace(pos=torch.zeros(2, dtype=torch.int64))
         captured = SimpleNamespace(

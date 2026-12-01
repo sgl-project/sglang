@@ -2256,11 +2256,11 @@ class LowRatioCompressAscendBackendMixin:
                 softmax_scale=layer.scaling,
                 **kwargs,
             )
-            # Scratch rows are padding; commit_mask only selects the ring's
-            # retained suffix and can exclude live prefill queries.
+            # Query validity follows workspace writes; commit_mask only selects
+            # the retained ring suffix and can exclude live prefill queries.
             layout = getattr(fm, "request_window_layout", None)
             live = (
-                layout.write_loc[: attention_q.shape[0]]
+                layout.workspace_write_loc[: attention_q.shape[0]]
                 != self.request_window.workspace.shape[0] - 1
                 if layout is not None
                 else forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
@@ -4303,7 +4303,7 @@ class DeepseekV4AscendAttnBackend(
         fm = ctx.fm
         layout = getattr(fm, "request_window_layout", None)
         if layout is not None:
-            # fm.swa_loc aliases layout.write_loc, refreshed in place; the
+            # fm.swa_loc aliases workspace_write_loc, refreshed in place; the
             # window page table is fixed per bucket and bound at capture.
             return
         ring = self._draft_swa_ring_size
@@ -4483,6 +4483,7 @@ class DeepseekV4AscendAttnBackend(
 
         self.forward_metadata = metadata
         self.graph_mode = True
+        self._activate_request_window()
         if in_capture:
             return
 
@@ -4537,8 +4538,7 @@ class DeepseekV4AscendAttnBackend(
             and forward_batch.forward_mode.is_extend_without_speculative()
             else None
         )
-        # Building the tail metadata activates its request-window layout as a
-        # side effect; rebind the full one before any layer's SWA prewrite.
+        # Planning main and tail metadata leaves activation to this entry point.
         self._activate_request_window()
 
     @staticmethod
@@ -5383,12 +5383,13 @@ class DeepseekV4AscendAttnBackend(
         """
         out_cache_loc = forward_batch.out_cache_loc
         metadata = self.forward_metadata
+        if self.request_window is not None and forward_batch.forward_mode.is_idle():
+            # Idle never uses a cached live layout or commits its workspace rows.
+            return self.request_window.activate_idle(out_cache_loc.numel())
         window_layout = getattr(metadata, "request_window_layout", None)
         if window_layout is not None:
-            return window_layout.write_loc
-        if self.request_window is not None and forward_batch.forward_mode.is_idle():
-            # Idle rows stage into the workspace and are never committed.
-            return self.request_window.activate_idle(out_cache_loc.numel())
+            self.request_window.activate(window_layout)
+            return window_layout.workspace_write_loc
         tail = getattr(metadata, "late_layer_tail", None)
         if tail is not None:
             return tail.swa_out_cache_loc

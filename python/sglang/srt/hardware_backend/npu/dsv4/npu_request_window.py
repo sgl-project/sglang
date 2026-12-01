@@ -11,6 +11,7 @@ from sglang.srt.mem_cache.dsv41_request_window import (
     WindowLayout,
     window_layout,
 )
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.invariants import expect, resolve_level
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -81,7 +82,11 @@ class NPURequestWindowSpec(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class NPUWindowLayout(WindowLayout, frozen=True):
-    """Shared window metadata with NPU addresses and a reusable commit plan."""
+    """Shared logical layout with explicit NPU workspace addresses and commit plan."""
+
+    workspace_write_loc: torch.Tensor
+    workspace_history_loc: torch.Tensor
+    workspace_size: int
 
     kv_lens: torch.Tensor
     commit_src: torch.Tensor
@@ -98,6 +103,10 @@ class NPUWindowLayout(WindowLayout, frozen=True):
         # base/group_pages stay fixed per graph bucket; commit_tags aliases
         # positions, which the base copy already refreshed.
         names = ["kv_lens", "commit_src", "commit_dst"]
+        if self.workspace_write_loc is not self.write_loc:
+            names.append("workspace_write_loc")
+        if self.workspace_history_loc is not self.history_loc:
+            names.append("workspace_history_loc")
         if self.commit_tags is not self.pos:
             names.append("commit_tags")
         for name in names:
@@ -220,7 +229,6 @@ class NPURequestWindowMemory:
 class NPURequestWindow(RequestWindow):
     def __init__(self, spec, *, state, tags, workspace):
         super().__init__(spec, state=state, tags=tags, workspace=workspace)
-        self.graph_capture = False
         # The A3 BF16 operator requires each request's staged KV to be contiguous.
         self.segmented = spec.row_dtype == torch.bfloat16
         self._graph_geometry = {}
@@ -228,10 +236,11 @@ class NPURequestWindow(RequestWindow):
     def activate(self, layout) -> None:
         if self.layout is layout:
             return
-        if layout.size >= self.workspace.shape[0]:
+        size = getattr(layout, "workspace_size", layout.size)
+        if size >= self.workspace.shape[0]:
             raise RuntimeError(
                 f"request-window workspace too small: {self.workspace.shape[0]} rows "
-                f"for a layout of {layout.size} plus a scratch row"
+                f"for a layout of {size} plus a scratch row"
             )
         self.layout = layout
         self.prepared = None
@@ -331,7 +340,6 @@ class NPURequestWindow(RequestWindow):
                 geometry.last,
                 geometry.first_rows,
             ),
-            emit_write_loc=not self.segmented,
         )
         if live is not None:
             history_group = geometry.history_owner
@@ -340,22 +348,15 @@ class NPURequestWindow(RequestWindow):
                 shared,
                 req=row_req,
                 lengths=torch.where(live, shared.lengths, 0),
-                write_loc=(
-                    shared.write_loc
-                    if self.segmented
-                    else torch.where(
-                        live, shared.write_loc, self.workspace.shape[0] - 1
-                    )
-                ),
                 history_valid=history_valid,
                 history_src=torch.where(
                     history_valid, shared.history_src, self.zero_row
                 ),
                 commit_mask=shared.commit_mask & live,
             )
-        fields = {
-            name: getattr(shared, name) for name in WindowLayout.__struct_fields__
-        }
+        workspace_write_loc = shared.write_loc
+        workspace_history_loc = shared.history_loc
+        workspace_size = shared.size
         kv_lens = geometry.counts.to(torch.int32)
         if self.segmented:
             first = pos[geometry.starts.clamp_max(rows - 1)]
@@ -376,34 +377,37 @@ class NPURequestWindow(RequestWindow):
                 + shared.history_pos
                 - (first - history)[history_group]
             )
-            # A3 consumes implicit windows; sparse indices are used only by A5.
-            fields.update(
-                write_loc=(
-                    geometry.base[owner] + history[owner] + pos - first[owner]
-                ).int(),
-                history_loc=torch.where(
-                    shared.history_valid, history_loc, self.workspace.shape[0] - 1
-                ),
-                size=geometry.size,
+            # Preserve shared logical coordinates; A3 materializes each request
+            # in its own contiguous workspace span.
+            workspace_write_loc = (
+                geometry.base[owner] + history[owner] + pos - first[owner]
+            ).int()
+            workspace_history_loc = torch.where(
+                shared.history_valid, history_loc, self.workspace.shape[0] - 1
             )
+            workspace_size = geometry.size
             kv_lens = (history + geometry.counts).int()
             if live is not None:
-                fields["write_loc"] = torch.where(
-                    live, fields["write_loc"], self.workspace.shape[0] - 1
-                )
                 kv_lens = torch.where(live_req, kv_lens, 0)
+        if live is not None:
+            workspace_write_loc = torch.where(
+                live, workspace_write_loc, self.workspace.shape[0] - 1
+            )
         keep = shared.commit_mask
         if graph:
-            commit_src = fields["write_loc"].to(torch.int64)
+            commit_src = workspace_write_loc.to(torch.int64)
             commit_dst = torch.where(keep, self.row_loc(row_req, pos), self.sink_row)
             # commit_tags aliases positions on graph layouts; copy_ skips it.
-            commit_tags = fields["pos"]
+            commit_tags = shared.pos
         else:
-            commit_src = fields["write_loc"][keep].to(torch.int64)
+            commit_src = workspace_write_loc[keep].to(torch.int64)
             commit_dst = self.row_loc(row_req[keep], pos[keep])
             commit_tags = pos[keep]
         return NPUWindowLayout(
-            **fields,
+            **{name: getattr(shared, name) for name in WindowLayout.__struct_fields__},
+            workspace_write_loc=workspace_write_loc,
+            workspace_history_loc=workspace_history_loc,
+            workspace_size=workspace_size,
             kv_lens=kv_lens,
             commit_src=commit_src,
             commit_dst=commit_dst,
@@ -435,17 +439,21 @@ class NPURequestWindow(RequestWindow):
 
     def buffer(self, layer: int) -> torch.Tensor:
         """Copy the layer's history rows into the workspace and return it."""
-        if self.prepared != layer:
+        in_capture = get_is_capture_mode() or (
+            self.tags.device.type == "npu" and torch.npu.is_current_stream_capturing()
+        )
+        prepared_key = (layer, in_capture)
+        if self.prepared != prepared_key:
             layout = self.layout
             if layout is None:
                 raise RuntimeError("request-window metadata was not activated")
             if layout.history_src.numel() == 0:
                 # No replayable history in this layout (e.g. a fresh/folded
                 # request): nothing to gather.
-                self.prepared = layer
+                self.prepared = prepared_key
                 return self.workspace
             src = layout.history_src.to(torch.int64)
-            if not self.graph_capture and resolve_level() >= InvariantCheckLevel.WARN:
+            if not in_capture and resolve_level() >= InvariantCheckLevel.WARN:
                 # A reset slot or a reused ring row must not be read as history;
                 # the tags record the position each row currently holds.
                 expect(
@@ -456,10 +464,12 @@ class NPURequestWindow(RequestWindow):
                 )
             _row_view(self.workspace).index_copy_(
                 0,
-                layout.history_loc.to(torch.int64),
+                getattr(layout, "workspace_history_loc", layout.history_loc).to(
+                    torch.int64
+                ),
                 _row_view(self.state[layer]).index_select(0, src),
             )
-            self.prepared = layer
+            self.prepared = prepared_key
         return self.workspace
 
     def commit(self, layer: int) -> None:
@@ -498,7 +508,6 @@ class NPURequestWindowController:
 
     def init_forward(self, fm, forward_batch) -> None:
         window = self.window
-        window.graph_capture = False
         mode = forward_batch.forward_mode
         floor = None
         live = None
@@ -535,9 +544,8 @@ class NPURequestWindowController:
         self._bind_layout(fm, layout)
 
     def _bind_layout(self, metadata, layout, *, graph=False):
-        self.window.activate(layout)
         metadata.request_window_layout = layout
-        metadata.swa_loc = layout.write_loc
+        metadata.swa_loc = layout.workspace_write_loc
         metadata.dsv41_win_sparse_indices = layout.indices.unsqueeze(1).contiguous()
         metadata.dsv41_win_topk_length = layout.lengths.unsqueeze(1).contiguous()
         metadata.swa_page_table = (
@@ -546,7 +554,6 @@ class NPURequestWindowController:
 
     def init_graph_metadata(self, metadata, forward_batch) -> None:
         window = self.window
-        window.graph_capture = True
         bs = int(forward_batch.batch_size)
         mode = forward_batch.forward_mode
         if mode.is_decode():

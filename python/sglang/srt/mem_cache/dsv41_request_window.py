@@ -103,15 +103,12 @@ def window_layout(
     row_offsets: Optional[
         tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
     ] = None,
-    emit_write_loc: bool = True,
 ):
-    """padded_rows pads the layout past the live rows; emit_write_loc=False lets
-    A3 callers overwrite write_loc later (padded_rows requires the default)."""
+    """padded_rows is set for the prefill CUDA graph, which pads the layout to that
+    many query rows past the live ones in req and pos."""
     n = pos.numel()
     if n == 0:
         raise ValueError("request-window layout needs at least one query")
-    if padded_rows is not None and not emit_write_loc:
-        raise ValueError("padded_rows requires emit_write_loc")
     # torch_npu aliases Tensor.is_cuda to is_npu, so select the CUDA kernel by
     # the device type instead of the tensor flag.
     if req.device.type == "cuda" and not _is_hip:
@@ -157,11 +154,7 @@ def window_layout(
     first_pos = pos - (offset - group_first)
     history_rows = groups * window
 
-    write_loc = (
-        (history_rows + offset).to(torch.int32)
-        if emit_write_loc
-        else torch.empty(0, dtype=torch.int32, device=device)
-    )
+    write_loc = (history_rows + offset).to(torch.int32)
     lookback = torch.arange(window, device=device)
     seen_pos = pos[:, None] - lookback
     old = seen_pos < first_pos[:, None]
