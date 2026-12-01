@@ -546,6 +546,9 @@ def _build_sampling_kwargs(request: RolloutRequest) -> dict:
         num_outputs_per_prompt=request.num_outputs_per_prompt,
         guidance_scale=request.guidance_scale,
         true_cfg_scale=request.true_cfg_scale,
+        guidance_scale_2=request.guidance_scale_2,
+        flow_shift=request.flow_shift,
+        quality=request.quality,
         num_frames=request.num_frames,
         fps=request.fps,
         image_path=request.image_path,
@@ -568,6 +571,8 @@ def _build_sampling_kwargs(request: RolloutRequest) -> dict:
         return_trajectory_decoded=False,
     )
     if request.extra_sampling_params:
+        # Applied last: clients older than a named field still send it here, so a repeated key
+        # replaces the named value without an error (except `rollout`).
         sampling_kwargs.update(request.extra_sampling_params)
         sampling_kwargs["rollout"] = request.rollout
     return {k: v for k, v in sampling_kwargs.items() if v is not None}
