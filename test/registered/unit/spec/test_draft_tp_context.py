@@ -7,11 +7,13 @@ import torch
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.parallel_state import GroupCoordinator
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.draft_parallel import (
     resolve_draft_parallel_layout,
 )
+from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import draft_tp_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
@@ -197,6 +199,74 @@ class TestDraftTpContext(CustomTestCase):
             with draft_tp_context(logits_layout):
                 self.assertIs(get_parallel().tp_group, self.attn_tp)
             self.assertIs(get_parallel().tp_group, self.whole_tp)
+
+
+class TestSpecTpSyncAvailableMemory(CustomTestCase):
+    def _probe_memory_gb(self, sync, site, group):
+        gib = 1 << 30
+        local_gb, peer_gb = 2.0, 0.5
+        seen_groups = []
+
+        def fake_all_reduce(tensor, op=None, group=None):
+            self.assertEqual(op, torch.distributed.ReduceOp.MIN)
+            seen_groups.append(group)
+            tensor.fill_(min(tensor.item(), peer_gb * gib))
+
+        with (
+            patch(
+                "sglang.srt.utils.device.get_free_cpu_memory",
+                return_value=local_gb * gib,
+            ),
+            patch("sglang.srt.utils.device.get_cpu_ids_by_node", return_value=[0]),
+            patch("torch.distributed.all_reduce", side_effect=fake_all_reduce),
+        ):
+            mem_gb = sync.available_memory_gb(site, "cpu", 0, group=group)
+        return mem_gb, seen_groups
+
+    def test_memory_probe_reduces_across_override_group_when_attn_tp_is_1(self):
+        """Under DP attention (attn_tp=1), startup probes run over full TP; skipping
+        the min-reduction leaves ranks disagreeing on draft CUDA graph capture.
+        """
+        attn_tp1 = SimpleNamespace(world_size=1)
+        full_tp = SimpleNamespace(world_size=2, cpu_group=object())
+        for site in (SpecTpSyncSite.DSPARK_MEM, SpecTpSyncSite.DFLASH_MEM):
+            with self.subTest(site=site.slug):
+                with envs.SGLANG_SPEC_TP_SYNC.override("init"):
+                    mem_gb, seen = self._probe_memory_gb(
+                        SpecTpSync(attn_tp1), site, full_tp
+                    )
+                self.assertAlmostEqual(mem_gb, 0.5)
+                self.assertEqual(seen, [full_tp.cpu_group])
+
+    def test_memory_probe_honors_disabled_site_and_singleton_group(self):
+        """Explicit site opt-outs and singleton override groups must skip all-reduce."""
+        attn_tp1 = SimpleNamespace(world_size=1)
+        full_tp = SimpleNamespace(world_size=2, cpu_group=object())
+        for spec, group in (
+            ("init,-dspark-mem", full_tp),
+            ("init", attn_tp1),
+        ):
+            with self.subTest(spec=spec, world_size=group.world_size):
+                with envs.SGLANG_SPEC_TP_SYNC.override(spec):
+                    mem_gb, seen = self._probe_memory_gb(
+                        SpecTpSync(attn_tp1), SpecTpSyncSite.DSPARK_MEM, group
+                    )
+                self.assertAlmostEqual(mem_gb, 2.0)
+                self.assertEqual(seen, [])
+
+    def test_singleton_tp_group_keeps_broadcasts_and_enabled_off(self):
+        """Guards against fixing the probe by populating _sites on a singleton group."""
+
+        def fail_broadcast(*_args, **_kwargs):
+            raise AssertionError("broadcast must not run on a singleton tp_group")
+
+        attn_tp1 = SimpleNamespace(world_size=1, broadcast=fail_broadcast)
+        with envs.SGLANG_SPEC_TP_SYNC.override("all"):
+            sync = SpecTpSync(attn_tp1)
+        values = torch.tensor([1])
+        self.assertIs(sync.sync(SpecTpSyncSite.DSPARK_TARGET, values), values)
+        self.assertFalse(sync.enabled(SpecTpSyncSite.DSPARK_ACCEPT_GRAPH))
+        self.assertFalse(sync.enabled(SpecTpSyncSite.DSPARK_MEM))
 
 
 if __name__ == "__main__":
