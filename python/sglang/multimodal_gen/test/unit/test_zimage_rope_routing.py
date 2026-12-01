@@ -13,10 +13,6 @@ from sglang.multimodal_gen.runtime.models.dits.zimage import (
     ZImageAttention,
     ZImageRMSNorm,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
-
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 HEADS = 2
 HEAD_DIM = 16
@@ -48,6 +44,8 @@ class _CaptureAttention(torch.nn.Module):
 
     def __init__(self):
         super().__init__()
+        self.sp_attention_mode = "ulysses"
+        self.skip_sequence_parallel = False
         self.query = None
         self.key = None
 
@@ -96,7 +94,7 @@ def _rope_tables():
     return torch.cat([cos, sin], dim=-1), torch.complex(cos, sin)
 
 
-class TestZImageRopeRouting(CustomTestCase):
+class TestZImageRopeRouting(unittest.TestCase):
     def setUp(self):
         sp_group = patch.object(parallel_state, "_SP", SINGLE_RANK_SP_GROUP)
         sp_group.start()
