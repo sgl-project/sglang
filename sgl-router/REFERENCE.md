@@ -307,6 +307,34 @@ to the whole pool rather than rejecting every request, and failures reopen
 them. `--disable-circuit-breaker` turns it off; a worker that stops answering
 then keeps its share of traffic.
 
+### Readiness with static worker URLs
+
+For a router configured with `--worker-urls`, use `/healthz` to check whether
+the router process is serving HTTP. Use `/readyz` (also exposed as `/readiness`)
+to check whether the router has a usable worker pool for its configured model.
+`/v1/models` lists the configured model even when no worker can serve it.
+
+At startup, readiness stays at `503` until the router has onboarded a usable
+worker. An unreachable worker whose model could not be resolved can join on a
+later introspection. Changing the configured URL list requires a router restart.
+
+After registration, the static backend does not actively health-check workers.
+If all listeners stop, readiness may still report `200` before a request
+detects the transport failures. The resulting breaker state and fail-open logic
+can affect later readiness snapshots. An overloaded worker that responds with
+`429` or `503` can stay eligible, and a later request can succeed when
+capacity returns. When a worker becomes available again at its existing URL,
+the same router can route to it as the breaker permits traffic.
+
+For an end-to-end availability check, send a bounded request to the serving
+endpoint used by your clients (for example, a short non-streaming chat
+completion). Use its result and the router's retry and error metrics to
+distinguish backpressure from a connection failure.
+
+The [static worker lifecycle proxy test](tests/proxy/static_worker_lifecycle.rs)
+exercises startup, backpressure, transport loss, and recovery on one router
+process over loopback TCP.
+
 ### Request body size
 
 The router buffers each inference request body in full before routing it, so
