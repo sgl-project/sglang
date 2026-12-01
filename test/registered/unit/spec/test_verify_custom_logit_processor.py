@@ -18,7 +18,7 @@ from sglang.srt.sampling.sampling_batch_info import (
     SamplingFacts,
 )
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
-from sglang.srt.sampling.verify_accept import BlockAccept
+from sglang.srt.sampling.verify_accept import BlockAccept, TreeAccept
 from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
@@ -124,7 +124,7 @@ def _verify(batch):
 
 
 class TestFirstRowOnlyAccept(CustomTestCase):
-    def test_first_row_only_chain_commits_one_token_and_counts_the_uncut_accept(self):
+    def test_first_row_only_block_commits_one_token_and_counts_the_uncut_accept(self):
         """Request 0 accepted 2 drafts and was cut to one token, request 1 accepted
         none, request 2 is not first-row-only."""
         accept = BlockAccept(
@@ -135,18 +135,35 @@ class TestFirstRowOnlyAccept(CustomTestCase):
             new_seq_lens=torch.tensor([13, 21, 33]),
             tokens=torch.tensor([[21, 22, 23], [31, 0, 0], [41, 42, 43]]),
         )
-        accept.restrict_to_first_row(torch.tensor([0, 1]))
-        self.assertEqual(accept.accept_lens.tolist(), [1, 1, 3])
-        self.assertEqual(accept.accept_lens.dtype, torch.int32)
-        self.assertEqual(accept.bonus_tokens.tolist(), [21, 31, 43])
-        self.assertEqual(accept.new_seq_lens.tolist(), [11, 21, 33])
+        cut = accept.first_row_only(torch.tensor([0, 1]))
+        self.assertEqual(cut.accept_lens.tolist(), [1, 1, 3])
+        self.assertEqual(cut.accept_lens.dtype, torch.int32)
+        self.assertEqual(cut.bonus_tokens.tolist(), [21, 31, 43])
+        self.assertEqual(cut.new_seq_lens.tolist(), [11, 21, 33])
+        # The input's tensors may be graph or ring buffers: the cut leaves them.
+        self.assertEqual(accept.accept_lens.tolist(), [3, 1, 3])
+        self.assertEqual(accept.bonus_tokens.tolist(), [23, 31, 43])
+        self.assertEqual(accept.new_seq_lens.tolist(), [13, 21, 33])
         block_accept_lens = DSparkWorkerV2._block_accept_lens(
             SimpleNamespace(_verify_epilogue=None),
-            accept=accept,
+            accept=cut,
             folded_accept=False,
             bs=3,
         )
         self.assertEqual(block_accept_lens.tolist(), [4, 1, 3])
+
+    def test_first_row_only_tree_returns_a_new_accept_and_leaves_the_input(self):
+        accept = TreeAccept(
+            tokens=torch.arange(6),
+            accept_lens=torch.tensor([3, 2], dtype=torch.int32),
+            accept_index=torch.tensor([[0, 1, 2], [3, 4, -1]], dtype=torch.int32),
+        )
+        cut = accept.first_row_only(torch.tensor([0]))
+        self.assertEqual(cut.accept_lens.tolist(), [1, 2])
+        self.assertEqual(cut.accept_index.tolist(), [[0, -1, -1], [3, 4, -1]])
+        self.assertTrue(torch.equal(cut.accept_mask(), cut.accept_index >= 0))
+        self.assertEqual(accept.accept_lens.tolist(), [3, 2])
+        self.assertEqual(accept.accept_index.tolist(), [[0, 1, 2], [3, 4, -1]])
 
 
 def _verify_input(layout, *, kind, bs):

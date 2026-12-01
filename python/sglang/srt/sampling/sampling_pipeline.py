@@ -364,14 +364,15 @@ class VerifyStep(msgspec.Struct, frozen=True):
         self, accept: _Accept, *, logits_output: LogitsProcessorOutput
     ) -> _Accept:
         """Cut each request whose custom logit processor reads no row prefix to
-        its first token, then commit `accept` to the penalty and watermark state
-        and write its logprobs into `logits_output`; returns `accept`."""
+        its first token (into a new accept), then commit the accept to the
+        penalty and watermark state and write its logprobs into
+        `logits_output`; returns the accept it committed."""
         batch = self.batch
         info = batch.sampling_info
         if self.facts.custom_logit_processor:
             cut_indices = first_row_only_indices(info)
             if cut_indices is not None:
-                accept.restrict_to_first_row(cut_indices)
+                accept = accept.first_row_only(cut_indices)
         if info.step_penalties is not None:
             info.step_penalties.commit(
                 accept.accept_tokens(), accept_mask=accept.accept_mask()

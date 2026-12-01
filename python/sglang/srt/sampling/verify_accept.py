@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Optional, Self
 
 import msgspec
 import torch
@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
 
-class VerifyAccept(msgspec.Struct):
+class VerifyAccept(msgspec.Struct, frozen=True):
     """A verify's accept as `VerifyStep` reads it, in one of two shapes:
     `TreeAccept` and `BlockAccept`. ``accept_lens`` [bs] counts the bonus
     token."""
@@ -41,9 +41,11 @@ class VerifyAccept(msgspec.Struct):
         ``accept_tokens`` came from."""
         raise NotImplementedError
 
-    def restrict_to_first_row(self, indices: torch.Tensor) -> None:
-        """Cut each request in ``indices`` to its first token, which sampling
-        drew from the first row's own distribution."""
+    def first_row_only(self, indices: torch.Tensor) -> Self:
+        """This accept with each request in ``indices`` cut to its first token,
+        which sampling drew from the first row's own distribution. Returns new
+        tensors and leaves this accept's as they are: they may be views of static
+        graph or ring buffers."""
         raise NotImplementedError
 
     def compute_logprobs(
@@ -53,7 +55,7 @@ class VerifyAccept(msgspec.Struct):
         raise NotImplementedError
 
 
-class TreeAccept(VerifyAccept, frozen=True):
+class TreeAccept(VerifyAccept):
     """A tree verify's (EAGLE, NGRAM) accept: ``tokens`` are its flat
     per-position predictions and ``accept_index`` [bs, width] indexes them, -1
     past the accepted path."""
@@ -70,10 +72,14 @@ class TreeAccept(VerifyAccept, frozen=True):
     def accept_rows(self) -> torch.Tensor:
         return self.accept_index
 
-    def restrict_to_first_row(self, indices: torch.Tensor) -> None:
-        """In place."""
-        self.accept_lens.index_fill_(0, indices, 1)
-        self.accept_index[:, 1:].index_fill_(0, indices, -1)
+    def first_row_only(self, indices: torch.Tensor) -> Self:
+        accept_index = self.accept_index.clone()
+        accept_index[:, 1:].index_fill_(0, indices, -1)
+        return msgspec.structs.replace(
+            self,
+            accept_lens=self.accept_lens.index_fill(0, indices, 1),
+            accept_index=accept_index,
+        )
 
     def compute_logprobs(
         self, batch: ScheduleBatch, logits_output: LogitsProcessorOutput
@@ -93,12 +99,12 @@ class BlockAccept(VerifyAccept):
     ``num_correct_drafts`` drafts match the target, ``bonus_tokens`` follows
     them, and the first ``accept_lens`` tokens of ``tokens`` [bs, width]
     commit: ``num_correct_drafts + 1``, or one for a request that
-    ``restrict_to_first_row`` cuts."""
+    ``first_row_only`` cuts."""
 
     num_correct_drafts: torch.Tensor
     bonus_tokens: torch.Tensor
     # prefix_lens + accept_lens: every producer writes it so, and
-    # restrict_to_first_row reads the prefix back from it.
+    # first_row_only reads the prefix back from it.
     new_seq_lens: torch.Tensor
     # The accepted drafts a planned verify length cut; None without a cutoff.
     cap_trim_lens: Optional[torch.Tensor] = None
@@ -116,21 +122,22 @@ class BlockAccept(VerifyAccept):
             self.tokens.numel(), dtype=torch.int32, device=self.tokens.device
         ).view_as(self.tokens)
 
-    def restrict_to_first_row(self, indices: torch.Tensor) -> None:
+    def first_row_only(self, indices: torch.Tensor) -> Self:
         """Unlike the cutoff (``cap_trim_lens``), the verify ran the full width.
-        ``num_correct_drafts`` stays whole: the acceptance estimators read it.
-        Replaces ``accept_lens``, ``bonus_tokens``, and ``new_seq_lens`` with new
-        tensors: the accept's may be views of static graph or ring buffers."""
+        ``num_correct_drafts`` stays whole: the acceptance estimators read it."""
         cut = torch.zeros_like(self.accept_lens, dtype=torch.bool)
         cut.index_fill_(0, indices, True)
-        self.new_seq_lens = torch.where(
-            cut,
-            self.new_seq_lens - self.accept_lens.to(self.new_seq_lens.dtype) + 1,
-            self.new_seq_lens,
-        )
-        self.accept_lens = torch.where(cut, 1, self.accept_lens)
-        self.bonus_tokens = torch.where(
-            cut, self.tokens[:, 0].to(self.bonus_tokens.dtype), self.bonus_tokens
+        return msgspec.structs.replace(
+            self,
+            accept_lens=torch.where(cut, 1, self.accept_lens),
+            bonus_tokens=torch.where(
+                cut, self.tokens[:, 0].to(self.bonus_tokens.dtype), self.bonus_tokens
+            ),
+            new_seq_lens=torch.where(
+                cut,
+                self.new_seq_lens - self.accept_lens.to(self.new_seq_lens.dtype) + 1,
+                self.new_seq_lens,
+            ),
         )
 
     def compute_logprobs(
