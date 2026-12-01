@@ -105,6 +105,23 @@ def _load_fa4_kernels(device_capability):
     return flash_attn_varlen_func, flash_attn_with_kvcache, policy
 
 
+def _unique_live_pages(
+    page_table: torch.Tensor, cache_seqlens: torch.Tensor, page_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the pages a batch reads, and its page table re-indexed into them.
+
+    A row's entries past `ceil(cache_seqlens / page_size)` may hold stale ids.
+    They are left out of the pages and point at the first one.
+    """
+    num_live_pages = (cache_seqlens + page_size - 1) // page_size
+    columns = torch.arange(page_table.shape[1], device=page_table.device)
+    live = columns < num_live_pages[:, None]
+    pages, positions = torch.unique(page_table[live], return_inverse=True)
+    compact_page_table = torch.zeros_like(page_table)
+    compact_page_table[live] = positions.to(page_table.dtype)
+    return pages, compact_page_table
+
+
 def _should_disable_scheduler_metadata_precompute() -> bool:
     return bool(get_parallel().enable_prefill_cp or get_parallel().attn_dp_enabled)
 
@@ -2305,9 +2322,29 @@ class FlashAttentionBackend(AttentionBackend):
                 # call takes the same qv/ver arguments as this extend path.
                 assert self.fa_impl_ver in (3, 4), "Only FA3/FA4 support here"
                 # Do absorbed multi-latent attention
-                kv_cache = self.kv_layers.read(layer.layer_id).key().to(q.dtype)
-                k_rope = kv_cache[:, :, layer.v_head_dim :]
-                c_kv = kv_cache[:, :, : layer.v_head_dim]
+                kv_layer = self.kv_layers.read(layer.layer_id)
+                key_buffer = kv_layer.key()
+                # Converting the whole pool can need more memory than is free
+                # once the pool is allocated, so a plain eager FA3 extend reads
+                # only its live pages. Other modes keep the full conversion.
+                read_live_pages = (
+                    ver == 3
+                    and key_buffer.dtype != q.dtype
+                    and forward_batch.forward_mode == ForwardMode.EXTEND
+                    and metadata is not self.full_cg_prefill_metadata
+                    and not (cp_active or use_local_attn or is_swa_layer)
+                )
+                if read_live_pages:
+                    pages, page_table = _unique_live_pages(
+                        page_table, cache_seqlens, self.page_size
+                    )
+                    page_slots = torch.arange(self.page_size, device=pages.device)
+                    slots = (pages[:, None] * self.page_size + page_slots).flatten()
+                    c_kv, k_rope = kv_layer.read_mla(layer, slots, q.dtype)
+                else:
+                    kv_cache = key_buffer.to(q.dtype)
+                    k_rope = kv_cache[:, :, layer.v_head_dim :]
+                    c_kv = kv_cache[:, :, : layer.v_head_dim]
                 k_rope_cache = paged_view(k_rope, self.page_size)
                 c_kv_cache = paged_view(c_kv, self.page_size)
                 if q_rope is not None:
