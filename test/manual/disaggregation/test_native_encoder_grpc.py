@@ -7,6 +7,7 @@ import unittest
 from importlib.resources import files
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import grpc
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
@@ -59,7 +60,12 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase):
                 body=json.dumps({"message": "bad media"}).encode(),
             )
 
-        port = await self.enterAsyncContext(serve_encoder_grpc("127.0.0.1:0", encode))
+        from sglang.srt.disaggregation.encoder import http_server
+
+        self.enterContext(patch.object(http_server, "_dispatch_encode_part", encode))
+        port = await self.enterAsyncContext(
+            serve_encoder_grpc("127.0.0.1:0", http_server.handle_encode_request)
+        )
         channel = await self.enterAsyncContext(
             grpc.aio.insecure_channel(f"127.0.0.1:{port}")
         )
@@ -124,6 +130,9 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase):
         call.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await call
+        with self.assertRaises(grpc.aio.AioRpcError) as retry:
+            await self.rpc(self.request(rid="r", image_data=["A"]), timeout=3)
+        self.assertEqual(retry.exception.code(), grpc.StatusCode.ALREADY_EXISTS)
         self.release.set()
         await asyncio.wait_for(self.finished.wait(), 3)
         self.assertEqual(len(self.calls), 1)
