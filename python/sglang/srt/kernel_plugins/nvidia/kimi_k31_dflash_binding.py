@@ -48,6 +48,7 @@ from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
 from sglang.srt.speculative.dflash_draft_window_ring import DFlashDraftWindowRing
 from sglang.srt.speculative.domino_corrector import (
     CorrectorContext,
+    CorrectorDraftSampler,
     TransformerCorrector,
 )
 from sglang.srt.speculative.dspark_components.dspark_observability import (
@@ -136,9 +137,15 @@ BINDINGS: dict[str, WorkerMember] = {
     "corrector_context": WorkerMember(
         "corrector_context", (CorrectorContext, type(None))
     ),
+    # the corrector's draft sampler (set by init_cuda_graphs before the runtime's
+    # draft_sampler): a runtime may give it another implementation of its scores
+    "corrector_sampler": WorkerMember(
+        "_corrector_sampler", (CorrectorDraftSampler, type(None))
+    ),
     # builds SGLang's corrector sampler (its token table, window, head and buffers),
-    # for a runtime whose own sampler runs the rollout on them; keyword max_bs
-    "corrector_sampler": WorkerMember("_build_corrector_sampler", Callable),
+    # for a runtime whose own sampler runs the rollout on them; keyword max_bs. A
+    # runtime that binds it is asked for its draft sampler before SGLang builds one.
+    "corrector_sampler_builder": WorkerMember("_build_corrector_sampler", Callable),
     # the draft KV ring (set by alloc_memory_pool): a round that binds it writes the
     # draft forward's and the aux's block rows at its locations
     "draft_kv_ring": WorkerMember("draft_kv_ring", (DFlashDraftKVRing, type(None))),

@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Optional
 
@@ -14,6 +15,8 @@ from sglang.srt.speculative.dspark_components.dspark_draft import resolve_greedy
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+
+logger = logging.getLogger(__name__)
 
 
 def _rope_tables(positions: torch.Tensor, head_dim: int, dtype: torch.dtype):
@@ -122,7 +125,8 @@ class CorrectorSampling(msgspec.Struct, frozen=True, kw_only=True):
     temperatures: torch.Tensor
     # [batch]; these rows take the argmax.
     greedy_mask: torch.Tensor
-    # [batch, K] FP32 scratch, redrawn for every slot.
+    # [corrected slots, batch, K] FP32: Exp(1) draws for each corrected slot,
+    # drawn by the caller before every block (``CorrectorDraftSampler.propose``).
     noise: torch.Tensor
 
 
@@ -140,21 +144,32 @@ def _sampling_params(
     )
 
 
+def _version(tensor: torch.Tensor) -> Optional[int]:
+    """The in-place version counter; None for an inference tensor, which has none."""
+    try:
+        return tensor._version
+    except RuntimeError:
+        return None
+
+
 # ``corrector_draw`` holds a request's whole pool in one program.
 _FUSED_DRAW_MAX_POOL = 8192
 
 
 def _draw(
-    scores: torch.Tensor, candidate_ids: torch.Tensor, sampling: CorrectorSampling
+    scores: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    sampling: CorrectorSampling,
+    slot: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Draw [batch] tokens from q = softmax(scores / T) over the candidates, and
     return them with q, [batch, K].
 
     A greedy row takes its argmax and carries the point mass there, so one
     captured graph serves greedy and sampled rows. The contract is
-    ``corrector_draw``'s; this is its reference.
+    ``corrector_draw``'s; this is its reference. ``slot`` counts corrected slots.
     """
-    noise = sampling.noise.exponential_()
+    noise = sampling.noise[slot]
     if (
         scores.is_cuda
         and scores.dtype == torch.float32
@@ -253,6 +268,8 @@ class TransformerCorrector(nn.Module):
         unary_scores: torch.Tensor,
         candidate_ids: Optional[torch.Tensor] = None,
         sampling: Optional[CorrectorSampling] = None,
+        prepared: Optional[dict] = None,
+        overlap_previous: bool = False,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Propose [batch, slots] tokens. Slot 1 follows the anchor.
 
@@ -268,7 +285,43 @@ class TransformerCorrector(nn.Module):
         launches (see ``_RolloutPlan``). In the blocks, as in training, products
         round in the activation dtype and norms accumulate in FP32. The output head
         runs in FP32: its sums are the scores the picks are compared on.
+
+        ``prepared``: ``one_launch_inputs``' result for this block, computed before the
+        pool; ``overlap_previous``: the last kernel before this call wrote only the pool
+        (``corrector_rollout``'s condition for overlapping it).
         """
+        if (
+            candidate_ids is not None
+            and prepared is not None
+            and prepared["pool"] == candidate_ids.shape[1]
+        ):
+            return self._launch_one(
+                prepared,
+                unary_picks=unary_picks,
+                unary_scores=unary_scores,
+                candidate_ids=candidate_ids,
+                sampling=sampling,
+                overlap_previous=overlap_previous,
+            )
+        if candidate_ids is not None and _rollout_kernel_serves(
+            hidden,
+            self,
+            num_unary_slots=unary_picks.shape[1],
+            pool=candidate_ids.shape[1],
+            emb_dim=embed_proj[2].weight.shape[1],
+        ):
+            return self._propose_in_one_launch(
+                hidden=hidden,
+                anchors=anchors,
+                context_kv=context_kv,
+                context_mask=context_mask,
+                token_inputs=token_inputs,
+                embed_proj=embed_proj,
+                unary_picks=unary_picks,
+                unary_scores=unary_scores,
+                candidate_ids=candidate_ids,
+                sampling=sampling,
+            )
         bs, num_slots, hidden_size = hidden.shape
         num_unary_slots = unary_picks.shape[1]
         plan = self._rollout_plan(num_slots)
@@ -349,10 +402,301 @@ class TransformerCorrector(nn.Module):
                         choice = scores.argmax(dim=-1, keepdim=True)
                         previous = candidate_ids.gather(1, choice).squeeze(1)
                     else:
-                        previous, q = _draw(scores, candidate_ids, sampling)
+                        previous, q = _draw(
+                            scores, candidate_ids, sampling, i - num_unary_slots
+                        )
                         q_rows.append(q)
             picks.append(previous)
         return torch.stack(picks, dim=1), torch.stack(q_rows, dim=1) if q_rows else None
+
+    def one_launch_inputs(
+        self,
+        *,
+        hidden: torch.Tensor,
+        anchors: torch.Tensor,
+        context_kv: torch.Tensor,
+        context_mask: torch.Tensor,
+        token_inputs: torch.Tensor,
+        embed_proj: nn.Sequential,
+        num_unary_slots: int,
+        pool: int,
+        sampling: Optional[CorrectorSampling],
+        context_valid: Optional[torch.Tensor] = None,
+        hidden_products: Optional[Callable] = None,
+        hidden_rows: Optional[torch.Tensor] = None,
+    ) -> Optional[dict]:
+        """The inputs of ``corrector_rollout`` that do not depend on the candidate pool
+        (the two products over the draft hidden, the contiguous context, the sampling
+        state), or None when the kernel does not serve this rollout. A caller that
+        computes them before the pool can launch the rollout right after the pool's last
+        kernel, overlapping it (``overlap_previous``)."""
+        if not _rollout_kernel_serves(
+            hidden,
+            self,
+            num_unary_slots=num_unary_slots,
+            pool=pool,
+            emb_dim=embed_proj[2].weight.shape[1],
+        ):
+            return None
+        bs, num_slots, hidden_size = hidden.shape
+        plan = self._rollout_plan(num_slots)
+        self._kernel_weights(
+            num_slots
+        )  # built here on a first call, not between the pool and the launch
+        corrected = num_slots - num_unary_slots
+        # The two products over the draft hidden, as in the reference; ``hidden_products``
+        # (CorrectorDraftSampler's) computes both from the block's rows ``hidden_rows``, or
+        # returns None for a batch it does not serve.
+        if hidden_products is not None:
+            # The MK products give an FP32 hidden_part (the reference's wide dtype here).
+            assert plan.wide == torch.float32, f"hidden_products: plan.wide {plan.wide}"
+        products = None if hidden_products is None else hidden_products(hidden_rows)
+        if products is None:
+            hidden_part = F.linear(
+                hidden.to(plan.wide),
+                self._wide_head(embed_proj[0].weight, hidden_size, plan.wide),
+            )
+            hidden_query = self.input_hidden(hidden)
+        else:
+            hidden_part, hidden_query = products
+        if sampling is None:
+            temperatures = hidden_part.new_ones((bs,))
+            greedy = torch.ones((bs,), dtype=torch.uint8, device=hidden.device)
+            # Read by sampled rows only.
+            noise = hidden_part.new_ones(()).expand(bs, corrected, pool)
+        else:
+            temperatures, greedy = sampling.temperatures, sampling.greedy_mask
+            greedy = greedy.view(torch.uint8)
+            noise = sampling.noise.transpose(0, 1)
+        return dict(
+            pool=pool,
+            num_slots=num_slots,
+            token_table=token_inputs,
+            embed_proj=embed_proj,
+            hidden_size=hidden_size,
+            anchors=anchors.contiguous(),
+            hidden_query=hidden_query.contiguous(),
+            hidden_part=hidden_part,
+            context_kv=context_kv.contiguous(),
+            context_valid=(
+                context_mask.to(torch.uint8).contiguous()
+                if context_valid is None
+                else context_valid
+            ),
+            noise=noise,
+            temperatures=temperatures.contiguous(),
+            greedy=greedy.contiguous(),
+        )
+
+    def _wide_head(self, weight: torch.Tensor, hidden_size: int, dtype: torch.dtype):
+        """``weight[:, :hidden_size]`` in ``dtype``, converted once per weight version (the
+        conversion was a 3584-CTA copy in every draft replay)."""
+        try:
+            version = weight._version
+        except RuntimeError:  # an inference tensor has no version counter
+            version = None
+        key = (weight.data_ptr(), version, hidden_size, dtype)
+        cached = getattr(self, "_wide_head_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        wide = weight[:, :hidden_size].to(dtype)
+        # A copy made during a capture holds data only once that graph replays: keep only eager ones.
+        if not torch.cuda.is_current_stream_capturing():
+            self._wide_head_cache = (key, wide)
+        return wide
+
+    def _propose_in_one_launch(
+        self,
+        *,
+        hidden: torch.Tensor,
+        anchors: torch.Tensor,
+        context_kv: torch.Tensor,
+        context_mask: torch.Tensor,
+        token_inputs: torch.Tensor,
+        embed_proj: nn.Sequential,
+        unary_picks: torch.Tensor,
+        unary_scores: torch.Tensor,
+        candidate_ids: torch.Tensor,
+        sampling: Optional[CorrectorSampling],
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """``propose`` over a candidate pool as one kernel (``corrector_rollout``)."""
+        prepared = self.one_launch_inputs(
+            hidden=hidden,
+            anchors=anchors,
+            context_kv=context_kv,
+            context_mask=context_mask,
+            token_inputs=token_inputs,
+            embed_proj=embed_proj,
+            num_unary_slots=unary_picks.shape[1],
+            pool=candidate_ids.shape[1],
+            sampling=sampling,
+        )
+        return self._launch_one(
+            prepared,
+            unary_picks=unary_picks,
+            unary_scores=unary_scores,
+            candidate_ids=candidate_ids,
+            sampling=sampling,
+            overlap_previous=False,
+        )
+
+    def _launch_one(
+        self,
+        prepared: dict,
+        *,
+        unary_picks: torch.Tensor,
+        unary_scores: torch.Tensor,
+        candidate_ids: torch.Tensor,
+        sampling: Optional[CorrectorSampling],
+        overlap_previous: bool,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """The ``corrector_rollout`` launch over ``prepared`` and the pool. Launches no
+        other kernel: the pool's tensors are contiguous FP32 / int64 as the pool returns
+        them, so with ``overlap_previous`` the rollout follows the pool's last kernel."""
+        from sglang.kernels.ops.speculative.corrector_rollout import (
+            corrector_rollout,
+        )
+
+        num_slots, embed_proj = prepared["num_slots"], prepared["embed_proj"]
+        plan = self._rollout_plan(num_slots)
+        weights = self._kernel_weights(num_slots)
+        hidden_part = prepared["hidden_part"]
+        bs, pool = candidate_ids.shape
+        corrected = num_slots - unary_picks.shape[1]
+        tokens = torch.empty(
+            (bs, num_slots), dtype=torch.int64, device=hidden_part.device
+        )
+        q = hidden_part.new_empty((bs, corrected, pool))
+        corrector_rollout(
+            anchors=prepared["anchors"],
+            hidden_query=prepared["hidden_query"],
+            hidden_part=hidden_part,
+            context_kv=prepared["context_kv"],
+            context_valid=prepared["context_valid"],
+            unary_picks=unary_picks.contiguous(),
+            unary_scores=unary_scores.to(plan.wide).contiguous(),
+            candidate_ids=candidate_ids.contiguous(),
+            noise=prepared["noise"],
+            temperatures=prepared["temperatures"],
+            greedy=prepared["greedy"],
+            token_table=prepared["token_table"],
+            state_proj=embed_proj[0].weight[:, prepared["hidden_size"] :],
+            candidate_table=embed_proj[2].weight,
+            context_cos=plan.context_cos,
+            context_sin=plan.context_sin,
+            tokens=tokens,
+            q=q,
+            eps=weights.eps,
+            overlap_previous=overlap_previous,
+            **weights.tensors,
+        )
+        return tokens, q if sampling is not None else None
+
+    def _kernel_weights(self, num_slots: int) -> "_KernelWeights":
+        weight = self.input_token.weight
+        key = ("kernel", num_slots, weight.device, weight.dtype)
+        if key not in self._rollout_plans:
+            self._rollout_plans[key] = _KernelWeights.build(
+                self, self._rollout_plan(num_slots)
+            )
+        return self._rollout_plans[key]
+
+
+_rollout_paths_logged: set = set()
+
+
+def _rollout_kernel_serves(
+    hidden: torch.Tensor,
+    corrector: "TransformerCorrector",
+    *,
+    num_unary_slots: int,
+    pool: int,
+    emb_dim: int,
+) -> bool:
+    """Whether ``corrector_rollout`` takes this pooled rollout: BF16 activations on a
+    GPU with thread-block clusters (SM90 and newer), head rows the kernel reads as
+    16-byte vectors (a head dimension that is a multiple of 8), and what
+    ``corrector_rollout_fits`` checks: width, emb_dim and hidden_size + width multiples
+    of 8, a CTA per head, and the per-CTA layout (the window chunk) in shared memory.
+    The first decision per shape is logged (which rollout serves, and why not the kernel)."""
+    reason = None
+    if not hidden.is_cuda or hidden.dtype != torch.bfloat16:
+        reason = f"activations {hidden.dtype} on {hidden.device.type}"
+    elif torch.cuda.get_device_capability(hidden.device)[0] < 9:
+        reason = "no thread-block clusters (SM < 90)"
+    elif corrector.head_dim % 8:
+        reason = f"head dimension {corrector.head_dim} not a multiple of 8"
+    else:
+        from sglang.kernels.ops.speculative.corrector_rollout import (
+            corrector_rollout_fits,
+        )
+
+        width = corrector.input_token.weight.shape[0]
+        with torch.cuda.device(hidden.device):
+            if not corrector_rollout_fits(
+                head_dim=corrector.head_dim,
+                hidden_size=corrector.input_token.weight.shape[1],
+                width=width,
+                slots=hidden.shape[1],
+                unary_slots=num_unary_slots,
+                layers=len(corrector.blocks),
+                window=corrector.context_window,
+                pool=pool,
+                emb_dim=emb_dim,
+            ):
+                reason = (
+                    "corrector_rollout_fits: rows not 16-byte aligned (width, emb_dim, "
+                    "hidden_size + width) or the per-CTA layout does not fit one cluster"
+                )
+    key = (hidden.shape[1], num_unary_slots, pool, reason)
+    if key not in _rollout_paths_logged:
+        _rollout_paths_logged.add(key)
+        if reason is None:
+            logger.info(
+                "DFLASH corrector rollout: one launch (corrector_rollout), pool %d",
+                pool,
+            )
+        else:
+            logger.warning("DFLASH corrector rollout: per-op reference, %s", reason)
+    return reason is None
+
+
+class _KernelWeights(msgspec.Struct, frozen=True, kw_only=True):
+    """The rollout plan's weights output-major and stacked over blocks, as
+    ``corrector_rollout`` reads them (the same values as ``_RolloutPlan``)."""
+
+    eps: float
+    tensors: dict
+
+    @classmethod
+    def build(cls, corrector: "TransformerCorrector", plan: "_RolloutPlan"):
+        def stack(name):
+            return torch.stack(
+                [getattr(block, name).mT for block in plan.blocks]
+            ).contiguous()
+
+        norms = torch.stack(
+            [
+                torch.stack(
+                    (b.self_norm.weight, b.cross_norm.weight, b.mlp_norm.weight)
+                )
+                for b in corrector.blocks
+            ]
+        ).contiguous()
+        return cls(
+            # TransformerCorrector builds every norm with one eps.
+            eps=float(corrector.output_norm.eps),
+            tensors=dict(
+                qkv=stack("query_key_value_t"),
+                self_out=stack("self_out_t"),
+                cross_q=stack("cross_query_t"),
+                cross_out=stack("cross_out_t"),
+                gate_up=stack("gate_up_t"),
+                down=stack("down_t"),
+                norms=norms,
+                output_norm=corrector.output_norm.weight.contiguous(),
+            ),
+        )
 
 
 class _BlockPlan(msgspec.Struct, frozen=True, kw_only=True):
@@ -550,14 +894,34 @@ class CorrectorDraftSampler:
         self.candidate_pool_size = candidate_pool_size
         self.sampling_enabled = sampling_enabled
         self.max_bs = max_bs
+        # Another implementation of the block's scores (corrector_unary_scores' contract, from
+        # the draft hidden [batch * block_size, hidden]), set by a runtime before the draft
+        # graph captures; it returns None for a batch it does not serve.
+        self.pool_head: Optional[Callable] = None
+        # Another implementation of the rollout's two products over the draft hidden
+        # (one_launch_inputs' hidden_part [batch, slots, emb] in FP32 and hidden_query
+        # [batch, slots, width] in BF16) from the draft hidden [batch * block_size, hidden],
+        # set by a runtime before the draft graph captures; None for a batch it does not serve.
+        self.hidden_products: Optional[Callable] = None
+        # capture_head_hook's side stream, its block inputs for the tail hook, and every captured
+        # graph's copies of them (kept alive: the graphs read them on replay).
+        self._staged: Optional[tuple] = (
+            None  # stage_sampling_params' last (bs, sources)
+        )
+        self._side: Optional[torch.cuda.Stream] = None
+        self._early: Optional[tuple] = None
+        self._early_kept: list = []
         device, slots = lm_head.weight.device, block_size - 1
         # Read by the worker after a replay; the address is baked into the graph.
         self.out = torch.empty((max_bs * slots,), dtype=torch.int64, device=device)
         # The sampled draw's inputs, staged before a replay, and its outputs.
         pool = candidate_pool_size if sampling_enabled else 0
+        corrected = slots - num_unary_slots
         self.temperatures = torch.ones((max_bs,), dtype=torch.float32, device=device)
         self.greedy_mask = torch.ones((max_bs,), dtype=torch.bool, device=device)
-        self.noise = torch.empty((max_bs, pool), dtype=torch.float32, device=device)
+        self.noise = torch.empty(
+            (corrected, max_bs, pool), dtype=torch.float32, device=device
+        )
         self.candidate_out = torch.empty(
             (max_bs, slots, pool), dtype=torch.int64, device=device
         )
@@ -568,11 +932,33 @@ class CorrectorDraftSampler:
     def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
         if not self.sampling_enabled:
             return
+        # A decode batch keeps its sampling tensors from round to round: restage only when the
+        # batch size or a source tensor (object or in-place version) changes. Holding the staged
+        # sources keeps their memory from being reused by another tensor meanwhile.
+        sources = (
+            ()
+            if sampling_info is None
+            else (sampling_info.temperatures, sampling_info.top_ks)
+        )
+        staged = (bs, tuple((t, _version(t)) for t in sources))
+        last = self._staged
+        if (
+            last is not None
+            and last[0] == staged[0]
+            and len(last[1]) == len(staged[1])
+            and all(a is b and va == vb for (a, va), (b, vb) in zip(last[1], staged[1]))
+        ):
+            return
+        if self._staged is None:
+            logger.info(
+                "DFLASH corrector: sampling staging only when its sources change"
+            )
         temperatures, greedy_mask = _sampling_params(
             bs=bs, sampling_info=sampling_info, device=self.out.device
         )
         self.temperatures[:bs].copy_(temperatures)
         self.greedy_mask[:bs].copy_(greedy_mask)
+        self._staged = staged
 
     def eager_sampling(self, *, bs: int, sampling_info) -> Optional[CorrectorSampling]:
         """The sampling state of a block that runs outside the draft graph."""
@@ -586,7 +972,13 @@ class CorrectorDraftSampler:
             temperatures=temperatures,
             greedy_mask=greedy_mask,
             noise=torch.empty(
-                (bs, self.candidate_pool_size), dtype=torch.float32, device=device
+                (
+                    self.block_size - 1 - self.num_unary_slots,
+                    bs,
+                    self.candidate_pool_size,
+                ),
+                dtype=torch.float32,
+                device=device,
             ),
         )
 
@@ -599,6 +991,7 @@ class CorrectorDraftSampler:
         positions: torch.Tensor,
         in_cuda_graph: bool,
         sampling: Optional[CorrectorSampling] = None,
+        early: Optional[tuple] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """[batch, block_size - 1] proposals for a draft block given token-major.
 
@@ -607,21 +1000,54 @@ class CorrectorDraftSampler:
         """
         bs = hidden_states.shape[0] // self.block_size
         hidden = hidden_states.view(bs, self.block_size, -1)[:, 1:]
-        # A block's first position is its anchor's.
-        context_kv, context_mask = self.context.gather(
-            req_pool_indices, positions.view(bs, self.block_size)[:, 0]
-        )
-        unary_picks, unary_scores, candidate_ids = corrector_unary_scores(
-            hidden,
-            self.lm_head,
-            tp_group=self.tp_group,
-            vocab_size=self.vocab_size,
-            num_unary_slots=self.num_unary_slots,
-            candidate_pool_size=self.candidate_pool_size,
-            in_cuda_graph=in_cuda_graph,
-        )
+        # A block's first position is its anchor's. ``early``: computed by capture_head_hook.
+        if early is None:
+            context_kv, context_mask = self.context.gather(
+                req_pool_indices, positions.view(bs, self.block_size)[:, 0]
+            )
+            context_valid = None
+        else:
+            context_kv, context_mask, context_valid = early
+        prepared, drawn = None, False
+        if self.pool_head is not None:
+            # The rollout kernel's inputs that do not depend on the pool, and the block's
+            # draws, before the pool head: the rollout then follows the pool head's last
+            # kernel directly and overlaps it (corrector_rollout's overlap_previous).
+            if sampling is not None:
+                sampling.noise.exponential_()
+                drawn = True
+            prepared = self.corrector.one_launch_inputs(
+                hidden=hidden,
+                anchors=input_ids.view(bs, self.block_size)[:, 0],
+                context_kv=context_kv,
+                context_mask=context_mask,
+                token_inputs=self.token_inputs,
+                embed_proj=self.embed_proj,
+                num_unary_slots=self.num_unary_slots,
+                pool=min(self.candidate_pool_size, self.vocab_size),
+                sampling=sampling,
+                context_valid=context_valid,
+                hidden_products=self.hidden_products,
+                hidden_rows=hidden_states,
+            )
+        scored = self.pool_head(hidden_states) if self.pool_head is not None else None
+        overlap_previous = scored is not None
+        if scored is None:
+            scored = corrector_unary_scores(
+                hidden,
+                self.lm_head,
+                tp_group=self.tp_group,
+                vocab_size=self.vocab_size,
+                num_unary_slots=self.num_unary_slots,
+                candidate_pool_size=self.candidate_pool_size,
+                in_cuda_graph=in_cuda_graph,
+            )
+        unary_picks, unary_scores, candidate_ids = scored
         if candidate_ids is None:
             sampling = None
+        elif sampling is not None and not drawn:
+            # Fresh draws for the block; inside the draft graph, fresh per replay.
+            sampling.noise.exponential_()
         tokens, q_rows = self.corrector.propose(
             hidden=hidden,
             anchors=input_ids.view(bs, self.block_size)[:, 0],
@@ -633,6 +1059,8 @@ class CorrectorDraftSampler:
             unary_scores=unary_scores,
             candidate_ids=candidate_ids,
             sampling=sampling,
+            prepared=prepared,
+            overlap_previous=overlap_previous,
         )
         if q_rows is None:
             return tokens, None, None
@@ -651,17 +1079,40 @@ class CorrectorDraftSampler:
         )
         return tokens, candidates, q_rows
 
+    def capture_head_hook(self, runner, forward_batch) -> None:
+        """Draft graph head hook: the block's rollout inputs that do not depend on the draft
+        layers (the context window gather and its validity) on a side stream from the graph's
+        start, so they overlap the layers; the tail hook joins it before its first kernel."""
+        del runner
+        if self._side is None:
+            self._side = torch.cuda.Stream(device=self.out.device)
+            logger.info(
+                "DFLASH corrector: context gather on a side stream beside the draft layers"
+            )
+        self._side.wait_stream(torch.cuda.current_stream())
+        bs = forward_batch.input_ids.shape[0] // self.block_size
+        with torch.cuda.stream(self._side):
+            anchor_positions = forward_batch.positions.view(bs, self.block_size)[:, 0]
+            context_kv, valid = self.context.gather(
+                forward_batch.req_pool_indices, anchor_positions
+            )
+            self._early = (context_kv, valid, valid.to(torch.uint8))
+        self._early_kept.append(self._early)
+
     def capture_hook(self, runner, out, forward_batch, num_tokens) -> None:
         """Draft graph tail hook. The request slots and positions it reads are the
         graph's own input buffers, so a replay stages only the sampling parameters."""
         del runner, num_tokens
+        early, self._early = self._early, None
+        if early is not None:
+            torch.cuda.current_stream().wait_stream(self._side)
         bs = out.hidden_states.shape[0] // self.block_size
         sampling = None
         if self.sampling_enabled:
             sampling = CorrectorSampling(
                 temperatures=self.temperatures[:bs],
                 greedy_mask=self.greedy_mask[:bs],
-                noise=self.noise[:bs],
+                noise=self.noise[:, :bs],
             )
         tokens, candidates, q_rows = self.propose(
             hidden_states=out.hidden_states,
@@ -670,6 +1121,7 @@ class CorrectorDraftSampler:
             positions=forward_batch.positions,
             in_cuda_graph=True,
             sampling=sampling,
+            early=early,
         )
         self.out[: tokens.numel()].copy_(tokens.reshape(-1))
         if q_rows is not None:

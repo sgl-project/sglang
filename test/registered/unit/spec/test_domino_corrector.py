@@ -172,7 +172,7 @@ class TestDominoCorrector(unittest.TestCase):
             sampling=CorrectorSampling(
                 temperatures=temperatures,
                 greedy_mask=torch.tensor([False, True, False]),
-                noise=torch.empty(3, 5),
+                noise=torch.empty(3, 3, 5).exponential_(),
             ),
         )
         # q is conditioned on the tokens the walk drew, not on the greedy ones.
@@ -209,7 +209,7 @@ class TestDominoCorrector(unittest.TestCase):
             sampling=CorrectorSampling(
                 temperatures=torch.full((rows,), 2.0),
                 greedy_mask=torch.zeros(rows, dtype=torch.bool),
-                noise=torch.empty(rows, 4),
+                noise=torch.empty(1, rows, 4).exponential_(),
             ),
         )
         drawn = (pool == picks).float().mean(0)
@@ -415,6 +415,84 @@ class TestCorrectorDraftSampler(unittest.TestCase):
         torch.testing.assert_close(dense[:, 0], point_mass[:, 0])
         torch.testing.assert_close(dense[1], point_mass[1])
         self.assertLess(dense[0, 1:].max().item(), 1.0)
+
+    def test_sampling_staging_follows_its_sources(self):
+        corrector = TransformerCorrector(
+            6,
+            {"d_model": 4, "heads": 2, "layers": 1, "context_window": 3},
+            eps=1e-5,
+        )
+        head = CorrectorDraftSampler(
+            corrector=corrector,
+            context=CorrectorContext(
+                corrector,
+                pool=SimpleNamespace(maybe_get_custom_mem_pool=lambda: None),
+                req_pool_rows=3,
+            ),
+            embedding=nn.Embedding(11, 6),
+            lm_head=nn.Linear(6, 11, bias=False),
+            embed_proj=nn.Sequential(
+                nn.Linear(10, 5, bias=False), nn.SiLU(), nn.Linear(5, 11, bias=False)
+            ),
+            tp_group=SimpleNamespace(world_size=1, all_gather=lambda x, dim: x),
+            vocab_size=11,
+            block_size=4,
+            num_unary_slots=1,
+            candidate_pool_size=5,
+            sampling_enabled=True,
+            max_bs=3,
+        )
+
+        def staged():
+            return head.temperatures[:2].tolist(), head.greedy_mask[:2].tolist()
+
+        def poison():
+            # Overwrite the staged buffers: a restage writes them again, a skip keeps the poison.
+            head.temperatures.fill_(-1.0)
+            head.greedy_mask.fill_(False)
+
+        info = SimpleNamespace(
+            temperatures=torch.tensor([[0.5], [0.0]]), top_ks=torch.tensor([50, 1])
+        )
+        head.stage_sampling_params(bs=2, sampling_info=info)
+        expected = ([0.5, 1e-5], [False, True])
+        temps, greedy = staged()
+        torch.testing.assert_close(torch.tensor(temps), torch.tensor(expected[0]))
+        self.assertEqual(greedy, expected[1])
+
+        # The same tensors, unchanged: no restage.
+        poison()
+        head.stage_sampling_params(bs=2, sampling_info=info)
+        self.assertEqual(staged(), ([-1.0, -1.0], [False, False]))
+
+        # A source changed in place (its version moves): restaged.
+        info.top_ks[0] = 1
+        head.stage_sampling_params(bs=2, sampling_info=info)
+        self.assertEqual(staged()[1], [True, True])
+
+        # A new tensor object with the same values: restaged.
+        poison()
+        info.temperatures = info.temperatures.clone()
+        head.stage_sampling_params(bs=2, sampling_info=info)
+        self.assertEqual(staged()[1], [True, True])
+
+        # Another batch (a request left): restaged.
+        poison()
+        one = SimpleNamespace(
+            temperatures=torch.tensor([[0.7]]), top_ks=torch.tensor([20])
+        )
+        head.stage_sampling_params(bs=1, sampling_info=one)
+        self.assertEqual(head.greedy_mask[:1].tolist(), [False])
+        self.assertAlmostEqual(head.temperatures[0].item(), 0.7, places=6)
+
+        # No sampling info (every row greedy at temperature 1): restaged.
+        poison()
+        head.stage_sampling_params(bs=2, sampling_info=None)
+        self.assertEqual(staged(), ([1.0, 1.0], [True, True]))
+        # and staged again once sampling info returns.
+        head.stage_sampling_params(bs=2, sampling_info=info)
+        self.assertEqual(staged()[1], [True, True])
+        self.assertAlmostEqual(staged()[0][0], 0.5)
 
 
 if __name__ == "__main__":

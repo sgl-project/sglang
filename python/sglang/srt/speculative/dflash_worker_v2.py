@@ -1420,6 +1420,15 @@ class DFlashWorkerV2(BaseSpecWorker):
                         if self.corrector is not None
                         else make_draft_sampler_capture_hook(self._draft_sampler)
                     )
+                    if self.corrector is not None:
+                        # The corrector's layer-independent inputs, beside the draft layers.
+                        self.draft_model_runner.capture_head_hooks.append(
+                            self._draft_sampler.capture_head_hook
+                        )
+                # A megakernel runtime's own tail work, after the sampler's (it reads its output).
+                runtime_tail = getattr(self._runtime, "draft_graph_tail_hook", None)
+                if runtime_tail is not None:
+                    self.draft_model_runner.capture_tail_hooks.append(runtime_tail)
                 if is_cuda() and envs.SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH.get():
                     self._install_draft_l2_prefetch()
             self._draft_worker.init_cuda_graphs(
@@ -1759,7 +1768,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             # sampler for the corrector's rollout, which keeps the interface of SGLang's
             # (out, candidate_out, q_out, stage_sampling_params, capture_hook) and reads
             # the window the round's aux writes; an eager draft keeps SGLang's sampler.
-            if self._runtime is not None:
+            # A runtime that builds its own sampler (it binds corrector_sampler_builder)
+            # is asked first; any other runtime is asked after SGLang's sampler exists, so
+            # it can give that sampler another implementation (corrector_sampler).
+            builds_own = (
+                self._runtime is not None
+                and "corrector_sampler_builder" in self._runtime.bindings
+            )
+            if builds_own:
                 sampler = self._runtime.draft_sampler(lm_head)
                 if sampler is not None:
                     return sampler
@@ -1773,6 +1789,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._corrector_sampler = self._build_corrector_sampler(
                 max_bs=max(get_exec().graph.cuda_graph_config.decode.bs)
             )
+            if self._runtime is not None and not builds_own:
+                sampler = self._runtime.draft_sampler(lm_head)
+                if sampler is not None:
+                    return sampler
             return self._corrector_sampler
         if not hasattr(lm_head, "weight"):
             return _eager("quantized lm_head has no dense weight")
