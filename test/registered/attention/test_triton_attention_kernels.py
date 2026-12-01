@@ -114,6 +114,8 @@ def decode_attention_fwd_torch(
     kv_indptr: torch.Tensor,  # [B+1]
     kv_indices: torch.Tensor,  # [prefix_tokens]
     sm_scale: float,
+    logit_cap: float = 0.0,
+    sinks: torch.Tensor = None,  # [H_Q]
 ):
     """
     Torch reference implementation for decode attention with stable softmax.
@@ -146,8 +148,15 @@ def decode_attention_fwd_torch(
 
         # logits: [H_Q, L]
         logits = torch.einsum("hd,lhd->hl", q_f32, k_f32) * float(sm_scale)
+        if logit_cap > 0:
+            logits = logit_cap * torch.tanh(logits / logit_cap)
+        if sinks is not None:
+            # A sink adds to the softmax denominator but has no value row.
+            logits = torch.cat([logits, sinks.float()[:, None]], dim=-1)
         logits = logits - logits.max(dim=-1, keepdim=True).values
-        p = torch.softmax(logits, dim=-1)  # [H_Q, L]
+        p = torch.softmax(logits, dim=-1)  # [H_Q, L (+1)]
+        if sinks is not None:
+            p = p[:, :-1]
 
         # out: [H_Q, D]
         o_ref[b] = torch.einsum("hl,lhd->hd", p, v_f32)
@@ -849,6 +858,90 @@ class TestTritonAttention(CustomTestCase):
         for H_Q, H_KV in ((48, 2), (40, 2), (16, 2), (32, 2), (64, 2)):
             with self.subTest(H_Q=H_Q, H_KV=H_KV):
                 self._test_decode_attention_once(2, H_Q, H_KV, 128)
+
+    def test_decode_attention_paged_mixed_lengths(self):
+        """Shuffled 16-token pages, lengths with partial last pages (down to one
+        token) and a different split count per request, with and without sinks
+        and logit capping."""
+        device = get_device()
+        page_size, max_kv_splits = 16, 8
+        seq_lens = [1, 5, 16, 17, 70, 129]
+        B = len(seq_lens)
+        for dtype, H_Q, H_KV, D, use_sinks, logit_cap in (
+            (torch.bfloat16, 8, 8, 128, False, 0.0),
+            (torch.bfloat16, 32, 4, 128, True, 0.0),
+            (torch.float16, 16, 2, 64, False, 5.0),
+            (torch.float16, 40, 8, 128, True, 5.0),
+        ):
+            with self.subTest(
+                dtype=dtype,
+                H_Q=H_Q,
+                H_KV=H_KV,
+                D=D,
+                sinks=use_sinks,
+                logit_cap=logit_cap,
+            ):
+                num_pages = sum((L + page_size - 1) // page_size for L in seq_lens) + 2
+                pages = torch.randperm(num_pages, device=device)
+                kv_indices, start = [], 0
+                for L in seq_lens:
+                    n = (L + page_size - 1) // page_size
+                    tokens = pages[start : start + n, None] * page_size + torch.arange(
+                        page_size, device=device
+                    )
+                    kv_indices.append(tokens.flatten()[:L])
+                    start += n
+                kv_indices = torch.cat(kv_indices)
+                kv_indptr = torch.zeros(B + 1, dtype=torch.int32, device=device)
+                kv_indptr[1:] = torch.cumsum(torch.tensor(seq_lens, device=device), 0)
+
+                k_buffer = torch.randn(
+                    num_pages * page_size, H_KV, D, dtype=dtype, device=device
+                )
+                v_buffer = torch.randn_like(k_buffer)
+                q = torch.randn(B, H_Q, D, dtype=dtype, device=device)
+                num_kv_splits = torch.randint(
+                    1, max_kv_splits + 1, (B,), dtype=torch.int32, device=device
+                )
+                sinks = torch.randn(H_Q, device=device) if use_sinks else None
+                sm_scale = 1.0 / (D**0.5)
+
+                o = torch.empty(B, H_Q, D, dtype=dtype, device=device)
+                attn_logits = torch.empty(
+                    B, H_Q, max_kv_splits, D, dtype=torch.float32, device=device
+                )
+                attn_lse = torch.empty(
+                    B, H_Q, max_kv_splits, dtype=torch.float32, device=device
+                )
+                decode_attention_fwd(
+                    q,
+                    k_buffer,
+                    v_buffer,
+                    o,
+                    kv_indptr,
+                    kv_indices,
+                    attn_logits,
+                    attn_lse,
+                    num_kv_splits,
+                    max_kv_splits,
+                    sm_scale,
+                    1.0,
+                    1.0,
+                    logit_cap=logit_cap,
+                    sinks=sinks,
+                    page_size=page_size,
+                )
+                o_ref = decode_attention_fwd_torch(
+                    q,
+                    k_buffer,
+                    v_buffer,
+                    kv_indptr,
+                    kv_indices,
+                    sm_scale,
+                    logit_cap=logit_cap,
+                    sinks=sinks,
+                )
+                torch.testing.assert_close(o.float(), o_ref, atol=2e-2, rtol=2e-2)
 
     def _test_grouped_decode_attention_once(self, B, S, H_Q, H_KV, D, D_V):
         dtype = torch.bfloat16
