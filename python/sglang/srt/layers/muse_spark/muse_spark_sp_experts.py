@@ -25,16 +25,45 @@ def max_tokens() -> int:
     return max(MAX_TOKENS, get_schedule().chunked_prefill_size or 0)
 
 
-def _symmetric(group, shape, dtype, device):
-    """A symmetric memory buffer, its handle and every rank's view of it."""
+def _symmetric(group, device, specs):
+    """(buffer, handle, every rank's view) per (shape, dtype) in ``specs``.
+
+    The ranks agree on allocation before the rendezvous, so a rank that fails
+    to allocate raises on every rank instead of leaving its peers waiting.
+    """
     import torch.distributed._symmetric_memory as symm_mem
 
-    buf = symm_mem.empty(shape, dtype=dtype, device=device)
-    hdl = symm_mem.rendezvous(buf, group.device_group.group_name)
-    return buf, hdl, [hdl.get_buffer(p, shape, dtype) for p in range(group.world_size)]
+    try:
+        bufs = [
+            symm_mem.empty(shape, dtype=dtype, device=device) for shape, dtype in specs
+        ]
+    except Exception as e:
+        logger.warning("SP symmetric buffers: allocation failed (%s)", e)
+        bufs = None
+    ok = torch.tensor([int(bufs is not None)], dtype=torch.int32)
+    torch.distributed.all_reduce(
+        ok, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+    )
+    if not ok.item():
+        raise SymmetricAllocationFailed("a TP rank could not allocate SP buffers")
+    out = []
+    for buf, (shape, dtype) in zip(bufs, specs):
+        hdl = symm_mem.rendezvous(buf, group.device_group.group_name)
+        out.append(
+            (
+                buf,
+                hdl,
+                [hdl.get_buffer(p, shape, dtype) for p in range(group.world_size)],
+            )
+        )
+    return out
 
 
 _state = {}
+
+
+class SymmetricAllocationFailed(RuntimeError):
+    """Some rank of the group could not allocate; raised on every rank."""
 
 
 class SPExpertBuffers:
@@ -43,16 +72,22 @@ class SPExpertBuffers:
     def __init__(self, group, device: torch.device, hidden: int, dtype=torch.bfloat16):
         self.tp, self.rank = group.world_size, group.rank_in_group
         self.rows = -(-max_tokens() // self.tp)
-        self.shard, _, shards = _symmetric(group, (self.rows, hidden), dtype, device)
-        self.recv, self.recv_hdl, self.peers = _symmetric(
-            group, (TOP_K, self.rows, hidden), dtype, device
+        (
+            (self.shard, _, shards),
+            (self.recv, self.recv_hdl, self.peers),
+            (self.routes, _, routes),
+        ) = _symmetric(
+            group,
+            device,
+            [
+                ((self.rows, hidden), dtype),
+                ((TOP_K, self.rows, hidden), dtype),
+                ((2, self.tp * self.rows + 1, TOP_K), torch.int32),
+            ],
         )
         self.shard_ptrs = [t.data_ptr() for t in shards]
         self.recv_ptrs = [t.data_ptr() for t in self.peers]
         self._recv_ptr_table = torch.tensor(self.recv_ptrs, device=device)
-        self.routes, _, routes = _symmetric(
-            group, (2, self.tp * self.rows + 1, TOP_K), torch.int32, device
-        )
         self.route_ns, self._attn_done = (
             self.routes[0, -1].zero_(),
             torch.zeros(1, dtype=torch.int64, device=device),
@@ -71,6 +106,11 @@ class SPExpertBuffers:
             ok, op=torch.distributed.ReduceOp.MIN, group=group.device_group
         )
         self._push_ok = bool(ok.item())
+
+    def pointer_tables(self) -> dict[str, torch.Tensor]:
+        """Peer addresses the push kernels read; the model registers them as buffers,
+        which a weights release stashes and its resume restores."""
+        return dict(recv=self._recv_ptr_table, route=self._route_ptr_table)
 
     def _fits(self, x: torch.Tensor, n: int, cap: int) -> bool:
         return (
@@ -347,8 +387,8 @@ class SPAllGatherMatmul:
             group.rank_in_group,
             -(-max_tokens() // group.world_size),
         )
-        self.buf, self.hdl, self.peer = _symmetric(
-            group, (2, self.rows, k), torch.bfloat16, device
+        ((self.buf, self.hdl, self.peer),) = _symmetric(
+            group, device, [((2, self.rows, k), torch.bfloat16)]
         )
         self.recv = torch.empty(
             (self.rows * self.tp, k), dtype=torch.bfloat16, device=device
@@ -395,6 +435,16 @@ class SPAllGatherMatmul:
                 out=out[p * rows : (p + 1) * rows],
             )
         return out
+
+
+def all_gather_matmul(
+    group, device: torch.device, k: int
+) -> Optional[SPAllGatherMatmul]:
+    try:
+        return SPAllGatherMatmul(group, device, k)
+    except SymmetricAllocationFailed as e:
+        logger.warning("SP qkv all-gather unfused (%s)", e)
+        return None
 
 
 def prepare(group, device: torch.device, hidden: int) -> Optional[SPExpertBuffers]:

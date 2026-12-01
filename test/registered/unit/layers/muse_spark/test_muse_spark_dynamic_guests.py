@@ -1,12 +1,15 @@
-"""MoE dynamic guests turn on only when the whole TP group has peer access."""
+"""Muse Spark's peer-memory paths (MoE dynamic guests, SP expert buffers) turn on
+on every TP rank of the group or on none."""
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
+import torch.distributed._symmetric_memory as symm_mem
 
 from sglang.srt.layers.muse_spark import muse_spark_dynamic_guests as guests
+from sglang.srt.layers.muse_spark import muse_spark_sp_experts as sp
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -130,6 +133,56 @@ class TestMuseSparkDynamicGuests(unittest.TestCase):
         """With one visible device per process every rank is cuda:0 and cannot check
         its peers' GPUs, so guests stay off instead of trusting the device index."""
         self.assertFalse(self._prepare(rank=2, one_visible_device=True))
+
+
+class TestMuseSparkSPExperts(unittest.TestCase):
+    def _prepare(self, *, local_alloc_ok: bool, peers_alloc_ok: bool):
+        """Run ``prepare`` on one rank of a TP8 group; returns its result, the votes
+        it cast and the rendezvous it entered."""
+        group = SimpleNamespace(
+            world_size=8,
+            rank_in_group=0,
+            cpu_group=object(),
+            device_group=SimpleNamespace(group_name="tp"),
+        )
+        votes, rendezvous = [], MagicMock()
+
+        def all_reduce(t, op=None, group=None):
+            votes.append((int(t.item()), group))
+            t.fill_(min(int(t.item()), int(peers_alloc_ok)))
+
+        def empty(shape, dtype, device):
+            if not local_alloc_ok:
+                raise torch.OutOfMemoryError("CUDA out of memory")
+            return torch.empty(shape, dtype=dtype)
+
+        with (
+            patch.dict(sp._state, clear=True),
+            patch.object(sp, "max_tokens", return_value=64),
+            patch(
+                "sglang.srt.layers.muse_spark.muse_spark_dynamic_guests"
+                ".tp_group_on_one_host",
+                return_value=True,
+            ),
+            patch.object(symm_mem, "empty", side_effect=empty),
+            patch.object(symm_mem, "rendezvous", rendezvous),
+            patch.object(torch.distributed, "all_reduce", side_effect=all_reduce),
+        ):
+            result = sp.prepare(group, torch.device("cpu"), hidden=64)
+        return result, votes, rendezvous, group
+
+    def test_no_rank_waits_alone_in_rendezvous(self):
+        """A rank that fails to allocate its symmetric buffers used to fall back
+        while its peers waited for it in rendezvous: every rank now votes first,
+        and none enters rendezvous unless all allocated."""
+        for local_ok, peers_ok in ((False, True), (True, False)):
+            with self.subTest(local_alloc_ok=local_ok, peers_alloc_ok=peers_ok):
+                result, votes, rendezvous, group = self._prepare(
+                    local_alloc_ok=local_ok, peers_alloc_ok=peers_ok
+                )
+                self.assertIsNone(result)
+                self.assertEqual(votes, [(int(local_ok), group.cpu_group)])
+                rendezvous.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -1630,9 +1630,15 @@ class MuseSpark1xModel(nn.Module):
                 if moe_layers
                 else None
             )
-            sp_ag = sp_buffers and muse_spark_sp_experts.SPAllGatherMatmul(
+            sp_ag = sp_buffers and muse_spark_sp_experts.all_gather_matmul(
                 get_parallel().tp_group, sp_buffers.recv.device, config.hidden_size
             )
+            for name, table in (
+                sp_buffers.pointer_tables() if sp_buffers else {}
+            ).items():
+                # Restored by resume_memory_occupation with the other model buffers.
+                table._skip_weight_check = True
+                self.register_buffer(f"_sp_{name}_ptr_table", table, persistent=False)
             for i, layer in enumerate(self.layers):
                 qkv, o = linears = [layer.self_attn.qkv_proj, layer.self_attn.o_proj]
                 # small SP forwards reuse the experts' receive buffers; never set with _sp_use_cutlass (elif below)
