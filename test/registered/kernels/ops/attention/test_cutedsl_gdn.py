@@ -54,11 +54,11 @@ def run_triton_kernel(
 @pytest.mark.skipif(not TRITON_AVAILABLE, reason="Triton kernel not available")
 @pytest.mark.parametrize("pool_view", ["4d", "1d"])
 @pytest.mark.parametrize("varlen", [False, True])
-@pytest.mark.parametrize("B", [16, 128])
-def test_cutedsl_gdn_precision(B: int, varlen: bool, pool_view: str):
+@pytest.mark.parametrize(("B", "V"), [(8, 64), (16, 128), (128, 128)])
+def test_cutedsl_gdn_precision(B: int, V: int, varlen: bool, pool_view: str):
     """CuTe DSL decode must read and update the Triton [pool, HV, V, K] state pool."""
     torch.manual_seed(2025)
-    T, H, K, V, HV = 1, 16, 128, 128, 32
+    T, H, K, HV = 1, 16, 128, 32
     scale = K**-0.5
     lead = (1, B) if varlen else (B, T)
     gate_shape = (B, HV) if varlen else (B, T, HV)
@@ -318,12 +318,19 @@ def test_cutedsl_gdn_indices_dtype(indices_dtype: torch.dtype):
 
 
 @pytest.mark.skipif(not CUTEDSL_AVAILABLE, reason="CuTe DSL not available")
-@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float16, torch.float64])
-def test_cutedsl_gdn_rejects_unsupported_state_dtype(state_dtype: torch.dtype):
-    """Non-FP32 state pools must raise ValueError instead of silent OOB corruption."""
+@pytest.mark.parametrize(
+    ("state_dtype", "pool_heads", "error"),
+    [
+        (torch.bfloat16, 32, "initial_state_source dtypes"),
+        (torch.float16, 32, "initial_state_source dtypes"),
+        (torch.float64, 32, "initial_state_source dtypes"),
+        (torch.float32, 16, "initial_state_source shape"),
+    ],
+)
+def test_cutedsl_gdn_rejects_invalid_state_pool(state_dtype, pool_heads, error):
     B, H, K, V, HV = 2, 16, 128, 128, 32
     bf16 = dict(dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(ValueError, match="initial_state_source dtypes"):
+    with pytest.raises(ValueError, match=error):
         cutedsl_gdn.cutedsl_fused_sigmoid_gating_delta_rule_update(
             A_log=torch.zeros(HV, dtype=torch.float32, device="cuda"),
             dt_bias=torch.zeros(HV, **bf16),
@@ -333,7 +340,7 @@ def test_cutedsl_gdn_rejects_unsupported_state_dtype(state_dtype: torch.dtype):
             a=torch.zeros(B, 1, HV, **bf16),
             b=torch.zeros(B, 1, HV, **bf16),
             initial_state_source=torch.zeros(
-                B, HV, V, K, dtype=state_dtype, device="cuda"
+                B, pool_heads, V, K, dtype=state_dtype, device="cuda"
             ),
             initial_state_indices=torch.arange(B, dtype=torch.int32, device="cuda"),
         )
