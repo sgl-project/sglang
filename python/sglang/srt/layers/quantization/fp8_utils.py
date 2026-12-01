@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
 
 import torch
 
+from sglang.kernels.ops.gemm.fp8_block32_sm80 import fp8_block32_linear
 from sglang.kernels.ops.gemm.fp8_kernel import (
     get_w8a8_channelwise_fp8_config,
     triton_scaled_mm,
@@ -465,6 +466,7 @@ class Fp8GemmRunnerBackend(Enum):
     AITER = "aiter"
     HALOPS = "halops"
     XPU_SCALED_MM = "xpu_scaled_mm"
+    TRITON_SM80 = "triton_sm80"
 
     def is_auto(self) -> bool:
         return self == Fp8GemmRunnerBackend.AUTO
@@ -498,6 +500,9 @@ class Fp8GemmRunnerBackend(Enum):
 
     def is_xpu_scaled_mm(self) -> bool:
         return self == Fp8GemmRunnerBackend.XPU_SCALED_MM
+
+    def is_triton_sm80(self) -> bool:
+        return self == Fp8GemmRunnerBackend.TRITON_SM80
 
 
 class Mxfp8DenseGemmBackend(Enum):
@@ -799,6 +804,16 @@ def dispatch_w8a8_block_fp8_linear(
     2. Auto-detection based on hardware capabilities
     """
     backend = get_fp8_gemm_runner_backend()
+    # Per-tensor layers also ask for a block GEMM at construction but never run it.
+    if backend.is_triton_sm80() and weight_block_size is not None:
+        if not can_use_sm80_block32_fp8_linear(weight_block_size, act_scale_ue8m0):
+            raise ValueError(
+                "--fp8-gemm-backend triton_sm80 serves [32, 32] block-FP8 weights "
+                "with UE8M0 scales on CUDA GPUs without FP8 (SM80 to SM88), but got "
+                f"weight_block_size={weight_block_size}, "
+                f"ue8m0 scales={act_scale_ue8m0}."
+            )
+        return sm80_block32_fp8_linear
     # Native block32 DeepGEMM is the default on SM90. SM100 DeepGEMM casts the
     # weight scales to UE8M0, so it takes only UE8M0 checkpoints, on request.
     if (
@@ -1382,6 +1397,11 @@ def _dispatch_explicit_backend(backend: Fp8GemmRunnerBackend) -> Callable:
                 "but that backend requires an Intel XPU."
             )
         return torch_w8a8_block_fp8_linear
+
+    elif backend.is_triton_sm80():
+        # Only per-tensor layers get here (see dispatch_w8a8_block_fp8_linear), and
+        # they never run the block GEMM.
+        return triton_w8a8_block_fp8_linear
 
     else:
         raise ValueError(f"Unknown FP8 GEMM backend: {backend}")
@@ -3457,6 +3477,65 @@ def can_auto_enable_marlin_fp8() -> bool:
         return 80 <= sm < 89
     except Exception:
         return False
+
+
+def can_use_sm80_block32_fp8_linear(
+    weight_block_size: Optional[List[int]], ue8m0_scales: bool
+) -> bool:
+    """Whether sm80_block32_fp8_linear can serve these weights here: [32, 32] blocks
+    with power-of-two scales, on a CUDA GPU without FP8 (where FP8 Marlin is the
+    default)."""
+    return (
+        _is_cuda
+        and weight_block_size is not None
+        and list(weight_block_size) == [32, 32]
+        and ue8m0_scales
+        and can_auto_enable_marlin_fp8()
+    )
+
+
+def use_sm80_block32_fp8_linear(quant_config) -> bool:
+    """Whether --fp8-gemm-backend triton_sm80 runs this config's block-FP8 linears."""
+    return (
+        get_fp8_gemm_runner_backend().is_triton_sm80()
+        and getattr(quant_config, "is_checkpoint_fp8_serialized", False)
+        and can_use_sm80_block32_fp8_linear(
+            getattr(quant_config, "weight_block_size", None),
+            getattr(quant_config, "scale_fmt", None) == "ue8m0",
+        )
+    )
+
+
+def sm80_block32_fp8_linear(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    block_size: List[int],
+    weight_scale: torch.Tensor,
+    input_scale: Optional[torch.Tensor] = None,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """--fp8-gemm-backend triton_sm80: [32, 32] UE8M0 block-FP8 on GPUs without FP8.
+
+    The weight is decoded from its e4m3 bytes and the activation quantized per 32
+    values (power-of-two scales), then multiplied on the BF16 tensor cores; see
+    fp8_block32_sm80. Its kernels have no float atomics, so a row's output does not
+    depend on the other rows of the batch.
+    """
+    if input_scale is not None:
+        raise ValueError(
+            "--fp8-gemm-backend triton_sm80 quantizes the activation itself; "
+            "it takes no pre-quantized input."
+        )
+    output = fp8_block32_linear(
+        input.reshape(-1, input.shape[-1]),
+        weight,
+        weight_scale,
+        # Checked once at load (Fp8LinearMethod), since the check syncs.
+        packed=getattr(weight_scale, "packed_decode", False),
+    )
+    if bias is not None:
+        output += bias
+    return output.to(input.dtype).view(*input.shape[:-1], weight.shape[0])
 
 
 def apply_fp8_ptpc_linear(

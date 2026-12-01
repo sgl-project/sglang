@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
+from sglang.kernels.ops.gemm.fp8_block32_sm80 import packed_decode_fits
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
     is_fp8_fnuz,
@@ -79,6 +80,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     requant_block_scale_ue8m0_for_deepgemm,
     resolve_block_fp8_mxfp8_backend,
     resolve_mxfp8_dense_gemm_backend,
+    sm80_block32_fp8_linear,
     unshuffle_aiter_fp8_weight,
     use_aiter_bpreshuffle_gemm,
 )
@@ -565,6 +567,9 @@ class Fp8LinearMethod(LinearMethodBase):
                 act_scale_ue8m0=isinstance(self.quant_config, Fp8Config)
                 and self.quant_config.scale_fmt == "ue8m0",
             )
+            # --fp8-gemm-backend triton_sm80 takes the place of the FP8 Marlin default.
+            if self.w8a8_block_fp8_linear is sm80_block32_fp8_linear:
+                self.use_marlin = envs.SGLANG_FORCE_FP8_MARLIN.get()
         # Method-wide gate; a layer that cannot take the MXFP8 view stays on the
         # block kernel (see _prepare_block_fp8_as_mxfp8).
         self.block_fp8_as_mxfp8 = (
@@ -868,6 +873,14 @@ class Fp8LinearMethod(LinearMethodBase):
 
         layer.weight.data = weight.data
         layer.weight_scale_inv.data = weight_scale.data
+        if self.w8a8_block_fp8_linear is sm80_block32_fp8_linear:
+            # The kernels read the scale's exponent field as its UE8M0 code.
+            if not bool((torch.frexp(weight_scale)[0] == 0.5).all()):
+                raise ValueError(
+                    "--fp8-gemm-backend triton_sm80 needs power-of-two weight scales"
+                )
+            # Checked once here: the check syncs, and the linear runs in CUDA graphs.
+            layer.weight_scale_inv.packed_decode = packed_decode_fits(weight_scale)
         if use_deepgemm_runner and self.weight_block_size == [32, 32]:
             from sglang.srt.layers import deep_gemm_wrapper
 

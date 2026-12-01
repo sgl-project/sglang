@@ -41,6 +41,7 @@ from sglang.kernels.ops.gemm.dsv4_wo_a import (
     wo_a_bf16_small_batch,
     wo_a_bf16_small_batch_mxfp8,
 )
+from sglang.kernels.ops.gemm.fp8_block32_sm80 import fp8_block32_linear
 from sglang.kernels.ops.quantization.fp8_group_major_quant_ue8m0 import (
     sglang_per_token_group_quant_fp8_dsv4_wo_a,
     sglang_per_token_group_quant_fp8_dsv4_wo_a_with_rope,
@@ -116,6 +117,7 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     Mxfp8DenseGemmBackend,
+    use_sm80_block32_fp8_linear,
     view_aiter_fused_rms_transposed_fp8_scale,
 )
 from sglang.srt.layers.quantization.mxfp8_input import (
@@ -1017,6 +1019,7 @@ class MqaAttentionBase(nn.Module):
     # Class-level defaults for subclasses that read them without running __init__.
     wo_a_fp8: bool = False
     wo_a_fp8_block128: bool = False
+    wo_a_sm80_block32: bool = False
     use_mega_attention: bool = False
 
     def __init__(
@@ -1089,6 +1092,15 @@ class MqaAttentionBase(nn.Module):
         fp8: bool = (
             wo_a_fp8_gemm_enabled(quant_config) if wo_a_fp8 is None else wo_a_fp8
         )
+        # --fp8-gemm-backend triton_sm80 keeps wo_a in FP8 and runs it as a grouped
+        # GEMM (_project_wo_a) instead of dequantizing it to BF16 at load.
+        self.wo_a_sm80_block32 = (
+            not fp8
+            and wo_a_keeps_quant_config is None
+            and use_sm80_block32_fp8_linear(quant_config)
+        )
+        if self.wo_a_sm80_block32:
+            wo_a_keeps_quant_config = True
         reduce_results: bool = (
             (self.attn_tp_size == get_parallel().tp_size and self.attn_tp_size > 1)
             if wo_b_reduce_results is None
@@ -3167,6 +3179,18 @@ class MQALayer(MqaAttentionBase):
                     self.wo_a.weight_scale_inv.data,
                     recipe=recipe,
                 )
+            elif self.wo_a_sm80_block32:
+                # Like the BF16 einsum below, without quantizing the activation.
+                T, G, _ = o.shape
+                scale = self.wo_a.weight_scale_inv
+                o = fp8_block32_linear(
+                    o,
+                    self.wo_a.weight,
+                    scale,
+                    groups=G,
+                    quant=False,
+                    packed=getattr(scale, "packed_decode", False),
+                ).view(T, G, self.o_lora_rank)
             else:
                 wo_a_weight = getattr(self.wo_a, "weight", None)
                 if wo_a_weight is not None:
@@ -5635,7 +5659,11 @@ class DeepseekV4ForCausalLM(
         # Must mirror MQALayer.__init__'s `quantize_wo_a`: dequantizing wo_a here
         # while the layer allocated an FP8 parameter (or vice versa) fails the
         # weight loader's dtype check.
-        if not (self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a):
+        if not (
+            self.wo_a_fp8
+            or self.use_npu_arch35_mxfp8_wo_a
+            or use_sm80_block32_fp8_linear(self.quant_config)
+        ):
             weights = _prepare_deepseek_v4_weights(weights, self.quant_config)
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
