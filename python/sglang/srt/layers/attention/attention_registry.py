@@ -5,6 +5,7 @@ import torch
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
+    attn_logit_soft_cap,
     resolved_view,
 )
 from sglang.srt.configs.hybrid_arch import (
@@ -341,6 +342,15 @@ def create_flashattention_v4_backend(runner):
 def create_trtllm_mha_backend(runner):
     if runner.use_mla_backend:
         raise ValueError("trtllm_mha backend can only be used with non-MLA models.")
+    soft_cap = attn_logit_soft_cap(runner.model_config)
+    if soft_cap > 0:
+        logger.warning(
+            "trtllm_mha backend cannot apply this model's attention logit soft cap "
+            "(attn_logit_softcapping=%g): attention runs uncapped and logits differ "
+            "from the reference implementation. Use --attention-backend flashinfer "
+            "or triton to apply the cap.",
+            soft_cap,
+        )
     from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 
     return TRTLLMHAAttnBackend(runner)

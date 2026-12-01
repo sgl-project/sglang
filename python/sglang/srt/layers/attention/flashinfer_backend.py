@@ -28,6 +28,7 @@ from sglang.kernels.ops.attention.utils import (
     assert_buffer_fits,
 )
 from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_indices
+from sglang.srt.arg_groups.model_override_base import attn_logit_soft_cap
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
@@ -191,6 +192,18 @@ FULL_CG_PREFILL_WORKSPACE_MARGIN = 1.25
 global_override_indptr_cpu = None
 # The same for a multi-step draft step's window read rail.
 global_override_window_indptr_cpu = None
+
+
+def soft_cap_plan_kwargs(model_config) -> dict:
+    """plan() kwargs that select FlashInfer's soft-capped kernels for models
+    with an attention logit soft cap (e.g. Gemma 2); empty for other models.
+
+    FlashInfer picks the kernel variant in plan(). A wrapper planned without a
+    cap ignores the per-layer logits_soft_cap that forward() passes later, so
+    the cap has to be known at plan time.
+    """
+    cap = attn_logit_soft_cap(model_config)
+    return {"logits_soft_cap": cap} if cap > 0 else {}
 
 
 def _verify_plan_uniform_q_len(spec_info) -> Optional[int]:
@@ -722,6 +735,7 @@ class FlashInferAttnBackend(AttentionBackend):
             kv_data_type=updater.data_type,
             non_blocking=True,
             fixed_split_size=self.prefill_split_tile_size,
+            **updater.soft_cap_plan_kwargs,
         )
         self.forward_metadata = PrefillMetadata(
             prefill_wrappers=[wrapper],
@@ -1787,6 +1801,9 @@ class FlashInferAttnBackend(AttentionBackend):
 
 
 class FlashInferIndicesUpdaterDecode:
+    # plan() kwargs for the model's attention logit soft cap; see soft_cap_plan_kwargs().
+    soft_cap_plan_kwargs: dict = {}
+
     def __init__(self, model_runner: ModelRunner, attn_backend: FlashInferAttnBackend):
         # Parse Constants
         # Plan with the max per-layer head count: FlashInfer bakes num_qo_heads
@@ -1803,6 +1820,7 @@ class FlashInferIndicesUpdaterDecode:
         self.data_type = attn_backend.flashinfer_kv_cache_dtype
         self.q_data_type = model_runner.dtype
         self.sliding_window_size = model_runner.sliding_window_size
+        self.soft_cap_plan_kwargs = soft_cap_plan_kwargs(model_runner.model_config)
         self.attn_backend = attn_backend
 
         # Buffers and wrappers
@@ -2068,6 +2086,7 @@ class FlashInferIndicesUpdaterDecode:
                     if window_rail
                     else global_override_indptr_cpu
                 ),
+                **self.soft_cap_plan_kwargs,
             )
         else:
             # When using original begin_forward, don't pass global_override_indptr_cpu
@@ -2086,6 +2105,7 @@ class FlashInferIndicesUpdaterDecode:
                 disable_split_kv=(
                     disable_split_kv if disable_split_kv is not None else False
                 ),
+                **self.soft_cap_plan_kwargs,
             )
 
         if locally_override:
@@ -2093,6 +2113,9 @@ class FlashInferIndicesUpdaterDecode:
 
 
 class FlashInferIndicesUpdaterPrefill:
+    # plan() kwargs for the model's attention logit soft cap; see soft_cap_plan_kwargs().
+    soft_cap_plan_kwargs: dict = {}
+
     def __init__(self, model_runner: ModelRunner, attn_backend: FlashInferAttnBackend):
         # Parse Constants
         # Plan with the max per-layer head count: FlashInfer bakes num_qo_heads
@@ -2109,6 +2132,7 @@ class FlashInferIndicesUpdaterPrefill:
         self.data_type = attn_backend.flashinfer_kv_cache_dtype
         self.q_data_type = model_runner.dtype
         self.sliding_window_size = model_runner.sliding_window_size
+        self.soft_cap_plan_kwargs = soft_cap_plan_kwargs(model_runner.model_config)
         self.attn_backend = attn_backend
         # Buffers and wrappers
         self.kv_indptr = attn_backend.kv_indptr
@@ -2501,6 +2525,7 @@ class FlashInferIndicesUpdaterPrefill:
                 # window.window_left is the paged pass's: -1 on this prefix read,
                 # which its custom mask keeps to the window.
                 window_left=window.window if window is not None else -1,
+                **self.soft_cap_plan_kwargs,
             )
 
         if use_sliding_window_kv_pool and not use_swa_source:
@@ -2603,6 +2628,11 @@ class FlashInferIndicesUpdaterPrefill:
         uniform_q_len = _verify_plan_uniform_q_len(spec_info)
         if uniform_q_len is not None:
             paged_plan_kwargs["uniform_q_len"] = uniform_q_len
+
+        # fast_prefill_plan replays the module the capture-time plan() built,
+        # so it already carries the soft-cap variant.
+        if not uses_fast_prefill:
+            paged_plan_kwargs.update(self.soft_cap_plan_kwargs)
 
         wrapper_paged.begin_forward(
             qo_indptr,
