@@ -197,11 +197,11 @@ visible ASCII characters. Missing, invalid or duplicate tenant IDs return 400
 API keys and external weight lookups in the gateway, mapping all keys for one
 tenant to the same stable ID; raw API keys are not queue identities.
 
-Each tenant has a FIFO queue, and only its head competes for admission. The
-tenant's virtual finish advances after each grant, giving continuously backlogged
-tenants proportional request shares. Idle tenants do not accumulate credit, and
-unused capacity is available to other tenants. The weight header sets the tenant
-weight; an update applies after its currently scheduled head. Default tenant
+Each tenant has a FIFO queue in enqueue order, and only its head competes for
+admission. The tenant's virtual finish advances after each grant, giving
+continuously backlogged tenants proportional request shares. Idle tenants do not
+accumulate credit, and unused capacity is available to other tenants. The weight
+header sets the tenant weight; an update applies after its currently scheduled head. Default tenant
 limits are `max_tenants: 1024`, `max_queued_requests_per_tenant: 128`, and
 `max_queued_body_bytes_per_tenant: 8388608`, in addition to the global limits.
 These bounds apply to waiting work; tenant state is reclaimed when its queue empties.
@@ -239,6 +239,9 @@ body or gRPC stream ends, errors or is cancelled. P/D uses one slot per external
 request. Existing routing policies and per-worker admission still apply. Without backend
 feedback, a queue slot does not reserve worker capacity. The queue does not
 preempt running requests.
+
+Tenant fairness applies to initial admission. Retries keep their existing slot
+and wait for backend capacity without rejoining the weighted queue.
 
 Waiting requests are bounded by count and payload bytes. The byte limit counts
 HTTP bodies or encoded gRPC messages, not total process memory. A full queue
