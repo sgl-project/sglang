@@ -322,7 +322,6 @@ class GumbelVerify(VerifyWatermark):
         self.full_mask = full_mask
         # (req_pool_indices, context_hashes, selected) of the applied verify.
         self._forced: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
-        self._chain_width: Optional[int] = None
 
     def apply(
         self,
@@ -339,7 +338,6 @@ class GumbelVerify(VerifyWatermark):
         if keep_logits:
             logits = logits.clone()
         if custom_mask is None:
-            self._chain_width = draft_token_num
             batch_size = draft_tokens.shape[0]
             custom_mask = self.state.chain_mask(draft_token_num)[:batch_size].reshape(
                 -1
@@ -385,14 +383,12 @@ class GumbelVerify(VerifyWatermark):
 
     def commit(self, accept: VerifyAccept) -> None:
         req_pool_indices, context_hashes, selected = self._forced
-        accept_index = accept.accept_index
-        if accept_index is None:
-            assert self._chain_width is not None
-            accept_index = torch.arange(
-                selected.numel(), dtype=torch.int32, device=selected.device
-            ).view(-1, self._chain_width)
         self.state.record_speculative(
-            req_pool_indices, context_hashes, selected, accept_index, accept.accept_lens
+            req_pool_indices,
+            context_hashes,
+            selected,
+            accept.accept_rows(),
+            accept.accept_lens,
         )
         self.state.append_speculative(
             req_pool_indices, accept.accept_tokens(), accept.accept_lens

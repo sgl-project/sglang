@@ -51,7 +51,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
-from sglang.srt.speculative.dflash_utils import commit_accept
+from sglang.srt.speculative.dflash_utils import block_accept_tokens
 from sglang.srt.speculative.draft_worker_common import (
     build_draft_tp_worker,
     make_draft_block_spec_info,
@@ -801,7 +801,7 @@ class HY4DFlyWorkerV2(BaseSpecWorker):
         accept_len, bonus = compute_dflash_correct_drafts_and_bonus(
             candidates=candidates, target_predict=target_predict
         )
-        out_tokens, commit_lens = commit_accept(candidates, accept_len, bonus)
+        out_tokens, commit_lens = block_accept_tokens(candidates, accept_len, bonus)
         new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
         source_rows = dfly_source_rows(
             row_starts=torch.arange(bs, device=self.device) * block_size,

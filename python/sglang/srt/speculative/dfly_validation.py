@@ -43,9 +43,7 @@ def validate_dfly_request(
     if targets_hy4_flash:
         from sglang.srt.speculative.dflash_utils import validate_dflash_request
 
-        return validate_dflash_request(
-            req, enable_overlap, bound_runtime=False, supports_grammar=False
-        )
+        return validate_dflash_request(req, enable_overlap, bound_runtime=False)
     return _validate_hy4_dfly_request(req)
 
 

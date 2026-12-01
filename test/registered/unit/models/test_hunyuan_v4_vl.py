@@ -141,7 +141,7 @@ from sglang.srt.speculative import base_spec_worker, hy4_dfly_worker_v2
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
-from sglang.srt.speculative.dflash_utils import commit_accept
+from sglang.srt.speculative.dflash_utils import block_accept_tokens
 from sglang.srt.speculative.dfly_validation import (
     dfly_targets_hy4_flash,
     validate_dfly_request,
@@ -3692,7 +3692,7 @@ def test_dfly_next_step_state_comes_from_the_last_committed_row():
     accept_len, next_bonus = compute_dflash_correct_drafts_and_bonus(
         candidates=candidates, target_predict=target_predict
     )
-    out_tokens, commit_lens = commit_accept(candidates, accept_len, next_bonus)
+    out_tokens, commit_lens = block_accept_tokens(candidates, accept_len, next_bonus)
     assert commit_lens.tolist() == [4, 2, 1]
     assert out_tokens[2, 0] == 0 and next_bonus.tolist() == [4, 2, 0]
 
@@ -5477,20 +5477,29 @@ def test_dfly_on_a_flash_target_resolves_the_flash_hook_worker_and_request_contr
         sampling_params=SimpleNamespace(
             top_k=1, json_schema="{}", regex=None, ebnf=None, structural_tag=None
         ),
+        grammar=None,
         return_hidden_states=False,
     )
+    hidden = SimpleNamespace(
+        sampling_params=SimpleNamespace(
+            top_k=1, json_schema=None, regex=None, ebnf=None, structural_tag=None
+        ),
+        return_hidden_states=True,
+    )
 
-    def validate(req, server_args):
+    def validate(req, server_args, *, enable_overlap=False):
         architectures = server_args._model_config.hf_config.architectures
         return validate_dfly_request(
             req,
-            enable_overlap=False,
+            enable_overlap=enable_overlap,
             targets_hy4_flash=dfly_targets_hy4_flash(architectures),
         )
 
     assert validate(sampled, flash_args) is None
     assert "verifies greedily" in validate(sampled, vl_args)
-    assert "constrained decoding" in validate(constrained, flash_args)
+    assert validate(constrained, flash_args) is None
+    assert "grammar decoding" in validate(constrained, vl_args)
+    assert "DFLASH" in validate(hidden, flash_args, enable_overlap=True)
 
 
 @pytest.mark.parametrize(

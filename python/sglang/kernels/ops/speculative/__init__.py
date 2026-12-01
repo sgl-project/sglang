@@ -100,6 +100,16 @@ register_kernel(
         ),
     )
 )
+register_kernel(
+    KernelSpec(
+        op="speculative.markov_fold_step",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.speculative.dspark.markov_sample:markov_fold_step",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))}
+        ),
+    )
+)
 
 __all__ = []
 
