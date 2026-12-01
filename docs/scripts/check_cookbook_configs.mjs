@@ -517,6 +517,9 @@ for (const path of walkMdx(DIFFUSION_COOKBOOK)) {
 
   const where = relative(join(SNIPPETS, "..", ".."), path);
   const src = readFileSync(path, "utf8");
+  // Robot action policies (`modalities: [action]`) follow their own page layout.
+  const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(src)?.[1] || "";
+  if (/^modalities:\s*\[\s*action\s*\]\s*$/m.test(frontmatter)) continue;
   const quickStart = /^## 1\. Quick start\s*$/m.exec(src);
   const legacyIntroduction = /^## 1\. Model Introduction\s*$/m.exec(src);
   const sectionOne = quickStart || legacyIntroduction;
