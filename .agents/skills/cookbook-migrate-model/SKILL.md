@@ -118,7 +118,7 @@ that **changes other parts of the command** (TP, mem) must (the Playground
 can't do coupled changes), and so does a toggle the legacy page itself labels
 with operating-point words — e.g. a `dpattention` radio whose options are
 subtitled "Low Latency" / "High Throughput" (GLM-5.1 / Kimi-K2.6 pattern) —
-even when its flags are uncoupled (`--dp N --enable-dp-attention` is a pure
+even when its flags are uncoupled (`--attn-dp-size N` is a pure
 flag add). Any other toggle that only adds/removes its own flags becomes a
 Playground axis with the flags baked into cells when the legacy default was
 ON — EXCEPT parsers:
@@ -149,6 +149,12 @@ combinations sharing the same legacy signal (e.g. "all GPU combos: MTP
 toggle → low-latency / high-throughput"; "xeon: (none) → balanced"), with a
 one-line rationale each; don't enumerate 60 identical rows. The table is what
 hardware owners sign off on at review.
+
+The ids you choose here (hardware, dims, options) and the page path are also
+the keys of the page's recipe ratings (`ratingKey` in `_deployment.jsx`). A
+migration that renames an id on a page already collecting ratings resets those
+recipes to zero, so prefer keeping the live page's ids, and list any renamed
+id in the PR body.
 
 ### 3. Generate the config (codegen, then audit)
 - For >~30 cells, port the legacy `generateCommand()` into a throwaway Node

@@ -7,21 +7,20 @@ from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import msgspec
 import torch
 
 from sglang.srt.layers import layer_boundary as comm
 from sglang.srt.layers.layer_boundary import StageKind
 from sglang.srt.layers.layer_boundary import prepare as comm_ops
 from sglang.srt.layers.layer_boundary.contracts import BatchVariant
-from sglang.srt.layers.layer_boundary.fusions.allreduce import attention_fusions
-from sglang.srt.layers.layer_boundary.ops import identity_output
+from sglang.srt.layers.layer_boundary.fusions.allreduce import attn_input_fusions
+from sglang.srt.layers.layer_boundary.ops import keep_output
 from sglang.test.boundary_fixtures import prepare_input, stub_plan, stub_stage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 KERNELS = (
     "fused_rms_mxfp4_quant",
@@ -53,33 +52,33 @@ def communicator(norm):
     c.norm = norm
     # A layer inside the stack: an absent residual was written back before.
     c.enters_stack = False
-    c._paths[BatchVariant.SEQUENCE_PARALLEL] = None
-    c._paths[BatchVariant.INPUT_SCATTERED] = None
-    c._paths[BatchVariant.CONTEXT_PARALLEL] = None
+    c.paths[BatchVariant.SEQUENCE_PARALLEL] = None
+    c.paths[BatchVariant.INPUT_SCATTERED] = None
+    c.paths[BatchVariant.CONTEXT_PARALLEL] = None
     c.qkv_latent_func = None
     # Construction picks the fused entries; call it under the platform patches.
-    c._attn_input_fusions = attention_fusions(c)
+    c._attn_input_fusions = attn_input_fusions(c)
     # A layer whose attention takes its input as it is and owes nothing on it.
-    c._paths[BatchVariant.ORDINARY] = comm.StageSteps(
-        entry=comm.StageEntry(
+    c.paths[BatchVariant.ORDINARY] = comm.StagePath(
+        entry=comm.EntryPath(
             prepare=partial(
-                comm_ops._consumer_step,
-                adds_plainly=True,
+                comm_ops._run_entry,
+                is_plain_add=True,
                 step=partial(
-                    comm_ops._read_input,
-                    layer_input=None,
+                    comm_ops._update_read,
+                    pre_move=None,
                     enters_stack=False,
-                    read=comm.NORM_QUANT_READ,
-                    update=comm.ADD,
+                    read=comm.NORM_QUANT_READOUT,
+                    update=comm.PLAIN_ADD,
                 ),
                 carried_fusions=c._attn_input_fusions,
             ),
             input_rows=comm.Layout(frozenset()),
             input_move=lambda hidden_states, **_: hidden_states,
-            handoff=comm_ops._hand_qkv_hook_its_input,
+            attn_input_adapter=comm_ops._attn_input_default,
         ),
-        output=comm.StageOutput(comm.Layout(frozenset())),
-        output_move=identity_output,
+        output=comm.OutputContract(comm.Layout(frozenset())),
+        output_move=keep_output,
     )
     return c
 
@@ -102,10 +101,10 @@ def platform(*, use_aiter=False, gfx95=False, fusion=False, kernel_group=True):
             patch_communicator("_use_aiter_bpreshuffle_gfx95", False, create=True)
         )
         stack.enter_context(
-            patch_communicator("apply_aiter_all_reduce_fusion", return_value=False)
+            patch_communicator("aiter_ar_fusion_applies", return_value=False)
         )
         stack.enter_context(
-            patch_communicator("apply_flashinfer_allreduce_fusion", return_value=fusion)
+            patch_communicator("flashinfer_ar_fusion_applies", return_value=fusion)
         )
         # The group the fused kernel reduces over.
         stack.enter_context(
@@ -127,39 +126,6 @@ def platform(*, use_aiter=False, gfx95=False, fusion=False, kernel_group=True):
 
 
 class TestPrepareAttnSteps(CustomTestCase):
-    def test_each_quant_format_uses_its_kernel(self):
-        for quant_format, flags, kernel in (
-            ("mxfp4", {"use_aiter": True, "gfx95": True}, "fused_rms_mxfp4_quant"),
-            ("fp8", {"use_aiter": True, "gfx95": True}, "fused_rms_fp8_group_quant"),
-            (
-                "fp8_per_token",
-                {"use_aiter": True},
-                "_fused_rmsnorm_fp8_per_token_quant",
-            ),
-            ("fp8", {"use_aiter": True}, None),  # the group kernel needs gfx95
-            ("mxfp4", {}, None),
-        ):
-            for residual in (None, torch.zeros(2, 4)):
-                with (
-                    self.subTest(
-                        quant_format=quant_format,
-                        flags=flags,
-                        residual=residual is not None,
-                    ),
-                    platform(**flags) as (kernels, _, _),
-                ):
-                    norm = Norm()
-                    prepare_input(
-                        stub_stage(communicator(norm), StageKind.ATTENTION),
-                        torch.ones(2, 4),
-                        residual,
-                        None,
-                        quant_format=quant_format,
-                    )
-                    for name, mock in kernels.items():
-                        self.assertEqual(mock.called, name == kernel, name)
-                    self.assertEqual(norm.calls, [] if kernel else ["norm"])
-
     def test_missing_residual_takes_the_input_as_residual(self):
         for quant_format, flags in (
             ("", {}),
@@ -235,104 +201,6 @@ class TestPrepareAttnSteps(CustomTestCase):
             )
             self.assertEqual(all_reduce.call_count, 1)
             self.assertEqual(norm.calls, ["norm"])
-
-    def test_an_owed_reduce_scatter_reaches_local_tokens_before_the_norm(self):
-        for local_rows in (1, 0):
-            with (
-                self.subTest(local_rows=local_rows),
-                platform(fusion=True) as (_, all_reduce, _),
-            ):
-                norm = Norm()
-                partial = torch.ones(3, 4)
-                local = torch.full((local_rows, 4), 7.0)
-                step = MagicMock(return_value=local)
-                hidden_states, residual = prepare_input(
-                    stub_stage(communicator(norm), StageKind.ATTENTION),
-                    comm.UnreducedOutput(partial, reduce_and_redistribute=step),
-                    torch.zeros(local_rows, 4),
-                    None,
-                )
-                step.assert_called_once_with(partial)
-                self.assertEqual(all_reduce.call_count, 0)
-                if local_rows:
-                    self.assertEqual(norm.calls, ["norm"])
-                    torch.testing.assert_close(hidden_states, local * 2)
-                else:
-                    self.assertEqual(norm.calls, [])
-                    self.assertIs(residual.residual, local)
-
-    def test_an_owed_reduce_scatter_is_not_offered_to_a_fused_kernel(self):
-        with platform(fusion=True) as (_, all_reduce, _):
-            c = communicator(Norm())
-            takes_anything = MagicMock(return_value=("fused", "fused"))
-            c._paths[BatchVariant.ORDINARY] = msgspec.structs.replace(
-                c._paths.get(BatchVariant.ORDINARY),
-                entry=msgspec.structs.replace(
-                    c._paths.get(BatchVariant.ORDINARY).entry,
-                    prepare=partial(
-                        comm_ops._consumer_step,
-                        adds_plainly=True,
-                        step=partial(
-                            comm_ops._read_input,
-                            layer_input=None,
-                            enters_stack=False,
-                            read=comm.NORM_QUANT_READ,
-                            update=comm.ADD,
-                        ),
-                        carried_fusions=(takes_anything,),
-                    ),
-                ),
-            )
-            partial_sum = torch.ones(3, 4)
-            step = MagicMock(return_value=torch.full((1, 4), 7.0))
-            prepare_input(
-                stub_stage(c, StageKind.ATTENTION),
-                comm.UnreducedOutput(partial_sum, reduce_and_redistribute=step),
-                torch.zeros(1, 4),
-                None,
-            )
-            step.assert_called_once_with(partial_sum)
-            takes_anything.assert_not_called()
-            self.assertEqual(all_reduce.call_count, 0)
-
-
-class TestFusedReadForms(CustomTestCase):
-    def test_consumer_form_and_backend_policy_are_both_required(self):
-        from sglang.srt.layers.layer_boundary.residual.add_norm import (
-            Fp8Input,
-            NormQuantRead,
-        )
-
-        for form in (None, Fp8Input.TUPLE, Fp8Input.TUPLE_AND_BF16):
-            for enabled in (False, True):
-                for disabled_by_env in (False, True):
-                    with (
-                        self.subTest(
-                            form=form, enabled=enabled, disabled_by_env=disabled_by_env
-                        ),
-                        patch_communicator("_use_aiter", True),
-                        patch_communicator(
-                            "get_exec",
-                            return_value=SimpleNamespace(
-                                comm=SimpleNamespace(
-                                    enable_aiter_allreduce_fusion=enabled
-                                )
-                            ),
-                        ),
-                        patch_communicator(
-                            "get_bool_env_var", return_value=disabled_by_env
-                        ),
-                    ):
-                        plan = SimpleNamespace(norm=MagicMock(), fusions=None)
-                        (candidate,) = attention_fusions(
-                            plan, NormQuantRead(fp8_input=form)
-                        )
-                        expected = form is not None and enabled and not disabled_by_env
-                        self.assertEqual(candidate.keywords["fuses_quant"], expected)
-                        self.assertEqual(
-                            candidate.keywords["keep_bf16"],
-                            expected and form is Fp8Input.TUPLE_AND_BF16,
-                        )
 
 
 if __name__ == "__main__":

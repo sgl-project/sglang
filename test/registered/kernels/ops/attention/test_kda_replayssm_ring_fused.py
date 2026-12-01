@@ -18,9 +18,10 @@ GPU-only.
 import pytest
 import torch
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=10, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 if not torch.cuda.is_available():
     pytest.skip(
@@ -28,10 +29,10 @@ if not torch.cuda.is_available():
         allow_module_level=True,
     )
 
-from sglang.kernels.ops.attention.fla.fused_sigmoid_gating_recurrent import (  # noqa: E402
+from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (  # noqa: E402
     fused_sigmoid_gating_delta_rule_update,
 )
-from sglang.kernels.ops.attention.fla.kda_replayssm_spec_decode import (  # noqa: E402
+from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (  # noqa: E402
     commit_kda_replayssm_spec,
 )
 
@@ -137,6 +138,10 @@ def test_ring_fold_parity(bs, T, HV, H, K, V, lower_bound, pad):
         fold = ckpt[slots[j]]
         rel = ((fold - base).abs().max() / base.abs().max().clamp_min(1e-6)).item()
         assert rel < 1e-3, f"row={j}: rel={rel:.3e}"
+        # Production head dim; K=64 rounds slightly differently on main too.
+        # Bit parity relies on the CUDA-only narrow-tile PTX add (_PTX_NARROW_KDA_ADD).
+        if K == 128 and not torch.version.hip:
+            assert torch.equal(fold, base), f"row={j}: K=128 fold not bit-identical"
 
 
 if __name__ == "__main__":

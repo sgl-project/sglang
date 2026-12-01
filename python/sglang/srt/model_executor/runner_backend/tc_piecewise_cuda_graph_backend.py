@@ -41,12 +41,14 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_use_dedicated_symmetric_memory_graph_pool,
 )
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
-from sglang.srt.model_executor.runner_backend.base_cuda_graph_backend import (
-    BaseCudaGraphBackend,
-    should_use_dedicated_symmetric_memory_graph_pool,
+from sglang.srt.model_executor.runner_backend.base_graph_backend import (
+    BaseGraphBackend,
 )
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     enable_tc_piecewise_cuda_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.symmetric_memory import (
+    should_use_dedicated_symmetric_memory_graph_pool,
 )
 from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_memory_pool,
@@ -88,7 +90,7 @@ def _toggle_fused_ops(
             _toggle_fused_ops(sub, reverse=reverse, num_tokens=num_tokens)
 
 
-class TcPiecewiseCudaGraphBackend(BaseCudaGraphBackend):
+class TcPiecewiseCudaGraphBackend(BaseGraphBackend):
     """torch.compile-driven piecewise capture; attention metadata
     recomputed at replay outside the compiled callable's sub-graphs.
     """
@@ -97,7 +99,7 @@ class TcPiecewiseCudaGraphBackend(BaseCudaGraphBackend):
         model_runner = cuda_graph_runner.model_runner
         self._pool = None
         self._device_module = cuda_graph_runner.device_module
-        self._tp_group = model_runner.tp_group
+        self._tp_group = get_parallel().tp_group
         self._use_symmetric_memory_graph_pool = (
             should_use_dedicated_symmetric_memory_graph_pool(cuda_graph_runner)
         )

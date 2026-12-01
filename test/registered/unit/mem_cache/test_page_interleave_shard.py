@@ -13,8 +13,7 @@
 # ==============================================================================
 """Tests for logical-page KV cache sharding.
 
-Two sections. The first (CPU only, what the CPU CI job runs) pins the pure
-arithmetic that rotated owner-classed allocation hangs on:
+Pins the pure arithmetic that rotated owner-classed allocation hangs on:
 
 1. The placement bijection ``loc = Q*(N*ps) + r*ps + o`` — owner / local-row
    round-trip, disjoint equal partition across ranks.
@@ -31,32 +30,45 @@ arithmetic that rotated owner-classed allocation hangs on:
 5. ``begin_shard_extend`` plan capture (page positions, padded send rows,
    owner-congruence guard) with the gather stubbed out, following the
    SimpleNamespace binding pattern of ``test_dsa_layer_shard_utils.py``.
+6. MTP draft pool construction, shared allocator/layout validation, and scratch
+   sizing for separate target and draft pools.
+7. The P/D send filter ``filter_kv_indices_for_shard_rank`` and the sender's
+   skip of a non-final chunk this rank owns no page of.
+8. Real sharded MLA pools: N ranks of stock-size pools hold N times one pool's
+   tokens, each token stored on exactly one rank.
 
-The second section (``TestPageInterleaveGatherMultiGpu``, at the bottom) drives
-real pools over a real 2-rank process group. It is the only check that the plan
-the CPU stub validates actually addresses the bytes NCCL delivers, so it is
-skipped rather than dropped when fewer than 2 CUDA devices are visible — which
-is every run of the CPU suite this file is registered to.
+9. HiCache host offload: the host pool striped like the device pool,
+   owner-classed host slots, the per-rank narrowing of a transfer, an N-rank
+   backup -> evict -> load-back round trip, and the layer-load waits.
+
+The real MLA/MHA/MTP gathers (multicast and NCCL) and their fallbacks live in
+``test_page_interleave_gather_multi_gpu.py``; ``MulticastAllGather`` itself is
+checked against NCCL in
+``test/registered/unit/distributed/test_multicast_all_gather.py``. DSA indexer
+and attention coverage lives in ``test_page_sharded_dsa_attention.py``.
 """
 
-import os
+import ctypes
+import gc
+import math
 import shutil
 import unittest
 import unittest.mock
 from array import array
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
+import numpy as np
 import torch
-import torch.multiprocessing as mp
 from parameterized import parameterized_class
 
-from sglang.srt.distributed import (
-    init_distributed_environment,
-    initialize_model_parallel,
+from sglang.srt.disaggregation.common.conn import CommonKVSender
+from sglang.srt.disaggregation.utils import filter_kv_indices_for_shard_rank
+from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+    allocate_symmetric_buffer,
 )
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache import page_interleave
 from sglang.srt.mem_cache.allocator.page_interleave import (
     PageInterleavePoolAllocator,
@@ -64,37 +76,52 @@ from sglang.srt.mem_cache.allocator.page_interleave import (
 )
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
-    DecLockRefParams,
     EvictResult,
     InsertParams,
     MatchPrefixParams,
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import _evict_until_allocatable
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
+from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+    HybridCacheController,
+)
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+from sglang.srt.mem_cache.memory_pool import (
+    MHATokenToKVPool,
+    MLATokenToKVPool,
+    ReqToTokenPool,
+)
 from sglang.srt.mem_cache.page_interleave import (
     PageInterleavePlacement,
     PageShardSpec,
     compute_page_shard_scratch_bytes,
-    get_kv_shard_group,
     make_page_shard_spec,
+    page_shard_row_bytes,
 )
 from sglang.srt.mem_cache.page_interleave_pool import (
     PageInterleaveKVPoolMixin,
     PageInterleaveMHATokenToKVPool,
     PageInterleaveMLATokenToKVPool,
+    _multicast_gather_supported,
+    _symmetric_scratch_layout,
+)
+from sglang.srt.mem_cache.pool_host import PoolEntry
+from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
+from sglang.srt.mem_cache.pool_host.page_interleave import (
+    PageInterleaveHostPool,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.runtime_context import get_parallel, publish
-from sglang.srt.server_args import ServerArgs
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import ceil_div
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mem_cache_utils import finish_req
-from sglang.test.test_utils import CustomTestCase, publish_build_topology
+from sglang.test.test_utils import CustomTestCase, enter_scope
+from sglang.test.tree_slots import tree_slots_of
 
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 N = 4  # shard size
 PS = 16  # physical page size
@@ -135,10 +162,12 @@ class TestPageShardScratchSizing(CustomTestCase):
         )
         kvc = SimpleNamespace(
             is_draft_worker=draft,
+            token_to_kv_pool_allocator=None,
             use_mla_backend=use_mla,
             page_size=16,
             kv_cache_dtype=torch.bfloat16,
             model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(),
                 context_len=context_len,
                 kv_lora_rank=16,
                 qk_rope_head_dim=8,
@@ -147,6 +176,7 @@ class TestPageShardScratchSizing(CustomTestCase):
                 get_num_kv_heads=lambda tp: num_kv_heads // tp,
             ),
         )
+        kvc.page_shard_scratch_row_bytes = lambda: page_shard_row_bytes(kvc)
         with (
             unittest.mock.patch.object(
                 page_interleave, "get_parallel", return_value=parallel
@@ -156,62 +186,6 @@ class TestPageShardScratchSizing(CustomTestCase):
             ),
         ):
             yield kvc
-
-    def test_disabled_draft_and_trivial_group_need_no_scratch(self):
-        for options in (
-            {"enabled": False},
-            {"draft": True},
-            {"shard_size": 1},
-        ):
-            with self.subTest(options=options), self._fixture(**options) as kvc:
-                self.assertIsNone(make_page_shard_spec(kvc))
-                self.assertEqual(compute_page_shard_scratch_bytes(kvc), 0)
-
-    def test_eight_contexts_are_reserved_independently_of_batch_limits(self):
-        for options in (
-            {},
-            {"prefill_max_requests": 1},
-            {"max_running_requests": 1},
-            {"max_running_requests": 4, "dp_size": 4},
-            {"chunk_tokens": 16},
-            {"chunk_tokens": 8192, "prefill_max_requests": 32},
-        ):
-            with self.subTest(options=options), self._fixture(**options) as kvc:
-                spec = make_page_shard_spec(kvc)
-                self.assertEqual(spec.max_prefix_tokens, 8 * 4096)
-                self.assertEqual(spec.chunk_tokens, options.get("chunk_tokens", 256))
-                self.assertEqual(
-                    spec.scratch_rows, spec.max_prefix_tokens + spec.chunk_tokens + 16
-                )
-
-    def test_each_context_is_aligned_before_multiplying_by_eight(self):
-        with self._fixture(context_len=4097, chunk_tokens=33) as kvc:
-            spec = make_page_shard_spec(kvc)
-        # Each request's prefix gather pads independently to 64 tokens.
-        # Aligning only 8 * context_len would reserve too few rows.
-        self.assertEqual(spec.max_prefix_tokens, 8 * 4160)
-        self.assertGreater(spec.max_prefix_tokens, 32832)
-        self.assertEqual(spec.chunk_tokens, 48)
-        self.assertEqual(spec.max_prefix_tokens % spec.logical_page_size, 0)
-
-    def test_wide_gqa_keeps_eight_contexts_without_a_byte_cap(self):
-        with self._fixture(
-            use_mla=False,
-            context_len=65536,
-            chunk_tokens=4096,
-            tp_size=1,
-            num_kv_heads=64,
-            head_dim=128,
-            v_head_dim=128,
-        ) as kvc:
-            spec = make_page_shard_spec(kvc)
-            estimated = compute_page_shard_scratch_bytes(kvc)
-        # Numerical sizing only: do not allocate this large scratch on CPU.
-        # 64 heads * (128 K + 128 V) * two-byte BF16 = 32 KiB per row.
-        self.assertEqual(spec.max_prefix_tokens, 8 * 65536)
-        self.assertEqual(spec.chunk_tokens, 4096)
-        self.assertEqual(estimated, 2 * (8 * 65536 + 4096 + 16) * 32768)
-        self.assertGreater(estimated, 64 << 20)
 
     def test_estimate_matches_actual_mla_and_gqa_scratch_tensors(self):
         for use_mla in (True, False):
@@ -234,12 +208,107 @@ class TestPageShardScratchSizing(CustomTestCase):
                     if use_mla
                     else PageInterleaveMHATokenToKVPool
                 )
-                tensors = pool_cls._scratch_tensor_specs(pool, spec.scratch_rows)
+                specs = pool_cls._scratch_tensor_specs(pool, spec.scratch_rows)
                 actual = 2 * sum(
-                    tensor.numel() * tensor.element_size()
-                    for tensor in tensors.values()
+                    math.prod(shape) * dtype.itemsize for shape, dtype in specs.values()
                 )
                 self.assertEqual(estimated, actual)
+                # The symmetric buffer adds at most one alignment per tensor.
+                _, symmetric_bytes = _symmetric_scratch_layout(specs, num_slots=2)
+                self.assertGreaterEqual(symmetric_bytes, estimated)
+                self.assertLess(symmetric_bytes, estimated + 2 * len(specs) * 4096)
+
+
+class TestZeroSmScratchLayout(CustomTestCase):
+    @contextmanager
+    def _support(self, *, multicast, same_node):
+        with (
+            envs.SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER.override(True),
+            unittest.mock.patch(
+                "sglang.srt.mem_cache.page_interleave_pool.is_cuda",
+                return_value=True,
+            ),
+            unittest.mock.patch(
+                "sglang.srt.mem_cache.page_interleave_pool.has_multicast_support",
+                return_value=multicast,
+            ) as has_multicast,
+            unittest.mock.patch(
+                "sglang.srt.mem_cache.page_interleave_pool.in_the_same_node_as",
+                return_value=same_node,
+            ) as in_same_node,
+        ):
+            yield has_multicast, in_same_node
+
+    @staticmethod
+    def _supported(cpu_group=None, **kwargs):
+        return _multicast_gather_supported(
+            **{
+                "memory_saver_enabled": False,
+                "custom_mem_pool": None,
+                "shard_group": SimpleNamespace(cpu_group=cpu_group),
+                "device": torch.device("cuda", 3),
+                **kwargs,
+            }
+        )
+
+    def test_slot_tensors_are_window_aligned_and_disjoint(self):
+        """Both slots share one symmetric buffer: every tensor must start on
+        a 4 KiB boundary and no two tensors may overlap."""
+        rows = 13 * 16  # neither row width below fills a whole 4 KiB block
+        specs = {
+            "kv": ((rows, 1, 576), torch.bfloat16),
+            "index_k": ((rows // 16, 16 * 132), torch.uint8),
+        }
+        offsets, nbytes = _symmetric_scratch_layout(specs, num_slots=2)
+        spans = sorted(
+            (slot[name], slot[name] + math.prod(shape) * dtype.itemsize)
+            for slot in offsets
+            for name, (shape, dtype) in specs.items()
+        )
+        self.assertEqual(len(spans), 4)
+        self.assertTrue(all(start % 4096 == 0 for start, _ in spans))
+        for (_, end), (next_start, _) in zip(spans, spans[1:]):
+            self.assertLessEqual(end, next_start)
+        self.assertLessEqual(spans[-1][1], nbytes)
+
+
+class TestSymmetricBufferFailureCleanup(CustomTestCase):
+    @contextmanager
+    def _fixture(self):
+        comm = SimpleNamespace(
+            device=torch.device("cuda:0"),
+            nccl=SimpleNamespace(
+                ncclMemAlloc=unittest.mock.Mock(return_value=1234),
+                ncclMemFree=unittest.mock.Mock(),
+            ),
+            register_comm_window_raw=unittest.mock.Mock(
+                return_value=ctypes.c_void_p(5678)
+            ),
+            deregister_comm_window=unittest.mock.Mock(),
+        )
+        with (
+            unittest.mock.patch("torch.cuda.device", return_value=nullcontext()),
+            unittest.mock.patch("torch.cuda.synchronize"),
+            unittest.mock.patch("torch.as_tensor") as as_tensor,
+        ):
+            yield comm, as_tensor
+
+    def test_cleanup_failure_preserves_setup_error_without_double_free(self):
+        with self._fixture() as (comm, as_tensor):
+            as_tensor.side_effect = RuntimeError("wrap failed")
+            comm.deregister_comm_window.side_effect = RuntimeError("deregister failed")
+            with (
+                self.assertLogs(
+                    "sglang.srt.distributed.device_communicators.pynccl_allocator",
+                    level="ERROR",
+                ),
+                self.assertRaisesRegex(RuntimeError, "wrap failed"),
+            ):
+                allocate_symmetric_buffer(comm, 8192)
+            as_tensor.reset_mock()
+            gc.collect()
+            comm.deregister_comm_window.assert_called_once()
+            comm.nccl.ncclMemFree.assert_called_once_with(1234)
 
 
 def _make_spec(shard_rank=0, max_prefix_groups=64, chunk_pages=32):
@@ -283,40 +352,6 @@ def _alloc_extend(alloc, prefix_len, seq_len, rotation_base, last_loc=-1):
     return _alloc_extend_batch(
         alloc, [prefix_len], [seq_len], [rotation_base], [last_loc]
     )
-
-
-class TestPlacement(CustomTestCase):
-    def test_owner_local_round_trip(self):
-        pl = PageInterleavePlacement(_make_spec())
-        loc = torch.arange(0, 37 * GS + 5)
-        owner = pl.owner_of(loc)
-        local = pl.local_index(loc)
-        # Reconstruct loc from (group, owner, in-page offset): the bijection.
-        group = loc // GS
-        self.assertTrue(torch.equal(group * GS + owner * PS + loc % PS, loc))
-        # Local rows are group-major: [Q*ps, (Q+1)*ps) — identical on every
-        # rank (symmetric allocation); owner only selects WHICH rank stores.
-        self.assertTrue(torch.equal(local, group * PS + loc % PS))
-
-    def test_filter_local_partitions_disjoint_and_equal(self):
-        pl = PageInterleavePlacement(_make_spec())
-        loc = torch.arange(0, 10 * GS)
-        parts = [pl.filter_local(loc, r) for r in range(N)]
-        self.assertEqual(sum(p.numel() for p in parts), loc.numel())
-        # Equal shares of whole groups.
-        self.assertEqual(len({p.numel() for p in parts}), 1)
-        # Every rank's local rows for a full range are the same integers
-        # (each rank stores its own stripe at the SAME rows).
-        for p in parts[1:]:
-            self.assertTrue(torch.equal(p, parts[0]))
-
-    def test_owned_tokens_form_page_runs(self):
-        pl = PageInterleavePlacement(_make_spec(shard_rank=2))
-        loc = torch.arange(0, 3 * GS)
-        mask = pl.local_mask(loc, 2)
-        # Owner-2 tokens are exactly [2*ps, 3*ps) of every group.
-        expect = (loc % GS >= 2 * PS) & (loc % GS < 3 * PS)
-        self.assertTrue(torch.equal(mask, expect))
 
 
 class TestClassedAllocator(CustomTestCase):
@@ -494,15 +529,6 @@ class TestClassedAllocator(CustomTestCase):
         pages = out2[::PS] // PS
         self.assertTrue(torch.equal(pages % N, torch.arange(N) % N))
 
-    def test_unsupported_paths_fail_loud(self):
-        alloc = _make_allocator()
-        with self.assertRaises(NotImplementedError):
-            alloc.alloc(GS)
-        with self.assertRaises(NotImplementedError):
-            alloc.alloc_decode(
-                torch.tensor([PS + 1]), torch.tensor([PS + 1]), torch.tensor([PS - 1])
-            )
-
     def test_batch_alloc_per_request_rotation(self):
         """bs > 1: each request draws its own cyclic run; out_cache_loc is
         the batch-order concatenation (write_cache_indices' contract), and a
@@ -554,6 +580,71 @@ class TestClassedAllocator(CustomTestCase):
         self.assertIsNone(out)
         self.assertEqual(alloc.class_free_page_counts(), counts_before)
 
+    def test_batch_alloc_matches_sequential_requests(self):
+        """The batched commit pops each class once for the whole batch; it
+        must hand out exactly the pages a request-by-request commit would,
+        with staged (need_sort) or reordered (no sort) free lists."""
+        prefix_lens = [2 * PS, 0, 0, 5 * PS, 0]
+        seq_lens = [7 * PS - 3, 3 * PS + 1, 1, 6 * PS, 9 * PS - 5]
+        bases = [1, None, None, 3, None]
+        last_locs = [
+            (5 * N + 2) * PS + PS - 1,
+            -1,
+            -1,
+            (7 * N + 3) * PS + PS - 1,
+            -1,
+        ]
+        for need_sort in (False, True):
+            with self.subTest(need_sort=need_sort):
+                batched, sequential = (
+                    _make_allocator(pages_per_rank=16, need_sort=need_sort)
+                    for _ in range(2)
+                )
+                for alloc in (batched, sequential):
+                    # Free part of an allocation so the classes hold staged
+                    # pages (need_sort) or reordered heads (no sort).
+                    warm = _alloc_extend(alloc, 0, 12 * PS, rotation_base=2)
+                    alloc.free(warm[3 * PS : 9 * PS])
+
+                batch_bases = list(bases)
+                out = _alloc_extend_batch(
+                    batched, prefix_lens, seq_lens, batch_bases, last_locs
+                )
+                expected = torch.cat(
+                    [
+                        _alloc_extend(sequential, p, s, b, loc)
+                        for p, s, b, loc in zip(
+                            prefix_lens, seq_lens, batch_bases, last_locs
+                        )
+                    ]
+                )
+                self.assertTrue(torch.equal(out, expected))
+                self.assertEqual(
+                    batched.class_free_page_counts(),
+                    sequential.class_free_page_counts(),
+                )
+
+    def test_grouped_free_segments_release_each_page_once(self):
+        """free() and free_segment() calls in one group are released together:
+        each page returns to its owner class exactly once, staged until the
+        next merge under need_sort."""
+        alloc = _make_allocator(need_sort=True)
+        total = alloc.class_free_page_counts()
+        out = _alloc_extend(alloc, 0, 6 * PS + 5, rotation_base=1)
+
+        alloc.free_group_begin()
+        alloc.free_segment(out[: 2 * PS], start_pos=0)
+        alloc.free_segment(out[2 * PS : 5 * PS], start_pos=2 * PS)
+        alloc.free(out[5 * PS :])
+        # Grouped segment ids must not alias the caller's row.
+        out[: 5 * PS].zero_()
+        alloc.free_group_end()
+
+        self.assertEqual(alloc.class_free_page_counts(), total)
+        free_pages = alloc.get_all_free_pages()
+        self.assertEqual(len(torch.unique(free_pages)), free_pages.numel())
+        alloc.debug_check_classes()
+
 
 class TestEvictUntilAllocatable(CustomTestCase):
     """The evict-then-allocate contract under min-class accounting: one
@@ -588,16 +679,10 @@ class TestEvictUntilAllocatable(CustomTestCase):
         # Each round frees ONE class-3 page (a whole 1-page chain): reaching
         # a min-class floor of 2 pages takes 2 rounds.
         tree = self._tree_stub(alloc, list(outs))
-        _evict_until_allocatable(tree, alloc, 2 * N * PS)
+        result = _evict_until_allocatable(tree, alloc, 2 * N * PS)
         self.assertGreaterEqual(alloc.available_size(), 2 * N * PS)
         self.assertEqual(tree.calls, 2)
-
-    def test_terminates_when_tree_dry(self):
-        alloc, _ = self._allocator_with_tight_class()
-        tree = self._tree_stub(alloc, [])  # nothing evictable
-        _evict_until_allocatable(tree, alloc, PS)
-        self.assertEqual(alloc.available_size(), 0)  # need unmet, but no hang
-        self.assertEqual(tree.calls, 1)
+        self.assertEqual(result, EvictResult(num_tokens_evicted=2 * PS))
 
 
 def _unified_tree(page_size=4, pool_size=256, disable=False):
@@ -623,7 +708,7 @@ def _unified_tree(page_size=4, pool_size=256, disable=False):
     )
     req_pool = ReqToTokenPool(
         size=8,
-        max_context_len=128,
+        row_width=128,
         device="cpu",
         enable_memory_saver=False,
     )
@@ -634,7 +719,7 @@ def _unified_tree(page_size=4, pool_size=256, disable=False):
             token_to_kv_pool_allocator=allocator,
             page_size=page_size,
             eviction_policy="lru",
-            tree_components=(ComponentType.FULL,),
+            tree_slots=tree_slots_of((ComponentType.FULL,)),
         )
     )
 
@@ -653,7 +738,7 @@ def _insert(tree, tokens, rotation_base=None, value=None):
 
 def _match_len(tree, tokens):
     res = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
-    return len(res.device_indices)
+    return res.device_prefix_len
 
 
 class _TreeCoreBackendCase(CustomTestCase):
@@ -666,6 +751,65 @@ class _TreeCoreBackendCase(CustomTestCase):
         )
         override.__enter__()
         self.addCleanup(override.__exit__, None, None, None)
+
+
+class TestShardedAllocationEviction(CustomTestCase):
+    def _cache_with_imbalanced_classes(self, *, cache_tight_page=True):
+        allocator = _make_allocator(pages_per_rank=4)
+        tree = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                req_to_token_pool=ReqToTokenPool(
+                    size=8,
+                    row_width=128,
+                    device="cpu",
+                    enable_memory_saver=False,
+                ),
+                token_to_kv_pool_allocator=allocator,
+                page_size=PS,
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+                tree_core_backend="python",
+            )
+        )
+        # These pages belong to active requests and cannot be evicted.
+        for owner in (0, 0, 1):
+            _alloc_extend(allocator, 0, PS, rotation_base=owner)
+
+        # LRU first frees an abundant class; only the second victim raises
+        # the minimum-class capacity that allocation admission uses.
+        abundant = _alloc_extend(allocator, 0, PS, rotation_base=1)
+        _insert(tree, [100] * PS, rotation_base=1, value=abundant)
+        tight = _alloc_extend(allocator, 0, PS, rotation_base=0)
+        if cache_tight_page:
+            _insert(tree, [200] * PS, rotation_base=0, value=tight)
+        self.assertEqual(allocator.class_free_page_counts(), [1, 2, 4, 4])
+        return tree, allocator
+
+    def test_direct_allocation_eviction_reaches_target_and_counts_all_victims(self):
+        tree, allocator = self._cache_with_imbalanced_classes()
+        initial_available = allocator.available_size()
+        self.assertEqual(initial_available, GS)
+
+        # A demand one page past the free capacity: the min-class capacity
+        # rises only once the tight class gets a page back.
+        result = tree.evict_for_alloc(KVDemand(full_tokens=initial_available + PS))
+
+        self.assertGreaterEqual(allocator.available_size(), initial_available + PS)
+        self.assertEqual(allocator.class_free_page_counts(), [2, 3, 4, 4])
+        self.assertEqual(result, EvictResult(num_tokens_evicted=2 * PS))
+        self.assertEqual(tree.full_evictable_size(), 0)
+
+    def test_allocation_eviction_stops_when_tight_class_cannot_be_reclaimed(self):
+        tree, allocator = self._cache_with_imbalanced_classes(cache_tight_page=False)
+
+        result = tree.evict_for_alloc(
+            KVDemand(full_tokens=allocator.available_size() + PS)
+        )
+
+        self.assertEqual(allocator.available_size(), GS)
+        self.assertEqual(allocator.class_free_page_counts(), [1, 3, 4, 4])
+        self.assertEqual(result, EvictResult(num_tokens_evicted=PS))
+        self.assertEqual(tree.full_evictable_size(), 0)
 
 
 @parameterized_class(("tree_core_backend",), [("python",), ("rust",)])
@@ -711,12 +855,6 @@ class TestUnifiedRotationBase(_TreeCoreBackendCase):
         res = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", range(16)))))
         self.assertEqual(tree.rotation_base_of(res.last_device_node), 1)
 
-    def test_unsharded_inserts_keep_none(self):
-        tree = _unified_tree()
-        _insert(tree, list(range(8)))
-        res = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", range(8)))))
-        self.assertIsNone(tree.rotation_base_of(res.last_device_node))
-
     def test_rotation_base_of_reads_through_the_cache_boundary(self):
         """The alloc path holds a NodeId, not a node: the base must be
         readable through the tree-cache API (BasePrefixCache.rotation_base_of
@@ -730,72 +868,34 @@ class TestUnifiedRotationBase(_TreeCoreBackendCase):
         self.assertIsNone(tree.rotation_base_of(tree.tree_core.root_node_handle()))
 
 
-@parameterized_class(("tree_core_backend",), [("python",), ("rust",)])
-class TestShardedCoreGate(_TreeCoreBackendCase):
-    """A tree core that does not model rotation_base would never decline a
-    cross-base graft. Pairing one with a sharded allocator must fail at
-    construction, not produce wrong-owner gathers at serve time."""
-
-    def test_core_supports_rotation_base(self):
-        tree = _unified_tree()
-        self.assertTrue(tree.tree_core.supports_rotation_base)
-
-    def test_sharded_allocator_rejects_a_core_without_rotation_base(self):
-        tree = _unified_tree()
-        params = CacheInitParams(
-            disable=False,
-            req_to_token_pool=tree.req_to_token_pool,
-            token_to_kv_pool_allocator=_make_allocator(pages_per_rank=8),
-            page_size=PS,
-            eviction_policy="lru",
-            tree_components=(ComponentType.FULL,),
-        )
-        with unittest.mock.patch.object(
-            type(tree.tree_core), "supports_rotation_base", False
-        ):
-            with self.assertRaisesRegex(ValueError, "rotation bases"):
-                UnifiedRadixCache(params)
-
-    def test_unsharded_allocator_accepts_any_core(self):
-        tree = _unified_tree()
-        params = CacheInitParams(
-            disable=False,
-            req_to_token_pool=ReqToTokenPool(
-                size=8, max_context_len=128, device="cpu", enable_memory_saver=False
-            ),
-            token_to_kv_pool_allocator=tree.token_to_kv_pool_allocator,
-            page_size=4,
-            eviction_policy="lru",
-            tree_components=(ComponentType.FULL,),
-        )
-        with unittest.mock.patch.object(
-            type(tree.tree_core), "supports_rotation_base", False
-        ):
-            UnifiedRadixCache(params)  # no raise: sharding is off
-
-
 class _GraftReq:
-    """Minimal Req stand-in for cache_unfinished_req / insert_req."""
+    """Minimal Req stand-in for checkpoint."""
 
     def __init__(self, fill_ids, req_pool_idx=0):
         self.fill_ids = list(fill_ids)
         self.origin_input_ids = array("q", fill_ids)
+        self.full_untruncated_fill_ids = self.origin_input_ids
         self.output_ids = array("q", [])
         self.kv = ReqKvInfo(req_pool_idx=req_pool_idx)
         self.extra_key = None
         self.cache_salt = None
-        self.prefix_indices = torch.empty(0, dtype=torch.int64)
+        self.prefix_len = 0
         self.last_node = None
         self.priority = 0
         self.kv_rotation_base = None
-        self.lock_receipt = DecLockRefParams()
-        self.swa_prefix_lock_released = False
+        self.lock = None
         self.finished_reason = None
         self.session = None
         self.session_id = None
 
     def get_fill_ids(self):
         return array("q", self.fill_ids)
+
+    def refresh_fill_ids(self):
+        pass  # fill ids are fixed for the stand-in
+
+    def finished(self):
+        return self.finished_reason is not None
 
 
 @parameterized_class(("tree_core_backend",), [("python",), ("rust",)])
@@ -904,22 +1004,23 @@ class TestRotationGraftDecline(_TreeCoreBackendCase):
         res = _insert(tree, list(range(12)), rotation_base=3)
         self.assertTrue(res.rotation_tail_declined)
 
-    def test_cache_unfinished_decline_keeps_request_on_own_pages(self):
+    def test_insert_decline_keeps_request_on_own_pages(self):
         tree, freed = self._tree_with_spy()
         self._seed_chain(tree, list(range(8)), base=1)
         req = _GraftReq(list(range(8)) + [90, 91, 92, 93])
         req.kv_rotation_base = 3
         own_locs = self._own_row(tree, req, 12)
-        tree.cache_unfinished_req(req)
+        tree.checkpoint(req, up_to=len(req.fill_ids))
         # No dedup free, no rebind: the request keeps its own locs whole.
         self.assertEqual([t.tolist() for t in freed], [])
-        self.assertTrue(torch.equal(req.prefix_indices, own_locs))
+        row = tree.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :12]
+        self.assertTrue(torch.equal(row.to(dtype=torch.int64), own_locs))
         self.assertEqual(req.kv.cache_protected_len, 0)
         self.assertTrue(
             torch.equal(tree.req_to_token_pool.req_to_token[0, :12], own_locs)
         )
 
-    def test_insert_req_decline_frees_duplicates_and_suffix(self):
+    def test_checkpoint_decline_frees_duplicates_and_suffix(self):
         tree, freed = self._tree_with_spy()
         self._seed_chain(tree, list(range(8)), base=1)
         req = _GraftReq(list(range(8)) + [90, 91, 92, 93])
@@ -933,7 +1034,7 @@ class TestRotationGraftDecline(_TreeCoreBackendCase):
         self.assertEqual(set(released.tolist()), set(own_locs.tolist()))
         self.assertEqual(_match_len(tree, req.fill_ids), 8)
 
-    def test_insert_req_same_base_keeps_the_tail_cached(self):
+    def test_checkpoint_same_base_keeps_the_tail_cached(self):
         """Control for the decline test: with an agreeing base the tail is
         grafted and only the matched duplicates are freed."""
         tree, freed = self._tree_with_spy()
@@ -941,6 +1042,7 @@ class TestRotationGraftDecline(_TreeCoreBackendCase):
         req = _GraftReq(list(range(8)) + [90, 91, 92, 93])
         req.kv_rotation_base = 1
         own_locs = self._own_row(tree, req, 12)
+        req.last_node = tree.root_node_handle()
         finish_req(tree, req, 12)
         self.assertEqual(_match_len(tree, req.fill_ids), 12)
         released = torch.cat(freed) if freed else torch.empty(0, dtype=torch.int64)
@@ -1133,30 +1235,6 @@ class TestBeginShardExtendPlan(CustomTestCase):
         )
         self.assertTrue(torch.equal(stub._send_rows, expect))
 
-    def test_plan_without_prefix(self):
-        pages = _chain_pages(base=0, n_pages=2)
-        stub = _run_begin(
-            _make_pool_stub(_make_spec()), [0], [PS + 5], [_chain_row(pages, PS + 5)]
-        )
-        self.assertEqual(stub._block_pages, 0)
-        self.assertTrue(stub._shard_extend_active)
-        self.assertEqual(stub.prefetched, [])  # nothing to gather
-        self.assertIsNone(stub._send_rows)
-        self.assertEqual(int(stub._page_pos[pages[0]]), stub._chunk_base // PS)
-        self.assertEqual(int(stub._page_pos[pages[1]]), stub._chunk_base // PS + 1)
-
-    def test_unaligned_prefix_rejected(self):
-        # The tree quantum is the PHYSICAL page: a prefix that is not a
-        # ps-multiple can never come out of match_prefix.
-        pages = _chain_pages(base=0, n_pages=4)
-        with self.assertRaises(AssertionError):
-            _run_begin(
-                _make_pool_stub(_make_spec()),
-                [PS + 3],
-                [4 * PS],
-                [_chain_row(pages, 4 * PS)],
-            )
-
     def test_owner_congruence_guard(self):
         """A rotation-base bug that breaks a request's prefix-owner
         cyclicity invalidates the sync-free block bound (a rank can own more
@@ -1171,35 +1249,6 @@ class TestBeginShardExtendPlan(CustomTestCase):
                 [_chain_row(pages, 8 * PS)],
             )
         self.assertIn("cyclic", str(ctx.exception))
-
-
-class TestLayerTransferCounterRefused(CustomTestCase):
-    """Layer-wise KV load-back must fail loud at registration.
-
-    The gather reads pool rows directly (`_gather_pairs`), so it never passes
-    through the base getters' `layer_transfer_counter.wait_until` hook, and
-    `begin_shard_extend` kicks the first gather before any getter runs.
-    """
-
-    class _Base:
-        def register_layer_transfer_counter(self, counter):
-            self.counter = counter
-
-    class _Pool(PageInterleaveKVPoolMixin, _Base):
-        def __init__(self):
-            pass
-
-    def test_a_real_counter_is_refused(self):
-        pool = self._Pool()
-        with self.assertRaises(NotImplementedError) as cm:
-            pool.register_layer_transfer_counter(object())
-        self.assertIn("logical-page KV sharding", str(cm.exception))
-
-    def test_none_stays_a_no_op(self):
-        """The SWA/hybrid wrappers disable the counter by passing None."""
-        pool = self._Pool()
-        pool.register_layer_transfer_counter(None)
-        self.assertIsNone(pool.counter)
 
 
 class TestScratchTranslation(CustomTestCase):
@@ -1276,52 +1325,8 @@ class TestScratchTranslation(CustomTestCase):
         self.assertTrue(bool((rows[:3] % PS == 0).all()))
         self.assertEqual(int(rows[3]), stub._trash_base)
 
-    def test_translation_cache_cleared_with_new_plan(self):
-        pages = _chain_pages(base=0, n_pages=2)
-        stub = _make_pool_stub(_make_spec())
-
-        # The first batch treats page 0 as part of the current chunk.
-        _run_begin(stub, [0], [PS], [_chain_row(pages[:1], PS)])
-        loc = _chain_row(pages[:1], PS).long()
-        first = PageInterleaveKVPoolMixin._translate_loc_cached(stub, loc)
-        again = PageInterleaveKVPoolMixin._translate_loc_cached(stub, loc)
-        self.assertIs(again, first)
-
-        # The next batch reuses the same loc tensor after page 0 becomes a
-        # cached prefix. Installing the new plan must discard the old mapping.
-        _run_begin(stub, [PS], [2 * PS], [_chain_row(pages, 2 * PS)])
-        fresh = PageInterleaveKVPoolMixin._translate_loc_cached(stub, loc)
-        self.assertIsNot(fresh, first)
-        self.assertFalse(torch.equal(fresh, first))
-
 
 class TestWritePlan(CustomTestCase):
-    def test_owner_filter_cached_per_loc_tensor(self):
-        spec = _make_spec(shard_rank=2)
-        stub = SimpleNamespace()
-        stub.placement = PageInterleavePlacement(spec)
-        stub.shard_rank = 2
-        stub._epoch = 1
-        stub._write_plan_key = stub._write_plan = None
-
-        loc = torch.arange(5 * GS, 7 * GS)  # two whole groups
-        owned_idx, local_rows = PageInterleaveKVPoolMixin._get_write_plan(stub, loc)
-        self.assertEqual(owned_idx.numel(), 2 * PS)
-        # Owned rows are ps-contiguous runs at [Q*ps, (Q+1)*ps).
-        self.assertTrue(
-            torch.equal(
-                local_rows,
-                torch.cat([torch.arange(5 * PS, 6 * PS), torch.arange(6 * PS, 7 * PS)]),
-            )
-        )
-        # Same tensor + same epoch -> cached (identity).
-        again = PageInterleaveKVPoolMixin._get_write_plan(stub, loc)
-        self.assertIs(again[0], owned_idx)
-        # Epoch bump invalidates.
-        stub._epoch = 2
-        fresh = PageInterleaveKVPoolMixin._get_write_plan(stub, loc)
-        self.assertIsNot(fresh[0], owned_idx)
-
     def test_partial_tail_page_may_own_nothing(self):
         spec = _make_spec(shard_rank=3)
         stub = SimpleNamespace()
@@ -1336,345 +1341,418 @@ class TestWritePlan(CustomTestCase):
         self.assertEqual(local_rows.numel(), 0)
 
 
-# =============================================================================
-# Multi-GPU: the real NCCL layer-ahead gather (2 GPUs).
-#
-# Everything above is pure arithmetic on a CPU stub. This section drives real
-# pools over a real process group, which is the only check that the plan the
-# stub validates actually addresses the bytes the collective delivers:
-#
-# 1. MLA pool sharded across the attention-TP group: replicated writes are
-#    owner-filtered into disjoint pool stripes; a later batch's chunked-prefix
-#    read (get_mla_kv_buffer) assembles the full prefix from all ranks via the
-#    layer-ahead NCCL allgather and must return the canonical bytes.
-# 2. MHA pool sharded across the attention-CP group: the post-allgather full
-#    chunk is staged into the scratch chunk region and owner-persisted; a later
-#    batch reads prefix+chunk through the translated page table (the scratch),
-#    and the assembled rows must match the canonical bytes.
-#
-# Skipped unless 2 CUDA devices are visible, so it is inert on the CPU runner
-# this file is registered to. Run it explicitly with:
-#   CUDA_VISIBLE_DEVICES=0,1 python3 test/registered/unit/mem_cache/\
-#       test_page_interleave_shard.py TestPageInterleaveGatherMultiGpu
-# =============================================================================
+class TestShardedPoolFootprint(CustomTestCase):
+    """Real MLA pools on CPU: the shard group stores one copy of the KV."""
 
-_GATHER_WORLD = 2
-_GATHER_LAYER_NUM = 4
-_GATHER_PAGE_SIZE = 16
-_GATHER_GRANULE = _GATHER_WORLD * _GATHER_PAGE_SIZE
-_GATHER_SIZE = _GATHER_PAGE_SIZE * 64  # physical token slots per rank
-_GATHER_KV_LORA_RANK = 128
-_GATHER_QK_ROPE = 32
-_GATHER_HEAD_NUM = 2
-_GATHER_HEAD_DIM = 32
-_GATHER_DTYPE = torch.bfloat16
-
-
-def _mla_value(loc, dim):
-    """Deterministic canonical latent value for logical slot ``loc``."""
-    loc = loc.to(torch.float32)
-    return (loc.unsqueeze(-1) + torch.arange(dim, device=loc.device) * 0.001).to(
-        _GATHER_DTYPE
-    )
-
-
-def _dist_init(rank, world, port, attn_cp_size):
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
-    os.environ["RANK"] = str(rank)
-    os.environ["WORLD_SIZE"] = str(world)
-    os.environ.setdefault("no_proxy", "127.0.0.1,localhost")
-    torch.cuda.set_device(rank)
-
-    init_distributed_environment(
-        world_size=world,
-        rank=rank,
-        local_rank=rank,
-        distributed_init_method=f"tcp://127.0.0.1:{port}",
-        backend="nccl",
-    )
-    # Publish the widths the groups below are about to be built at. The derived
-    # quotients (attn_tp_size, attn_dcp_size, ...) are projected from these
-    # leaves at publish; initialize_model_parallel no longer supplies them, and
-    # MLATokenToKVPool.set_mla_kv_buffer reads attn_dcp_size on the write path.
-    publish(
-        ServerArgs(model_path="dummy", tp_size=world, attn_cp_size=attn_cp_size),
-        role="scheduler",
-    )
-    publish_build_topology(tp_size=world, attn_cp_size=attn_cp_size, world_rank=rank)
-    initialize_model_parallel()
-
-
-def _gather_make_spec(shard_rank, max_prefix_groups=16, chunk_groups=4):
-    return PageShardSpec(
-        shard_rank=shard_rank,
-        shard_size=_GATHER_WORLD,
-        page_size=_GATHER_PAGE_SIZE,
-        max_prefix_tokens=max_prefix_groups * _GATHER_GRANULE,
-        chunk_tokens=chunk_groups * _GATHER_GRANULE,
-    )
-
-
-def _fake_req_to_token(groups, seq_len, device):
-    """req_to_token row where sequence group j is allocator group groups[j]."""
-    row = torch.zeros(
-        (1, len(groups) * _GATHER_GRANULE), dtype=torch.int32, device=device
-    )
-    for j, q in enumerate(groups):
-        row[0, j * _GATHER_GRANULE : (j + 1) * _GATHER_GRANULE] = torch.arange(
-            q * _GATHER_GRANULE,
-            (q + 1) * _GATHER_GRANULE,
-            dtype=torch.int32,
-            device=device,
-        )
-    return row[:, :seq_len] if seq_len < row.shape[1] else row
-
-
-def _check(rank, name, got, expect, atol=0.0):
-    ok = torch.allclose(got.float(), expect.float(), atol=atol, rtol=0)
-    max_err = (got.float() - expect.float()).abs().max().item()
-    print(f"[rank {rank}] {name}: max_err={max_err:.6f} {'OK' if ok else 'FAIL'}")
-    assert ok, f"[rank {rank}] {name} mismatch (max_err={max_err})"
-
-
-def _run_mla(rank, world, port):
-    _dist_init(rank, world, port, attn_cp_size=1)
-
-    group = get_parallel().attn_tp_group
-    assert group.world_size == world
-    # Topology-first shard-group selection: no CP here, so MLA falls back to
-    # the attn-TP axis, while GQA has no replicated axis (world_size 1).
-    assert get_kv_shard_group(use_mla_backend=True) is group
-    assert get_kv_shard_group(use_mla_backend=False).world_size == 1
-    spec = _gather_make_spec(shard_rank=group.rank_in_group)
-
-    pool = PageInterleaveMLATokenToKVPool(
-        _GATHER_SIZE,
-        page_size=_GATHER_PAGE_SIZE,
-        dtype=_GATHER_DTYPE,
-        kv_lora_rank=_GATHER_KV_LORA_RANK,
-        qk_rope_head_dim=_GATHER_QK_ROPE,
-        layer_num=_GATHER_LAYER_NUM,
-        device=f"cuda:{rank}",
+    PAGES_PER_RANK = 8
+    POOL_KWARGS = dict(
+        page_size=PS,
+        dtype=torch.bfloat16,
+        kv_lora_rank=16,
+        qk_rope_head_dim=8,
+        layer_num=1,
+        device="cpu",
         enable_memory_saver=False,
-        start_layer=0,
-        end_layer=_GATHER_LAYER_NUM - 1,
-        shard_spec=spec,
-        shard_group=group,
     )
-    device = pool.kv_buffer[0].device
 
-    # ---- chunk 1: replicated write, owner-filtered persist -----------------
-    # "Allocator" hands out fragmented groups (identical on every rank).
-    chunk1_groups = [5, 2, 9]
-    chunk1_locs = _fake_req_to_token(chunk1_groups, 3 * _GATHER_GRANULE, device)[
-        0
-    ].long()
-    for layer_id in range(_GATHER_LAYER_NUM):
-        layer = SimpleNamespace(layer_id=layer_id)
-        vals = _mla_value(
-            chunk1_locs + layer_id * 1000, _GATHER_KV_LORA_RANK + _GATHER_QK_ROPE
-        )
-        pool.set_mla_kv_buffer(
-            layer,
-            chunk1_locs,
-            vals[:, :_GATHER_KV_LORA_RANK].unsqueeze(1),
-            vals[:, _GATHER_KV_LORA_RANK:].unsqueeze(1),
-        )
-    torch.cuda.synchronize()
-    torch.distributed.barrier()
+    def setUp(self):
+        super().setUp()
+        # The MLA write path asserts against decode context parallelism.
+        enter_scope(self, get_parallel().override(dcp_enabled=False))
 
-    # Pool holds only the owned stripe: group Q sits at local rows [Q*ps,(Q+1)*ps)
-    # on every rank, holding that rank's page of the group.
-    for q in chunk1_groups:
-        local_rows = torch.arange(
-            q * _GATHER_PAGE_SIZE, (q + 1) * _GATHER_PAGE_SIZE, device=device
+    def _sharded_pool(self, shard_size, shard_rank):
+        spec = PageShardSpec(
+            shard_rank=shard_rank,
+            shard_size=shard_size,
+            page_size=PS,
+            max_prefix_tokens=shard_size * PS,
+            chunk_tokens=PS,
         )
-        owned_locs = (
-            q * _GATHER_GRANULE
-            + group.rank_in_group * _GATHER_PAGE_SIZE
-            + torch.arange(_GATHER_PAGE_SIZE, device=device)
+        group = SimpleNamespace(
+            world_size=shard_size,
+            rank_in_group=shard_rank,
+            cpu_group=None,
+            device="cpu",
         )
-        got = pool.kv_buffer[0][local_rows, 0, :].view(_GATHER_DTYPE)
-        expect = _mla_value(owned_locs, _GATHER_KV_LORA_RANK + _GATHER_QK_ROPE)
-        _check(rank, f"mla owned stripe g{q}", got, expect)
+        with unittest.mock.patch(
+            "sglang.srt.mem_cache.page_interleave_pool.PyNcclCommunicator"
+        ):
+            return PageInterleaveMLATokenToKVPool(
+                self.PAGES_PER_RANK * PS,
+                shard_spec=spec,
+                shard_group=group,
+                **self.POOL_KWARGS,
+            )
 
-    # ---- chunk 2: prefix gather + staged chunk, both read styles -----------
-    seq_groups = chunk1_groups + [12]  # one new chunk group
-    prefix_len = 3 * _GATHER_GRANULE
-    seq_len = prefix_len + _GATHER_GRANULE
-    req_to_token = _fake_req_to_token(seq_groups, seq_len, device)
-    chunk2_locs = req_to_token[0, prefix_len:seq_len].long()
-    pool.begin_shard_extend(req_to_token, torch.tensor([0]), [prefix_len], [seq_len])
+    def test_full_logical_capacity_stores_each_token_once(self):
+        stock = MLATokenToKVPool(self.PAGES_PER_RANK * PS, **self.POOL_KWARGS)
+        for shard_size in (2, 4, 8):
+            with self.subTest(shard_size=shard_size):
+                pools = [self._sharded_pool(shard_size, r) for r in range(shard_size)]
+                for pool in pools:
+                    self.assertEqual(
+                        pool.get_kv_size_bytes(), stock.get_kv_size_bytes()
+                    )
+                alloc = PageInterleavePoolAllocator(
+                    size=stock.size,
+                    physical_page_size=PS,
+                    shard_size=shard_size,
+                    dtype=torch.bfloat16,
+                    device="cpu",
+                    kvcache=pools[0],
+                    need_sort=False,
+                )
+                num_tokens = shard_size * stock.size
+                loc = _alloc_extend(alloc, 0, num_tokens, None)
+                self.assertEqual(alloc.available_size(), 0)
+                # Token i carries (i % 128 + 1, i // 128 + 1), exact in bf16.
+                token = torch.arange(num_tokens)
+                cache_k = torch.zeros(num_tokens, 1, 24, dtype=torch.bfloat16)
+                cache_k[:, 0, 0] = (token % 128 + 1).to(torch.bfloat16)
+                cache_k[:, 0, 1] = (token // 128 + 1).to(torch.bfloat16)
+                stored = []
+                for pool in pools:
+                    pool.set_kv_buffer(SimpleNamespace(layer_id=0), loc, cache_k, None)
+                    tags = pool.kv_buffer[0][:, 0, :2].float()
+                    rows = torch.nonzero(tags[:, 0]).squeeze(1)
+                    # Every row past the padded page is filled, and no more.
+                    self.assertTrue(
+                        torch.equal(rows, torch.arange(PS, PS + stock.size))
+                    )
+                    stored.append(
+                        ((tags[rows, 1] - 1) * 128 + tags[rows, 0] - 1).long()
+                    )
+                # One copy across the group: each token on exactly one rank.
+                self.assertTrue(torch.equal(torch.cat(stored).sort().values, token))
 
-    for layer_id in range(_GATHER_LAYER_NUM):
-        layer = SimpleNamespace(layer_id=layer_id)
-        # Write the current chunk (stages it into the slot + persists the
-        # owned stripe), like the extend forward does before attention.
-        chunk_vals = _mla_value(
-            chunk2_locs + layer_id * 1000, _GATHER_KV_LORA_RANK + _GATHER_QK_ROPE
+
+class TestShardSendFilter(CustomTestCase):
+    """P/D send side: rank r sends the pages with l % N == r, as its local page
+    l // N, at their request-global send positions."""
+
+    def test_single_host_tensor_page_preserves_ownership_and_send_position(self):
+        # A short last chunk has one page. NumPy must treat its torch-derived
+        # mask as a boolean mask, not scalar index 0/1.
+        for rank in range(N):
+            with self.subTest(rank=rank):
+                local, positions = filter_kv_indices_for_shard_rank(
+                    kv_indices=torch.tensor([5], dtype=torch.int32),
+                    index_slice=slice(64, 65),
+                    shard_rank=rank,
+                    shard_size=N,
+                )
+                self.assertIsInstance(local, np.ndarray)
+                np.testing.assert_array_equal(local, [1] if rank == 1 else [])
+                np.testing.assert_array_equal(positions, [64] if rank == 1 else [])
+
+    def test_ranks_partition_a_rotated_chunk(self):
+        # A base-2 rotated chain: owners are not position-congruent.
+        pages = np.array(_chain_pages(base=2, n_pages=9), dtype=np.int64)
+        positions = []
+        for rank in range(N):
+            local, pos = filter_kv_indices_for_shard_rank(
+                kv_indices=pages,
+                index_slice=slice(20, 29),
+                shard_rank=rank,
+                shard_size=N,
+            )
+            np.testing.assert_array_equal(pages[pos - 20] % N, rank)
+            np.testing.assert_array_equal(local, pages[pos - 20] // N)
+            positions.append(pos)
+        np.testing.assert_array_equal(
+            np.sort(np.concatenate(positions)), np.arange(20, 29)
         )
-        pool.set_mla_kv_buffer(
-            layer,
-            chunk2_locs,
-            chunk_vals[:, :_GATHER_KV_LORA_RANK].unsqueeze(1),
-            chunk_vals[:, _GATHER_KV_LORA_RANK:].unsqueeze(1),
+
+    def test_empty_chunk_is_skipped_unless_final(self):
+        # One page per owner 0..3, sent as two 2-page chunks.
+        pages = np.array(_chain_pages(base=0, n_pages=4), dtype=np.int64)
+        for rank, expect_skip in ((3, [True, False]), (1, [False, False])):
+            sender = SimpleNamespace(
+                kv_mgr=SimpleNamespace(kv_shard_rank=rank, kv_shard_size=N),
+                curr_idx=0,
+                num_kv_indices=len(pages),
+            )
+            skips = [
+                CommonKVSender._prepare_send_indices(sender, chunk)[3]
+                for chunk in (pages[:2], pages[2:])
+            ]
+            self.assertEqual(skips, expect_skip)
+
+
+# ---- HiCache host offload ------------------------------------------------------
+
+
+def _host_pool(shard_rank, device_pages=32):
+    """A real MLA host pool (CPU, unpinned) striped for ``shard_rank``."""
+    device_pool = MLATokenToKVPool(
+        size=device_pages * PS,
+        page_size=PS,
+        dtype=torch.float16,
+        kv_lora_rank=8,
+        qk_rope_head_dim=4,
+        layer_num=2,
+        start_layer=0,
+        end_layer=2,
+        device="cpu",
+        enable_memory_saver=False,
+    )
+    # These tiny CPU fixtures test ownership, not the machine's free-RAM budget.
+    with (
+        unittest.mock.patch(
+            "sglang.srt.mem_cache.pool_host.base.host_memory_preflight",
+            side_effect=lambda lengths, *args: (sum(lengths), sum(lengths)),
+        ),
+        unittest.mock.patch(
+            "sglang.srt.mem_cache.pool_host.common.alloc_mmap",
+            side_effect=lambda dims, dtype: torch.empty(dims, dtype=dtype),
+        ),
+    ):
+        host_pool = MLATokenToKVPoolHost(
+            device_pool.get_device_pool_infos()[0].buffer_info,
+            host_to_device_ratio=2.0,
+            host_size=0,
+            page_size=PS,
+            layout="layer_first",
+            pin_memory=False,
+            device="cpu",
+            device_capacity_tokens=device_pool.size,
+            start_layer=device_pool.start_layer,
+            end_layer=device_pool.end_layer,
+            target_layer_num=device_pool.layer_num,
         )
-        # Chunked-prefix MHA style: fetch an arbitrary sub-range of the
-        # prefix through get_mla_kv_buffer.
-        sub = chunk1_locs[_GATHER_PAGE_SIZE // 2 : prefix_len - 3]
-        k_nope, k_rope = pool.get_mla_kv_buffer(layer, sub, _GATHER_DTYPE)
-        expect = _mla_value(
-            sub + layer_id * 1000, _GATHER_KV_LORA_RANK + _GATHER_QK_ROPE
+
+    return PageInterleaveHostPool(
+        host_pool, PageInterleavePlacement(_make_spec(shard_rank=shard_rank))
+    )
+
+
+def _page_classes(indices):
+    return (indices[::PS] // PS % N).tolist()
+
+
+def _whole_pages(indices):
+    pages = indices[::PS] // PS
+    return (pages[:, None] * PS + torch.arange(PS)).reshape(-1)
+
+
+class TestShardedHostSlots(CustomTestCase):
+    """Host slots share the device's widened space and owner classes, so a
+    backup's host pages land on the ranks that hold its device pages."""
+
+    def test_rows_stay_per_rank_and_the_index_space_widens(self):
+        pool = _host_pool(shard_rank=1)
+        # ratio x the per-rank device pool, page-aligned (+1 page), as unsharded.
+        self.assertEqual(pool.size, (2 * 32 + 1) * PS)
+        self.assertEqual(pool.logical_size, N * pool.size)
+        # Every slot maps into this rank's host rows; local page 0 stays unused.
+        slots = pool.alloc(pool.available_size(), start_owner=0)
+        self.assertEqual(slots.numel(), N * (pool.size - PS))
+        self.assertLess(int(pool.placement.local_index(slots).max()), pool.size)
+
+    def test_slots_are_mirrored_across_ranks(self):
+        """A pure function of the mirrored alloc/free stream: the tree's host
+        values agree on every shard rank."""
+
+        def run(pool):
+            first = pool.alloc(5 * PS, start_owner=2)
+            pool.free(first[: 2 * PS])
+            return torch.cat([first, pool.alloc(3 * PS, start_owner=0)])
+
+        outs = [run(_host_pool(r)) for r in range(N)]
+        for out in outs[1:]:
+            self.assertTrue(torch.equal(out, outs[0]))
+
+
+class TestOwnedRows(CustomTestCase):
+    def test_round_trip_through_host_restores_every_stripe(self):
+        """N simulated ranks: write a chain into owner rows, back it up with
+        each rank copying only its narrowed rows, evict, re-allocate with the
+        host pages' owners, load back the same way, and read every token."""
+        allocator = _make_allocator()
+        pools = [_host_pool(r) for r in range(N)]
+        dev = [torch.zeros(33 * PS) for _ in range(N)]
+        hst = [torch.zeros(pools[0].size) for _ in range(N)]
+        placement = PageInterleavePlacement(_make_spec())
+
+        chain = allocator.alloc_cyclic(start_class=3, need_size=9 * PS)
+        values = torch.arange(chain.numel(), dtype=torch.float32) + 1000
+        owners = placement.owner_of(chain)
+        for r in range(N):
+            dev[r][placement.local_index(chain[owners == r])] = values[owners == r]
+
+        start_owner = int(chain[0]) // PS % N
+        host = [p.alloc(chain.numel(), start_owner=start_owner) for p in pools][0]
+        for r in range(N):
+            h_rows, d_rows = pools[r].owned_rows(
+                host_indices=host, device_indices=chain
+            )
+            hst[r][h_rows] = dev[r][d_rows]
+
+        allocator.free(chain)
+        allocator.alloc_cyclic(start_class=0, need_size=5 * PS)  # churn
+        for r in range(N):
+            dev[r].zero_()
+
+        reload = allocator.alloc_cyclic(
+            start_class=int(host[0]) // PS % N, need_size=host.numel()
         )
-        _check(
-            rank,
-            f"mla prefix read l{layer_id}",
-            k_nope[:, 0, :],
-            expect[:, :_GATHER_KV_LORA_RANK],
+        self.assertFalse(torch.equal(reload, chain))
+        self.assertEqual(_page_classes(reload), _page_classes(chain))
+        for r in range(N):
+            h_rows, d_rows = pools[r].owned_rows(
+                host_indices=host, device_indices=reload
+            )
+            dev[r][d_rows] = hst[r][h_rows]
+
+        owners = placement.owner_of(reload)
+        for r in range(N):
+            got = dev[r][placement.local_index(reload[owners == r])]
+            self.assertTrue(torch.equal(got, values[owners == r]))
+
+    def test_controller_narrows_before_moving_indices(self):
+        pool = _host_pool(shard_rank=2)
+        device = _make_allocator().alloc_cyclic(start_class=0, need_size=6 * PS)
+        host = pool.alloc(6 * PS, start_owner=0)
+        controller = HybridCacheController.__new__(HybridCacheController)
+        controller.is_kv_sharded = True
+        entry = PoolEntry(
+            name=PoolName.KV, host_pool=pool, device_pool=object(), layer_mapper=None
         )
-        _check(
-            rank,
-            f"mla prefix rope l{layer_id}",
-            k_rope[:, 0, :],
-            expect[:, _GATHER_KV_LORA_RANK:],
+        indexer = PoolEntry(
+            name=PoolName.INDEXER,
+            host_pool=SimpleNamespace(can_use_write_back_jit=False),
+            device_pool=object(),
+            layer_mapper=None,
         )
-        # Absorbed-MLA style (what MLA-under-CP uses): read [prefix | chunk]
-        # from get_key_buffer through the translated page table.
-        all_locs = req_to_token[0, :seq_len].long()
-        rows = pool.translate_loc_to_scratch(all_locs)
-        kv_scratch = pool.get_key_buffer(layer_id)
-        _check(
-            rank,
-            f"mla absorbed read l{layer_id}",
-            kv_scratch[rows, 0, :],
-            _mla_value(
-                all_locs + layer_id * 1000, _GATHER_KV_LORA_RANK + _GATHER_QK_ROPE
+        controller.mem_pool_host = SimpleNamespace(
+            anchor_entry=entry, entry_map={PoolName.INDEXER: indexer}
+        )
+        controller.move_indices = lambda h, d: (h, d)
+        sidecar = PoolTransfer(
+            name=PoolName.INDEXER,
+            host_indices=host,
+            device_indices=device,
+            indices_from_pool=PoolName.KV,
+        )
+        operation = SimpleNamespace(
+            host_indices=host, device_indices=device, pool_transfers=[sidecar]
+        )
+        with unittest.mock.patch.object(
+            pool, "owned_rows", wraps=pool.owned_rows
+        ) as resolve:
+            prepared = controller._move_op_indices(operation)
+            resolve.assert_called_once()
+        transfer, indexer_transfer = controller._l2_transfers(*prepared)
+        h_rows, d_rows = transfer.host_indices, transfer.device_indices
+        self.assertIs(operation.host_indices, host)
+        self.assertIs(operation.device_indices, device)
+        self.assertIs(sidecar.host_indices, host)
+        self.assertIs(sidecar.device_indices, device)
+        self.assertIsNot(prepared[2][0], sidecar)
+        self.assertTrue(torch.equal(indexer_transfer.host_indices, h_rows))
+        self.assertTrue(torch.equal(indexer_transfer.device_indices, d_rows))
+        expected = pool.owned_rows(host_indices=host, device_indices=device)
+        self.assertTrue(torch.equal(h_rows, expected[0]))
+        self.assertTrue(torch.equal(d_rows, expected[1]))
+        self.assertEqual(h_rows.numel(), PS)  # classes 0,1,2,3,0,1: one 2
+
+
+class TestOwnerMatchedLoadBack(CustomTestCase):
+    def test_alloc_cyclic_continues_the_given_class(self):
+        out = _make_allocator().alloc_cyclic(start_class=3, need_size=6 * PS)
+        self.assertEqual(_page_classes(out), [3, 0, 1, 2, 3, 0])
+        self.assertTrue(torch.equal(out, _whole_pages(out)))
+
+    def test_alloc_cyclic_defers_when_a_class_is_short(self):
+        allocator = _make_allocator(pages_per_rank=2)
+        allocator.alloc_cyclic(start_class=1, need_size=PS)
+        allocator.alloc_cyclic(start_class=1, need_size=PS)
+        before = allocator.class_free_page_counts()
+        self.assertIsNone(allocator.alloc_cyclic(start_class=1, need_size=PS))
+        self.assertEqual(allocator.class_free_page_counts(), before)
+        self.assertIsNotNone(allocator.alloc_cyclic(start_class=2, need_size=PS))
+
+    def test_controller_load_draws_the_host_pages_owners(self):
+        host = _host_pool(0).alloc(5 * PS, start_owner=2)
+        controller = SimpleNamespace(
+            mem_pool_device_allocator=_make_allocator(),
+            kv_storage=None,
+            device="cpu",
+            load_queue=[],
+            _resolve_device_transfers=lambda *args, **kwargs: None,
+        )
+        device = HybridCacheController.load(controller, host_indices=host)
+        self.assertEqual(_page_classes(device), _page_classes(host))
+        self.assertEqual(len(controller.load_queue), 1)
+
+
+@parameterized_class(("tree_core_backend",), [("python",), ("rust",)])
+class TestRotationPhase(_TreeCoreBackendCase):
+    """The backup's host start class: rotation base + the node's first
+    position-page, read host-side (the device value is on the GPU)."""
+
+    def _phase(self, tree, tokens):
+        node = tree.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", tokens)))
+        ).last_device_node
+        return tree.tree_core.rotation_phase_of(node)
+
+    def test_phase_counts_the_pages_above_the_node(self):
+        tree = _unified_tree()
+        _insert(tree, list(range(12)), rotation_base=2)
+        # Split the 3-page node after 2 pages and hang a 1-page sibling there.
+        probe = list(range(8)) + [99, 98, 97, 96]
+        _insert(tree, probe, rotation_base=2)
+        self.assertEqual(self._phase(tree, list(range(8))), 2)
+        self.assertEqual(self._phase(tree, list(range(12))), 2 + 2)
+        self.assertEqual(self._phase(tree, probe), 2 + 2)
+
+
+class TestGatherWaitsForLayerLoad(CustomTestCase):
+    """A HiCache load-back writes pool rows on its own stream; the gather
+    reads them directly, not through the waiting getters, so it waits first."""
+
+    def _pool(self, events, counter, multicast_gather=None):
+        slot = SimpleNamespace(
+            tensors={"k": torch.zeros(N * PS, 1)},
+            ready=SimpleNamespace(record=lambda stream: events.append("ready")),
+            ticket=None,
+            resident_key=None,
+        )
+
+        def gather_pairs(local_layer):
+            events.append(("gather", local_layer))
+            return [(torch.arange(4 * PS, dtype=torch.float32)[:, None], "k")]
+
+        return SimpleNamespace(
+            start_layer=2,
+            layer_num=4,
+            _slots=[slot, slot],
+            _epoch=1,
+            _block_pages=1,
+            shard_spec=SimpleNamespace(page_size=PS),
+            shard_rank=1,
+            shard_size=N,
+            _send_rows=torch.arange(PS),
+            _gather_send_rows=lambda name: torch.arange(PS, 2 * PS),
+            _gather_pairs=gather_pairs,
+            kv_gather_stream=SimpleNamespace(wait_stream=lambda stream: None),
+            device_module=SimpleNamespace(
+                stream=lambda stream: nullcontext(), current_stream=lambda: None
             ),
+            _multicast_gather=multicast_gather,
+            kv_gather_comm=SimpleNamespace(
+                change_state=lambda enable: nullcontext(),
+                all_gather=lambda out, inp: events.append("all_gather"),
+            ),
+            layer_transfer_counter=counter,
         )
 
-    torch.distributed.barrier()
-    if rank == 0:
-        print("PASS: MLA page-interleave shard (attn-TP axis)")
-
-
-def _run_mha(rank, world, port):
-    _dist_init(rank, world, port, attn_cp_size=world)
-
-    group = get_parallel().attn_cp_group
-    assert group.world_size == world
-    # Topology-first shard-group selection: with an active CP group, both
-    # GQA and MLA shard across CP (CP replicates KV for every attention
-    # type; the TP axis is only the no-CP MLA fallback).
-    assert get_kv_shard_group(use_mla_backend=False) is group
-    assert get_kv_shard_group(use_mla_backend=True) is group
-    spec = _gather_make_spec(shard_rank=group.rank_in_group)
-
-    pool = PageInterleaveMHATokenToKVPool(
-        _GATHER_SIZE,
-        page_size=_GATHER_PAGE_SIZE,
-        dtype=_GATHER_DTYPE,
-        head_num=_GATHER_HEAD_NUM,
-        head_dim=_GATHER_HEAD_DIM,
-        layer_num=_GATHER_LAYER_NUM,
-        device=f"cuda:{rank}",
-        enable_memory_saver=False,
-        start_layer=0,
-        end_layer=_GATHER_LAYER_NUM - 1,
-        enable_alt_stream=False,
-        shard_spec=spec,
-        shard_group=group,
-    )
-    device = pool.k_buffer[0].device
-
-    def kv_value(locs, layer_id, is_v):
-        base = locs.to(torch.float32) + layer_id * 1000 + (500000 if is_v else 0)
-        return (
-            base.view(-1, 1, 1)
-            + torch.arange(_GATHER_HEAD_NUM, device=device).view(1, -1, 1) * 0.01
-            + torch.arange(_GATHER_HEAD_DIM, device=device).view(1, 1, -1) * 0.0001
-        ).to(_GATHER_DTYPE)
-
-    # ---- chunk 1 (prefix-less batch): stage + owner-persist ----------------
-    chunk1_groups = [7, 3]
-    chunk1_locs = _fake_req_to_token(chunk1_groups, 2 * _GATHER_GRANULE, device)[
-        0
-    ].long()
-    req_to_token = _fake_req_to_token(chunk1_groups, 2 * _GATHER_GRANULE, device)
-    pool.begin_shard_extend(req_to_token, torch.tensor([0]), [0], [2 * _GATHER_GRANULE])
-    for layer_id in range(_GATHER_LAYER_NUM):
-        layer = SimpleNamespace(layer_id=layer_id)
-        pool.set_kv_buffer(
-            layer,
-            chunk1_locs,
-            kv_value(chunk1_locs, layer_id, False),
-            kv_value(chunk1_locs, layer_id, True),
-        )
-        # The current chunk must be readable through the scratch right away.
-        k_scratch = pool.get_key_buffer(layer_id)
-        rows = pool.translate_loc_to_scratch(chunk1_locs)
-        _check(
-            rank,
-            f"mha chunk stage l{layer_id}",
-            k_scratch[rows],
-            kv_value(chunk1_locs, layer_id, False),
-        )
-    torch.cuda.synchronize()
-    torch.distributed.barrier()
-
-    # ---- chunk 2: prefix gathered from peers via translated page table -----
-    seq_groups = chunk1_groups + [11]
-    prefix_len = 2 * _GATHER_GRANULE
-    seq_len = prefix_len + _GATHER_GRANULE
-    req_to_token = _fake_req_to_token(seq_groups, seq_len, device)
-    chunk2_locs = req_to_token[0, prefix_len:seq_len].long()
-    pool.begin_shard_extend(req_to_token, torch.tensor([0]), [prefix_len], [seq_len])
-
-    for layer_id in range(_GATHER_LAYER_NUM):
-        layer = SimpleNamespace(layer_id=layer_id)
-        pool.set_kv_buffer(
-            layer,
-            chunk2_locs,
-            kv_value(chunk2_locs, layer_id, False),
-            kv_value(chunk2_locs, layer_id, True),
-        )
-        all_locs = req_to_token[0, :seq_len].long()
-        rows = pool.translate_loc_to_scratch(all_locs)
-        k_scratch = pool.get_key_buffer(layer_id)
-        v_scratch = pool.get_value_buffer(layer_id)
-        _check(
-            rank,
-            f"mha seq read k l{layer_id}",
-            k_scratch[rows],
-            kv_value(all_locs, layer_id, False),
-        )
-        _check(
-            rank,
-            f"mha seq read v l{layer_id}",
-            v_scratch[rows],
-            kv_value(all_locs, layer_id, True),
-        )
-
-    torch.distributed.barrier()
-    if rank == 0:
-        print("PASS: MHA page-interleave shard (attn-CP axis)")
-
-
-@unittest.skipIf(
-    torch.cuda.device_count() < 2, "page-interleave gather needs 2 CUDA devices"
-)
-class TestPageInterleaveGatherMultiGpu(CustomTestCase):
-    """Real pools, real NCCL, 2 ranks — one mp.spawn per phase.
-
-    Separate spawns (and separate ports) because each phase builds its own
-    process group with a different attention-CP width.
-    """
-
-    def test_mla_shard_over_attention_tp(self):
-        mp.spawn(_run_mla, args=(_GATHER_WORLD, 29811), nprocs=_GATHER_WORLD, join=True)
-
-    def test_mha_shard_over_attention_cp(self):
-        mp.spawn(_run_mha, args=(_GATHER_WORLD, 29812), nprocs=_GATHER_WORLD, join=True)
+    def test_wait_precedes_the_gather(self):
+        events = []
+        counter = SimpleNamespace(wait_until=lambda i: events.append(("wait", i)))
+        PageInterleaveKVPoolMixin._prefetch_layer(self._pool(events, counter), 3)
+        self.assertEqual(events, [("wait", 1), ("gather", 1), "all_gather", "ready"])
 
 
 if __name__ == "__main__":

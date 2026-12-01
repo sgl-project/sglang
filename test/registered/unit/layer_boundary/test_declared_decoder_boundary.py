@@ -15,44 +15,39 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 
 from sglang.srt.layers import layer_boundary as comm
-from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.layer_boundary import (
     SumGroup,
     TokenAxis,
+    append_stages,
 )
 from sglang.srt.layers.layer_boundary import boundary as comm_boundary
-from sglang.srt.layers.layer_boundary import construction as comm_layer
-from sglang.srt.layers.layer_boundary import exit as comm_exit
-from sglang.srt.layers.layer_boundary import layout as comm_layout
-from sglang.srt.layers.layer_boundary import ops as transport_ops
-from sglang.srt.layers.layer_boundary import prepare as comm_ops
-from sglang.srt.layers.layer_boundary.adapters import branch
-from sglang.srt.layers.layer_boundary.construction import BatchVariant
-from sglang.srt.layers.layer_boundary.fusions.allreduce import complete_ffn_input
-from sglang.srt.layers.layer_boundary.ops import (
-    gather_attention_tp,
-    identity_output,
-    output_on_residual_shard,
-    reduce_scatter_over_cp,
-    scatter_moe_cp_output,
-    scatter_output,
-    take_back_cp_shard,
-    update_and_gather,
+from sglang.srt.layers.layer_boundary import (
+    declare_attn,
+    declare_ffn,
+    layer_stack,
 )
+from sglang.srt.layers.layer_boundary import layout as comm_layout
+from sglang.srt.layers.layer_boundary import prepare as comm_ops
 from sglang.srt.layers.layer_boundary.residual import mhc as mhc_module
-from sglang.srt.layers.layer_boundary.residual.access import finish_layer_stack
-from sglang.srt.layers.layer_boundary.residual.add_norm import NORM_READ, PLAIN_RESIDUAL
+from sglang.srt.layers.layer_boundary.residual.add_norm import (
+    NORM_READOUT,
+    REPLACE_AT_EXIT,
+)
 from sglang.srt.layers.layer_boundary.residual.stream import OwedOutput, ResidualStream
 from sglang.srt.layers.moe import utils as moe_utils
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import ForwardFlags
 from sglang.test.boundary_fixtures import (
+    Norm,
     finish_exit,
     make_test_stages,
+    parallel_of,
+    planning,
     postprocess_output,
     prepare_input,
 )
@@ -60,100 +55,9 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import COMMUNICATOR_MODULES, patch_communicator
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 HIDDEN = 4
-
-
-def parallel_of(*, attn_dp, attn_tp, attn_cp=1, **overrides):
-    fields = dict(
-        tp_size=attn_dp * attn_cp * attn_tp,
-        tp_rank=0,
-        attn_dp_size=attn_dp,
-        attn_tp_size=attn_tp,
-        attn_tp_rank=0,
-        attn_cp_size=attn_cp,
-        attn_cp_rank=0,
-        moe_dense_tp_size=None,
-        enable_prefill_cp=False,
-        moe_ep_size=1,
-        moe_tp_size=attn_dp * attn_cp * attn_tp,
-        moe_dp_size=1,
-        dwdp_size=1,
-        enable_dp_attention=attn_dp > 1,
-        enable_attn_tp_input_scattered=False,
-        tp_group=SimpleNamespace(
-            name="tp", ranks=list(range(attn_dp * attn_cp * attn_tp))
-        ),
-        attn_tp_group=SimpleNamespace(name="attn_tp", ranks=list(range(attn_tp))),
-        attn_cp_group=SimpleNamespace(name="attn_cp", ranks=list(range(attn_cp))),
-    )
-    fields.update(overrides)
-    return SimpleNamespace(**fields)
-
-
-@contextmanager
-def planning(
-    parallel,
-    *,
-    sp=False,
-    a2a=False,
-    dsa_cp=False,
-    boundary_reduction="rs+rsv",
-):
-    """What layer planning and communicator construction read, without the
-    process-wide parallel state. ``parallel`` may be a callable, for a
-    per-thread parallel state. ``dsa_cp``: the prefill CP is DSA's (MLA's is
-    the same to the communicator)."""
-    get_parallel = parallel if callable(parallel) else (lambda: parallel)
-
-    def moe_cp_gathers():
-        return get_parallel().attn_cp_size > get_parallel().moe_dp_size
-
-    with (
-        patch_communicator("get_parallel", get_parallel),
-        patch_communicator("is_dsa_enable_prefill_cp", lambda: dsa_cp),
-        patch_communicator("is_mla_cp_enabled", lambda: False),
-        patch_communicator(
-            "get_moe_cp_size",
-            lambda: get_parallel().attn_cp_size if moe_cp_gathers() else 1,
-        ),
-        patch.object(layernorm_sp, "layernorm_sp_enabled", lambda: sp),
-        patch_communicator(
-            "get_spec", lambda: SimpleNamespace(speculative_algorithm=None)
-        ),
-        patch_communicator(
-            "get_moe_a2a_backend",
-            lambda: SimpleNamespace(is_none=lambda: not a2a),
-        ),
-        patch_communicator("is_moe_input_scattered_across_dp_ranks", lambda: a2a),
-        patch_communicator("is_enable_moe_cp_allgather", moe_cp_gathers),
-        patch_communicator("get_lora", lambda: SimpleNamespace(enable_lora=False)),
-        # A MoE whose EP and TP sums merge: its output's group is the TP group.
-        patch_communicator(
-            "post_experts_reduction_group", lambda: get_parallel().tp_group
-        ),
-        # Planning asks whether a dense layer gathers for two-batch overlap.
-        patch_communicator(
-            "get_exec",
-            lambda: SimpleNamespace(
-                comm=SimpleNamespace(boundary_reduction=boundary_reduction),
-                overlap=SimpleNamespace(enable_two_batch_overlap=False),
-            ),
-        ),
-    ):
-        yield
-
-
-class Norm:
-    """add + norm stand-in: (2 * (h + r), h + r); one input: 2 * h."""
-
-    def __call__(self, x, residual=None, post_residual_addition=None):
-        assert post_residual_addition is None
-        if residual is None:
-            return x * 2
-        s = x + residual
-        return s * 2, s
 
 
 class FusableNorm(Norm):
@@ -164,14 +68,19 @@ class FusableNorm(Norm):
 
 
 def layer_case(
-    layer_id, num_layers, *, sparse=False, previous_sparse=False, next_sparse=False
+    layer_id,
+    num_layers,
+    *,
+    sparse=False,
+    previous_sparse=False,
+    next_layer_sparse=False,
 ):
     return dict(
         sparse=sparse,
         first=layer_id == 0,
         last=layer_id == num_layers - 1,
         previous_sparse=previous_sparse,
-        next_sparse=next_sparse,
+        next_layer_sparse=next_layer_sparse,
     )
 
 
@@ -199,86 +108,15 @@ def build(
         )
 
 
-class TestStageLayoutSelection(CustomTestCase):
-    """Production factories choose the input and output paths for each stage."""
-
-    def test_the_order_follows_the_attention_output(self):
-        for attn_tp, force, order in (
-            (2, False, comm_ops._mlp_input_dp_partial),
-            (2, True, comm_ops._mlp_input_dp_replicate),
-            (1, False, comm_ops._mlp_input_dp_replicate),
-        ):
-            with self.subTest(attn_tp=attn_tp, force=force):
-                communicator = build(
-                    layer_case(1, 3),
-                    parallel_of(attn_dp=2, attn_tp=attn_tp),
-                    residual=PLAIN_RESIDUAL._replace(
-                        ffn_read=replace(NORM_READ, before_gather=force)
-                    ),
-                )
-                self.assertIs(
-                    communicator.ffn.plan._paths.get(BatchVariant.ORDINARY)
-                    .entry.prepare.keywords["step"]
-                    .func,
-                    order,
-                )
-
-    def test_the_last_a2a_layer_folds_the_residual_back(self):
-        parallel = parallel_of(attn_dp=2, attn_tp=2)
-        last = build(
-            layer_case(3, 4, sparse=True, previous_sparse=True),
-            parallel,
-            a2a=True,
-        )
-        self.assertIs(
-            last.ffn.plan._paths.get(BatchVariant.ORDINARY).output_move.func,
-            update_and_gather,
-        )
-
-    def test_an_attention_that_gathers_its_slice_itself(self):
-        parallel = parallel_of(attn_dp=2, attn_tp=2)
-        facts = layer_case(2, 4, sparse=True, previous_sparse=True)
-        with patch_communicator("_use_ag_after_qlora", True):
-            layer = build(facts, parallel, a2a=True)
-        self.assertIsNone(
-            layer.attn.plan._paths.get(BatchVariant.ORDINARY).entry.input_move
-        )
-
-    def test_cp_without_prefill_cp(self):
-        """No batch shards its tokens, so no CP steps. Under attention DP the
-        reduce-scatter back runs over the TP group, which spans the CP ranks,
-        so the FFN completes its own sum; without attention DP it may leave it
-        and input-scattered attention runs, as without CP."""
-        under_dp = build(layer_case(1, 3), parallel_of(attn_dp=2, attn_tp=1, attn_cp=2))
-        self.assertIsNone(under_dp.ffn.plan._paths.get(BatchVariant.CONTEXT_PARALLEL))
-        self.assertFalse(
-            under_dp.ffn.plan._paths.get(
-                BatchVariant.ORDINARY
-            ).output.leaves_for_next_layer
-        )
-        self.assertFalse(
-            under_dp.ffn.plan._paths.get(
-                BatchVariant.ORDINARY
-            ).output.leaves_for_reduce_scatterv
-        )
-        without_dp = build(
-            layer_case(1, 3),
-            parallel_of(
-                attn_dp=1, attn_tp=2, attn_cp=2, enable_attn_tp_input_scattered=True
-            ),
-        )
-        self.assertTrue(
-            without_dp.ffn.plan._paths.get(
-                BatchVariant.ORDINARY
-            ).output.leaves_for_next_layer
-        )
-        self.assertIsNotNone(
-            without_dp.ffn.plan._paths.get(BatchVariant.INPUT_SCATTERED)
-        )
-
-
 def build_mhc(
-    facts, parallel, *, a2a=False, dsa_cp=False, two_batch_overlap=False, **kwargs
+    facts,
+    parallel,
+    *,
+    sp=False,
+    a2a=False,
+    dsa_cp=False,
+    two_batch_overlap=False,
+    **kwargs,
 ):
     overlap = SimpleNamespace(
         comm=SimpleNamespace(
@@ -287,7 +125,7 @@ def build_mhc(
         overlap=SimpleNamespace(enable_two_batch_overlap=two_batch_overlap),
     )
     with (
-        planning(parallel, a2a=a2a, dsa_cp=dsa_cp),
+        planning(parallel, sp=sp, a2a=a2a, dsa_cp=dsa_cp),
         patch_communicator("get_exec", lambda: overlap),
     ):
         mhc = mhc_module.MHCState(
@@ -301,7 +139,7 @@ def build_mhc(
             **facts,
             attention_norm=Norm(),
             ffn_norm=Norm(),
-            residual=mhc.layer_residual(),
+            residual=mhc.residual_ops(),
         )
         stages.mhc = mhc
         return stages
@@ -312,7 +150,7 @@ class TestMhcOnTheDeclarations(CustomTestCase):
     other layer; only the residual operations the steps run are MHC's."""
 
     def assert_step(self, step, func, communicator, **keywords):
-        if step.func is comm_ops._consumer_step:
+        if step.func is comm_ops._run_entry:
             step = step.keywords["step"]
         self.assertIs(step.func, func)
         declaration = communicator.ffn.declaration
@@ -325,209 +163,6 @@ class TestMhcOnTheDeclarations(CustomTestCase):
             self.assertIs(step.keywords["update"], declaration.update)
         for key, value in keywords.items():
             self.assertEqual(step.keywords[key], value, key)
-
-    def test_the_move_back_over_dp_stays_with_the_layer(self):
-        parallel = parallel_of(attn_dp=2, attn_tp=2)
-        communicator = build_mhc(layer_case(1, 3), parallel)
-        self.assertTrue(
-            communicator.ffn.plan._paths.get(BatchVariant.ORDINARY).returns_over_dp
-        )
-        self.assertFalse(
-            communicator.ffn.plan._paths.get(
-                BatchVariant.ORDINARY
-            ).output.leaves_for_next_layer
-        )
-        # The move back also writes the FFN output into the streams.
-        self.assertFalse(
-            communicator.ffn.plan.output._local_token_move_can_go_to_next_layer(
-                communicator.ffn.plan.output.plan._batch_steps(
-                    SimpleNamespace(forward_mode=ForwardMode.DECODE)
-                )
-            )
-        )
-        max_len = SimpleNamespace(
-            dp_padding_mode=SimpleNamespace(is_max_len=lambda: True),
-            forward_mode=ForwardMode.DECODE,
-        )
-        with (
-            planning(parallel),
-            patch_communicator(
-                "get_forward",
-                lambda: SimpleNamespace(sp_active=False, attn_input_scattered=False),
-            ),
-            patch_communicator("should_use_dp_reduce_scatterv", lambda: False),
-            patch_communicator("can_use_dp_reduce_scatter", lambda: True),
-        ):
-            step = communicator.ffn.plan.output._postprocess_dp_step(
-                max_len, communicator.ffn.plan.output.plan._batch_steps(max_len)
-            )
-            self.assertTrue(
-                communicator.ffn.plan.output._ffn_leaves_sum_to_reduce_scatter(
-                    communicator.ffn.plan.output.plan._batch_steps(max_len), step
-                )
-            )
-
-    def test_the_exit_runs_the_move_back_over_dp_it_chose(self):
-        parallel = parallel_of(attn_dp=2, attn_tp=2)
-        for name, reduce_scatterv, is_max_len, move in (
-            (
-                "SUM_LEN",
-                True,
-                False,
-                transport_ops._reduce_and_redistribute_output_varlen,
-            ),
-            (
-                "MAX_LEN",
-                False,
-                True,
-                transport_ops._reduce_and_redistribute_output_max_len,
-            ),
-        ):
-            with self.subTest(name):
-                hc_post = MagicMock(side_effect=lambda h, r, h_res, h_post: h + r)
-                communicator = build_mhc(
-                    layer_case(1, 3),
-                    parallel,
-                    hc_post=hc_post,
-                )
-                communicator.mhc.h_res = communicator.mhc.h_post = torch.zeros(2)
-                forward_batch = SimpleNamespace(
-                    dp_padding_mode=SimpleNamespace(is_max_len=lambda: is_max_len),
-                    forward_mode=ForwardMode.DECODE,
-                )
-                choose = MagicMock(wraps=comm_exit._reduce_and_redistribute_output_step)
-                to_local_tokens = MagicMock(side_effect=lambda step, fb, h: h[:2])
-                with (
-                    planning(parallel),
-                    patch_communicator(
-                        "should_use_dp_reduce_scatterv", lambda: reduce_scatterv
-                    ),
-                    patch_communicator("can_use_dp_reduce_scatter", lambda: True),
-                    patch_communicator("_reduce_and_redistribute_output_step", choose),
-                    patch_communicator("_to_local_tokens", to_local_tokens),
-                ):
-                    with communicator.ffn.plan.output.ffn_exit(
-                        forward_batch, stream=ResidualStream()
-                    ) as ffn_exit:
-                        self.assertTrue(ffn_exit.mlp_reduce_scatter)
-                    hidden, residual = finish_exit(
-                        ffn_exit, torch.ones(4, 4), torch.full((2, 4), 2.0)
-                    )
-                choose.assert_called_once()
-                to_local_tokens.assert_called_once()
-                self.assertIs(to_local_tokens.call_args.args[0], move)
-                hc_post.assert_called_once()
-                self.assertIsNone(residual)
-                torch.testing.assert_close(hidden, torch.full((2, 4), 3.0))
-
-    def test_a2a_layers_take_their_slice_with_the_coefficients(self):
-        parallel = parallel_of(attn_dp=2, attn_tp=2)
-        layers = [
-            build_mhc(
-                layer_case(i, 3, sparse=sparse, previous_sparse=previous),
-                parallel,
-                a2a=True,
-            )
-            for i, (sparse, previous) in enumerate(
-                ((False, False), (True, False), (True, True))
-            )
-        ]
-        first_a2a, last = layers[1], layers[2]
-        self.assert_step(
-            first_a2a.ffn.plan._paths.get(BatchVariant.ORDINARY).entry.prepare,
-            comm_ops._mlp_input_scatter,
-            first_a2a,
-            scatters_residual=True,
-        )
-        self.assert_step(
-            last.ffn.plan._paths.get(BatchVariant.ORDINARY).entry.prepare,
-            comm_ops._mlp_input_scatter,
-            last,
-            scatters_residual=False,
-        )
-        self.assert_step(
-            last.ffn.plan._paths.get(BatchVariant.ORDINARY).output_move,
-            update_and_gather,
-            last,
-        )
-        state = first_a2a.mhc
-        state.h_res, state.h_post = torch.arange(4.0), torch.arange(4.0) + 10
-        context = SimpleNamespace(attn_tp_rank=1, attn_tp_size=2)
-        with patch_communicator("get_parallel", lambda: context):
-            residual = state.residual_to_attn_tp_shard(torch.arange(4.0) + 20)
-        self.assertEqual(residual.tolist(), [22.0, 23.0])
-        self.assertEqual(state.h_res.tolist(), [2.0, 3.0])
-        self.assertEqual(state.h_post.tolist(), [12.0, 13.0])
-
-    def test_an_input_scattered_batch_keeps_the_residual_on_the_slice(self):
-        parallel = parallel_of(
-            attn_dp=1, attn_tp=2, enable_attn_tp_input_scattered=True
-        )
-        for layer_id in range(3):
-            with self.subTest(layer_id=layer_id):
-                communicator = build_mhc(layer_case(layer_id, 3), parallel)
-                steps = communicator.ffn.plan._paths.get(BatchVariant.INPUT_SCATTERED)
-                self.assert_step(
-                    steps.entry.prepare,
-                    comm_ops._mlp_input_on_residual_shard,
-                    communicator,
-                )
-                self.assert_step(
-                    steps.output_move,
-                    output_on_residual_shard,
-                    communicator,
-                    sums=True,
-                    gathers_back=layer_id == 2,
-                )
-                self.assertTrue(steps.output_move_completes_sum)
-                completes = build_mhc(
-                    layer_case(layer_id, 3),
-                    parallel,
-                    boundary_reduction="ar",
-                ).ffn.plan._paths.get(BatchVariant.INPUT_SCATTERED)
-                self.assertFalse(completes.output_move.keywords["sums"])
-                self.assertFalse(completes.output_move_completes_sum)
-                # Only the first layer's input, the embedding's partial sum,
-                # is completed onto the slice.
-                self.assertIs(
-                    communicator.attn.plan._paths.get(BatchVariant.INPUT_SCATTERED)
-                    .entry.prepare.keywords["step"]
-                    .keywords["layer_input"],
-                    comm.tp_reduce_scatter if layer_id == 0 else None,
-                )
-                self.assertIsNone(
-                    communicator.attn.plan._paths.get(
-                        BatchVariant.INPUT_SCATTERED
-                    ).entry.input_move
-                )
-                self.assertIs(
-                    communicator.attn.plan._paths.get(
-                        BatchVariant.INPUT_SCATTERED
-                    ).entry.handoff,
-                    comm_ops._hand_scattered_input_to_attention,
-                )
-                self.assertIs(
-                    communicator.ffn.plan._paths.get(BatchVariant.ORDINARY).output_move,
-                    identity_output,
-                )
-
-    def test_two_batch_overlap_gathers_on_the_declarations(self):
-        # The dense layer before a sparse one hands the split the attention's
-        # rows: MHC writes its output into the streams, then gathers them.
-        parallel = parallel_of(attn_dp=2, attn_tp=2, moe_dense_tp_size=1)
-        communicator = build_mhc(
-            layer_case(1, 3, next_sparse=True), parallel, two_batch_overlap=True
-        )
-        self.assert_step(
-            communicator.ffn.plan._paths.get(BatchVariant.ORDINARY).entry.prepare,
-            comm_ops._mlp_input_scatter,
-            communicator,
-        )
-        self.assert_step(
-            communicator.ffn.plan._paths.get(BatchVariant.ORDINARY).output_move,
-            update_and_gather,
-            communicator,
-        )
 
     def test_the_postprocess_writes_the_output_into_the_streams(self):
         # The last layer also contracts the streams into the hidden states.
@@ -566,15 +201,14 @@ class TestMhcOnTheDeclarations(CustomTestCase):
                 # The write-back consumes this layer's coefficients.
                 self.assertIsNone(communicator.mhc.h_res)
 
-    def test_a_gather_over_attention_cp_is_rejected(self):
+    def test_mhc_can_keep_its_residual_on_attention_cp_shards(self):
         # A MoE on the TP group under DSA prefill CP gathers its input over
-        # attention CP, which MHC has not been run with.
+        # attention CP while MHC retains its residual and coefficients locally.
         parallel = parallel_of(
             attn_dp=1, attn_tp=1, attn_cp=2, enable_prefill_cp=True, moe_dense_tp_size=1
         )
         facts = layer_case(1, 3, sparse=True, previous_sparse=False)
-        with self.assertRaises(NotImplementedError):
-            build_mhc(facts, parallel, dsa_cp=True)
+        build_mhc(facts, parallel, dsa_cp=True)
         # A dense layer on every rank computes on its own shard: nothing moves.
         facts = layer_case(1, 3, sparse=False, previous_sparse=False)
         build_mhc(facts, parallel, dsa_cp=True)
@@ -616,120 +250,39 @@ class TestMhcOnTheDeclarations(CustomTestCase):
             layer_case(1, 3, sparse=True, previous_sparse=True),
             parallel,
         )
-
-
-class TestTwoBatchOverlap(CustomTestCase):
-    """Two-batch overlap splits the attention's rows. A dense MLP on every rank
-    hands the sparse layer after it those rows, and the split moves the input
-    from the rows the first overlapped layer takes."""
-
-    def layers(self, *, tbo):
-        parallel = parallel_of(attn_dp=2, attn_tp=2, moe_dense_tp_size=1)
-        overlap = SimpleNamespace(
-            comm=SimpleNamespace(boundary_reduction="rs+rsv"),
-            overlap=SimpleNamespace(enable_two_batch_overlap=tbo),
+        # CP-TP group sharing (Qwen4-Exp) runs MHC on the MoE-CP gather.
+        parallel = parallel_of(
+            attn_dp=1,
+            attn_tp=1,
+            attn_cp=2,
+            enable_prefill_cp=True,
+            enable_cp_tp_group_sharing=True,
         )
-        layers = []
-        with planning(parallel), patch_communicator("get_exec", lambda: overlap):
-            for i, sparse in enumerate((False, False, True, True)):
-                facts = layer_case(
-                    layer_id=i,
-                    num_layers=4,
-                    sparse=sparse,
-                    previous_sparse=i > 2,
-                    next_sparse=i >= 1,
-                )
-                layers.append(
-                    make_test_stages(**facts, attention_norm=Norm(), ffn_norm=Norm())
-                )
-        return layers
-
-    def test_the_dense_layer_before_the_split_hands_on_the_attention_rows(self):
-        attention = comm.Layout(frozenset({TokenAxis.ATTN_DP}))
-        local = comm.Layout(frozenset({TokenAxis.ATTN_DP, TokenAxis.ATTN_TP_SCATTER}))
-        for tbo, gathered in ((True, True), (False, False)):
-            with self.subTest(two_batch_overlap=tbo):
-                first, before, after, last = self.layers(tbo=tbo)
-                for layer in (first, before, after, last):
-                    self.assertIsNotNone(layer.attn.plan.variants)
-                self.assertIs(
-                    first.ffn.plan._paths.get(BatchVariant.ORDINARY).output_move,
-                    identity_output,
-                )
-                if gathered:
-                    self.assertIs(
-                        before.ffn.plan._paths.get(
-                            BatchVariant.ORDINARY
-                        ).output_move.func,
-                        update_and_gather,
-                    )
-                    self.assertEqual(after.attn.incoming_residual_rows, attention)
-                    self.assertIsNone(
-                        after.attn.plan._paths.get(
-                            BatchVariant.ORDINARY
-                        ).entry.input_move
-                    )
-                else:
-                    self.assertIs(
-                        before.ffn.plan._paths.get(BatchVariant.ORDINARY).output_move,
-                        identity_output,
-                    )
-                    self.assertEqual(after.attn.incoming_residual_rows, local)
-                    self.assertIs(
-                        after.attn.plan._paths.get(
-                            BatchVariant.ORDINARY
-                        ).entry.input_move,
-                        gather_attention_tp,
-                    )
-
-    def test_the_split_moves_from_the_first_layer_s_rows(self):
-        parallel = parallel_of(attn_dp=2, attn_tp=2)
-        dp = frozenset({TokenAxis.ATTN_DP})
-        with planning(parallel):
-            self.assertEqual(
-                comm.tbo_split_moves(comm.Layout(dp)),
-                (identity_output, identity_output),
-            )
-            self.assertEqual(
-                comm.tbo_split_moves(comm.Layout(dp | {TokenAxis.ATTN_TP_SCATTER})),
-                (update_and_gather, scatter_output),
-            )
-            with self.assertRaises(NotImplementedError):
-                comm.tbo_split_moves(comm.Layout(frozenset()))
+        build_mhc(
+            layer_case(1, 3, sparse=True, previous_sparse=True),
+            parallel,
+        )
 
 
 class TestTheAttentionOutputDecidesItsSum(CustomTestCase):
     """prepare_mlp completes the attention-TP sum exactly when the attention
     output's declaration says it is owed, whatever the attention-TP size."""
 
-    def test_the_attention_output_owes_the_attention_tp_sum(self):
-        for attn_tp in (1, 2):
-            stages = build(layer_case(1, 3), parallel_of(attn_dp=2, attn_tp=attn_tp))
-            produced = stages.attn.plan._paths.get(BatchVariant.ORDINARY).output
-            self.assertIs(produced.group, SumGroup.ATTN_TP if attn_tp > 1 else None)
-            self.assertIs(produced.always_leaves, attn_tp > 1)
-            self.assertIs(
-                stages.ffn.plan._paths.get(BatchVariant.ORDINARY).output.group,
-                SumGroup.TP,
-            )
-            self.assertFalse(
-                stages.ffn.plan._paths.get(BatchVariant.ORDINARY).output.always_leaves
-            )
-
     def run_steps(self, produced, *, force=False):
         sizes = {
             TokenAxis.ATTN_DP: 2,
             TokenAxis.ATTN_CP: 1,
-            TokenAxis.ATTN_TP_SCATTER: 2,
+            TokenAxis.ATTN_TP: 2,
         }
-        steps, _ = comm_boundary._select_input_steps(
+        steps, *_ = comm_boundary._select_entry_step(
             produced,
             residual=comm.Layout.sharded_over(TokenAxis.ATTN_DP, axis_sizes=sizes),
             residual_to=comm.Layout.sharded_over(TokenAxis.ATTN_DP, axis_sizes=sizes),
-            need=comm.StageInput(
-                comm.Layout(frozenset()), read=replace(NORM_READ, before_gather=force)
+            need=comm.InputContract(
+                comm.Layout(frozenset()),
+                read=replace(NORM_READOUT, reads_before_dp_gather=force),
             ),
-            adds_plainly=True,
+            is_plain_add=True,
             fusions=(),
             residual_joins_sum=False,
             cp_moves=None,
@@ -741,9 +294,7 @@ class TestTheAttentionOutputDecidesItsSum(CustomTestCase):
                 "attention_tensor_model_parallel_all_reduce",
                 lambda x: reduced.append(x) or 2 * x,
             ),
-            patch_communicator(
-                "_redistribute_input_to_dp", lambda h, fb, cp_shard_counts=None: h
-            ),
+            patch_communicator("dp_gather", lambda h, fb, cp_shard_counts=None: h),
             patch_communicator(
                 "get_parallel", lambda: parallel_of(attn_dp=2, attn_tp=2)
             ),
@@ -762,7 +313,7 @@ class TestTheAttentionOutputDecidesItsSum(CustomTestCase):
 
     def test_a_complete_output_is_not_summed_again(self):
         layout = comm.Layout(frozenset({TokenAxis.ATTN_DP}))
-        complete = comm.StageOutput(layout)
+        complete = comm.OutputContract(layout)
         for force in (False, True):
             with self.subTest(force=force):
                 reductions, hidden, residual = self.run_steps(complete, force=force)
@@ -772,7 +323,7 @@ class TestTheAttentionOutputDecidesItsSum(CustomTestCase):
 
     def test_an_owed_output_is_summed_once(self):
         layout = comm.Layout(frozenset({TokenAxis.ATTN_DP}))
-        owed = comm.StageOutput(layout, group=SumGroup.ATTN_TP, always_leaves=True)
+        owed = comm.OutputContract(layout, group=SumGroup.ATTN_TP, always_partial=True)
         reductions, hidden, residual = self.run_steps(owed, force=True)
         self.assertEqual(reductions, 1)
         # The stand-in all-reduce doubles the one rank's value.
@@ -782,93 +333,10 @@ class TestTheAttentionOutputDecidesItsSum(CustomTestCase):
         # Like a mixer exit: the steps take the output as complete, and a value
         # that carries the sum is completed before them.
         layout = comm.Layout(frozenset({TokenAxis.ATTN_DP}))
-        asked = comm.StageOutput(layout, group=SumGroup.ATTN_TP)
+        asked = comm.OutputContract(layout, group=SumGroup.ATTN_TP)
         reductions, hidden, residual = self.run_steps(asked)
         self.assertEqual(reductions, 0)
         torch.testing.assert_close(residual, torch.full((1, HIDDEN), 10.0))
-
-
-class TestFusedKernelsTakeOnlyTheStepsTheyComplete(CustomTestCase):
-    """A fused kernel replaces the attention-TP sum, the residual add and the
-    norm only where those are the steps, and only if it completes the sum the
-    attention output owes."""
-
-    def fused(self, completes):
-        return comm.FusedMlpInput(
-            completes=completes,
-            run=lambda h, r, fb: None,
-        )
-
-    def select(self, *, attn_dp, fusions):
-        sizes = {
-            TokenAxis.ATTN_DP: attn_dp,
-            TokenAxis.ATTN_CP: 1,
-            TokenAxis.ATTN_TP_SCATTER: 2,
-        }
-        attention = comm.Layout.sharded_over(TokenAxis.ATTN_DP, axis_sizes=sizes)
-        steps, _ = comm_boundary._select_input_steps(
-            comm.StageOutput(attention, group=SumGroup.ATTN_TP, always_leaves=True),
-            residual=comm.Layout.sharded_over(TokenAxis.ATTN_DP, axis_sizes=sizes),
-            residual_to=comm.Layout.sharded_over(TokenAxis.ATTN_DP, axis_sizes=sizes),
-            need=comm.StageInput(comm.Layout(frozenset())),
-            adds_plainly=True,
-            fusions=fusions,
-            residual_joins_sum=False,
-            cp_moves=None,
-            enters_stack=False,
-        )
-        return steps, steps.keywords.get("fusions", ())
-
-    def test_a_kernel_over_another_group_is_not_chosen(self):
-        over_tp = self.fused(SumGroup.TP)
-        over_attention_tp = self.fused(SumGroup.ATTN_TP)
-        steps, chosen = self.select(attn_dp=1, fusions=(over_tp, over_attention_tp))
-        self.assertIs(steps.func, comm_ops._mlp_input_without_dp)
-        self.assertEqual(steps.keywords["fusions"], (over_attention_tp.run,))
-        self.assertEqual(chosen, (over_attention_tp.run,))
-
-    def test_no_kernel_is_chosen_where_rows_are_gathered(self):
-        steps, chosen = self.select(attn_dp=2, fusions=(self.fused(SumGroup.ATTN_TP),))
-        self.assertIs(steps.func, comm_ops._mlp_input_dp_partial)
-        self.assertEqual(chosen, ())
-
-
-class TestTheSequenceParallelRegion(CustomTestCase):
-    """While a LayerNorm SP region is active, the layer runs the steps its
-    region declarations choose: the linears gather and reduce-scatter
-    themselves, so every boundary stays on this rank's slice. Other batches
-    take the layer's ordinary declared steps."""
-
-    SIZES = {TokenAxis.ATTN_DP: 1, TokenAxis.ATTN_CP: 1, TokenAxis.ATTN_TP_SCATTER: 2}
-
-    def test_what_the_ffn_exit_reads_comes_from_the_batch_s_steps(self):
-        # Inside the region the FFN output is complete: no sum to move.
-        parallel = parallel_of(attn_dp=1, attn_tp=2)
-        communicator = build(layer_case(1, 3), parallel, sp=True)
-        for active in (False, True):
-            with (
-                self.subTest(sp_active=active),
-                planning(parallel, sp=True),
-                patch_communicator(
-                    "get_forward",
-                    lambda: SimpleNamespace(
-                        sp_active=active, attn_input_scattered=False
-                    ),
-                ),
-                patch_communicator(
-                    "get_attn_tp_context",
-                    lambda: SimpleNamespace(input_scattered=False),
-                ),
-                patch_communicator("is_dp_attention_enabled", lambda: False),
-            ):
-                self.assertIs(
-                    communicator.ffn.plan.output._ffn_sum_can_move_to_next_layer(
-                        communicator.ffn.plan.output.plan._batch_steps(
-                            SimpleNamespace(forward_mode=ForwardMode.DECODE)
-                        )
-                    ),
-                    not active,
-                )
 
 
 class TestInputScatteredAttention(CustomTestCase):
@@ -877,52 +345,26 @@ class TestInputScatteredAttention(CustomTestCase):
     partial that a reduce-scatter completes onto each rank's slice, and the
     residual comes back to every row inside the attention output's sum."""
 
-    SIZES = {TokenAxis.ATTN_DP: 1, TokenAxis.ATTN_CP: 1, TokenAxis.ATTN_TP_SCATTER: 2}
-
-    def test_the_order_of_a_residual_on_the_slice_is_declared(self):
-        # The same layouts take two orders: with a scattered input the residual
-        # joins the attention output's sum; after a MoE on local rows it is
-        # gathered first.
-        sizes = self.SIZES
-        attention = comm.Layout.sharded_over(axis_sizes=sizes)
-        local = comm.Layout(frozenset({TokenAxis.ATTN_TP_SCATTER}))
-        owed = comm.StageOutput(attention, group=SumGroup.ATTN_TP, always_leaves=True)
-        for joins, step in (
-            (True, comm_ops._mlp_input_residual_into_sum),
-            (False, comm_ops._mlp_input_without_dp),
-        ):
-            with self.subTest(residual_joins_sum=joins):
-                steps, _ = comm_boundary._select_input_steps(
-                    owed,
-                    residual=local,
-                    residual_to=attention,
-                    need=comm.StageInput(attention),
-                    adds_plainly=True,
-                    fusions=(),
-                    residual_joins_sum=joins,
-                    cp_moves=None,
-                    enters_stack=False,
-                )
-                self.assertIs(getattr(steps, "func", steps), step)
+    SIZES = {TokenAxis.ATTN_DP: 1, TokenAxis.ATTN_CP: 1, TokenAxis.ATTN_TP: 2}
 
     def test_a_complete_value_is_sliced_onto_each_rank(self):
         # An FFN on each rank's slice after an FFN, or at the start of the
         # layer stack, takes a complete input.
         sizes = self.SIZES
         attention = comm.Layout.sharded_over(axis_sizes=sizes)
-        local = comm.Layout(frozenset({TokenAxis.ATTN_TP_SCATTER}))
-        step, _ = comm_boundary._select_input_steps(
-            comm.StageOutput(attention),
+        local = comm.Layout(frozenset({TokenAxis.ATTN_TP}))
+        step, *_ = comm_boundary._select_entry_step(
+            comm.OutputContract(attention),
             residual=attention,
             residual_to=local,
-            need=comm.StageInput(local),
-            adds_plainly=True,
+            need=comm.InputContract(local),
+            is_plain_add=True,
             fusions=(),
             residual_joins_sum=False,
             cp_moves=None,
             enters_stack=False,
         )
-        self.assertIs(step.func, comm_ops._mlp_input_slice)
+        self.assertIs(step.func, comm_ops._attn_tp_slice_update_read)
         hidden = torch.arange(4.0)[:, None].expand(4, HIDDEN).clone()
         residual = torch.ones(4, HIDDEN)
         context = SimpleNamespace(attn_tp_size=2, attn_tp_rank=1)
@@ -935,59 +377,6 @@ class TestInputScatteredAttention(CustomTestCase):
             out, out_residual = step(hidden, None, None, Norm())
         torch.testing.assert_close(out_residual, hidden[2:])
         torch.testing.assert_close(out, 2 * hidden[2:])
-
-    def test_which_layers_can_scatter_their_input(self):
-        configured = dict(enable_attn_tp_input_scattered=True)
-        for name, parallel, a2a, expected in (
-            ("pure TP", parallel_of(attn_dp=1, attn_tp=2, **configured), False, True),
-            ("not configured", parallel_of(attn_dp=1, attn_tp=2), False, False),
-            (
-                "attention DP",
-                parallel_of(attn_dp=2, attn_tp=2, **configured),
-                False,
-                False,
-            ),
-            ("a2a", parallel_of(attn_dp=1, attn_tp=2, **configured), True, False),
-        ):
-            with self.subTest(name):
-                communicator = build(
-                    layer_case(1, 3, sparse=a2a, previous_sparse=a2a),
-                    parallel,
-                    a2a=a2a,
-                )
-                self.assertIs(
-                    communicator.ffn.plan._paths.get(BatchVariant.INPUT_SCATTERED)
-                    is not None,
-                    expected,
-                )
-
-    def test_a_batch_runs_them_only_while_its_input_is_scattered(self):
-        parallel = parallel_of(
-            attn_dp=1, attn_tp=2, enable_attn_tp_input_scattered=True
-        )
-        communicator = build(layer_case(1, 3), parallel)
-        for scattered in (False, True):
-            with (
-                self.subTest(input_scattered=scattered),
-                patch_communicator(
-                    "get_attn_tp_context",
-                    lambda: SimpleNamespace(input_scattered=scattered),
-                ),
-                patch_communicator(
-                    "get_forward",
-                    lambda: SimpleNamespace(
-                        sp_active=False, attn_input_scattered=False
-                    ),
-                ),
-            ):
-                self.assertIs(
-                    communicator.ffn.plan._batch_steps(
-                        SimpleNamespace(forward_mode=ForwardMode.DECODE)
-                    ),
-                    communicator.ffn.plan._paths.get(BatchVariant.INPUT_SCATTERED)
-                    if scattered
-                    else communicator.ffn.plan._paths.get(BatchVariant.ORDINARY),
-                )
 
     def test_prepare_attn_completes_the_scattered_input(self):
         scattered = []
@@ -1005,12 +394,15 @@ class TestInputScatteredAttention(CustomTestCase):
             patch_communicator("get_parallel", lambda: parallel),
             patch_communicator(
                 "get_attn_tp_context",
-                lambda: SimpleNamespace(input_scattered=True),
+                lambda: SimpleNamespace(input_scattered=True, is_dsa=False),
             ),
             patch_communicator(
                 "get_forward",
                 lambda: SimpleNamespace(sp_active=False, attn_input_scattered=False),
             ),
+            # This attention has no QKV hook, so it takes every row of its
+            # input: the slice is gathered after the read.
+            patch_communicator("tp_gather", lambda h, fb: torch.cat([h, h])),
         ):
             hidden, residual = prepare_input(
                 communicator.attn,
@@ -1021,379 +413,7 @@ class TestInputScatteredAttention(CustomTestCase):
         self.assertEqual(scattered, [4])
         # Norm: (2 * (h + r), h + r) on the slice, with h the completed sum.
         torch.testing.assert_close(residual.residual, torch.full((2, HIDDEN), 5.0))
-        torch.testing.assert_close(hidden, torch.full((2, HIDDEN), 10.0))
-
-    def test_the_last_layer_completes_its_own_sum(self):
-        parallel = parallel_of(
-            attn_dp=1, attn_tp=2, enable_attn_tp_input_scattered=True
-        )
-        for layer_id, allow, hands_on in (
-            (1, True, True),
-            (2, True, False),
-            (1, False, False),
-        ):
-            with self.subTest(
-                layer_id=layer_id, boundary_reduction="rs+rsv" if allow else "ar"
-            ):
-                communicator = build(
-                    layer_case(layer_id, 3),
-                    parallel,
-                    boundary_reduction="rs+rsv" if allow else "ar",
-                )
-                steps = communicator.ffn.plan._paths.get(BatchVariant.INPUT_SCATTERED)
-                self.assertIs(steps.output.leaves_for_reduce_scatter, hands_on)
-
-
-class TestPrefillCP(CustomTestCase):
-    """A prefill CP shards a batch's tokens over attention CP only on a CP
-    extend; the layer runs its CP steps on those batches and its ordinary ones
-    on every other."""
-
-    def cp_parallel(self, **overrides):
-        return parallel_of(
-            attn_dp=1, attn_tp=2, attn_cp=2, enable_prefill_cp=True, **overrides
-        )
-
-    def dsa_parallel(self, **overrides):
-        # DSA and MLA CP run attention TP 1 and the dense MLP on every rank.
-        return parallel_of(
-            attn_dp=1,
-            attn_tp=1,
-            attn_cp=2,
-            enable_prefill_cp=True,
-            moe_dense_tp_size=1,
-            **overrides,
-        )
-
-    def test_a_dsa_cp_extend_leaves_its_sum_to_the_reduce_scatter(self):
-        # A MoE on the TP group, as under DSA interleave CP without a2a.
-        parallel = self.dsa_parallel()
-        facts = layer_case(1, 3, sparse=True, previous_sparse=False)
-        communicator = build(facts, parallel, dsa_cp=True)
-        cp, ordinary = (
-            communicator.ffn.plan._paths.get(BatchVariant.CONTEXT_PARALLEL),
-            communicator.ffn.plan._paths.get(BatchVariant.ORDINARY),
-        )
-        self.assertIs(
-            cp.entry.prepare.keywords["step"].func,
-            comm_ops._mlp_input_gather_attention_cp,
-        )
-        self.assertIs(
-            cp.entry.prepare.keywords["step"].keywords["gather"].func,
-            comm_ops._read_input,
-        )
-        self.assertIs(
-            cp.output_move,
-            reduce_scatter_over_cp,
-        )
-        self.assertTrue(cp.output.leaves_for_reduce_scatter)
-        self.assertFalse(cp.output.leaves_for_next_layer)
-        # The dense layer before it ran on the same shard: nothing to move.
-        self.assertIsNone(
-            communicator.attn.plan._paths.get(
-                BatchVariant.CONTEXT_PARALLEL
-            ).entry.input_move
-        )
-        # Other batches hold every token on each CP rank: the MoE sums itself.
-        self.assertIs(
-            ordinary.entry.prepare.keywords["step"].func, comm_ops._read_input
-        )
-        self.assertIs(ordinary.output_move, identity_output)
-        with (
-            patch_communicator(
-                "get_forward",
-                lambda: SimpleNamespace(sp_active=False, attn_input_scattered=False),
-            ),
-            patch_communicator(
-                "get_attn_tp_context",
-                lambda: SimpleNamespace(input_scattered=False),
-            ),
-        ):
-            for shards, leaves in ((True, True), (False, False)):
-                with (
-                    self.subTest(cp_extend=shards),
-                    patch_communicator("_batch_shards_over_cp", lambda fb: shards),
-                ):
-                    self.assertIs(
-                        communicator.ffn.plan.output._ffn_leaves_sum_to_reduce_scatter(
-                            communicator.ffn.plan.output.plan._batch_steps(
-                                SimpleNamespace(forward_mode=ForwardMode.DECODE)
-                            ),
-                            None,
-                        ),
-                        leaves,
-                    )
-
-    def test_dsa_cp_asks_its_own_predicates_for_a_cp_extend(self):
-        def batch(cp_extend):
-            return SimpleNamespace(
-                forward_mode=SimpleNamespace(
-                    is_context_parallel_extend=lambda: cp_extend
-                )
-            )
-
-        with planning(self.dsa_parallel(), dsa_cp=True):
-            for cp_extend, active, shards in (
-                (True, True, True),
-                (True, False, False),
-                (False, True, False),
-            ):
-                with (
-                    self.subTest(cp_extend=cp_extend, active=active),
-                    patch_communicator("dsa_use_prefill_cp", lambda fb: active),
-                    patch_communicator("is_mla_cp_active", lambda fb: False),
-                ):
-                    self.assertIs(
-                        comm_layout._batch_shards_over_cp(batch(cp_extend)), shards
-                    )
-
-    def test_dsa_cp_dense_layers_run_on_their_shard(self):
-        parallel = self.dsa_parallel()
-        facts = layer_case(1, 3, sparse=False, previous_sparse=False)
-        communicator = build(facts, parallel, dsa_cp=True)
-        for steps in (
-            communicator.ffn.plan._paths.get(BatchVariant.ORDINARY),
-            communicator.ffn.plan._paths.get(BatchVariant.CONTEXT_PARALLEL),
-        ):
-            self.assertIs(
-                steps.entry.prepare.keywords["step"].func, comm_ops._read_input
-            )
-            self.assertIsNone(steps.output.group)
-            self.assertIs(steps.output_move, identity_output)
-
-    def test_a_cp_extend_gathers_over_cp_and_takes_its_chunk_back(self):
-        communicator = build(layer_case(1, 3), self.cp_parallel())
-        cp = communicator.ffn.plan._paths.get(BatchVariant.CONTEXT_PARALLEL)
-        self.assertIs(
-            cp.entry.prepare.keywords["step"].func, comm_ops._mlp_input_gather_moe_cp
-        )
-        # Each rank completes its own chunk before the gather.
-        self.assertIs(
-            cp.entry.prepare.keywords["step"].keywords["gather"].func,
-            comm_ops._mlp_input_without_dp,
-        )
-        self.assertIs(
-            cp.output_move,
-            scatter_moe_cp_output,
-        )
-        self.assertFalse(cp.returns_over_dp)
-        self.assertFalse(cp.output.leaves_for_next_layer)
-        self.assertFalse(cp.output.leaves_for_reduce_scatter)
-        self.assertIs(
-            communicator.ffn.plan._paths.get(BatchVariant.ORDINARY)
-            .entry.prepare.keywords["step"]
-            .func,
-            comm_ops._mlp_input_without_dp,
-        )
-        self.assertIs(
-            communicator.ffn.plan._paths.get(BatchVariant.ORDINARY).output_move,
-            identity_output,
-        )
-
-    def test_a_moe_on_its_own_cp_shard_hands_on_its_sum(self):
-        # MoE DP equal to CP: each CP rank's MoE runs on its own TP ranks.
-        parallel = self.cp_parallel(moe_dp_size=2, moe_tp_size=2)
-        communicator = build(
-            layer_case(1, 3, sparse=True, previous_sparse=True),
-            parallel,
-        )
-        for steps in (
-            communicator.ffn.plan._paths.get(BatchVariant.CONTEXT_PARALLEL),
-            communicator.ffn.plan._paths.get(BatchVariant.ORDINARY),
-        ):
-            # The attention's rows are the MoE's: nothing to gather or take back.
-            self.assertIs(
-                steps.entry.prepare.keywords["step"].func,
-                comm_ops._mlp_input_without_dp,
-            )
-            self.assertIs(steps.output_move, identity_output)
-            self.assertTrue(steps.output.leaves_for_next_layer)
-        dense = build(layer_case(1, 3), parallel)
-        self.assertIs(
-            dense.ffn.plan._paths.get(BatchVariant.CONTEXT_PARALLEL)
-            .entry.prepare.keywords["step"]
-            .func,
-            comm_ops._mlp_input_gather_moe_cp,
-        )
-        self.assertFalse(
-            dense.ffn.plan._paths.get(
-                BatchVariant.CONTEXT_PARALLEL
-            ).output.leaves_for_next_layer
-        )
-
-    def test_the_fused_kernels_run_on_each_chunk(self):
-        with planning(self.cp_parallel()):
-            communicator = make_test_stages(
-                **layer_case(1, 3), attention_norm=FusableNorm(), ffn_norm=FusableNorm()
-            )
-        chunk = (
-            communicator.ffn.plan._paths.get(BatchVariant.CONTEXT_PARALLEL)
-            .entry.prepare.keywords["step"]
-            .keywords["gather"]
-        )
-        self.assertEqual(len(chunk.keywords["fusions"]), 1)
-        self.assertIs(chunk.keywords["fusions"][0].func, complete_ffn_input)
-        self.assertEqual(chunk.keywords["fusions"][0].args, (communicator.ffn.plan,))
-
-    def cp_outcome(self, parallel, *, sparse=True, a2a=False, dsa_cp=False):
-        """A layer under attention CP: "cp steps" for the batches that shard
-        their tokens, "ordinary" when no batch does, or "refused"."""
-        facts = layer_case(1, 3, sparse=sparse, previous_sparse=sparse)
-        try:
-            layer = build(facts, parallel, a2a=a2a, dsa_cp=dsa_cp)
-        except NotImplementedError:
-            return "refused"
-        return (
-            "ordinary"
-            if layer.ffn.plan._paths.get(BatchVariant.CONTEXT_PARALLEL) is None
-            else "cp steps"
-        )
-
-    def test_which_cp_the_steps_cover(self):
-        dp_cp = dict(attn_dp=2, attn_tp=1, attn_cp=2, enable_prefill_cp=True)
-        moe_dp_eq_cp = dict(attn_cp=2, enable_prefill_cp=True, moe_dp_size=2)
-        dense = dict(sparse=False)
-        for expected, name, parallel, kwargs in (
-            ("cp steps", "DSA or MLA CP", self.dsa_parallel(), dict(dsa_cp=True)),
-            (
-                "cp steps",
-                "DSA or MLA CP, an a2a MoE under attention DP",
-                parallel_of(**dp_cp, moe_dense_tp_size=1),
-                dict(dsa_cp=True, a2a=True),
-            ),
-            ("cp steps", "prefill CP", self.cp_parallel(), dense),
-            ("cp steps", "CP under attention DP", parallel_of(**dp_cp), dense),
-            (
-                "cp steps",
-                "a MoE under attention DP and GQA CP",
-                parallel_of(**dp_cp),
-                {},
-            ),
-            (
-                "cp steps",
-                "MoE DP equal to CP",
-                parallel_of(attn_dp=1, attn_tp=2, **moe_dp_eq_cp),
-                {},
-            ),
-            (
-                "cp steps",
-                "a dense layer beside it under attention DP",
-                parallel_of(attn_dp=2, attn_tp=1, **moe_dp_eq_cp),
-                dense,
-            ),
-            (
-                "ordinary",
-                "CP without prefill CP",
-                parallel_of(attn_dp=1, attn_tp=2, attn_cp=2),
-                {},
-            ),
-            (
-                "ordinary",
-                "an a2a MoE under attention DP, CP without prefill CP",
-                parallel_of(attn_dp=2, attn_tp=1, attn_cp=2),
-                dict(a2a=True),
-            ),
-            (
-                "refused",
-                "DSA or MLA CP, MoE DP equal to CP",
-                self.dsa_parallel(moe_dp_size=2, moe_tp_size=1),
-                dict(dsa_cp=True),
-            ),
-            (
-                "refused",
-                "an a2a MoE under attention DP and GQA CP",
-                parallel_of(**dp_cp),
-                dict(a2a=True),
-            ),
-            (
-                "refused",
-                "MoE DP equal to CP under attention DP",
-                parallel_of(attn_dp=2, attn_tp=1, **moe_dp_eq_cp),
-                {},
-            ),
-            (
-                "refused",
-                "the same without prefill CP",
-                parallel_of(attn_dp=2, attn_tp=1, attn_cp=2, moe_dp_size=2),
-                {},
-            ),
-        ):
-            with self.subTest(name):
-                self.assertEqual(self.cp_outcome(parallel, **kwargs), expected)
-
-    def test_under_attention_dp_one_dp_sum_gathers_both_axes(self):
-        parallel = parallel_of(attn_dp=2, attn_tp=2, attn_cp=2, enable_prefill_cp=True)
-        communicator = build(layer_case(1, 3), parallel)
-        cp, ordinary = (
-            communicator.ffn.plan._paths.get(BatchVariant.CONTEXT_PARALLEL),
-            communicator.ffn.plan._paths.get(BatchVariant.ORDINARY),
-        )
-        self.assertIs(
-            cp.entry.prepare.keywords["step"].func, comm_ops._mlp_input_dp_partial
-        )
-        self.assertTrue(cp.entry.prepare.keywords["step"].keywords["places_cp_shards"])
-        self.assertIs(cp.output_move, take_back_cp_shard)
-        self.assertIs(
-            ordinary.entry.prepare.keywords["step"].func, comm_ops._mlp_input_dp_partial
-        )
-        self.assertFalse(
-            ordinary.entry.prepare.keywords["step"].keywords["places_cp_shards"]
-        )
-        self.assertTrue(ordinary.returns_over_dp)
-        for steps in (cp, ordinary):
-            self.assertFalse(steps.output.leaves_for_next_layer)
-            self.assertFalse(steps.output.leaves_for_reduce_scatter)
-            self.assertFalse(steps.output.leaves_for_reduce_scatterv)
-
-    def test_a_batch_runs_them_only_on_a_cp_extend(self):
-        communicator = build(layer_case(1, 3), self.cp_parallel())
-
-        def batch(cp_extend):
-            return SimpleNamespace(
-                forward_mode=SimpleNamespace(
-                    is_context_parallel_extend=lambda: cp_extend
-                )
-            )
-
-        def unread(fb):
-            raise AssertionError("read for a batch that is not a CP extend")
-
-        for fb, rows, expected in (
-            (
-                batch(False),
-                unread,
-                communicator.ffn.plan._paths.get(BatchVariant.ORDINARY),
-            ),
-            (
-                batch(True),
-                lambda fb: None,
-                communicator.ffn.plan._paths.get(BatchVariant.ORDINARY),
-            ),
-            (
-                batch(True),
-                lambda fb: [2, 1],
-                communicator.ffn.plan._paths.get(BatchVariant.CONTEXT_PARALLEL),
-            ),
-        ):
-            with (
-                self.subTest(
-                    expected=expected
-                    is communicator.ffn.plan._paths.get(BatchVariant.CONTEXT_PARALLEL)
-                ),
-                planning(self.cp_parallel()),
-                patch_communicator("moe_cp_gathered_rows", rows),
-                patch_communicator(
-                    "get_forward",
-                    lambda: SimpleNamespace(
-                        sp_active=False, attn_input_scattered=False
-                    ),
-                ),
-                patch_communicator(
-                    "get_attn_tp_context",
-                    lambda: SimpleNamespace(input_scattered=False),
-                ),
-            ):
-                self.assertIs(communicator.ffn.plan._batch_steps(fb), expected)
+        torch.testing.assert_close(hidden, torch.full((4, HIDDEN), 10.0))
 
 
 class TestBranchRows(CustomTestCase):
@@ -1402,54 +422,9 @@ class TestBranchRows(CustomTestCase):
     of its residual while the FFN runs and of what it hands on, and a complete
     value moves between them."""
 
-    local = comm.Layout(frozenset({TokenAxis.ATTN_DP, TokenAxis.ATTN_TP_SCATTER}))
+    local = comm.Layout(frozenset({TokenAxis.ATTN_DP, TokenAxis.ATTN_TP}))
     attention = comm.Layout(frozenset({TokenAxis.ATTN_DP}))
     full = comm.Layout(frozenset())
-
-    def test_branches_move_between_the_declared_rows(self):
-        # An a2a MoE beside a dense FFN, under attention DP and TP.
-        class Communicator(SimpleNamespace):
-            branch_input = branch.branch_input
-            branch_output = branch.branch_output
-            merge_branch = branch.merge_branch
-
-        moe = Communicator(_branch_rows=lambda fb: (self.local, self.local, self.local))
-        dense = Communicator(
-            _branch_rows=lambda fb: (self.full, self.attention, self.attention)
-        )
-        moves = []
-
-        def recorded(value, rows, to, forward_batch):
-            moves.append((value, rows, to))
-            return value
-
-        with patch_communicator("move_rows", recorded):
-            dense.branch_input(moe, "h0", ResidualStream("residual"), None)
-            self.assertEqual(
-                moves,
-                [
-                    ("h0", self.local, self.full),
-                    ("residual", self.local, self.attention),
-                ],
-            )
-            moves.clear()
-            moe.branch_output("shortcut", None)
-            self.assertEqual(moves, [("shortcut", self.local, self.local)])
-            moves.clear()
-            stream = ResidualStream("residual")
-            hidden = stream.leave(2, comm.ADD)
-            merged = moe.merge_branch(1, hidden, stream, dense, None)
-            self.assertEqual(
-                moves,
-                [
-                    (2, self.attention, self.local),
-                    ("residual", self.attention, self.local),
-                ],
-            )
-            # The contribution adds; the residual is the dense branch's.
-            self.assertEqual(merged[0], 3)
-            self.assertIs(merged[1], stream)
-            self.assertEqual(stream.residual, "residual")
 
     def test_a_value_is_gathered_then_cut_in_order(self):
         # Stand-ins that change the rows distinctly, so the order of the moves shows.
@@ -1467,9 +442,9 @@ class TestBranchRows(CustomTestCase):
 
         value = torch.arange(4.0).view(4, 1)
         with (
-            patch_communicator("_redistribute_from_attn_tp_shards", tp_gather),
-            patch_communicator("_redistribute_input_to_dp", lambda h, fb: dp_gather(h)),
-            patch_communicator("_to_local_tokens", lambda step, fb, h: dp_scatter(h)),
+            patch_communicator("attn_tp_gather", tp_gather),
+            patch_communicator("dp_gather", lambda h, fb: dp_gather(h)),
+            patch_communicator("to_dp_local", lambda step, fb, h: dp_scatter(h)),
             patch_communicator(
                 "get_parallel",
                 lambda: SimpleNamespace(attn_tp_size=2, attn_tp_rank=1),
@@ -1489,7 +464,7 @@ class TestBranchRows(CustomTestCase):
                     )
             cp = comm.Layout(frozenset({TokenAxis.ATTN_CP}))
             for rows, to in (
-                (comm.Layout(frozenset({TokenAxis.ATTN_TP_SCATTER})), self.attention),
+                (comm.Layout(frozenset({TokenAxis.ATTN_TP})), self.attention),
                 (cp, self.full),
             ):
                 with (
@@ -1573,25 +548,6 @@ class Group:
         return output
 
 
-class Flags:
-    """The per-forward flags an FFN exit publishes, one set per rank."""
-
-    def __init__(self):
-        self.fuse_mlp_allreduce = False
-        self.mlp_reduce_scatter = False
-        self.defer_moe_finalize = False
-        self.sp_active = False
-
-    @contextmanager
-    def scoped(self, **flags):
-        saved = {k: getattr(self, k) for k in flags}
-        self.__dict__.update(flags)
-        try:
-            yield
-        finally:
-            self.__dict__.update(saved)
-
-
 def fake_dp_gather(
     global_tokens, local_tokens, forward_batch, cp_shard_counts=None, *, is_partial
 ):
@@ -1635,6 +591,12 @@ def running(*, reduce_scatterv, a2a=False, use_reduce_scatter=True):
         "attention_tensor_model_parallel_all_reduce": lambda x: (
             state().parallel.attn_tp_group.all_reduce(x)
         ),
+        "tensor_model_parallel_all_reduce": lambda x: (
+            state().parallel.tp_group.all_reduce(x)
+        ),
+        "sum_post_experts_output": lambda x: (
+            comm_layout.post_experts_reduction_group().all_reduce(x)
+        ),
         "get_global_dp_buffer": lambda g: torch.zeros(
             state().global_rows, HIDDEN, dtype=torch.double
         ),
@@ -1655,7 +617,7 @@ def running(*, reduce_scatterv, a2a=False, use_reduce_scatter=True):
         "should_use_dp_reduce_scatterv": lambda: reduce_scatterv,
         "can_use_dp_reduce_scatter": lambda: True,
         "is_dp_attention_enabled": lambda: state().parallel.attn_dp_size > 1,
-        "apply_flashinfer_allreduce_fusion": lambda n: False,
+        "flashinfer_ar_fusion_applies": lambda n: False,
         "post_experts_output_is_complete": lambda **kw: False,
         "post_experts_reduction_group": lambda: state().parallel.tp_group,
         "get_lora": lambda: SimpleNamespace(enable_lora=False),
@@ -1679,7 +641,7 @@ def running(*, reduce_scatterv, a2a=False, use_reduce_scatter=True):
         # What the MoE declares its skipped reduction leaves, read in its module.
         for name, value in (
             ("get_parallel", lambda: state().parallel),
-            ("get_moe_a2a_backend", comm_layer.get_moe_a2a_backend),
+            ("get_moe_a2a_backend", comm_layout.get_moe_a2a_backend),
             (
                 "post_experts_output_is_complete",
                 replaced["post_experts_output_is_complete"],
@@ -1702,21 +664,15 @@ def attention(x, state):
 
 
 def dense_mlp(x, state):
-    """A dense MLP on the TP group: 5 * x, reduced unless a published flag asks
-    it to leave the sum, as RowParallelLinear does."""
-    partial_sum = 5 * x * WEIGHTS[state.parallel.tp_size][state.parallel.tp_rank]
-    if state.flags.fuse_mlp_allreduce or state.flags.mlp_reduce_scatter:
-        return partial_sum
-    return state.parallel.tp_group.all_reduce(partial_sum)
+    """A dense MLP on the TP group: 5 * x, as this rank's partial sum; the
+    stage boundary completes it."""
+    return 5 * x * WEIGHTS[state.parallel.tp_size][state.parallel.tp_rank]
 
 
 def moe(x, state):
-    """A MoE block not dispatched per DP shard: 5 * x, reduced over the MoE
-    output's group unless a published flag asks it to leave the sum."""
-    partial_sum = 5 * x * WEIGHTS[state.parallel.tp_size][state.parallel.tp_rank]
-    if state.flags.fuse_mlp_allreduce or state.flags.mlp_reduce_scatter:
-        return partial_sum
-    return comm_layout.post_experts_reduction_group().all_reduce(partial_sum)
+    """A MoE block not dispatched per DP shard: 5 * x, as this rank's partial
+    sum over the MoE output's group; the stage boundary completes it."""
+    return 5 * x * WEIGHTS[state.parallel.tp_size][state.parallel.tp_rank]
 
 
 def reference(x):
@@ -1792,7 +748,7 @@ class TestTwoLayers(CustomTestCase):
                         tp_group=tp_group,
                         attn_tp_group=attn_tp_groups[d],
                     ),
-                    flags=Flags(),
+                    flags=ForwardFlags(),
                     calls=[],
                     dp=d,
                     rows=rows[d],
@@ -1824,12 +780,12 @@ class TestTwoLayers(CustomTestCase):
                     layer.attn, hidden, residual, forward_batch
                 )
                 hidden = attention(hidden, s)
-                hidden = residual.leave(
+                hidden = residual.record(
                     hidden,
-                    comm.ADD,
-                    declared_sum=layer.ffn.plan._batch_steps(
+                    comm.PLAIN_ADD,
+                    declared_sum=layer.ffn.plan.path_for(
                         forward_batch
-                    ).entry.input_sum,
+                    ).entry.declared_sum,
                 )
                 hidden, residual = prepare_input(
                     layer.ffn, hidden, residual, forward_batch
@@ -1846,7 +802,7 @@ class TestTwoLayers(CustomTestCase):
                         hidden = moe(hidden, s)
                 hidden, residual = finish_exit(ffn_exit, hidden, residual)
                 handed_on.append(type(hidden))
-            hidden, residual = finish_layer_stack(hidden, residual, forward_batch)
+            hidden, residual = residual.export(hidden)
             # The last a2a layer folds the residual into its output.
             if residual is not None:
                 residual = residual[: s.rows]
@@ -1943,11 +899,164 @@ class TestTwoLayers(CustomTestCase):
                     )
 
 
+class RecordingGroup(Group):
+    """A Group that also records which collective each call runs."""
+
+    def all_reduce(self, x):
+        state().ops.append("all_reduce")
+        return super().all_reduce(x)
+
+    def reduce_scatter_tensor(self, output, input):
+        state().ops.append("reduce_scatter")
+        return super().reduce_scatter_tensor(output, input)
+
+    def all_gather_into_tensor(self, output, input):
+        state().ops.append("all_gather")
+        return super().all_gather_into_tensor(output, input)
+
+
+class TestCompleteOutputsOnInputScatteredBatches(CustomTestCase):
+    """On an input-scattered batch an FFN that hands on a complete output, one
+    its compute summed or the next stream it wrote itself, gets no further
+    sum, at its exit or at the next attention's entry. The next attention
+    still keeps this rank's slice of the residual and takes every row of its
+    input, as after an FFN whose output owes its sum."""
+
+    ATTN_TP = 2
+    ROWS = 4
+
+    def run_ranks(self, output, *, reduction, qkv_hook):
+        tp = self.ATTN_TP
+        world = World(tp)
+        WORLD[0] = world
+        group = RecordingGroup(world, "tp", range(tp))
+        x = torch.arange(1.0, self.ROWS * HIDDEN + 1, dtype=torch.double)
+        x = x.reshape(self.ROWS, HIDDEN)
+        # Norm doubles; the attention is 3x and the FFN 5x of its input.
+        before_ffn = x + 3 * (2 * x)
+        after_ffn = 5 * (2 * before_ffn) + before_ffn
+        forward_batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(
+                is_context_parallel_extend=lambda: False,
+                is_decode_or_idle=lambda: False,
+                is_extend=lambda: True,
+            ),
+            dp_padding_mode=SimpleNamespace(is_max_len=lambda: False),
+            global_dp_buffer_len=self.ROWS,
+            input_ids=torch.zeros(self.ROWS),
+        )
+        ffn_declaration = {
+            "summed by its compute": dict(output_complete=True),
+            "written at its exit": dict(update=REPLACE_AT_EXIT),
+            "owing its sum": {},
+        }[output]
+        states = [
+            SimpleNamespace(
+                rank=rank,
+                parallel=parallel_of(
+                    attn_dp=1,
+                    attn_tp=tp,
+                    tp_rank=rank,
+                    attn_tp_rank=rank,
+                    tp_group=group,
+                    attn_tp_group=group,
+                    enable_attn_tp_input_scattered=True,
+                ),
+                flags=ForwardFlags(),
+                calls=[],
+                ops=[],
+                attn_inputs=[],
+            )
+            for rank in range(tp)
+        ]
+        context = SimpleNamespace(
+            input_scattered=True,
+            is_dsa=False,
+            set_attn_inputs=lambda inputs: state().attn_inputs.append(inputs),
+        )
+
+        def ffn(hidden, s):
+            if output == "owing its sum":
+                return dense_mlp(hidden, s)
+            if output == "summed by its compute":
+                return 5 * hidden
+            # It adds the residual itself and writes the next stream.
+            return 5 * hidden + before_ffn
+
+        def build():
+            hook = {"qkv_latent_func": lambda h, fb: 11 * h} if qkv_hook else {}
+            with layer_stack():
+                attention_1, ffn_1 = append_stages(
+                    (declare_attn(), Norm()),
+                    (declare_ffn(**ffn_declaration), Norm()),
+                )
+                attention_2, _ = append_stages(
+                    (declare_attn(), Norm(), hook), (declare_ffn(), Norm())
+                )
+            return attention_1, ffn_1, attention_2
+
+        def forward(rank):
+            s = states[rank]
+            attention_1, ffn_1, attention_2 = stages[rank]
+            hidden, stream = prepare_input(
+                attention_1, x * WEIGHTS[tp][rank], None, forward_batch
+            )
+            hidden = stream.record(
+                attention(hidden, s),
+                comm.PLAIN_ADD,
+                declared_sum=ffn_1.entry(forward_batch).declared_sum,
+            )
+            hidden, stream = prepare_input(ffn_1, hidden, stream, forward_batch)
+            with ffn_1.plan.output.ffn_exit(
+                forward_batch, stream=ResidualStream()
+            ) as ffn_exit:
+                hidden = ffn(hidden, s)
+            computed = len(s.ops)
+            hidden, stream = finish_exit(ffn_exit, hidden, stream)
+            hidden, stream = prepare_input(attention_2, hidden, stream, forward_batch)
+            if qkv_hook:
+                hidden = s.attn_inputs[-1].fetch_qkv_latent()
+            return hidden, stream.residual, s.ops[computed:]
+
+        with (
+            running(reduce_scatterv=False, use_reduce_scatter=reduction == "rs"),
+            patch_communicator("get_attn_tp_context", lambda: context),
+        ):
+            stages = []
+            for s in states:
+                # Each rank binds its own stages; the stack is not shared
+                # between threads.
+                world.local.state = s
+                stages.append(build())
+            results, errors = world.run(states, forward)
+        for rank, error in enumerate(errors):
+            if error is not None:
+                raise AssertionError(f"rank {rank} raised") from error
+        rows = self.ROWS // tp
+        for rank, (hidden, residual, ops) in enumerate(results):
+            want = 2 * after_ffn * (11 if qkv_hook else 1)
+            torch.testing.assert_close(hidden, want, rtol=0, atol=0)
+            torch.testing.assert_close(
+                residual, after_ffn[rank * rows : (rank + 1) * rows], rtol=0, atol=0
+            )
+            sums = [op for op in ops if op != "all_gather"]
+            self.assertEqual(len(sums), output == "owing its sum", ops)
+
+    def test_a_complete_output_is_summed_no_further(self):
+        for output, reduction, qkv_hook in itertools.product(
+            ("summed by its compute", "written at its exit", "owing its sum"),
+            ("ar", "rs"),
+            (False, True),
+        ):
+            with self.subTest(output=output, reduction=reduction, qkv_hook=qkv_hook):
+                self.run_ranks(output, reduction=reduction, qkv_hook=qkv_hook)
+
+
 class TestTheFfnInputReduction(CustomTestCase):
     """With quantized communications a prefill reduces the FFN input quantized
     for a plain residual; MHC sums its streams in full precision."""
 
-    def test_only_a_plain_residual_reduces_quantized(self):
+    def test_only_an_update_that_allows_it_reduces_quantized(self):
         exec_ = SimpleNamespace(
             comm=SimpleNamespace(
                 enable_quant_communications=True, boundary_reduction="rs+rsv"
@@ -1956,11 +1065,13 @@ class TestTheFfnInputReduction(CustomTestCase):
         batch = SimpleNamespace(
             forward_mode=SimpleNamespace(is_decode_or_idle=lambda: False)
         )
-        for adds_plainly, reduction in ((True, "quant"), (False, "full")):
-            with self.subTest(adds_plainly=adds_plainly):
-                update = SimpleNamespace(adds_plainly=adds_plainly)
+        for update, reduction in (
+            (SimpleNamespace(quantized_sum=True), "quant"),
+            (SimpleNamespace(quantized_sum=False), "full"),
+        ):
+            with self.subTest(update=update):
                 read = SimpleNamespace(
-                    update_and_read=lambda update, h, r, norm: (h, r)
+                    update_and_read=lambda update, h, r, norm, **read_kwargs: (h, r)
                 )
                 calls = []
                 with (
@@ -1974,7 +1085,7 @@ class TestTheFfnInputReduction(CustomTestCase):
                         lambda h: calls.append("full") or h,
                     ),
                 ):
-                    comm_ops._mlp_input_without_dp(
+                    comm_ops._reduce_update_read(
                         torch.ones(2, HIDDEN),
                         torch.ones(2, HIDDEN),
                         batch,

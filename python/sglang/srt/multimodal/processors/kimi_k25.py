@@ -10,9 +10,7 @@ from PIL import Image
 
 from sglang.kernels.ops.mm.process import normalize_and_patchify
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import (
-    MultimodalProcessorOutput,
-)
+from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.kimi_k25 import KimiK25ForConditionalGeneration
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
@@ -27,6 +25,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
 from sglang.srt.runtime_context import get_mm
 
 _FORCE_CPU_IMAGE_PREPROCESSING = envs.SGLANG_FORCE_CPU_IMAGE_PREPROCESSING.get()
+_RESIZE_SOURCE_BATCH_BYTES = 2 * 1024**3
 
 # ---------------------------------------------------------------------------
 # GPU image preprocessing utilities (resize, pad, normalize, patchify on CUDA)
@@ -247,12 +246,35 @@ def _resize_images_by_source_shape(
             )
             continue
 
-        source_batch = torch.cat([image.unsqueeze(0) for _, image in images], dim=0)
-        resized_batch = _resize_bicubic_if_needed(
-            source_batch, target_height, target_width
-        )
-        for local_index, (index, _) in enumerate(images):
-            resized_by_index[index] = resized_batch[local_index : local_index + 1]
+        sample = images[0][1]
+        batch_size = len(images)
+        # near-native resizes retain large outputs regardless of source chunking
+        if sample.shape[-2] * sample.shape[-1] >= 4 * target_height * target_width:
+            # source concat and its fp32 conversion coexist before downsampling
+            source_bytes = sample.nbytes
+            if sample.dtype != torch.float32:
+                source_bytes += sample.numel() * 4
+            batch_size = max(1, _RESIZE_SOURCE_BATCH_BYTES // max(1, source_bytes))
+        for start in range(0, len(images), batch_size):
+            chunk = images[start : start + batch_size]
+            if len(chunk) == 1:
+                source = chunk[0][1].unsqueeze(0)
+            elif len(chunk) < len(images) and sample.dtype == torch.uint8:
+                # cast into the resize input without staging an extra raw concat
+                source = torch.empty(
+                    (len(chunk), *sample.shape),
+                    dtype=torch.float32,
+                    device=sample.device,
+                )
+                torch.stack([image for _, image in chunk], out=source)
+            else:
+                source = torch.cat([image.unsqueeze(0) for _, image in chunk], dim=0)
+            resized_batch = _resize_bicubic_if_needed(
+                source, target_height, target_width
+            )
+            del source
+            for local_index, (index, _) in enumerate(chunk):
+                resized_by_index[index] = resized_batch[local_index : local_index + 1]
 
     return [resized_by_index[index] for index, _ in indexed_images]
 
@@ -386,6 +408,20 @@ class KimiGPUProcessorWrapper:
         self.image_processor = hf_processor.image_processor
         self.tokenizer = hf_processor.tokenizer
         self.media_processor = hf_processor.media_processor
+
+    def preprocess_fingerprint_payload(self):
+        return {
+            "patch_size": self._patch_size,
+            "merge_kernel_size": self._merge_kernel_size,
+            "in_patch_limit": self._in_patch_limit,
+            "patch_limit_on_one_side": self._patch_limit_on_one_side,
+            "fixed_output_tokens": self._fixed_output_tokens,
+            "image_mean": self._image_mean,
+            "image_std": self._image_std,
+            "hf_media_config": self.media_processor.media_proc_cfg,
+            "force_cpu": _FORCE_CPU_IMAGE_PREPROCESSING,
+            "cuda_available": torch.cuda.is_available(),
+        }
 
     def __call__(self, text=None, images=None, **kwargs):
         # process_mm_data passes images via kwargs["images"]
@@ -521,6 +557,7 @@ class KimiK2_5VLImageProcessor(KimiGridMMDataMixin, SGLangBaseProcessor):
     auto_mm_processor_worker_num = 2
     auto_mm_io_worker_num = 16
     supports_mm_processor_concurrency = True
+    uses_wide_image_identity = True
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         mm_tokens = MultimodalSpecialTokens(
@@ -556,6 +593,7 @@ class KimiK2_5VLImageProcessor(KimiGridMMDataMixin, SGLangBaseProcessor):
         *args,
         **kwargs,
     ):
+        self.reject_caller_image_identity(image_data, request_obj)
         expected_image_count = len(image_data or [])
         placeholder_count = self.count_image_placeholders(
             input_text, self.mm_tokens.image_token_id

@@ -1,9 +1,13 @@
+from __future__ import annotations
+
 import ctypes
 import logging
 import os
 import tempfile
 import traceback
+import weakref
 from contextlib import contextmanager, nullcontext
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
 
@@ -16,7 +20,79 @@ from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils.common import torch_release
 
+if TYPE_CHECKING:
+    from sglang.srt.distributed.device_communicators.pynccl import PyNcclCommunicator
+    from sglang.srt.distributed.device_communicators.pynccl_wrapper import ncclWindow_t
+
 after_2_8_0 = torch_release >= (2, 8)
+
+
+class _NcclMemOwner:
+    """Exposes one ncclMemAlloc buffer to torch, which keeps this object alive
+    as long as any view of the wrapping tensor exists."""
+
+    def __init__(self, ptr: int, nbytes: int):
+        self.__cuda_array_interface__ = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (ptr, False),
+            "version": 3,
+        }
+
+
+def _release_nccl_window_buffer(
+    comm: PyNcclCommunicator, ptr: int, window: Optional[ncclWindow_t]
+) -> None:
+    # Queued communication or computation may still be touching the buffer.
+    torch.cuda.synchronize(comm.device)
+    try:
+        if window is not None:
+            comm.deregister_comm_window(window)
+    finally:
+        comm.nccl.ncclMemFree(ptr)
+
+
+def allocate_symmetric_buffer(
+    comm: PyNcclCommunicator, nbytes: int
+) -> Tuple[torch.Tensor, bool]:
+    """Zeroed uint8 tensor over ncclMemAlloc memory registered as a symmetric
+    window on ``comm`` (a collective call), and whether NCCL returned a window.
+
+    Every rank must request the same size and use matching offsets for views.
+    This allocation is independent of the shared symmetric memory pool and
+    --enable-symm-mem. It is deregistered and freed when the last view dies.
+    The returned flag means a symmetric window only on NCCL >= 2.29.2.
+    """
+    with torch.cuda.device(comm.device):
+        ptr = comm.nccl.ncclMemAlloc(nbytes)
+        window = None
+        release = None
+        try:
+            window = comm.register_comm_window_raw(ptr, nbytes)
+            # NCCL >= 2.29.2 returns NULL when the comm has no symmetric memory
+            # support, usually because NCCL runs without cuMem (ncclMemAlloc is
+            # then a cudaMalloc); 2.28.x returns a local-registration handle.
+            window = window if window.value else None
+            owner = _NcclMemOwner(ptr, nbytes)
+            release = weakref.finalize(
+                owner, _release_nccl_window_buffer, comm, ptr, window
+            )
+            # The process teardown reclaims the memory; NCCL may already be gone.
+            release.atexit = False
+            buf = torch.as_tensor(owner)
+            buf.zero_()
+        except BaseException:
+            try:
+                if release is None:
+                    _release_nccl_window_buffer(comm, ptr, window)
+                else:
+                    # Calling the finalizer also disables later GC cleanup.
+                    release()
+            except Exception:
+                logger.exception("Failed to release NCCL buffer after setup failure")
+            raise
+    return buf, window is not None
+
 
 # C++ source for the NCCL allocator plugin
 # Key design:
@@ -151,7 +227,7 @@ _graph_mem_pool = None
 _graph_pool_id = None
 _use_dedicated_graph_mem_pool = False
 _defer_graph_registration = False
-_deferred_graph_comm_ptrs = []
+_deferred_graph_contexts = {}
 _cur_device = None
 _active_symmetric_memory_context = None
 
@@ -253,7 +329,7 @@ def defer_symmetric_memory_graph_registration(
     enabled: bool,
 ):
     """Prime graph-private segments, then register them outside capture."""
-    global _defer_graph_registration, _deferred_graph_comm_ptrs
+    global _defer_graph_registration, _deferred_graph_contexts
 
     if (
         not enabled
@@ -264,20 +340,29 @@ def defer_symmetric_memory_graph_registration(
         return
 
     assert not _defer_graph_registration
-    _deferred_graph_comm_ptrs = []
+    _deferred_graph_contexts = {}
     _defer_graph_registration = True
     try:
         yield True
         _defer_graph_registration = False
-        for comm_ptr in _deferred_graph_comm_ptrs:
-            result = _register_func(comm_ptr)
-            assert result == 0, (
-                "nccl_allocator_register_segments_with_comm failed after "
-                f"priming the CUDA graph pool with return code: {result}"
-            )
+        for context in _deferred_graph_contexts.values():
+            context._register_segments_for_comm()
     finally:
         _defer_graph_registration = False
-        _deferred_graph_comm_ptrs = []
+        _deferred_graph_contexts = {}
+
+
+# The context whose segments are being registered with NCCL right now. The
+# registration has no timeout of its own, so the scheduler watchdog reads this
+# to name a stall inside it.
+_registering_context: Optional[SymmetricMemoryContext] = None
+
+
+def describe_registration_in_progress() -> Optional[str]:
+    ctx = _registering_context
+    if ctx is None:
+        return None
+    return f"comm={ctx._comm_ptr} group={ctx.group_coordinator.unique_name}"
 
 
 class SymmetricMemoryContext:
@@ -296,13 +381,11 @@ class SymmetricMemoryContext:
 
         # Get comm ptr for tracking registrations
         # Use the comm pointer value as unique identifier
-        self._comm_ptr = self.group_coordinator.pynccl_comm.comm.value
+        self._comm_ptr = group_coordinator.require_pynccl_comm(
+            "Symmetric memory"
+        ).comm.value
 
     def __enter__(self):
-        assert self.group_coordinator.pynccl_comm is not None, (
-            f"Symmetric memory requires pynccl to be enabled in group '{self.group_coordinator.unique_name}'"
-        )
-
         self.resume()
         return self
 
@@ -339,12 +422,7 @@ class SymmetricMemoryContext:
                 "graph_pool_id is not set under graph capture"
             )
             # Pause graph memory pool to use symmetric memory with cuda graph
-            if after_2_8_0:
-                torch._C._cuda_endAllocateToPool(_cur_device, _graph_pool_id)
-            else:
-                torch._C._cuda_endAllocateCurrentStreamToPool(
-                    _cur_device, _graph_pool_id
-                )
+            torch._C._cuda_endAllocateToPool(_cur_device, _graph_pool_id)
 
         torch._C._cuda_beginAllocateCurrentThreadToPool(
             self._device_index, self._pool_id
@@ -363,14 +441,19 @@ class SymmetricMemoryContext:
         3. Thread-safe access to the segment registry
         """
 
+        global _registering_context
+
         if self.is_graph_capture and _defer_graph_registration:
-            if self._comm_ptr not in _deferred_graph_comm_ptrs:
-                _deferred_graph_comm_ptrs.append(self._comm_ptr)
+            _deferred_graph_contexts.setdefault(self._comm_ptr, self)
             return
 
+        _registering_context = self
         # Call C++ API to register all segments with this comm
         # C++ layer tracks per-comm registration state internally
-        result = _register_func(self._comm_ptr)
+        try:
+            result = _register_func(self._comm_ptr)
+        finally:
+            _registering_context = None
         assert result == 0, (
             f"nccl_allocator_register_segments_with_comm failed with return code: {result}"
         )

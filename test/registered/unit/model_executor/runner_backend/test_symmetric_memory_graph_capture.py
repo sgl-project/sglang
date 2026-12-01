@@ -9,7 +9,6 @@ from unittest import mock
 import torch
 
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
-from sglang.srt.model_executor.runner_backend import base_cuda_graph_backend as base
 from sglang.srt.model_executor.runner_backend import (
     breakable_cuda_graph_backend as breakable,
 )
@@ -17,6 +16,7 @@ from sglang.srt.model_executor.runner_backend import full_cuda_graph_backend as 
 from sglang.srt.model_executor.runner_backend import (
     tc_piecewise_cuda_graph_backend as piecewise,
 )
+from sglang.srt.model_executor.runner_backend_utils import symmetric_memory as symm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -40,18 +40,21 @@ class TestSymmetricMemoryGraphCapture(CustomTestCase):
                     )
                 )
                 with (
-                    mock.patch.object(base, "is_cuda", return_value=cuda),
                     mock.patch.object(
-                        base, "is_symmetric_memory_enabled", return_value=enabled
+                        symm, "get_parallel", return_value=runner.model_runner
+                    ),
+                    mock.patch.object(symm, "is_cuda", return_value=cuda),
+                    mock.patch.object(
+                        symm, "is_symmetric_memory_enabled", return_value=enabled
                     ),
                 ):
                     routing = cuda and enabled and world_size > 1
                     self.assertEqual(
-                        base.should_use_dedicated_symmetric_memory_graph_pool(runner),
+                        symm.should_use_dedicated_symmetric_memory_graph_pool(runner),
                         routing,
                     )
                     self.assertEqual(
-                        base.should_prime_symmetric_memory_graph(runner),
+                        symm.should_prime_symmetric_memory_graph(runner),
                         routing and speculative,
                     )
 
@@ -102,6 +105,8 @@ class TestSymmetricMemoryGraphCapture(CustomTestCase):
                         _outputs={},
                         _capture_inputs={},
                         _debug_eager=False,
+                        _hicache_graph_events=None,
+                        _segment_capture=None,
                         deduped_cuda_graph=None,
                         _shared_output_buffer=torch.empty((1, 2)),
                         _output_rows=lambda out, size: size,
@@ -136,6 +141,7 @@ class TestSymmetricMemoryGraphCapture(CustomTestCase):
                                 mock.patch.object(
                                     module,
                                     "BreakableCUDAGraphCapture",
+                                    autospec=True,
                                     side_effect=lambda **kwargs: (
                                         contextlib.nullcontext()
                                     ),
