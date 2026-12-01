@@ -419,6 +419,7 @@ def forward_dsa_prepare_npu(
     dynamic_scale = None
     # Resolved here so the core can read the cached plan back.
     get_dsa_token_shard_plan(forward_batch)
+    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
     mla_preprocess_used = (
         is_mla_preprocess_enabled()
         and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
@@ -461,8 +462,6 @@ def forward_dsa_prepare_npu(
                 m.alt_stream.wait_stream(torch.npu.current_stream())
                 with torch.npu.stream(m.alt_stream):
                     q = m.q_b_proj(q_lora)[0].view(-1, m.num_local_heads, m.qk_head_dim)
-                    # record q to ensure memory space will not be released
-                    q.record_stream(m.alt_stream)
                     q_event = m.alt_stream.record_event()
             else:
                 q = m.q_b_proj(q_lora)[0].view(-1, m.num_local_heads, m.qk_head_dim)
@@ -471,9 +470,16 @@ def forward_dsa_prepare_npu(
                 [m.kv_lora_rank, m.qk_rope_head_dim], dim=-1
             )
             k_nope = m.kv_a_layernorm(k_nope)
-            # main stream waits for the completion of the event on the alt stream to ensure data dependency is complete
             if q_event is not None:
-                torch.npu.current_stream().wait_event(q_event)
+                forward_stream = torch.npu.current_stream()
+                forward_stream.wait_event(q_event)
+                use_packed_copy_sfa = (
+                    not forward_batch.forward_mode.is_extend_without_speculative()
+                    and getattr(backend, "use_fused_sparse_kv", False)
+                    and backend.sparse_kv_manager.budget.packed_c8
+                )
+                # The split and projection below read the auxiliary-stream query.
+                q.record_stream(forward_stream if use_packed_copy_sfa else m.alt_stream)
         else:
             if (
                 fused_qkv_a_proj_out.shape[0] < 65535
@@ -534,7 +540,6 @@ def forward_dsa_prepare_npu(
                 latent_cache, forward_batch, k_nope, k_pe
             )
 
-    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
     if not m.skip_topk or (m.is_nextn and prev_topk_indices is None):
         topk_indices = m.indexer(
             hidden_states,
