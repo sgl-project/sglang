@@ -121,6 +121,7 @@ class NonCudaDecoderMixin:
         super().refresh_mhc_norm_weight_cache()
         self.local_boundary = None
         self.next_boundary = None
+        self.__dict__.pop("_mega_closed_seam", None)
 
     @cached_property
     def _mega_mhc_on_decode(self) -> bool:

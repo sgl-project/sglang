@@ -11,7 +11,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 register_cpu_ci(est_time=18, suite="base-a-test-cpu")
 maybe_stub_sgl_kernel()
 
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
 from sglang.srt.speculative.ngram_worker import (
@@ -113,9 +113,7 @@ class TestNgramWorkerPrompt(CustomTestCase):
         other = Req("text", "", array("q", [30, 31, 32, 33]), SamplingParams())
 
         # Middle chunk: skip batch.chunked_req so only the completed req is inserted.
-        worker._insert_extend_prompt_tails(
-            SimpleNamespace(reqs=[req, other], chunked_req=req)
-        )
+        worker.insert_prompt_tails(SimpleNamespace(reqs=[req, other], chunked_req=req))
         worker.ngram_corpus.synchronize()
         self.assertIn(
             32, worker.ngram_corpus.batch_get(["other-mid"], [[30, 31]], [2])[0]
@@ -125,9 +123,7 @@ class TestNgramWorkerPrompt(CustomTestCase):
         )
 
         # Final chunk: unpadded prompt tail + output_ids inserted in order, bounded to window.
-        worker._insert_extend_prompt_tails(
-            SimpleNamespace(reqs=[req, other], chunked_req=None)
-        )
+        worker.insert_prompt_tails(SimpleNamespace(reqs=[req, other], chunked_req=None))
         worker.ngram_corpus.synchronize()
         cross_boundary = worker.ngram_corpus.batch_get(
             ["req-boundary"], [[20, 21]], [2]
