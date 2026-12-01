@@ -137,14 +137,23 @@ class TestC128Storage(CustomTestCase):
         self.assertEqual([c.args for c in pool.alloc.call_args_list], [(32,), (32,)])
         self.component.cache.evict_host.assert_called_once_with(32, C128)
 
-    def test_commit_publishes_on_inserted_leaf(self):
-        target = self._node()
-        target.component_data[C128].host_value = None
+    def _two_page_prefetch_path(self):
+        first = self._node(start=16, end=32, slots=16)
+        target = self._node(start=32, end=48, slots=16)
+        target.parent = first
+        target.component_data[C128].host_value = torch.arange(16, 32)
         self.component.tree_core.node_by_id.return_value = target
+        return first.parent, (first, target)
+
+    def test_commit_publishes_each_page_at_its_endpoint(self):
+        anchor, nodes = self._two_page_prefetch_path()
+        target = nodes[-1]
+        for node in nodes:
+            node.component_data[C128].host_value = None
         indices = torch.arange(64, 96)
         actions = []
         self.component._commit_prefetch(
-            self._node(),
+            anchor,
             [PoolTransfer(name=POOL, host_indices=indices)],
             cache_actions=actions,
             insert_result=SimpleNamespace(inserted_host_node=target.id),
@@ -152,28 +161,29 @@ class TestC128Storage(CustomTestCase):
             pool_storage_result=PoolTransferResult(32, {POOL: 2}),
         )
         self.component.tree_core.node_by_id.assert_called_once_with(target.id)
-        published = target.component_data[C128].host_value
-        self.assertTrue(torch.equal(published, indices))
-        self.assertNotEqual(published.data_ptr(), indices.data_ptr())
+        for node, page in zip(nodes, indices.split(16), strict=True):
+            published = node.component_data[C128].host_value
+            self.assertTrue(torch.equal(published, page))
+            self.assertNotEqual(published.data_ptr(), page.data_ptr())
         self.assertEqual(actions, [])
-        self.lru.insert_mru.assert_called_once_with(target)
-        updates = self.component.tree_core._update_evictable_leaf_sets.call_args_list
-        self.assertEqual(len(updates), 2)
-        self.assertIs(updates[0].args[0], target)
-        self.assertIs(updates[1].args[0], target.parent)
+        self.assertCountEqual(
+            [id(call.args[0]) for call in self.lru.insert_mru.call_args_list],
+            [id(node) for node in nodes],
+        )
 
     def test_commit_releases_unpublishable_slots_once(self):
         for reason in ("partial", "no_result", "no_target", "duplicate"):
             with self.subTest(reason=reason):
-                target = self._node()
-                original = target.component_data[C128].host_value
+                anchor, nodes = self._two_page_prefetch_path()
+                target = nodes[-1]
                 if reason != "duplicate":
-                    target.component_data[C128].host_value = None
-                self.component.tree_core.node_by_id.return_value = target
+                    for node in nodes:
+                        node.component_data[C128].host_value = None
+                original = [node.component_data[C128].host_value for node in nodes]
                 indices = torch.arange(64, 96)
                 actions = []
                 self.component._commit_prefetch(
-                    self._node(),
+                    anchor,
                     [PoolTransfer(name=POOL, host_indices=indices)],
                     cache_actions=actions,
                     insert_result=(
@@ -192,11 +202,19 @@ class TestC128Storage(CustomTestCase):
                 self.assertEqual(len(actions), 1)
                 self.assertIsInstance(actions[0], FreeComponentHostSlot)
                 self.assertEqual(actions[0].component_type, C128)
-                self.assertIs(actions[0].host_indices[0], indices)
-                if reason == "duplicate":
-                    self.assertIs(target.component_data[C128].host_value, original)
-                else:
-                    self.assertIsNone(target.component_data[C128].host_value)
+                controller = MagicMock()
+                self.component.cache.cache_controller = controller
+                self.component.apply_component_action(actions[0])
+                controller.append_host_mem_release.assert_called_once()
+                transfers = controller.append_host_mem_release.call_args.kwargs[
+                    "extra_pools"
+                ]
+                for transfer in transfers:
+                    self.assertEqual(transfer.name, POOL)
+                released = torch.cat([transfer.host_indices for transfer in transfers])
+                self.assertCountEqual(released.tolist(), indices.tolist())
+                for node, original_page in zip(nodes, original, strict=True):
+                    self.assertIs(node.component_data[C128].host_value, original_page)
         self.lru.insert_mru.assert_not_called()
         self.component.tree_core._update_evictable_leaf_sets.assert_not_called()
 
