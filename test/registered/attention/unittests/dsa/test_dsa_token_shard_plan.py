@@ -34,6 +34,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     NPUDecodeContextParallelMetadata,
 )
@@ -46,6 +47,7 @@ from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_redistribute_heads,
     dsa_token_shard_restore_tokens,
     dsa_token_shard_slice,
+    select_dsa_cp_token_sharded,
 )
 from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import (
     cumulative,
@@ -197,6 +199,32 @@ class TestTokenShardUnderDcp(CustomTestCase):
         self.assertIsNone(
             self._plan(dcp_enabled=True, metadata=cropped, num_requests=2)
         )
+
+    def test_opt_in_selects_rebuild_for_gathered_dcp_extend(self):
+        # Plan admission alone is not enough: this selector stamps the metadata
+        # flag that switches the residual stream to reduce-scatter.
+        metadata = NPUDecodeContextParallelMetadata(extend_gather_plan=object())
+        batch = types.SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            extend_seq_lens_cpu=[16384],
+            extend_prefix_lens_cpu=[0],
+            input_ids=torch.zeros(16384, dtype=torch.int64),
+            attn_cp_metadata=None,
+            attn_dcp_metadata=metadata,
+        )
+        with (
+            envs.SGLANG_NPU_ENABLE_DSA_CP_TOKEN_SHARDED.override(True),
+            get_parallel().override(attn_tp_size=16, attn_tp_rank=3, dcp_enabled=True),
+            mock.patch(
+                "sglang.srt.layers.logits_processor.extend_reads_input_logprobs",
+                return_value=False,
+            ),
+            mock.patch(
+                "sglang.srt.model_executor.runner.get_is_capture_mode",
+                return_value=False,
+            ),
+        ):
+            self.assertTrue(select_dsa_cp_token_sharded(batch))
 
 
 class TestDcpTokenShardValidation(CustomTestCase):
