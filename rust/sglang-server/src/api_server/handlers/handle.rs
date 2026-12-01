@@ -313,8 +313,11 @@ impl CoreHandle {
         self.inner.drain.report_scheduler_idle(idle);
     }
 
-    pub(crate) fn tracks_scheduler_idle(&self) -> bool {
-        self.inner.drain.tracks_scheduler_idle()
+    pub(crate) fn finish_scheduler_poll(
+        &self,
+        guards: impl Iterator<Item = crate::utils::inflight::InFlight>,
+    ) -> Option<bool> {
+        self.inner.drain.finish_scheduler_poll(guards)
     }
 
     /// Set the graceful-close timeout once, at boot; the first value wins.

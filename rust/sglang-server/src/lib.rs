@@ -295,16 +295,23 @@ impl Server {
     /// idle report while popped generations still hold their pipeline guards.
     #[pyo3(signature = (max = 256))]
     pub fn recv_requests(&self, py: Python<'_>, max: usize) -> PyResult<Vec<IngressRequest>> {
-        self.rt
-            .recv_requests(max)
+        Ok(self.recv_requests_with_drain_state(py, max)?.0)
+    }
+
+    /// Return the last reported idle value during an active P/D drain. Other
+    /// polls return None and need no scheduler-idle check.
+    pub fn recv_requests_with_drain_state(
+        &self,
+        py: Python<'_>,
+        max: usize,
+    ) -> PyResult<(Vec<IngressRequest>, Option<bool>)> {
+        let (requests, previous_idle) = self.rt.recv_requests(max);
+        let requests = requests
             .into_iter()
             .map(|req| {
                 let crate::message::request::SchedulerRequest {
-                    header,
-                    buffers,
-                    pipeline_guard,
+                    header, buffers, ..
                 } = req;
-                drop(pipeline_guard);
                 Ok(IngressRequest {
                     header: PyBytes::new(py, &header).unbind(),
                     buffers: buffers
@@ -313,17 +320,8 @@ impl Server {
                         .collect::<PyResult<_>>()?,
                 })
             })
-            .collect()
-    }
-
-    /// Return the state needed for an opt-in P/D idle poll with its requests.
-    pub fn recv_requests_with_drain_state(
-        &self,
-        py: Python<'_>,
-        max: usize,
-    ) -> PyResult<(Vec<IngressRequest>, u8)> {
-        let requests = self.recv_requests(py, max)?;
-        Ok((requests, self.rt.drain_state()))
+            .collect::<PyResult<_>>()?;
+        Ok((requests, previous_idle))
     }
 
     /// Park up to `timeout_ms` for an incoming request so the idle scheduler loop

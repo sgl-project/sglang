@@ -93,27 +93,15 @@ impl DrainState {
     /// Invalidates any prior scheduler-idle report so a normal P/D drain must
     /// observe a fresh idle after this work.
     pub(crate) fn track(self: &Arc<Self>) -> InFlight {
-        // There is no idle report to invalidate before the drain starts.
-        // A count published concurrently with begin is visible to its latch
-        // check. A generation checks the latch after taking its guard.
-        if !self.requires_scheduler_idle {
-            return self.in_flight.track();
+        // Publish the count before observing drain state. A concurrent begin
+        // either sees the guard or the caller observes the completed latch.
+        let guard = self.in_flight.track();
+        if self.requires_scheduler_idle && self.is_draining() {
+            let mut admission = self.admission.lock().expect("P/D drain admission lock");
+            admission.quiescence_deadline = None;
+            self.invalidate_scheduler_idle();
         }
-        let tracked = if !self.is_draining() {
-            let guard = self.in_flight.track();
-            if !self.is_draining() {
-                return guard;
-            }
-            Some(guard)
-        } else {
-            None
-        };
-        // If begin raced the fast path, join the admission lock before the
-        // caller checks the latch. Keep the already acquired guard alive.
-        let mut admission = self.admission.lock().expect("P/D drain admission lock");
-        admission.quiescence_deadline = None;
-        self.invalidate_scheduler_idle();
-        tracked.unwrap_or_else(|| self.in_flight.track())
+        guard
     }
 
     /// Start draining (idempotent); `force` skips the wait for in-flight
@@ -186,7 +174,34 @@ impl DrainState {
         }
     }
 
-    pub(crate) fn tracks_scheduler_idle(&self) -> bool {
+    /// Invalidate a stale idle report before releasing the guards popped from
+    /// the scheduler ring. Return the current report to the scheduler so it
+    /// only has to cross the language boundary when the observed value changes.
+    pub(crate) fn finish_scheduler_poll(
+        &self,
+        mut guards: impl Iterator<Item = InFlight>,
+    ) -> Option<bool> {
+        if !self.requires_scheduler_idle {
+            return None;
+        }
+        let first = guards.next();
+        let previous_idle = self.tracks_scheduler_idle().then(|| {
+            if first.is_some() {
+                self.scheduler_idle.store(false, Ordering::SeqCst);
+                false
+            } else {
+                self.scheduler_idle.load(Ordering::SeqCst)
+            }
+        });
+        // Popped guards keep the count above zero until after invalidation.
+        if let Some(first) = first {
+            self.in_flight
+                .release_batch(std::iter::once(first).chain(guards));
+        }
+        previous_idle
+    }
+
+    fn tracks_scheduler_idle(&self) -> bool {
         self.requires_scheduler_idle && self.is_draining() && !self.is_latched()
     }
 
@@ -443,6 +458,29 @@ mod tests {
         unhealthy.begin(false);
         unhealthy.set_unhealthy(true);
         assert_eq!(settles(unhealthy.ended()).await, Some(DrainEnd::Forced));
+    }
+
+    #[tokio::test]
+    async fn scheduler_poll_batches_guards_without_releasing_other_work() {
+        let state = Arc::new(DrainState::new(true, DEFAULT_PD_QUIESCENCE_TIMEOUT));
+        let foreign = Arc::new(InFlightCount::default());
+        let foreign_client = foreign.track();
+        let client = state.track();
+        let popped = [state.track(), foreign.track(), state.track()];
+        assert_eq!(state.finish_scheduler_poll(std::iter::empty()), None);
+        state.begin(false);
+        state.report_scheduler_idle(true);
+        assert_eq!(state.finish_scheduler_poll(popped.into_iter()), Some(false));
+        assert_eq!(state.in_flight.get(), 1);
+        assert_eq!(foreign.get(), 1);
+        drop(foreign_client);
+        assert_eq!(foreign.get(), 0);
+        drop(client);
+        assert_eq!(settles(state.ended()).await, None);
+        state.report_scheduler_idle(true);
+        assert_eq!(state.finish_scheduler_poll(std::iter::empty()), Some(true));
+        assert_eq!(settles(state.ended()).await, Some(DrainEnd::Drained));
+        assert_eq!(state.finish_scheduler_poll(std::iter::empty()), None);
     }
 
     /// An orphan pipeline guard (reader dropped while the request is still on

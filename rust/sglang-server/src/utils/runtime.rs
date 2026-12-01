@@ -220,17 +220,17 @@ impl Runtime {
 
     /// Start a scheduler intake poll before releasing any pipeline guards.
     /// Python may report idle again only after an empty, fully-idle poll.
-    pub fn recv_requests(&self, max: usize) -> Vec<crate::message::request::SchedulerRequest> {
-        // Popped requests still hold their pipeline guards until this returns.
-        let requests = self.to_scheduler_rx.drain(max);
-        if self.core.tracks_scheduler_idle()
-            && requests
-                .iter()
-                .any(|request| request.pipeline_guard.is_some())
-        {
-            self.core.report_scheduler_idle(false);
-        }
-        requests
+    pub fn recv_requests(
+        &self,
+        max: usize,
+    ) -> (Vec<crate::message::request::SchedulerRequest>, Option<bool>) {
+        let mut requests = self.to_scheduler_rx.drain(max);
+        let previous_idle = self.core.finish_scheduler_poll(
+            requests
+                .iter_mut()
+                .filter_map(|request| request.pipeline_guard.take()),
+        );
+        (requests, previous_idle)
     }
 
     /// Python's `--warmups` finished (see [`CoreHandle::finish_custom_warmups`]).
@@ -966,13 +966,14 @@ mod tests {
                 .is_err()
         }));
 
-        let pending = rt.recv_requests(256);
+        let (pending, previous_idle) = rt.recv_requests(256);
+        assert!(!pending.is_empty());
         assert!(
             pending
                 .iter()
-                .any(|request| request.pipeline_guard.is_some())
+                .all(|request| request.pipeline_guard.is_none())
         );
-        drop(pending);
+        assert_eq!(previous_idle, Some(false));
         // Reproduce Python processing the nonempty poll: no fresh idle ack.
         assert!(client.block_on(async {
             tokio::time::timeout(std::time::Duration::from_millis(100), rt.core.drain_ended())
@@ -987,11 +988,7 @@ mod tests {
             "",
         ));
         assert!(route.starts_with("HTTP/1.1 503"), "{route}");
-        assert!(
-            !rt.recv_requests(256)
-                .iter()
-                .any(|request| request.pipeline_guard.is_some())
-        );
+        assert_eq!(rt.recv_requests(256).1, Some(false));
         rt.report_scheduler_idle(true);
         wait_drain_complete(&rt);
     }

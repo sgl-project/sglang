@@ -19,7 +19,46 @@ impl InFlightCount {
     /// Count one unit of work until the guard drops.
     pub fn track(self: &Arc<Self>) -> InFlight {
         self.count.fetch_add(1, Ordering::SeqCst);
-        InFlight(self.clone())
+        InFlight(Some(self.clone()))
+    }
+
+    fn release(&self, units: usize) {
+        if self.count.fetch_sub(units, Ordering::SeqCst) == units
+            && self.notify_on_empty.load(Ordering::SeqCst)
+        {
+            self.empty.notify_waiters();
+        }
+    }
+
+    /// Release a scheduler poll's guards with one counter update. A guard from
+    /// a different owner retains its normal drop behavior.
+    pub(crate) fn release_batch(self: &Arc<Self>, guards: impl Iterator<Item = InFlight>) {
+        // Keep consumed units owned even if the iterator unwinds.
+        struct Batch<'a> {
+            owner: &'a InFlightCount,
+            units: usize,
+        }
+        impl Drop for Batch<'_> {
+            fn drop(&mut self) {
+                if self.units != 0 {
+                    self.owner.release(self.units);
+                }
+            }
+        }
+        let mut batch = Batch {
+            owner: self,
+            units: 0,
+        };
+        for mut guard in guards {
+            if guard
+                .0
+                .as_ref()
+                .is_some_and(|owner| Arc::ptr_eq(owner, self))
+            {
+                guard.0.take();
+                batch.units += 1;
+            }
+        }
     }
 
     pub fn notify_on_empty(&self) {
@@ -37,22 +76,20 @@ impl InFlightCount {
 
 /// One unit of in-flight work. Dropping the last one wakes the drain waiters
 /// after [`InFlightCount::notify_on_empty`] has enabled notifications.
-pub struct InFlight(Arc<InFlightCount>);
+pub struct InFlight(Option<Arc<InFlightCount>>);
 
 impl std::fmt::Debug for InFlight {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InFlight")
-            .field("count", &self.0.get())
+            .field("count", &self.0.as_ref().map(|owner| owner.get()))
             .finish()
     }
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        if self.0.count.fetch_sub(1, Ordering::SeqCst) == 1
-            && self.0.notify_on_empty.load(Ordering::SeqCst)
-        {
-            self.0.empty.notify_waiters();
+        if let Some(owner) = &self.0 {
+            owner.release(1);
         }
     }
 }
