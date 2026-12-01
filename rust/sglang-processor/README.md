@@ -203,18 +203,21 @@ over the images in `tests/fixtures/mm_parity/images/`.
 
 ### Experimental native audio validation
 
-`api.v1 Generate.audio_data` accepts a single 16 kHz mono PCM16 WAV up to
-30 seconds on the opt-in Qwen3-ASR profile. Use one GPU and a unified server.
+Native gRPC `Generate.audio_data` and the Rust HTTP generate route accept a
+single 16 kHz mono PCM16 WAV up to 30 seconds on the opt-in Qwen3-ASR
+profile. Use a unified single-node server with TP, PP, and DP all set to 1.
+The native launch requires the supported Whisper extractor and tokenizer
+markers, with no `--mm-process-config` or processor override.
 The profile is a pinned validation dependency built over the
 [shared audio primitives](https://github.com/ai-dynamo/frontend-crates/pull/619).
 The shared family owns features, mask, token expansion and positions. SGLang
 provides media admission, prefetch, and the worker-to-scheduler handoff.
 
-From `rust/`, run the processor tests and the scheduler handoff test on Linux CPU:
+From `rust/`, run the processor and worker buffer tests on Linux CPU:
 
 ```sh
 cargo test --locked -p sglang-processor --test qwen3_asr --test mm_parity
-cargo test --locked -p sglang-server --lib native_audio_request_reaches_the_scheduler_ring
+cargo test --locked -p sglang-server --lib native_audio_expansion_and_positions_reach_worker_buffers
 ```
 
 For a serving check, use an installed SGLang GPU environment and run from the

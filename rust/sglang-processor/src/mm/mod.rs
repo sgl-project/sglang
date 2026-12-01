@@ -5,7 +5,6 @@ mod video;
 use dynamo_multimodal::audio::decode::{DecodeLimits as AudioDecodeLimits, decode_wav_pcm16};
 use dynamo_multimodal::image::decode::{DecodeLimits, decode_rgb};
 use dynamo_multimodal::image::resize::Resample;
-use dynamo_multimodal::models::qwen3_asr::MAX_SAMPLES;
 use dynamo_multimodal::processor::{
     DecodedMedia, MmFamilyProcessor, Modality, NamedTensors, PositionOutput, ProcessedItem, Tensor,
     TextEncoder,
@@ -94,15 +93,9 @@ impl MmProcessor {
         &self,
         input_ids: &[i32],
         bytes: &[u8],
+        limits: &AudioDecodeLimits,
     ) -> Result<MmOutput, ProcessorError> {
-        let decoded = decode_wav_pcm16(
-            bytes,
-            &AudioDecodeLimits {
-                max_bytes: 1024 * 1024,
-                max_frames: MAX_SAMPLES,
-            },
-        )
-        .map_err(mm_error)?;
+        let decoded = decode_wav_pcm16(bytes, limits).map_err(mm_error)?;
         self.expand(
             input_ids,
             std::iter::once(Ok(MmDecoded {

@@ -4,7 +4,8 @@
 
 use sglang_processor::MmProcessor;
 use sglang_processor::dynamo_multimodal::{
-    models::qwen3_asr::Qwen3AsrSpec,
+    audio::decode::DecodeLimits,
+    models::qwen3_asr::{MAX_SAMPLES, Qwen3AsrSpec},
     processor::{PositionOutput, TensorData},
     registry::ProcessorSpec,
 };
@@ -42,7 +43,11 @@ fn wav_uses_the_shared_family_and_expands_the_prompt() {
     .unwrap();
     let prompt = [7, 1, 2, 3, 9];
     let audio = wav(16000, 16_001);
-    let output = processor.process_audio(&prompt, &audio).unwrap();
+    let limits = DecodeLimits {
+        max_bytes: 1 << 20,
+        max_frames: MAX_SAMPLES,
+    };
+    let output = processor.process_audio(&prompt, &audio, &limits).unwrap();
     assert_eq!(
         output.input_ids,
         [&prompt[..2], &[2; 14], &prompt[3..]].concat()
@@ -70,7 +75,15 @@ fn wav_uses_the_shared_family_and_expands_the_prompt() {
     assert!(mask[..101].iter().all(|&value| value == 1));
     assert!(mask[101..].iter().all(|&value| value == 0));
 
-    assert!(processor.process_audio(&prompt, b"bad WAV").is_err());
-    assert!(processor.process_audio(&prompt, &wav(8000, 1000)).is_err());
-    assert!(processor.process_audio(&[1, 3], &audio).is_err());
+    assert!(
+        processor
+            .process_audio(&prompt, b"bad WAV", &limits)
+            .is_err()
+    );
+    assert!(
+        processor
+            .process_audio(&prompt, &wav(8000, 1000), &limits)
+            .is_err()
+    );
+    assert!(processor.process_audio(&[1, 3], &audio, &limits).is_err());
 }

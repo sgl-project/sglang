@@ -21,6 +21,7 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.rust_server.multimodal import (  # noqa: E402
+    RustMmAudioSpec,
     RustMmProcessor,
     RustMmSpec,
 )
@@ -137,7 +138,7 @@ class TestWrapEncoded(CustomTestCase):
 
 
 class TestWrapEncodedAudio(CustomTestCase):
-    def test_wraps_audio_mask_and_token_ids_without_a_vision_spec(self):
+    def test_wraps_native_audio_projection_and_positions(self):
         import torch
 
         feature = np.zeros((1, 128, 2), dtype=np.float32)
@@ -158,18 +159,22 @@ class TestWrapEncodedAudio(CustomTestCase):
                                 "auxiliary_tensor_names": ["feature_attention_mask"],
                             }
                         ],
-                        "token_ids": {
-                            "audio_start_id": 31,
-                            "audio_token_id": 32,
-                            "audio_end_id": 33,
-                        },
-                        "mrope_delta": None,
+                        "token_ids": None,
+                        "mrope_delta": 0,
                     }
                 ),
                 dtype=np.uint8,
             ),
+            "mm.mrope": np.tile(np.arange(6, dtype=np.int64), (3, 1)),
         }
-        output = RustMmProcessor.wrap_encoded(None, buffers)
+        spec = RustMmAudioSpec(
+            max_frames=480_000,
+            max_bytes=1 << 20,
+            audio_start_id=31,
+            audio_token_id=32,
+            audio_end_id=33,
+        )
+        output = RustMmProcessor.wrap_encoded(spec, buffers)
         (item,) = output.mm_items
         self.assertEqual(item.modality, Modality.AUDIO)
         self.assertEqual(item.offsets, [(2, 3)])
@@ -182,7 +187,8 @@ class TestWrapEncodedAudio(CustomTestCase):
             (output.audio_start_id, output.audio_token_id, output.audio_end_id),
             (31, 32, 33),
         )
-        self.assertIsNone(output.mrope_positions)
+        self.assertEqual(output.mrope_positions.tolist(), [list(range(6))] * 3)
+        self.assertEqual(output.mrope_position_delta.item(), 0)
 
 
 class FakeShmBuffer:

@@ -6,11 +6,10 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use sglang_mm::pipeline::{Tensor, TensorData};
 use sglang_processor::MmOutput;
+use sglang_processor::dynamo_multimodal::audio::decode::DecodeLimits as AudioDecodeLimits;
 use sglang_processor::dynamo_multimodal::processor::{self as dynamo, PositionOutput};
 
-use super::encoded::{
-    MRope, MmEncodedEntry, MmEncodedItem, MmMeta, MmMetaValue, MmModality, MmTokenIds,
-};
+use super::encoded::{MRope, MmEncodedEntry, MmEncodedItem, MmMeta, MmMetaValue, MmModality};
 use crate::message::buffers::{Buffer, BufferData, BufferStore, ExternalBuffer};
 use crate::message::config::MmSpec;
 use crate::message::multimodal::{MediaHints, MmItem};
@@ -203,7 +202,7 @@ pub trait MmProcessor: Send + Sync {
 /// request's resolved media bytes.
 struct BuiltinMmProcessor {
     pipeline: sglang_processor::MmProcessor,
-    audio_token_ids: Option<MmTokenIds>,
+    audio: Option<AudioDecodeLimits>,
     /// Encodes a video's timestamp text; `None` (no video spec, or no tokenizer as under
     /// `skip_tokenizer_init`) refuses video.
     text: Option<TimestampText>,
@@ -223,7 +222,7 @@ impl dynamo::TextEncoder for TimestampText {
 
 impl MmProcessor for BuiltinMmProcessor {
     fn check_media(&self, mm: &MmData) -> Result<(), String> {
-        if self.audio_token_ids.is_some() {
+        if self.audio.is_some() {
             if mm.audio_data.len() != 1 || !mm.image_data.is_empty() || !mm.video_data.is_empty() {
                 return Err(
                     "native audio accepts exactly one audio item and no image/video".into(),
@@ -268,17 +267,17 @@ impl MmProcessor for BuiltinMmProcessor {
                     .map_err(|_| MediaError::Server(format!("mm: token id {id} out of range")))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if self.audio_token_ids.is_some() {
+        if let Some(limits) = &self.audio {
             let output = self
                 .pipeline
-                .process_audio(&input_ids, &media.audios[0])
+                .process_audio(&input_ids, &media.audios[0], limits)
                 .map_err(|error| match error {
                     sglang_processor::ProcessorError::Internal(message) => {
                         MediaError::Server(message)
                     }
                     other => MediaError::Client(other.to_string()),
                 })?;
-            return encode_output(output, self.audio_token_ids.clone()).map_err(MediaError::Server);
+            return encode_output(output).map_err(MediaError::Server);
         }
         let images: Vec<&[u8]> = media.images.iter().map(|image| image.as_ref()).collect();
         let videos: Vec<sglang_processor::MmVideo> = (media.videos.iter())
@@ -299,7 +298,7 @@ impl MmProcessor for BuiltinMmProcessor {
             None => (self.pipeline).process(&input_ids, &images),
         }
         .map_err(|error| MediaError::Client(error.to_string()))?;
-        encode_output(output, None).map_err(MediaError::Server)
+        encode_output(output).map_err(MediaError::Server)
     }
 }
 
@@ -307,10 +306,7 @@ impl MmProcessor for BuiltinMmProcessor {
 /// feature tensor is moved with its own shape and dtype, the per-item span
 /// and hash ride along. Audio aux tensors keep their shape. The image path
 /// still packs grid metadata in its existing form.
-fn encode_output(
-    output: MmOutput,
-    audio_token_ids: Option<MmTokenIds>,
-) -> Result<MmProcessOutput, String> {
+fn encode_output(output: MmOutput) -> Result<MmProcessOutput, String> {
     let MmOutput {
         input_ids,
         items,
@@ -354,7 +350,7 @@ fn encode_output(
         input_ids: input_ids.into_iter().map(i64::from).collect(),
         result: MmEncodedEntry {
             items,
-            token_ids: audio_token_ids,
+            token_ids: None,
             mrope,
         },
         extension: None,
@@ -403,23 +399,13 @@ impl MmContext {
         spec: MmSpec,
         tokenizer: Option<Arc<sglang_processor::DynamoTokenizer>>,
     ) -> Result<Self, String> {
-        use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
-        let audio_token_ids = match &spec.pipeline {
-            ProcessorSpec::Qwen3Asr(spec) => Some(MmTokenIds {
-                audio_token_id: Some(i64::from(spec.audio_token_id)),
-                audio_start_id: Some(i64::from(spec.audio_start_id)),
-                audio_end_id: Some(i64::from(spec.audio_end_id)),
-                ..Default::default()
-            }),
-            _ => None,
-        };
         let takes_video = spec.video.is_some();
         let pipeline = sglang_processor::MmProcessor::from_spec(spec.pipeline, spec.video)
             .map_err(|e| e.to_string())?;
         Ok(Self {
             processor: Arc::new(BuiltinMmProcessor {
                 pipeline,
-                audio_token_ids,
+                audio: spec.audio,
                 text: tokenizer.filter(|_| takes_video).map(TimestampText),
             }),
             feature_shm: spec.feature_shm,
@@ -882,7 +868,7 @@ mod tests {
                 delta: -2,
             },
         };
-        let encoded = encode_output(output, None).unwrap();
+        let encoded = encode_output(output).unwrap();
         assert_eq!(encoded.input_ids, [1, 2, 2, 3]);
         let items = &encoded.result.items;
         assert_eq!(items[0].feature.shape, [6, 2], "shape kept, not rebuilt");
@@ -906,7 +892,7 @@ mod tests {
             items: vec![],
             positions: PositionOutput::Rope1D,
         };
-        assert!(encode_output(plain, None).unwrap().result.mrope.is_none());
+        assert!(encode_output(plain).unwrap().result.mrope.is_none());
 
         let bad = MmOutput {
             input_ids: vec![1],
@@ -922,7 +908,7 @@ mod tests {
             }],
             positions: PositionOutput::Rope1D,
         };
-        let Err(err) = encode_output(bad, None) else {
+        let Err(err) = encode_output(bad) else {
             panic!("an f32 aux tensor must be rejected");
         };
         assert!(err.contains("no metadata form"), "{err}");
@@ -945,7 +931,7 @@ mod tests {
             }],
             positions: PositionOutput::Rope1D,
         };
-        let item = &encode_output(output, None).unwrap().result.items[0];
+        let item = &encode_output(output).unwrap().result.items[0];
         assert_eq!(item.modality, MmModality::Video);
         assert_eq!(item.offsets, [(2, 2), (5, 5)]);
     }
@@ -971,6 +957,7 @@ mod tests {
                 video: None,
             }),
             video: None,
+            audio: None,
         };
         let ctx = MmContext::new(spec, None).unwrap();
         let video = |hints| MmData {
@@ -1406,32 +1393,28 @@ mod tests {
     };
 
     #[test]
-    fn native_audio_request_reaches_the_scheduler_ring() {
-        use sglang_processor::dynamo_multimodal::{
-            models::qwen3_asr::Qwen3AsrSpec, registry::ProcessorSpec,
-        };
-
-        let ctx = MmContext::new(
-            MmSpec {
-                feature_shm: false,
-                video: None,
-                pipeline: ProcessorSpec::Qwen3Asr(Qwen3AsrSpec {
-                    audio_token_id: 2,
-                    audio_start_id: 1,
-                    audio_end_id: 3,
-                }),
-            },
-            None,
-        )
-        .unwrap();
-        // Four samples of 16 kHz mono PCM16, carried as an api.v1 media source.
-        let wav = MmItem::Source(
-            concat!(
-                "data:audio/wav;base64,",
-                "UklGRiwAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQgAAAAAAAgADAIT/w=="
-            )
-            .into(),
-        );
+    fn native_audio_expansion_and_positions_reach_worker_buffers() {
+        use base64::Engine;
+        let ctx = MmContext::new(MmSpec::qwen3_asr(2, 1, 3, 1 << 20, 480_000), None).unwrap();
+        let samples = 16_001u32;
+        let bytes = 2 * samples;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + bytes).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes()); // PCM
+        wav.extend(1u16.to_le_bytes()); // mono
+        wav.extend(16_000u32.to_le_bytes());
+        wav.extend(32_000u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes()); // block alignment
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(bytes.to_le_bytes());
+        wav.resize(wav.len() + bytes as usize, 0);
+        let wav = MmItem::Source(format!(
+            "data:audio/wav;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(wav),
+        ));
         assert!(
             ctx.processor
                 .check_media(&MmData {
@@ -1449,7 +1432,12 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(input_ids.as_slice(), &[7, 1, 2, 3, 9]);
+        let expanded = [&[7, 1][..], &[2; 14], &[3, 9]].concat();
+        assert_eq!(input_ids.as_slice(), expanded);
+        assert_eq!(
+            find(&buffers, "mm.mrope").unwrap().shape,
+            [3, expanded.len()]
+        );
         assert_eq!(
             find(&buffers, "mm.feature.0").unwrap().shape,
             [1, 128, 3000]
@@ -1457,7 +1445,8 @@ mod tests {
         assert_eq!(find(&buffers, "mm.aux.0.0").unwrap().shape, [1, 3000]);
         let meta = decoded_meta(&buffers);
         assert_eq!(meta["items"][0]["modality"].as_str(), Some("audio"));
-        assert_eq!(meta["token_ids"]["audio_token_id"].as_i64(), Some(2));
+        assert!(meta["token_ids"].is_nil());
+        assert_eq!(meta["mrope_delta"].as_i64(), Some(0));
     }
 
     /// One request's ids and buffers, as the worker gets them: [`process`],

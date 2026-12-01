@@ -1146,6 +1146,8 @@ pub struct MmSpec {
     pub pipeline: sglang_processor::dynamo_multimodal::registry::ProcessorSpec,
     /// SGLang's video sampling; `None` refuses video.
     pub video: Option<sglang_processor::VideoSampling>,
+    /// Resolved WAV decode budget; `None` refuses audio.
+    pub audio: Option<sglang_processor::dynamo_multimodal::audio::decode::DecodeLimits>,
 }
 
 /// Video input for an `MmSpec`, from `RustMmVideoSpec`: the token ids and HF
@@ -1297,16 +1299,28 @@ impl MmSpec {
             feature_shm,
             pipeline,
             video: video.map(|v| v.sampling),
+            audio: None,
         }
     }
 
     #[staticmethod]
-    fn qwen3_asr(audio_token_id: i32, audio_start_id: i32, audio_end_id: i32) -> Self {
+    pub(crate) fn qwen3_asr(
+        audio_token_id: i32,
+        audio_start_id: i32,
+        audio_end_id: i32,
+        max_bytes: usize,
+        max_frames: usize,
+    ) -> Self {
+        use sglang_processor::dynamo_multimodal::audio::decode::DecodeLimits;
         use sglang_processor::dynamo_multimodal::models::qwen3_asr::Qwen3AsrSpec;
         use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
         Self {
             feature_shm: false,
             video: None,
+            audio: Some(DecodeLimits {
+                max_bytes,
+                max_frames,
+            }),
             pipeline: ProcessorSpec::Qwen3Asr(Qwen3AsrSpec {
                 audio_token_id,
                 audio_start_id,
