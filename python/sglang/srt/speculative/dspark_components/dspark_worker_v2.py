@@ -1,4 +1,5 @@
 import logging
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
 import torch
@@ -27,8 +28,8 @@ from sglang.srt.runtime_context import (
     get_spec,
     mamba_track_grid,
 )
-from sglang.srt.sampling.sampling_batch_info import need_truncated_sampling
-from sglang.srt.sampling.verify_accept import VerifyAccept
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.verify_accept import ChainAccept, VerifyAccept
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -78,15 +79,14 @@ from sglang.srt.speculative.dspark_components.dspark_sampling_accept_graph impor
     DsparkSamplingAcceptGraph,
 )
 from sglang.srt.speculative.dspark_components.dspark_verify import (
-    AcceptOuts,
     CommitInjectCtx,
     DsparkVerifyEpilogue,
     TargetVerifyExecutor,
     _accepts_on_shards,
     draft_folds_static_commit,
     target_model_type,
-    verify_logits_adjustments_are_noop,
 )
+from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.online_acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
@@ -105,11 +105,9 @@ from sglang.srt.speculative.spec_sampling_mask import (
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
-    GrammarTree,
     draft_pp_context,
     draft_tp_context,
 )
-from sglang.srt.speculative.target_verify import TargetVerify, adjust_verify_logits
 from sglang.srt.utils import (
     is_cuda,
     is_cuda_alike,
@@ -267,10 +265,52 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "MoE-under-DP all-reduce."
             )
 
+        quarot_scope = nullcontext()
+        quarot_config = None
+        apply_quarot_to_draft = envs.SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT.get()
+        if apply_quarot_to_draft and not _is_npu:
+            logger.warning_once(
+                "SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT=true was not "
+                "applied because this is not an NPU runtime."
+            )
+        elif apply_quarot_to_draft and self._draft_is_moe:
+            logger.warning_once(
+                "SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT=true was not "
+                "applied because the QuaRot adapter supports dense drafts only."
+            )
+        elif apply_quarot_to_draft:
+            from sglang.srt.hardware_backend.npu.dspark_quarot import (
+                build_glm_dspark_quarot_config,
+                glm_dspark_quarot_scope,
+                validate_glm_dspark_quarot_draft_loader,
+            )
+
+            quarot_config = build_glm_dspark_quarot_config(
+                device=self.device,
+                enabled=apply_quarot_to_draft,
+                target_model_config=target_worker.model_runner.model_config,
+                target_model=target_worker.model_runner.model,
+            )
+            if quarot_config is None:
+                logger.warning_once(
+                    "SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT=true was not "
+                    "applied because the target is not a supported GLM DSA "
+                    "ModelSlim model."
+                )
+            else:
+                validate_glm_dspark_quarot_draft_loader(
+                    load_format=(
+                        server_args.speculative_draft_load_format
+                        or server_args.load_format
+                    ),
+                    weight_cache_mode=server_args.weight_cache_mode,
+                )
+            quarot_scope = glm_dspark_quarot_scope(quarot_config)
+
         # Inside the draft scope the context answers the draft's narrowed rank.
         self._target_tp_rank = get_parallel().tp_rank
         load_group = get_pp_stage_load_group()
-        with draft_pp_context(), self._draft_context():
+        with draft_pp_context(), self._draft_context(), quarot_scope:
             bundle = build_draft_tp_worker(
                 server_args=server_args,
                 gpu_id=gpu_id,
@@ -288,6 +328,16 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.draft_model_runner = bundle.draft_model_runner
         self.draft_model = bundle.draft_model
         self._draft_sampler = None
+
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dspark_quarot import (
+                log_glm_dspark_quarot_runtime_status,
+            )
+
+            log_glm_dspark_quarot_runtime_status(
+                requested=apply_quarot_to_draft,
+                draft_model=self.draft_model,
+            )
 
         # The mask token is input-only (it is embedded, never sampled), so its
         # bound is the embedding-table row count: the PADDED vocab when the
@@ -655,38 +705,28 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
         return shard
 
-    def _keeps_target_vocab_shards(self, *, batch, sampling_info, draft_block) -> bool:
+    def _keeps_target_vocab_shards(self, *, verify, draft_block) -> bool:
         """Whether this step consumes the target logits on the vocabulary shards;
         every TP rank must decide alike, so only batch-uniform inputs are read."""
         if self._target_vocab_shard is None:
             return False
-        if batch.has_grammar or batch.return_logprob:
-            return False
-        if sampling_info is None:
-            return True
-        if (
-            sampling_info.watermark is not None
-            or sampling_info.sampling_mask_batch_indices is not None
-            or not verify_logits_adjustments_are_noop(
-                sampling_info, has_grammar=batch.has_grammar
-            )
-        ):
+        # The sampling-mask capture reads the full target rows.
+        if verify.batch.sampling_info.sampling_mask_batch_indices is not None:
             return False
         spec = get_spec()
         temperature_keys = (
             self._target_temperature_keys
             # request seeds stay on the gathered path, as in the logits processor
-            and sampling_info.sampling_seed is None
+            and not verify.facts.seeded
             and _accepts_on_shards(
                 draft_block=draft_block,
-                sampling_info=sampling_info,
+                facts=verify.facts,
                 block_verification=spec.speculative_use_block_verification,
             )
         )
         return sampling_allows_vocab_shards(
-            sampling_info,
-            adjusts_logits=False,
-            return_logprob=False,
+            verify.facts,
+            return_logprob=verify.batch.return_logprob,
             has_local_keys=temperature_keys,
         ) and spec_allows_vocab_shards(spec)
 
@@ -718,7 +758,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self,
         *,
         features: torch.Tensor,
-        accept: AcceptOuts,
+        accept: ChainAccept,
         layout: Optional[RaggedVerifyLayout],
     ) -> None:
         bs = features.shape[0]
@@ -764,6 +804,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         memory_pool_config=None,
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
     ):
         if not self._hosts_draft:
             return
@@ -771,6 +812,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             memory_pool_config=memory_pool_config,
             req_to_token_pool=req_to_token_pool,
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            sampling_params_pool=sampling_params_pool,
         )
         if self._static_epilogue_needs_draft_fold and not draft_folds_static_commit(
             draft_model=self.draft_model, kv_injector=self._kv_injector
@@ -854,6 +896,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             noise=self._proposer.noise,
             greedy_draft=self._greedy_draft,
             tp_sync=self._tp_sync,
+            sampling_params_table=self.draft_model_runner.sampling_params_pool.table,
             sharded_accept=self._sharded_accept,
             out=(
                 self._verify_epilogue.draft_tokens_buf
@@ -1193,24 +1236,26 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._verify_inputs_ready.record()
 
         sampling_info = batch.sampling_info
+        verify = self.target_worker.model_runner.sampling_pipeline.plan_verify(
+            batch, watermark_full_mask=False
+        )
         # Simulated acceptance overrides correct_len; the bonus is drawn at that row
         # with the request's sampling params. SGLANG_SIMULATE_ACC_GREEDY also runs the
-        # draft and accept greedy.
+        # draft and accept greedy, on a greedy stand-in for the batch's info.
         simulate_bonus_sampling_info = None
         if (
             self._simulated_correct_len is not None
-            and sampling_info is not None
-            and not sampling_info.is_all_greedy
+            and not sampling_info.facts.all_greedy
         ):
             simulate_bonus_sampling_info = sampling_info
             if (
                 self._simulate_acc_greedy
-                and verify_logits_adjustments_are_noop(
-                    sampling_info, has_grammar=batch.has_grammar
-                )
-                and not need_truncated_sampling(sampling_info)
+                and not verify.facts.edits_logits
+                and not verify.facts.truncates
             ):
-                sampling_info = None
+                sampling_info = SamplingBatchInfo.greedy(
+                    bs, vocab_size=sampling_info.vocab_size, device=device
+                )
         if self._sim_draw_ahead:
             self._begin_simulated_step_ahead(
                 bs=bs, simulate_bonus_sampling_info=simulate_bonus_sampling_info
@@ -1269,8 +1314,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                 logger.info("Verify ids read from the draft graph output (first step).")
 
         # Must stay ahead of the target verify launch below.
-        grammar_tree = (
-            GrammarTree.from_linear_chain(verify_ids_2d) if batch.has_grammar else None
+        host_tree = (
+            HostVerifyTree.from_linear_chain(verify_ids_2d)
+            if verify.needs_host_tree
+            else None
         )
 
         fold_eligible = (
@@ -1279,12 +1326,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             # The epilogue's in-graph accept is greedy (AcceptGreedy);
             # sampling batches must take the eager accept path even when the
             # draft proposal itself folded.
-            and (sampling_info is None or sampling_info.is_all_greedy)
+            and sampling_info.facts.all_greedy
             # A live grammar forces the eager path: the folded epilogue accepts inside
             # the cuda graph off its own buffers, where the mask below never lands.
-            and verify_logits_adjustments_are_noop(
-                sampling_info, has_grammar=batch.has_grammar
-            )
+            and not verify.facts.edits_logits
             # The graph accept is greedy: a sampled simulated bonus stays in the graph
             # only when the epilogue draws it there (SGLANG_DSPARK_SIMULATE_FOLD).
             and (
@@ -1306,7 +1351,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         # A batch that needs full target rows gathers them right after the forward,
         # before any logit adjustment reads them.
         keep_target_shards = self._keeps_target_vocab_shards(
-            batch=batch, sampling_info=sampling_info, draft_block=draft_block
+            verify=verify, draft_block=draft_block
         )
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
@@ -1337,42 +1382,17 @@ class DSparkWorkerV2(BaseSpecWorker):
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
-        verify = TargetVerify.prepare(
-            batch,
-            logits_output=logits_output,
-            grammar_tree=grammar_tree,
-            grammar_barrier=grammar_barrier,
-            # Without sampling info (a simulated greedy accept drops it), no watermark.
-            watermark_engine=(
-                None
-                if sampling_info is None
-                else self.target_worker.model_runner.watermark
-            ),
-            watermark_full_mask=False,
+        verify.build_row_inputs(
+            host_tree, logits_output=logits_output, barrier=grammar_barrier
         )
-        if sampling_info is not None:
+        target_logits = logits_output.next_token_logits
+        # Without a stage the adjust only returns the batch's info, which would
+        # replace a simulated greedy accept's stand-in (taken only without a stage).
+        if verify.facts.edits_logits:
             # run_compact scatters its rows back to (bs * chain_len), so the rows
             # line up with the verify ids on both verify paths.
-            adjust_verify_logits(
-                logits_output.next_token_logits,
-                sampling_info=sampling_info,
-                grammar_mask=verify.grammar_mask,
-                draft_tokens=verify_ids_2d,
-                has_custom_logit_processor=sampling_info.has_custom_logit_processor,
-            )
-
-        target_logits = logits_output.next_token_logits
-        if verify.watermark is not None:
-            target_logits, sampling_info = verify.watermark.apply(
-                target_logits,
-                sampling_info=sampling_info,
-                req_pool_indices=batch.req_pool_indices,
-                draft_tokens=verify_ids_2d,
-                positions=verify_window.positions_2d,
-                draft_token_num=verify_ids_2d.shape[1],
-                custom_mask=None,
-                # compute_spec_logprobs reads logits_output after acceptance.
-                keep_logits=batch.return_logprob,
+            target_logits, sampling_info = verify.adjust(
+                target_logits, verify_ids_2d, positions=verify_window.positions_2d
             )
         epilogue = self._verify_executor.verify_epilogue
         folded_accept = (
@@ -1386,7 +1406,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             and can_run_cuda_graph
             and not run_compact
             and self._sampling_graph_eligible(
-                batch=batch,
                 proposal_folded=proposal.folded,
                 sampling_info=sampling_info,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
@@ -1419,12 +1438,12 @@ class DSparkWorkerV2(BaseSpecWorker):
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
                 target_shard=logits_output.next_token_logits_vocab_shard,
             )
+            # The graph accepts never run with a custom logit processor: it
+            # adjusts the logits.
+            verify.restrict_chain_accept_to_first_row(accept, prefix_lens=prefix_lens)
         verify.commit(
-            batch,
+            VerifyAccept(tokens=accept.out_tokens, accept_lens=accept.commit_lens),
             logits_output=logits_output,
-            accept=VerifyAccept(
-                tokens=accept.out_tokens, accept_lens=accept.commit_lens
-            ),
         )
         if proposal.acceptance_features is not None and self._simulate_acc_len <= 0:
             self._observe_acceptance(
@@ -1510,7 +1529,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             draft_tokens=draft_tokens,
             draft_block=draft_block,
             sampling_info=sampling_info,
-            has_grammar=batch.has_grammar,
+            facts=verify.facts,
             correct_len=accept.correct_len,
             cap_trim_lens=accept.cap_trim_lens,
             bonus=accept.bonus,
@@ -1546,7 +1565,6 @@ class DSparkWorkerV2(BaseSpecWorker):
     def _sampling_graph_eligible(
         self,
         *,
-        batch: ScheduleBatch,
         proposal_folded: bool,
         sampling_info,
         simulate_bonus_sampling_info,
@@ -1556,12 +1574,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._sampling_accept_graph is not None
             and proposal_folded
             and self._verify_planner.mode_value == "static"
-            and sampling_info is not None
-            and not sampling_info.is_any_greedy
-            and not need_truncated_sampling(sampling_info)
-            and verify_logits_adjustments_are_noop(
-                sampling_info, has_grammar=batch.has_grammar
-            )
+            and not sampling_info.facts.any_greedy
+            and not sampling_info.facts.truncates
+            and not sampling_info.facts.edits_logits
             # A simulated bonus is drawn in the region from this batch's temperatures.
             and (
                 simulate_bonus_sampling_info is None
@@ -1612,7 +1627,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         if in_graph is not None:
             return in_graph
-        return accept.commit_lens + accept.cap_trim_lens
+        # Both truncations added back: the cutoff's cap_trim_lens, and the
+        # first-row-only cut, which shortens commit_lens but not correct_len.
+        return accept.correct_len + 1 + accept.cap_trim_lens
 
     def _commit_target_mamba_states_after_verify(
         self,

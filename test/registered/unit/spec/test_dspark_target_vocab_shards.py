@@ -16,6 +16,7 @@ import msgspec
 import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import sharded_verify
 from sglang.srt.speculative.dspark_components import dspark_verify, dspark_worker_v2
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
@@ -110,25 +111,15 @@ def _greedy_block(greedy=True):
     )
 
 
-def _sampling(**overrides):
-    fields = dict(
+_GREEDY = dict(all_greedy=True, any_greedy=True)
+
+
+def _sampling(**facts):
+    """A batch's sampling info; by default row 0 greedy, the rest temperature-only."""
+    return SimpleNamespace(
         temperatures=torch.ones(BS, 1),
-        is_all_greedy=False,
-        is_any_greedy=True,
-        need_top_k_sampling=False,
-        need_top_p_sampling=False,
-        need_min_p_sampling=False,
-        step_penalties=None,
-        logit_bias=None,
-        sampling_seed=None,
-        watermark=None,
-        sampling_mask_batch_indices=None,
-        has_custom_logit_processor=False,
-        penalizer_orchestrator=None,
-        grammar_mask=None,
+        facts=SamplingFacts(**{"any_greedy": True, **facts}),
     )
-    fields.update(overrides)
-    return SimpleNamespace(**fields)
 
 
 class TestKeyExchange(CustomTestCase):
@@ -155,7 +146,7 @@ class TestAcceptOnShards(CustomTestCase):
             candidates=kw.pop("candidates"),
             target_logits=target_logits,
             draft_block=kw.pop("draft_block", _greedy_block()),
-            sampling_info=kw.pop("sampling_info", None),
+            sampling_info=kw.pop("sampling_info", _sampling(**_GREEDY)),
             draft_input=None,
             gamma=STRIDE - 1,
             verify_num_draft_tokens=STRIDE,
@@ -254,7 +245,7 @@ class TestAcceptOnShards(CustomTestCase):
                 target_logits=_split(full)[0],
                 target_shard=_target_shard(0),
                 draft_block=self._sampled_block(draft_start=WIDTH),
-                sampling_info=_sampling(is_any_greedy=False),
+                sampling_info=_sampling(any_greedy=False),
             )
         with self.assertRaises(ValueError):
             self._accept(
@@ -262,7 +253,7 @@ class TestAcceptOnShards(CustomTestCase):
                 target_logits=_split(full)[0],
                 target_shard=_target_shard(0),
                 draft_block=_greedy_block(greedy=False),
-                sampling_info=_sampling(is_any_greedy=False),
+                sampling_info=_sampling(any_greedy=False),
             )
 
 
@@ -330,7 +321,15 @@ def _spec(**overrides):
 
 
 class TestPerStepKeep(CustomTestCase):
-    def _keeps(self, *, opted_in=True, temperature_keys=True, batch=None, **sampling):
+    def _keeps(
+        self,
+        *,
+        opted_in=True,
+        temperature_keys=True,
+        return_logprob=False,
+        sampling_mask=None,
+        **facts,
+    ):
         worker = SimpleNamespace(
             _target_vocab_shard=_target_shard(0) if opted_in else None,
             _target_temperature_keys=temperature_keys,
@@ -343,44 +342,40 @@ class TestPerStepKeep(CustomTestCase):
             greedy_draft=False,
             vocab_shard=SimpleNamespace(start=0, width=WIDTH),
         )
-        info = None if sampling.pop("none", False) else _sampling(**sampling)
+        verify = SimpleNamespace(
+            batch=SimpleNamespace(
+                return_logprob=return_logprob,
+                sampling_info=SimpleNamespace(
+                    sampling_mask_batch_indices=sampling_mask
+                ),
+            ),
+            facts=SamplingFacts(**facts),
+        )
         with patch.object(dspark_worker_v2, "get_spec", return_value=_spec()):
             return DSparkWorkerV2._keeps_target_vocab_shards(
-                worker,
-                batch=batch or SimpleNamespace(has_grammar=False, return_logprob=False),
-                sampling_info=info,
-                draft_block=draft_block,
+                worker, verify=verify, draft_block=draft_block
             )
 
     def test_keep_or_gather_table(self):
-        greedy = dict(is_all_greedy=True)
+        greedy = _GREEDY
         table = {
             "greedy": (True, greedy),
-            "no sampling info": (True, dict(none=True)),
             "temperature": (True, {}),
             "temperature, no keys": (False, dict(temperature_keys=False)),
             "greedy, no keys": (True, dict(temperature_keys=False, **greedy)),
-            "top-k": (False, dict(need_top_k_sampling=True)),
-            "top-p": (False, dict(need_top_p_sampling=True)),
-            "min-p": (False, dict(need_min_p_sampling=True)),
-            "seed": (False, dict(sampling_seed=torch.zeros(BS))),
-            "greedy with seed": (True, dict(sampling_seed=torch.zeros(BS), **greedy)),
-            "penalty": (False, dict(step_penalties=object())),
-            "logit bias": (False, dict(logit_bias=torch.zeros(BS, 1), **greedy)),
-            "custom processor": (False, dict(has_custom_logit_processor=True)),
-            "watermark": (False, dict(watermark=object(), **greedy)),
-            "sampling mask": (
-                False,
-                dict(sampling_mask_batch_indices=torch.zeros(1), **greedy),
-            ),
-            "logprobs": (
-                False,
-                dict(batch=SimpleNamespace(has_grammar=False, return_logprob=True)),
-            ),
-            "grammar": (
-                False,
-                dict(batch=SimpleNamespace(has_grammar=True, return_logprob=False)),
-            ),
+            "top-k": (False, dict(need_top_k=True)),
+            "top-p": (False, dict(need_top_p=True)),
+            "min-p": (False, dict(need_min_p=True)),
+            "seed": (False, dict(seeded=True)),
+            "greedy with seed": (True, dict(seeded=True, **greedy)),
+            "penalty": (False, dict(penalties=True)),
+            "logit bias": (False, dict(logit_bias=True, **greedy)),
+            "custom processor": (False, dict(custom_logit_processor=True)),
+            "watermark": (False, dict(watermark=True, **greedy)),
+            "sanitize": (False, dict(sanitize=True, **greedy)),
+            "sampling mask": (False, dict(sampling_mask=torch.zeros(1), **greedy)),
+            "logprobs": (False, dict(return_logprob=True, **greedy)),
+            "grammar": (False, dict(grammar=True, **greedy)),
             "not opted in": (False, dict(opted_in=False, **greedy)),
         }
         for name, (want, kw) in table.items():
