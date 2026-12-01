@@ -138,15 +138,14 @@ def _mxfp8_cache(kc, vc):
     ]
     slots = torch.arange(pages * page, device="cuda")
     quant_store_kv_mxfp8(*rows, slots, *data, *scales, page_size=page)
-    # The store writes a NaN row as finite codes and skips slot 0.
-    for x8, x in zip(data, (kc, vc)):
-        x8.view(torch.uint8)[x.view(-1, heads_k, d).isnan()] = 0x7F
     t = torch.arange(page, device="cuda")
     exact = []
-    for x, sf in zip(data, scales):
+    for x8, sf, x in zip(data, scales, (kc, vc)):
+        # The store writes a NaN row as finite codes and skips slot 0.
+        x8.view(torch.uint8)[x.view(-1, heads_k, d).isnan()] = 0x7F
         e = sf.view(torch.uint8)[:, :, t % 32, t // 32].permute(0, 2, 1, 3).double()
-        x = x.double().view(groups) * torch.exp2(e.reshape(*groups[:3], 1) - 127)
-        exact.append(x.view(kc.shape))
+        y = x8.double().view(groups) * torch.exp2(e.reshape(*groups[:3], 1) - 127)
+        exact.append(y.view(kc.shape))
     return [x.view(kc.shape) for x in data], scales, exact
 
 
@@ -187,9 +186,10 @@ def test_mxfp8_verify_matches_reference(monkeypatch, splits):
     arch = types.SimpleNamespace(num_sms=1 << 16, is_sm=attn.current_arch().is_sm)
     monkeypatch.setattr(attn, "current_arch", lambda: arch)
     monkeypatch.setattr(attn, "MAX_SPLITS", splits)
-    q, kc, vc, page_table, seqused, rel = _attention_inputs(12, 2, 8, None, 128)
-    tile, wide_tile, _ = attn._verify_path(8, 6, None, True)
-    inner = seqused - 8 - EXTENT + 1
+    qlen = 8
+    q, kc, vc, page_table, seqused, rel = _attention_inputs(12, 2, qlen, None, 128)
+    tile, wide_tile, _ = attn._verify_path(qlen, 6, None, True)
+    inner = seqused - qlen - EXTENT + 1
     wide = inner // wide_tile >= 2 * splits
     assert wide.any() or splits == 64  # 64 splits would need 16K interior keys
     assert (~wide & (inner >= tile)).any() and (inner < tile).any()

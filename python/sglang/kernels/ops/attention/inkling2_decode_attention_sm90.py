@@ -209,6 +209,8 @@ def _decode_partials(
             big = tl.where(wide, inner // WIDE, inner // INTERIOR)
             small_lo = big * tl.where(wide, WIDE // BLOCK_N, INTERIOR // BLOCK_N)
         else:
+            # Constexpr, so a 16-bit cache compiles only the INTERIOR-key loop below.
+            wide: tl.constexpr = False
             big = inner // INTERIOR
             small_lo = big * (INTERIOR // BLOCK_N)
         tiles = big + tl.cdiv(seqlen, BLOCK_N) - small_lo
@@ -301,15 +303,7 @@ def _decode_partials(
         # After the masked loop, so its first loads issue as early as main's. Pipelined:
         # 1.05-1.3x from 32K keys (H200); skipped in splits with no interior tile.
         if big_hi > big_lo:
-            # `wide` exists only when WIDE > 0, so a 16-bit cache keeps main's loop.
-            if WIDE == 0:
-                for tile in tl.range(big_lo, big_hi, num_stages=2):
-                    m, l, acc = _interior_tile(
-                        q, m, l, acc, tile * INTERIOR, b, hk, d, scale, K, V,
-                        KScale, VScale, PageTable, SK0, SK1, SK2, SS0, SS1, SP, PAGE,
-                        INTERIOR, D, MXFP8,
-                    )  # fmt: skip
-            elif wide:
+            if wide:
                 for tile in tl.range(big_lo, big_hi, num_stages=2):
                     m, l, acc = _interior_tile(
                         q, m, l, acc, tile * WIDE, b, hk, d, scale, K, V,
