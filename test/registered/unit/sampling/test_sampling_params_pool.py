@@ -212,9 +212,9 @@ class TestSeeds(_PoolTestCase):
         )
         pool.write([_req(1, seed=123), _req(2)])
 
-        self.assertEqual(_gather(pool, [1, 2]).sampling_seed.tolist(), [123, 42])
+        self.assertEqual(_gather(pool, [1, 2]).sampling_seeds.tolist(), [123, 42])
         # An idle batch still seeds, with no rows.
-        self.assertEqual(_gather(pool, []).sampling_seed.tolist(), [])
+        self.assertEqual(_gather(pool, []).sampling_seeds.tolist(), [])
 
     def test_seed_without_deterministic_inference(self):
         """A non-greedy request's seed applies; a greedy seed, or speculative
@@ -224,11 +224,11 @@ class TestSeeds(_PoolTestCase):
         )
         pool.write([_req(1, seed=123, top_k=50), _req(2, seed=123, top_k=1)])
 
-        self.assertEqual(_gather(pool, [1]).sampling_seed.tolist(), [123])
-        self.assertIsNone(_gather(pool, [2]).sampling_seed)
-        self.assertIsNone(_gather(pool, []).sampling_seed)
+        self.assertEqual(_gather(pool, [1]).sampling_seeds.tolist(), [123])
+        self.assertIsNone(_gather(pool, [2]).sampling_seeds)
+        self.assertIsNone(_gather(pool, []).sampling_seeds)
         self.spec_ns.speculative_algorithm = "EAGLE"
-        self.assertIsNone(_gather(pool, [1]).sampling_seed)
+        self.assertIsNone(_gather(pool, [1]).sampling_seeds)
 
     def test_unseeded_row_samples_with_its_filler_seed(self):
         """An unseeded request samples with its own filler seed in every seeded
@@ -244,11 +244,11 @@ class TestSeeds(_PoolTestCase):
             ]
         )
 
-        self.assertEqual(_gather(pool, [1, 2]).sampling_seed.tolist(), [123, 456])
+        self.assertEqual(_gather(pool, [1, 2]).sampling_seeds.tolist(), [123, 456])
         self.assertEqual(
-            _gather(pool, [3, 2, 1]).sampling_seed.tolist(), [789, 456, 123]
+            _gather(pool, [3, 2, 1]).sampling_seeds.tolist(), [789, 456, 123]
         )
-        self.assertIsNone(_gather(pool, [3, 2]).sampling_seed)
+        self.assertIsNone(_gather(pool, [3, 2]).sampling_seeds)
 
     def test_every_int64_seed_reads_back_exactly(self):
         """Seeds are kept as two int32 halves; the gather rebuilds the int64."""
@@ -260,8 +260,8 @@ class TestSeeds(_PoolTestCase):
 
         rows = _gather(pool, list(range(len(seeds))))
 
-        self.assertEqual(rows.sampling_seed.dtype, torch.int64)
-        self.assertEqual(rows.sampling_seed.tolist(), seeds)
+        self.assertEqual(rows.sampling_seeds.dtype, torch.int64)
+        self.assertEqual(rows.sampling_seeds.tolist(), seeds)
 
 
 class TestPenaltyIndices(_PoolTestCase):
@@ -302,7 +302,7 @@ class TestSlotLifecycle(_PoolTestCase):
         rows = _gather(pool, [6])
 
         self.assertEqual(rows.penalties.penalty_indices.tolist(), [2])
-        self.assertEqual(rows.sampling_seed.tolist(), [7])
+        self.assertEqual(rows.sampling_seeds.tolist(), [7])
         self.assertEqual(rows.top_ks.tolist(), [20])
 
     def test_reused_slot_reads_only_the_new_request(self):
@@ -319,7 +319,7 @@ class TestSlotLifecycle(_PoolTestCase):
         rows = _gather(pool, [3])
 
         self.assertIsNone(rows.penalties)
-        self.assertIsNone(rows.sampling_seed)
+        self.assertIsNone(rows.sampling_seeds)
         self.assertIsNone(rows.watermark)
         self.assertEqual(pool.table.values[pool.table.PENALTY_INDEX, 3].item(), -1)
         self.assertEqual(pool.table.values[pool.table.WATERMARK, 3].item(), 0)

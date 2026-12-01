@@ -246,7 +246,7 @@ def test_eagle_dense_verify_applies_min_p():
         facts=SamplingFacts(need_min_p=True),
         min_ps=torch.tensor([0.2, 0.0]),
         temperatures=torch.ones((bs, 1)),
-        sampling_seed=None,
+        sampling_seeds=None,
         penalties=None,
         logit_bias=None,
     )
@@ -316,7 +316,7 @@ def test_dspark_accept_min_p_does_not_depend_on_the_batch():
             top_ps=torch.ones(bs, device=device),
             min_ps=torch.tensor([0.2, 0.0][:bs], device=device),
             facts=SamplingFacts(need_top_k=bs == 2, need_min_p=True),
-            sampling_seed=None,
+            sampling_seeds=None,
         )
         seen = []
 

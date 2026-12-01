@@ -179,7 +179,7 @@ class TestGraphPoolBorrow(CustomTestCase):
             logit_bias=None,
             facts=SamplingFacts(),
             temperatures=torch.ones((1, 1)),
-            sampling_seed=None,
+            sampling_seeds=None,
         )
         batch = SimpleNamespace(
             device="cpu",

@@ -51,7 +51,7 @@ class SamplingRows(NamedTuple):
     min_ps: torch.Tensor  # [bs] fp32
     facts: SamplingFacts
     # [bs] int64 seeds, or None to sample unseeded; deterministic mode seeds every row.
-    sampling_seed: Optional[torch.Tensor]
+    sampling_seeds: Optional[torch.Tensor]
     # The penalized rows, None when no row is penalized.
     penalties: Optional[PenaltyRows]
     # The watermark policy, None unless some row is a candidate.
@@ -76,7 +76,7 @@ class SamplingRows(NamedTuple):
                 max_top_k=None,
             ),
             # A deterministic idle batch still seeds, with no rows.
-            sampling_seed=(
+            sampling_seeds=(
                 torch.empty(0, dtype=torch.int64, device=device)
                 if _deterministic()
                 else None
@@ -248,7 +248,7 @@ class SamplingParamsPool:
                 need_top_p=bool(self.uses_top_p_host[slots].any()),
                 need_min_p=bool(self.uses_min_p_host[slots].any()),
             ),
-            sampling_seed=seeds,
+            sampling_seeds=seeds,
             penalties=PenaltyRows.build(
                 self.penalty_status_pool,
                 values[self.table.PENALTY_INDEX],

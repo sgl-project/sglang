@@ -153,7 +153,7 @@ def _round(bs, generator, vocab=VOCAB):
             facts=SamplingFacts(all_greedy=True),
             penalties=None,
             logit_bias=None,
-            sampling_seed=None,
+            sampling_seeds=None,
             watermark=None,
             temperatures=None,
             top_ks=None,

@@ -898,7 +898,7 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
 
         if buffers.sampling_seed is not None:
             buffers.sampling_seed[:raw_bs].copy_(
-                forward_batch.sampling_info.sampling_seed[:raw_bs]
+                forward_batch.sampling_info.sampling_seeds[:raw_bs]
             )
         if buffers.top_ks is not None:
             buffers.top_ks[:raw_bs].copy_(forward_batch.sampling_info.top_ks[:raw_bs])

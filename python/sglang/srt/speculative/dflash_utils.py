@@ -1216,7 +1216,7 @@ def build_speculative_verify_target_probs(
                     sampling_info.top_ps, draft_token_num, dim=0
                 )
                 scaled_logits = next_token_logits / expanded_temperature
-                if is_cuda() and getattr(sampling_info, "sampling_seed", None) is None:
+                if is_cuda() and getattr(sampling_info, "sampling_seeds", None) is None:
                     adjusted_top_ps = _adjust_top_p_for_top_k(
                         topk_logits, scaled_logits, repeated_top_ps[:, None]
                     ).squeeze(-1)

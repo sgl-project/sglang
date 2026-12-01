@@ -282,7 +282,7 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
     sampling_info = SimpleNamespace(
         penalties=None,
         logit_bias=None,
-        sampling_seed=None,
+        sampling_seeds=None,
         watermark=None,
         facts=slot.facts,
         temperatures=staged.get("temperatures", unused),

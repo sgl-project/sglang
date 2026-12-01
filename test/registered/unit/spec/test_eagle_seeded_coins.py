@@ -91,7 +91,7 @@ class TestSeededVerifyCoins(CustomTestCase):
     def test_unseeded_requests_keep_torch_rand(self):
         device = "cuda"
         kwargs = dict(
-            sampling_info=SimpleNamespace(sampling_seed=None),
+            sampling_info=SimpleNamespace(sampling_seeds=None),
             seq_lens=torch.tensor([3, 4, 5], device=device, dtype=torch.int64),
             draft_token_num=DRAFT_TOKEN_NUM,
             candidates=torch.zeros(
@@ -118,7 +118,7 @@ class TestSeededVerifyCoins(CustomTestCase):
         seeds = torch.tensor([12345, 67890], device=device, dtype=torch.int64)
         seq_lens = torch.tensor([7, 9], device=device, dtype=torch.int64)
         coins, final = _verify_coins(
-            sampling_info=SimpleNamespace(sampling_seed=seeds),
+            sampling_info=SimpleNamespace(sampling_seeds=seeds),
             seq_lens=seq_lens,
             draft_token_num=DRAFT_TOKEN_NUM,
             candidates=torch.zeros(

@@ -115,7 +115,7 @@ class SamplingBatchInfo:
     top_ks: Optional[torch.Tensor] = None
     min_ps: Optional[torch.Tensor] = None
     # Per-row seeds, or None to sample unseeded; deterministic mode seeds every row.
-    sampling_seed: Optional[torch.Tensor] = None
+    sampling_seeds: Optional[torch.Tensor] = None
     penalties: Optional[PenaltyRows] = None
     # Per-row watermark policy, None unless some row is a watermark candidate.
     watermark: Optional[WatermarkRows] = None
@@ -240,7 +240,7 @@ class SamplingBatchInfo:
             logit_bias=self.logit_bias is not None,
             custom_logit_processor=has_custom_logit_processor,
             sanitize=envs.SGLANG_SANITIZE_NAN_LOGITS.get(),
-            seeded=self.sampling_seed is not None,
+            seeded=self.sampling_seeds is not None,
         )
 
     def copy_for_forward(self):

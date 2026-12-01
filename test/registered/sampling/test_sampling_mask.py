@@ -74,7 +74,7 @@ class TestSamplingMaskCapture(CustomTestCase):
     def test_default_sampling_does_not_construct_capture_helpers(self):
         """Requests without masks must bypass capture-only allocations."""
         probs = torch.tensor([[0.6, 0.4]])
-        info = SimpleNamespace(sampling_mask_batch_indices=None, sampling_seed=None)
+        info = SimpleNamespace(sampling_mask_batch_indices=None, sampling_seeds=None)
         with patch.object(
             sampler_module, "partial", side_effect=AssertionError("capture helper")
         ):
@@ -93,7 +93,7 @@ class TestSamplingMaskCapture(CustomTestCase):
         if requested_rows is None:
             requested_rows = range(batch_size)
         sampling_info = SimpleNamespace(
-            sampling_seed=None,
+            sampling_seeds=None,
             facts=SamplingFacts(
                 need_top_k=True,
                 need_top_p=top_p < 1.0,

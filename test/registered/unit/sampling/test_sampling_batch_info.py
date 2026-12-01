@@ -565,7 +565,7 @@ class TestStepBuilds(CustomTestCase):
             facts=greedy,
             penalties=penalties,
             watermark=object(),
-            sampling_seed=torch.zeros(1, dtype=torch.int64),
+            sampling_seeds=torch.zeros(1, dtype=torch.int64),
         )
         info.set_launch_state([self._make_req()], rows, num_prefill_rows=0)
         self.assertIs(info.penalties, penalties)

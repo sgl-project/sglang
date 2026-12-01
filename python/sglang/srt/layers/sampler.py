@@ -366,7 +366,7 @@ class Sampler(nn.Module):
         if simple_sampling_case:
             batch_next_token_ids = sampling_from_probs_torch(
                 probs,
-                sampling_seed=sampling_info.sampling_seed,
+                sampling_seed=sampling_info.sampling_seeds,
                 positions=positions,
             )
             if return_sampling_mask:
@@ -383,7 +383,7 @@ class Sampler(nn.Module):
                 )
         else:
             backend = get_exec().kernel.sampling_backend
-            if sampling_info.sampling_seed is not None:
+            if sampling_info.sampling_seeds is not None:
                 # Seeded draws must not depend on the row's batch slot; FlashInfer's seeds do,
                 # the torch sampler's hash of (seed, position) does not.
                 backend = "pytorch"
@@ -465,7 +465,7 @@ class Sampler(nn.Module):
                     sampling_info.top_ps,
                     sampling_info.min_ps,
                     sampling_info.facts.need_min_p,
-                    sampling_info.sampling_seed,
+                    sampling_info.sampling_seeds,
                     positions,
                     return_filtered_probs=return_sampling_mask,
                     max_top_k=sampling_info.facts.max_top_k,
@@ -625,13 +625,13 @@ class Sampler(nn.Module):
         """Sample from log-probabilities using the Gumbel trick.
 
         Used for deterministic sampling with simple cases (no top-k/top-p/min-p).
-        Requires sampling_seed to be set in sampling_info.
+        Requires sampling_info.sampling_seeds to be set.
         """
-        assert sampling_info.sampling_seed is not None, (
-            "sampling_seed is required for sampling from logprobs"
+        assert sampling_info.sampling_seeds is not None, (
+            "sampling_seeds is required for sampling from logprobs"
         )
         sampled_index = multinomial_with_seed(
-            logprobs, sampling_info.sampling_seed, positions
+            logprobs, sampling_info.sampling_seeds, positions
         )
         return sampled_index.view(-1).to(torch.int32)
 
@@ -651,10 +651,10 @@ class Sampler(nn.Module):
         filtered_probs = None
         if simple_sampling_case:
             probs = torch.softmax(logits, dim=-1)
-            if sampling_info.sampling_seed is not None:
+            if sampling_info.sampling_seeds is not None:
                 probabilities = probs.to(torch.float64).log_()
                 batch_next_token_ids = multinomial_with_seed(
-                    probabilities, sampling_info.sampling_seed, positions
+                    probabilities, sampling_info.sampling_seeds, positions
                 ).view(-1)
             else:
                 batch_next_token_ids = torch.multinomial(probs, num_samples=1).view(-1)
@@ -669,7 +669,7 @@ class Sampler(nn.Module):
                     sampling_info.top_ps,
                     sampling_info.min_ps,
                     sampling_info.facts.need_min_p,
-                    sampling_info.sampling_seed,
+                    sampling_info.sampling_seeds,
                     positions,
                     npu_top_k_top_p_eligible=sampling_info.facts.npu_top_k_top_p_eligible,
                     return_filtered_probs=return_sampling_mask,
