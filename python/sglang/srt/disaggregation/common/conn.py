@@ -944,11 +944,11 @@ class CommonKVManager(BaseKVManager):
     def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
         if notification is None:
             return
-        endpoint, failed = notification
+        endpoints, failed = notification
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
         self.send_kv_status_message(
-            targets=[endpoint],
+            targets=endpoints,
             bootstrap_room=room,
             status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
             failure_reason="Prefill bootstrap failed" if failed else None,
@@ -962,12 +962,13 @@ class CommonKVManager(BaseKVManager):
         try:
             room = int(msg[1])
             endpoint = (msg[2].decode("ascii"), int(msg[3]))
+            fan_in = int(msg[4]) if msg[0] == b"BOOTSTRAP" and len(msg) > 4 else 1
         except (IndexError, ValueError, UnicodeDecodeError):
             logger.warning("Dropping malformed bootstrap control message")
             return True
         if msg[0] == b"BOOTSTRAP":
             self._notify_bootstrap(
-                room, self.deferred_bootstrap.register(room, endpoint)
+                room, self.deferred_bootstrap.register(room, endpoint, fan_in=fan_in)
             )
             return True
         # Retain cancellation even if it beats source creation. Let the backend
@@ -2283,6 +2284,13 @@ class CommonKVManager(BaseKVManager):
             )
             return src_kv_ptrs, sliced_dst
 
+        # NPU DSV4 main pool registers three regions per C4 layer: [C4 KV, index K, index scale].
+        if state_type is None and c4_full and len(dst_kv_ptrs) == 3 * c4_full:
+            dst = []
+            for offset in (0, c4_full, 2 * c4_full):
+                dst.extend(dst_kv_ptrs[offset + c4_off_s : offset + c4_off_e])
+            return src_kv_ptrs, dst
+
         # SWA may omit nextn entries present in mla_ratios; use its buffer count.
         # C128 state ships separately as DSV4_REQUEST_STATE.
         swa_L = len(dst_kv_ptrs) - 2 * c4_full
@@ -2926,10 +2934,16 @@ class CommonKVReceiver(BaseKVReceiver):
                 f"prefill={info.decode_allocation_policy}, decode={policy}. "
                 "Set --disaggregation-decode-allocation-policy identically on both roles."
             )
-        elif policy == "prefill_complete" and (
-            info.attn_tp_size != 1 or info.attn_cp_size != 1
+        elif policy == "prefill_complete" and info.attn_cp_size != 1:
+            reason = "prefill_complete requires peer attention CP1"
+        elif policy == "prefill_complete" and info.required_prefill_response_num != (
+            len(info.target_tp_ranks) * len(info.target_pp_ranks)
         ):
-            reason = "prefill_complete requires peer attention TP1/CP1"
+            # A recompute reuses the room only after every registered rank concludes.
+            reason = (
+                "prefill_complete requires decode attention TP of at least the "
+                "prefill attention TP for MLA models"
+            )
         if reason is not None:
             self.kv_mgr.record_failure(self.bootstrap_room, reason)
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
@@ -2972,6 +2986,7 @@ class CommonKVReceiver(BaseKVReceiver):
                             str(self.bootstrap_room).encode("ascii"),
                             self.kv_mgr.local_ip.encode("ascii"),
                             str(self.kv_mgr.rank_port).encode("ascii"),
+                            str(self.required_dst_info_num).encode("ascii"),
                         ]
                     )
         except zmq.ZMQError:
