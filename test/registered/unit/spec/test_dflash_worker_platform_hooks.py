@@ -102,6 +102,93 @@ class TestDFlashWorkerPlatformHooks(CustomTestCase):
         # Disabled tail graph: the caller runs the eager append.
         self.assertFalse(rocm._replay_tail_graph(**_TAIL_KW))
 
+    def test_tail_graph_capture_schedule_decision(self):
+        cases = (
+            # (use_compact_draft_cache, lilicorr, attn_dp_enabled) -> (on, eager)
+            (False, None, False, True, True),
+            (True, None, False, True, False),
+            (False, object(), False, False, False),
+            (False, None, True, False, False),
+            (True, None, True, False, False),
+        )
+        for compact, lilicorr, dp_on, expect_on, expect_eager in cases:
+            with (
+                self.subTest(compact=compact, lilicorr=lilicorr is not None, dp=dp_on),
+                mock.patch(
+                    "sglang.srt.hardware_backend.gpu.speculative.dflash_worker_v2_rocm.get_parallel",
+                    return_value=SimpleNamespace(attn_dp_enabled=dp_on),
+                ),
+            ):
+                rocm = _worker(
+                    DFlashWorkerV2ROCm,
+                    use_compact_draft_cache=compact,
+                    lilicorr=lilicorr,
+                )
+                rocm._init_tail_graph_state()
+                self.assertEqual(rocm._tail_graph_on, expect_on)
+                self.assertEqual(rocm._tail_graph_eager_capture, expect_eager)
+
+    def test_tail_graph_eager_bucket_sizes(self):
+        rocm = _worker(DFlashWorkerV2ROCm, block_size=8)
+        self.assertEqual(
+            rocm._tail_graph_eager_bucket_sizes([0, -1, 1, 4, 4, 8, 64, 128], 128),
+            [1, 4, 8],
+        )
+        self.assertEqual(
+            rocm._tail_graph_eager_bucket_sizes([1, 2, 64, 96], 512),
+            [1, 2, 64],
+        )
+        self.assertEqual(rocm._tail_graph_eager_bucket_sizes([], 512), [])
+        self.assertEqual(rocm._tail_graph_eager_bucket_sizes([1, 2], 0), [])
+
+    def test_tail_graph_eager_mode_never_captures_lazily_mid_serve(self):
+        rocm = _worker(
+            DFlashWorkerV2ROCm,
+            _tail_graph_on=True,
+            _tail_graph_eager_capture=True,
+            _tail_graph_states={},
+            _tail_graph_pool=None,
+            _tail_graph_commit_buf=torch.zeros((64,), dtype=torch.int32),
+        )
+        # Pretend target_hidden is on CUDA so we reach the capture-schedule gate.
+        fake_hidden = mock.MagicMock(spec=torch.Tensor)
+        fake_hidden.dim.return_value = 2
+        fake_hidden.is_cuda = True
+        fake_hidden.data_ptr.return_value = 0x1000
+        fake_hidden.shape = (8, 4)
+        fake_hidden.stride.return_value = (4, 1)
+        fake_hidden.dtype = torch.bfloat16
+        fake_hidden.device = torch.device("cpu")
+
+        kw = dict(
+            target_hidden=fake_hidden,
+            cache_loc=_TAIL_KW["cache_loc"],
+            cache_loc_2d=_TAIL_KW["cache_loc_2d"],
+            positions=_TAIL_KW["positions"],
+            commit_lens=torch.tensor([3], dtype=torch.int32),
+            bs=1,
+        )
+        # Uncaptured signature must never trigger lazy capture even after >3 calls.
+        with mock.patch("torch.cuda.CUDAGraph") as graph_cls:
+            for _ in range(5):
+                self.assertFalse(rocm._replay_tail_graph(**kw))
+            graph_cls.assert_not_called()
+        self.assertEqual(rocm._tail_graph_states, {})
+
+        # Pre-captured signature replays directly and stages commit_lens.
+        sig = DFlashWorkerV2ROCm._tail_graph_sig(
+            kw["target_hidden"], kw["cache_loc"], kw["cache_loc_2d"], kw["positions"]
+        )
+        fake_graph = mock.MagicMock()
+        rocm._tail_graph_states[sig] = {"warm": 0, "graph": fake_graph}
+        self.assertTrue(rocm._replay_tail_graph(**kw))
+        fake_graph.replay.assert_called_once_with()
+        self.assertEqual(int(rocm._tail_graph_commit_buf[0].item()), 3)
+
+        # Compact-window worker skips eager startup capture.
+        lazy_rocm = _worker(DFlashWorkerV2ROCm, _tail_graph_eager_capture=False)
+        lazy_rocm._capture_tail_graphs()
+
 
 if __name__ == "__main__":
     unittest.main()

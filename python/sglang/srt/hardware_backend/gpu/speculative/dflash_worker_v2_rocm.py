@@ -27,13 +27,147 @@ class DFlashWorkerV2ROCm(DFlashWorkerV2):
     _publish_before_mamba_commit = True
 
     def _init_tail_graph_state(self) -> None:
-        # Lazily captured per input signature (see _tail_graph_run).
         self._tail_graph_on = bool(
             self.lilicorr is None and not get_parallel().attn_dp_enabled
+        )
+        # Drafts without a compact window (e.g. K3.1) capture tail graphs
+        # eagerly at startup so no rank ever captures lazily mid-serve.
+        self._tail_graph_eager_capture = bool(
+            self._tail_graph_on and not self.use_compact_draft_cache
         )
         self._tail_graph_states: dict = {}
         self._tail_graph_pool = None
         self._tail_graph_commit_buf: Optional[torch.Tensor] = None
+
+    @staticmethod
+    def _tail_graph_sig(
+        target_hidden: torch.Tensor,
+        cache_loc: torch.Tensor,
+        cache_loc_2d: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> tuple:
+        return (
+            target_hidden.data_ptr(),
+            tuple(target_hidden.shape),
+            tuple(target_hidden.stride()),
+            target_hidden.dtype,
+            cache_loc.data_ptr(),
+            cache_loc_2d.data_ptr(),
+            tuple(cache_loc_2d.shape),
+            positions.data_ptr(),
+            positions.dtype,
+            cache_loc.dtype,
+            cache_loc_2d.dtype,
+        )
+
+    def _tail_graph_eager_bucket_sizes(self, capture_bs, max_tokens: int) -> list[int]:
+        block_size = int(self.block_size)
+        if block_size <= 0 or max_tokens <= 0:
+            return []
+        return sorted(
+            {
+                int(b)
+                for b in (capture_bs or ())
+                if 0 < int(b) <= 64 and int(b) * block_size <= max_tokens
+            }
+        )
+
+    def _capture_tail_graphs(self) -> None:
+        if not self._tail_graph_eager_capture:
+            return
+        if getattr(self, "draft_kv_ring", None) is not None:
+            return
+        draft_runner_ids = getattr(self.draft_model_runner, "runner_ids", None)
+        if getattr(draft_runner_ids, "is_translating", False):
+            return
+        target_runner = getattr(
+            self.target_worker.model_runner, "decode_cuda_graph_runner", None
+        )
+        buffers = getattr(target_runner, "buffers", None)
+        aux_buf = getattr(buffers, "aux_hidden_states", None)
+        if aux_buf is None or not aux_buf.is_cuda or aux_buf.dim() != 2:
+            return
+        bss = self._tail_graph_eager_bucket_sizes(
+            getattr(target_runner, "capture_bs", None), int(aux_buf.shape[0])
+        )
+        if not bss:
+            return
+
+        from sglang.srt.distributed.parallel_state import graph_capture
+        from sglang.srt.model_executor.runner_utils.pool import (
+            get_or_create_global_graph_capture_stream,
+        )
+
+        # Size the static block buffers up front so serving up to target max_bs
+        # does not reallocate them and invalidate the captured addresses.
+        buf_cap = max(max(bss), int(getattr(target_runner, "max_bs", 0)))
+        self._ensure_draft_block_buffers(buf_cap)
+        self._draft_verify_out_cache_loc_buf[:buf_cap].zero_()
+        self._draft_block_positions_buf[:buf_cap].zero_()
+        if self._tail_graph_commit_buf is None:
+            self._tail_graph_commit_buf = torch.zeros(
+                (64,), dtype=torch.int32, device=aux_buf.device
+            )
+        if self._tail_graph_pool is None:
+            self._tail_graph_pool = torch.cuda.graph_pool_handle()
+
+        block_size = int(self.block_size)
+        tp_group = get_parallel().tp_group
+        stream = get_or_create_global_graph_capture_stream()
+        captured = []
+        with graph_capture(stream=stream) as ctx:
+            for bs in reversed(bss):
+                target_hidden = aux_buf[: bs * block_size]
+                cache_loc_2d = self._draft_verify_out_cache_loc_buf[:bs]
+                cache_loc = cache_loc_2d.reshape(-1)
+                positions = self._draft_block_positions_buf[:bs].reshape(-1)
+                commit_static = self._tail_graph_commit_buf[:bs]
+                commit_static.zero_()
+                sig = self._tail_graph_sig(
+                    target_hidden, cache_loc, cache_loc_2d, positions
+                )
+                try:
+                    for _ in range(2):
+                        torch.cuda.synchronize()
+                        if tp_group is not None:
+                            tp_group.barrier()
+                        self._append_target_hidden_to_draft_kv_by_loc(
+                            target_hidden=target_hidden,
+                            cache_loc=cache_loc,
+                            cache_loc_2d=cache_loc_2d,
+                            positions=positions,
+                            commit_lens=commit_static,
+                        )
+                    torch.cuda.synchronize()
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(
+                        graph, pool=self._tail_graph_pool, stream=ctx.stream
+                    ):
+                        self._append_target_hidden_to_draft_kv_by_loc(
+                            target_hidden=target_hidden,
+                            cache_loc=cache_loc,
+                            cache_loc_2d=cache_loc_2d,
+                            positions=positions,
+                            commit_lens=commit_static,
+                        )
+                except Exception:
+                    logger.warning(
+                        "DFlash eager tail graph capture failed for bs=%d; "
+                        "running the eager draft-KV tail for it.",
+                        bs,
+                        exc_info=True,
+                    )
+                    self._tail_graph_states[sig] = {
+                        "warm": 0,
+                        "graph": None,
+                        "failed": True,
+                    }
+                    continue
+                self._tail_graph_states[sig] = {"warm": 0, "graph": graph}
+                captured.append(bs)
+        torch.cuda.synchronize()
+        if captured and getattr(self, "_target_tp_rank", get_parallel().tp_rank) == 0:
+            logger.info("Captured draft-KV tail graphs for bs=%s", sorted(captured))
 
     def _build_prep_graph(self):
         from sglang.srt.hardware_backend.gpu.speculative.dflash_prep_graph import (
@@ -62,10 +196,11 @@ class DFlashWorkerV2ROCm(DFlashWorkerV2):
         Every input lives at a stable address for a given batch size (the
         shared target aux-hidden output, the static draft-block cache-loc /
         position buffers) except ``commit_lens`` (rotating accept buffers),
-        which is staged into a static buffer. Captured lazily after a few eager
-        steps with an unchanged input signature; any signature change (e.g. an
-        eager-verify step) runs eager. Returns False when the caller must run
-        the eager path."""
+        which is staged into a static buffer. Drafts without a compact window
+        capture eagerly at startup and never capture lazily mid-serve; drafts
+        with a compact window capture lazily after a few eager steps with an
+        unchanged input signature. Any uncaptured or changed signature runs
+        eager. Returns False when the caller must run the eager path."""
         if (
             commit_lens is None
             or cache_loc_2d is None
@@ -75,21 +210,12 @@ class DFlashWorkerV2ROCm(DFlashWorkerV2):
             or bs > 64
         ):
             return False
-        sig = (
-            target_hidden.data_ptr(),
-            tuple(target_hidden.shape),
-            tuple(target_hidden.stride()),
-            target_hidden.dtype,
-            cache_loc.data_ptr(),
-            cache_loc_2d.data_ptr(),
-            tuple(cache_loc_2d.shape),
-            positions.data_ptr(),
-            positions.dtype,
-            cache_loc.dtype,
-            cache_loc_2d.dtype,
-        )
+        sig = self._tail_graph_sig(target_hidden, cache_loc, cache_loc_2d, positions)
+        eager_only = getattr(self, "_tail_graph_eager_capture", False)
         st = self._tail_graph_states.get(sig)
         if st is None:
+            if eager_only:
+                return False
             # One graph per input signature (normally one per batch size);
             # bounded so a flapping signature cannot recapture forever.
             if len(self._tail_graph_states) >= 64:
@@ -102,6 +228,8 @@ class DFlashWorkerV2ROCm(DFlashWorkerV2):
             )
         commit_static = self._tail_graph_commit_buf[:bs]
         if st["graph"] is None:
+            if eager_only:
+                return False
             st["warm"] += 1
             if st["warm"] <= 3 or st.get("failed"):
                 return False

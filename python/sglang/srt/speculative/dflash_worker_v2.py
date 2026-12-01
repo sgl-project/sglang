@@ -1066,6 +1066,9 @@ class DFlashWorkerV2(BaseSpecWorker):
     def _init_tail_graph_state(self) -> None:
         pass
 
+    def _capture_tail_graphs(self) -> None:
+        pass
+
     @property
     def spec_v2_attn_backends(self) -> tuple:
         # Every attn backend a spec_v2 forward touches; consumed by
@@ -1220,6 +1223,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._prep_graph = (
                 self._build_prep_graph() if capture_decode_cuda_graph else None
             )
+            if capture_decode_cuda_graph:
+                self._capture_tail_graphs()
 
     def _warm_eager_selector(self) -> None:
         # Build selector kernels before serving rather than under the watchdog.
