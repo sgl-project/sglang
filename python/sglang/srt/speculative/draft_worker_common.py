@@ -91,11 +91,12 @@ def build_draft_tp_worker(
     )
     from sglang.srt.layers.moe.utils import draft_model_build_scope
 
-    # The draft's model construction runs its own MoE gates; the scope routes
-    # their fusion decision to the speculative leaf and gives the target its
-    # ACTIVE value back. It deliberately does not swap runner_backend: these
-    # workers run the draft outside speculative_moe_backend_context, so a
-    # construction-only swap would build and execute under different backends.
+    # The scope applies the draft's construction-time MoE settings while its
+    # layers are built and restores the target's on exit. The loader resolves
+    # the draft's shared-expert layout itself, so the scope does not carry it.
+    # It deliberately does not swap runner_backend: these workers run the
+    # draft outside speculative_moe_backend_context, so a construction-only
+    # swap would build and execute under different backends.
     with draft_model_build_scope():
         draft_worker = draft_worker_cls(
             server_args=server_args,

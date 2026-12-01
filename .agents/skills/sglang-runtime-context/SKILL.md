@@ -620,8 +620,10 @@ Never module-skip a test "until the migration settles" — seed the context inst
   the target's published config — there is no draft config copy and no nested publish
   any more — so a body moved out of a draft-aware call site keeps reading the target's
   bags, and only that guard tells the two apart. What the draft build *does* scope is
-  narrower and named: `draft_model_build_scope()` for the MoE fusion gates,
-  `speculative_moe_backend_context()` for the runner backends.
+  narrower and named: `draft_model_build_scope()` for the draft's construction-time
+  MoE settings (the speculative-scope marker, boundary reduction and the MegaMoE MMA
+  type), `speculative_moe_backend_context()` for the runner backends. Shared-expert
+  fusion is not among them: the loader resolves it for each model it builds.
 - **Registry-completeness timing**: a gate that consults an extensible list is only correct
   after the registrars ran (platform `init_backend()` at module import). See "load-time vs
   resolution-time".
