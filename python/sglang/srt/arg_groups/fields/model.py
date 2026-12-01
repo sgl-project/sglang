@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import (
     Dict,
     List,
@@ -42,6 +43,23 @@ class Model(msgspec.Struct):
     shared_experts = Derived(
         fn="sglang.srt.configs.shared_experts.default_shared_experts_config",
         doc="Shared-expert layout of the model being constructed or executed.",
+    )
+
+    # Runtime-only: every model's resolved execution choices, by role. The
+    # scheduler installs it once, before building workers; only the runners'
+    # model scopes read it.
+    execution_configs = Derived(
+        doc="Resolved ModelExecutionConfig of each model in the process, by ModelRole.",
+        default=MappingProxyType({}),
+    )
+    # Runtime-only binding: a runner's model scope selects its model's entry.
+    linear_attn_backends = Derived(
+        doc=(
+            "Linear-attention kernels (LinearAttnBackends) of the model being "
+            "built or executed; None outside a model scope or for a model "
+            "without linear attention."
+        ),
+        default=None,
     )
 
     # -------------------------------------------------------------------------

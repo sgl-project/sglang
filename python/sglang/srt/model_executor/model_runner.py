@@ -39,6 +39,7 @@ from sglang.srt.configs.model_config import (
     ModelImpl,
     is_kimi_k31,
 )
+from sglang.srt.configs.model_execution import ModelRole, model_execution_config
 from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
 from sglang.srt.debug_utils.dumper import dumper
 from sglang.srt.distributed import bootstrap
@@ -364,6 +365,8 @@ class ModelRunner:
     """ModelRunner runs the forward passes of the models."""
 
     watermark: Optional[WatermarkEngine] = None
+    # Set by __init__; a runner is the target's unless built as a draft.
+    is_draft_worker: bool = False
     # Unlimited-OCR v2 only; see maybe_init_uocr_greedy_graph.
     uocr_greedy_graph: Optional[UocrGreedyGraph] = None
     canary_manager: Optional[CanaryManager] = None
@@ -1738,13 +1741,25 @@ class ModelRunner:
                 return size_full
         return self.effective_max_total_num_tokens
 
+    @property
+    def model_role(self) -> ModelRole:
+        """Which of the process's models this runner builds and executes."""
+        return ModelRole.DRAFT if self.is_draft_worker else ModelRole.TARGET
+
     def model_context(self):
         """Select the per-model values of this runner's current model.
 
         Reads ``self.model`` when entered and restores the previous values on
-        exit, including on exceptions.
+        exit, including on exceptions. Values resolved before the model was
+        built come from its role's installed entry (none without one).
         """
-        return get_model().override(shared_experts=self.model.shared_experts_config)
+        entry = model_execution_config(self.model_role)
+        return get_model().override(
+            shared_experts=self.model.shared_experts_config,
+            linear_attn_backends=(
+                entry.linear_attn_backends if entry is not None else None
+            ),
+        )
 
     def _load_format_scope(self, load_format: Optional[str]):
         """Make this runner's load format the published one while it loads.

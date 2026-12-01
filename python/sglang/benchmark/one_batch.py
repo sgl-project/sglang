@@ -68,6 +68,10 @@ from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.configs.model_execution import (
+    ModelRole,
+    resolve_model_execution_configs,
+)
 from sglang.srt.distributed import bootstrap
 from sglang.srt.distributed.parallel_state import (
     destroy_distributed_environment,
@@ -98,6 +102,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_model,
     get_schedule,
+    install_model_execution_configs,
     publish,
     spawn_world_rank,
 )
@@ -342,6 +347,10 @@ def load_model(server_args, port_args, gpu_id, tp_rank):
         dist_port=port_args.nccl_port,
     )
     bootstrap.init_layer_runtime(model_config=model_config)
+    # bench_one_batch bypasses the Scheduler, which resolves these per process.
+    install_model_execution_configs(
+        resolve_model_execution_configs({ModelRole.TARGET: model_config})
+    )
 
     _use_mlx = use_mlx()
     if _use_mlx:

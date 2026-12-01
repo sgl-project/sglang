@@ -133,7 +133,6 @@ from sglang.srt.models.utils import (
     maybe_enable_silu_fp4_quant_fusion,
 )
 from sglang.srt.runtime_context import (
-    get_exec,
     get_forward,
     get_lora,
     get_model,
@@ -1005,7 +1004,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             packed_verify = getattr(backend, "supports_packed_verify", False)
         use_fused_proj_conv = (
             _gdn_decode_fused_proj_conv
-            and not (_is_xpu and get_exec().mamba.linear_attn_backend == "intel_xpu")
             and (forward_batch.forward_mode.is_decode() or packed_verify)
             and isinstance(projected_states_qkvz, torch.Tensor)
             and isinstance(projected_states_ba, torch.Tensor)

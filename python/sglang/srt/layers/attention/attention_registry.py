@@ -60,33 +60,44 @@ def register_oot_linear_attention_backend(backend_class_name, factory, platform_
     )
 
 
-def _select_runner_linear_attn_backends(runner):
+def _check_runner_linear_attn_facts(runner) -> None:
+    """Fail unless this runner's model and state pool are the ones its role's
+    linear-attention kernels were resolved for."""
+    from sglang.srt.configs.model_execution import (
+        linear_attn_state_dtype,
+        model_execution_config,
+    )
     from sglang.srt.layers.attention.linear.selection import (
-        LinearAttnLaunch,
-        LinearAttnPlatformFacts,
+        LinearAttnFamily,
         linear_attn_model_facts,
-        log_linear_attn_backends,
-        select_linear_attn_backends,
     )
     from sglang.srt.mem_cache.kv.decl import STATE_PART
+    from sglang.srt.utils import is_cuda
 
-    platform = LinearAttnPlatformFacts.probe()
-
-    def pool_state_dtype():
-        if not platform.is_cuda:
-            return None
-        part = runner.token_to_kv_pool.layer_router.part_view(STATE_PART)
-        return part.mamba_cache.temporal.dtype
-
-    backends = select_linear_attn_backends(
-        launch=LinearAttnLaunch.from_published(),
-        model=linear_attn_model_facts(
-            runner.model_config, state_dtype_of=pool_state_dtype
-        ),
-        platform=platform,
+    role = runner.model_role.value
+    entry = model_execution_config(runner.model_role)
+    if entry is None or entry.linear_attn_backends is None:
+        raise RuntimeError(
+            f"No linear-attention kernel choice was resolved for the {role} "
+            "model before its runner was built."
+        )
+    facts = linear_attn_model_facts(
+        runner.model_config,
+        state_dtype_of=lambda: linear_attn_state_dtype(runner.model_config),
     )
-    log_linear_attn_backends(backends)
-    return backends
+    if facts != entry.linear_attn_facts:
+        raise RuntimeError(
+            f"The {role} runner's model ({facts}) differs from the one its "
+            f"linear-attention kernels were resolved for ({entry.linear_attn_facts})."
+        )
+    if facts.family is LinearAttnFamily.GDN and is_cuda():
+        part = runner.token_to_kv_pool.layer_router.part_view(STATE_PART)
+        pool_dtype = part.mamba_cache.temporal.dtype
+        if pool_dtype != facts.state_dtype:
+            raise RuntimeError(
+                f"The {role} runner's SSM state pool holds {pool_dtype}, but its "
+                f"config describes {facts.state_dtype}."
+            )
 
 
 def _create_linear_attention_backend(runner, fallback):
@@ -515,7 +526,7 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             )
 
         check_environments()
-        runner.linear_attn_backends = _select_runner_linear_attn_backends(runner)
+        _check_runner_linear_attn_facts(runner)
         hybrid_backend_cls = HybridLinearAttnBackend
         if hybrid_gdn_config(runner.model_config) is not None:
             if is_blackwell():
