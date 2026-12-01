@@ -667,6 +667,16 @@ def poll_and_all_reduce_attn_cp_tp_group(
     return _all_reduce_polls(polls, attn_cp_cpu_group)
 
 
+def all_reduce_min_attn_cp_tp_group(
+    flags: List[int],
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+) -> List[int]:
+    """MIN-reduce flags over the ranks the polls above reduce over."""
+    flags = all_reduce_flags(flags, attn_tp_cpu_group, dist.ReduceOp.MIN)
+    return all_reduce_flags(flags, attn_cp_cpu_group, dist.ReduceOp.MIN)
+
+
 def poll_and_all_reduce_with_staging(
     decode_reqs,
     staging_handler,

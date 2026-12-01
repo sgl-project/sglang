@@ -730,6 +730,19 @@ class CommonKVManager(BaseKVManager):
         )
         self._dcp_pack_max_tokens = max_tokens
 
+    def max_transfer_tokens(self, bootstrap_room: int) -> Optional[int]:
+        """The most KV tokens one send of the room carries: bounded by the DCP
+        pack buffer when one of its decode peers needs a relayout."""
+        if self._dcp_pack_max_tokens is None:
+            return None
+        for peer, info in self.transfer_infos.get(bootstrap_room, {}).items():
+            if (
+                not info.is_dummy
+                and self.decode_kv_args_table[peer].requires_dcp_relayout
+            ):
+                return self._dcp_pack_max_tokens
+        return None
+
     def check_status(self, bootstrap_room: int) -> KVPoll:
         return self.request_status[bootstrap_room]
 
@@ -2548,17 +2561,7 @@ class CommonKVSender(BaseKVSender):
         return self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, 0)
 
     def get_max_transfer_tokens(self) -> Optional[int]:
-        if self.kv_mgr._dcp_pack_max_tokens is None:
-            return None
-        for peer, info in self.kv_mgr.transfer_infos.get(
-            self.bootstrap_room, {}
-        ).items():
-            if (
-                not info.is_dummy
-                and self.kv_mgr.decode_kv_args_table[peer].requires_dcp_relayout
-            ):
-                return self.kv_mgr._dcp_pack_max_tokens
-        return None
+        return self.kv_mgr.max_transfer_tokens(self.bootstrap_room)
 
     def should_send_kv_chunk(self, num_pages: int, last_chunk: bool) -> bool:
         return num_pages > 0 or last_chunk
@@ -2829,6 +2832,15 @@ class CommonKVSender(BaseKVSender):
         """Drop the room's send record once it concluded or failed; a later
         worker report finds no record and is dropped."""
         self.kv_mgr._forget_sends(self.bootstrap_room)
+
+    def reset_sends(self) -> None:
+        """Start the room's sends over: none of them reached the transfer
+        worker."""
+        self.kv_mgr._forget_sends(self.bootstrap_room)
+        self.curr_idx = 0
+        self._transfer_num_kv_indices = 0
+        self._transfer_num_state_indices = 0
+        self._transfer_start_time = None
 
     def abort(self):
         if self.kv_mgr.deferred_bootstrap is not None and not self._owns_bootstrap_room:

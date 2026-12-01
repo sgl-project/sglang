@@ -75,6 +75,13 @@ DECODE = ("decode", 2)
 # Decode's complete transfer info for room 1, as the prefill bootstrap thread
 # receives it (no destination indices: nothing here runs the transfer worker).
 TRANSFER_INFO = [b"1", b"decode", b"2", b"decode:5", b"", b"", b"", b"1"]
+# The same, with destination indices for the two tokens the tests send.
+DESTINATION_INFO = TRANSFER_INFO[:4] + [
+    np.arange(2, dtype=np.int32).tobytes(),
+    b"0",
+    b"",
+    b"1",
+]
 
 
 class _ChunkedSlot(SimpleNamespace):
@@ -93,6 +100,24 @@ class _BroadcastGroup:
         if obj is not None:
             self.obj = obj
         return self.obj
+
+
+class _RankGroup:
+    """Stands in for a MIN all-reduce across ranks: each rank is a thread of
+    this process, and a barrier lines up their calls."""
+
+    def __init__(self, size):
+        self.barrier = threading.Barrier(size, timeout=5)
+        self.values = {}
+
+    def all_reduce_min(self, values):
+        self.values[threading.current_thread()] = list(values)
+        self.barrier.wait()
+        reduced = [min(column) for column in zip(*self.values.values())]
+        if self.barrier.wait() == 0:
+            self.values.clear()
+        self.barrier.wait()
+        return reduced
 
 
 class TestAllocationIntegration(CustomTestCase):
@@ -134,6 +159,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.enable_trace = False
         mgr.enable_staging = False
         mgr.is_dummy_cp_rank = False
+        mgr._dcp_pack_max_tokens = None
         mgr._staging_outstanding = {}
         mgr._staging_lock = threading.Lock()
         mgr._prefill_unique_rank = Mock(return_value=0)
@@ -676,7 +702,7 @@ class TestAllocationIntegration(CustomTestCase):
         scheduler.disagg_prefill_bootstrap_queue = bootstrap_queue
         scheduler.send_kv_chunk = Mock(
             side_effect=lambda r, last_chunk: r.disagg_kv_sender.send(
-                np.arange(len(r.origin_input_ids), dtype=np.int32)
+                np.arange(r.start_send_idx, len(r.origin_input_ids), dtype=np.int32)
             )
         )
         return scheduler, req
@@ -794,6 +820,169 @@ class TestAllocationIntegration(CustomTestCase):
 
     def test_failure_before_transfer_info_drops_the_held_chunk(self):
         self.fail_after_arming(self.time_out, deliver_info=False)
+
+    def optimistic_sender(self, port=1):
+        """A prefill manager under the default early policy, and the sender of
+        room 1 that optimistic prefill parks while its bootstrap is pending."""
+        override = get_context().override_server_args(
+            disaggregation_decode_allocation_policy="early"
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        mgr = self.early_prefill_manager(port)
+        mgr.server_args = SimpleNamespace(enable_pd_role_switch=False)
+        return mgr, MooncakeKVSender(mgr, "prefill:8998", 1)
+
+    def test_armed_chunk_is_sent_again_past_a_decode_prefix(self):
+        """Decode holds token 0 of the two the armed chunk carries: the chunk
+        never starts, and the step boundary sends again past that prefix."""
+        mgr, sender = self.optimistic_sender()
+        puts = self.transfer_queue_puts(mgr)
+        scheduler, req = self.armed_scheduler(sender)
+        scheduler.arm_last_kv_chunk(req)
+        self.receive_on_bootstrap_thread(mgr, TRANSFER_INFO + [b"1"])
+        self.assertEqual(puts, [])
+
+        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+        [(chunk, thread)] = puts
+        self.assertIs(thread, threading.current_thread())
+        self.assertEqual(chunk.prefill_kv_indices.tolist(), [1])
+        self.assertEqual(chunk.index_slice, slice(0, 1))
+        self.assertTrue(chunk.is_last_chunk)
+        self.assertEqual(mgr.send_counts(1), (1, 0))
+        self.assertFalse(req.pending_bootstrap)
+        self.assertEqual(scheduler.send_kv_chunk.call_count, 2)
+
+    def test_armed_chunk_is_sent_again_for_a_dcp_relayout(self):
+        """Decode holds no prefix but needs a DCP relayout: the chunk never
+        starts, and the step boundary sends it again."""
+        mgr, sender = self.optimistic_sender()
+        mgr._dcp_pack_max_tokens = 4
+        mgr.decode_kv_args_table = {
+            "decode:5": SimpleNamespace(requires_dcp_relayout=True)
+        }
+        puts = self.transfer_queue_puts(mgr)
+        scheduler, req = self.armed_scheduler(sender)
+        scheduler.arm_last_kv_chunk(req)
+        self.receive_on_bootstrap_thread(mgr, DESTINATION_INFO)
+        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+        self.assertFalse(req.pending_bootstrap)
+        [(chunk, thread)] = puts
+        self.assertEqual(chunk.prefill_kv_indices.tolist(), [0, 1])
+        self.assertIs(thread, threading.current_thread())
+        self.assertEqual(scheduler.send_kv_chunk.call_count, 2)
+
+    def parked_ranks(self, dummy_cp_rank=False):
+        """Two attention ranks of an early-policy prefill, each holding the
+        armed last chunk of room 1 while admission waits for a request slot.
+        With ``dummy_cp_rank``, the second is a CP rank that sends nothing."""
+        group = _RankGroup(2)
+        ranks = []
+        for port, is_dummy in ((1, False), (3, dummy_cp_rank)):
+            mgr, sender = self.optimistic_sender(port)
+            mgr.is_dummy_cp_rank = is_dummy
+            puts = self.transfer_queue_puts(mgr)
+            scheduler, req = self.armed_scheduler(sender)
+            scheduler.req_to_token_pool = SimpleNamespace(available_size=lambda: 0)
+            scheduler.waiting_queue = [Mock()]
+            scheduler.prefill_admission_no_token = False
+            scheduler.optimistic_release_and_requeue = Mock()
+            scheduler.arm_last_kv_chunk(req)
+            ranks.append(SimpleNamespace(mgr=mgr, puts=puts, sched=scheduler, req=req))
+        enter_scope(
+            self,
+            patch(
+                "sglang.srt.disaggregation.prefill.poll_and_all_reduce_attn_cp_tp_group",
+                side_effect=lambda senders, *groups: group.all_reduce_min(
+                    [s.poll() for s in senders]
+                ),
+            ),
+        )
+        enter_scope(
+            self,
+            patch(
+                "sglang.srt.disaggregation.prefill.all_reduce_min_attn_cp_tp_group",
+                side_effect=lambda flags, *groups: group.all_reduce_min(flags),
+            ),
+        )
+        return ranks
+
+    def step(self, ranks):
+        """One transfer-queue step on every rank at once."""
+        with ThreadPoolExecutor(len(ranks)) as pool:
+            done = pool.map(
+                lambda rank: rank.sched.process_disagg_prefill_transfer_queue(), ranks
+            )
+            return list(done)
+
+    def test_no_rank_requeues_once_one_rank_started_its_chunk(self):
+        ranks = self.parked_ranks()
+        self.receive_on_bootstrap_thread(ranks[0].mgr, TRANSFER_INFO)
+        self.assertEqual([len(rank.puts) for rank in ranks], [1, 0])
+
+        # The consensus poll is still Bootstrapping and admission wants a slot.
+        self.assertEqual(self.step(ranks), [[], []])
+        for rank in ranks:
+            rank.sched.optimistic_release_and_requeue.assert_not_called()
+            self.assertTrue(rank.req.pending_bootstrap)
+
+        # The slow rank held its chunk again and starts it on decode's info.
+        self.receive_on_bootstrap_thread(ranks[1].mgr, TRANSFER_INFO)
+        self.assertEqual([len(rank.puts) for rank in ranks], [1, 1])
+        self.assertEqual(self.step(ranks), [[], []])
+        for rank in ranks:
+            self.assertFalse(rank.req.pending_bootstrap)
+            rank.sched.send_kv_chunk.assert_called_once_with(rank.req, last_chunk=True)
+
+    def tree_operations(self, ranks):
+        """Each rank's calls into its own tree cache, by name."""
+        enter_scope(
+            self,
+            patch(
+                "sglang.srt.disaggregation.prefill.checkpoint_kv_cache",
+                side_effect=lambda req, cache: cache.checkpoint(req),
+            ),
+        )
+        return lambda: [
+            [name for name, _, _ in rank.sched.tree_cache.mock_calls] for rank in ranks
+        ]
+
+    def test_dummy_cp_rank_finishes_a_resend_with_the_same_tree_operations(self):
+        ranks = self.parked_ranks(dummy_cp_rank=True)
+        tree_operations = self.tree_operations(ranks)
+        # Decode holds token 0, so the real rank's chunk never starts.
+        self.receive_on_bootstrap_thread(ranks[0].mgr, TRANSFER_INFO + [b"1"])
+        self.assertEqual([rank.puts for rank in ranks], [[], []])
+
+        self.assertEqual(self.step(ranks), [[], []])
+        for rank in ranks:
+            self.assertFalse(rank.req.pending_bootstrap)
+        self.assertEqual(tree_operations(), [[], []])
+        [(chunk, thread)] = ranks[0].puts
+        self.assertEqual(chunk.prefill_kv_indices.tolist(), [1])
+        self.assertTrue(chunk.is_last_chunk)
+        self.assertEqual(ranks[1].puts, [])
+
+    def test_dummy_cp_rank_yields_with_the_real_rank(self):
+        ranks = self.parked_ranks(dummy_cp_rank=True)
+        self.assertEqual(self.step(ranks), [[], []])
+        for rank in ranks:
+            rank.sched.optimistic_release_and_requeue.assert_called_once_with(rank.req)
+            self.assertFalse(rank.req.last_kv_chunk_armed)
+        self.receive_on_bootstrap_thread(ranks[0].mgr, TRANSFER_INFO)
+        self.assertEqual(ranks[0].puts, [])
+
+    def test_every_rank_requeues_when_no_chunk_started(self):
+        ranks = self.parked_ranks()
+        self.assertEqual(self.step(ranks), [[], []])
+        for rank in ranks:
+            rank.sched.optimistic_release_and_requeue.assert_called_once_with(rank.req)
+            self.assertFalse(rank.req.last_kv_chunk_armed)
+            self.assertEqual(rank.req.disagg_kv_sender.curr_idx, 0)
+            self.assertEqual(rank.mgr.send_counts(1), (0, 0))
+            # Decode's info after the requeue starts nothing.
+            self.receive_on_bootstrap_thread(rank.mgr, TRANSFER_INFO)
+            self.assertEqual(rank.puts, [])
 
     def test_parked_prefill_reclaims_only_one_slot(self):
         reqs = [Req(str(i), "", [1], SamplingParams()) for i in range(2)]

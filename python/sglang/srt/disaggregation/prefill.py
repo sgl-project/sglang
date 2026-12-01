@@ -52,6 +52,7 @@ from sglang.srt.disaggregation.utils import (
     NetworkTransferWaiter,
     ReqToMetadataIdxAllocator,
     TransferBackend,
+    all_reduce_min_attn_cp_tp_group,
     answered_by_prefill,
     build_kv_layer_ids,
     build_staging_slot_metadata,
@@ -1420,19 +1421,23 @@ class SchedulerDisaggregationPrefillMixin:
                     self.batch_result_processor.add_sampling_mask_return_values(
                         i, req, logits_output
                     )
+                # PP resolves parked requests on a cross-stage poll. Unified
+                # memory may move rows, and an armed send pins them until
+                # decode admits the request. A write-through cache publishes a
+                # parked request's KV only at its bootstrap, which may rewrite
+                # the rows an armed send reads. Only Mooncake holds a send.
+                if (
+                    req.pending_bootstrap
+                    and get_parallel().pp_size == 1
+                    and not get_memory().enable_unified_memory
+                    and self.transfer_backend == TransferBackend.MOONCAKE
+                    and not _uses_write_through_cache(self.tree_cache)
+                ):
+                    self.arm_last_kv_chunk(req)
                 if (
                     get_disagg().disaggregation_decode_allocation_policy
                     == "prefill_complete"
                 ):
-                    # PP resolves parked requests on a cross-stage poll. Unified
-                    # memory may move rows, and an armed send pins them until
-                    # decode admits the request.
-                    if (
-                        req.pending_bootstrap
-                        and get_parallel().pp_size == 1
-                        and not get_memory().enable_unified_memory
-                    ):
-                        self.arm_last_kv_chunk(req)
                     req.disagg_kv_sender.mark_prefill_complete()
                 if not req.pending_bootstrap:
                     self.send_kv_chunk(req, last_chunk=True)
@@ -1574,10 +1579,7 @@ class SchedulerDisaggregationPrefillMixin:
                 and poll
                 in (KVPoll.WaitingForInput, KVPoll.Transferring, KVPoll.Success)
             ):
-                # Decode's transfer info arrived; the KV manager queued the
-                # armed chunk then.
-                req.time_stats.set_bootstrap_done_time()
-                req.pending_bootstrap = False
+                self.finish_armed_bootstrap(req)
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
                 if self.handle_pending_bootstrap(req, poll):
@@ -1601,7 +1603,7 @@ class SchedulerDisaggregationPrefillMixin:
                     # for a metadata buffer in the bootstrap queue.
                     # It also serves a refused admission pass: no second yield.
                     self.prefill_admission_no_token = False
-                    self.optimistic_release_and_requeue(req)
+                    self.yield_parked_req(req)
                 elif (
                     poll == KVPoll.Bootstrapping
                     and get_disagg().disaggregation_decode_allocation_policy
@@ -1610,13 +1612,13 @@ class SchedulerDisaggregationPrefillMixin:
                 ):
                     # Admission refused a request for lack of KV. A bootstrapped
                     # one holds its decode reservation while parked KV keeps it
-                    # out: one parked request yields per refused pass.
-                    self.prefill_admission_no_token = False
-                    if (
+                    # out: one parked request yields per refused pass. A vetoed
+                    # yield leaves the pass to the next parked request.
+                    if not (
                         self.has_bootstrapped_waiting_req()
                         or self.has_bootstrapped_parked_chunk()
-                    ):
-                        self.optimistic_release_and_requeue(req)
+                    ) or self.yield_parked_req(req):
+                        self.prefill_admission_no_token = False
                 continue
 
             if poll in [KVPoll.WaitingForInput, KVPoll.Transferring]:
@@ -1778,14 +1780,54 @@ class SchedulerDisaggregationPrefillMixin:
     def arm_last_kv_chunk(self: Scheduler, req: Req) -> None:
         """Send a parked request's last chunk before decode's transfer info
         arrives: the KV manager holds it and queues it when that info completes,
-        and the transfer poll only finishes the bootstrap. Decode keeps no radix
-        cache under prefill_complete, so it holds no prefix. Finalize's second
-        checkpoint is not needed: no prefill cache here is write-through, so the
+        and the transfer poll only finishes the bootstrap. It is built for
+        decode holding no prefix, as without a decode radix cache. Finalize's
+        second checkpoint is not needed: the cache is not write-through, so the
         result's checkpoint already published this KV."""
         req.disagg_kv_sender.hold_sends()
         self.disagg_prefill_bootstrap_queue.init_sender(req, decode_prefix_len=0)
         self.send_kv_chunk(req, last_chunk=True)
         req.last_kv_chunk_armed = True
+
+    def finish_armed_bootstrap(self: Scheduler, req: Req) -> None:
+        """Decode's transfer info arrived for an armed request. Its chunk is
+        queued by now, unless decode holds a prefix the chunk includes or needs
+        the KV relaid out; then the request is sent again for that. Each rank
+        decides this alone (a dummy CP rank never holds a chunk), so both ways
+        finish the bootstrap with no tree operation: the result's checkpoint
+        already published this KV."""
+        sender = req.disagg_kv_sender
+        sender.start_held_sends()
+        if sender.withdraw_held_sends():
+            sender.reset_sends()
+            finalized = self.disagg_prefill_bootstrap_queue.finalize_bootstrap(req)
+            assert finalized
+            self.send_kv_chunk(req, last_chunk=True)
+            return
+        req.time_stats.set_bootstrap_done_time()
+        req.pending_bootstrap = False
+
+    def yield_parked_req(self: Scheduler, req: Req) -> bool:
+        """Release and requeue a parked request, and return whether it did. An
+        armed one first takes its last chunk back on every rank; if the chunk
+        started on any rank, no rank requeues: that would free the KV it reads
+        and leave decode short of that rank's share."""
+        if req.last_kv_chunk_armed:
+            sender = req.disagg_kv_sender
+            held = sender.withdraw_held_sends()
+            [all_held] = all_reduce_min_attn_cp_tp_group(
+                [int(held is not None)],
+                self.attn_cp_cpu_group,
+                self.attn_tp_cpu_group,
+            )
+            if not all_held:
+                if held is not None:
+                    sender.hold_sends(held)
+                return False
+            sender.reset_sends()
+            req.last_kv_chunk_armed = False
+        self.optimistic_release_and_requeue(req)
+        return True
 
     def check_bootstrap(self: Scheduler, req: Req) -> bool:
         """Check bootstrap status for an optimistic prefilled request.
