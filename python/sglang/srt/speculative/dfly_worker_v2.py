@@ -314,7 +314,7 @@ class DFlyWorkerV2(BaseSpecWorker):
         return verify_forward_batch
 
     def _accept(self, draft_input, candidates, next_token_logits, sampling_info):
-        if not sampling_info.is_all_greedy and is_dflash_sampling_verify_available():
+        if not sampling_info.facts.all_greedy and is_dflash_sampling_verify_available():
             num_correct_drafts, bonus = (
                 compute_dflash_sampling_correct_drafts_and_bonus(
                     candidates=candidates,
