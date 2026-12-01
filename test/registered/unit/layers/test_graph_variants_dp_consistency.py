@@ -324,5 +324,53 @@ class TestBoundReachesTheRunner(CustomTestCase):
                 self.assertEqual(child.dp_decode_graph_max_seq_len, 3000)
 
 
+class TestDsaDirectRegistrationPolicy(CustomTestCase):
+    """Custom AR binds graph inputs directly only while every DSA DP rank replays the
+    same graph (HIP, with the scheduler's all-gather). Without the agreed bound, or on
+    CUDA where kernel-plugin variants select per rank, ranks can replay different
+    graphs and directly bound peer pointers read stale data."""
+
+    def _policy(self, *, skip_all_gather, is_hip=True):
+        from sglang.srt.distributed.device_communicators import custom_all_reduce
+
+        with (
+            patch.object(custom_all_reduce, "_is_hip", is_hip),
+            patch.object(
+                custom_all_reduce.envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH,
+                "get",
+                return_value=False,
+            ),
+            patch.object(
+                custom_all_reduce.envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER,
+                "get",
+                return_value=skip_all_gather,
+            ),
+            patch(
+                "sglang.srt.runtime_context.get_context",
+                return_value=SimpleNamespace(
+                    is_config_namespace_published=lambda name: True
+                ),
+            ),
+            patch(
+                "sglang.srt.runtime_context.attention_backends",
+                return_value=("dsa", "dsa"),
+            ),
+            patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(attn_dp_enabled=True),
+            ),
+        ):
+            return custom_all_reduce._enable_register_for_capturing()
+
+    def test_dsa_dp_registers_directly_with_the_gathered_bound(self):
+        self.assertTrue(self._policy(skip_all_gather=False))
+
+    def test_dsa_dp_copies_in_without_the_gathered_bound(self):
+        self.assertFalse(self._policy(skip_all_gather=True))
+
+    def test_dsa_dp_on_cuda_keeps_copy_in(self):
+        self.assertFalse(self._policy(skip_all_gather=False, is_hip=False))
+
+
 if __name__ == "__main__":
     unittest.main()

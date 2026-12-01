@@ -471,12 +471,14 @@ def dispatch_custom_allreduce(
 def _enable_register_for_capturing() -> bool:
     """Whether custom AR may bind graph-owned input pointers directly.
 
-    DSA DP-attention lanes may replay different decode graphs at the same time.
     Direct registration bakes a peer-pointer tuple for one captured graph into
-    each custom-AR call. If another rank replays a different graph, that tuple
-    still points at the peer buffer from the original graph and reads stale
-    data. Copy-in uses one pre-registered address per rank across every graph,
-    so independently selected graph variants remain compatible.
+    each custom-AR call, so every rank must replay the same graph. On HIP, DSA
+    DP-attention lanes do: they select the decode variant from the bound the
+    scheduler's MLP sync gathers (graph_variants.dp_decode_max_seq_len) and
+    capture one target-verify graph. Elsewhere copy-in, one pre-registered
+    address per rank across every graph, keeps independently selected variants
+    compatible: without that gather (SGLANG_SCHEDULER_SKIP_ALL_GATHER), and on
+    CUDA, where kernel-plugin variants select from each rank's own lengths.
     """
     if envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get():
         return False
@@ -494,7 +496,11 @@ def _enable_register_for_capturing() -> bool:
 
     _prefill_backend, decode_backend = attention_backends()
     # "nsa" is the deprecated alias for "dsa".
-    if get_parallel().attn_dp_enabled and decode_backend in ("dsa", "nsa"):
+    if (
+        get_parallel().attn_dp_enabled
+        and decode_backend in ("dsa", "nsa")
+        and (not _is_hip or envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get())
+    ):
         logger.info(
             "[AR] DSA with DP attention: custom all-reduce, all-gather and "
             "reduce-scatter use copy-in buffers during CUDA graph capture"
