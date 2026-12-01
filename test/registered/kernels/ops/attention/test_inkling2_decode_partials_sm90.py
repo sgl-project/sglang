@@ -117,10 +117,11 @@ def _check_partials(partials, inputs, window):
 
 def _mxfp8_cache(kc, vc):
     """The cache as the MXFP8 pool holds it, written by the pool's store kernel: e4m3
-    data and UE8M0 scales (pages, heads_k, 32, 4, d // 32), slot t's at [t % 32, t // 32].
-    Each 32-channel group is first scaled by 1, 2**-3 or 2**-6 at random, so a scale
-    read for the wrong slot, group or tensor is off by 8x or more. Also returns the
-    cache dequantized in float64; slots that are not keys quantize to NaN."""
+    data and UE8M0 scales (pages, heads_k, 32, 4, d // 32), slot t's at
+    [t % 32, t // 32]. Each 32-channel group is first scaled by 1, 2**-3 or 2**-6 at
+    random, so a scale read for the wrong slot, group or tensor is off by 8x or more.
+    Slots that are not keys hold e4m3 NaN. Also returns the cache dequantized in
+    float64."""
     from sglang.kernels.ops.kvcache.mxfp8_quant_store_kv import quant_store_kv_mxfp8
 
     pages, page, heads_k, d = kc.shape
@@ -137,6 +138,9 @@ def _mxfp8_cache(kc, vc):
     ]
     slots = torch.arange(pages * page, device="cuda")
     quant_store_kv_mxfp8(*rows, slots, *data, *scales, page_size=page)
+    # The store writes a NaN row as finite codes and skips slot 0.
+    for x8, x in zip(data, (kc, vc)):
+        x8.view(torch.uint8)[x.view(-1, heads_k, d).isnan()] = 0x7F
     t = torch.arange(page, device="cuda")
     exact = []
     for x, sf in zip(data, scales):
@@ -262,7 +266,8 @@ def test_main_path_shapes_skip_the_sm_check(monkeypatch):
 
     monkeypatch.setattr(attn, "current_arch", no_arch)
     for qlen, window in ((1, None), (8, 1023), (2, None), (11, None)):
-        assert attn._verify_path(qlen, 6, window, True) == (0, 0, False)
+        for mxfp8 in (False, True):
+            assert attn._verify_path(qlen, 6, window, mxfp8) == (0, 0, False)
 
 
 if __name__ == "__main__":
