@@ -367,6 +367,15 @@ class SchedulePolicy:
                 SchedulePolicy._sort_by_priority_and_fcfs(
                     waiting_queue, self.priority_sign
                 )
+        elif (
+            self.enable_priority_scheduling
+            and isinstance(policy, CacheAwarePolicy)
+            and get_disagg().disaggregation_mode == "decode"
+        ):
+            # NOTE: a PD decode server sorts only under priority scheduling, and its
+            # prefix_len and last_node come from prealloc or retraction; matching
+            # here would overwrite them.
+            SchedulePolicy._sort_by_priority_and_fcfs(waiting_queue, self.priority_sign)
         elif policy == CacheAwarePolicy.UNIBOOST:
             self._sort_by_uniboost(waiting_queue)
         elif isinstance(policy, CacheAwarePolicy):
@@ -608,9 +617,15 @@ class SchedulePolicy:
                 candidates.append((r, key_ids))
 
         if policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
-            # The first of a shared-prefix group runs: make it the shortest, or a
-            # short request waits behind a long one that SPF defers.
-            candidates.sort(key=lambda c: self._shortest_prefill_work(c[0]))
+            # The first of a shared-prefix group runs: make it the shortest of the
+            # highest priority, or a short request waits behind a long one that
+            # SPF defers.
+            candidates.sort(
+                key=lambda c: (
+                    self._priority_tier(c[0]),
+                    self._shortest_prefill_work(c[0]),
+                )
+            )
         elif policy == CacheAwarePolicy.UNIBOOST:
             # Likewise, the group's leader is its highest-priority member.
             candidates.sort(
@@ -675,6 +690,10 @@ class SchedulePolicy:
         )
         return max(1, len(r.origin_input_ids) + len(r.output_ids) - cached)
 
+    def _priority_tier(self, r: Req) -> int:
+        """Leading sort key of a request's priority; 0 without priority scheduling."""
+        return r.priority * self.priority_sign if self.enable_priority_scheduling else 0
+
     def _prefill_rank(self, r: Req, work: int, processed_tokens: int) -> float:
         """Admission rank under shortest-prefill-first or UniBoost; lower goes first."""
         if self.policy == CacheAwarePolicy.UNIBOOST:
@@ -693,11 +712,13 @@ class SchedulePolicy:
     ) -> None:
         # Prioritize short uncached prefills while deferring duplicate prefixes.
         # Requests at or above the class boundary go after the shorter ones in
-        # arrival order, so a large request is not passed indefinitely.
+        # arrival order, so a large request is not passed indefinitely. Under
+        # priority scheduling all of this applies within a priority.
         def key(r: Req):
             arrived = r.time_stats.wait_queue_entry_time
             by_arrival = self._shortest_prefill_by_arrival(r)
             return (
+                self._priority_tier(r),
                 r.rid in temporary_deprioritized,
                 by_arrival,
                 arrived
@@ -782,7 +803,8 @@ class SchedulePolicy:
         processed_tokens: int,
     ) -> Optional[int]:
         """Cap the active prefill chunk to reserve tokens for waiting requests
-        that rank ahead of it under shortest-prefill-first or UniBoost."""
+        that rank ahead of it under shortest-prefill-first or UniBoost; under
+        priority scheduling, a higher priority ranks ahead first."""
         if (
             self.policy
             not in (CacheAwarePolicy.SHORTEST_PREFILL_FIRST, CacheAwarePolicy.UNIBOOST)
@@ -790,7 +812,10 @@ class SchedulePolicy:
         ):
             return None
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
-        chunked_rank = self._prefill_rank(chunked_req, remaining, processed_tokens)
+        chunked_rank = (
+            self._priority_tier(chunked_req),
+            self._prefill_rank(chunked_req, remaining, processed_tokens),
+        )
         reserved = 0
         for req in waiting_queue:
             work = self._shortest_prefill_work(req)
@@ -801,7 +826,11 @@ class SchedulePolicy:
             cached = len(req.origin_input_ids) + len(req.output_ids) - work
             charge += PrefillAdder._replay_len(req, cached)
             if (
-                self._prefill_rank(req, work, processed_tokens) >= chunked_rank
+                (
+                    self._priority_tier(req),
+                    self._prefill_rank(req, work, processed_tokens),
+                )
+                >= chunked_rank
                 or reserved + charge > budget - page_size
                 or not self.can_join_continuing_chunk(req)
             ):

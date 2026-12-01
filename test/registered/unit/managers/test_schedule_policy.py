@@ -352,6 +352,111 @@ class TestAdmissionMatchedPrefixTokens(CustomTestCase):
         self.assertEqual(req.num_matched_prefix_tokens, len(self.PREFIX))
 
 
+class TestShortestPrefillFirstWithPriority(CustomTestCase):
+    def setUp(self):
+        # calc_priority and the chunk reservation read the server config.
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
+
+    def make_policy(self, *, low_values_first=False):
+        return SchedulePolicy(
+            policy="shortest-prefill-first",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=True,
+            schedule_low_priority_values_first=low_values_first,
+        )
+
+    def make_req(self, rid, uncached, *, priority, arrived=0, prefix=()):
+        req = _make_req(
+            rid,
+            "",
+            list(prefix) + list(range(1000, 1000 + uncached)),
+            priority=priority,
+        )
+        req.full_untruncated_fill_ids = req.origin_input_ids[:]
+        req.time_stats.wait_queue_entry_time = arrived
+        return req
+
+    def sort(self, policy, queue):
+        with patch.object(policy, "_compute_prefix_matches", return_value=set()):
+            return [r.rid for r in policy.calc_priority(queue)]
+
+    def test_priority_outranks_shorter_work(self):
+        queue = [
+            self.make_req("low_short", 32, priority=0, arrived=1),
+            self.make_req("high_long", 1024, priority=10, arrived=2),
+            self.make_req("high_short", 64, priority=10, arrived=3),
+        ]
+        self.assertEqual(
+            self.sort(self.make_policy(), queue),
+            ["high_short", "high_long", "low_short"],
+        )
+        self.assertEqual(
+            self.sort(self.make_policy(low_values_first=True), queue),
+            ["low_short", "high_short", "high_long"],
+        )
+
+    def test_shared_prefix_leader_is_highest_priority(self):
+        """Of two requests sharing a prefix, the one that runs first must be the
+        higher-priority one, not the shorter one, or the low-priority request
+        is the only one prefilling that prefix."""
+        shared = list(range(32))
+        high_long = self.make_req("high_long", 4000, priority=10, prefix=shared)
+        high_other = self.make_req("high_other", 6000, priority=10, arrived=1)
+        low_short = self.make_req("low_short", 400, priority=0, prefix=shared)
+        order = self.make_policy().calc_priority([low_short, high_other, high_long])
+        self.assertEqual(
+            [r.rid for r in order], ["high_long", "high_other", "low_short"]
+        )
+
+    def test_chunk_limit_reserves_for_higher_priority_only(self):
+        policy = self.make_policy()
+        # A shorter lower-priority request does not rank ahead of the chunk.
+        self.assertIsNone(
+            policy.shortest_prefill_chunk_limit(
+                self.make_req("high_chunk", 16384, priority=10),
+                [self.make_req("low_short", 512, priority=0)],
+                4096,
+                256,
+                processed_tokens=0,
+            )
+        )
+        # A longer higher-priority request does.
+        self.assertEqual(
+            policy.shortest_prefill_chunk_limit(
+                self.make_req("low_chunk", 1024, priority=0),
+                [self.make_req("high_long", 2048, priority=10)],
+                4096,
+                256,
+                processed_tokens=0,
+            ),
+            2048,
+        )
+
+    def test_decode_server_keeps_prealloc_prefix(self):
+        """A PD decode server sorts by priority only; matching would overwrite
+        the prefix_len and last_node set at prealloc or retraction."""
+        prompt = list(range(64))
+        policy = self.make_policy()
+        policy.tree_cache.insert(
+            InsertParams(key=RadixKey(token_ids=array("q", prompt)))
+        )
+        low = self.make_req("low", 8, priority=0, prefix=prompt)
+        high = self.make_req("high", 512, priority=10, arrived=1, prefix=prompt)
+        for req in (low, high):
+            req.prefix_len = 0
+        last_nodes = [low.last_node, high.last_node]
+
+        with get_context().override_server_args(disaggregation_mode="decode"):
+            order = policy.calc_priority([low, high])
+
+        self.assertEqual([r.rid for r in order], ["high", "low"])
+        self.assertEqual([low.prefix_len, high.prefix_len], [0, 0])
+        self.assertEqual([low.last_node, high.last_node], last_nodes)
+
+
 class TestShortestPrefillLoadScaling(CustomTestCase):
     make_req = TestShortestPrefillFirst.make_req
 
