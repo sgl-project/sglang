@@ -5,8 +5,9 @@ import logging
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, IntEnum
-from typing import NamedTuple, Optional
+from typing import Any, NamedTuple, Optional
 
+import msgspec
 import torch
 
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
@@ -15,6 +16,7 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_flags,
     get_forward,
@@ -583,7 +585,80 @@ def initialize_moe_config():
     moe.quantization = get_model().quantization
 
 
+class MoeBackends(msgspec.Struct, frozen=True, kw_only=True):
+    """The MoE choices of one model: what its layers are built and run with.
+
+    The scheduler resolves one per model role (``ModelExecutionConfig``); the
+    ``get_model().moe_backends`` leaf carries the current one, and the
+    accessors below read it.
+    """
+
+    runner_backend: Any
+    # Whether the user passed this runner for this model.
+    runner_backend_explicit: bool = False
+    a2a_backend: Any
+    disable_fp4_allgather: bool = False
+
+
+def moe_backends_from_flags() -> MoeBackends:
+    """The process's MoE choices as ``initialize_moe_config`` seeded them: the
+    served model's, and the defaults when MoE was never configured."""
+    moe = get_flags().moe
+    if moe.runner_backend is None:
+        moe.runner_backend = MoeRunnerBackend.AUTO
+    if moe.a2a_backend is None:
+        moe.a2a_backend = MoeA2ABackend.NONE
+    return MoeBackends(
+        runner_backend=moe.runner_backend,
+        runner_backend_explicit=moe.runner_backend_explicit,
+        a2a_backend=moe.a2a_backend,
+        disable_fp4_allgather=bool(moe.disable_fp4_allgather),
+    )
+
+
+def draft_moe_backends(
+    base: MoeBackends, *, own_runner: bool, own_a2a: bool
+) -> MoeBackends:
+    """``base`` with the draft's own runner and/or all-to-all backend in place.
+
+    The draft's own choices are ``--speculative-moe-runner-backend`` /
+    ``--speculative-moe-a2a-backend`` (or the target's, by default). Its
+    all-to-all comes with FP4 allgather off: draft MoE layers are unquantized.
+    """
+    view = base
+    if own_runner:
+        view = msgspec.structs.replace(
+            view,
+            runner_backend=get_speculative_moe_runner_backend(),
+            runner_backend_explicit=get_flags().moe.speculative_runner_backend_explicit,
+        )
+    if own_a2a:
+        view = msgspec.structs.replace(
+            view,
+            a2a_backend=get_speculative_moe_a2a_backend(),
+            disable_fp4_allgather=True,
+        )
+    return view
+
+
+def _bound_moe_backends() -> Optional[MoeBackends]:
+    if not get_context().is_config_namespace_published("model"):
+        return None
+    return get_model().moe_backends
+
+
+def current_moe_backends() -> MoeBackends:
+    """The MoE choices of the model being built or executed."""
+    bound = _bound_moe_backends()
+    return bound if bound is not None else moe_backends_from_flags()
+
+
+# The accessors read single fields and build nothing, so compiled code can
+# call them.
 def get_moe_a2a_backend() -> MoeA2ABackend:
+    bound = _bound_moe_backends()
+    if bound is not None:
+        return bound.a2a_backend
     moe = get_flags().moe
     if moe.a2a_backend is None:
         moe.a2a_backend = MoeA2ABackend.NONE
@@ -591,6 +666,9 @@ def get_moe_a2a_backend() -> MoeA2ABackend:
 
 
 def get_moe_runner_backend() -> MoeRunnerBackendLike:
+    bound = _bound_moe_backends()
+    if bound is not None:
+        return bound.runner_backend
     moe = get_flags().moe
     if moe.runner_backend is None:
         moe.runner_backend = MoeRunnerBackend.AUTO
@@ -608,7 +686,10 @@ def is_moe_runner_backend_explicit(backend: MoeRunnerBackendLike) -> bool:
             moe.speculative_runner_backend_explicit
             and moe.speculative_runner_backend == backend
         )
-    return moe.runner_backend_explicit
+    bound = _bound_moe_backends()
+    return (
+        moe.runner_backend_explicit if bound is None else bound.runner_backend_explicit
+    )
 
 
 def get_speculative_moe_runner_backend() -> MoeRunnerBackendLike:
@@ -793,12 +874,19 @@ def filter_moe_weight_param_global_expert(name, x, num_local_experts):
     )
 
 
+def _fp4_allgather_disabled() -> bool:
+    bound = _bound_moe_backends()
+    if bound is not None:
+        return bound.disable_fp4_allgather
+    return bool(get_flags().moe.disable_fp4_allgather)
+
+
 def should_use_flashinfer_cutlass_moe_fp4_allgather():
     """
     Perform FP4 quantize before all-gather for flashinfer cutlass moe to reduce communication cost for high-throughput serving.
     """
     return (
-        not get_flags().moe.disable_fp4_allgather
+        not _fp4_allgather_disabled()
         and get_moe_a2a_backend().is_none()
         and get_moe_runner_backend().is_flashinfer_cutlass()
         and is_dp_attention_enabled()
@@ -1034,16 +1122,9 @@ def speculative_moe_backend_context():
     This ensures that draft models in speculative decoding use the configured speculative backend.
 
     """
-    moe = get_flags().moe
-    original_backend = moe.runner_backend
-    original_explicit = moe.runner_backend_explicit
-    try:
-        moe.runner_backend = get_speculative_moe_runner_backend()
-        moe.runner_backend_explicit = moe.speculative_runner_backend_explicit
+    view = draft_moe_backends(current_moe_backends(), own_runner=True, own_a2a=False)
+    with get_model().override(moe_backends=view):
         yield
-    finally:
-        moe.runner_backend = original_backend
-        moe.runner_backend_explicit = original_explicit
 
 
 @contextmanager
@@ -1053,18 +1134,13 @@ def speculative_moe_a2a_backend_context():
     This ensures that draft models in speculative decoding use the configured speculative A2A backend.
     """
     moe = get_flags().moe
-    original_backend = moe.a2a_backend
-    original_disable_fp4_allgather = moe.disable_fp4_allgather
+    view = draft_moe_backends(current_moe_backends(), own_runner=False, own_a2a=True)
     original_speculative_context = moe.speculative_context
     try:
-        moe.a2a_backend = get_speculative_moe_a2a_backend()
-        # Disable FP4 allgather for spec decode since MTP layers are unquantized
-        moe.disable_fp4_allgather = True
         moe.speculative_context = True
-        yield
+        with get_model().override(moe_backends=view):
+            yield
     finally:
-        moe.a2a_backend = original_backend
-        moe.disable_fp4_allgather = original_disable_fp4_allgather
         moe.speculative_context = original_speculative_context
 
 

@@ -1711,6 +1711,16 @@ def install_model_execution_configs(
             "model execution configs are already installed for this publish"
         )
     bag._set("execution_configs", MappingProxyType(dict(table)))
+    # Outside any model scope, MoE code sees the served model's choices.
+    target = table.get(_target_role())
+    if target is not None and target.moe_backends is not None:
+        bag._set("moe_backends", target.moe_backends)
+
+
+def _target_role() -> Any:
+    from sglang.srt.configs.model_execution import ModelRole
+
+    return ModelRole.TARGET
 
 
 def get_stream(name: str) -> Any:

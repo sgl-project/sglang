@@ -979,6 +979,7 @@ class TestMoeFlagsGroup(_IsolatedServerArgs):
 
     def test_speculative_swap_and_restore(self):
         from sglang.srt.layers.moe.utils import (
+            current_moe_backends,
             get_moe_a2a_backend,
             get_moe_runner_backend,
             speculative_moe_a2a_backend_context,
@@ -995,11 +996,11 @@ class TestMoeFlagsGroup(_IsolatedServerArgs):
             self.assertEqual(get_moe_runner_backend().name, "AUTO")
             self.assertTrue(get_moe_a2a_backend().is_none())
             # MTP layers are unquantized: fp4 allgather is forced off
-            self.assertTrue(get_flags().moe.disable_fp4_allgather)
+            self.assertTrue(current_moe_backends().disable_fp4_allgather)
             self.assertTrue(get_flags().moe.speculative_context)
         self.assertEqual(get_moe_runner_backend().name, "TRITON")
         self.assertTrue(get_moe_a2a_backend().is_deepep())
-        self.assertFalse(get_flags().moe.disable_fp4_allgather)
+        self.assertFalse(current_moe_backends().disable_fp4_allgather)
         self.assertFalse(get_flags().moe.speculative_context)
 
     def test_speculative_swap_carries_backend_explicitness(self):

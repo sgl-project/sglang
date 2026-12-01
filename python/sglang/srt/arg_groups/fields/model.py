@@ -52,6 +52,13 @@ class Model(msgspec.Struct):
         doc="Resolved ModelExecutionConfig of each model in the process, by ModelRole.",
         default=MappingProxyType({}),
     )
+    # Runtime-only: the MoE choices (MoeBackends) of the model being built or
+    # executed. Installed with the served model's; a draft scope selects the
+    # draft's. None until installed.
+    moe_backends = Derived(
+        doc="MoE runner and all-to-all choices (MoeBackends) of the current model.",
+        default=None,
+    )
     # Runtime-only binding: a runner's model scope selects its model's entry.
     linear_attn_backends = Derived(
         doc=(

@@ -23,6 +23,11 @@ from sglang.srt.layers.attention.linear.selection import (
     select_linear_attn_backends,
 )
 from sglang.srt.layers.attention.linear.utils import LinearAttnBackends
+from sglang.srt.layers.moe.utils import (
+    MoeBackends,
+    draft_moe_backends,
+    moe_backends_from_flags,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -47,6 +52,8 @@ class ModelExecutionConfig(msgspec.Struct, frozen=True, kw_only=True):
     linear_attn_backends: Optional[LinearAttnBackends] = None
     # What the choice was resolved from; a runner checks its own model agrees.
     linear_attn_facts: Optional[LinearAttnModelFacts] = None
+    # The MoE choices the model's layers are built with.
+    moe_backends: Optional[MoeBackends] = None
 
 
 def resolve_model_execution_configs(
@@ -62,11 +69,14 @@ def resolve_model_execution_configs(
     state_config = _recurrent_state_config(model_configs)
     return MappingProxyType(
         {
-            role: _resolve_one(
-                model_config,
-                state_config=state_config.get(role, model_config),
-                launch=launch,
-                platform=platform,
+            role: msgspec.structs.replace(
+                _resolve_one(
+                    model_config,
+                    state_config=state_config.get(role, model_config),
+                    launch=launch,
+                    platform=platform,
+                ),
+                moe_backends=build_moe_backends(role),
             )
             for role, model_config in model_configs.items()
         }
@@ -88,6 +98,42 @@ def _recurrent_state_config(
     if target is None or mambaish_config(target) is None:
         return {}
     return {role: target for role in model_configs}
+
+
+def build_moe_backends(role: ModelRole) -> MoeBackends:
+    """The MoE choices a role's layers are built with.
+
+    The served model uses the process's choices. A draft takes its own
+    runner and all-to-all backend only where its speculative worker builds it
+    with them: EAGLE and frozen-KV MTP drafts take both, multi-layer EAGLE
+    drafts their own runner, and STANDALONE, DFlash, DSpark and Inkling2 drafts
+    (and drafts of out-of-tree workers) keep the target's.
+    """
+    target = moe_backends_from_flags()
+    if role is ModelRole.TARGET:
+        return target
+    own_runner, own_a2a = draft_builds_with_own_moe_backends()
+    return draft_moe_backends(target, own_runner=own_runner, own_a2a=own_a2a)
+
+
+def draft_builds_with_own_moe_backends() -> tuple[bool, bool]:
+    """(own runner, own all-to-all) for the configured algorithm's draft."""
+    from sglang.srt.runtime_context import get_spec
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    spec = get_spec()
+    algorithm = SpeculativeAlgorithm.from_string(spec.speculative_algorithm)
+    if (
+        not isinstance(algorithm, SpeculativeAlgorithm)
+        or algorithm.get_platform_worker_cls() is not None
+    ):
+        # Registered or platform workers build their drafts their own way.
+        return False, False
+    if algorithm.is_frozen_kv_mtp():
+        return True, True
+    if algorithm.is_eagle():
+        return True, not spec.enable_multi_layer_eagle
+    return False, False
 
 
 def _resolve_one(
