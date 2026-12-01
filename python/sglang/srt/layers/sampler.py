@@ -63,7 +63,7 @@ if is_musa() or is_xpu():
     )
 
 _is_hip = is_hip()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
+_use_aiter = envs.SGLANG_USE_AITER.get() and is_hip()
 if _use_aiter:
     from aiter import greedy_sample as _aiter_greedy_sample
 
@@ -78,6 +78,7 @@ _disable_aiter_greedy_sample = (
 
 if is_npu():
     import torch_npu
+    from sgl_kernel_npu.operators import sampler as npu_sampler_ops
 
 logger = logging.getLogger(__name__)
 
@@ -170,7 +171,7 @@ class Sampler(nn.Module):
         _trace_e2e_sampler(
             "forward_enter",
             logits_shape=tuple(logits.shape),
-            all_greedy=sampling_info.is_all_greedy,
+            all_greedy=sampling_info.facts.all_greedy,
         )
 
         if _is_hip and logits.shape[0] == 0:
@@ -178,7 +179,7 @@ class Sampler(nn.Module):
 
         target_logprobs = None
         if logprob_logits is not None:
-            if sampling_info.is_all_greedy or SGLANG_RETURN_ORIGINAL_LOGPROB:
+            if sampling_info.facts.all_greedy or SGLANG_RETURN_ORIGINAL_LOGPROB:
                 target_logprobs = torch.nn.functional.log_softmax(
                     logprob_logits, dim=-1
                 )
@@ -194,7 +195,7 @@ class Sampler(nn.Module):
         )
         sampling_mask_capture = None
 
-        if sampling_info.is_all_greedy:
+        if sampling_info.facts.all_greedy:
             _trace_e2e_sampler("greedy_enter")
             if _use_aiter and not _disable_aiter_greedy_sample:
                 batch_next_token_ids = torch.empty(
@@ -211,11 +212,7 @@ class Sampler(nn.Module):
                     logits, dim=-1
                 )
         else:
-            simple_sampling_case = (
-                not sampling_info.need_top_p_sampling
-                and not sampling_info.need_top_k_sampling
-                and not sampling_info.need_min_p_sampling
-            )
+            simple_sampling_case = not sampling_info.facts.truncates
 
             # If requested, cache original logprobs before temperature scaling.
             if (
@@ -322,7 +319,7 @@ class Sampler(nn.Module):
 
         if return_sampling_mask:
             assert sampling_mask_batch_indices is not None
-            if sampling_info.is_all_greedy:
+            if sampling_info.facts.all_greedy:
                 logits_output.sampling_mask_output = (
                     self._build_greedy_sampling_mask_output(
                         sampling_mask_batch_indices,
@@ -392,7 +389,7 @@ class Sampler(nn.Module):
                 # the torch sampler's hash of (seed, position) does not.
                 backend = "pytorch"
             if backend in ("flashinfer", "intel_xpu"):
-                if sampling_info.need_min_p_sampling:
+                if sampling_info.facts.need_min_p:
                     # Apply top-p before top-k renormalization to preserve the original
                     # nucleus and match the other samplers' joint support.
                     probs = top_p_renorm_prob(probs, sampling_info.top_ps)
@@ -438,11 +435,11 @@ class Sampler(nn.Module):
                         capture_top_ps = select_capture_rows(sampling_info.top_ps)
                         capture_tokens = select_capture_rows(batch_next_token_ids)
                         filtered_probs = capture_probs
-                        if sampling_info.need_top_k_sampling:
+                        if sampling_info.facts.need_top_k:
                             filtered_probs = top_k_renorm_prob(
                                 capture_probs, capture_top_ks
                             )
-                        if sampling_info.need_top_p_sampling:
+                        if sampling_info.facts.need_top_p:
                             top_p_probs = top_p_renorm_prob(
                                 capture_probs, capture_top_ps
                             )
@@ -468,11 +465,11 @@ class Sampler(nn.Module):
                     sampling_info.top_ks,
                     sampling_info.top_ps,
                     sampling_info.min_ps,
-                    sampling_info.need_min_p_sampling,
+                    sampling_info.facts.need_min_p,
                     sampling_info.sampling_seed,
                     positions,
                     return_filtered_probs=return_sampling_mask,
-                    max_top_k=sampling_info.max_top_k,
+                    max_top_k=sampling_info.facts.max_top_k,
                 )
                 if return_sampling_mask:
                     (
@@ -672,10 +669,10 @@ class Sampler(nn.Module):
                     sampling_info.top_ks,
                     sampling_info.top_ps,
                     sampling_info.min_ps,
-                    sampling_info.need_min_p_sampling,
+                    sampling_info.facts.need_min_p,
                     sampling_info.sampling_seed,
                     positions,
-                    npu_top_k_top_p_eligible=sampling_info.npu_top_k_top_p_eligible,
+                    npu_top_k_top_p_eligible=sampling_info.facts.npu_top_k_top_p_eligible,
                     return_filtered_probs=return_sampling_mask,
                 )
             )
@@ -912,13 +909,20 @@ def top_k_top_p_min_p_sampling_from_logits_ascend(
     """
     filtered_probs = None
     # torch_npu.npu_top_k_top_p requires top_k value range in [1, 1024]
-    if hasattr(torch_npu, "npu_top_k_top_p") and npu_top_k_top_p_eligible:
+    use_npu_top_k_top_p = (
+        hasattr(torch_npu, "npu_top_k_top_p") and npu_top_k_top_p_eligible
+    )
+    if use_npu_top_k_top_p:
+        from sglang.srt.hardware_backend.npu.utils import is_npu_op_supported
+
+        use_npu_top_k_top_p = is_npu_op_supported(npu_sampler_ops.top_k_top_p)
+    if use_npu_top_k_top_p:
         top_ps = top_ps.to(logits.dtype)
-        logits_top_k_top_p = torch_npu.npu_top_k_top_p(logits, top_ps, top_ks)
+        logits_top_k_top_p = npu_sampler_ops.top_k_top_p(logits, top_ps, top_ks)
         probs_top_k_top_p = logits_top_k_top_p.softmax(dim=-1)
 
         if need_min_p_sampling:
-            min_p_thresholds = probs_top_k_top_p.max(dim=-1) * min_ps
+            min_p_thresholds = probs_top_k_top_p.max(dim=-1).values * min_ps
             min_p_mask = probs_top_k_top_p < min_p_thresholds.view(-1, 1)
             probs_top_k_top_p.masked_fill_(min_p_mask, 0.0)
 
@@ -942,7 +946,7 @@ def top_k_top_p_min_p_sampling_from_logits_ascend(
 
         # when top_k is -1 (in which sglang turns it to TOP_K_ALL), make it explicitly equal to logit's size
         topk_all_mask = top_ks == TOP_K_ALL
-        top_ks.masked_fill_(topk_all_mask, probs.shape[1])
+        top_ks = top_ks.masked_fill(topk_all_mask, probs.shape[1])
         top_k_mask = torch.arange(0, probs.shape[-1], device=probs.device).view(
             1, -1
         ) >= top_ks.view(-1, 1)

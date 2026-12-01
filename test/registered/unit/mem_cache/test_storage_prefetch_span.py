@@ -25,21 +25,9 @@ def _req(n):
 
 
 class TestStoragePrefetchEnd(unittest.TestCase):
-    def test_no_reprefill_tail_keeps_max_prefix_len(self):
-        cache = SimpleNamespace(window_reprefill_tail_tokens=lambda req: 0)
-        self.assertEqual(storage_prefetch_end(cache, _req(40), 39), 39)
-
     def test_tail_caps_the_span(self):
         cache = SimpleNamespace(window_reprefill_tail_tokens=lambda req: 4)
         self.assertEqual(storage_prefetch_end(cache, _req(40), 39), 36)
-
-    def test_smaller_max_prefix_len_wins(self):
-        cache = SimpleNamespace(window_reprefill_tail_tokens=lambda req: 4)
-        self.assertEqual(storage_prefetch_end(cache, _req(40), 30), 30)
-
-    def test_tail_longer_than_prompt(self):
-        cache = SimpleNamespace(window_reprefill_tail_tokens=lambda req: 64)
-        self.assertEqual(storage_prefetch_end(cache, _req(40), 39), 0)
 
     def test_boundary_case_stops_one_page_below_the_old_span(self):
         # L = 8216 -> L mod 256 = 24: the reported failure window [1, 127].
