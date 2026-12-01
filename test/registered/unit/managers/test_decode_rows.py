@@ -34,7 +34,7 @@ def _req(slot, temperature=1.0, penalty_index=None):
 
 
 class _SamplingInfo:
-    def set_step_state(self, reqs, rows, *, num_prefill_rows):
+    def set_launch_state(self, reqs, rows, *, num_prefill_rows):
         self.rows = rows
 
 

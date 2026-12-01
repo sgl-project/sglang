@@ -13,8 +13,8 @@ Two entries run it:
   launch every verify worker calls `VerifyStep.adjust` for the stages, runs its
   own accept on their output, and hands the accept to `VerifyStep.commit`.
 
-Each stage reads its step state from `SamplingBatchInfo`, which the scheduler
-builds at each launch (`set_step_state`). A verify differs only in what each
+Each stage reads its launch state from `SamplingBatchInfo`, which the scheduler
+builds at each launch (`set_launch_state`). A verify differs only in what each
 stage gets: several rows per request, the penalty along the draft tree or
 chain, a grammar mask built over the draft tree, and custom logit processors
 that read each row's draft prefix. Penalty and watermark keep

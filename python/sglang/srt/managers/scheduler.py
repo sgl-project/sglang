@@ -5544,7 +5544,7 @@ class Scheduler(
                 batch.req_pool_indices[:num_reqs],
                 batch.req_pool_indices_cpu[:num_reqs],
             )
-        batch.sampling_info.set_step_state(
+        batch.sampling_info.set_launch_state(
             batch.reqs, rows, num_prefill_rows=batch.num_prefill_rows()
         )
 

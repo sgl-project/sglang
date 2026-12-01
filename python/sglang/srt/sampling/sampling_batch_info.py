@@ -42,7 +42,7 @@ class ProcessorEntry:
 class SamplingFacts(msgspec.Struct, frozen=True):
     """Facts over one launch's sampling, derived once. The param facts come from
     `from_top_ks` (over the host side of `SamplingParamsPool` in `gather`), the
-    stage facts from the step state (`set_step_state`). The defaults describe a
+    stage facts from the launch state (`set_launch_state`). The defaults describe a
     sampled batch with no truncation and no stage."""
 
     # Every row is greedy (top_k 1); `SamplingRows.empty` sets it for no rows.
@@ -103,7 +103,7 @@ class SamplingFacts(msgspec.Struct, frozen=True):
 @dataclasses.dataclass
 class SamplingBatchInfo:
     """One launch's sampling inputs, grouped by writer: apart from the constants
-    and the forward-time ids, `set_step_state` writes every field at each launch."""
+    and the forward-time ids, `set_launch_state` writes every field at each launch."""
 
     # Constants, set at construction.
     vocab_size: int
@@ -160,7 +160,7 @@ class SamplingBatchInfo:
             facts=SamplingFacts.from_top_ks(1, 1, need_top_p=False, need_min_p=False),
         )
 
-    def set_step_state(
+    def set_launch_state(
         self, reqs: List[Req], rows: SamplingRows, *, num_prefill_rows: int
     ) -> None:
         """Set one launch's state: the gathered `rows`, the stages' inputs built from
