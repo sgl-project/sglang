@@ -124,6 +124,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.bootstrap_timeout = 3
         mgr.req_to_decode_prefix_len = {}
         mgr.transfer_infos = {}
+        mgr._held_sends = {}
         mgr._deferred_ack_targets = {}
         mgr._deferred_ack_poisoned_rooms = set()
         mgr.required_prefill_response_num_table = {}
@@ -416,7 +417,7 @@ class TestAllocationIntegration(CustomTestCase):
         self.addCleanup(override.restore)
         req = FakeReq(
             rid="retry",
-            last_kv_chunk_armed=False,
+            last_kv_send_issued=False,
             cache_request_handle=CacheRequestHandle(rid="retry", attempt_id=0),
             prefill_attempt_count=1,
             output_ids=[42],
@@ -496,7 +497,7 @@ class TestAllocationIntegration(CustomTestCase):
         class _Req:
             owner_list = None
             release_mm_inputs_on_abort = Req.release_mm_inputs_on_abort
-            last_kv_chunk_armed = False
+            last_kv_send_issued = False
 
         req = _Req()
         req.rid = "retry-mm"
@@ -631,7 +632,7 @@ class TestAllocationIntegration(CustomTestCase):
             rid="parked",
             disagg_kv_sender=sender,
             pending_bootstrap=True,
-            last_kv_chunk_armed=False,
+            last_kv_send_issued=False,
             prefill_attempt_count=1,
             skip_radix_cache_insert=False,
         )
@@ -682,13 +683,13 @@ class TestAllocationIntegration(CustomTestCase):
         ]
         return puts
 
-    def armed_scheduler(self, sender):
-        """A parked request and the scheduler that arms its last chunk."""
+    def issuing_scheduler(self, sender):
+        """A parked request and the scheduler that issues its last send."""
         req = FakeReq(
             rid="parked",
             disagg_kv_sender=sender,
             pending_bootstrap=True,
-            last_kv_chunk_armed=False,
+            last_kv_send_issued=False,
             return_routed_experts=False,
             finished_reason=None,
             bootstrap_host=FAKE_BOOTSTRAP_HOST,
@@ -711,12 +712,12 @@ class TestAllocationIntegration(CustomTestCase):
         )
         return scheduler, req
 
-    def test_armed_last_chunk_starts_on_the_bootstrap_thread(self):
+    def test_issued_last_send_starts_on_the_bootstrap_thread(self):
         sender, receiver = self.sender(), self.receiver()
         self.flush()
         puts = self.transfer_queue_puts(self.prefill)
-        scheduler, req = self.armed_scheduler(sender)
-        scheduler.arm_last_kv_chunk(req)
+        scheduler, req = self.issuing_scheduler(sender)
+        scheduler.issue_last_kv_send(req)
         sender.mark_prefill_complete()
         self.flush()
         self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
@@ -737,7 +738,7 @@ class TestAllocationIntegration(CustomTestCase):
         scheduler.send_kv.assert_called_once_with(req)
         self.assertEqual(len(puts), 1)
 
-    def test_transfer_info_before_arming_queues_from_the_scheduler(self):
+    def test_transfer_info_before_issuing_queues_from_the_scheduler(self):
         sender, receiver = self.sender(), self.receiver()
         self.flush()
         sender.mark_prefill_complete()
@@ -746,34 +747,35 @@ class TestAllocationIntegration(CustomTestCase):
         self.receive_on_bootstrap_thread(self.prefill, TRANSFER_INFO)
         self.assertEqual(sender.poll(), KVPoll.WaitingForInput)
 
-        scheduler, req = self.armed_scheduler(sender)
-        scheduler.arm_last_kv_chunk(req)
+        scheduler, req = self.issuing_scheduler(sender)
+        scheduler.issue_last_kv_send(req)
         [(chunk, thread)] = puts
         self.assertTrue(chunk.is_last_chunk)
         self.assertIs(thread, threading.current_thread())
-        self.prefill.start_held_sends(1)
+        # A repeated event queues nothing more.
+        self.prefill._on_transfer_info_ready(1)
         self.assertEqual(len(puts), 1)
 
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
         self.assertFalse(req.pending_bootstrap)
         scheduler.send_kv.assert_called_once_with(req)
 
-    def armed_after_fire(self):
-        """Arm a parked request, then let decode's transfer info start its
-        chunk on the bootstrap thread."""
+    def issued_after_transfer_info(self):
+        """Issue a parked request's last send, then let decode's transfer info
+        start it on the bootstrap thread."""
         sender, receiver = self.sender(), self.receiver()
         self.flush()
         puts = self.transfer_queue_puts(self.prefill)
-        scheduler, req = self.armed_scheduler(sender)
-        scheduler.arm_last_kv_chunk(req)
+        scheduler, req = self.issuing_scheduler(sender)
+        scheduler.issue_last_kv_send(req)
         sender.mark_prefill_complete()
         self.flush()
         self.receive_on_bootstrap_thread(self.prefill, TRANSFER_INFO)
         self.assertEqual(len(puts), 1)
         return scheduler, req, puts
 
-    def test_armed_request_whose_first_poll_after_the_fire_is_success(self):
-        scheduler, req, puts = self.armed_after_fire()
+    def test_issued_request_whose_first_poll_after_transfer_info_is_success(self):
+        scheduler, req, puts = self.issued_after_transfer_info()
         # A fast transfer finished before the next step boundary.
         self.prefill.update_status(1, KVPoll.Success)
         scheduler.request_retirer = leaving_retirer()
@@ -785,8 +787,8 @@ class TestAllocationIntegration(CustomTestCase):
         scheduler.send_kv.assert_called_once_with(req)
         self.assertEqual(len(puts), 1)
 
-    def test_armed_request_whose_first_poll_after_the_fire_is_transferring(self):
-        scheduler, req, puts = self.armed_after_fire()
+    def test_issued_request_whose_first_poll_after_transfer_info_is_transferring(self):
+        scheduler, req, puts = self.issued_after_transfer_info()
         self.prefill.update_status(1, KVPoll.Transferring)
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
         self.assertFalse(req.pending_bootstrap)
@@ -794,36 +796,36 @@ class TestAllocationIntegration(CustomTestCase):
         scheduler.send_kv.assert_called_once_with(req)
         self.assertEqual(len(puts), 1)
 
-    def fail_after_arming(self, fail, deliver_info=True):
-        """Arm, fail the room with ``fail(sender)``, then deliver decode's
-        transfer info: the armed chunk never reaches the transfer worker."""
+    def fail_after_issuing(self, fail, deliver_info=True):
+        """Issue, fail the room with ``fail(sender)``, then deliver decode's
+        transfer info: the issued send never reaches the transfer worker."""
         sender, receiver = self.sender(), self.receiver()
         self.flush()
         puts = self.transfer_queue_puts(self.prefill)
-        scheduler, req = self.armed_scheduler(sender)
-        scheduler.arm_last_kv_chunk(req)
+        scheduler, req = self.issuing_scheduler(sender)
+        scheduler.issue_last_kv_send(req)
         sender.mark_prefill_complete()
         fail(sender)
         self.flush()
         if deliver_info:
             self.receive_on_bootstrap_thread(self.prefill, TRANSFER_INFO)
         else:
-            self.assertEqual(list(self.prefill._held_chunks), [1])
+            self.assertEqual(list(self.prefill._held_sends), [1])
         self.assertEqual(puts, [])
         self.assertEqual(sender.poll(), KVPoll.Failed)
         sender.clear()
-        self.assertEqual(self.prefill._held_chunks, {})
+        self.assertEqual(self.prefill._held_sends, {})
 
-    def test_abort_after_arming_never_starts_the_chunk(self):
-        self.fail_after_arming(lambda sender: sender.abort())
+    def test_abort_after_issuing_never_starts_the_send(self):
+        self.fail_after_issuing(lambda sender: sender.abort())
 
     def time_out(self, sender):
         # The transfer poll's timeout marks the room without retiring sends.
         self.prefill.record_failure(1, "timed out")
         self.prefill.update_status(1, KVPoll.Failed)
 
-    def test_failure_before_transfer_info_drops_the_held_chunk(self):
-        self.fail_after_arming(self.time_out, deliver_info=False)
+    def test_failure_before_transfer_info_drops_the_held_send(self):
+        self.fail_after_issuing(self.time_out, deliver_info=False)
 
     def test_parked_prefill_reclaims_only_one_slot(self):
         reqs = [Req(str(i), "", [1], SamplingParams()) for i in range(2)]

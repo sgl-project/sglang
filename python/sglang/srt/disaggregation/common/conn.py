@@ -730,6 +730,25 @@ class CommonKVManager(BaseKVManager):
         )
         self._dcp_pack_max_tokens = max_tokens
 
+    def _on_transfer_info_ready(self, bootstrap_room: int) -> int:
+        """Every decode peer of the room sent its transfer info (bootstrap
+        thread): record the replica factor and the prefix decode already holds
+        (the first one a peer sets), and mark the room WaitingForInput. Returns
+        the prefix length."""
+        infos = self.transfer_infos[bootstrap_room]
+        self.resolve_kv_replica_factor(infos)
+        decode_prefix_len = next(
+            (
+                info.decode_prefix_len
+                for info in infos.values()
+                if info.decode_prefix_len is not None
+            ),
+            0,
+        )
+        self.req_to_decode_prefix_len[bootstrap_room] = decode_prefix_len
+        self.update_status(bootstrap_room, KVPoll.WaitingForInput)
+        return decode_prefix_len
+
     def check_status(self, bootstrap_room: int) -> KVPoll:
         return self.request_status[bootstrap_room]
 

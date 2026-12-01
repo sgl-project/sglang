@@ -57,6 +57,7 @@ def _manager(manager_class=CommonKVManager):
     manager._staging_outstanding = {}
     manager._deferred_ack_targets = {}
     manager._deferred_ack_poisoned_rooms = set()
+    manager._held_sends = {}
     manager.enable_staging = False
     manager.customized_info_enabled = False
     manager.exchange_aux_item_lens = False
