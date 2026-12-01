@@ -2564,6 +2564,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             mm_input_embeds = output.mm_input_embeds[: self.raw_num_tokens]
         logits_rows = self.raw_bs if self._is_full_backend else self.raw_num_tokens
         return LogitsProcessorOutput(
+            full_logits=(
+                output.full_logits[: self.raw_num_tokens]
+                if output.full_logits is not None
+                else None
+            ),
             next_token_logits=(
                 output.next_token_logits[:logits_rows]
                 if output.next_token_logits is not None
