@@ -35,6 +35,7 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.utils import is_npu
+from sglang.srt.utils.device import is_gfx95_supported
 
 _is_npu = is_npu()
 
@@ -533,6 +534,7 @@ class QSAIndexer(MultiPlatformOp):
         query_positions: torch.Tensor,
         sequence_lengths: torch.Tensor,
         defer_expansion: bool = False,
+        rows_per_request: int = 1,
     ) -> torch.Tensor:
         # fast_topk (k = 512) writes 0..length-1 for rows that fit k without reading
         # their scores, and never reads past a row's length.
@@ -549,6 +551,8 @@ class QSAIndexer(MultiPlatformOp):
             compressed_lengths,
             max_model_len,
             min_scored_len=self.block_topk if use_fast_topk else 0,
+            rows_per_request=rows_per_request,
+            num_query_heads=self.index_n_heads,
         )
         if use_fast_topk:
             # Decode rows start at zero, so compressed lengths double as row lengths;
@@ -738,14 +742,18 @@ class QSAIndexer(MultiPlatformOp):
                 logical_positions,
                 indexer_metadata.compress_member_rows is not None,
             )
+        # The tilelang decode MQA kernel needs query heads in multiples of 8.
+        q_heads_padded = ((self.index_n_heads + 7) // 8) * 8
+        if is_gfx95_supported():
+            # Pad to the kernel's 16-wide MFMA here so the decode wrapper need not copy Q.
+            q_heads_padded = ((self.index_n_heads + 15) // 16) * 16
         q, token_k, state_stored = self.project_qk(
             hidden_states,
             positions,
             pool=indexer_metadata.token_to_kv_pool,
             cache_loc=state_slots,
             q_heads_padded=(
-                # The tilelang decode MQA kernel needs query heads in multiples of 8.
-                ((self.index_n_heads + 7) // 8) * 8
+                q_heads_padded
                 if (forward_mode.is_decode() or is_target_verify or is_draft_extend)
                 else None
             ),
@@ -771,6 +779,11 @@ class QSAIndexer(MultiPlatformOp):
                 logical_positions,
                 indexer_metadata.get_seqlens_int32(),
                 defer_expansion=q.is_cuda and indexer_metadata.defer_block_expansion,
+                rows_per_request=(
+                    int(forward_batch.spec_info.draft_token_num)
+                    if is_target_verify and indexer_metadata.is_cuda_graph
+                    else 1
+                ),
             )
 
         compressed_keys, row_starts, row_ends, sequence_lengths = (
