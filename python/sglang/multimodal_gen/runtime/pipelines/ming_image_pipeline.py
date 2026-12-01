@@ -28,6 +28,7 @@ def prepare_mu(batch, server_args):
 
 class MingImagePipeline(LoRAPipeline, ComposedPipelineBase):
     pipeline_name = "MingImagePipeline"
+    supports_model_checksum = False
     _required_config_modules = [
         "text_encoder",
         "tokenizer",

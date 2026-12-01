@@ -70,6 +70,7 @@ def resolve_flux2_nvfp4_model(
 
 class Flux2NvfpPipeline(Flux2Pipeline):
     pipeline_name = "Flux2NvfpPipeline"
+    supports_model_checksum = False
     _model_resolution: Flux2Nvfp4ModelResolution | None = None
 
     def _get_model_resolution(

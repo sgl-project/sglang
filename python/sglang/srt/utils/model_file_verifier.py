@@ -17,6 +17,7 @@ import argparse
 import fnmatch
 import hashlib
 import json
+import os
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
@@ -69,6 +70,14 @@ IGNORE_PATTERNS = [
     "README.*",
     "NOTICE",
 ]
+
+# Diffusion downloads skip these, so a recursive manifest must not require them.
+RECURSIVE_IGNORE_PATTERNS = ["*.onnx", "*.msgpack"]
+
+
+def _is_ignored(name: str, *, recursive: bool) -> bool:
+    patterns = IGNORE_PATTERNS + (RECURSIVE_IGNORE_PATTERNS if recursive else [])
+    return any(fnmatch.fnmatch(name, p) for p in patterns)
 
 
 # ======== Verify ========
@@ -141,13 +150,21 @@ def generate_checksums(
 
 
 def _discover_files(model_path: Path, *, recursive: bool = False) -> List[str]:
-    entries = model_path.rglob("*") if recursive else model_path.iterdir()
+    if recursive:
+        # os.walk, because rglob silently skips symlinked component folders.
+        entries = (
+            Path(root, name)
+            for root, _, names in os.walk(model_path, followlinks=True)
+            for name in names
+        )
+    else:
+        entries = model_path.iterdir()
     relative_paths = (e.relative_to(model_path) for e in entries if e.is_file())
     return sorted(
         r.as_posix()
         for r in relative_paths
         if not any(part.startswith(".") for part in r.parts)
-        and not any(fnmatch.fnmatch(r.name, p) for p in IGNORE_PATTERNS)
+        and not _is_ignored(r.name, recursive=recursive)
     )
 
 
@@ -195,7 +212,7 @@ def _get_filename_and_info_from_hf_file(
         return None
 
     full_name = file_info.get("name", "")
-    if any(fnmatch.fnmatch(Path(full_name).name, pat) for pat in IGNORE_PATTERNS):
+    if _is_ignored(Path(full_name).name, recursive=recursive):
         return None
     if recursive:
         # HfFileSystem names are "<repo_id>/<path in repo>"; keep the repo-relative path.

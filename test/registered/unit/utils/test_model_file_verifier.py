@@ -26,6 +26,7 @@ def _make_diffusion_style_repo(root: Path) -> None:
     (root / "transformer" / "config.json").write_text("transformer config")
     (root / "vae" / "config.json").write_text("vae config")
     (root / ".cache" / "state.json").write_text("hidden")
+    (root / "vae" / "model.onnx").write_text("never downloaded by Diffusion")
 
 
 class _FakeHfFileSystem:
@@ -36,6 +37,7 @@ class _FakeHfFileSystem:
             f"{repo_id}/vae/config.json": "vae config",
             f"{repo_id}/README.md": "ignored",
             f"{repo_id}/.gitattributes": "ignored",
+            f"{repo_id}/vae/model.onnx": "never downloaded by Diffusion",
         }
         return {
             name: {"name": name, "type": "file", "size": 1, "sha256": content}
@@ -65,6 +67,25 @@ class TestModelFileVerifierRecursive(CustomTestCase):
                     checksums_source=str(manifest),
                     recursive=True,
                 )
+
+    def test_recursive_manifest_covers_symlinked_component_folder(self):
+        """A component folder that is a symlink must not drop out of the manifest,
+        or its weights would load without being checked."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "model"
+            shared = Path(tmp) / "shared_vae"
+            root.mkdir()
+            shared.mkdir()
+            (shared / "config.json").write_text("vae config")
+            (root / "vae").symlink_to(shared, target_is_directory=True)
+
+            manifest = generate_checksums(
+                source=str(root),
+                output_path=str(Path(tmp) / "checksums.json"),
+                recursive=True,
+            )
+
+        self.assertEqual(sorted(manifest.files), ["vae/config.json"])
 
     def test_default_manifest_stays_flat(self):
         """Without --recursive the manifest keeps the LM behaviour: top-level files

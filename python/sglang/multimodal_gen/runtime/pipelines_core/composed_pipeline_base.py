@@ -12,6 +12,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any, Callable, ClassVar, Iterator, Literal, cast
+from urllib.parse import quote
 
 import torch
 from tqdm import tqdm
@@ -100,6 +101,9 @@ class ComposedPipelineBase(ABC):
     """
 
     is_video_pipeline: bool = False  # To be overridden by video pipelines
+    # False for pipelines whose weight loading bypasses `_load_config` below.
+    supports_model_checksum: bool = True
+    _model_checksum_verified: bool = False
     # should contains only the modules to be loaded
     _required_config_modules: list[str] = []
     _unfiltered_required_config_modules: tuple[str, ...] = ()
@@ -198,7 +202,13 @@ class ComposedPipelineBase(ABC):
         self.memory_usages: dict[str, float] = {}
         # Load modules directly in initialization
         logger.info("Loading pipeline modules...")
+        self._check_model_checksum_support(server_args)
         self.modules = self.load_modules(server_args, loaded_modules)
+        if server_args.model_checksum is not None and not self._model_checksum_verified:
+            raise ValueError(
+                f"--model-checksum was set, but {type(self).__name__} loaded "
+                "without verifying the model files."
+            )
 
         self.__post_init__()
 
@@ -236,6 +246,33 @@ class ComposedPipelineBase(ABC):
     def add_module(self, module_name: str, module: Any):
         self.modules[module_name] = module
 
+    def _check_model_checksum_support(self, server_args: ServerArgs) -> None:
+        """Reject --model-checksum up front where nothing would verify the files."""
+        if server_args.model_checksum is None:
+            return
+        if not self.supports_model_checksum or (
+            is_comfyui_mode(server_args) and is_comfyui_single_file(self.model_path)
+        ):
+            raise ValueError(
+                f"--model-checksum is not supported by {type(self).__name__} yet."
+            )
+
+    def _verify_model_checksum(self, model_path: str) -> None:
+        from sglang.srt.utils.model_file_verifier import verify
+
+        checksums_source = self.server_args.model_checksum
+        if not checksums_source:
+            # No value: compare with the Hub metadata of the revision being served.
+            checksums_source = self.model_path
+            if self.server_args.revision is not None:
+                checksums_source += f"@{quote(self.server_args.revision, safe='')}"
+        verify(
+            model_path=model_path,
+            checksums_source=checksums_source,
+            recursive=True,
+        )
+        self._model_checksum_verified = True
+
     def _load_config(self) -> dict[str, Any]:
         model_subfolder = self.server_args.model_subfolder
         if model_subfolder is None and not os.path.isfile(
@@ -258,14 +295,10 @@ class ComposedPipelineBase(ABC):
                 force_diffusers_model=True,
                 revision=self.server_args.revision,
             )
-            if model_checksum is not None:
-                from sglang.srt.utils.model_file_verifier import verify
-
-                verify(
-                    model_path=model_path,
-                    checksums_source=model_checksum or self.model_path,
-                    recursive=True,
-                )
+            # Some pipelines read the config twice; the second time model_path
+            # is already the verified local snapshot.
+            if model_checksum is not None and not self._model_checksum_verified:
+                self._verify_model_checksum(model_path)
         else:
             model_subfolder = os.path.normpath(model_subfolder)
             if (
