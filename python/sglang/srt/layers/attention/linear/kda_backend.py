@@ -22,6 +22,7 @@ from sglang.srt.layers.attention.linear.kernels.kda_flashinfer import (
 )
 from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKernel
 from sglang.srt.layers.attention.linear.utils import (
+    LinearAttnBackends,
     LinearAttnKernelBackend,
     build_verify_intermediate_state_indices,
     select_verify_intermediate_state_indices,
@@ -474,7 +475,7 @@ def ragged_verify_dense_scatter_indices(
 def check_deterministic_kda(
     *,
     state_dtype: torch.dtype,
-    prefill_backend: LinearAttnKernelBackend,
+    backends: LinearAttnBackends,
     int8_checkpoint: bool,
 ) -> None:
     """Deterministic inference refuses the resolved KDA settings under which a
@@ -495,14 +496,19 @@ def check_deterministic_kda(
             "--enable-int8-mamba-checkpoint: a warm prefix would resume from a "
             "quantized state."
         )
-    if prefill_backend != LinearAttnKernelBackend.TRITON:
-        # FlashInfer and FlashKDA run a short extend on Triton when it is alone or
-        # beside a shorter one; the kernels round differently.
-        raise ValueError(
-            "Deterministic inference with Kimi Delta Attention runs prefill only on "
-            f"the triton backend, but --linear-attn-prefill-backend resolved to "
-            f"{prefill_backend.value}."
-        )
+    # Only the Triton kernels are verified batch-invariant. FlashInfer and FlashKDA
+    # prefill run a short extend on Triton when it is alone or beside a shorter one.
+    for phase, backend in (
+        ("prefill", backends.prefill),
+        ("decode", backends.decode),
+        ("verify", backends.verify),
+    ):
+        if not backend.is_triton():
+            raise ValueError(
+                f"Deterministic inference with Kimi Delta Attention runs {phase} "
+                f"only on the triton backend, but --linear-attn-{phase}-backend "
+                f"resolved to {backend.value}."
+            )
 
 
 class KDAAttnBackend(MambaAttnBackendBase):
@@ -543,7 +549,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         if get_exec().deterministic.enable_deterministic_inference:
             check_deterministic_kda(
                 state_dtype=self.state_pool.mamba_cache.temporal.dtype,
-                prefill_backend=prefill_backend,
+                backends=backends,
                 int8_checkpoint=get_exec().mamba.enable_int8_mamba_checkpoint,
             )
         # KDA FlashInfer target_verify (recurrent_kda) is chain-only (no tree-ancestor
