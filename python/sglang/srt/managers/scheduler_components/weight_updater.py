@@ -839,6 +839,11 @@ class SchedulerWeightUpdaterManager:
                 "Cannot save the model while its weights are released; "
                 "call resume_memory_occupation first."
             )
+        elif self._session is not None:
+            message = (
+                "Cannot save the model inside an open weight-update session; "
+                "call end_weight_update first."
+            )
         else:
             try:
                 os.makedirs(recv_req.path, exist_ok=True)

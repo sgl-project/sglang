@@ -1125,11 +1125,6 @@ class TokenizerControlMixin:
         self.auto_create_handle_loop()
         if error := _save_sharded_model_unsupported_reason():
             return False, error
-        if self._weight_update_session_open:
-            return False, (
-                "Cannot save the model inside an open weight-update session; "
-                "call end_weight_update first."
-            )
 
         async def first_reply(req: SaveShardedModelReqInput):
             # Every replying rank holds the same TP-group-wide gathered result.
