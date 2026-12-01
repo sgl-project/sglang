@@ -129,6 +129,47 @@ def test_triton_group_norm_silu_large_tile_bf16():
 
 
 @torch.no_grad()
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("heights", [(8, 8, 8, 8), (16, 9, 7, 0)])
+def test_triton_group_norm_silu_sharded_matches_full_tensor(dtype, heights):
+    from sglang.kernels.ops.diffusion.norm.group_norm_silu_triton import (
+        triton_group_norm_silu_sharded,
+    )
+
+    num_groups = 32
+    x = torch.randn((1, 128, sum(heights), 64), device=DEVICE, dtype=dtype)
+    weight = torch.randn(128, device=DEVICE, dtype=dtype)
+    bias = torch.randn(128, device=DEVICE, dtype=dtype)
+    shards = list(x.split(heights, dim=2))
+
+    # Each shard sees the sum of the statistics of all shards.
+    def stats(shard):
+        groups = shard.float().unflatten(1, (num_groups, -1)).flatten(2)
+        return torch.cat(
+            (
+                groups.sum(-1).flatten(),
+                (groups * groups).sum(-1).flatten(),
+                torch.tensor([groups.shape[-1]], device=DEVICE, dtype=torch.float32),
+            )
+        )
+
+    total = sum(stats(shard) for shard in shards)
+    out = torch.cat(
+        [
+            triton_group_norm_silu_sharded(
+                shard, weight, bias, num_groups, EPS, lambda _: total.clone()
+            )
+            for shard in shards
+        ],
+        dim=2,
+    )
+    atol, rtol = _tol(dtype)
+    torch.testing.assert_close(
+        out, _gn_silu_reference(x, weight, bias, num_groups), atol=atol, rtol=rtol
+    )
+
+
+@torch.no_grad()
 @pytest.mark.parametrize("shape,num_groups", GN_CASES[:2])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_apply_group_norm_silu_module_wrapper(shape, num_groups, dtype):

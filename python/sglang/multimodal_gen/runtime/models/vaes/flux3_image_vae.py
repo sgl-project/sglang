@@ -449,10 +449,10 @@ class Flux3ImageVAE(AutoEncoder):
 
     With ``use_parallel_decode`` (``--vae-sp true``) and a decode-parallel group
     (world_size > 1) the decoder is height-sharded (see
-    :func:`enable_spatial_parallel_decoder`). It is off by default: every
-    GroupNorm and the mid attention gather the full height, and on two ranks the
-    sharded decode is slower than the serial one up to 2560x2560. The encoder is
-    never sharded.
+    :func:`enable_spatial_parallel_decoder`). With the VAE fast paths on, each
+    GroupNorm reduces its statistics across the ranks; otherwise it gathers the
+    full height. The mid attention always gathers the full height. The encoder
+    is never sharded.
     """
 
     _aliases = ["AutoEncoder", "Flux3ImageVAE"]
@@ -514,9 +514,23 @@ class Flux3ImageVAE(AutoEncoder):
 
 def _sharded_group_norm_swish(x: Tensor, norm: nn.GroupNorm, act: nn.Module) -> Tensor:
     """GroupNorm + SiLU on this rank's rows, with the group statistics reduced
-    over the decode-parallel ranks: mean first, then the squared deviations from
-    it, in fp32, rounded once at the output."""
+    over the decode-parallel ranks. On the GPU one Triton pass computes the
+    per-rank sums and one all-reduce combines them; otherwise the mean and then
+    the squared deviations from it are reduced in fp32."""
     group = get_decode_parallel_group_coordinator()
+    if (
+        x.is_cuda
+        and isinstance(act, nn.SiLU)
+        and norm.affine
+        and norm.weight.dtype == x.dtype
+    ):
+        from sglang.kernels.ops.diffusion.norm.group_norm_silu_triton import (
+            triton_group_norm_silu_sharded,
+        )
+
+        return triton_group_norm_silu_sharded(
+            x, norm.weight, norm.bias, norm.num_groups, norm.eps, group.all_reduce
+        )
     batch, channels = x.shape[:2]
     groups = norm.num_groups
     xf = x.float().unflatten(1, (groups, channels // groups))
