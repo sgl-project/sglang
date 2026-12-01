@@ -491,6 +491,7 @@ def mhc_pre_big_fuse_tilelang(
     hc_mult: int = 4,
     gemm_last_dim: int = -1,
     eps_outside_sqrt: bool = False,
+    radix4_reduce: bool = False,
 ):
     num_tokens = T.dynamic("num_tokens")
     hc_mult3 = hc_mult * (2 + hc_mult)
@@ -517,16 +518,50 @@ def mhc_pre_big_fuse_tilelang(
         if ENABLE_PDL:
             T.pdl_sync()
 
-        for i_split in T.serial(n_splits):
-            rms[0] += gemm_out_sqrsum[i_split, i]
+        # Radix-4 reduction matches deep_gemm.bf16x2_hc_prenorm_gemm so
+        # n_splits in {1, 4, 16, 64} evaluates the same tree regardless of M.
+        if radix4_reduce and n_splits == 64:
+            for g2 in T.serial(4):
+                t2 = T.alloc_var(T.float32, init=0.0)
+                for g1 in T.serial(4):
+                    t1 = T.alloc_var(T.float32, init=0.0)
+                    for g0 in T.serial(4):
+                        t1 = t1 + gemm_out_sqrsum[g2 * 16 + g1 * 4 + g0, i]
+                    t2 = t2 + t1
+                rms[0] = rms[0] + t2
+        elif radix4_reduce and n_splits == 16:
+            for g1 in T.serial(4):
+                t1 = T.alloc_var(T.float32, init=0.0)
+                for g0 in T.serial(4):
+                    t1 = t1 + gemm_out_sqrsum[g1 * 4 + g0, i]
+                rms[0] = rms[0] + t1
+        else:
+            for i_split in T.serial(n_splits):
+                rms[0] += gemm_out_sqrsum[i_split, i]
         if eps_outside_sqrt:
             rms[0] = 1.0 / (T.sqrt(rms[0] / (hc_mult * hidden_size)) + rms_eps)
         else:
             rms[0] = T.rsqrt(rms[0] / (hc_mult * hidden_size) + rms_eps)
         for j in T.Parallel(hc_mult3):
             mixes[j] = 0
-            for i_split in T.serial(n_splits):
-                mixes[j] += gemm_out_mul[i_split, i, j]
+            if radix4_reduce and n_splits == 64:
+                for g2 in T.serial(4):
+                    t2 = T.alloc_var(T.float32, init=0.0)
+                    for g1 in T.serial(4):
+                        t1 = T.alloc_var(T.float32, init=0.0)
+                        for g0 in T.serial(4):
+                            t1 = t1 + gemm_out_mul[g2 * 16 + g1 * 4 + g0, i, j]
+                        t2 = t2 + t1
+                    mixes[j] = mixes[j] + t2
+            elif radix4_reduce and n_splits == 16:
+                for g1 in T.serial(4):
+                    t1 = T.alloc_var(T.float32, init=0.0)
+                    for g0 in T.serial(4):
+                        t1 = t1 + gemm_out_mul[g1 * 4 + g0, i, j]
+                    mixes[j] = mixes[j] + t1
+            else:
+                for i_split in T.serial(n_splits):
+                    mixes[j] += gemm_out_mul[i_split, i, j]
             mixes[j] *= rms[0]
         mixes_shared = T.alloc_shared(hc_mult3, T.float32)
         T.copy(mixes, mixes_shared)
@@ -779,6 +814,36 @@ def mhc_pre_gemm_sqrsum_splitk_kernel(
     return mhc_pre_gemm_sqrsum_splitk_stage_0
 
 
+def _use_deep_gemm_bf16x2_hc_prenorm(hc_mult3: int, hc_hidden_size: int) -> bool:
+    if not _use_deep_gemm_hc_prenorm():
+        return False
+    if not (
+        current_arch().is_sm(10)
+        and 0 < hc_mult3 <= 32
+        and hc_mult3 % 8 == 0
+        and hc_hidden_size > 0
+        and hc_hidden_size % 64 == 0
+    ):
+        return False
+    from sglang.srt.layers.deep_gemm_wrapper.entrypoint import (
+        has_bf16x2_hc_prenorm_gemm,
+    )
+
+    return has_bf16x2_hc_prenorm_gemm()
+
+
+def _compute_num_split_for_bf16x2_mhc_pre(num_tokens: int, hc_hidden_size: int) -> int:
+    num_blocks = hc_hidden_size // 64
+    num_leaves = next(c for c in (64, 16, 4, 1) if num_blocks % c == 0)
+    block_m = 64 if num_tokens <= 128 else 128
+    grid_m = (max(num_tokens, 1) + block_m - 1) // block_m
+    target = (2 * current_arch().num_sms) // grid_m
+    for cand in (64, 16, 4, 1):
+        if cand <= num_leaves and cand <= target:
+            return cand
+    return 1
+
+
 def _compute_num_split_for_mhc_pre(num_tokens: int, hc_hidden_size: int) -> int:
     block_m, block_k = 64, 64
     grid_size = (num_tokens + block_m - 1) // block_m
@@ -792,12 +857,20 @@ def _compute_num_split_for_mhc_pre(num_tokens: int, hc_hidden_size: int) -> int:
 def get_mhc_pre_token_count_representatives(
     max_num_tokens: int, hc_hidden_size: int
 ) -> Tuple[int, ...]:
-    """One representative token count per distinct mhc_pre n_splits bucket over
-    [1, max_num_tokens] (the kernel is specialized only by n_splits)."""
+    """One smallest representative token count per distinct mhc_pre kernel
+    specialization over [1, max_num_tokens]."""
+    use_bf16x2 = _use_deep_gemm_bf16x2_hc_prenorm(24, hc_hidden_size)
     reps = {}
     for grid in range(1, (max(1, max_num_tokens) + 63) // 64 + 1):
         num_tokens = min(grid * 64, max_num_tokens)
-        reps[_compute_num_split_for_mhc_pre(num_tokens, hc_hidden_size)] = num_tokens
+        if use_bf16x2:
+            block_m = 64 if num_tokens <= 128 else 128
+            n_splits = _compute_num_split_for_bf16x2_mhc_pre(num_tokens, hc_hidden_size)
+            reps.setdefault((block_m, n_splits), num_tokens)
+        else:
+            reps.setdefault(
+                _compute_num_split_for_mhc_pre(num_tokens, hc_hidden_size), num_tokens
+            )
     return tuple(sorted(reps.values()))
 
 
@@ -881,6 +954,7 @@ def mhc_pre_big_fuse_with_norm_tilelang(
     hc_mult: int = 4,
     gemm_last_dim: int = -1,
     eps_outside_sqrt: bool = False,
+    radix4_reduce: bool = False,
 ):
     """Fused mhc_pre big_fuse + RMSNorm of layer_input.
 
@@ -915,16 +989,50 @@ def mhc_pre_big_fuse_with_norm_tilelang(
         if ENABLE_PDL:
             T.pdl_sync()
 
-        for i_split in T.serial(n_splits):
-            rms[0] += gemm_out_sqrsum[i_split, i]
+        # Radix-4 reduction matches deep_gemm.bf16x2_hc_prenorm_gemm so
+        # n_splits in {1, 4, 16, 64} evaluates the same tree regardless of M.
+        if radix4_reduce and n_splits == 64:
+            for g2 in T.serial(4):
+                t2 = T.alloc_var(T.float32, init=0.0)
+                for g1 in T.serial(4):
+                    t1 = T.alloc_var(T.float32, init=0.0)
+                    for g0 in T.serial(4):
+                        t1 = t1 + gemm_out_sqrsum[g2 * 16 + g1 * 4 + g0, i]
+                    t2 = t2 + t1
+                rms[0] = rms[0] + t2
+        elif radix4_reduce and n_splits == 16:
+            for g1 in T.serial(4):
+                t1 = T.alloc_var(T.float32, init=0.0)
+                for g0 in T.serial(4):
+                    t1 = t1 + gemm_out_sqrsum[g1 * 4 + g0, i]
+                rms[0] = rms[0] + t1
+        else:
+            for i_split in T.serial(n_splits):
+                rms[0] += gemm_out_sqrsum[i_split, i]
         if eps_outside_sqrt:
             rms[0] = 1.0 / (T.sqrt(rms[0] / (hc_mult * hidden_size)) + rms_eps)
         else:
             rms[0] = T.rsqrt(rms[0] / (hc_mult * hidden_size) + rms_eps)
         for j in T.Parallel(hc_mult3):
             mixes[j] = 0
-            for i_split in T.serial(n_splits):
-                mixes[j] += gemm_out_mul[i_split, i, j]
+            if radix4_reduce and n_splits == 64:
+                for g2 in T.serial(4):
+                    t2 = T.alloc_var(T.float32, init=0.0)
+                    for g1 in T.serial(4):
+                        t1 = T.alloc_var(T.float32, init=0.0)
+                        for g0 in T.serial(4):
+                            t1 = t1 + gemm_out_mul[g2 * 16 + g1 * 4 + g0, i, j]
+                        t2 = t2 + t1
+                    mixes[j] = mixes[j] + t2
+            elif radix4_reduce and n_splits == 16:
+                for g1 in T.serial(4):
+                    t1 = T.alloc_var(T.float32, init=0.0)
+                    for g0 in T.serial(4):
+                        t1 = t1 + gemm_out_mul[g1 * 4 + g0, i, j]
+                    mixes[j] = mixes[j] + t1
+            else:
+                for i_split in T.serial(n_splits):
+                    mixes[j] += gemm_out_mul[i_split, i, j]
             mixes[j] *= rms[0]
         mixes_shared = T.alloc_shared(hc_mult3, T.float32)
         T.copy(mixes, mixes_shared)
@@ -1088,7 +1196,30 @@ def mhc_pre(
             num_tokens, hidden_size, dtype=torch.bfloat16, device=residual.device
         )
 
-    if _use_deep_gemm_hc_prenorm():
+    use_radix4 = False
+    if _use_deep_gemm_bf16x2_hc_prenorm(hc_mult3, hc_hidden_size):
+        n_splits = _compute_num_split_for_bf16x2_mhc_pre(num_tokens, hc_hidden_size)
+        gemm_out_mul = torch.empty(
+            n_splits, num_tokens, hc_mult3, dtype=torch.float32, device=residual.device
+        )
+        gemm_out_sqrsum = torch.empty(
+            n_splits, num_tokens, dtype=torch.float32, device=residual.device
+        )
+        from sglang.srt.layers.deep_gemm_wrapper.entrypoint import (
+            bf16x2_hc_prenorm_gemm,
+        )
+
+        bf16x2_hc_prenorm_gemm(
+            residual_flat.view(num_tokens, hc_hidden_size),
+            fn_flat,
+            gemm_out_mul,
+            gemm_out_sqrsum,
+            n_splits,
+        )
+        gemm_last_dim = hc_mult3
+        big_fuse_n_splits = n_splits
+        use_radix4 = True
+    elif _use_deep_gemm_hc_prenorm():
         n_splits = _compute_num_split_for_mhc_pre(num_tokens, hc_hidden_size)
 
         gemm_out_mul = torch.empty(
@@ -1212,6 +1343,7 @@ def mhc_pre(
             hc_mult,
             gemm_last_dim,
             eps_outside_sqrt,
+            use_radix4,
         )
     else:
         mhc_pre_big_fuse_tilelang(
@@ -1233,6 +1365,7 @@ def mhc_pre(
             hc_mult,
             gemm_last_dim,
             eps_outside_sqrt,
+            use_radix4,
         )
 
     post_mix = post_mix.view(*outer_shape, hc_mult, 1)
@@ -1669,9 +1802,13 @@ def mhc_fused_post_pre(
     # The scalar-FMA kernel wins only for small batches where launch
     # overhead dominates; beyond the threshold DeepGEMM's tensor-core path wins.
     fma_token_threshold = 32
+    use_radix4 = False
     if num_tokens <= fma_token_threshold:
         tile_n = 2 if num_tokens < 8 else 3
         n_splits = 8 if (num_tokens < 8 and hidden_size <= 4096) else 4
+    elif _use_deep_gemm_bf16x2_hc_prenorm(hc_mult3, hc_hidden_size):
+        n_splits = _compute_num_split_for_bf16x2_mhc_pre(num_tokens, hc_hidden_size)
+        use_radix4 = True
     else:
         n_splits = _compute_num_split_for_mhc_pre(num_tokens, hc_hidden_size)
 
@@ -1721,7 +1858,19 @@ def mhc_fused_post_pre(
             hidden_size,
         )
 
-        if _use_deep_gemm_hc_prenorm():
+        if use_radix4:
+            from sglang.srt.layers.deep_gemm_wrapper.entrypoint import (
+                bf16x2_hc_prenorm_gemm,
+            )
+
+            bf16x2_hc_prenorm_gemm(
+                residual_cur.view(num_tokens, hc_hidden_size),
+                fn,
+                gemm_out_mul,
+                gemm_out_sqrsum,
+                n_splits,
+            )
+        elif _use_deep_gemm_hc_prenorm():
             import deep_gemm
 
             deep_gemm.tf32_hc_prenorm_gemm(
@@ -1808,6 +1957,8 @@ def mhc_fused_post_pre(
             n_splits,
             hc_mult,
             hc_mult3,
+            False,
+            use_radix4,
         )
     else:
         # Same mhc_pre finalization without the model-layer RMSNorm.
@@ -1829,6 +1980,8 @@ def mhc_fused_post_pre(
             n_splits,
             hc_mult,
             hc_mult3,
+            False,
+            use_radix4,
         )
 
     return (

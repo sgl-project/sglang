@@ -311,6 +311,24 @@ def tf32_hc_prenorm_gemm_dual(
     )
 
 
+def has_bf16x2_hc_prenorm_gemm() -> bool:
+    return ENABLE_JIT_DEEPGEMM and callable(
+        getattr(deep_gemm, "bf16x2_hc_prenorm_gemm", None)
+    )
+
+
+def bf16x2_hc_prenorm_gemm(
+    x: torch.Tensor,
+    fn: torch.Tensor,
+    out: torch.Tensor,
+    sqrsum: torch.Tensor,
+    num_splits: Optional[int],
+):
+    if x.shape[0] == 0:
+        return
+    deep_gemm.bf16x2_hc_prenorm_gemm(x, fn, out, sqrsum, num_splits=num_splits)
+
+
 def update_deep_gemm_config(gpu_id: int):
     # deep_gemm.set_pdl can initialize CUDA state, so run it only after the
     # scheduler/TP worker has been forked and assigned a GPU.
