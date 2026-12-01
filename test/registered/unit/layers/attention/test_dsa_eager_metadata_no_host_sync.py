@@ -128,10 +128,15 @@ class TestDsaEagerMetadataNoHostSync(unittest.TestCase):
             seq_lens_cpu=torch.tensor([100, 200, 70]),
             extend_seq_lens_cpu=[4, 3, 3],
         )
-        backend = SimpleNamespace(device="cpu", speculative_num_draft_tokens=0)
-        (ks, ke), _, ks_cpu = module.DeepseekSparseAttnBackend._cal_indexer_k_start_end(
-            backend, batch
+        cal = module.DeepseekSparseAttnBackend._cal_indexer_k_start_end
+        fp8_backend = SimpleNamespace(
+            device="cpu", speculative_num_draft_tokens=0, dsa_fp4_index_k=False
         )
+        self.assertIsNone(cal(fp8_backend, batch)[2])
+        backend = SimpleNamespace(
+            device="cpu", speculative_num_draft_tokens=0, dsa_fp4_index_k=True
+        )
+        (ks, ke), _, ks_cpu = cal(backend, batch)
         self.assertTrue(torch.equal(ks_cpu, ks))
 
         keys = Fp4IndexKeys(torch.zeros(6, 4096), torch.zeros(6, 256), 370)

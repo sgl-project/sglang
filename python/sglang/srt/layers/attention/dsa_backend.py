@@ -437,7 +437,7 @@ class DSAMetadata:
 
     # k_start and k_end in kv cache for each token.
     indexer_k_start_end: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
-    # k_start on the host; None under the prefill CP split, which shards only the device one.
+    # k_start on the host for the FP4 indexer; None otherwise or under the prefill CP split.
     indexer_k_start_cpu: Optional[torch.Tensor] = None
     # Pool-managed index reads take logical page IDs and translate them once.
     # Raw attention/indexer kernels instead use the scratch-addressed tables.
@@ -814,6 +814,8 @@ class DeepseekSparseAttnBackend(
         # Every model's PAGED extend takes the packed v2 top-k for an unsharded
         # batch; this flag also sends prefill-CP shards to it (DSATopKBackend).
         self.dsa_packed_extend_topk = _is_hip or kimi_k31
+        # Only the gfx950 FP4 prefill logits read the host copy of the indexer ks
+        self.dsa_fp4_index_k = get_exec().kernel.enable_dsa_fp4_indexer
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
         self.physical_page_size = model_runner.page_size // self.dsa_index_kpool
         self.dsa_shards_index_k = dsa_shards_index_k()
@@ -1958,7 +1960,8 @@ class DeepseekSparseAttnBackend(
         # ks = [0, 0, 0, 10, 10]
         # ke = [8, 9, 10, 13, 14]
         ks_list = []
-        ks_cpu_list = []
+        # The prefill CP split shards only the device ks
+        ks_cpu_list = [] if self.dsa_fp4_index_k and bs_idx is None else None
         ke_list = []
         token_to_batch_idx = []
 
@@ -1976,9 +1979,10 @@ class DeepseekSparseAttnBackend(
             ks = torch.full(
                 (extend_seq_len,), k_offset, dtype=torch.int32, device=self.device
             )
-            ks_cpu_list.append(
-                torch.full((extend_seq_len,), k_offset, dtype=torch.int32)
-            )
+            if ks_cpu_list is not None:
+                ks_cpu_list.append(
+                    torch.full((extend_seq_len,), k_offset, dtype=torch.int32)
+                )
             kv_len = seq_len
             if forward_batch.forward_mode.is_target_verify():
                 kv_len += self.speculative_num_draft_tokens
@@ -2004,7 +2008,7 @@ class DeepseekSparseAttnBackend(
                 k_offset += seq_len
 
         ks = torch.cat(ks_list, dim=0)
-        ks_cpu = None if bs_idx is not None else torch.cat(ks_cpu_list)
+        ks_cpu = None if ks_cpu_list is None else torch.cat(ks_cpu_list)
         ke = torch.cat(ke_list, dim=0)
         token_to_batch_idx = torch.cat(token_to_batch_idx, dim=0)
         if bs_idx is not None:
