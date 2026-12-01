@@ -143,11 +143,11 @@ class TestAllocationIntegration(CustomTestCase):
             endpoint, msg = self.wire.popleft()
             ip, port = endpoint.removeprefix("tcp://").split(":")
             mgr = self.endpoints[(ip, int(port))]
-            if mgr is not self.decode:
+            if mgr.deferred_bootstrap is not None:
                 mgr._handle_bootstrap_message(msg)
                 continue
-            room, status, rank, reason = self.decode.parse_kv_status_message(msg)
-            self.decode.apply_prefill_status(
+            room, status, rank, reason = mgr.parse_kv_status_message(msg)
+            mgr.apply_prefill_status(
                 bootstrap_room=room,
                 status=status,
                 prefill_rank=rank,
@@ -176,13 +176,16 @@ class TestAllocationIntegration(CustomTestCase):
     def sender(self, room=1):
         return MooncakeKVSender(self.prefill, "prefill:8998", room)
 
-    def receiver(self, room=1, policy="prefill_complete", stages=None):
+    def receiver(
+        self, room=1, policy="prefill_complete", stages=None, decode=None, fan_in=1
+    ):
         stages = stages or [self.prefill]
-        receiver = MooncakeKVReceiver(self.decode, "prefill:8998", room)
+        decode = decode or self.decode
+        receiver = MooncakeKVReceiver(decode, "prefill:8998", room)
         receiver.bootstrap_infos = [
             {"rank_ip": mgr.local_ip, "rank_port": mgr.rank_port} for mgr in stages
         ]
-        self.decode.prefill_info_table = {
+        decode.prefill_info_table = {
             receiver.bootstrap_addr: PrefillServerInfo(
                 attn_tp_size=1,
                 attn_cp_size=1,
@@ -196,7 +199,7 @@ class TestAllocationIntegration(CustomTestCase):
                 target_tp_ranks=[0],
                 target_cp_ranks=[0],
                 target_pp_ranks=list(range(len(stages))),
-                required_dst_info_num=1,
+                required_dst_info_num=fan_in,
                 required_prefill_response_num=len(stages),
             )
         }
@@ -221,6 +224,20 @@ class TestAllocationIntegration(CustomTestCase):
         sender.mark_prefill_complete()
         self.flush()
         self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+
+    def test_decode_ranks_pulling_one_prefill_rank_all_admit(self):
+        """Decode DCP ranks sharing a prefill rank all hear the room's readiness."""
+        second = self.manager("decode", 3)
+        self.endpoints[("decode", 3)] = second
+        sender = self.sender()
+        receivers = [
+            self.receiver(decode=mgr, fan_in=2) for mgr in (self.decode, second)
+        ]
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+        for receiver in receivers:
+            self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
 
     def test_shared_receive_wrapper_preserves_native_abort_and_metadata(self):
         sender = self.sender()
@@ -313,6 +330,19 @@ class TestAllocationIntegration(CustomTestCase):
             CommonKVReceiver.init(receiver, 0)
         self.assertEqual(receiver.conclude_state, KVPoll.Failed)
         self.assertIn("policy mismatch", self.decode.failure_records[1])
+        setup.assert_not_called()
+
+    def test_peer_with_dummy_prefill_ranks_fails_request(self):
+        """An MLA prefill wider than decode has dummy ranks that never report Success."""
+        receiver = self.receiver()
+        info = self.decode.prefill_info_table[receiver.bootstrap_addr]
+        info.attn_tp_size, info.target_tp_ranks = 2, [0, 1]
+        with patch.object(receiver, "_setup_bootstrap_infos") as setup:
+            CommonKVReceiver.init(receiver, 0)
+        self.assertEqual(receiver.conclude_state, KVPoll.Failed)
+        self.assertIn(
+            "at least the prefill attention TP", self.decode.failure_records[1]
+        )
         setup.assert_not_called()
 
     def test_scheduler_does_not_reserve_request_rows_for_unready_prefill(self):
