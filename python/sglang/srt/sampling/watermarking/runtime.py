@@ -19,7 +19,7 @@ from sglang.srt.sampling.watermarking.synthid import adapter as synthid_adapter
 
 if TYPE_CHECKING:
     from sglang.srt.arg_groups.model_override_base import ResolvingConfig
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.sampling.sampling_params import SamplingParams
     from sglang.srt.sampling.watermarking.interface import (
         WatermarkAdapter,
