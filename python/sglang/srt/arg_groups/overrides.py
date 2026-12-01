@@ -1252,6 +1252,13 @@ def _deterministic_is_deepseek_model(view: Any) -> bool:
         return False
 
 
+def _deterministic_uses_alibi(view: Any) -> bool:
+    try:
+        return bool(getattr(model_config_of(view), "use_alibi", False))
+    except Exception:
+        return False
+
+
 def _deterministic_flashinfer_serves_head_dims(view: Any) -> bool:
     """Whether flashinfer's FA2 prefill handles the model's head dims (see
     `flashinfer_fa2_serves_head_dims`). Unknown configs keep flashinfer."""
@@ -1376,7 +1383,11 @@ def _deterministic_attention_backend(view: Any) -> dict:
 
     if view.attention_backend is None:
         # User didn't specify attention backend, fallback based on GPU architecture
-        if get_platform().is_xpu:
+        if _deterministic_uses_alibi(view) and not (
+            get_platform().is_xpu or get_platform().is_npu
+        ):
+            backend = "triton"
+        elif get_platform().is_xpu:
             # fa3 and flashinfer have no XPU kernels.
             backend = "intel_xpu"
         elif get_platform().is_hip:

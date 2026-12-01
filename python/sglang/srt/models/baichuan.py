@@ -49,11 +49,8 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_npu, is_xpu
-
-_is_npu = is_npu()
-_is_xpu = is_xpu()
 
 
 def _get_alibi_slopes(total_num_heads: int) -> torch.Tensor:
@@ -61,20 +58,26 @@ def _get_alibi_slopes(total_num_heads: int) -> torch.Tensor:
     base = torch.tensor(
         2 ** (-(2 ** -(math.log2(closest_power_of_2) - 3))),
         dtype=torch.float32,
+        device="cpu",
     )
-    powers = torch.arange(1, 1 + closest_power_of_2, dtype=torch.int32)
+    powers = torch.arange(1, 1 + closest_power_of_2, dtype=torch.int32, device="cpu")
     slopes = torch.pow(base, powers)
 
     if closest_power_of_2 != total_num_heads:
         extra_base = torch.tensor(
             2 ** (-(2 ** -(math.log2(2 * closest_power_of_2) - 3))),
             dtype=torch.float32,
+            device="cpu",
         )
         num_remaining_heads = min(
             closest_power_of_2, total_num_heads - closest_power_of_2
         )
         extra_powers = torch.arange(
-            start=1, end=1 + 2 * num_remaining_heads, step=2, dtype=torch.int32
+            start=1,
+            end=1 + 2 * num_remaining_heads,
+            step=2,
+            dtype=torch.int32,
+            device="cpu",
         )
         slopes = torch.cat([slopes, torch.pow(extra_base, extra_powers)], dim=0)
     return slopes
@@ -189,11 +192,14 @@ class BaiChuanAttention(nn.Module):
             head_end = (tp_rank + 1) * self.num_heads
             alibi_slopes = _get_alibi_slopes(self.total_num_heads)
             alibi_slopes = alibi_slopes[head_start:head_end]
-            self.alibi_slopes = torch.tensor(
-                alibi_slopes,
-                dtype=dtype,
-                device="npu" if _is_npu else "xpu" if _is_xpu else "cuda",
+            slopes_device = next(
+                (p.device for p in self.W_pack.parameters() if p.device.type != "meta"),
+                torch.device(current_platform.device_type),
             )
+            self.alibi_slopes = alibi_slopes.to(
+                dtype=torch.float32,
+                device=slopes_device,
+            ).contiguous()
         else:
             self.rotary_emb = get_rope(
                 self.head_dim,
@@ -203,7 +209,7 @@ class BaiChuanAttention(nn.Module):
             )
 
         self.attn_kwargs = {}
-        if self.position_embedding == "ALIBI" and _is_npu:
+        if self.position_embedding == "ALIBI":
             self.attn_kwargs["slopes"] = self.alibi_slopes
 
     def forward(

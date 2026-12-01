@@ -192,14 +192,13 @@ def _build_resolved_backend(
     init_new_workspace: bool,
 ) -> AttentionBackend:
     if resolved.is_draft_override:
-        attn_backend = attn_backend_wrapper(
-            model_runner,
-            _build_full_attention_backend_from_str(
-                model_runner=model_runner,
-                backend_str=resolved.prefill,
-                init_new_workspace=init_new_workspace,
-            ),
+        draft_full = _build_full_attention_backend_from_str(
+            model_runner=model_runner,
+            backend_str=resolved.prefill,
+            init_new_workspace=init_new_workspace,
         )
+        _require_alibi_support(model_runner, draft_full)
+        attn_backend = attn_backend_wrapper(model_runner, draft_full)
     elif resolved.decode != resolved.prefill:
         if get_platform().is_sail:
             from sglang.srt.hardware_backend.sail.attention.hybrid_attn_backend import (
@@ -229,6 +228,7 @@ def _build_resolved_backend(
                 init_new_workspace=init_new_workspace,
             ),
         )
+        _require_alibi_support(model_runner, hybrid)
         _require_dcp_target_verify(model_runner, hybrid.target_verify_backend())
         attn_backend = attn_backend_wrapper(model_runner, hybrid)
         logger.info(
@@ -246,9 +246,25 @@ def _build_resolved_backend(
             backend_str=resolved.prefill,
             init_new_workspace=init_new_workspace,
         )
+        _require_alibi_support(model_runner, full)
         _require_dcp_target_verify(model_runner, full)
         attn_backend = attn_backend_wrapper(model_runner, full)
     return attn_backend
+
+
+def _require_alibi_support(
+    model_runner: ModelRunner, attn_backend: AttentionBackend
+) -> None:
+    """Fail fast when an ALiBi model (e.g., Baichuan-13B / Baichuan2-13B) is
+    paired with an attention backend that does not apply ALiBi slopes."""
+    if not getattr(model_runner.model_config, "use_alibi", False):
+        return
+    if not attn_backend.supports_alibi:
+        raise NotImplementedError(
+            f"Attention backend {type(attn_backend).__name__} does not support ALiBi "
+            "(required by this model). Please use `--attention-backend triton` or "
+            "`--attention-backend torch_native`."
+        )
 
 
 def _require_dcp_target_verify(

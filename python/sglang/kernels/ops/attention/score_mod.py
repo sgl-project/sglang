@@ -54,3 +54,12 @@ def relative_bias_score_mod(
         other=0.0,
     )
     return qk + bias
+
+
+@triton.jit
+def alibi_score_mod(
+    qk, q_pos, kv_pos, q_idx, head, mask, Aux0, aux0_stride_t, aux0_stride_h, aux0_len
+):
+    """Add ALiBi bias ``-slope[head] * |q_pos - kv_pos|`` using ``Aux0[0, 0, head]``."""
+    slope = tl.load(Aux0 + head, mask=head < aux0_len, other=0.0)
+    return qk - slope * tl.abs(q_pos - kv_pos).to(tl.float32)

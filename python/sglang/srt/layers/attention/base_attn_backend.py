@@ -126,6 +126,8 @@ class AttentionBackend(ABC):
     # each rank reads its shard of the DCP-widened pages with the global causal
     # bound and returns its LSE for the cross-rank merge.
     supports_dcp_target_verify: bool = False
+    # Whether this backend applies per-head ALiBi slopes passed via ``slopes=``.
+    supports_alibi: bool = False
     # DeepSeek-V4.1 encoder SWA replay: True if the backend floors the window and
     # skips cached-row compression for replay rows folded into the extend.
     folds_encoder_swa_replay: bool = False
@@ -412,6 +414,11 @@ class AttentionBackend(ABC):
         **kwargs,
     ):
         """Run forward on an attention layer."""
+        if kwargs.get("slopes") is not None and not self.supports_alibi:
+            raise NotImplementedError(
+                f"Attention backend {type(self).__name__} does not support ALiBi slopes. "
+                "Please use `--attention-backend triton` or `--attention-backend torch_native`."
+            )
         if forward_batch.forward_mode.is_idle():
             return q.new_empty(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
         elif forward_batch.forward_mode.is_decode():

@@ -1053,6 +1053,7 @@ class ModelConfig:
         self.dtype = _get_and_verify_dtype(self.hf_text_config, dtype)
 
         # Derive context length and model shapes
+        self.use_alibi = False
         self._derive_context_length(context_length)
         self._derive_model_shapes()
 

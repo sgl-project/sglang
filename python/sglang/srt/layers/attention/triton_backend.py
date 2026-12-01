@@ -138,6 +138,19 @@ def rel_bias_score_mod(rel_bias, score_mod, aux_tensors):
     return relative_bias_score_mod, [rel_bias]
 
 
+def alibi_slopes_score_mod(slopes, score_mod, aux_tensors):
+    """ALiBi slopes as the Triton score_mod: logits qk * scale - slopes[h] * |q_pos - kv_pos|."""
+    if slopes is None:
+        return score_mod, aux_tensors
+    if score_mod is not None or aux_tensors is not None:
+        raise ValueError("slopes cannot be combined with score_mod or rel_bias")
+    from sglang.kernels.ops.attention.score_mod import alibi_score_mod
+
+    if slopes.dtype != torch.float32:
+        slopes = slopes.to(torch.float32)
+    return alibi_score_mod, [slopes.contiguous().view(1, 1, -1)]
+
+
 class WindowRail(msgspec.Struct, kw_only=True):
     """The window-clipped read rail of one window sub-pool's layers, and their
     write ids; windowed layers stored in the full sub-pool get one rail over it."""
@@ -195,6 +208,7 @@ class TritonAttnBackend(AttentionBackend):
     # CUDA-graph replay rebuilds metadata from preallocated kv_indptr/kv_indices
     # buffers; it never reads seq_lens_cpu / seq_lens_sum.
     needs_cpu_seq_lens: bool = False
+    supports_alibi: bool = True
 
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
@@ -1874,6 +1888,7 @@ class TritonAttnBackend(AttentionBackend):
         forward_batch: ForwardBatch,
         save_kv_cache=True,
         sinks=None,
+        slopes=None,
         score_mod=None,
         aux_tensors=None,
         rel_bias=None,
@@ -1888,6 +1903,7 @@ class TritonAttnBackend(AttentionBackend):
         if _is_hip:
             _hip.check_extend(self, rel_bias, sinks, layer, gate_sink)
         score_mod, aux_tensors = rel_bias_score_mod(rel_bias, score_mod, aux_tensors)
+        score_mod, aux_tensors = alibi_slopes_score_mod(slopes, score_mod, aux_tensors)
         if (
             k is not None
             and v is not None
@@ -2588,6 +2604,7 @@ class TritonAttnBackend(AttentionBackend):
         forward_batch: ForwardBatch,
         save_kv_cache=True,
         sinks=None,
+        slopes=None,
         score_mod=None,
         aux_tensors=None,
         rel_bias=None,
@@ -2599,6 +2616,7 @@ class TritonAttnBackend(AttentionBackend):
         """gate_sink=(gate, sinks): Inkling2's o * sigmoid(gate) * sigmoid(lse - sink),
         applied in the split reduction; the output is then in q's dtype."""
         score_mod, aux_tensors = rel_bias_score_mod(rel_bias, score_mod, aux_tensors)
+        score_mod, aux_tensors = alibi_slopes_score_mod(slopes, score_mod, aux_tensors)
         # During torch.compile, there is a bug in rotary_emb that causes the
         # output value to have a 3D tensor shape. This reshapes the output correctly.
         q = q.reshape(-1, layer.tp_q_head_num * layer.qk_head_dim)

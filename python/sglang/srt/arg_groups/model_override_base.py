@@ -411,6 +411,12 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
 
     if not use_mla_backend:
         # MHA architecture
+        if getattr(model_config, "use_alibi", False):
+            if get_platform().is_npu:
+                return "ascend"
+            if is_mps():
+                return "torch_native"
+            return "triton"
 
         if (
             get_platform().is_sail or get_platform().is_hopper_with_cuda_12_3
