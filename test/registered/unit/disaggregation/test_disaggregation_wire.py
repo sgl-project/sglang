@@ -3049,9 +3049,9 @@ class TestMetadataGateDroppedAuxRow(CustomTestCase):
 class TestMoriDroppedAuxRow(CustomTestCase):
     def test_dropped_row_fails_the_room_and_late_rows_keep_to_owned_slots(self):
         """A dropped row fails its room and writes its marker at once, so the
-        metadata gate never waits on rows that may not come. A row lands while
-        its room holds the slot, even a failed room's, and never after the room
-        is cleared, as the slot may belong to another request by then."""
+        metadata gate never waits on rows that may not come. A failed room's
+        later rows only keep its marker set, and a cleared room's rows never
+        land, as its slot may belong to another request by then."""
         stub = mori_stub()
         if stub is not None:
             stub.start()
@@ -3093,11 +3093,13 @@ class TestMoriDroppedAuxRow(CustomTestCase):
 
         receive(7, 0, 0, b"\x01" * 16)
         self.assertEqual(manager.request_status[7], KVPoll.Failed)
+        # A trailing row of room 7 cannot clear the marker its drop wrote.
+        receive(7, 1, 0, struct.pack("Q", 0))
         receive(11, 1, 1, struct.pack("Q", 11))
         # Room 9 was cleared and slot 1 now belongs to room 11.
         receive(9, 1, 1, struct.pack("Q", 9))
-        receive(13, 1, 2, struct.pack("Q", 13))
-        self.assertEqual(list(markers), [7, 11, 13])
+        receive(13, 0, 2, struct.pack("Q", 5))
+        self.assertEqual((list(rows), list(markers)), ([0, 0, 0], [7, 11, 13]))
 
 
 if __name__ == "__main__":

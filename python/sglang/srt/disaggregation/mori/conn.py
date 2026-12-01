@@ -1964,7 +1964,13 @@ class MoriKVManager(CommonKVManager):
             with self._status_lock:
                 # clear() removes the room under this lock, before the scheduler
                 # can hand its slot to another request: a late row stops here.
-                if room not in self.request_status:
+                status = self.request_status.get(room)
+                if status is None:
+                    return
+                if status == KVPoll.Failed:
+                    # Its rows no longer matter; keep the marker set so the
+                    # metadata gate releases the room.
+                    self._write_room_marker(room, aux_index)
                     return
                 AuxDataCodec.deserialize_data_to_buffer(
                     self.kv_args, buffer_index, aux_index, data
@@ -1978,12 +1984,15 @@ class MoriKVManager(CommonKVManager):
                 if room in self.request_status:
                     # The marker row may never come: write it so the metadata
                     # gate stops waiting and fails the room.
-                    AuxDataCodec.deserialize_data_to_buffer(
-                        self.kv_args,
-                        len(self._required_aux_item_lens()) - 1,
-                        aux_index,
-                        struct.pack("Q", room),
-                    )
+                    self._write_room_marker(room, aux_index)
+
+    def _write_room_marker(self, room: int, aux_index: int) -> None:
+        AuxDataCodec.deserialize_data_to_buffer(
+            self.kv_args,
+            len(self._required_aux_item_lens()) - 1,
+            aux_index,
+            struct.pack("Q", room),
+        )
 
     def _submit_kv_transfer(
         self,
