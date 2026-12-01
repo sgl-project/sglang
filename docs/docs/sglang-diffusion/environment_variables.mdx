@@ -84,6 +84,16 @@ description: "Configure SGLang diffusion behavior with environment variables."
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Head groups for pipelining the Ulysses exchange against dense attention over the copy engine. <code>-1</code> picks the largest count that divides the heads per rank while each group still fills the GPU; <code>0</code> keeps the sequential exchange; <code>N</code> forces <code>N</code> groups. Results are bit-identical either way.</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DIFFUSION_ENABLE_PCIE_IPC_COMM</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>false</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Use FlashInfer PCIe-IPC all-reduce (BF16/FP16) and all-gather (BF16/FP16/FP32) on single-node PCIe-only GPUs (2, 4, or 8 ranks). Multi-node and full-NVLink groups skip it before importing FlashInfer; unsupported tensors stay on NCCL.</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DIFFUSION_PCIE_IPC_MAX_BYTES</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>unset (auto)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Hard per-tensor byte ceiling for FlashInfer PCIe-IPC collectives. When unset, 2-GPU and PCIe-switch groups have no tensor-size cap and chunk large tensors across 4 MiB workspaces (2-rank all-reduce and all-rank all-gather; >2-rank switch all-reduce stays single-shot up to 64 MiB), while >2 GPUs sharing one PHB root complex (<code>rootcplx-noswitch</code>) cap strictly at 256 KiB. Values below 16 bytes disable PCIe-IPC.</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>true</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>MiniMax-H3 image: quantize and LANCZOS-resize the decoded canvas on the GPU when a request is smaller than the minimum generation area. The first request of each geometry checks the result against Pillow and falls back to Pillow on any difference. Set to <code>0</code> to always resize with Pillow on the host. The output is byte-identical either way.</td>

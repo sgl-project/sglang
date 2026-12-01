@@ -98,6 +98,10 @@ if TYPE_CHECKING:
     # two-rank TP on one host: a row-parallel layer's epilogue kernel reads both
     # ranks' partial sums instead of an all-reduced tensor. Set 0 to all-reduce.
     SGLANG_DIFFUSION_TP_PEER_PARTIALS: bool = True
+    # Opt-in FlashInfer PCIe-IPC all-reduce and all-gather for single-node
+    # PCIe-only GPUs (see docs/sglang-diffusion/environment_variables).
+    SGLANG_DIFFUSION_ENABLE_PCIE_IPC_COMM: bool = False
+    SGLANG_DIFFUSION_PCIE_IPC_MAX_BYTES: int | None = None
     # cache-dit env vars (primary transformer)
     SGLANG_CACHE_DIT_ENABLED: bool = False
     SGLANG_CACHE_DIT_FN: int = 1
@@ -481,6 +485,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "SGLANG_DIFFUSION_TP_PEER_PARTIALS": _lazy_bool(
         "SGLANG_DIFFUSION_TP_PEER_PARTIALS", "true"
+    ),
+    # ================== PCIe-IPC Collectives ==================
+    "SGLANG_DIFFUSION_ENABLE_PCIE_IPC_COMM": _lazy_bool(
+        "SGLANG_DIFFUSION_ENABLE_PCIE_IPC_COMM", "false"
+    ),
+    "SGLANG_DIFFUSION_PCIE_IPC_MAX_BYTES": _lazy_int(
+        "SGLANG_DIFFUSION_PCIE_IPC_MAX_BYTES"
     ),
     # ================== cache-dit Env Vars ==================
     # Enable cache-dit acceleration for DiT inference
