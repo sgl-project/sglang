@@ -277,5 +277,51 @@ def test_changing_input_graph_replay(rope_scaling, mode, dtype, batch_size):
         assert_same_qkv(actual, separate(layer, positions, x, batch))
 
 
+@pytest.mark.parametrize(
+    "plain,cache_dtype",
+    [(True, torch.bfloat16), (False, torch.bfloat16), (True, torch.float32)],
+)
+def test_decode_table_kv_store_dispatch(plain, cache_dtype):
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("direct table KV store is enabled on Hopper")
+    layer = make_layer()
+    assert layer.use_table_qk_norm_rope_kv
+    positions = torch.arange(4, device="cuda") + 17
+    x = torch.randn(4, layer.hidden_size, device="cuda", dtype=torch.bfloat16)
+    slots = torch.tensor([1, 3, 7, 0], device="cuda")
+    batch = SimpleNamespace(forward_mode=ForwardMode.DECODE, out_cache_loc=slots)
+    expected = separate(layer, positions, x, batch)
+    kc = torch.randn(16, 2, 128, device="cuda", dtype=cache_dtype)
+    vc = torch.randn_like(kc)
+    ek, ev = kc.clone(), vc.clone()
+
+    class Pool:
+        pass
+
+    handle = SimpleNamespace(plain=plain, view=Pool(), kv=lambda: (kc, vc))
+    router = SimpleNamespace(layer=lambda _: handle)
+    should_store = plain and cache_dtype == torch.bfloat16
+    if should_store:
+        ek[slots[:3]] = expected[1].view(4, 2, 128)[:3]
+        ev[slots[:3]] = expected[2].view(4, 2, 128)[:3]
+    with (
+        patch.object(qwen3, "MHATokenToKVPool", Pool),
+        patch.object(qwen3, "get_kv_layers", return_value=router),
+        patch.object(layer.attn, "forward", side_effect=lambda q, *a, **kw: q) as attn,
+    ):
+        layer(positions, x, batch)
+    assert attn.call_args.kwargs["save_kv_cache"] is (not should_store)
+    if should_store:
+        assert attn.call_args.args[1] is None
+        assert attn.call_args.args[2] is None
+        assert torch.equal(
+            attn.call_args.args[0].view(torch.int16), expected[0].view(torch.int16)
+        )
+    else:
+        assert_same_qkv(attn.call_args.args[:3], expected)
+    assert torch.equal(kc, ek)
+    assert torch.equal(vc, ev)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
