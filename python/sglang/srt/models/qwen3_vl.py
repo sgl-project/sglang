@@ -422,10 +422,15 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
 
         workspace_buffer = None
         if get_mm().mm_attention_backend == "flashinfer_cudnn":
-            if torch.cuda.is_available() and (not _is_npu):
-                ws_device = torch.device("cuda", torch.cuda.current_device())
-            else:
-                ws_device = self.device
+            # Process-local scratch, built on the device of the build in
+            # progress: the loader's, or meta for a snapshot reader's skeleton,
+            # whose install makes its own.
+            ws_device = torch.get_default_device()
+            if ws_device.type == "cpu":
+                if torch.cuda.is_available() and (not _is_npu):
+                    ws_device = torch.device("cuda", torch.cuda.current_device())
+                else:
+                    ws_device = self.device
             workspace_buffer = torch.empty(
                 FLASHINFER_WORKSPACE_SIZE_BYTES,
                 dtype=torch.uint8,
