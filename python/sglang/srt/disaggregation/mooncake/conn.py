@@ -2336,9 +2336,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         decode_page_indices = dst_kv_indices.reshape(-1, 1).astype(np.int64)
         tokens_per_page = np.arange(page_size, dtype=np.int64).reshape(1, -1)
 
-        def process_layer_tp_aware(
-            src_entry, dst_entry, src_item_len, dst_item_len
-        ):
+        def process_layer_tp_aware(src_entry, dst_entry, src_item_len, dst_item_len):
             src_token_len, src_page_rem = divmod(src_item_len, page_size)
             dst_token_len, dst_page_rem = divmod(dst_item_len, page_size)
             src_head_len, src_head_rem = divmod(src_token_len, src_heads_per_rank)
