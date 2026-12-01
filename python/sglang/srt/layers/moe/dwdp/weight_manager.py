@@ -168,15 +168,15 @@ class DWDPWeightManager:
             s = streams[0]
             s.wait_event(consume_ev)
             dst_ptrs, src_ptrs, nbytes = self._gather_tensors[layer_idx]
-            with torch.cuda.stream(s):
-                dwdp_fabric_gather(
-                    dst_ptrs,
-                    src_ptrs,
-                    nbytes,
-                    num_ctas=self._gather_ctas,
-                    device_id=self._weight_buffer.device_id,
-                    mode=self._gather_mode,
-                )
+            dwdp_fabric_gather(
+                dst_ptrs,
+                src_ptrs,
+                nbytes,
+                num_ctas=self._gather_ctas,
+                device_id=self._weight_buffer.device_id,
+                stream=s,
+                mode=self._gather_mode,
+            )
             self._prefetch_events[buf_idx][0].record(s)
             return
 

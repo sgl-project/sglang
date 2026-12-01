@@ -40,10 +40,15 @@ def dwdp_fabric_gather(
     nbytes: torch.Tensor,
     num_ctas: int = 32,
     device_id: int | None = None,
+    stream: torch.cuda.Stream | None = None,
     mode: DwdpGatherMode = DwdpGatherMode.TMA,
 ) -> None:
-    """Gather a batch of contiguous peer NVLink VMM slices onto the current CUDA stream."""
+    """Gather a batch of contiguous peer NVLink VMM slices onto ``stream`` (or current stream)."""
     if device_id is None:
         device_id = torch.cuda.current_device()
+    if stream is None:
+        stream = torch.cuda.current_stream(device_id)
     module = _jit_dwdp_fabric_gather_module(mode)
-    module.dwdp_fabric_gather(dst_ptrs, src_ptrs, nbytes, num_ctas, device_id)
+    module.dwdp_fabric_gather(
+        dst_ptrs, src_ptrs, nbytes, num_ctas, device_id, int(stream.cuda_stream)
+    )
