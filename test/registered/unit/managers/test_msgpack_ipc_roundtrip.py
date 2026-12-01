@@ -8,9 +8,12 @@ type-specific decisions (the `ExpertWeightPointer` narrowing, the
 `CheckWeightsReqOutput` struct mirrors, and the internal-state sanitization).
 """
 
+import base64
 import dataclasses
+import json
 import unittest
 from array import array
+from pathlib import Path
 
 import msgspec
 
@@ -33,8 +36,10 @@ from sglang.srt.managers.io_struct import (
     ParallelismInfo,
     RequestOutputStats,
     RpcReqInput,
+    SessionParams,
     SetInternalStateReq,
     SetInternalStateReqOutput,
+    TokenizedGenerateReqInput,
     UpdateWeightFromDiskReqInput,
     VertexGenerateReqInput,
     flatten_output_ids,
@@ -54,12 +59,84 @@ from sglang.srt.model_executor.weight_checker import (
     ParallelismInfo as PydanticParallelismInfo,
 )
 from sglang.srt.observability.req_time_stats import SchedulerOutputTimeStats
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 from sglang.srt.utils.weight_versions import WeightVersionSpan
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=8, suite="extra-test-cpu-intel")
+
+
+class TestRustSchedulerIpcContract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        fixture_path = (
+            Path(__file__).resolve().parents[4]
+            / "rust/sglang-server/testdata/scheduler_ipc.json"
+        )
+        cls.fixture = json.loads(fixture_path.read_text())
+
+    def test_rust_layouts_match_python_prefixes(self):
+        for name, rust_fields in self.fixture["layouts"].items():
+            with self.subTest(message=name):
+                struct = getattr(io_struct, name)
+                config = struct.__struct_config__
+                self.assertTrue(config.array_like)
+                self.assertEqual(config.tag, None if struct is SamplingParams else name)
+                fields = msgspec.structs.fields(struct)
+                self.assertEqual(
+                    [field.name for field in fields[: len(rust_fields)]], rust_fields
+                )
+                self.assertEqual(
+                    [
+                        field.name
+                        for field in fields[len(rust_fields) :]
+                        if field.required
+                    ],
+                    [],
+                    "Rust may only omit fields with msgspec defaults",
+                )
+
+    def test_rust_headers_decode_with_python_defaults(self):
+        vectors = self.fixture["vectors"]
+        request = TokenizedGenerateReqInput(
+            rid="gen",
+            input_text="hello",
+            input_ids=None,  # Rust carries input IDs in a separate ring buffer.
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(
+                max_new_tokens=5,
+                temperature=0.75,
+                stop=["done"],
+                stop_strs=["done"],
+                stop_regex_strs=[],
+                is_normalized=True,
+            ),
+            return_logprob=True,
+            logprob_start_len=-1,
+            top_logprobs_num=3,
+            token_ids_logprob=None,
+            stream=True,
+            session_params=SessionParams(
+                id="session", rid="previous", offset=7, drop_previous_output=True
+            ),
+            bootstrap_host="prefill",
+            bootstrap_port=9001,
+            bootstrap_room=42,
+            require_reasoning=True,
+            priority=9,
+            cache_salt="salt",
+        )
+        self.assertEqual(msgpack_decode(base64.b64decode(vectors["generate"])), request)
+
+        abort = AbortReq(rid="cancel", abort_all=True)
+        self.assertEqual(msgpack_decode(base64.b64decode(vectors["abort_rust"])), abort)
+        self.assertEqual(
+            msgpack_encode(abort), base64.b64decode(vectors["abort_python"])
+        )
 
 
 def _round_trip(obj):

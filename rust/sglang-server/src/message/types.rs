@@ -64,6 +64,9 @@ mod sealed {
 /// `type_name`, which is unspecified and path-qualified.
 pub(super) trait Tagged {
     const TAG: &'static str;
+
+    #[cfg(test)]
+    const WIRE_FIELDS: &'static [&'static str];
 }
 
 /// Declare msgspec `array_like=True` wire structs by their *own* fields, in wire
@@ -130,6 +133,10 @@ macro_rules! wire_struct {
 
         impl<$lt> Tagged for $name<$lt> {
             const TAG: &'static str = stringify!($name);
+
+            #[cfg(test)]
+            const WIRE_FIELDS: &'static [&'static str] =
+                &["rid", "http_worker_ipc", $(stringify!($field)),*];
         }
     )+};
     ($(
@@ -187,6 +194,10 @@ macro_rules! wire_struct {
 
         impl Tagged for $name {
             const TAG: &'static str = stringify!($name);
+
+            #[cfg(test)]
+            const WIRE_FIELDS: &'static [&'static str] =
+                &["rid", "http_worker_ipc", $(stringify!($field)),*];
         }
     )+};
 }
@@ -223,6 +234,10 @@ macro_rules! control_messages {
         impl ControlRequest {
             #[cfg(test)]
             pub(crate) const TAGS: &'static [&'static str] = &[$(stringify!($name)),+];
+
+            #[cfg(test)]
+            pub(super) const WIRE_LAYOUTS: &'static [(&'static str, &'static [&'static str])] =
+                &[$((<$name as Tagged>::TAG, <$name as Tagged>::WIRE_FIELDS)),+];
 
             /// The rid this message carries; `submit` reuses it as the request's
             /// rid, so the two cannot disagree.
