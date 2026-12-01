@@ -39,6 +39,7 @@ import torch
 import triton
 import triton.language as tl
 
+import sglang.srt.layers.attention.dsa.dsa_fused_front_hip as dsa_fused_front_hip
 from sglang.kernels.ops.kvcache.cache_move import (
     copy_all_layer_kv_cache_func,
     set_kv_buffer_prefix_valid_tiled,
@@ -5315,6 +5316,16 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 dcp_world_size=self._write_loc_dcp_span,
                 dcp_rank=get_parallel().attn_dcp_rank,
             )
+        elif (
+            _is_hip
+            and self.dsa_kv_cache_store_fp8
+            and self.use_dsa
+            and dsa_fused_front_hip.capture_kv_write(
+                self, dst_buffer, loc, cache_k_nope, cache_k_rope
+            )
+        ):
+            # gfx950 DSA fused front: recorded, launched with the indexer prologue
+            pass
         elif (
             _is_hip
             and self.dsa_kv_cache_store_fp8

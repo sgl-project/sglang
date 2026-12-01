@@ -180,6 +180,19 @@ def index_qk_prep(indexer, forward_batch, layer_id: int, query, gate, key):
     """(query, weights) as RocmNoPEPrologue.forward returns them, with the key stored;
     None declines (nothing was written)."""
     from sglang.kernels.ops.attention.dsa import dsa_prologue_hip as kernels
+
+    plan = index_qk_prep_plan(indexer, forward_batch, layer_id, query, gate, key)
+    if plan is None:
+        return None
+    fp4, kwargs = plan
+    if fp4:
+        return kernels.index_qk_prep_fp4(**kwargs)
+    return kernels.index_qk_prep_fp8(**kwargs)
+
+
+def index_qk_prep_plan(indexer, forward_batch, layer_id: int, query, gate, key):
+    """(fp4, kwargs of index_qk_prep_fp4 / index_qk_prep_fp8) once the stock store's
+    pool hooks have run; None declines before any of them."""
     from sglang.srt.layers.attention.dsa import dsa_indexer as stock
     from sglang.srt.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
     from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
@@ -227,9 +240,9 @@ def index_qk_prep(indexer, forward_batch, layer_id: int, query, gate, key):
         payload, scale = (
             pool.get_index_k_fp4_buffers(layer_id) if owned else (None, None)
         )
-        return kernels.index_qk_prep_fp4(payload=payload, scale=scale, **common)
+        return True, dict(payload=payload, scale=scale, **common)
     cache = pool.get_index_k_with_scale_buffer(layer_id=layer_id) if owned else None
-    return kernels.index_qk_prep_fp8(
+    return False, dict(
         scale_fmt=indexer.scale_fmt,
         index_k_cache=cache,
         page_size=pool.index_page_size,
@@ -244,11 +257,32 @@ def index_qk_prep(indexer, forward_batch, layer_id: int, query, gate, key):
 def fp8_ds_mla_store(pool, dst_buffer, loc, cache_k_nope, cache_k_rope) -> bool:
     """The pool's dsa_kv_cache_store_fp8 write in one launch; False declines."""
     from sglang.kernels.ops.attention.dsa import dsa_prologue_hip as kernels
-    from sglang.kernels.ops.kvcache.paged_rows import paged_layout
-    from sglang.srt.runtime_context import get_parallel
 
     if not part_enabled("kv"):
         return False
+    plan = fp8_ds_mla_store_plan(pool, dst_buffer, loc, cache_k_nope, cache_k_rope)
+    if plan is None:
+        return False
+    kernels.fp8_ds_mla_store(
+        plan["kv_buffer"],
+        plan["loc"],
+        plan["k_nope"],
+        plan["k_rope"],
+        scale_ue8m0=plan["scale_ue8m0"],
+        dcp_size=plan["dcp_size"],
+        dcp_rank=plan["dcp_rank"],
+    )
+    return True
+
+
+def fp8_ds_mla_store_plan(
+    pool, dst_buffer, loc, cache_k_nope, cache_k_rope
+) -> Optional[dict]:
+    """The arguments of the one-launch fp8_ds_mla write of this pool write (kv_buffer,
+    loc, k_nope, k_rope, scale_ue8m0, dcp_size, dcp_rank); None declines."""
+    from sglang.kernels.ops.kvcache.paged_rows import paged_layout
+    from sglang.srt.runtime_context import get_parallel
+
     nope_dim = cache_k_nope.shape[-1]
     rope_dim = 0 if cache_k_rope is None else cache_k_rope.shape[-1]
     if (
@@ -264,19 +298,18 @@ def fp8_ds_mla_store(pool, dst_buffer, loc, cache_k_nope, cache_k_rope) -> bool:
         or paged_layout(dst_buffer) is not None
         or dst_buffer.stride(-1) != 1
     ):
-        return False
+        return None
     if pool.write_loc_is_dcp_resolved or pool.dcp_replicated:
         dcp_size, dcp_rank = 1, 0
     else:
         parallel = get_parallel()
         dcp_size, dcp_rank = parallel.attn_dcp_size, parallel.attn_dcp_rank
-    kernels.fp8_ds_mla_store(
-        dst_buffer,
-        loc.contiguous(),
-        cache_k_nope,
-        cache_k_rope,
+    return dict(
+        kv_buffer=dst_buffer,
+        loc=loc.contiguous(),
+        k_nope=cache_k_nope,
+        k_rope=cache_k_rope,
         scale_ue8m0=pool.kv_scale_ue8m0,
         dcp_size=dcp_size,
         dcp_rank=dcp_rank,
     )
-    return True

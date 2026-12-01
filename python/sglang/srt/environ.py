@@ -1174,6 +1174,9 @@ class Envs:
     SGLANG_ENABLE_ROCM_K3_DSA_FUSED_PROLOGUE = EnvBool(False)
     # Which parts the switch above turns on: any of "gemm", "index", "kv" (comma list)
     SGLANG_ROCM_K3_DSA_FUSED_PROLOGUE_PARTS = EnvStr("gemm,index,kv")
+    # gfx950 Kimi-K3.1 DSA verify, monokernel front, no DCP (after TokenSpeed #3755):
+    # index-K norm/store + index query quant/gate + fp8_ds_mla KV store in one launch
+    SGLANG_OPT_K3_DSA_FUSED_FRONT = EnvBool(False)
     # GiB of gfx950 memory kept out of torch's allocator for HSA queue scratch (0: none)
     SGLANG_ROCM_RUNTIME_RESERVE_GB = EnvFloat(0.0)
     # Run the gfx950 TP4 quick all-reduce on the JIT build (quick_all_reduce_hip) instead of
