@@ -207,9 +207,9 @@ fn thinking_enabled(thinking: &Value) -> Result<bool, String> {
     let budget = field("budget_tokens");
     let display = field("display");
     if let Some(d) = display {
-        if !matches!(d.as_str(), Some("summarized" | "omitted")) {
+        if !matches!(d.as_str(), Some("summarized" | "omitted" | "updates")) {
             return Err(format!(
-                "thinking.display: expected summarized or omitted, got {d}"
+                "thinking.display: expected summarized, omitted or updates, got {d}"
             ));
         }
     }
@@ -1112,5 +1112,39 @@ mod tests {
             chat(r)["messages"],
             json!([{"role": "user", "content": "q"}])
         );
+    }
+}
+
+#[cfg(test)]
+mod thinking_display_updates_tests {
+    use super::*;
+
+    #[test]
+    fn updates_display_accepts_enabled_and_adaptive_requests() {
+        for thinking in [
+            json!({"type": "adaptive", "display": "updates"}),
+            json!({"type": "enabled", "budget_tokens": 2048, "display": "updates"}),
+        ] {
+            let request = json!({
+                "model": "test-model",
+                "max_tokens": 4096,
+                "messages": [{"role": "user", "content": "Hello"}],
+                "thinking": thinking
+            });
+            let converted = to_chat(request, false, false).unwrap().chat;
+            assert_eq!(converted["chat_template_kwargs"]["enable_thinking"], true);
+        }
+    }
+
+    #[test]
+    fn updates_display_preserves_thinking_validation() {
+        for thinking in [
+            json!({"type": "disabled", "display": "updates"}),
+            json!({"type": "adaptive", "display": "updates", "budget_tokens": 2048}),
+            json!({"type": "enabled", "display": "updates", "budget_tokens": 1}),
+            json!({"type": "adaptive", "display": "unknown"}),
+        ] {
+            assert!(thinking_enabled(&thinking).is_err(), "{thinking}");
+        }
     }
 }
