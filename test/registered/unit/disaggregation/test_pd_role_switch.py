@@ -692,6 +692,27 @@ class TestMooncakeTeardownNoThreadLeak(unittest.TestCase):
     """teardown() must stop+join the transfer workers it started, so a P->D->P
     flip loop does not leak transfer threads per cycle."""
 
+    def test_direct_transfer_does_not_block_staging_role_switch(self):
+        m = MooncakeKVManager.__new__(MooncakeKVManager)
+        m.disaggregation_mode = DisaggregationMode.DECODE
+        m.enable_staging = True
+        m._staging_unsafe_reason = None
+        m._staging_outstanding = {}
+        m._staging_handler = None
+        m._staging_ctx = SimpleNamespace(
+            room_bootstrap={},
+            room_receivers={},
+            allocator=SimpleNamespace(
+                lock=threading.Lock(), allocations={}, alloc_order=[]
+            ),
+        )
+        receiver = SimpleNamespace(require_staging=False)
+        m.register_staging_room_bootstrap(1, [], receiver)
+        self.assertIsNone(m.check_staging_role_switch_ready())
+        receiver.require_staging = True
+        m.register_staging_room_bootstrap(2, [], receiver)
+        self.assertIn("rooms", m.check_staging_role_switch_ready())
+
     def test_teardown_joins_transfer_workers(self):
         m = MooncakeKVManager.__new__(MooncakeKVManager)
         m.disaggregation_mode = DisaggregationMode.PREFILL

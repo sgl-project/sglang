@@ -129,52 +129,14 @@ def handle_pd_role_switch(
             new_role, decode_staging_mb
         )
 
-    required_graph_gb = recv_req.decode_cuda_graph_memory_gb
-    # Same condition ensure_decode_cuda_graphs skips on, so the check cannot be
-    # bypassed while the capture still runs.
-    will_capture_graphs = (
-        new_role == "decode" and not scheduler.tp_worker.get_decode_cuda_graph_bs()
-    )
-    if will_capture_graphs and required_graph_gb is None:
-        return _fail(
-            "decode_cuda_graph_memory_gb is required before capturing decode graphs",
-            safe_to_restore=True,
-        )
-    if will_capture_graphs and (
-        not math.isfinite(required_graph_gb) or required_graph_gb < 0
+    if reason := _memory_preflight_reason(
+        scheduler,
+        new_role,
+        recv_req,
+        staging_enabled=staging_enabled,
+        required_staging_bytes=required_staging_bytes,
     ):
-        return _fail(
-            "decode_cuda_graph_memory_gb must be finite and non-negative",
-            safe_to_restore=True,
-        )
-    if will_capture_graphs or staging_enabled:
-        # Match graph preflight: use currently free memory, without counting
-        # storage that the old manager has not yet released as available.
-        graph_budget_gb = required_graph_gb if will_capture_graphs else 0
-        required_gb = required_staging_bytes / (1024**3) + graph_budget_gb
-        headroom_label = "role-switch GPU" if staging_enabled else "decode CUDA graph"
-        try:
-            available_graph_gb = get_available_gpu_memory(
-                scheduler.device, get_device().gpu_id
-            )
-        except Exception as e:
-            return _fail(
-                f"failed to check {headroom_label} headroom: {e}",
-                safe_to_restore=True,
-            )
-        if available_graph_gb < required_gb:
-            staging_detail = (
-                f"staging={required_staging_bytes / (1024**3):.3f} GB, "
-                f"graphs={graph_budget_gb:.3f} GB, "
-                if staging_enabled
-                else ""
-            )
-            return _fail(
-                f"insufficient {headroom_label} headroom: {staging_detail}"
-                f"required={required_gb:.3f} GB, "
-                f"available={available_graph_gb:.3f} GB",
-                safe_to_restore=True,
-            )
+        return _fail(reason, safe_to_restore=True)
 
     if recv_req.prepare_only:
         # The tokenizer checks every DP worker before allowing any teardown.
@@ -233,6 +195,54 @@ def handle_pd_role_switch(
         return _fail(f"role switch raised: {e}")
     finally:
         scheduler._pd_role_switch_in_progress = False
+
+
+def _memory_preflight_reason(
+    scheduler: Scheduler,
+    new_role: str,
+    recv_req: PdRoleSwitchReqInput,
+    *,
+    staging_enabled: bool,
+    required_staging_bytes: int,
+) -> Optional[str]:
+    """Check staging and first-capture graph memory together before teardown."""
+    required_graph_gb = recv_req.decode_cuda_graph_memory_gb
+    # Same condition ensure_decode_cuda_graphs skips on, so the check cannot be
+    # bypassed while the capture still runs.
+    will_capture_graphs = (
+        new_role == "decode" and not scheduler.tp_worker.get_decode_cuda_graph_bs()
+    )
+    if will_capture_graphs and required_graph_gb is None:
+        return "decode_cuda_graph_memory_gb is required before capturing decode graphs"
+    if will_capture_graphs and (
+        not math.isfinite(required_graph_gb) or required_graph_gb < 0
+    ):
+        return "decode_cuda_graph_memory_gb must be finite and non-negative"
+    if will_capture_graphs or staging_enabled:
+        # Match graph preflight: use currently free memory, without counting
+        # storage that the old manager has not yet released as available.
+        graph_budget_gb = required_graph_gb if will_capture_graphs else 0
+        required_gb = required_staging_bytes / (1024**3) + graph_budget_gb
+        headroom_label = "role-switch GPU" if staging_enabled else "decode CUDA graph"
+        try:
+            available_graph_gb = get_available_gpu_memory(
+                scheduler.device, get_device().gpu_id
+            )
+        except Exception as e:
+            return f"failed to check {headroom_label} headroom: {e}"
+        if available_graph_gb < required_gb:
+            staging_detail = (
+                f"staging={required_staging_bytes / (1024**3):.3f} GB, "
+                f"graphs={graph_budget_gb:.3f} GB, "
+                if staging_enabled
+                else ""
+            )
+            return (
+                f"insufficient {headroom_label} headroom: {staging_detail}"
+                f"required={required_gb:.3f} GB, "
+                f"available={available_graph_gb:.3f} GB"
+            )
+    return None
 
 
 def _reject_reason(scheduler: Scheduler, new_role: str) -> Optional[Tuple[str, bool]]:

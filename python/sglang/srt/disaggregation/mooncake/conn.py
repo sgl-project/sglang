@@ -676,6 +676,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     # ------------------------------------------------------------------
 
     def register_staging_room_bootstrap(self, room, bootstrap_infos, receiver):
+        if not receiver.require_staging:
+            return
         self._staging_ctx.room_bootstrap[room] = bootstrap_infos
         self._staging_ctx.room_receivers[room] = receiver
 
