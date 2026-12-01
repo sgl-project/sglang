@@ -6,6 +6,7 @@ import torch
 
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.models import deepseek_v4_mhc as mhc
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -72,6 +73,12 @@ def _assert_fused_seam_close(out, *, y, residual, pre, post_mix, comb, nxt):
 
 @unittest.skipUnless(is_hip() and is_gfx95_supported(), "Mega-mHC is the gfx950 path")
 class TestMegaMhcSeams(CustomTestCase):
+    def setUp(self):
+        # The unfused post reads the context-parallel width, which a server publishes.
+        override = get_parallel().override(attn_cp_size=1)
+        override.__enter__()
+        self.addCleanup(override.__exit__, None, None, None)
+
     def test_closed_seam_matches_combine_norm_and_mixes(self):
         """Layer 0 (identity pre) and the Engram layers (carried pre) run one no-post
         launch instead of the combine, the RMSNorm and the Sinkhorn mixes."""
