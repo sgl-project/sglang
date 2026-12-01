@@ -294,6 +294,28 @@ def test_pack_rejects_unsupported_inputs():
     # padding cannot drop heads
     assert not can_use_pack_qkv_norm_rope([(q, k, v, q_weight, k_weight)], rope, 2, 6)
 
+    # The row-norm pack takes one weight over all heads and a cos-then-sin table.
+    row_weight = torch.rand(8 * 128, device="cuda") + 0.5
+    cos_sin = torch.cat([torch.ones(6, 64), torch.zeros(6, 64)], -1).cuda()
+    assert can_use_pack_qkv_rownorm_rope(q, k, v, row_weight, row_weight, cos_sin, 4)
+    # heads must divide across ranks
+    assert not can_use_pack_qkv_rownorm_rope(
+        q, k, v, row_weight, row_weight, cos_sin, 3
+    )
+    # the weight must span every head, not one head
+    assert not can_use_pack_qkv_rownorm_rope(q, k, v, q_weight, row_weight, cos_sin, 4)
+    assert not can_use_pack_qkv_rownorm_rope(q, k, v, row_weight, k_weight, cos_sin, 4)
+    # the rotation table must cover every row
+    assert not can_use_pack_qkv_rownorm_rope(
+        q, k, v, row_weight, row_weight, cos_sin[:5], 4
+    )
+    # heads must be 128 apart
+    wide = torch.randn(6, 8, 256, device="cuda", dtype=torch.bfloat16)[..., :128]
+    for args in ((wide, k, v), (q, wide, v), (q, k, wide)):
+        assert not can_use_pack_qkv_rownorm_rope(
+            *args, row_weight, row_weight, cos_sin, 4
+        )
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

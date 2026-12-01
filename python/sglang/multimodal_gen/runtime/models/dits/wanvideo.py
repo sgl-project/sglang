@@ -28,11 +28,11 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_world_size,
     sequence_model_parallel_all_gather,
 )
-from sglang.multimodal_gen.runtime.distributed.pipeline_parallel import (
-    run_stage_blocks,
-)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_parallel_world_size,
+)
+from sglang.multimodal_gen.runtime.distributed.pipeline_parallel import (
+    run_stage_blocks,
 )
 from sglang.multimodal_gen.runtime.layers.attention import (
     MinimalA2AAttnOp,
