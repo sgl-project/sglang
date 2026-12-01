@@ -117,11 +117,13 @@ def fnuz_compatible(tensor, kind):
     """Whether an MXFP8 expert tensor meets _mxfp8_fnuz_tile's preconditions: kind
     "weight" (e4m3fn) has no NaN byte, kind "scale" (ue8m0) no exponent above 253,
     where doubling the scale would overflow. Checked once at load."""
-    bits = tensor.view(torch.uint8)
-    if kind == "weight":
-        return not bool(((bits & 0x7F) == 0x7F).any())
-    assert kind == "scale", kind
-    return not bool((bits > 253).any())
+    assert kind in ("weight", "scale"), kind
+    # One expert at a time bounds the temporaries, as the loader's reorder does.
+    for expert in tensor.view(torch.uint8):
+        bad = (expert & 0x7F) == 0x7F if kind == "weight" else expert > 253
+        if bool(bad.any()):
+            return False
+    return True
 
 
 @triton.jit

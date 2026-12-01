@@ -384,7 +384,7 @@ class Inkling2Experts(nn.Module):
             from sglang.kernels.ops.moe.inkling2_experts_hip import fnuz_compatible
 
             if not fnuz_compatible(target, fnuz_check):
-                # Sticky: one bad shard keeps the whole tensor on the exact path.
+                # One-way: a rejected tensor stays exact, also after reloads.
                 param.fnuz_incompatible = True
         if reorder is not None:
             # One expert at a time bounds the temporary.
