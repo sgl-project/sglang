@@ -100,9 +100,6 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     def get_seqlens_int32(self) -> torch.Tensor:
         return self.sequence_lengths.to(torch.int32)
 
-    def get_token_slot_table(self) -> torch.Tensor:
-        return self.token_slot_table
-
     def get_seqlens_expanded(self) -> torch.Tensor:
         return self.get_seqlens_int32().index_select(
             0, self.get_token_to_batch_idx().long()

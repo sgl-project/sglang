@@ -770,7 +770,3 @@ class MambaMixer2(torch.nn.Module):
             output[:padded_num_tokens].copy_(mixer_out)
 
         return mixer_out, intermediate_states, track_states
-
-    @property
-    def mamba_type(self) -> str:
-        return "mamba2"
