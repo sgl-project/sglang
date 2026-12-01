@@ -1,5 +1,6 @@
 import atexit
 import concurrent.futures
+import hashlib
 import json
 import logging
 import os
@@ -234,7 +235,12 @@ class HiCacheHF3FS(HiCacheStorage):
             # shards in different TP groups share file and metadata identity.
             self.rank = storage_config.dcp_rank
             self.skip_backup = not storage_config.is_storage_writer
-            model_name = "-".join((storage_config.model_name or "").split("/"))
+            raw_model_name = storage_config.model_name or ""
+            model_name = "-".join(raw_model_name.split("/"))
+            # Sanitization is only for readability. The digest prevents distinct
+            # model IDs such as "org/model" and "org-model" from sharing state.
+            model_identity = hashlib.sha256(raw_model_name.encode("utf-8")).hexdigest()
+            model_name = f"{model_name}-{model_identity}"
             self._dcp_topology = (
                 f"{model_name}_tp{storage_config.tp_size}_dcp{storage_config.dcp_size}"
                 f"_page{storage_config.logical_page_size}_pp{storage_config.pp_size}"
@@ -534,15 +540,29 @@ class HiCacheHF3FS(HiCacheStorage):
         batch_indices, file_offsets, file_values = [], [], []
         pages_to_release = []
 
-        for i, (value, (is_written, page_index)) in enumerate(zip(values, indices)):
-            if is_written or page_index == -1:
-                continue
+        try:
+            for i, (value, (is_written, page_index)) in enumerate(zip(values, indices)):
+                if is_written or page_index == -1:
+                    continue
 
-            batch_indices.append(i)
-            file_offsets.append(page_index * self.bytes_per_page)
-            assert value.is_contiguous()
-            self._validate_page_bytes(value, self.bytes_per_page)
-            file_values.append(value)
+                batch_indices.append(i)
+                file_offsets.append(page_index * self.bytes_per_page)
+                assert value.is_contiguous()
+                self._validate_page_bytes(value, self.bytes_per_page)
+                file_values.append(value)
+        except Exception:
+            # A malformed source page must not strand newly reserved metadata pages.
+            self.metadata_client.confirm_write(
+                self.rank,
+                [],
+                [
+                    page_index
+                    for is_written, page_index in indices
+                    if not is_written and page_index != -1
+                ],
+                namespace=self.namespace,
+            )
+            raise
 
         start_time = time.perf_counter()
 
@@ -912,16 +932,30 @@ class HiCacheHF3FS(HiCacheStorage):
             return [False] * page_num
 
         batch_indices, file_offsets, file_values = [], [], []
-        for i, (is_written, page_index) in enumerate(indices):
-            if is_written or page_index == -1:
-                continue
-            batch_indices.append(i)
-            file_offsets.append(page_index * ctx.bytes_per_page)
-            host_idx = starts[i].item()
-            data = host_pool.get_data_page(host_idx, flat=True)
-            assert data.is_contiguous()
-            self._validate_page_bytes(data, ctx.bytes_per_page)
-            file_values.append(data)
+        try:
+            for i, (is_written, page_index) in enumerate(indices):
+                if is_written or page_index == -1:
+                    continue
+                batch_indices.append(i)
+                file_offsets.append(page_index * ctx.bytes_per_page)
+                host_idx = starts[i].item()
+                data = host_pool.get_data_page(host_idx, flat=True)
+                assert data.is_contiguous()
+                self._validate_page_bytes(data, ctx.bytes_per_page)
+                file_values.append(data)
+        except Exception:
+            # Sidecar validation must not leak newly reserved pages either.
+            self.metadata_client.confirm_write(
+                self.rank,
+                [],
+                [
+                    page_index
+                    for is_written, page_index in indices
+                    if not is_written and page_index != -1
+                ],
+                namespace=ctx.namespace,
+            )
+            raise
 
         start_time = time.perf_counter()
         futures = [

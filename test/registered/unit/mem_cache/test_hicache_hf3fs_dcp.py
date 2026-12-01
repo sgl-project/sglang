@@ -685,6 +685,68 @@ class TestHf3fsDcpStorage(TestHf3fsDcpBase):
             ):
                 getattr(store, name)([transfer])
 
+    def test_model_identity_slash_hyphen_collision_is_prevented(self):
+        metadata = Hf3fsLocalMetadataClient()
+        config_a = _config(0, model_name="org/model-storage-dtype_bfloat16")
+        config_b = _config(0, model_name="org-model-storage-dtype_bfloat16")
+        pool_a = _make_mla_host(0, 2)
+        self.addCleanup(pool_a.destroy)
+        writer = self._store(config_a, pool_a, metadata)
+        self.assertEqual(
+            writer.batch_set_v1(["shared-model-key"], _page_indices(pool_a, [0])),
+            [True],
+        )
+
+        pool_b = _make_mla_host(0, 2)
+        self.addCleanup(pool_b.destroy)
+        reader = self._store(config_b, pool_b, metadata)
+        self.assertNotEqual(writer.file_path, reader.file_path)
+        self.assertNotEqual(writer.namespace, reader.namespace)
+        self.assertEqual(
+            reader.batch_get_v1(["shared-model-key"], _page_indices(pool_b, [0])),
+            [False],
+        )
+
+    def test_primary_bad_page_bytes_release_reserved_pages(self):
+        metadata = Hf3fsLocalMetadataClient()
+        pool = _make_mla_host(0, 2)
+        self.addCleanup(pool.destroy)
+        store = self._store(_config(0), pool, metadata)
+        rank_meta = metadata._metadata[f"{store.rank}:{store.namespace}"]
+        free_before = list(rank_meta.free_pages)
+        bad_page = torch.zeros(1, dtype=pool.get_dummy_flat_data_page().dtype)
+        with mock.patch.object(store.clients[0], "batch_write") as write:
+            with self.assertRaisesRegex(ValueError, "page byte count mismatch"):
+                store._batch_set(["bad-page"], [bad_page])
+            write.assert_not_called()
+        self.assertEqual(rank_meta.free_pages, free_before)
+        self.assertFalse(rank_meta.key_to_index)
+
+    def test_sidecar_bad_page_bytes_release_reserved_pages(self):
+        metadata = Hf3fsLocalMetadataClient()
+        pool = _make_mla_host(0, 2)
+        self.addCleanup(pool.destroy)
+        indexer = _make_indexer(pool, replicated=True)
+        store = self._store(_config(0), pool, metadata)
+        store.register_mem_host_pool_v2(indexer, PoolName.INDEXER)
+        ctx = store._pool_storage_ctx[PoolName.INDEXER]
+        rank_meta = metadata._metadata[f"{store.rank}:{ctx.namespace}"]
+        free_before = list(rank_meta.free_pages)
+        transfer = PoolTransfer(
+            name=PoolName.INDEXER,
+            keys=["bad-indexer-page"],
+            host_indices=_page_indices(indexer, [0]),
+        )
+        with mock.patch.object(
+            indexer, "get_data_page", return_value=torch.zeros(1, dtype=torch.uint8)
+        ):
+            with mock.patch.object(ctx.clients[0], "batch_write") as write:
+                with self.assertRaisesRegex(ValueError, "page byte count mismatch"):
+                    store.batch_set_v2([transfer])
+                write.assert_not_called()
+        self.assertEqual(rank_meta.free_pages, free_before)
+        self.assertFalse(rank_meta.key_to_index)
+
 
 if __name__ == "__main__":
     unittest.main()
