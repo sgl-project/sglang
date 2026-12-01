@@ -227,10 +227,25 @@ class TestHybridVerify(unittest.TestCase):
     def test_decode_defaults_do_not_expose_verify_resources(self):
         f = self.f
         f.batch.forward_mode = ForwardMode.DECODE
-        view = self.view()
-        self.assertEqual(view.mla.tokens_per_request, 1)
-        self.assertIsNone(view.kda.verify_scratch_indices)
-        self.assertIsNone(view.aux_hidden_states)
+        allocated = f.mamba.mamba_cache
+        for state in (
+            allocated,
+            MambaPool.State(conv=allocated.conv, temporal=allocated.temporal),
+        ):
+            with self.subTest(
+                speculative=isinstance(state, MambaPool.SpeculativeState)
+            ):
+                f.mamba.mamba_cache = state
+                f.binding = mb.MegakernelBinding(model=torch.nn.Module())
+                prepared = f.binding.preparation_view(f.runner)
+                if not isinstance(state, MambaPool.SpeculativeState):
+                    for cache in prepared.hybrid.kda.states.values():
+                        self.assertEqual(cache.intermediate_conv_window, ())
+                        self.assertIsNone(cache.intermediate_ssm)
+                view = self.view()
+                self.assertEqual(view.mla.tokens_per_request, 1)
+                self.assertIsNone(view.kda.verify_scratch_indices)
+                self.assertIsNone(view.aux_hidden_states)
 
 
 if __name__ == "__main__":
