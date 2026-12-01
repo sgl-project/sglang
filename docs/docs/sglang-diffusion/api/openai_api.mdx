@@ -506,8 +506,8 @@ the observation schema, action layout, and sampling defaults.
 | `GET /v1/actions/metadata` | Discover the served policy's observation schema, action shape, defaults, and capabilities. |
 | `WS /v1/actions/realtime` | Send successive action requests using the msgpack WebSocket protocol. |
 
-See the [Action Models cookbook](/cookbook/vla/intro) for Pi0.5, FLUX 3 Action, and
-Praxis-1 recipes, or [Cosmos3 policy and inverse dynamics](/cookbook/diffusion/Cosmos/Cosmos3#action-generation)
+See the [Action Models cookbook](/cookbook/vla/intro) for Pi0.5, FLUX 3 Action,
+Praxis-1, and Motubrain 2.0 recipes, or [Cosmos3 policy and inverse dynamics](/cookbook/diffusion/Cosmos/Cosmos3#action-generation)
 for world-model action generation. Supported inputs, session behavior, and
 transports depend on the policy; consult its metadata and recipe before use.
 
@@ -707,5 +707,5 @@ The server supports adjusting output quality and compression levels for both ima
 #### Notes
 
 - **Precedence**: When both `output-quality` and `output-compression` are provided, `output-compression` takes precedence
-- **Format Support**: Quality settings apply to JPEG, and video formats. PNG is lossless: by default it is stored without zlib compression, which encodes fastest but keeps files close to the raw pixel size; an `output-compression` other than 75 selects zlib level `round(output-compression / 100 * 9)` instead
+- **Format Support**: Quality settings apply to JPEG, and video formats. PNG is lossless: by default it is stored without zlib compression, which encodes fastest but keeps files close to the raw pixel size; an `output-compression` other than 75 selects zlib level `round(output-compression / 100 * 9)` instead. Compressed PNGs of 4 MiB or more (about 2048×2048 RGB and larger) are encoded on a thread pool; set `SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG=1` on the server to use Pillow's single-threaded encoder. The pixels are identical either way
 - **File Size vs Quality**: Lower compression values (or "low" quality preset) produce smaller files but may show visible artifacts
