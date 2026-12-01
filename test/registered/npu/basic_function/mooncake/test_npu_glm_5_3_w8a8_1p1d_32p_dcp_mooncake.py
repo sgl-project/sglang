@@ -19,6 +19,7 @@ from sglang.test.ascend.test_ascend_utils import (
     write_memfabric_tent_conf,
 )
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.kits.basic_decode_correctness_kit import BasicDecodeCorrectnessMixin
 
 register_npu_ci(
     est_time=4800,
@@ -247,9 +248,10 @@ GLM_5_3_DCP_PD_SEP_DECODE_ARGS = [
 # 4-node PD separation, prefill dp8 + pp4, decode tp32/dp8/dcp4
 # MoE A2A backend: ascend_ops (prefill=alltoallv, decode=low_latency) on both P and D
 class TestNPUGLM5_3_W8A8_1P1D_DCP_HICACHE_HIT_RATE(
-    TestNpuAccuracyMultiNodePdSepTestCaseBase
+    BasicDecodeCorrectnessMixin, TestNpuAccuracyMultiNodePdSepTestCaseBase
 ):
-    """Serve GLM-5.3-w8a8 with PD separation and DCP; check the HiCache hit tiers"""
+    """Serve GLM-5.3-w8a8 with PD separation and DCP; check the HiCache hit tiers
+    and run the shared basic-decode sanity probes."""
 
     # L2 host and L3 storage traffic must both be non-zero.
     min_hit_rate_pcts = {"host": 0, "storage": 0}

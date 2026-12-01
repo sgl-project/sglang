@@ -19,6 +19,7 @@ from sglang.test.ascend.test_ascend_utils import (
     write_memfabric_tent_conf,
 )
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.kits.basic_decode_correctness_kit import BasicDecodeCorrectnessMixin
 
 register_npu_ci(
     est_time=4800,
@@ -269,15 +270,18 @@ GLM_5_3_PCP_PD_SEP_DECODE_ARGS = [
 # decode tp32/dp32/ep32, GLM-5.3-w8a8
 # MoE A2A backend: ascend_ops (prefill=alltoallv, decode=low_latency) on both P and D
 class TestNPUGLM5_3_W8A8_1P1D_PCP_HICACHE_HIT_RATE(
-    TestNpuAccuracyMultiNodePdSepTestCaseBase
+    BasicDecodeCorrectnessMixin, TestNpuAccuracyMultiNodePdSepTestCaseBase
 ):
-    """Serve GLM-5.3-w8a8 with PD separation, PCP and L3 Mooncake; check the hit rates"""
+    """Serve GLM-5.3-w8a8 with PD separation, PCP and L3 Mooncake; check the hit
+    rates and run the shared basic-decode sanity probes."""
 
     # L2 host and L3 storage traffic must both be non-zero in the hit-rate test.
     min_hit_rate_pcts = {"host": 0, "storage": 0}
-    # 6 groups x 32 prompts; every request must succeed because a dropped one
-    # would make the hit-rate accounting meaningless.
-    gsp_num_groups = 6
+    # 3 groups x 32 prompts; every request must succeed because a dropped one
+    # would make the hit-rate accounting meaningless. Three prefixes keep the
+    # L3 working set inside the store pool; with six the store stayed at its
+    # eviction watermark and the L3 tier never produced a hit.
+    gsp_num_groups = 3
     gsp_prompts_per_group = 32
     expected_successful_requests = gsp_num_groups * gsp_prompts_per_group
 
@@ -287,14 +291,19 @@ class TestNPUGLM5_3_W8A8_1P1D_PCP_HICACHE_HIT_RATE(
         # storage backend. The Mooncake store config is one JSON passed through
         # --hicache-storage-backend-extra-config (once it carries
         # master_server_address the client ignores the MOONCAKE_* env vars).
-        # The master runs on the first prefill pod; each scheduler rank
-        # contributes global_segment_size to the pool.
+        # The master runs on the first prefill pod and owns no data pool: each
+        # scheduler rank registers global_segment_size / (tp_size * pp_size) of
+        # its own host memory, so the value below budgets the whole pool. The
+        # old 2gb left 64 MB per rank (about 2 GB in total) for the reused
+        # 28.8k-token prefixes; the store then sat at its eviction watermark,
+        # every L3 prefetch missed, and the hit-rate assertion never saw a
+        # storage tier.
         l3_config = json.dumps(
             {
                 "master_server_address": get_mooncake_master_server_address(),
                 "metadata_server": "P2PHANDSHAKE",
                 "protocol": "ascend",
-                "global_segment_size": "2gb",
+                "global_segment_size": "16gb",
                 "local_hostname": resolve_local_ip(),
                 "extra_backend_tag": "pd-1p1d-glm5.3-w8a8-pcp",
             }
@@ -315,8 +324,8 @@ class TestNPUGLM5_3_W8A8_1P1D_PCP_HICACHE_HIT_RATE(
                 # Cap the device KV pool so the 32k-token GSP workload overflows
                 # L1 and exercises the L2 host tier. The 1.2x host pool (about
                 # 78k tokens) plus the device pool cover ~144k tokens, while the
-                # hit-rate test's six prefixes need ~192k, so evictions reach the
-                # L3 store.
+                # three prefixes and the 32-deep in-flight set keep evicting past
+                # L2, so the overflow reaches the L3 store.
                 "--max-total-tokens",
                 65536,
                 "--hicache-storage-backend-extra-config",
@@ -344,10 +353,11 @@ class TestNPUGLM5_3_W8A8_1P1D_PCP_HICACHE_HIT_RATE(
 
     def test_npu_glm_5_3_w8a8_1p1d_32p_pcp_l2_l3_hit_rate(self):
         """Run the 32k GSP bench; assert_metrics checks the host and storage hit rates"""
-        # 6 groups x 32 prompts share a 28800-token system prompt (32k * 0.9)
-        # plus a 3200-token question: ~192k unique tokens against the ~144k
-        # tokens held by L1+L2, so the overflow reaches the L3 store. 32 prompts
-        # per group give several repeats of the same prefix (reuse).
+        # 3 groups x 32 prompts share a 28800-token system prompt (32k * 0.9)
+        # plus a 3200-token question. The 32 concurrent requests keep about 1M
+        # tokens in flight against the ~144k tokens held by L1+L2, so prefixes
+        # are evicted past L2 and later repeats are served from L3; 32 prompts
+        # per group give several repeats of the same prefix.
         metrics = run_bench_serving(
             host=self.host,
             port=self.port,
