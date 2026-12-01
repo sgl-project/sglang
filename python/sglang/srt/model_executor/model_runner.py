@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import inspect
 import logging
 import time
@@ -346,6 +347,17 @@ def resolve_draft_attention_backend(
     if not is_draft_worker:
         return None
     return draft_attention_backend or get_spec().speculative_draft_attention_backend
+
+
+def _in_model_scope(method):
+    """Run a ModelRunner phase inside the runner's ``model_context()``."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self.model_context():
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 class ModelRunner:
@@ -827,6 +839,11 @@ class ModelRunner:
         self.init_token_oracle()
         self.sampler = create_sampler()
         self.load_model()
+        self._prepare_loaded_model()
+
+    @_in_model_scope
+    def _prepare_loaded_model(self):
+        """Everything ``initialize`` does to the model once it is loaded."""
         if self.model_config.is_layer_types_hybrid_swa:
             check_layer_types_hybrid_swa_split(
                 model=self.model, model_config=self.model_config
@@ -1239,6 +1256,7 @@ class ModelRunner:
 
         ElasticEPStateManager.instance().reset()
 
+    @_in_model_scope
     def init_attention_backends(self):
         """Initialize attention backends only (no cuda graph capture)."""
         # Must be called BEFORE init_decode_cuda_graph() so CUDA graph capture
@@ -1333,6 +1351,7 @@ class ModelRunner:
         self.sampling_prewarm_result = SamplingPrewarmResult()
         return self.sampling_prewarm_result
 
+    @_in_model_scope
     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
         # from sglang.srt.layers.moe.utils import get_moe_runner_backend
 
@@ -1824,6 +1843,7 @@ class ModelRunner:
         if self.uocr_greedy_graph is not None:
             self.capture_tail_hooks.append(self.uocr_greedy_graph.capture_tail_hook)
 
+    @_in_model_scope
     def init_decode_cuda_graph(self):
         release_decode_cuda_graph(
             decode_runner=self.decode_cuda_graph_runner, eager_runner=self.eager_runner
@@ -1900,6 +1920,7 @@ class ModelRunner:
 
         self.init_decode_cuda_graph()
 
+    @_in_model_scope
     def init_prefill_cuda_graph(self, force_for_draft_worker: bool = False):
         self.prefill_cuda_graph_runner = None
         capture = capture_prefill_graph(
