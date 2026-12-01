@@ -1,4 +1,5 @@
 import logging
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
 import torch
@@ -202,7 +203,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                 target_worker.model_runner.spec_aux_config.draft_model_config,
                 spec_algorithm=target_worker.model_runner.spec_algorithm,
                 dspark_is_moe=self._draft_is_moe,
-            )
+            ),
+            collapse_cp=not self._draft_is_moe,
         )
         self._is_pd_prefill = get_disagg().disaggregation_mode == "prefill"
         self._decode_graph_allowed = (
@@ -550,11 +552,18 @@ class DSparkWorkerV2(BaseSpecWorker):
     ):
         if not self._hosts_draft:
             return
-        self._draft_worker.alloc_memory_pool(
-            memory_pool_config=memory_pool_config,
-            req_to_token_pool=req_to_token_pool,
-            token_to_kv_pool_allocator=token_to_kv_pool_allocator,
-        )
+        # A dense draft under target CP owns the full TP group. Allocate its
+        # per-rank KV heads in the same scope as weight loading and FA3.
+        with (
+            self._draft_context()
+            if self.draft_parallel_layout.disable_cp
+            else nullcontext()
+        ):
+            self._draft_worker.alloc_memory_pool(
+                memory_pool_config=memory_pool_config,
+                req_to_token_pool=req_to_token_pool,
+                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            )
 
     def init_attention_backends(self):
         if not self._hosts_draft:
