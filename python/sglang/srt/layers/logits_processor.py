@@ -949,13 +949,22 @@ class LogitsProcessor(nn.Module):
                 beam_normalizer=beam_normalizer,
             )
 
+        get_logits_fn = self._get_logits
+        if (
+            type(self)._get_logits is LogitsProcessor._get_logits
+            and self.input_logprob_processor.enable_fast_input_logprobs
+            and pruned_states.is_cuda
+            and not self.final_logit_softcapping
+            and not (self.use_fp32_lm_head or self.use_fp32_lm_head_output)
+        ):
+            get_logits_fn = self._get_input_logprob_logits
         logprobs_result, sampled_logits = self.input_logprob_processor.forward(
             pruned_states=pruned_states,
             sample_indices=sample_indices,
             input_logprob_indices=input_logprob_indices,
             token_to_seq_idx=token_to_seq_idx,
             lm_head=lm_head,
-            get_logits_fn=self._get_logits,
+            get_logits_fn=get_logits_fn,
             logits_metadata=logits_metadata,
             skip_chunking_for_dp_attn=(
                 self.do_tensor_parallel_all_gather_dp_attn
@@ -1426,7 +1435,7 @@ class LogitsProcessor(nn.Module):
             is_extend_in_batch=get_is_extend_in_batch(),
         )
 
-    def _get_logits(
+    def _get_input_logprob_logits(
         self,
         hidden_states: torch.Tensor,
         lm_head: VocabParallelEmbedding,
@@ -1434,7 +1443,28 @@ class LogitsProcessor(nn.Module):
         embedding_bias: Optional[torch.Tensor] = None,
         use_logits_buffer: bool = True,
     ) -> torch.Tensor:
+        """Input-logprob logits in the lm_head's native dtype when safe."""
+        return self._get_logits(
+            hidden_states,
+            lm_head,
+            logits_metadata,
+            embedding_bias=embedding_bias,
+            use_logits_buffer=use_logits_buffer,
+            keep_native_dtype=True,
+        )
+
+    def _get_logits(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+        embedding_bias: Optional[torch.Tensor] = None,
+        use_logits_buffer: bool = True,
+        keep_native_dtype: bool = False,
+    ) -> torch.Tensor:
         """Get logits from hidden_states."""
+        if keep_native_dtype and not self.final_logit_softcapping:
+            use_logits_buffer = False
         if self._is_lm_head_vp(lm_head):
             return self._get_lm_head_vp_logits(
                 hidden_states,
@@ -1555,13 +1585,19 @@ class LogitsProcessor(nn.Module):
 
         if keeps_lm_head_dtype:
             return logits[:, : self.vocab_size]
-        return self._finish_logits(logits, logits_metadata, use_logits_buffer)
+        return self._finish_logits(
+            logits,
+            logits_metadata,
+            use_logits_buffer,
+            keep_native_dtype=keep_native_dtype,
+        )
 
     def _finish_logits(
         self,
         logits: torch.Tensor,
         logits_metadata: LogitsMetadata,
         use_logits_buffer: bool,
+        keep_native_dtype: bool = False,
     ) -> torch.Tensor:
         """Crop, cast to FP32 and softcap full-vocab logits."""
         fuse_cast_softcap = (
@@ -1572,8 +1608,9 @@ class LogitsProcessor(nn.Module):
         logits = self._copy_logits_to_buffer(
             logits,
             logits_metadata,
-            use_buffer=use_logits_buffer,
+            use_buffer=(use_logits_buffer and not keep_native_dtype),
             softcap=self.final_logit_softcapping if fuse_cast_softcap else None,
+            keep_native_dtype=keep_native_dtype,
         )
 
         if self.final_logit_softcapping and not fuse_cast_softcap:
@@ -1955,6 +1992,7 @@ class LogitsProcessor(nn.Module):
         logits_metadata: LogitsMetadata,
         use_buffer: bool = True,
         softcap: Optional[float] = None,
+        keep_native_dtype: bool = False,
     ) -> torch.Tensor:
         logits_buffer = logits_metadata.next_token_logits_buffer if use_buffer else None
         if logits is logits_buffer and softcap is None:
@@ -1968,6 +2006,12 @@ class LogitsProcessor(nn.Module):
                 logits_buffer = torch.empty_like(logits, dtype=torch.float32)
             assert logits_buffer.dtype == torch.float
             return softcap_to_float32_logits(logits, softcap, logits_buffer)
+        if keep_native_dtype and logits.dtype in (
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+        ):
+            return logits
         # The shared logits buffer is keyed by vocab width and rows; skip it
         # when this batch has a different logits shape than the graph buffer.
         if logits_buffer is not None and tuple(logits_buffer.shape) == tuple(

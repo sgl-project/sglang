@@ -693,7 +693,10 @@ class InputLogprobProcessor:
         Args:
             logits: [rows, vocab_size] consecutive rows of one request. Raw
                 logits when ``log_normalizer`` (per-row max, logsumexp - max)
-                is set, else log-probabilities.
+                is set, else log-probabilities. Raw logits may be half
+                precision (``float16`` / ``bfloat16``) on the native-dtype
+                fast path; implementations must widen to fp32 before
+                normalizing (see ``logits.float()``).
             first_position: Index in the request's input of the token the
                 first row predicts; row r predicts ``first_position + r``. It
                 does not depend on logprob chunks, prefill chunks or the batch.
@@ -844,7 +847,6 @@ class InputLogprobProcessor:
             # The sorted host indices avoid per-chunk device synchronization.
             lp_lo = bisect.bisect_left(input_logprob_indices_cpu, start_idx)
             lp_hi = bisect.bisect_left(input_logprob_indices_cpu, end_idx)
-            chunk_indices = input_logprob_indices[lp_lo:lp_hi] - start_idx
 
             # Get the logits for this chunk. Each chunk must own its output:
             # writing through the shared graph logits buffer would alias
@@ -865,9 +867,14 @@ class InputLogprobProcessor:
             # These outputs must survive graph replay. Allocate them outside
             # borrowing, then consume and release chunk_logits in the next scope.
             if i == 0:
+                sampled_dtype = (
+                    torch.float32
+                    if chunk_logits.dtype in (torch.float16, torch.bfloat16)
+                    else chunk_logits.dtype
+                )
                 sampled_logits = torch.empty(
                     (sample_indices.shape[0], chunk_logits.shape[1]),
-                    dtype=chunk_logits.dtype,
+                    dtype=sampled_dtype,
                     device=chunk_logits.device,
                 )
                 if borrow_logprob_memory:
@@ -888,7 +895,7 @@ class InputLogprobProcessor:
             if s_hi > s_lo:
                 sampled_logits[s_lo:s_hi] = chunk_logits[
                     sample_indices[s_lo:s_hi] - start_idx
-                ]
+                ].to(sampled_dtype)
 
             borrow_scope = (
                 borrow_graph_pool(user="input logprob processing")
@@ -896,7 +903,28 @@ class InputLogprobProcessor:
                 else nullcontext()
             )
             with borrow_scope:
-                chunk_logprobs = chunk_logits[chunk_indices]
+                # Host-side continuity check: no GPU index allocation or sync
+                # for the common single-run-of-rows case.
+                if lp_hi == lp_lo:
+                    chunk_logprobs = chunk_logits[:0]
+                else:
+                    rel_lo = input_logprob_indices_cpu[lp_lo] - start_idx
+                    n_lp = lp_hi - lp_lo
+                    if (
+                        input_logprob_indices_cpu[lp_hi - 1]
+                        - input_logprob_indices_cpu[lp_lo]
+                        == n_lp - 1
+                        and (
+                            self.enable_fast_input_logprobs
+                            or chunk_logits.is_contiguous()
+                        )
+                    ):
+                        chunk_logprobs = chunk_logits[rel_lo : rel_lo + n_lp]
+                    else:
+                        chunk_indices = (
+                            input_logprob_indices[lp_lo:lp_hi] - start_idx
+                        )
+                        chunk_logprobs = chunk_logits[chunk_indices]
                 del chunk_logits
 
                 # End at the last row inside the chunk; token_to_seq_idx[end_idx]

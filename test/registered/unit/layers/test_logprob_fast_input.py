@@ -7,15 +7,20 @@ agree with the reference path to floating-point tolerance, with identical
 top-k indices, across chunk splits and heterogeneous per-sequence params.
 """
 
+import gc
 import unittest
 from types import SimpleNamespace
 
 import torch
+import torch.nn.functional as F
 
+from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
     compute_row_log_normalizer,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.logprob_test_utils import coverage_cases, finalized
 from sglang.test.test_utils import CustomTestCase
@@ -361,6 +366,207 @@ class TestFastInputLogprobs(CustomTestCase):
             rtol=1e-4,
             atol=1e-4,
         )
+
+
+class _RecordingInputLogprobProcessor(InputLogprobProcessor):
+    last_get_logits_fn = None
+
+    def forward(self, *args, **kwargs):
+        self.last_get_logits_fn = kwargs.get("get_logits_fn")
+        return super().forward(*args, **kwargs)
+
+
+class _RecordingHead(LogitsProcessor):
+    input_logprob_processor_cls = _RecordingInputLogprobProcessor
+
+
+class _LegacyGetLogitsHead(LogitsProcessor):
+    """Subclass overriding _get_logits without keep_native_dtype kwarg."""
+
+    input_logprob_processor_cls = _RecordingInputLogprobProcessor
+
+    def _get_logits(
+        self,
+        hidden_states,
+        lm_head,
+        logits_metadata,
+        embedding_bias=None,
+        use_logits_buffer=True,
+    ):
+        return LogitsProcessor._get_logits(
+            self,
+            hidden_states,
+            lm_head,
+            logits_metadata,
+            embedding_bias,
+            use_logits_buffer,
+        )
+
+
+class TestNativeDtypeInputLogprobs(CustomTestCase):
+    def _make_processor(self, config, cls=LogitsProcessor, device="cpu"):
+        override = get_context().override_server_args(device=device)
+        override.install()
+        self.addCleanup(override.restore)
+        return cls(config)
+
+    @staticmethod
+    def _make_metadata(seq_specs, vocab, device):
+        gen = torch.Generator(device=device).manual_seed(0)
+        n_rows = sum(ext for ext, _ in seq_specs)
+        n_lp = sum(ext - start for ext, start in seq_specs)
+        return (
+            LogitsMetadata(
+                forward_mode=ForwardMode.EXTEND,
+                extend_return_logprob=True,
+                extend_return_top_logprob=True,
+                extend_token_ids_logprob=False,
+                extend_seq_lens=torch.tensor(
+                    [ext for ext, _ in seq_specs], dtype=torch.int64
+                ),
+                extend_seq_lens_cpu=[ext for ext, _ in seq_specs],
+                extend_logprob_start_lens_cpu=[start for _, start in seq_specs],
+                extend_logprob_pruned_lens_cpu=[ext - start for ext, start in seq_specs],
+                top_logprobs_nums=[
+                    TOPK_CYCLE[i % len(TOPK_CYCLE)] for i in range(len(seq_specs))
+                ],
+                input_candidate_selectors=None,
+                token_ids_logprobs=[None] * len(seq_specs),
+                extend_input_logprob_token_ids_gpu=torch.randint(
+                    0, vocab, (n_lp,), generator=gen, device=device
+                ),
+            ),
+            n_rows,
+        )
+
+    def test_copy_logits_to_buffer_native_dtype_and_vocab_slice(self):
+        processor = self._make_processor(SimpleNamespace(vocab_size=VOCAB))
+        buffer = torch.full((4, VOCAB), 7.0, dtype=torch.float32)
+        before = buffer.clone()
+        padded = torch.randn(4, VOCAB + 128, dtype=torch.bfloat16)
+        got = processor._copy_logits_to_buffer(
+            padded,
+            SimpleNamespace(next_token_logits_buffer=buffer),
+            use_buffer=False,
+            keep_native_dtype=True,
+        )
+        self.assertEqual(got.dtype, torch.bfloat16)
+        self.assertEqual(tuple(got.shape), (4, VOCAB))
+        self.assertEqual(got.data_ptr(), padded.data_ptr())
+        self.assertTrue(torch.equal(buffer, before))
+
+    def test_native_dtype_bypass_for_subclass_fp32_and_softcap(self):
+        metadata, n_rows = self._make_metadata([(4, 0), (3, 3), (5, 1)], VOCAB, "cpu")
+        hidden = torch.randn(n_rows, 16, dtype=torch.float32)
+        lm_head = torch.nn.Linear(16, VOCAB, bias=False)
+        input_ids = torch.zeros(n_rows, dtype=torch.int64)
+
+        sub = self._make_processor(SimpleNamespace(vocab_size=VOCAB), _LegacyGetLogitsHead)
+        sub.input_logprob_processor.enable_fast_input_logprobs = True
+        sub.input_logprob_processor.enable_logprobs_chunk = True
+        sub.input_logprob_processor.logprobs_chunk_size = 3
+        out = sub(input_ids, hidden, lm_head, metadata)
+        out.finalize_input_logprobs()
+        self.assertEqual(sub.input_logprob_processor.last_get_logits_fn, sub._get_logits)
+        self.assertEqual(out.next_token_logits.dtype, torch.float32)
+
+        for extra in ({"enable_lm_head_fp32": True}, {"enable_lm_head_output_fp32": True}):
+            proc = self._make_processor(
+                SimpleNamespace(vocab_size=VOCAB, **extra), _RecordingHead
+            )
+            proc.input_logprob_processor.enable_fast_input_logprobs = True
+            proc.input_logprob_processor.enable_logprobs_chunk = True
+            proc.input_logprob_processor.logprobs_chunk_size = 2
+            out = proc(input_ids, hidden, lm_head, metadata)
+            out.finalize_input_logprobs()
+            self.assertEqual(
+                proc.input_logprob_processor.last_get_logits_fn, proc._get_logits
+            )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_cuda_native_bf16_parity_and_peak_memory(self):
+        torch.manual_seed(0)
+        vocab, hidden_dim = 1009, 256
+        metadata, n_rows = self._make_metadata([(5, 0), (3, 3), (4, 2)], vocab, "cuda")
+        hidden = torch.randn(n_rows, hidden_dim, dtype=torch.bfloat16, device="cuda")
+        lm_head = torch.nn.Linear(hidden_dim, vocab, bias=False).to(
+            dtype=torch.bfloat16, device="cuda"
+        )
+        input_ids = torch.zeros(n_rows, dtype=torch.int64, device="cuda")
+
+        native = self._make_processor(
+            SimpleNamespace(vocab_size=vocab), _RecordingHead, "cuda"
+        )
+        ref = self._make_processor(
+            SimpleNamespace(vocab_size=vocab), _LegacyGetLogitsHead, "cuda"
+        )
+        for p in (native, ref):
+            p.input_logprob_processor.enable_fast_input_logprobs = True
+            p.input_logprob_processor.enable_logprobs_chunk = True
+            p.input_logprob_processor.logprobs_chunk_size = 4
+
+        native_out = native(input_ids, hidden, lm_head, metadata)
+        ref_out = ref(input_ids, hidden, lm_head, metadata)
+        native_out.finalize_input_logprobs()
+        ref_out.finalize_input_logprobs()
+
+        self.assertEqual(
+            native.input_logprob_processor.last_get_logits_fn,
+            native._get_input_logprob_logits,
+        )
+        self.assertEqual(ref.input_logprob_processor.last_get_logits_fn, ref._get_logits)
+        self.assertTrue(
+            torch.equal(native_out.input_token_logprobs, ref_out.input_token_logprobs)
+        )
+        self.assertTrue(
+            torch.equal(native_out.next_token_logits, ref_out.next_token_logits)
+        )
+        self.assertEqual(
+            native_out.input_top_logprobs_idx, ref_out.input_top_logprobs_idx
+        )
+        self.assertEqual(
+            _flatten(native_out.input_top_logprobs_val),
+            _flatten(ref_out.input_top_logprobs_val),
+        )
+
+        # Peak memory drop on large vocab chunked input logprobs.
+        big_vocab, big_hidden, rows, chunk = 151936, 2048, 4096, 2048
+        big_proc = self._make_processor(
+            SimpleNamespace(vocab_size=big_vocab), _RecordingHead, "cuda"
+        )
+        big_proc.input_logprob_processor.enable_fast_input_logprobs = True
+        big_proc.input_logprob_processor.enable_logprobs_chunk = True
+        big_proc.input_logprob_processor.logprobs_chunk_size = chunk
+        big_meta, _ = self._make_metadata([(rows, 0)], big_vocab, "cuda")
+        big_h = torch.randn(rows, big_hidden, dtype=torch.bfloat16, device="cuda")
+        big_lm = torch.nn.Linear(big_hidden, big_vocab, bias=False).to(
+            dtype=torch.bfloat16, device="cuda"
+        )
+        big_ids = torch.zeros(rows, dtype=torch.int64, device="cuda")
+
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        base = torch.cuda.memory_allocated()
+        with torch.no_grad():
+            out = big_proc(big_ids, big_h, big_lm, big_meta)
+        torch.cuda.synchronize()
+        native_peak = torch.cuda.max_memory_allocated() - base
+        del out
+
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        ref_base = torch.cuda.memory_allocated()
+        with torch.no_grad():
+            for s in range(0, rows, chunk):
+                e = min(s + chunk, rows)
+                logits_fp32 = F.linear(big_h[s:e], big_lm.weight).float()
+                gathered = logits_fp32[torch.arange(e - s, device="cuda")]
+                del logits_fp32, gathered
+        torch.cuda.synchronize()
+        ref_peak = torch.cuda.max_memory_allocated() - ref_base
+        self.assertGreaterEqual(ref_peak - native_peak, 1.5 * 1024**3)
 
 
 if __name__ == "__main__":
