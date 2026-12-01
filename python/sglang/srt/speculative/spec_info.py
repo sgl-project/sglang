@@ -38,6 +38,7 @@ class SpeculativeAlgorithm(Enum):
     DFLASH = auto()
     UNO = auto()
     DSPARK = auto()
+    DFLY = auto()
     EAGLE = auto()
     EAGLE3 = auto()
     FROZEN_KV_MTP = auto()
@@ -125,6 +126,12 @@ class SpeculativeAlgorithm(Enum):
     def is_dflash_family(self) -> bool:
         return self.is_dflash() or self.is_dspark()
 
+    def is_dfly(self) -> bool:
+        return self == SpeculativeAlgorithm.DFLY
+
+    def uses_block_verify(self) -> bool:
+        return self.is_dflash_family() or self.is_dfly()
+
     def is_standalone(self) -> bool:
         return self == SpeculativeAlgorithm.STANDALONE
 
@@ -173,7 +180,7 @@ class SpeculativeAlgorithm(Enum):
     def has_draft_kv(self) -> bool:
         """Whether the draft phase writes KV chains. NGRAM does not (its tree
         lives only in the verify mask), so per-decode KV sizing needs no
-        per-topk page rounding; see get_alloc_len_per_decode."""
+        per-topk page rounding; see get_decode_ahead."""
         return not self.is_ngram()
 
     def carries_draft_hidden_states(self) -> bool:
@@ -226,6 +233,12 @@ class SpeculativeAlgorithm(Enum):
             return build_dflash_disagg_draft_input(
                 batch, last_tokens_tensor, future_map
             )
+        if self.is_ngram():
+            from sglang.srt.speculative.ngram_disaggregation import (
+                build_ngram_disagg_draft_input,
+            )
+
+            return build_ngram_disagg_draft_input(batch, last_tokens_tensor, future_map)
         return None
 
     def need_topk(self) -> bool:
@@ -238,6 +251,7 @@ class SpeculativeAlgorithm(Enum):
         """
         from sglang.srt.arg_groups.speculative_hook import (
             _handle_dflash,
+            _handle_dfly,
             _handle_dspark,
             _handle_eagle_family,
             _handle_frozen_kv_mtp,
@@ -253,6 +267,8 @@ class SpeculativeAlgorithm(Enum):
 
         if self.is_dflash():
             _handle_dflash(server_args)
+        elif self.is_dfly():
+            _handle_dfly(server_args)
         elif self.is_uno():
             _handle_uno(server_args)
         elif self.is_dspark():
@@ -327,12 +343,26 @@ class SpeculativeAlgorithm(Enum):
 
             return DFlashWorkerV2
 
+        if self.is_dfly():
+            from sglang.srt.speculative.dfly_worker_v2 import DFlyWorkerV2
+
+            return DFlyWorkerV2
+
         if self.is_uno():
             from sglang.srt.speculative.uno_worker_v2 import UnoWorkerV2
 
             return UnoWorkerV2
 
         if self.is_dspark():
+            from sglang.srt.arg_groups.model_override_base import model_config_of
+            from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+
+            if model_config_of(server_args).hf_config.architectures in [
+                [a] for a in INKLING2_ARCHS
+            ]:
+                from sglang.srt.speculative.inkling2_mtp_worker import Inkling2MTPWorker
+
+                return Inkling2MTPWorker
             from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
                 DSparkWorkerV2,
             )
@@ -508,7 +538,7 @@ def create_dummy_verify_input(
                 seq_lens_sum=None,
                 seq_lens_cpu=None,
             )
-    elif spec_algorithm.is_dflash_family():
+    elif spec_algorithm.uses_block_verify():
         from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 
         # Dummy warmup only needs shape metadata; avoid forcing custom-mask mode.
