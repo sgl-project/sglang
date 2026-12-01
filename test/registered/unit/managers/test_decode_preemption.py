@@ -5,6 +5,8 @@ from array import array
 from unittest.mock import Mock, patch
 
 from sglang.srt.managers.decode_preemption import (
+    PREEMPT_COOLDOWN_S,
+    DecodePreemptor,
     is_preemptible,
     plan_decode_preemption,
     released_tokens,
@@ -13,6 +15,11 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS
 from sglang.srt.managers.scheduler_components import request_retirer
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+    move,
+)
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -176,6 +183,74 @@ class TestIsPreemptible(CustomTestCase):
         r.num_preemptions = 2  # == max_per_req
         r.preempt_resume_output_len = 0
         self.assertFalse(is_preemptible(r, **kw))
+
+
+class TestDecodePreemptor(CustomTestCase):
+    def test_reserved_waiter_heads_the_queue_until_admitted(self):
+        # The released memory must reach the waiter: it heads the sorted queue
+        # (the misfit break then stops later arrivals from taking the memory)
+        # until admitted; admission ends the reservation and restarts the
+        # released decode's quantum.
+        pre = DecodePreemptor(wait_s=30.0, quantum_tokens=512, max_per_req=2, dp_rank=0)
+        waiter = _req("w", input_len=100_000, queued_at=1.0)
+        victim = _running("v", input_len=200_000, output_len=6_000)
+        plan = pre.maybe_plan(
+            now_s=100.0,
+            waiting_queue=[waiter],
+            running_reqs=[victim],
+            have_tokens=0,
+            new_token_ratio=0.5,
+            page_size=PAGE,
+            chunked_req=None,
+        )
+        pre.on_preempted(plan, [victim], now_s=100.0)
+        self.assertEqual(victim.num_preemptions, 1)
+
+        # The scheduler's waiting queue is an IndexedReqList (no list
+        # mutators); the promoted order is applied with reorder().
+        a, b = _req("a", input_len=10), _req("b", input_len=10)
+        queue = IndexedReqList(ListKind.WAITING)
+        move([a, b, waiter, victim], queue)
+        queue.reorder(pre.promote_target(queue))
+        self.assertEqual([r.rid for r in queue], ["w", "a", "b", "v"])
+
+        # Within the cooldown no second plan, even with a starving waiter.
+        self.assertIsNone(
+            pre.maybe_plan(
+                now_s=100.0 + PREEMPT_COOLDOWN_S / 2,
+                waiting_queue=queue,
+                running_reqs=[_running("x", input_len=200_000, output_len=9_000)],
+                have_tokens=0,
+                new_token_ratio=0.5,
+                page_size=PAGE,
+                chunked_req=None,
+            )
+        )
+
+        pre.on_admitted([waiter, victim])
+        self.assertEqual(victim.preempt_resume_output_len, 6_000)
+        self.assertEqual([r.rid for r in pre.promote_target([a, b])], ["a", "b"])
+
+    def test_off_and_unsupported_configs(self):
+        common = dict(quantum_tokens=512, max_per_req=2, dp_rank=0)
+        ok = dict(
+            attn_tp_size=1,
+            pp_size=1,
+            tree_supports_mamba=False,
+            tree_supports_swa=False,
+        )
+        # Off must construct nothing (the scheduler path stays bit-identical).
+        self.assertIsNone(DecodePreemptor.maybe_create(wait_s=0.0, **common, **ok))
+        self.assertIsNotNone(DecodePreemptor.maybe_create(wait_s=30.0, **common, **ok))
+        # Ranks sharing one queue would read different wall clocks.
+        for bad in (
+            dict(ok, tree_supports_swa=True),
+            dict(ok, tree_supports_mamba=True),
+            dict(ok, attn_tp_size=2),
+            dict(ok, pp_size=2),
+        ):
+            with self.assertRaises(ValueError):
+                DecodePreemptor.maybe_create(wait_s=30.0, **common, **bad)
 
 
 class TestPreemptDecodeRelease(CustomTestCase):

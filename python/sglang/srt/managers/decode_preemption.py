@@ -12,6 +12,7 @@ head of the next admission pass.
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import TYPE_CHECKING, Iterable, List, Optional, Sequence
 
@@ -28,6 +29,15 @@ if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+
+logger = logging.getLogger(__name__)
+
+# Arbitrary: one plan per second keeps a released decode's KV from being
+# counted twice before the next admission pass has consumed it.
+PREEMPT_COOLDOWN_S = 1.0
+# Arbitrary bound on the waiter's head-of-queue slot (passes are tens of ms)
+# when the released memory still does not fit it.
+RESERVE_MAX_PASSES = 256
 
 
 class DecodePreemptionPlan(msgspec.Struct, frozen=True, kw_only=True):
@@ -189,3 +199,124 @@ def plan_decode_preemption(
                 freed_tokens=int(freed),
             )
     return None
+
+
+class DecodePreemptor:
+    """Per-scheduler state around plan_decode_preemption: the cooldown, the
+    waiter's head-of-queue reservation and each request's release count and
+    decode progress since its latest admission."""
+
+    def __init__(
+        self, *, wait_s: float, quantum_tokens: int, max_per_req: int, dp_rank: int
+    ) -> None:
+        self.wait_s = wait_s
+        self.quantum_tokens = quantum_tokens
+        self.max_per_req = max_per_req
+        self.dp_rank = dp_rank
+        self._last_plan_s = -math.inf
+        self._target_rid: Optional[str] = None
+        self._target_passes_left = 0
+
+    @classmethod
+    def maybe_create(
+        cls,
+        *,
+        wait_s: float,
+        quantum_tokens: int,
+        max_per_req: int,
+        dp_rank: int,
+        attn_tp_size: int,
+        pp_size: int,
+        tree_supports_mamba: bool,
+        tree_supports_swa: bool,
+    ) -> Optional[DecodePreemptor]:
+        if wait_s <= 0:
+            return None
+        # The trigger reads this rank's wall clock, so ranks that share one
+        # waiting queue (attention TP or PP > 1) could release different decodes.
+        if attn_tp_size > 1 or pp_size > 1:
+            raise ValueError(
+                "--uniboost-preempt-wait-s requires attention TP size 1 and "
+                "--pp-size 1 (use DP attention to run it with --tp-size > 1)"
+            )
+        # Releasing an unfinished request into the tree is a plain checkpoint
+        # only for full attention; SWA and mamba keep per-request state outside it.
+        if tree_supports_mamba or tree_supports_swa:
+            raise ValueError(
+                "--uniboost-preempt-wait-s requires a full-attention radix cache "
+                "(no SWA or mamba components)"
+            )
+        return cls(
+            wait_s=wait_s,
+            quantum_tokens=quantum_tokens,
+            max_per_req=max_per_req,
+            dp_rank=dp_rank,
+        )
+
+    def maybe_plan(
+        self,
+        *,
+        now_s: float,
+        waiting_queue: Iterable[Req],
+        running_reqs: Sequence[Req],
+        have_tokens: int,
+        new_token_ratio: float,
+        page_size: int,
+        chunked_req: Optional[Req],
+    ) -> Optional[DecodePreemptionPlan]:
+        if now_s - self._last_plan_s < PREEMPT_COOLDOWN_S:
+            return None
+        return plan_decode_preemption(
+            now_s=now_s,
+            waiting_queue=waiting_queue,
+            running_reqs=running_reqs,
+            have_tokens=have_tokens,
+            new_token_ratio=new_token_ratio,
+            page_size=page_size,
+            wait_s=self.wait_s,
+            quantum_tokens=self.quantum_tokens,
+            max_per_req=self.max_per_req,
+            preferred_rid=self._target_rid,
+            chunked_req=chunked_req,
+        )
+
+    def on_preempted(
+        self, plan: DecodePreemptionPlan, preempted: Sequence[Req], now_s: float
+    ) -> None:
+        self._last_plan_s = now_s
+        self._target_rid = plan.target_rid
+        self._target_passes_left = RESERVE_MAX_PASSES
+        for req in preempted:
+            req.num_preemptions += 1
+        logger.info(
+            "decode preemption [dp %d]: waiter %s queued %.1f s needs %d tok "
+            "(deficit %d); released %d decode(s) with output %s tok, ~%d tok freed",
+            self.dp_rank,
+            plan.target_rid,
+            plan.target_wait_s,
+            plan.need_tokens,
+            plan.deficit_tokens,
+            len(preempted),
+            [len(r.output_ids) for r in preempted],
+            plan.freed_tokens,
+        )
+
+    def promote_target(self, waiting_queue: Iterable[Req]) -> List[Req]:
+        """The sorted queue with the reserved waiter moved to its head, so the
+        released memory goes to it and the admission scan stops at it instead
+        of letting later requests take that memory."""
+        order = list(waiting_queue)
+        if self._target_rid is None:
+            return order
+        idx = next((i for i, r in enumerate(order) if r.rid == self._target_rid), None)
+        self._target_passes_left -= 1
+        if idx is None or self._target_passes_left < 0:
+            self._target_rid = None
+            return order
+        return [order[idx], *order[:idx], *order[idx + 1 :]]
+
+    def on_admitted(self, reqs: Sequence[Req]) -> None:
+        for req in reqs:
+            req.preempt_resume_output_len = len(req.output_ids)
+            if req.rid == self._target_rid:
+                self._target_rid = None
