@@ -36,6 +36,7 @@ _device_utils.is_npu = lambda: False
 _utils.is_npu = _device_utils.is_npu
 try:
     from sglang.srt import runtime_context as rc
+    from sglang.srt.hardware_backend.npu.attention import dcp as npu_dcp
     from sglang.srt.hardware_backend.npu.attention.dsa_dcp import (
         forward_dcp_sparse_attention,
         pinned_dcp_verify_lens,
@@ -461,6 +462,82 @@ class TestNpuDcpBufferAndLseHelpers(unittest.TestCase):
         self.assertEqual(group.calls[0][0], group.calls[0][1])
         self.assertEqual(got.shape, (2, 2, 3))
         self.assertEqual(got.dtype, out.dtype)
+
+
+class TestNpuDcpShmemRouting(unittest.TestCase):
+    def test_q_uses_dynamic_rows_only_in_target_verify(self):
+        group = SimpleNamespace(world_size=4)
+        context = object()
+        with (
+            patch.object(
+                npu_dcp, "get_parallel", return_value=SimpleNamespace(dcp_group=group)
+            ),
+            patch.object(
+                npu_dcp.envs.SGLANG_NPU_DSA_DCP_SHMEM_Q, "get", return_value=True
+            ),
+            patch.object(npu_dcp, "initialize_dcp_shmem", return_value=context),
+            patch.object(npu_dcp, "_shmem_gather_q", return_value="native") as native,
+            patch.object(
+                npu_dcp, "all_gather_q_for_mla_decode", return_value="hccl"
+            ) as hccl,
+        ):
+            for rows in (4, 16, 129):
+                q = torch.zeros(rows, 16, 576, dtype=torch.bfloat16)
+                nope, rope = q[..., :512], q[..., 512:]
+                self.assertEqual(
+                    npu_dcp.gather_mla_dsa_q_npu(
+                        nope, rope, fuse_layout=True, is_target_verify=True
+                    ),
+                    "native",
+                )
+                self.assertEqual(
+                    npu_dcp.gather_mla_dsa_q_npu(
+                        nope, rope, fuse_layout=True, is_target_verify=False
+                    ),
+                    "hccl",
+                )
+            self.assertEqual(native.call_count, 3)
+            self.assertEqual(hccl.call_count, 3)
+
+    def test_disabled_q_preserves_hccl_path(self):
+        q = torch.zeros(4, 16, 576, dtype=torch.bfloat16)
+        with (
+            patch.object(
+                npu_dcp.envs.SGLANG_NPU_DSA_DCP_SHMEM_Q, "get", return_value=False
+            ),
+            patch.object(
+                npu_dcp, "all_gather_q_for_mla_decode", return_value="hccl"
+            ) as hccl,
+            patch.object(npu_dcp, "initialize_dcp_shmem") as initialize,
+        ):
+            self.assertEqual(
+                npu_dcp.gather_mla_dsa_q_npu(
+                    q[..., :512], q[..., 512:], fuse_layout=True, is_target_verify=True
+                ),
+                "hccl",
+            )
+            hccl.assert_called_once()
+            initialize.assert_not_called()
+
+    def test_prefill_merge_excludes_dp_padding_and_restores_rows(self):
+        group = SimpleNamespace(world_size=4)
+        output = torch.ones(160, 64, 512, dtype=torch.bfloat16)
+        for real_rows in (0, 157, 160):
+            with patch.object(
+                npu_dcp,
+                "cp_lse_ag_out_rs_mla_npu",
+                side_effect=lambda out, lse, group: out[:, :16].contiguous(),
+            ) as merge:
+                result = npu_dcp._merge_padded_dcp_output(
+                    output, torch.zeros(real_rows, 64), group
+                )
+                self.assertEqual(result.shape, (160, 16, 512))
+                self.assertTrue(torch.all(result[:real_rows] == 1))
+                self.assertTrue(torch.all(result[real_rows:] == 0))
+                if real_rows:
+                    self.assertEqual(merge.call_args.args[0].shape[0], real_rows)
+                else:
+                    merge.assert_not_called()
 
 
 if __name__ == "__main__":

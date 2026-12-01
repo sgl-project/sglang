@@ -391,6 +391,11 @@ class AscendAttnBackend(AttentionBackend):
         dense_mla = self.use_mla and not self.use_dsa
         self.dense_mla_dcp_target = dense_mla and self.dcp_size > 1
         self.dsa_dcp_target = self.use_dsa and self.dcp_size > 1
+        self.dcp_local_heads = (
+            model_runner.model_config.get_num_attention_heads(parallel.attn_tp_size)
+            if self.dsa_dcp_target
+            else None
+        )
         if self.use_mla:
             self.nope_padding_dtype = self.model_dtype or torch.bfloat16
             if (
@@ -1013,6 +1018,24 @@ class AscendAttnBackend(AttentionBackend):
         metadata.fa_metadata.copy_(schedule)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        if (
+            (
+                envs.SGLANG_NPU_DSA_DCP_SHMEM_Q.get()
+                or envs.SGLANG_NPU_DSA_DCP_SHMEM_OUTPUT.get()
+            )
+            and self.dsa_dcp_target
+            and self.use_mla
+            and self.dcp_local_heads == 16
+            and self.model_dtype == torch.bfloat16
+            and self.kv_lora_rank == 512
+            and self.qk_rope_head_dim == 64
+            and self.speculative_num_draft_tokens is not None
+        ):
+            from sglang.srt.hardware_backend.npu.attention.dcp import (
+                initialize_dcp_shmem,
+            )
+
+            initialize_dcp_shmem(max_num_tokens)
         total_context_len = self.max_context_len + self.page_size - 1
         if self.speculative_num_draft_tokens is not None:
             total_context_len += self.speculative_num_draft_tokens

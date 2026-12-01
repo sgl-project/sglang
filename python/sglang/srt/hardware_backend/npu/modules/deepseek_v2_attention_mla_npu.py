@@ -12,6 +12,7 @@ import sglang.srt.runtime_context as runtime_context
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.dcp import (
     forward_mla_attention_npu,
+    gather_mla_dsa_q_npu,
     get_mla_dcp_backend,
 )
 from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
@@ -556,10 +557,13 @@ def forward_dsa_prepare_npu(
         with torch.npu.stream(gather_stream):
             q_nope_out.record_stream(gather_stream)
             q_pe.record_stream(gather_stream)
-            q_nope_out, q_pe = dcp_comm.all_gather_q_for_mla_decode(
-                q_nope_out, q_pe, fuse_layout=fuse_q_layout
+            q_nope_out, q_pe = gather_mla_dsa_q_npu(
+                q_nope_out,
+                q_pe,
+                fuse_layout=fuse_q_layout,
+                is_target_verify=mode.is_target_verify(),
             )
-            # The calling stream waits for HCCL before unpacking Q.
+            # The calling stream waits for the collective and Q layout work.
             gather_done = gather_stream.record_event()
 
     if run_indexer:
@@ -605,8 +609,11 @@ def forward_dsa_prepare_npu(
         q_nope_out.record_stream(compute_stream)
         q_pe.record_stream(compute_stream)
     elif use_dcp:
-        q_nope_out, q_pe = dcp_comm.all_gather_q_for_mla_decode(
-            q_nope_out, q_pe, fuse_layout=fuse_q_layout
+        q_nope_out, q_pe = gather_mla_dsa_q_npu(
+            q_nope_out,
+            q_pe,
+            fuse_layout=fuse_q_layout,
+            is_target_verify=mode.is_target_verify(),
         )
 
     topk_indices = maybe_capture_indexer_topk(m.layer_id, topk_indices)

@@ -5,8 +5,93 @@ from __future__ import annotations
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.dcp.comm import cp_lse_ag_out_rs_mla_npu, dcp_a2a_lse_reduce
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.layers.dcp.comm import (
+    all_gather_q_for_mla_decode,
+    cp_lse_ag_out_rs_mla_npu,
+    dcp_a2a_lse_reduce,
+)
+from sglang.srt.runtime_context import get_parallel, get_server_args
+
+_shmem_context = None
+_shmem_gather_q = None
+_shmem_output_reduce = None
+
+
+def initialize_dcp_shmem(max_query_rows):
+    """Reserve one same-node DCP context before graph capture; buffers never grow."""
+    global _shmem_context, _shmem_gather_q, _shmem_output_reduce
+    if not (
+        envs.SGLANG_NPU_DSA_DCP_SHMEM_Q.get()
+        or envs.SGLANG_NPU_DSA_DCP_SHMEM_OUTPUT.get()
+    ):
+        return None
+    group = get_parallel().dcp_group
+    if group.world_size not in (2, 4):
+        return None
+    if _shmem_context is None:
+        from sgl_kernel_npu.operators.attention import (
+            DcpShmemContext,
+            dcp_shmem_gather_q,
+            dcp_shmem_output_reduce,
+        )
+
+        from sglang.srt.distributed.parallel_state import in_the_same_node_as
+
+        if not all(in_the_same_node_as(group.cpu_group, source_rank=0)):
+            raise RuntimeError("DCP SHMEM requires all group ranks on one node")
+        cfg = get_server_args()
+        width = cfg.speculative_num_draft_tokens or 1
+        graph_bs = max(cfg.cuda_graph_bs_decode or [1])
+        requests = (
+            (cfg.max_running_requests + cfg.attn_dp_size - 1) // cfg.attn_dp_size
+            if cfg.max_running_requests is not None
+            else graph_bs
+        )
+        capacity = max(max_query_rows, graph_bs * width, requests * width)
+        port = envs.SGLANG_NPU_DSA_DCP_SHMEM_PORT.get() + min(group.ranks)
+        _shmem_context = DcpShmemContext(
+            group.rank_in_group,
+            group.world_size,
+            f"tcp://127.0.0.1:{port}",
+            capacity,
+            process_group=group.device_group,
+        ).initialize()
+        _shmem_gather_q = dcp_shmem_gather_q
+        _shmem_output_reduce = dcp_shmem_output_reduce
+    return _shmem_context
+
+
+def gather_mla_dsa_q_npu(q_nope, q_rope, *, fuse_layout, is_target_verify):
+    if (
+        envs.SGLANG_NPU_DSA_DCP_SHMEM_Q.get()
+        and is_target_verify
+        and q_nope.ndim == q_rope.ndim == 3
+        and q_nope.shape[1:] == (16, 512)
+        and q_rope.shape == (q_nope.shape[0], 16, 64)
+        and q_nope.dtype == q_rope.dtype == torch.bfloat16
+        and q_nope.stride(2) == q_rope.stride(2) == 1
+        and all(s % 16 == 0 for s in (*q_nope.stride()[:2], *q_rope.stride()[:2]))
+        and q_nope.data_ptr() % 32 == q_rope.data_ptr() % 32 == 0
+        and get_parallel().dcp_group.world_size in (2, 4)
+    ):
+        context = initialize_dcp_shmem(q_nope.shape[0])
+        return _shmem_gather_q(q_nope, q_rope, context)
+    return all_gather_q_for_mla_decode(q_nope, q_rope, fuse_layout=fuse_layout)
+
+
+def _merge_padded_dcp_output(output, lse, group):
+    # SFA statistics cover real rows, while DP may pad the outer output tensor.
+    padded_rows, real_rows = output.shape[0], lse.shape[0]
+    if not real_rows:
+        return output.new_zeros(
+            (padded_rows, output.shape[1] // group.world_size, output.shape[2])
+        )
+    merged = cp_lse_ag_out_rs_mla_npu(output[:real_rows], lse, group)
+    if real_rows != padded_rows:
+        padded = merged.new_zeros((padded_rows, *merged.shape[1:]))
+        padded[:real_rows].copy_(merged)
+        return padded
+    return merged
 
 
 def get_mla_dcp_backend(backend):
@@ -52,8 +137,14 @@ def forward_mla_attention_npu(
         if backend.use_dsa:
             softmax_max, softmax_sum = attn_stats
             mode = forward_batch.forward_mode
+            use_shmem_output = (
+                envs.SGLANG_NPU_DSA_DCP_SHMEM_OUTPUT.get()
+                and mode.is_target_verify()
+                and group.world_size in (2, 4)
+                and attn_output.shape[1:] == (16 * group.world_size, 512)
+            )
             fuse_stats = (
-                envs.SGLANG_NPU_DSA_DCP_FUSED_A2A.get()
+                (envs.SGLANG_NPU_DSA_DCP_FUSED_A2A.get() or use_shmem_output)
                 and (mode.is_decode() or mode.is_target_verify())
                 and attn_output.dtype == torch.bfloat16
                 and attn_output.is_contiguous()
@@ -63,10 +154,20 @@ def forward_mla_attention_npu(
             if not fuse_stats:
                 lse = softmax_max.float() + torch.log(softmax_sum.float())
                 lse = lse.permute(1, 0, 2).reshape(lse.shape[1], -1)
-                attn_output = cp_lse_ag_out_rs_mla_npu(attn_output, lse, group)
+                attn_output = _merge_padded_dcp_output(attn_output, lse, group)
                 return attn_output.view(-1, module.num_local_heads, module.kv_lora_rank)
             lse_or_max = softmax_max.permute(1, 0, 2).reshape(attn_output.shape[:2])
             softmax_sum = softmax_sum.permute(1, 0, 2).reshape(attn_output.shape[:2])
+            if (
+                use_shmem_output
+                and lse_or_max.is_contiguous()
+                and softmax_sum.is_contiguous()
+            ):
+                context = initialize_dcp_shmem(attn_output.shape[0])
+                return _shmem_output_reduce(
+                    attn_output, lse_or_max, softmax_sum, context
+                )
+
         else:
             lse_or_max, softmax_sum = attn_stats, None
         attn_output = dcp_a2a_lse_reduce(
