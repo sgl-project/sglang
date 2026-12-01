@@ -950,6 +950,9 @@ class Envs:
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE = EnvInt(None)
     SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM = EnvBool(False)
+    # Max CTAs of one direct_kernel page_row copy; 1024 fills any GPU. On GB300 the copy is
+    # C2C-bound from 8 CTAs up, so more only take SMs from forwards (16 measured best).
+    SGLANG_HICACHE_DIRECT_KERNEL_CTA_CAP = EnvInt(1024)
     # Per-node --hicache-size from measured host headroom, e.g. "760:185,735:180":
     # GiB threshold -> GB per rank, highest match wins, else --hicache-size.
     SGLANG_HICACHE_SIZE_BY_HEADROOM = EnvStr(None)

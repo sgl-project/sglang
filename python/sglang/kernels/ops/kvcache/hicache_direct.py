@@ -9,6 +9,7 @@ when the runtime has it and as per-page copies otherwise.
 
 from __future__ import annotations
 
+import logging
 from typing import Optional, Sequence
 
 import torch
@@ -19,11 +20,10 @@ from sglang.kernels.ops.kvcache.page_row import (
     transfer_page_rows,
     warmup_page_row_transfer,
 )
+from sglang.srt.environ import envs
 from sglang.srt.utils.device import check_cuda_result
 
-# Caps of 304-1024 CTAs measured as fast as an uncapped grid on GB300 (152 SMs);
-# 1024 leaves room for GPUs with more SMs.
-_BLOCK_QUOTA = 1024
+logger = logging.getLogger(__name__)
 
 
 class HiCacheDirectKernel:
@@ -44,10 +44,26 @@ class HiCacheDirectKernel:
         device_layers: Sequence[torch.Tensor],
         page_size: int,
     ):
-        reason = unsupported or _unavailable_reason(host_pool[0, 0].nbytes)
+        # page_row's JIT module is keyed on the cap: warmup and every copy use this one.
+        self.block_quota = envs.SGLANG_HICACHE_DIRECT_KERNEL_CTA_CAP.get()
+        if self.block_quota < 1:
+            raise ValueError(
+                "SGLANG_HICACHE_DIRECT_KERNEL_CTA_CAP must be >= 1, got "
+                f"{self.block_quota}"
+            )
+        reason = unsupported or _unavailable_reason(
+            host_pool[0, 0].nbytes, block_quota=self.block_quota
+        )
         if reason is not None:
             raise ValueError(
                 f"{pool_name} cannot use HiCache IO backend 'direct_kernel': {reason}"
+            )
+        if envs.SGLANG_HICACHE_DIRECT_KERNEL_CTA_CAP.is_set():
+            logger.info(
+                "%s: HiCache direct_kernel page_row grid capped at %d CTAs "
+                "(SGLANG_HICACHE_DIRECT_KERNEL_CTA_CAP)",
+                pool_name,
+                self.block_quota,
             )
         num_layers = host_pool.shape[1]
         self.row_bytes = host_pool[0, 0].nbytes
@@ -106,17 +122,17 @@ class HiCacheDirectKernel:
             device_stride=self.row_bytes,
             row_bytes=self.row_bytes,
             load=load,
-            block_quota=_BLOCK_QUOTA,
+            block_quota=self.block_quota,
         )
 
 
-def _unavailable_reason(page_bytes: int) -> Optional[str]:
+def _unavailable_reason(page_bytes: int, *, block_quota: int) -> Optional[str]:
     if is_hip_runtime() or not torch.cuda.is_available():
         return "it is CUDA-only"
     if page_bytes <= 0 or page_bytes % 128 != 0:
         return f"{page_bytes} B pages are not a positive multiple of 128 B"
     try:
-        warmup_page_row_transfer(block_quota=_BLOCK_QUOTA)
+        warmup_page_row_transfer(block_quota=block_quota)
     except Exception as e:
         return f"its kernels failed to load: {e}"
     import cuda.bindings.runtime as cuda_rt
