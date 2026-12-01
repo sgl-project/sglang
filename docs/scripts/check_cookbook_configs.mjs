@@ -521,9 +521,10 @@ for (const path of walkMdx(DIFFUSION_COOKBOOK)) {
   const src = readFileSync(path, "utf8");
   // Robot action policies (`modalities: [action]`) follow their own page layout.
   const modalities = parseFrontmatter(src)?.modalities;
-  if (Array.isArray(modalities) && modalities.length === 1 && modalities[0] === "action") continue;
+  const isActionOnly = Array.isArray(modalities) && modalities.length === 1 && modalities[0] === "action";
   const quickStart = /^## 1\. Quick start\s*$/m.exec(src);
   const legacyIntroduction = /^## 1\. Model Introduction\s*$/m.exec(src);
+  if (isActionOnly && !quickStart && legacyIntroduction) continue;
   const sectionOne = quickStart || legacyIntroduction;
   if (!sectionOne) {
     fail(where, "missing `## 1. Quick start` or legacy `## 1. Model Introduction` heading");
@@ -566,7 +567,7 @@ for (const path of walkMdx(DIFFUSION_COOKBOOK)) {
 
   const introStart = capabilityHeading.index + capabilityHeading[0].length;
   const rest = src.slice(introStart);
-  const boundaries = ["\n|", "\n<Warning", "\n<Note", quickStart ? "\n## 3" : "\n## 2"]
+  const boundaries = ["\n|", "\n<table", "\n<Warning", "\n<Note", quickStart ? "\n## 3" : "\n## 2"]
     .map((marker) => rest.indexOf(marker))
     .filter((i) => i >= 0);
   const lead = rest.slice(0, boundaries.length ? Math.min(...boundaries) : rest.length).trim();

@@ -81,7 +81,37 @@ const flowList = (raw) => {
   }
   if (close === -1 || !/^(?:\s+#.*)?$/.test(trimmed.slice(close + 1))) return scalar(trimmed);
   const inner = trimmed.slice(1, close).trim();
-  return inner ? inner.split(",").map(scalar) : [];
+  if (!inner) return [];
+  const parts = inner.split(",");
+  if (parts.length > 1 && !parts[parts.length - 1].trim()) parts.pop();
+  return parts.map(scalar);
+};
+
+const finishBlock = (block) => {
+  const { target, key, style, chomp, lines } = block;
+  let end = lines.length;
+  while (end > 0 && lines[end - 1] === "") end -= 1;
+  const trimmed = lines.slice(0, end);
+  let text = "";
+  if (style === "|") {
+    text = trimmed.join("\n");
+  } else {
+    let blanks = 0;
+    for (const line of trimmed) {
+      if (!line) {
+        blanks += 1;
+      } else {
+        if (text) text += blanks ? "\n".repeat(blanks) : " ";
+        text += style === "plain" ? line.trim() : line;
+        blanks = 0;
+      }
+    }
+  }
+  if (style !== "plain") {
+    if (chomp === "+") text += "\n".repeat(lines.length - end + (trimmed.length ? 1 : 0));
+    else if (chomp !== "-" && trimmed.length) text += "\n";
+  }
+  target[key] = text;
 };
 
 export const parseFrontmatter = (source) => {
@@ -89,7 +119,31 @@ export const parseFrontmatter = (source) => {
   if (!match) return null;
   const data = {};
   let open = null; // top-level key whose value continues on indented lines
+  let block = null;
   for (const line of match[1].split(/\r?\n/)) {
+    if (block) {
+      if (!line.trim()) {
+        block.lines.push("");
+        continue;
+      }
+      const indent = line.length - line.trimStart().length;
+      if (indent > block.parentIndent) {
+        if (block.style === "plain") {
+          if (line.trim().startsWith("#")) {
+            finishBlock(block);
+            block = null;
+            continue;
+          }
+          block.lines.push(scalar(line));
+        } else {
+          if (block.indent === null) block.indent = indent;
+          block.lines.push(line.slice(Math.min(indent, block.indent)));
+        }
+        continue;
+      }
+      finishBlock(block);
+      block = null;
+    }
     if (!line.trim() || line.trim().startsWith("#")) continue;
     const item = /^\s*-\s+(.*)$/.exec(line);
     const pair = /^(\s*)([A-Za-z_][\w-]*):(?:\s+(.*))?$/.exec(line);
@@ -99,17 +153,57 @@ export const parseFrontmatter = (source) => {
     } else if (pair && !pair[1]) {
       const [, , key, raw = ""] = pair;
       open = null;
-      if (!raw.trim()) {
+      const trimmed = raw.trim();
+      const value = trimmed.startsWith("#") ? "" : trimmed;
+      const blockMatch = /^([>|])([+-]?)(?:\s+#.*)?$/.exec(value);
+      if (!value) {
         data[key] = null;
         open = key;
+      } else if (blockMatch) {
+        block = { target: data, key, style: blockMatch[1], chomp: blockMatch[2], parentIndent: 0, indent: null, lines: [] };
+      } else if (value.startsWith("[")) {
+        data[key] = flowList(value);
       } else {
-        data[key] = raw.trim().startsWith("[") ? flowList(raw) : scalar(raw);
+        const parsed = scalar(value);
+        data[key] = parsed;
+        if (!value.startsWith('"') && !value.startsWith("'")) {
+          block = { target: data, key, style: "plain", chomp: "-", parentIndent: 0, indent: null, lines: [parsed] };
+        }
       }
     } else if (pair && open) {
       if (data[open] === null || Array.isArray(data[open])) data[open] = {};
-      data[open][pair[2]] = scalar(pair[3] || "");
+      const key = pair[2];
+      const trimmed = (pair[3] || "").trim();
+      const value = trimmed.startsWith("#") ? "" : trimmed;
+      const blockMatch = /^([>|])([+-]?)(?:\s+#.*)?$/.exec(value);
+      if (blockMatch) {
+        block = {
+          target: data[open],
+          key,
+          style: blockMatch[1],
+          chomp: blockMatch[2],
+          parentIndent: pair[1].length,
+          indent: null,
+          lines: [],
+        };
+      } else {
+        const parsed = scalar(value);
+        data[open][key] = parsed;
+        if (value && !value.startsWith('"') && !value.startsWith("'")) {
+          block = {
+            target: data[open],
+            key,
+            style: "plain",
+            chomp: "-",
+            parentIndent: pair[1].length,
+            indent: null,
+            lines: [parsed],
+          };
+        }
+      }
     }
   }
+  if (block) finishBlock(block);
   return data;
 };
 
@@ -147,6 +241,13 @@ const walkMdx = (dir) =>
         ? [join(dir, entry.name)]
         : [],
   );
+
+const stripNonRenderedMdx = (source) =>
+  source
+    .replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "")
+    .replace(/^([ \t]*)(\x60{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?^\1\2[ \t]*$/gm, "")
+    .replace(/\{\x2f\*[\s\S]*?\*\x2f\}/g, "")
+    .replace(/\x60[^\x60\r\n]*\x60/g, "");
 
 // ------------------------------------------------------------------------ build
 export const buildIndex = (docsDir = DOCS) => {
@@ -206,7 +307,7 @@ export const buildIndex = (docsDir = DOCS) => {
   const cookbookDir = join(docsDir, "cookbook");
   const usages = [];
   for (const path of walkMdx(cookbookDir)) {
-    const page = relative(docsDir, path).replace(/\.mdx$/, "");
+    const page = relative(docsDir, path).replaceAll("\\", "/").replace(/\.mdx$/, "");
     const where = `${page}.mdx`;
     const source = readFileSync(path, "utf8");
     const data = parseFrontmatter(source) || {};
@@ -215,8 +316,10 @@ export const buildIndex = (docsDir = DOCS) => {
         if (field in data) fail(where, `declares \`${field}\` but is not a model page in the Cookbook sidebar`);
       }
     }
-    for (const tag of source.matchAll(/<ModelsByTag\b([^>]*?)\/?>/g)) {
-      const props = Object.fromEntries([...tag[1].matchAll(/(\w+)="([^"]*)"/g)].map((m) => [m[1], m[2]]));
+    for (const tag of stripNonRenderedMdx(source).matchAll(/<ModelsByTag\b([^>]*?)\/?>/g)) {
+      const props = Object.fromEntries(
+        [...tag[1].matchAll(/(\w+)=(?:\x22([^\x22]*)\x22|\x27([^\x27]*)\x27)/g)].map((m) => [m[1], m[2] ?? m[3]]),
+      );
       usages.push({ where, props });
     }
   }
@@ -237,7 +340,11 @@ export const buildIndex = (docsDir = DOCS) => {
     if (active.length && !models.some(matches)) fail(where, `<ModelsByTag ${label}> matches no model page`);
     return { active, matches };
   });
-  const listedBy = (field, tag) => filters.filter(({ active }) => active.some((f) => f.field === field && f.tag === tag));
+  const listedAny = (field, tag) => filters.filter(({ active }) => active.some((f) => f.field === field && f.tag === tag));
+  const listedBy = (field, tag) =>
+    field === "modalities"
+      ? filters.filter(({ active }) => active.length === 1 && active[0].field === field && active[0].tag === tag)
+      : listedAny(field, tag);
   for (const [field, vocabulary] of Object.entries(VOCABULARY)) {
     for (const tag of Object.keys(vocabulary)) {
       if (!listedBy(field, tag).length) fail(OUTPUT, `no <ModelsByTag> lists ${field} tag "${tag}"; add a section for it to a browse page`);
@@ -246,7 +353,7 @@ export const buildIndex = (docsDir = DOCS) => {
   for (const model of models) {
     for (const field of Object.keys(VOCABULARY)) {
       for (const tag of model[field]) {
-        const sections = listedBy(field, tag);
+        const sections = listedAny(field, tag);
         if (sections.length && !sections.some(({ matches }) => matches(model))) {
           fail(`${model.href.slice(1)}.mdx`, `tagged ${field} "${tag}", but no <ModelsByTag> for that tag lists the page`);
         }
