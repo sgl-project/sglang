@@ -12,6 +12,7 @@ class _PrefillGraphState:
     full_graph: bool
     raw_num_tokens: int | None
     zero_padded_tail: bool
+    raw_num_tokens_gpu: torch.Tensor | None = None
 
 
 _current: ContextVar[_PrefillGraphState | None] = ContextVar(
@@ -40,6 +41,11 @@ def get_prefill_raw_num_tokens() -> int | None:
     return state.raw_num_tokens if state is not None else None
 
 
+def get_prefill_raw_num_tokens_gpu() -> torch.Tensor | None:
+    state = _current.get()
+    return state.raw_num_tokens_gpu if state is not None else None
+
+
 def should_zero_prefill_padding() -> bool:
     state = _current.get()
     return state is None or state.zero_padded_tail
@@ -51,9 +57,15 @@ def prefill_graph_scope(
     full_graph: bool,
     raw_num_tokens: int | None = None,
     zero_padded_tail: bool = True,
+    raw_num_tokens_gpu: torch.Tensor | None = None,
 ):
     reset_token = _current.set(
-        _PrefillGraphState(full_graph, raw_num_tokens, zero_padded_tail)
+        _PrefillGraphState(
+            full_graph,
+            raw_num_tokens,
+            zero_padded_tail,
+            raw_num_tokens_gpu,
+        )
     )
     try:
         yield

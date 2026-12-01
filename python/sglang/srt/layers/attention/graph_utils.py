@@ -22,6 +22,8 @@ import torch
 
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    get_prefill_raw_num_tokens_gpu,
+    is_in_full_prefill_graph,
     should_zero_prefill_padding,
 )
 
@@ -31,8 +33,21 @@ if TYPE_CHECKING:
 
 
 def _zero_padded_tokens(output, actual_tokens):
-    if actual_tokens is not None and should_zero_prefill_padding():
+    if not should_zero_prefill_padding():
+        return
+    if actual_tokens is not None:
         output[actual_tokens:].zero_()
+        return
+    if is_in_full_prefill_graph():
+        actual_tokens_gpu = get_prefill_raw_num_tokens_gpu()
+        if actual_tokens_gpu is not None and output.shape[0] > 0:
+            row_indices = torch.arange(
+                output.shape[0],
+                dtype=actual_tokens_gpu.dtype,
+                device=output.device,
+            )
+            mask_shape = (output.shape[0],) + (1,) * (output.ndim - 1)
+            output.masked_fill_((row_indices >= actual_tokens_gpu).view(mask_shape), 0)
 
 
 def attention_query_tokens(forward_batch, tokens):

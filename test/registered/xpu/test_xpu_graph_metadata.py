@@ -632,6 +632,78 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertEqual(len(backend._outputs), 0)
         self.assertEqual(reset_called, [True])
 
+    def test_full_prefill_metadata_clears_bidirectional_block_ids(self):
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend.attention_chunk_size = None
+        backend.page_size = 64
+        backend.max_kv_len = 256
+        backend.max_num_pages = 4
+        backend.use_sliding_window_kv_pool = False
+        backend.req_to_token = torch.zeros((4, 256), dtype=torch.int32)
+        backend.bidirectional_block_ids = torch.zeros((8,), dtype=torch.int32)
+        backend.bidirectional_sliding_layers_only = True
+
+        forward_batch = SimpleNamespace(
+            batch_size=2,
+            seq_lens=torch.tensor([16, 0], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([16, 0], dtype=torch.int64),
+            extend_seq_lens=torch.tensor([16, 0], dtype=torch.int64),
+            req_pool_indices=torch.tensor([1, 0], dtype=torch.int64),
+            out_cache_loc=torch.zeros((32,), dtype=torch.int64),
+            positions=torch.zeros((32,), dtype=torch.int64),
+        )
+        backend._init_full_cg_prefill_metadata(forward_batch, in_capture=True)
+        self.assertIsNone(backend.bidirectional_block_ids)
+        self.assertFalse(backend.bidirectional_sliding_layers_only)
+
+    def test_full_prefill_xpu_graph_zeros_nan_padded_attention_tail(self):
+        if not torch.xpu.is_available():
+            self.skipTest("torch.xpu not available")
+
+        from sglang.srt.layers.attention.graph_utils import _zero_padded_tokens
+        from sglang.srt.model_executor.runner_utils.prefill_graph import (
+            prefill_graph_scope,
+        )
+
+        device = torch.device("xpu:0")
+        bucket = 16
+        raw_gpu = torch.tensor([bucket], dtype=torch.int32, device=device)
+        out = torch.ones((bucket, 8), dtype=torch.bfloat16, device=device)
+
+        for _ in range(2):
+            with prefill_graph_scope(
+                full_graph=True,
+                raw_num_tokens=None,
+                zero_padded_tail=True,
+                raw_num_tokens_gpu=raw_gpu,
+            ):
+                _zero_padded_tokens(out, None)
+        torch.xpu.synchronize()
+
+        graph = torch.xpu.XPUGraph()
+        with (
+            torch.xpu.graph(graph),
+            prefill_graph_scope(
+                full_graph=True,
+                raw_num_tokens=None,
+                zero_padded_tail=True,
+                raw_num_tokens_gpu=raw_gpu,
+            ),
+        ):
+            _zero_padded_tokens(out, None)
+
+        # Simulate uninitialized graph-pool memory holding NaNs on replay.
+        out[:5].fill_(2.5)
+        out[5:].fill_(float("nan"))
+        raw_gpu.fill_(5)
+
+        graph.replay()
+        torch.xpu.synchronize()
+
+        self.assertTrue(torch.isfinite(out).all())
+        self.assertTrue(torch.all(out[:5] == 2.5).item())
+        self.assertTrue(torch.all(out[5:] == 0).item())
+
 
 if __name__ == "__main__":
     unittest.main()

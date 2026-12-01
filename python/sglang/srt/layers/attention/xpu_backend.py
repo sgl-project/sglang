@@ -1984,6 +1984,8 @@ class XPUAttentionBackend(AttentionBackend):
           sampling + integer division, matching decode metadata.
         """
         bs = forward_batch.batch_size
+        self.bidirectional_block_ids = None
+        self.bidirectional_sliding_layers_only = False
         if self.attention_chunk_size is not None:
             raise ValueError(
                 "Full prefill graph does not support models with "

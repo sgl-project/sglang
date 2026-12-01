@@ -266,5 +266,91 @@ class TestPrefillGraphRankBarrierBreaks(CustomTestCase):
         self.assertFalse(get_flags().dp.every_rank_reaches_rank_barrier)
 
 
+class TestFullPrefillGraphTailZeroingAndMultimodalGate(CustomTestCase):
+    def test_full_prefill_graph_zeros_padded_attention_tail_via_gpu_scalar(self):
+        from sglang.srt.layers.attention.graph_utils import _zero_padded_tokens
+        from sglang.srt.model_executor.runner_utils.prefill_graph import (
+            prefill_graph_scope,
+        )
+
+        raw_gpu = torch.tensor([5], dtype=torch.int32)
+        out_2d = torch.arange(32, dtype=torch.float32).view(8, 4)
+        out_2d[5:] = float("nan")
+        out_3d = torch.ones((8, 2, 4), dtype=torch.float32)
+        out_3d[5:] = float("inf")
+
+        with prefill_graph_scope(
+            full_graph=True,
+            raw_num_tokens=None,
+            zero_padded_tail=True,
+            raw_num_tokens_gpu=raw_gpu,
+        ):
+            _zero_padded_tokens(out_2d, None)
+            _zero_padded_tokens(out_3d, None)
+
+        self.assertTrue(torch.isfinite(out_2d).all())
+        self.assertTrue(torch.equal(out_2d[:5], torch.arange(20.0).view(5, 4)))
+        self.assertTrue(torch.all(out_2d[5:] == 0))
+        self.assertTrue(torch.isfinite(out_3d).all())
+        self.assertTrue(torch.all(out_3d[:5] == 1))
+        self.assertTrue(torch.all(out_3d[5:] == 0))
+
+        # When zero_padded_tail is False, tail remains untouched.
+        untouched = torch.full((4, 2), 9.0)
+        with prefill_graph_scope(
+            full_graph=True,
+            raw_num_tokens=None,
+            zero_padded_tail=False,
+            raw_num_tokens_gpu=torch.tensor([2], dtype=torch.int32),
+        ):
+            _zero_padded_tokens(untouched, None)
+        self.assertTrue(torch.all(untouched == 9.0))
+
+    def test_full_prefill_xpu_bidirectional_mm_routes_to_eager(self):
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._is_full_backend = True
+        runner._capture_req_slots = 4
+        runner.enable_lora = False
+        runner._capture_chunked_prefix = False
+        runner.prefill_backend_name = Backend.FULL
+        runner.has_mha_companion_layers = False
+        runner.prefer_eager_mixed_prefill = False
+        runner.capture_hidden_mode = CaptureHiddenMode.NULL
+        runner.capture_num_tokens = [64]
+        runner.max_context_size = None
+        runner.max_seq_len = None
+        runner.max_num_tokens = 64
+        runner._qwen_bcg_hc_sidechannel = False
+        runner._qwen_bcg_mtp_draft = False
+        runner._xpu_bidirectional_mm_prefill = True
+
+        mm_batch = SimpleNamespace(
+            batch_size=1,
+            input_embeds=None,
+            replace_embeds=None,
+            mm_inputs=[object()],
+            contains_mm_inputs=lambda: True,
+            forward_mode=ForwardMode.EXTEND,
+            global_forward_mode=None,
+            _original_forward_mode=None,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            global_num_tokens_cpu=None,
+            return_logprob=False,
+            input_ids=list(range(32)),
+            extend_prefix_lens_cpu=[0],
+            seq_lens_cpu=torch.tensor([32], dtype=torch.int64),
+            seq_lens=torch.tensor([32], dtype=torch.int64),
+        )
+        self.assertFalse(runner.can_run_graph(mm_batch))
+
+        text_batch = SimpleNamespace(**{**mm_batch.__dict__})
+        text_batch.mm_inputs = None
+        text_batch.contains_mm_inputs = lambda: False
+        self.assertTrue(runner.can_run_graph(text_batch))
+
+        runner._xpu_bidirectional_mm_prefill = False
+        self.assertTrue(runner.can_run_graph(mm_batch))
+
+
 if __name__ == "__main__":
     unittest.main()
