@@ -52,6 +52,9 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
             note_send_enqueued=MagicMock(),
         )
         manager.check_status = lambda room: manager.request_status[room]
+        manager._queue_transfer_chunk = partial(
+            MooncakeKVManager._queue_transfer_chunk, manager
+        )
         return manager, queued_rooms
 
     @staticmethod
