@@ -2522,7 +2522,8 @@ class Envs:
     SGLANG_OPT_INKLING2_EP_PARTIAL_COMBINE = EnvBool(True)
     # Run Inkling2's routed experts tensor-parallel across the MoE ranks (each rank
     # holds a slice of every expert) instead of the default expert parallelism;
-    # balanced by construction, which shortens small-batch decode. MXFP8 only. An
+    # balanced by construction, which shortens small-batch decode. MXFP8 only;
+    # measured on ROCm (gfx942), honoured on every platform. An
     # env var because ep_size 1 is also the field default, which the model override
     # cannot tell from an explicit --ep 1.
     SGLANG_OPT_INKLING2_MOE_TP = EnvBool(False)
