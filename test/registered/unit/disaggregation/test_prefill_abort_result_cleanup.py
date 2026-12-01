@@ -79,7 +79,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.tree_cache = Mock()
         self.request_retirer = release_only_retirer(self.tree_cache)
         self.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
-        self.send_kv_chunk = Mock()
+        self.send_kv = Mock()
         self.transfer_backend = TransferBackend.MOONCAKE
         self.disagg_prefill_bootstrap_queue = Mock()
         self.output_streamer = Mock()
@@ -155,7 +155,7 @@ def test_customized_info_failure_is_request_local(capacity, customized_info, err
         req.disagg_kv_sender.supports_host_tensor_indices = False
         req.disagg_kv_sender.get_max_transfer_tokens.return_value = None
 
-        scheduler._send_kv_chunk(req, last_chunk=True)
+        scheduler._send_kv(req, 1)
 
         if index == 0:
             assert isinstance(req.finished_reason, FINISH_ABORT)
@@ -181,7 +181,7 @@ def test_customized_info_failure_is_request_local(capacity, customized_info, err
         ),
         pytest.raises(RuntimeError, match="device failure"),
     ):
-        scheduler._send_kv_chunk(req, last_chunk=True)
+        scheduler._send_kv(req, 1)
 
 
 class TestPrefillCompleteResult(CustomTestCase):
@@ -238,7 +238,7 @@ class TestPrefillCompleteResult(CustomTestCase):
         req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
         sends_when_ready = []
         req.disagg_kv_sender.mark_prefill_complete.side_effect = lambda: (
-            sends_when_ready.append(scheduler.send_kv_chunk.call_count)
+            sends_when_ready.append(scheduler.send_kv.call_count)
         )
         move([req], scheduler.prefill_launched_reqs)
         with patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"):
@@ -251,7 +251,7 @@ class TestPrefillCompleteResult(CustomTestCase):
         scheduler.disagg_prefill_bootstrap_queue.init_sender.assert_called_once_with(
             req, decode_prefix_len=0
         )
-        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        scheduler.send_kv.assert_called_once_with(req)
         self.assertTrue(req.last_kv_chunk_armed)
         # Decode has not answered: the transfer poll finishes the bootstrap.
         self.assertTrue(req.pending_bootstrap)

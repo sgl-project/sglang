@@ -174,11 +174,11 @@ class TestAllocationIntegration(CustomTestCase):
             endpoint, msg = self.wire.popleft()
             ip, port = endpoint.removeprefix("tcp://").split(":")
             mgr = self.endpoints[(ip, int(port))]
-            if mgr is not self.decode:
+            if mgr.deferred_bootstrap is not None:
                 mgr._handle_bootstrap_message(msg)
                 continue
-            room, status, rank, reason = self.decode.parse_kv_status_message(msg)
-            self.decode.apply_prefill_status(
+            room, status, rank, reason = mgr.parse_kv_status_message(msg)
+            mgr.apply_prefill_status(
                 bootstrap_room=room,
                 status=status,
                 prefill_rank=rank,
@@ -207,13 +207,16 @@ class TestAllocationIntegration(CustomTestCase):
     def sender(self, room=1):
         return MooncakeKVSender(self.prefill, "prefill:8998", room)
 
-    def receiver(self, room=1, policy="prefill_complete", stages=None):
+    def receiver(
+        self, room=1, policy="prefill_complete", stages=None, decode=None, fan_in=1
+    ):
         stages = stages or [self.prefill]
-        receiver = MooncakeKVReceiver(self.decode, "prefill:8998", room)
+        decode = decode or self.decode
+        receiver = MooncakeKVReceiver(decode, "prefill:8998", room)
         receiver.bootstrap_infos = [
             {"rank_ip": mgr.local_ip, "rank_port": mgr.rank_port} for mgr in stages
         ]
-        self.decode.prefill_info_table = {
+        decode.prefill_info_table = {
             receiver.bootstrap_addr: PrefillServerInfo(
                 attn_tp_size=1,
                 attn_cp_size=1,
@@ -227,7 +230,7 @@ class TestAllocationIntegration(CustomTestCase):
                 target_tp_ranks=[0],
                 target_cp_ranks=[0],
                 target_pp_ranks=list(range(len(stages))),
-                required_dst_info_num=1,
+                required_dst_info_num=fan_in,
                 required_prefill_response_num=len(stages),
             )
         }
@@ -252,6 +255,20 @@ class TestAllocationIntegration(CustomTestCase):
         sender.mark_prefill_complete()
         self.flush()
         self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+
+    def test_decode_ranks_pulling_one_prefill_rank_all_admit(self):
+        """Decode DCP ranks sharing a prefill rank all hear the room's readiness."""
+        second = self.manager("decode", 3)
+        self.endpoints[("decode", 3)] = second
+        sender = self.sender()
+        receivers = [
+            self.receiver(decode=mgr, fan_in=2) for mgr in (self.decode, second)
+        ]
+        self.flush()
+        sender.mark_prefill_complete()
+        self.flush()
+        for receiver in receivers:
+            self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
 
     def test_shared_receive_wrapper_preserves_native_abort_and_metadata(self):
         sender = self.sender()
@@ -344,6 +361,19 @@ class TestAllocationIntegration(CustomTestCase):
             CommonKVReceiver.init(receiver, 0)
         self.assertEqual(receiver.conclude_state, KVPoll.Failed)
         self.assertIn("policy mismatch", self.decode.failure_records[1])
+        setup.assert_not_called()
+
+    def test_peer_with_dummy_prefill_ranks_fails_request(self):
+        """An MLA prefill wider than decode has dummy ranks that never report Success."""
+        receiver = self.receiver()
+        info = self.decode.prefill_info_table[receiver.bootstrap_addr]
+        info.attn_tp_size, info.target_tp_ranks = 2, [0, 1]
+        with patch.object(receiver, "_setup_bootstrap_infos") as setup:
+            CommonKVReceiver.init(receiver, 0)
+        self.assertEqual(receiver.conclude_state, KVPoll.Failed)
+        self.assertIn(
+            "at least the prefill attention TP", self.decode.failure_records[1]
+        )
         setup.assert_not_called()
 
     def test_scheduler_does_not_reserve_request_rows_for_unready_prefill(self):
@@ -602,7 +632,7 @@ class TestAllocationIntegration(CustomTestCase):
         move(reqs, scheduler.disagg_prefill_transfer_queue)
         scheduler.attn_cp_cpu_group = scheduler.attn_tp_cpu_group = object()
         scheduler.output_streamer = Mock()
-        scheduler.send_kv_chunk = Mock()
+        scheduler.send_kv = Mock()
         enter_scope(
             self,
             patch(
@@ -644,11 +674,11 @@ class TestAllocationIntegration(CustomTestCase):
         )
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
         self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
-        scheduler.send_kv_chunk.assert_not_called()
+        scheduler.send_kv.assert_not_called()
         # This is the existing metadata-received transition, not readiness.
         self.prefill.update_status(1, KVPoll.WaitingForInput)
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
-        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        scheduler.send_kv.assert_called_once_with(req)
         self.assertFalse(req.pending_bootstrap)
 
     def receive_on_bootstrap_thread(self, mgr, msg):
@@ -700,8 +730,8 @@ class TestAllocationIntegration(CustomTestCase):
             token_to_kv_pool_allocator=SimpleNamespace(page_size=1)
         )
         scheduler.disagg_prefill_bootstrap_queue = bootstrap_queue
-        scheduler.send_kv_chunk = Mock(
-            side_effect=lambda r, last_chunk: r.disagg_kv_sender.send(
+        scheduler.send_kv = Mock(
+            side_effect=lambda r: r.disagg_kv_sender.send(
                 np.arange(r.start_send_idx, len(r.origin_input_ids), dtype=np.int32)
             )
         )
@@ -730,7 +760,7 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
         self.assertFalse(req.pending_bootstrap)
         req.time_stats.set_bootstrap_done_time.assert_called_once_with()
-        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        scheduler.send_kv.assert_called_once_with(req)
         self.assertEqual(len(puts), 1)
 
     def test_transfer_info_before_arming_queues_from_the_scheduler(self):
@@ -752,7 +782,7 @@ class TestAllocationIntegration(CustomTestCase):
 
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
         self.assertFalse(req.pending_bootstrap)
-        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        scheduler.send_kv.assert_called_once_with(req)
 
     def armed_after_fire(self):
         """Arm a parked request, then let decode's transfer info start its
@@ -778,7 +808,7 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [req])
         self.assertFalse(req.pending_bootstrap)
         scheduler.request_retirer.release.assert_called_once()
-        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        scheduler.send_kv.assert_called_once_with(req)
         self.assertEqual(len(puts), 1)
 
     def test_armed_request_whose_first_poll_after_the_fire_is_transferring(self):
@@ -787,7 +817,7 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
         self.assertFalse(req.pending_bootstrap)
         self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
-        scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+        scheduler.send_kv.assert_called_once_with(req)
         self.assertEqual(len(puts), 1)
 
     def fail_after_arming(self, fail, deliver_info=True):
@@ -1172,7 +1202,7 @@ class TestAllocationIntegration(CustomTestCase):
         )
         self.pp_step(schedulers)
         for scheduler, req in zip(schedulers, reqs):
-            scheduler.send_kv_chunk.assert_not_called()
+            scheduler.send_kv.assert_not_called()
             self.assertTrue(req.pending_bootstrap)
             # The queued request is admitted on the same shared poll.
             self.assertEqual([r.rid for r in scheduler.waiting_queue], ["queued"])
@@ -1186,7 +1216,7 @@ class TestAllocationIntegration(CustomTestCase):
         )
         self.pp_step(schedulers)
         for scheduler, req in zip(schedulers, reqs):
-            scheduler.send_kv_chunk.assert_called_once_with(req, last_chunk=True)
+            scheduler.send_kv.assert_called_once_with(req)
             self.assertFalse(req.pending_bootstrap)
             self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
 
@@ -1202,7 +1232,7 @@ class TestAllocationIntegration(CustomTestCase):
         for scheduler, req in zip(schedulers, reqs):
             scheduler.handle_bootstrap_failure.assert_called_once_with(req)
             self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [])
-            scheduler.send_kv_chunk.assert_not_called()
+            scheduler.send_kv.assert_not_called()
 
     def test_pp_stage_local_bootstrap_failure_drops_waiting_prefill_everywhere(self):
         """Under PP no stage-local poll may drop a waiting request, so without the
@@ -1241,7 +1271,7 @@ class TestAllocationIntegration(CustomTestCase):
             self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
         self.assertEqual(self.pp_syncs, [])
         scheduler.handle_bootstrap_failure.assert_not_called()
-        scheduler.send_kv_chunk.assert_not_called()
+        scheduler.send_kv.assert_not_called()
         self.assertTrue(req.pending_bootstrap)
         self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [req])
 
