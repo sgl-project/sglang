@@ -449,6 +449,7 @@ class ZImageAttention(nn.Module):
         *,
         num_tokens: int,
         rope_cos_sin_cache: Optional[torch.Tensor],
+        rope_positions: Optional[torch.Tensor],
         attn_mask: Optional[torch.Tensor],
         attn_mask_meta: Optional[dict],
         num_replicated_prefix: int,
@@ -468,6 +469,7 @@ class ZImageAttention(nn.Module):
             # tokens, so a cache with one row per token is indexed by token.
             and rope_cos_sin_cache is not None
             and rope_cos_sin_cache.shape == (num_tokens, self.head_dim)
+            and (rope_positions is None or rope_positions.shape[0] == num_tokens)
             and attn_mask is None
             and attn_mask_meta is None
             and num_replicated_prefix == 0
@@ -476,6 +478,8 @@ class ZImageAttention(nn.Module):
             and not skip_sequence_parallel_override
             and not self.attn.skip_sequence_parallel
             and get_ring_parallel_world_size() == 1
+            # The Triton pack has no autograd.
+            and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
             and not torch.cuda.is_current_stream_capturing()
             and not is_in_breakable_cuda_graph()
@@ -508,7 +512,7 @@ class ZImageAttention(nn.Module):
             padded_heads=self.local_num_heads
             + (-self.local_num_heads % get_ulysses_parallel_world_size()),
             batch_size=q.shape[0],
-            # Matches the rounding of the fused QK-norm RoPE kernel it replaces.
+            # Keep Q/K in fp32 from the norm to the rotated output.
             round_norm_before_rope=False,
         )
 
@@ -560,6 +564,7 @@ class ZImageAttention(nn.Module):
             if self._can_exchange_qkv_with_norm_rope(
                 num_tokens=q.shape[0] * q.shape[1],
                 rope_cos_sin_cache=rope_cos_sin_cache,
+                rope_positions=rope_positions,
                 attn_mask=attn_mask,
                 attn_mask_meta=attn_mask_meta,
                 num_replicated_prefix=num_replicated_prefix,
