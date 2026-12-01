@@ -593,7 +593,10 @@ class MoeFlags(_FlagGroupBase):
 
     a2a_backend: Any = None
     runner_backend: Any = None
+    # Whether the user passed runner_backend; swapped with it for the draft.
+    runner_backend_explicit: bool = False
     speculative_runner_backend: Any = None
+    speculative_runner_backend_explicit: bool = False
     speculative_a2a_backend: Any = None
     deepep_mode: Any = None
     deepep_config: str | None = None
@@ -626,9 +629,12 @@ class DpFlags(_FlagGroupBase):
     # gather/scatter helpers, whose captured geometry needs one shared bucket.
     capturing_prefill_graph: bool = False
     prefill_graph_has_dp_gather: bool = False
-    # Set during prefill-graph capture by breaks that capture graphs of their own
-    # behind TP-group barriers; every DP rank must then take the same path.
-    prefill_graph_has_rank_barrier: bool = False
+    # Set during prefill-graph capture, for the shape being captured, by breaks
+    # that capture graphs of their own behind TP-group barriers.
+    prefill_graph_shape_has_rank_barrier: bool = False
+    # Set while every DP rank's prefill graph reaches those breaks this step,
+    # the only time they may capture: a rank that skips them never arrives.
+    every_rank_reaches_rank_barrier: bool = False
     # This process's slot in the target's DP sync while a draft scope narrows
     # attention; dp_gather_width() also reads it as the in-scope marker.
     scoped_gather_slot: Optional[int] = None
@@ -1872,6 +1878,7 @@ _PLATFORM_PROBES: Dict[str, str] = {
     "is_sm110": "is_sm110_supported",
     "is_sm120": "is_sm120_supported",
     "is_blackwell": "is_blackwell_supported",
+    "is_integrated_gpu": "is_integrated_gpu",
     "is_gfx95": "is_gfx95_supported",
     "is_hopper_with_cuda_12_3": "is_hopper_with_cuda_12_3",
     "has_amx": "cpu_has_amx_support",
