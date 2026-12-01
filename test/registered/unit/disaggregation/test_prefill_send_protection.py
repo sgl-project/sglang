@@ -10,7 +10,7 @@ import torch
 
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -96,7 +96,7 @@ def _drive(
     backend, chunk_ends, *, sibling, swa_size=128, unpublished=False, skip_insert=False
 ):
     pool = ReqToTokenPool(
-        size=4, max_context_len=128, device="cpu", enable_memory_saver=False
+        size=4, row_width=128, device="cpu", enable_memory_saver=False
     )
     kv = SWAKVPool(
         size=256,

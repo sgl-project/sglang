@@ -110,73 +110,6 @@ def _pp_held_key(bootstrap_room: int) -> str:
     return f"held:{bootstrap_room}"
 
 
-class _PPStagingOutstanding(defaultdict):
-    """_staging_outstanding under PP: also replicates whether each live room's
-    Success is held, because PP0 decides the release for every stage. Every
-    mutator syncs the rooms it touches."""
-
-    def __init__(self, kv_mgr: CommonKVManager):
-        super().__init__(int)
-        self._kv_mgr = kv_mgr
-        self._lock = threading.RLock()
-
-    def __setitem__(self, room: int, count: int) -> None:
-        with self._lock:
-            super().__setitem__(room, count)
-            self._sync(room)
-
-    def __delitem__(self, room: int) -> None:
-        with self._lock:
-            super().__delitem__(room)
-            self._sync(room)
-
-    def pop(self, room: int, *default):
-        with self._lock:
-            value = super().pop(room, *default)
-            self._sync(room)
-            return value
-
-    def setdefault(self, room: int, default: int = 0) -> int:
-        with self._lock:
-            value = super().setdefault(room, default)
-            self._sync(room)
-            return value
-
-    def update(self, *args, **kwargs) -> None:
-        with self._lock:
-            counts = dict(*args, **kwargs)
-            super().update(counts)
-            for room in counts:
-                self._sync(room)
-
-    def __ior__(self, other):
-        self.update(other)
-        return self
-
-    def popitem(self):
-        with self._lock:
-            room, count = super().popitem()
-            self._sync(room)
-            return room, count
-
-    def clear(self) -> None:
-        with self._lock:
-            rooms = list(self)
-            super().clear()
-            for room in rooms:
-                self._sync(room)
-
-    def _sync(self, room: int) -> None:
-        store = self._kv_mgr.request_status
-        # Staging chunks are counted only after the room's status exists, and a
-        # cleared room drops its held key with its status.
-        if room not in store:
-            return
-        held = int(self._kv_mgr.staging_holds_success(room))
-        if store.get(_pp_held_key(room)) != held:
-            store[_pp_held_key(room)] = held
-
-
 class KVTransferError(Exception):
     def __init__(
         self,
@@ -383,6 +316,7 @@ class CommonKVManager(BaseKVManager):
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
+    _status_lock = threading.Lock()
 
     # Wire layout of the prefill->decode terminal status message. The legacy
     # layout (mooncake, and ascend which inherits it) is three untagged frames
@@ -431,6 +365,11 @@ class CommonKVManager(BaseKVManager):
         self.exchange_aux_item_lens = self.customized_info_enabled or (
             get_disagg().disaggregation_max_top_logprobs_num
             != MetadataBuffers.DEFAULT_TOP_LOGPROBS_NUM
+        )
+        # Decode reports this at registration: with a radix cache it reuses
+        # draft KV beyond the sliding window, so prefill must send all of it.
+        self.decode_enable_radix_cache = (
+            get_disagg().disaggregation_decode_enable_radix_cache
         )
         self.kv_cache_dtype_str = args.kv_cache_dtype_str
         self.kv_layout = args.kv_layout
@@ -522,13 +461,17 @@ class CommonKVManager(BaseKVManager):
         logger.debug(f"kv manager bind to {self.local_ip}:{self.rank_port}")
 
         self.request_status: Union[Dict[int, KVPoll], PPConsensusStore] = {}
+        self._status_lock = threading.Lock()
         self._socket_cache: Dict[str, zmq.Socket] = {}
         self._monitor_cache: Dict[str, zmq.Socket] = {}
         self._socket_send_locks: Dict[str, threading.Lock] = {}
         self._socket_lock = threading.Lock()
         self.failure_records: Dict[int, str] = {}
         self.failure_lock = threading.Lock()
-        self._staging_outstanding: Dict[int, int] = defaultdict(int)
+        # Change only through _add_staging_outstanding / _pop_staging_outstanding:
+        # under PP they also sync the room's held flag, under _staging_lock.
+        self._staging_outstanding: Dict[int, int] = {}
+        self._staging_lock = threading.Lock()
         self._deferred_ack_targets: Dict[int, Dict[Tuple[str, int], AckTarget]] = {}
         # A poisoned room has a permanently outstanding transfer whose backend
         # can no longer prove quiescent. A new room lifecycle clears this state.
@@ -573,7 +516,6 @@ class CommonKVManager(BaseKVManager):
                 self.request_status = PPConsensusStore(
                     self.pp_size, self.pp_rank, self.pp_group
                 )
-                self._staging_outstanding = _PPStagingOutstanding(self)
             # If a timeout happens on the prefill side, it means prefill instances
             # fail to receive the KV indices from the decode instance of this request.
             # These timeout requests should be aborted to release the tree cache.
@@ -637,8 +579,7 @@ class CommonKVManager(BaseKVManager):
         every CP rank holds the same state. When all CP ranks transfer their KV
         shards, only rank 0 needs to send that state. Cache layer split is the
         exception because each CP rank owns different state layers. Page-sharded
-        DSA indexer state likewise needs every owner; Mooncake filters its page
-        lists before transfer instead of suppressing whole ranks.
+        DSA indexer state likewise needs every owner to send its own pages.
         """
         return (
             self.attn_cp_size > 1
@@ -647,6 +588,21 @@ class CommonKVManager(BaseKVManager):
             and not get_parallel().enable_cp_tp_group_sharing
             and getattr(self, "kv_shard_size", 1) <= 1
         )
+
+    def _prepare_sharded_dsa_indices(self, src_indices, dst_indices):
+        """Pair target/draft indexer pages before narrowing to this owner."""
+        if len(src_indices) != len(dst_indices):
+            raise RuntimeError(
+                "Sharded DSA state page count mismatch: "
+                f"prefill={len(src_indices)}, dst={len(dst_indices)}"
+            )
+        local_indices, positions = filter_kv_indices_for_shard_rank(
+            kv_indices=np.asarray(src_indices, dtype=np.int32),
+            index_slice=slice(0, len(src_indices)),
+            shard_rank=self.kv_shard_rank,
+            shard_size=self.kv_shard_size,
+        )
+        return local_indices, np.asarray(dst_indices, dtype=np.int32)[positions]
 
     # The three helpers below hold under ``kv_shard_state_peer_only`` only;
     # callers check that flag first, so unsharded transfers read nothing new.
@@ -786,18 +742,28 @@ class CommonKVManager(BaseKVManager):
     def check_status_pp_release(self, bootstrap_room: int) -> KVPoll:
         """PP0 only. Like check_status_pp_consensus, but a room concludes only
         once every stage has concluded and no stage holds Success for staging,
-        so no stage frees pages its own transfer still uses."""
+        so no stage frees pages its own transfer still uses. A failure after stage
+        0 committed the room waits too, since decode may recompute into it."""
         statuses = self.request_status.collect(bootstrap_room)
         if any(status is None for status in statuses):
             return KVPoll.Bootstrapping
         pending = [s for s in statuses if s not in (KVPoll.Success, KVPoll.Failed)]
         if pending:
             return min(pending)
-        if min(statuses) == KVPoll.Success and any(
-            self.request_status.collect(_pp_held_key(bootstrap_room))
-        ):
+        # prefill_complete sends each stage one last chunk, so a stage's held key
+        # clears when its worker ends the room's cleanup, or was never set.
+        if (
+            min(statuses) == KVPoll.Success or self._room_awaits_release(bootstrap_room)
+        ) and any(self.request_status.collect(_pp_held_key(bootstrap_room))):
             return KVPoll.Transferring
         return min(statuses)
+
+    def _room_awaits_release(self, bootstrap_room: int) -> bool:
+        # Decode recomputes into a room only after every stage's Success, and
+        # this stage commits its own before telling decode.
+        return self.deferred_bootstrap is not None and (
+            self.deferred_bootstrap.awaits_release(bootstrap_room)
+        )
 
     def staging_holds_success(self, bootstrap_room: int) -> bool:
         # With deferred allocation, also wait for worker cleanup (the zero
@@ -805,6 +771,42 @@ class CommonKVManager(BaseKVManager):
         return self._staging_outstanding.get(bootstrap_room, 0) > 0 or (
             self.defer_decode_allocation and bootstrap_room in self._staging_outstanding
         )
+
+    def _add_staging_outstanding(
+        self, room: int, delta: int, *, if_counted: bool = False
+    ) -> int:
+        """Add delta to the room's count of staging chunks dequeued and not yet
+        finished, and return the new count. A room not counted yet starts at 0,
+        or, with if_counted, stays uncounted (returns 0)."""
+        pp = isinstance(self.request_status, PPConsensusStore)
+        with self._staging_lock if pp else nullcontext():
+            count = self._staging_outstanding.get(room)
+            if count is None and if_counted:
+                return 0
+            count = (count or 0) + delta
+            self._staging_outstanding[room] = count
+            if pp:
+                self._sync_staging_held(room)
+        return count
+
+    def _pop_staging_outstanding(self, room: int) -> None:
+        pp = isinstance(self.request_status, PPConsensusStore)
+        with self._staging_lock if pp else nullcontext():
+            self._staging_outstanding.pop(room, None)
+            if pp:
+                self._sync_staging_held(room)
+
+    def _sync_staging_held(self, room: int) -> None:
+        """PP only: PP0 decides the release for every stage, so each stage
+        replicates whether it holds the room's Success for staging."""
+        store = self.request_status
+        # Staging chunks are counted only after the room's status exists, and a
+        # cleared room drops its held key with its status.
+        if room not in store:
+            return
+        held = int(self.staging_holds_success(room))
+        if store.get(_pp_held_key(room)) != held:
+            store[_pp_held_key(room)] = held
 
     def check_peer_aux_buffer_count(self, peer: str, num_remote: int) -> None:
         """Aux (metadata) buffers pair up positionally, so a peer that
@@ -880,36 +882,31 @@ class CommonKVManager(BaseKVManager):
             )
 
     def update_status(self, bootstrap_room: int, status: KVPoll):
-        current = self.request_status.get(bootstrap_room)
-        if current is None:
-            # The room does not exist yet, or clear() already popped it. Only a
-            # request's opening status may create it: Bootstrapping normally, or
-            # WaitingForInput for a dummy CP rank (see CommonKVSender.__init__).
-            # Anything else would resurrect a concluded room and pollute a later
-            # request that reuses the same bootstrap_room.
-            if status in (KVPoll.Bootstrapping, KVPoll.WaitingForInput):
-                # A new room lifecycle drops deferred-ACK state left by the
-                # previous request that used this bootstrap_room.
-                self._deferred_ack_targets.pop(bootstrap_room, None)
-                self._deferred_ack_poisoned_rooms.discard(bootstrap_room)
-                self._staging_outstanding.pop(bootstrap_room, None)
-                self._forget_sends(bootstrap_room)
-                if isinstance(self.request_status, PPConsensusStore):
-                    self.request_status.pop(_pp_held_key(bootstrap_room), None)
-                self.request_status[bootstrap_room] = status
-            return
-        if status == KVPoll.Failed:
+        # Bootstrap thread and scheduler thread can both open the same room.
+        with self._status_lock:
+            current = self.request_status.get(bootstrap_room)
+            if current is None:
+                # Only an opening status may create a room; anything else would
+                # resurrect a cleared one. A new room drops stale deferred-ACK state.
+                if status in (KVPoll.Bootstrapping, KVPoll.WaitingForInput):
+                    self._deferred_ack_targets.pop(bootstrap_room, None)
+                    self._deferred_ack_poisoned_rooms.discard(bootstrap_room)
+                    self._pop_staging_outstanding(bootstrap_room)
+                    self._forget_sends(bootstrap_room)
+                    if isinstance(self.request_status, PPConsensusStore):
+                        self.request_status.pop(_pp_held_key(bootstrap_room), None)
+                    self.request_status[bootstrap_room] = status
+                return
+            if status != KVPoll.Failed:
+                if current != KVPoll.Failed:
+                    # Failed is terminal and sorts lowest, so max() must not see it.
+                    self.request_status[bootstrap_room] = max(current, status)
+                return
             self.request_status[bootstrap_room] = KVPoll.Failed
-            if self.deferred_bootstrap is not None:
-                self._notify_bootstrap(
-                    bootstrap_room, self.deferred_bootstrap.fail(bootstrap_room)
-                )
-            return
-        if current == KVPoll.Failed:
-            # Failed is terminal. It also sorts lowest, so the max() below would
-            # happily promote it back to Transferring or Success.
-            return
-        self.request_status[bootstrap_room] = max(current, status)
+            if self.deferred_bootstrap is None:
+                return
+            notification = self.deferred_bootstrap.fail(bootstrap_room)
+        self._notify_bootstrap(bootstrap_room, notification)
 
     def send_record(self, bootstrap_room: int) -> SendRecord:
         """The room's send record, created by its first send (scheduler
@@ -947,11 +944,11 @@ class CommonKVManager(BaseKVManager):
     def _notify_bootstrap(self, room: int, notification: BootstrapNotification) -> None:
         if notification is None:
             return
-        endpoint, failed = notification
+        endpoints, failed = notification
         # Use the normal status channel; readiness does not authorize writes.
         # No room-table lock is held while sending to a potentially dead peer.
         self.send_kv_status_message(
-            targets=[endpoint],
+            targets=endpoints,
             bootstrap_room=room,
             status=KVPoll.Failed if failed else KVPoll.WaitingForInput,
             failure_reason="Prefill bootstrap failed" if failed else None,
@@ -965,17 +962,18 @@ class CommonKVManager(BaseKVManager):
         try:
             room = int(msg[1])
             endpoint = (msg[2].decode("ascii"), int(msg[3]))
+            fan_in = int(msg[4]) if msg[0] == b"BOOTSTRAP" and len(msg) > 4 else 1
         except (IndexError, ValueError, UnicodeDecodeError):
             logger.warning("Dropping malformed bootstrap control message")
             return True
         if msg[0] == b"BOOTSTRAP":
             self._notify_bootstrap(
-                room, self.deferred_bootstrap.register(room, endpoint)
+                room, self.deferred_bootstrap.register(room, endpoint, fan_in=fan_in)
             )
             return True
         # Retain cancellation even if it beats source creation. Let the backend
         # process ABORT normally as well, including ACK/draining after allocation.
-        self.deferred_bootstrap.fail(room)
+        self.deferred_bootstrap.cancel(room)
         if room in self.request_status and self.request_status[room] != KVPoll.Success:
             self.update_status(room, KVPoll.Failed)
         return False
@@ -1156,10 +1154,18 @@ class CommonKVManager(BaseKVManager):
         if targets is None:
             targets = self._room_notify_targets(bootstrap_room)
         self.update_status(bootstrap_room, status)
-        if status == KVPoll.Success and self.deferred_bootstrap is not None:
-            # Success permits decode to reuse the room after true retraction.
-            # Publish it from sender.clear(), after worker and scheduler cleanup.
-            return status
+        # Commit before decode hears it, so a retraction recompute of this room
+        # waits for the sender's release (see PrefillBootstrapQueue.add); a
+        # failure that won the race owns decode's notification instead.
+        if (
+            status == KVPoll.Success
+            and self.deferred_bootstrap is not None
+            and not self.deferred_bootstrap.conclude(bootstrap_room)
+        ):
+            # cancel() marks only the room table; fail the request too, before
+            # this worker's cleanup lets the scheduler latch Success.
+            self.update_status(bootstrap_room, KVPoll.Failed)
+            return KVPoll.Failed
         self.send_kv_status_message(
             targets=targets,
             bootstrap_room=bootstrap_room,
@@ -1199,7 +1205,8 @@ class CommonKVManager(BaseKVManager):
             logger.debug("Dropping late status for cleared room %s", bootstrap_room)
             return
         if status == KVPoll.WaitingForInput and self.defer_decode_allocation:
-            # The policy currently requires one authoritative prefill rank.
+            # Any prefill rank's readiness admits the room: each PP stage sends
+            # its readiness before its own Success on the same socket.
             # Do not mix this notification into the transfer-success counter.
             self.update_status(bootstrap_room, KVPoll.WaitingForInput)
             return
@@ -1623,14 +1630,23 @@ class CommonKVManager(BaseKVManager):
                 f"Both servers must use the same --kv-cache-dtype value."
             )
 
+        minimax_state_types = set(getattr(self.kv_args, "state_types", ())) & {
+            StateType.MINIMAX_INDEX_K,
+            StateType.MINIMAX_DENSE_KV,
+        }
         if (
-            StateType.MINIMAX_INDEX_K in getattr(self.kv_args, "state_types", ())
+            minimax_state_types
             and info.attn_tp_size != self.attn_tp_size
+            and (
+                not self.kv_args.main_kv_page_row
+                or StateType.MINIMAX_DENSE_KV in minimax_state_types
+            )
         ):
-            # MiniMax main KV pages are head-major page rows and its index state
-            # is replicated per rank; neither can be resliced by attention head.
+            # Only the NVFP4 page-row main KV has a head-sliced sender; dense KV
+            # state is a compacted layer list with no per-head split.
             raise RuntimeError(
-                "MiniMax sparse PD requires matching attention TP sizes: "
+                "MiniMax sparse PD with different attention TP sizes needs the "
+                "NVFP4 page-row KV pool and no dense layers: "
                 f"prefill={info.attn_tp_size}, decode={self.attn_tp_size}."
             )
 
@@ -2565,9 +2581,21 @@ class CommonKVSender(BaseKVSender):
     ):
         self._transfer_num_kv_indices += len(kv_indices)
         if state_indices:
-            for component_indices in state_indices:
-                if component_indices is not None:
-                    self._transfer_num_state_indices += len(component_indices)
+            for i, indices in enumerate(state_indices):
+                if indices is None:
+                    continue
+                if (
+                    self.kv_mgr.kv_shard_size > 1
+                    and self.kv_mgr.kv_args.state_types[i] == StateType.DSA
+                ):
+                    # Both workers receive logical indexer pages but only send
+                    # pages owned by this rank.
+                    self._transfer_num_state_indices += np.count_nonzero(
+                        np.asarray(indices) % self.kv_mgr.kv_shard_size
+                        == self.kv_mgr.kv_shard_rank
+                    )
+                else:
+                    self._transfer_num_state_indices += len(indices)
 
     def _prepare_send_indices(
         self,
@@ -2660,10 +2688,24 @@ class CommonKVSender(BaseKVSender):
         return self._poll_with_status(self.kv_mgr.check_status_pp_consensus)
 
     def poll_pp_release(self) -> KVPoll:
+        if (
+            self.conclude_state == KVPoll.Failed
+            and self._owns_bootstrap_room
+            and self.kv_mgr._room_awaits_release(self.bootstrap_room)
+            and self.kv_mgr.check_status_pp_release(self.bootstrap_room)
+            not in (KVPoll.Success, KVPoll.Failed)
+        ):
+            # Stage 0's own abort after its commit cached Failed; the release
+            # still waits for every stage as an uncached one does. Each stage
+            # replicates its held key ahead of its Success, so a stale view
+            # reads as pending or held.
+            return KVPoll.Transferring
         return self._poll_with_status(self.kv_mgr.check_status_pp_release)
 
     def _poll_with_status(self, check_status) -> KVPoll:
         if self.conclude_state is not None:
+            if self._concluded_room_in_worker_cleanup():
+                return KVPoll.Transferring
             return self.conclude_state
 
         if self.bootstrap_room in self.kv_mgr.request_status:
@@ -2691,6 +2733,18 @@ class CommonKVSender(BaseKVSender):
                 )
             self.trace_ctx.trace_req_finish()
         return status
+
+    def _concluded_room_in_worker_cleanup(self) -> bool:
+        """An abort after the worker's Success caches Failed, yet releasing the
+        room must still wait for the worker's room-keyed cleanup, as the Success
+        path does; a recompute reusing the room would otherwise lose its state."""
+        deferred = self.kv_mgr.deferred_bootstrap
+        return (
+            deferred is not None
+            and self._owns_bootstrap_room
+            and self.bootstrap_room in self.kv_mgr._staging_outstanding
+            and deferred.awaits_release(self.bootstrap_room)
+        )
 
     def _check_bootstrap_timeout(self) -> Optional[KVPoll]:
         start = (
@@ -2732,9 +2786,17 @@ class CommonKVSender(BaseKVSender):
             status = self.kv_mgr.request_status.get(self.bootstrap_room)
             if status in (KVPoll.Success, KVPoll.Failed):
                 self.conclude_state = status
-        self.kv_mgr.request_status.pop(self.bootstrap_room, None)
-        if isinstance(self.kv_mgr.request_status, PPConsensusStore):
-            self.kv_mgr.request_status.pop(_pp_held_key(self.bootstrap_room), None)
+        # Serialized with update_status and, under PP, the staging counter's _sync
+        # (same lock order), so neither writes the room back after the pop.
+        with self.kv_mgr._status_lock:
+            if isinstance(self.kv_mgr.request_status, PPConsensusStore):
+                with self.kv_mgr._staging_lock:
+                    self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+                    self.kv_mgr.request_status.pop(
+                        _pp_held_key(self.bootstrap_room), None
+                    )
+            else:
+                self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self._retire_sends()
         self.kv_mgr.req_to_decode_prefix_len.pop(self.bootstrap_room, None)
         self.kv_mgr.transfer_infos.pop(self.bootstrap_room, None)
@@ -2749,14 +2811,8 @@ class CommonKVSender(BaseKVSender):
             for key in list(staging_ctx.prefetch_requested):
                 if key[0] == self.bootstrap_room:
                     staging_ctx.prefetch_requested.discard(key)
-        if notification is not None:
-            endpoint, failed = notification
-            self.kv_mgr.send_kv_status_message(
-                targets=[endpoint],
-                bootstrap_room=self.bootstrap_room,
-                status=KVPoll.Failed if failed else KVPoll.Success,
-                failure_reason="Prefill bootstrap failed" if failed else None,
-            )
+        # Only a failure: the transfer worker already sent Success.
+        self.kv_mgr._notify_bootstrap(self.bootstrap_room, notification)
 
     def failure_exception(self):
         self.conclude_state = KVPoll.Failed
@@ -2777,6 +2833,20 @@ class CommonKVSender(BaseKVSender):
 
     def abort(self):
         if self.kv_mgr.deferred_bootstrap is not None and not self._owns_bootstrap_room:
+            return
+        # A landed transfer stays Success. A nonzero count means a chunk can still
+        # fail; with deferred allocation the entry itself means the worker is still
+        # cleaning up and poll() reports Transferring, so the request fails here
+        # while decode keeps the Success the worker sent.
+        outstanding = self.kv_mgr._staging_outstanding
+        if (
+            self.kv_mgr.request_status.get(self.bootstrap_room) == KVPoll.Success
+            and outstanding.get(self.bootstrap_room, 0) == 0
+            and not (
+                self.kv_mgr.defer_decode_allocation
+                and self.bootstrap_room in outstanding
+            )
+        ):
             return
         self.kv_mgr.record_failure(
             self.bootstrap_room,
@@ -2857,10 +2927,16 @@ class CommonKVReceiver(BaseKVReceiver):
                 f"prefill={info.decode_allocation_policy}, decode={policy}. "
                 "Set --disaggregation-decode-allocation-policy identically on both roles."
             )
-        elif policy == "prefill_complete" and (
-            info.attn_tp_size != 1 or info.attn_cp_size != 1 or info.pp_size != 1
+        elif policy == "prefill_complete" and info.attn_cp_size != 1:
+            reason = "prefill_complete requires peer attention CP1"
+        elif policy == "prefill_complete" and info.required_prefill_response_num != (
+            len(info.target_tp_ranks) * len(info.target_pp_ranks)
         ):
-            reason = "prefill_complete requires peer attention TP1/CP1/PP1"
+            # A recompute reuses the room only after every registered rank concludes.
+            reason = (
+                "prefill_complete requires decode attention TP of at least the "
+                "prefill attention TP for MLA models"
+            )
         if reason is not None:
             self.kv_mgr.record_failure(self.bootstrap_room, reason)
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
@@ -2903,6 +2979,7 @@ class CommonKVReceiver(BaseKVReceiver):
                             str(self.bootstrap_room).encode("ascii"),
                             self.kv_mgr.local_ip.encode("ascii"),
                             str(self.kv_mgr.rank_port).encode("ascii"),
+                            str(self.required_dst_info_num).encode("ascii"),
                         ]
                     )
         except zmq.ZMQError:
@@ -3257,7 +3334,8 @@ class CommonKVReceiver(BaseKVReceiver):
             self.conclude_state = (
                 status if status in (KVPoll.Success, KVPoll.Failed) else KVPoll.Failed
             )
-        self.kv_mgr.request_status.pop(self.bootstrap_room, None)
+        with self.kv_mgr._status_lock:
+            self.kv_mgr.request_status.pop(self.bootstrap_room, None)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
