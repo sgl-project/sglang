@@ -427,6 +427,7 @@ class TestGrammarObjectRepr(unittest.TestCase):
         self.assertEqual(repr(first), repr(second))
 
 
+@patch.dict(os.environ, {"SGLANG_GRAMMAR_COMPILE_MAX_WORKERS": "0"})
 class TestGrammarCompileMaxWorkers(unittest.TestCase):
     """Test grammar-compile thread pool sizing (container/cgroup safety cap).
 
@@ -450,19 +451,28 @@ class TestGrammarCompileMaxWorkers(unittest.TestCase):
         with patch("os.cpu_count", return_value=32):
             self.assertEqual(get_grammar_compile_max_workers(), 8)
 
-    def test_env_override(self):
-        with patch.dict(os.environ, {"SGLANG_GRAMMAR_COMPILE_MAX_WORKERS": "4"}):
-            self.assertEqual(get_grammar_compile_max_workers(172), 4)
+    def test_unknown_host_cpu_count(self):
+        with patch("os.cpu_count", return_value=None):
+            self.assertEqual(get_grammar_compile_max_workers(), 1)
 
-    def test_env_zero_means_auto(self):
-        with patch.dict(os.environ, {"SGLANG_GRAMMAR_COMPILE_MAX_WORKERS": "0"}):
-            self.assertEqual(get_grammar_compile_max_workers(172), 8)
+    def test_env_override(self):
+        with patch.dict(os.environ, {"SGLANG_GRAMMAR_COMPILE_MAX_WORKERS": "12"}):
+            self.assertEqual(get_grammar_compile_max_workers(172), 12)
+
+    def test_nonpositive_override_uses_auto(self):
+        for value in ("0", "-1"):
+            with (
+                self.subTest(value=value),
+                patch.dict(os.environ, {"SGLANG_GRAMMAR_COMPILE_MAX_WORKERS": value}),
+            ):
+                self.assertEqual(get_grammar_compile_max_workers(172), 8)
 
     def test_at_least_one_worker(self):
         self.assertEqual(get_grammar_compile_max_workers(0), 1)
 
     def test_backend_executor_is_bounded(self):
         backend = BaseGrammarBackend()
+        self.addCleanup(backend.executor.shutdown)
         self.assertLessEqual(backend.executor._max_workers, 8)
 
 
