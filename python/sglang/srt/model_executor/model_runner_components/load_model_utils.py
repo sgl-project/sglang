@@ -288,6 +288,26 @@ def maybe_register_debug_tensor_dump_hook(
         )
 
 
+def build_model_selection_load_config(load_format: str | None) -> LoadConfig:
+    """The load settings that decide which loader builds a model and the quant
+    config it builds it with, available before any runner exists."""
+    from sglang.srt.configs.modelopt_config import ModelOptConfig
+
+    return LoadConfig(
+        load_format=load_format or get_model().load_format,
+        download_dir=get_model().download_dir,
+        model_loader_extra_config=get_model().model_loader_extra_config,
+        remote_instance_weight_loader_backend=get_model().remote_instance_weight_loader_backend,
+        modelopt_config=ModelOptConfig(
+            quant=get_model().modelopt_quant,
+            checkpoint_restore_path=get_model().modelopt_checkpoint_restore_path,
+            checkpoint_save_path=get_model().modelopt_checkpoint_save_path,
+            export_path=get_model().modelopt_export_path,
+            quantize_and_serve=get_model().quantize_and_serve,
+        ),
+    )
+
+
 def build_load_config(
     *,
     server_args: ServerArgs,

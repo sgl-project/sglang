@@ -21,6 +21,7 @@ from sglang.srt.model_executor.forward_context import (
 )
 from sglang.srt.runtime_context import (
     get_exec,
+    get_model,
     get_parallel,
     get_resources,
     get_schedule,
@@ -66,9 +67,8 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
     ) -> Optional["RoutedExpertsCapturer"]:
         if not get_exec().features.enable_return_routed_experts:
             return None
-        # The loader attaches this to every entry model, including wrappers.
-        # Size from the owner, independent of which runner is currently active.
-        num_fused_shared_experts = model.shared_experts_config.num_fused_shared_experts
+        # Created inside the served model's scope: its own layout.
+        num_fused_shared_experts = get_model().shared_experts.num_fused_shared_experts
         return RoutedExpertsCapturer(
             model_config,
             num_tokens=num_tokens,

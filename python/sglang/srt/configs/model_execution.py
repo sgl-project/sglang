@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Mapping, Optional
 
 import msgspec
 
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.attention.linear.selection import (
     LinearAttnLaunch,
     LinearAttnModelFacts,
@@ -55,6 +56,8 @@ class ModelExecutionConfig(msgspec.Struct, frozen=True, kw_only=True):
     linear_attn_facts: Optional[LinearAttnModelFacts] = None
     # The MoE choices the model's layers are built with.
     moe_backends: Optional[MoeBackends] = None
+    # The model's shared-expert layout, decided under those MoE choices.
+    shared_experts: Optional[SharedExpertsConfig] = None
 
 
 def resolve_model_execution_configs(
@@ -70,14 +73,15 @@ def resolve_model_execution_configs(
     state_config = _recurrent_state_config(model_configs)
     return MappingProxyType(
         {
-            role: msgspec.structs.replace(
+            role: _with_moe_and_layout(
+                role,
+                model_config,
                 _resolve_one(
                     model_config,
                     state_config=state_config.get(role, model_config),
                     launch=launch,
                     platform=platform,
                 ),
-                moe_backends=build_moe_backends(role),
             )
             for role, model_config in model_configs.items()
         }
@@ -99,6 +103,38 @@ def _recurrent_state_config(
     if target is None or mambaish_config(target) is None:
         return {}
     return {role: target for role in model_configs}
+
+
+def _with_moe_and_layout(
+    role: ModelRole, model_config: ModelConfig, entry: ModelExecutionConfig
+) -> ModelExecutionConfig:
+    moe_backends = build_moe_backends(role)
+    return msgspec.structs.replace(
+        entry,
+        moe_backends=moe_backends,
+        shared_experts=resolve_role_shared_experts(role, model_config, moe_backends),
+    )
+
+
+def resolve_role_shared_experts(
+    role: ModelRole, model_config: ModelConfig, moe_backends: MoeBackends
+) -> SharedExpertsConfig:
+    """The role's shared-expert layout, asked of its model class under the MoE
+    choices its layers are built with, with the quant config its loader builds
+    it with."""
+    from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+        build_model_selection_load_config,
+    )
+    from sglang.srt.model_loader.loader import resolve_model_shared_experts
+    from sglang.srt.runtime_context import get_model, get_spec
+
+    load_format = (
+        get_spec().speculative_draft_load_format if role is ModelRole.DRAFT else None
+    )
+    with get_model().override(moe_backends=moe_backends):
+        return resolve_model_shared_experts(
+            model_config, build_model_selection_load_config(load_format)
+        )
 
 
 def build_moe_backends(role: ModelRole) -> MoeBackends:

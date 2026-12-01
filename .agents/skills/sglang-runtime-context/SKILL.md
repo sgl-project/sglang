@@ -168,9 +168,7 @@ bag to override at all.
     outlives the scope and a target and its draft never see each other's value.
     A scope selects a value; it cannot resize weights, buffers or a captured
     graph built under another. A module may hand what it read to the submodules
-    it builds, and a consumer handed the model itself may read the model's own
-    value (the routed-experts capturer reads `model.shared_experts_config`). A
-    test controls the value by overriding the same leaf.
+    it builds. A test controls the value by overriding the same leaf.
   - **Built modules read it once, at construction, and keep it.** A layer, quant
     method or backend does not re-read it while executing; only per-batch code
     that owns no such module reads the leaf during execution.
@@ -493,14 +491,17 @@ under `sglang/srt/arg_groups/model_overrides/`, with the helpers from
   `run_post_process_pass` at its slot (reads a view, returns a declaration dict).
 - Values only knowable at load time are **per-model values**, not declarations:
   there is no `declare_load_time_override` any more. A model-family decision that
-  its checkpoint drives (shared-experts fusion) is a question the *loader* asks
-  the model class — `shared_experts_fusion_disable_reason(hf_config,
-  quant_config)`, a classmethod answering without an instance — at the single
-  model-instantiation point, together with how many shared experts it fuses
-  (`num_fusable_shared_experts(hf_config)`; an entry class without both hooks
-  fuses none). `resolve_shared_experts_config` returns one immutable config;
-  the loader scopes it through `get_model().override(shared_experts=config)`
-  while building and retains it on the resulting model. `num_shared_topk_slots`
+  its checkpoint drives (shared-experts fusion) is a question asked of the model
+  class — `shared_experts_fusion_disable_reason(hf_config, quant_config)`, a
+  classmethod answering without an instance — together with how many shared
+  experts it fuses (`num_fusable_shared_experts(hf_config)`; an entry class
+  without both hooks fuses none). The scheduler asks it once per model role,
+  before any worker exists, under the MoE choices that role's layers are built
+  with and with the quant config its loader builds it with
+  (`ModelExecutionConfig.shared_experts`); the runner's `model_context()`
+  selects it for loading, construction and execution. A caller that builds a
+  model without a runner binds `resolve_model_shared_experts` itself.
+  `resolve_shared_experts_config` returns one immutable config. `num_shared_topk_slots`
   derives from the fused count and frozen Waterfill policy, so ordinary routing
   and Waterfill cannot both claim the shared slots. `TopK`/`HashTopK` retain the
   same config; `top_k` counts only routed experts at construction.
@@ -667,7 +668,7 @@ Never module-skip a test "until the migration settles" — seed the context inst
   narrower and named: `draft_model_build_scope()` for the draft's construction-time
   MoE settings (the speculative-scope marker, boundary reduction and the MegaMoE MMA
   type), `speculative_moe_backend_context()` for the runner backends. Shared-expert
-  fusion is not among them: the loader resolves it for each model it builds.
+  fusion is not among them: each model role's entry carries its own.
 - **Registry-completeness timing**: a gate that consults an extensible list is only correct
   after the registrars ran (platform `init_backend()` at module import). See "load-time vs
   resolution-time".

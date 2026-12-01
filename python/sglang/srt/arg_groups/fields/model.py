@@ -39,7 +39,8 @@ class Model(msgspec.Struct):
         doc="Whether weight loading overlaps startup.",
     )
 
-    # Runtime-only binding: loaders/runners scope the immutable model-owned value.
+    # Runtime-only binding: a runner's model scope selects its role's resolved
+    # layout; a caller that builds a model without a runner binds it itself.
     shared_experts = Derived(
         fn="sglang.srt.configs.shared_experts.default_shared_experts_config",
         doc="Shared-expert layout of the model being constructed or executed.",

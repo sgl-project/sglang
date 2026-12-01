@@ -11,8 +11,8 @@ attention backend named by ``server_args.attention_backend``; MLX never
 uses one, and some backends read real KV buffers in ``__init__``, which
 crashes on ``_DummyKVCache``.
 
-The graph runners select ``model.shared_experts_config`` during warmup. The
-Torch model loader sets it, so the stub's placeholder model must carry one.
+The graph runners enter the runner's model scope during warmup; the stub,
+which builds no Torch model, must support it.
 
 The base ``preloaded_weights_bytes`` property reads the Torch model loader.
 The MLX stub never creates one because its native runner owns model loading
@@ -28,7 +28,7 @@ import inspect
 import unittest
 from types import SimpleNamespace
 
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_model
 from sglang.test.ci.ci_register import register_mlx_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -90,7 +90,7 @@ class TestMlxRunnerPoolContract(CustomTestCase):
         self.assertEqual(runner.pre_model_load_memory, 1.0)
 
     def test_stub_model_supports_runner_model_context(self):
-        """Runner warmup must find a shared-expert layout on the stub model."""
+        """Runner warmup must be able to enter the stub's model scope."""
         runner = object.__new__(MlxModelRunnerStub)
         runner.model_config = SimpleNamespace(
             is_hybrid_swa=False,
@@ -105,9 +105,7 @@ class TestMlxRunnerPoolContract(CustomTestCase):
             get_context().override_server_args(),
             BaseRunner.model_context(graph_runner),
         ):
-            pass
-
-        self.assertEqual(runner.model.shared_experts_config.num_fused_shared_experts, 0)
+            self.assertEqual(get_model().shared_experts.num_fused_shared_experts, 0)
 
     def test_stub_overrides_base_alloc_memory_pool(self):
         self.assertIn(

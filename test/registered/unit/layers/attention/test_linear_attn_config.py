@@ -20,6 +20,7 @@ from sglang.srt.configs.model_execution import (
     resolve_model_execution_configs,
     roles_with_models,
 )
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.attention.linear.selection import (
     LinearAttnFamily,
     LinearAttnModelFacts,
@@ -54,9 +55,7 @@ def _backends(prefill):
 def _runner(*, is_draft_worker: bool):
     runner = ModelRunner.__new__(ModelRunner)
     runner.is_draft_worker = is_draft_worker
-    runner.model = SimpleNamespace(
-        shared_experts_config=get_model().shared_experts,
-    )
+    runner.model = SimpleNamespace()
     return runner
 
 
@@ -155,6 +154,11 @@ class TestModelExecutionConfigs(CustomTestCase):
             patch(
                 "sglang.srt.configs.model_execution._recurrent_state_config",
                 return_value={},
+            ),
+            # The stand-in configs describe linear attention only.
+            patch(
+                "sglang.srt.configs.model_execution.resolve_role_shared_experts",
+                return_value=SharedExpertsConfig(),
             ),
         ):
             table = resolve_model_execution_configs(

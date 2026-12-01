@@ -7,6 +7,7 @@ from __future__ import annotations
 # ruff: noqa: SIM117
 import collections
 import concurrent.futures
+import copy
 import dataclasses
 import fnmatch
 import gc
@@ -78,6 +79,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.connector import (
     ConnectorType,
     create_remote_connector,
@@ -308,16 +310,41 @@ def built_quant_config(
     return own_quant_config(model_config.hf_config, quant_config)
 
 
+def model_build_quant_config(
+    model_config: ModelConfig, load_config: LoadConfig
+) -> Optional[QuantizationConfig]:
+    """The quant config a model is constructed with when ``load_config`` loads
+    it, as the loader that format selects decides it."""
+    # Selecting a loader may adjust the config's quantization; keep that local.
+    model_config = copy.copy(model_config)
+    return get_model_loader(load_config, model_config).model_quant_config(model_config)
+
+
+def resolve_model_shared_experts(
+    model_config: ModelConfig, load_config: LoadConfig
+) -> SharedExpertsConfig:
+    """The shared-expert layout of the model ``load_config`` loads, decided by
+    its class from its checkpoint and the current MoE choices."""
+    model_class, _ = get_model_architecture(model_config)
+    return resolve_shared_experts_config(
+        model_class,
+        model_config.hf_config,
+        model_build_quant_config(model_config, load_config),
+    )
+
+
 def _initialize_model(
     model_config: ModelConfig,
     load_config: LoadConfig,
     quant_config: Optional[QuantizationConfig] = None,
 ) -> nn.Module:
-    """Initialize a model with the given configurations."""
+    """Initialize a model with the given configurations.
+
+    The caller selects the model's shared-expert layout
+    (``get_model().shared_experts``): a runner through its model scope, a
+    loader caller without a runner by binding ``resolve_model_shared_experts``.
+    """
     model_class, _ = get_model_architecture(model_config)
-    shared_experts = resolve_shared_experts_config(
-        model_class, model_config.hf_config, quant_config
-    )
     kwargs = {
         "config": model_config.hf_config,
         "quant_config": quant_config,
@@ -331,10 +358,8 @@ def _initialize_model(
     if load_config.draft_model_idx is not None:
         kwargs["draft_model_idx"] = load_config.draft_model_idx
 
-    with get_model().override(shared_experts=shared_experts):
-        model = model_class(**kwargs)
-        check_stage_producers(model)
-    model.shared_experts_config = shared_experts
+    model = model_class(**kwargs)
+    check_stage_producers(model)
     return model
 
 
@@ -368,6 +393,12 @@ class BaseModelLoader(ABC):
 
     def __init__(self, load_config: LoadConfig):
         self.load_config = load_config
+
+    def model_quant_config(
+        self, model_config: ModelConfig
+    ) -> Optional[QuantizationConfig]:
+        """The quant config this loader constructs ``model_config``'s model with."""
+        return _get_quantization_config(model_config, self.load_config)
 
     @abstractmethod
     def download_model(self, model_config: ModelConfig) -> None:

@@ -3536,9 +3536,10 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
         """Why this checkpoint cannot fuse its shared expert, or None.
 
-        Evaluated by the loader once per runner, before any layer is built (see
-        ``resolve_shared_experts_config``), so it takes the config and
-        quantization it is asked about rather than reading an instance.
+        Evaluated once per model role, before the model is built (see
+        ``resolve_shared_experts_config``), under the MoE choices that role's
+        layers are built with, so it takes the config and quantization it is
+        asked about rather than reading an instance.
         """
         # Need to disable if quant precision mismatch, even if
         # --enforce-shared-experts-fusion is specified

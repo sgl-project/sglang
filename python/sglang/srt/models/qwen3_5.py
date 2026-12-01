@@ -3024,8 +3024,8 @@ def _qwen3_5_shared_experts_fusion_disable_reason(hf_config, quant_config):
     """Why this Qwen3.5 checkpoint cannot fuse its shared expert, or None.
 
     ROCm-only: an MXFP4 checkpoint cannot fuse, and the model still wants the
-    #25885 multi-streaming path. Asked by the loader before any layer is built,
-    so it resolves the text config itself -- the loader hands over whichever
+    #25885 multi-streaming path. Asked once per model role, before the model is
+    built, so it resolves the text config itself -- it is handed whichever
     config the entry class takes.
     """
     if not _is_hip:

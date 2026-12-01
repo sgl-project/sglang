@@ -39,7 +39,11 @@ from sglang.srt.configs.model_config import (
     ModelImpl,
     is_kimi_k31,
 )
-from sglang.srt.configs.model_execution import ModelRole, model_execution_config
+from sglang.srt.configs.model_execution import (
+    ModelExecutionConfig,
+    ModelRole,
+    model_execution_config,
+)
 from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
 from sglang.srt.debug_utils.dumper import dumper
 from sglang.srt.distributed import bootstrap
@@ -1409,6 +1413,7 @@ class ModelRunner:
 
         prebuild_deepep_v2_buffer(model=self.model)
 
+    @_in_model_scope
     def init_routed_experts_capturer(self):
         if self.is_draft_worker:
             # Capture is target-only. The draft worker runs in the same process
@@ -1515,8 +1520,16 @@ class ModelRunner:
             load_format=draft_load_format,
         )
 
+        if model_execution_config(self.model_role) is None:
+            from sglang.srt.model_loader.loader import resolve_model_shared_experts
+
+            self._unresolved_role_config = ModelExecutionConfig(
+                shared_experts=resolve_model_shared_experts(
+                    self.model_config, self.load_config
+                )
+            )
         try:
-            with self._load_format_scope(draft_load_format):
+            with self._load_format_scope(draft_load_format), self.model_context():
                 loaded = load_model_with_memory_saver(
                     model_config=self.model_config,
                     load_config=self.load_config,
@@ -1753,13 +1766,23 @@ class ModelRunner:
         exit, including on exceptions. Values resolved before the model was
         built come from its role's installed entry (none without one).
         """
-        entry = model_execution_config(self.model_role)
-        return get_model().override(
-            shared_experts=self.model.shared_experts_config,
-            linear_attn_backends=(
+        entry = self._execution_config()
+        values = {
+            "linear_attn_backends": (
                 entry.linear_attn_backends if entry is not None else None
-            ),
-        )
+            )
+        }
+        if entry is not None and entry.shared_experts is not None:
+            values["shared_experts"] = entry.shared_experts
+        return get_model().override(**values)
+
+    # Resolved here, once, only for a runner whose process installed no table
+    # (tools and tests that build a runner without a scheduler).
+    _unresolved_role_config: Optional[ModelExecutionConfig] = None
+
+    def _execution_config(self) -> Optional[ModelExecutionConfig]:
+        entry = model_execution_config(self.model_role)
+        return entry if entry is not None else self._unresolved_role_config
 
     def _load_format_scope(self, load_format: Optional[str]):
         """Make this runner's load format the published one while it loads.
