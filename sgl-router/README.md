@@ -155,12 +155,15 @@ engine's [native gRPC](#native-grpc) API.
 
 ### Request-weighted admission
 
-Pass `--weighted-queue-config queue.json` to enable a local admission queue
-before request preparation and worker selection. Without this flag, requests
-follow the existing path and the scheduling header is ignored by the router.
+Pass `--weighted-queue-config queue.json` to configure local admission, or use
+`--queue-mode off|request|tenant` with default limits (128 in flight).
+Without either flag, admission is off. The CLI mode overrides the file's mode;
+switching modes requires a restart. Off preserves the existing request path and
+does not consume scheduling headers.
 
 ```json
 {
+  "mode": "request",
   "max_inflight": 128,
   "max_queued_requests": 1024,
   "max_queued_body_bytes": 67108864,
@@ -168,7 +171,8 @@ follow the existing path and the scheduling header is ignored by the router.
 }
 ```
 
-`max_inflight` is required; the other fields default to the values above. All
+`max_inflight` is required in a file; the other fields default to the values above.
+Files without `mode` retain request-level scheduling. All
 limits must be positive. HTTP inference and native gRPC Generate share the same
 queue. Health, management and local tokenization requests do not take a slot.
 
@@ -187,10 +191,54 @@ waiting work, but starts from the current progress rather than zero. Equal
 weights are FIFO. This schedules individual requests, not tenants or persistent
 task groups, and does not promise proportional GPU time or token throughput.
 
+With `mode: "tenant"`, the gateway must also set `x-sgl-tenant-id` to 1–128
+visible ASCII characters. Missing, invalid or duplicate tenant IDs return 400
+(`invalid_tenant_id`). The router consumes both scheduling headers. Resolve
+API keys and external weight lookups in the gateway, mapping all keys for one
+tenant to the same stable ID; raw API keys are not queue identities.
+
+Each tenant has a FIFO queue, and only its head competes for admission. The
+tenant's virtual finish advances after each grant, giving continuously backlogged
+tenants proportional request shares. Idle tenants do not accumulate credit, and
+unused capacity is available to other tenants. The weight header sets the tenant
+weight; an update applies after its currently scheduled head. Default tenant
+limits are `max_tenants: 1024`, `max_queued_requests_per_tenant: 128`, and
+`max_queued_body_bytes_per_tenant: 8388608`, in addition to the global limits.
+These bounds apply to waiting work; tenant state is reclaimed when its queue empties.
+
+Either enabled mode can add backend capacity feedback:
+
+```json
+{
+  "mode": "tenant",
+  "max_inflight": 128,
+  "backend": {
+    "max_inflight_per_worker": 4,
+    "poll_interval_ms": 20,
+    "limits": {"max_waiting_requests": 1}
+  }
+}
+```
+
+This requires fresh worker LoadStat reports through the existing load feed.
+The operator-supplied per-worker ceiling also respects the engine's reported
+running capacity when available. Optional `limits` use the existing per-engine
+admission fields. Missing, stale or incomplete measurements needed by the
+configured limits leave work queued until feedback recovers or its deadline expires.
+
+With backend feedback enabled, request preparation precedes queueing. Eligible
+queue heads evaluate the existing worker policy asynchronously outside the queue
+lock. Actual dispatch requires a final capacity check and a local reservation;
+blocked heads keep their position without consuming worker slots or virtual
+service. Other tenants with usable capacity can proceed. P/D reserves both
+workers together, and forwarding takes ownership of these reservations. Waiting
+heads may reevaluate routing as capacity or worker membership changes.
+
 Requests retain their admission slot through retries and until their response
 body or gRPC stream ends, errors or is cancelled. P/D uses one slot per external
-request. Existing routing policies and per-worker admission still apply; a slot
-does not reserve worker capacity. The queue does not preempt running requests.
+request. Existing routing policies and per-worker admission still apply. Without backend
+feedback, a queue slot does not reserve worker capacity. The queue does not
+preempt running requests.
 
 Waiting requests are bounded by count and payload bytes. The byte limit counts
 HTTP bodies or encoded gRPC messages, not total process memory. A full queue
@@ -202,7 +250,9 @@ not restart the original request budget. Draining rejects waiting work while
 already admitted requests follow the existing shutdown rules.
 
 State is process-local and is lost on restart. Multiple replicas do not
-coordinate scheduling, so weights do not establish fleet-wide shares.
+coordinate scheduling, so weights do not establish fleet-wide shares. Backend
+reservations are also local: delayed reports and other routers prevent a global
+hard capacity guarantee. Already-running work is not preempted.
 
 ### Key flags
 
