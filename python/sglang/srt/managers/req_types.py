@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import logging
+from array import array
 from functools import lru_cache
 from typing import (
     Callable,
@@ -17,12 +18,14 @@ from typing import (
     List,
     Literal,
     Optional,
+    Sequence,
     Tuple,
     TypeAlias,
     Union,
 )
 
 import msgspec
+import numpy as np
 import torch
 
 from sglang.srt.environ import envs
@@ -109,7 +112,8 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
     For example, if there are 3 images and 1 audio, there will be 4 MultimodalDataItems.
 
     Each item has a full identity for embedding caching and batch deduplication.
-    KV caching additionally scopes the request by its ordered media identities.
+    KV caching additionally scopes the request by the identities of the media
+    its padded prompt does not bind; see media_kv_namespace_identities.
 
     We put the common fields first and the model-specific fields in model_specific_data.
     """
@@ -368,6 +372,71 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
             getattr(proxy, "consumer_count", requested_count),
         )
         return min(requested_count, proxy_count)
+
+
+def _padding_binds_item(*, ids: np.ndarray, item: MultimodalDataItem) -> bool:
+    if not item.offsets:
+        return False
+    # Recomputed from the identity, so scalar or overridden padding never binds.
+    cycle = np.asarray(_compute_pad_values(item.cache_key), dtype=np.int64)
+    for start, end in item.offsets:
+        length = end - start + 1
+        # A shorter span holds less than the full 248-bit sentinel cycle.
+        if start < 0 or end >= ids.size or length < cycle.size:
+            return False
+        tail_len = length % cycle.size
+        tail = ids[end + 1 - tail_len : end + 1]
+        cycles = ids[start : end + 1 - tail_len].reshape(-1, cycle.size)
+        if not ((cycles == cycle).all() and (tail == cycle[:tail_len]).all()):
+            return False
+    return True
+
+
+def media_kv_namespace_identities(
+    *, input_ids: Optional[Sequence[int]], mm_items: Sequence[MultimodalDataItem]
+) -> Optional[Tuple[bytes, ...]]:
+    """Identities the KV namespace must name because the padded prompt does not.
+
+    The longest run of trailing items is left out when each of their spans holds
+    a full cycle of the sentinels derived from that item's identity, every span
+    lies after all leading items, and no other sentinel id follows the leading
+    items. Requests in one namespace then share their leading media, and tokens
+    alone tell the trailing media apart. None means the prompt needs no
+    namespace; () means it holds sentinel ids that belong to no item.
+    """
+    all_identities = tuple(item.cache_key for item in mm_items)
+    if input_ids is None:
+        return all_identities or None
+    ids = (
+        np.frombuffer(input_ids, dtype=np.int64)
+        if isinstance(input_ids, array) and input_ids.typecode == "q"
+        else np.asarray(input_ids, dtype=np.int64)
+    )
+    if not mm_items:
+        has_sentinel = ids.size > 0 and int(ids.max()) >= MM_PAD_SHIFT_VALUE
+        return () if has_sentinel else None
+
+    unowned = ids >= MM_PAD_SHIFT_VALUE
+    num_leading = len(mm_items)
+    tail_start = ids.size
+    for item in reversed(mm_items):
+        if not _padding_binds_item(ids=ids, item=item):
+            break
+        num_leading -= 1
+        for start, end in item.offsets:
+            tail_start = min(tail_start, start)
+            unowned[start : end + 1] = False
+
+    leading = mm_items[:num_leading]
+    if not leading:
+        return all_identities if unowned.any() else None
+    # A leading item inside the tail could sit where a trailing sentinel would.
+    if unowned[tail_start:].any() or any(
+        not item.offsets or max(end for _, end in item.offsets) >= tail_start
+        for item in leading
+    ):
+        return all_identities
+    return all_identities[:num_leading]
 
 
 class MultimodalProcessorOutput(

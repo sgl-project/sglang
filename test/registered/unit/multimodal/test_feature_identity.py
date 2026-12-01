@@ -6,6 +6,7 @@ import runpy
 import unittest
 from array import array
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -13,6 +14,7 @@ from unittest.mock import Mock, patch
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.mm_utils import get_new_expanded_mm_items, hash_feature_digest
 from sglang.srt.managers.req import Req
@@ -22,8 +24,9 @@ from sglang.srt.managers.req_types import (
     MultimodalProcessorOutput,
 )
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
-from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.cache.identity import (
@@ -61,6 +64,58 @@ def _item(value, **kwargs):
     return MultimodalDataItem(
         modality=Modality.IMAGE, feature=value, offsets=[(0, 0)], **kwargs
     )
+
+
+def _media(seed, modality=Modality.IMAGE):
+    item = MultimodalDataItem(modality=modality, feature=torch.full((8,), seed))
+    item.set_pad_value()
+    return item
+
+
+def _prompt(*parts):
+    """Padded ids and request-owned items; a part is text ids or (item, span lengths)."""
+    ids, items = [], []
+    for part in parts:
+        if isinstance(part, list):
+            ids += part
+            continue
+        item, span_lens = part
+        item = msgspec.structs.replace(item, offsets=[])
+        for span_len in span_lens:
+            item.offsets.append((len(ids), len(ids) + span_len - 1))
+            # One break token after each span, like a patch-row separator.
+            ids += item.padding_sequence(span_len) + [9]
+        items.append(item)
+    return ids, items
+
+
+def _mm_req(ids, items, cache_salt="tenant"):
+    req = Req(
+        rid="r",
+        origin_input_text=None,
+        origin_input_ids=array("q", ids),
+        sampling_params=SamplingParams(),
+        cache_salt=cache_salt,
+    )
+    if items:
+        req.extend_image_inputs(MultimodalInputs(mm_items=items))
+    return req
+
+
+def _prefix_cache(kind, page_size):
+    """(insert, match_prefix) of the legacy radix cache or a unified tree core."""
+    if kind == "radix":
+        cache = RadixCache(
+            CacheInitParams(
+                disable=False,
+                req_to_token_pool=None,
+                token_to_kv_pool_allocator=None,
+                page_size=page_size,
+            )
+        )
+        return cache.insert, cache.match_prefix
+    core = _tree_core(kind, page_size=page_size)
+    return partial(_pump_insert, core), core.match_prefix
 
 
 class TestFeatureIdentity(CustomTestCase):
@@ -230,6 +285,107 @@ class TestFeatureIdentity(CustomTestCase):
                     core.match_prefix(MatchPrefixParams(key=keys[2])).device_prefix_len,
                     cached_len,
                 )
+
+    def test_padding_bound_media_share_kv_prefixes(self):
+        """Requests must reuse the KV of every leading token whose input is equal.
+
+        Text before different media, and the earlier turns of a session that
+        appends media, stay cached; different media at one position never do.
+        """
+        sys, a, b, c = [1] * 32, _media(1.0), _media(2.0), _media(3.0)
+        clip = _media(4.0, Modality.AUDIO)
+        turn1 = [sys, (a, [32]), [2] * 20]
+        turn2 = [*turn1, (b, [32]), [3] * 20]
+        turn3 = [*turn2, (c, [32]), [4] * 20]
+        # A one-token clip cannot hold its identity, so it is named in the namespace.
+        weak1 = [*turn1, (clip, [1]), [5] * 20]
+        weak2 = [*weak1, (b, [32]), [6] * 20]
+        whole = None
+        # (cached, incoming, salt of the cached request, reused tokens)
+        cases = (
+            (turn1, [sys, (b, [32]), [2] * 20], "tenant", len(sys)),
+            (turn1, turn2, "tenant", whole),
+            (turn2, turn3, "tenant", whole),
+            ([sys, (a, [32]), (b, [32])], [sys, (b, [32]), (a, [32])], "tenant", 32),
+            ([sys, (a, [32]), (a, [32])], [sys, (a, [32]), (b, [32])], "tenant", 65),
+            (turn1, turn2, "other", 0),
+            (turn1, weak1, "tenant", 0),
+            (weak1, weak2, "tenant", whole),
+        )
+        grid = itertools.product(("radix", "python", "rust"), (1, 16), enumerate(cases))
+        for kind, page_size, (index, case) in grid:
+            cached, incoming, cached_salt, reused = case
+            with self.subTest(kind=kind, page=page_size, case=index):
+                insert, match_prefix = _prefix_cache(kind, page_size)
+                keys = []
+                for parts, salt in ((cached, cached_salt), (incoming, "tenant")):
+                    req = _mm_req(*_prompt(*parts), cache_salt=salt)
+                    keys.append(
+                        RadixKey(req.origin_input_ids, cache_salt=req.cache_salt)
+                    )
+                if reused is whole:
+                    reused = len(keys[0])
+                cached_len = len(keys[0]) // page_size * page_size
+                insert(InsertParams(key=keys[0], value=torch.arange(cached_len)))
+                self.assertEqual(
+                    match_prefix(MatchPrefixParams(key=keys[1])).device_prefix_len,
+                    min(reused, cached_len) // page_size * page_size,
+                )
+
+    def test_kv_namespace_names_media_through_last_unbound_item(self):
+        """Media whose padding cannot prove its identity must stay namespaced.
+
+        Otherwise a short or forged sentinel span could reuse another media's KV.
+        """
+        a, b, clip = _media(1.0), _media(2.0), _media(4.0, Modality.AUDIO)
+        text = [1] * 16
+        bound_ids, bound_items = _prompt(text, (a, [8]), text, (b, [8]), text)
+        b_start = bound_items[1].offsets[0][0]
+
+        def edited(ids=None, **item_fields):
+            items = [bound_items[0], msgspec.structs.replace(bound_items[1])]
+            for name, value in item_fields.items():
+                setattr(items[1], name, value)
+            return ids or bound_ids, items
+
+        forged = msgspec.structs.replace(b)
+        # A first-sentinel collision; the full identities still differ.
+        forged.pad_values = (a.pad_values[0], *b.pad_values[1:])
+        scalar_ids = list(bound_ids)
+        scalar_ids[b_start : b_start + 8] = [b.pad_value] * 8
+        swapped_ids, swapped_items = _prompt(text, (b, [8]), text, (clip, [1]))
+        # (ids, items), number of leading identities in the namespace (None: no namespace)
+        cases = {
+            "bound": ((bound_ids, bound_items), None),
+            "repeated": (_prompt(text, (a, [8]), (a, [8])), None),
+            "rows": (_prompt(text, (a, [4, 4, 4]), text), None),
+            "mixed": (_prompt(text, (a, [8]), (clip, [4]), (b, [8])), None),
+            "one_token": (_prompt(text, (a, [8]), text, (b, [1])), 2),
+            "short": (_prompt(text, (a, [8]), text, (b, [3])), 2),
+            "narrow_row": (_prompt(text, (a, [8]), text, (b, [4, 2])), 2),
+            "unbound_then_bound": (_prompt(text, (a, [8]), (clip, [1]), (b, [8])), 2),
+            "unbound_after_bound": ((swapped_ids, swapped_items[::-1]), 2),
+            "scalar_padding": (edited(scalar_ids), 2),
+            "forged_sentinel": (_prompt(text, (a, [8]), text, (forged, [8])), 2),
+            "no_offsets": (edited(offsets=None), 2),
+            "truncated": (edited(bound_ids[: b_start + 6]), 2),
+            "unowned_sentinel": (edited(bound_ids + [a.pad_value]), 2),
+            "sentinel_without_media": ((bound_ids, []), 0),
+        }
+        for name, ((ids, items), num_named) in cases.items():
+            for force in (False, True):
+                with self.subTest(case=name, force=force):
+                    with envs.SGLANG_FORCE_MM_KV_NAMESPACE.override(force):
+                        req = _mm_req(ids, items)
+                    if force and items:
+                        num_named = len(items)
+                    expected = "tenant"
+                    if num_named is not None:
+                        named = tuple(item.cache_key for item in items[:num_named])
+                        expected = (
+                            "sglang-mm-v1:" + structured_digest(("tenant", named)).hex()
+                        )
+                    self.assertEqual(req.cache_salt, expected)
 
     def test_ocr_config_updates_finalized_identity(self):
         keys = []

@@ -33,6 +33,7 @@ from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.disaggregation.base import BaseKVSender
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.dllm.mixin.req import ReqDllmMixin
+from sglang.srt.environ import envs
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.kv_hints import KvHintsEnvelope
 from sglang.srt.managers.req_types import (
@@ -47,6 +48,7 @@ from sglang.srt.managers.req_types import (
     ReturnHiddenStatesMode,
     SamplingLogprobsMode,
     get_return_hidden_states_mode,
+    media_kv_namespace_identities,
 )
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -482,6 +484,8 @@ class Req(ReqDllmMixin):
 
         # For multimodal inputs
         self.multimodal_inputs: Optional[MultimodalInputs] = None
+        # Raw client ids are not range-checked and may hold sentinel ids without media.
+        self.bind_multimodal_cache_namespace()
         # Pre-computed multimodal prompt token counts; populated on the prefill
         # node and transferred to decode via the metadata buffer in disagg (PD) mode.
         self.mm_image_tokens: int = 0
@@ -900,17 +904,27 @@ class Req(ReqDllmMixin):
         self.bind_multimodal_cache_namespace()
 
     def bind_multimodal_cache_namespace(self) -> None:
-        """Protect KV lookup with full identities, not partial pad-token matches.
+        """Scope KV lookup to the media that the padded prompt does not bind.
 
-        A media span can contain only one token, so even wide pad sentinels
-        cannot carry its entire digest. Scope both the radix tree and storage
-        to the ordered media identities. This deliberately gives up text-prefix
-        sharing across different media while preserving same-media reuse.
+        A radix match can stop anywhere, so sentinel ids separate two media only
+        where a span holds the full sentinel cycle. Media up to the last one
+        without such spans are named in the radix and storage namespace instead,
+        which gives up prefix sharing with requests whose leading media differ.
         """
-        if self.multimodal_inputs is not None and self.multimodal_inputs.mm_items:
-            identities = tuple(
-                item.cache_key for item in self.multimodal_inputs.mm_items
+        mm_items = (
+            self.multimodal_inputs.mm_items
+            if self.multimodal_inputs is not None
+            else []
+        )
+        if mm_items and envs.SGLANG_FORCE_MM_KV_NAMESPACE.get():
+            identities = tuple(item.cache_key for item in mm_items)
+        else:
+            identities = media_kv_namespace_identities(
+                input_ids=self.origin_input_ids, mm_items=mm_items
             )
+        if identities is None:
+            self.cache_salt = self._user_cache_salt
+        else:
             self.cache_salt = (
                 "sglang-mm-v1:"
                 + structured_digest((self._user_cache_salt, identities)).hex()
