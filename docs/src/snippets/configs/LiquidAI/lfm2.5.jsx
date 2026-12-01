@@ -480,9 +480,10 @@ sgl-eval run aime25 \\
     },
 
     // ====================================================================
-    // B200 (sm100) — explicit attention backend per variant:
-    // dense text → trtllm_mha; 8B-A1B + VL use a mamba-style conv state cache
-    // that needs a page-size-1 backend → flashinfer (VL adds fa4 vision tower)
+    // B200 (sm100) — explicit attention backend per variant. The conv state's
+    // radix cache needs a page-size-1 backend, which trtllm_mha is not:
+    // dense text → trtllm_mha + --disable-radix-cache (no prefix caching);
+    // 8B-A1B + VL → flashinfer, keeping the radix cache (VL adds fa4 vision tower)
     // ====================================================================
     {
       match: { hw: "b200", variant: "8b-a1b", quant: "bf16", strategy: "default", nodes: "single" },
@@ -508,6 +509,7 @@ sgl-eval run aime25 \\
         "--model-path {{MODEL_NAME}}",
         "--tp 1",
         "--attention-backend trtllm_mha",
+        "--disable-radix-cache",
         "--tool-call-parser lfm2",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -522,6 +524,7 @@ sgl-eval run aime25 \\
         "--model-path {{MODEL_NAME}}",
         "--tp 1",
         "--attention-backend trtllm_mha",
+        "--disable-radix-cache",
         "--reasoning-parser qwen3-thinking",
         "--tool-call-parser lfm2",
         "--host {{HOST_IP}}",
@@ -537,6 +540,7 @@ sgl-eval run aime25 \\
         "--model-path {{MODEL_NAME}}",
         "--tp 1",
         "--attention-backend trtllm_mha",
+        "--disable-radix-cache",
         "--tool-call-parser lfm2",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -551,6 +555,7 @@ sgl-eval run aime25 \\
         "--model-path {{MODEL_NAME}}",
         "--tp 1",
         "--attention-backend trtllm_mha",
+        "--disable-radix-cache",
         "--tool-call-parser lfm2",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -565,6 +570,7 @@ sgl-eval run aime25 \\
         "--model-path {{MODEL_NAME}}",
         "--tp 1",
         "--attention-backend trtllm_mha",
+        "--disable-radix-cache",
         "--tool-call-parser lfm2",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
