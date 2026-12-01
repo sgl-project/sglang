@@ -337,7 +337,7 @@ def register_grammar_backend(name, init_func):
     GRAMMAR_BACKEND_REGISTRY[name] = init_func
 
 
-def grammar_stop_token_ids(tokenizer, eos_token_ids=None) -> Optional[set]:
+def grammar_stop_token_ids(tokenizer, vocab_size: int, eos_token_ids=None) -> set:
     """Stop tokens known at startup: config EOS, tokenizer EOS and additional
     stop tokens. A stop token missing here is ordinary text to the grammar, so a
     constrained request could end on it before the grammar is complete."""
@@ -345,10 +345,14 @@ def grammar_stop_token_ids(tokenizer, eos_token_ids=None) -> Optional[set]:
     eos_token_id = getattr(tokenizer, "eos_token_id", None)
     if eos_token_id is not None:
         ids.add(eos_token_id)
-    additional_stop_token_ids = getattr(tokenizer, "additional_stop_token_ids", None)
-    if additional_stop_token_ids is not None:
-        ids.update(additional_stop_token_ids)
-    return ids or None
+    ids.update(getattr(tokenizer, "additional_stop_token_ids", None) or ())
+    out_of_vocab = {i for i in ids if not 0 <= i < vocab_size}
+    if out_of_vocab:
+        logger.warning(
+            f"Ignoring grammar stop token ids outside the vocab "
+            f"(vocab_size={vocab_size}): {sorted(out_of_vocab)}"
+        )
+    return ids - out_of_vocab
 
 
 def create_grammar_backend(
@@ -359,7 +363,7 @@ def create_grammar_backend(
     think_end_ids: Optional[List[int]] = None,
 ) -> Optional[BaseGrammarBackend]:
     name = get_exec().kernel.grammar_backend
-    eos_token_ids = grammar_stop_token_ids(tokenizer, eos_token_ids)
+    eos_token_ids = grammar_stop_token_ids(tokenizer, vocab_size, eos_token_ids)
 
     # Custom grammar backend has the highest priority
     if name in GRAMMAR_BACKEND_REGISTRY:
@@ -415,7 +419,7 @@ def create_grammar_backend(
             any_whitespace=not get_serving().constrained_json_disable_any_whitespace,
             whitespace_pattern=get_serving().constrained_json_whitespace_pattern,
             n_vocab=vocab_size,
-            eos_token_ids=eos_token_ids,
+            eos_token_ids=eos_token_ids or None,
         )
     elif name == "none":
         if get_serving().enable_strict_thinking:

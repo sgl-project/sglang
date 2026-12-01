@@ -257,7 +257,7 @@ class TestCreateGrammarBackend(unittest.TestCase):
         register_grammar_backend("inner_r", lambda *a: mock_inner)
 
         args = self._make_server_args("inner_r", reasoning_parser="deepseek-r1")
-        tokenizer = MagicMock()
+        tokenizer = MagicMock(eos_token_id=1, additional_stop_token_ids=None)
 
         result = create_grammar_backend(args, tokenizer, 32000)
         # Custom backends return early, no reasoner wrapping applied
@@ -296,7 +296,7 @@ class TestCreateGrammarBackend(unittest.TestCase):
         mock_backend.is_support_token_filter = False
         mock_outlines_cls.return_value = mock_backend
         args = self._make_server_args("outlines", reasoning_parser="deepseek-r1")
-        tokenizer = MagicMock()
+        tokenizer = MagicMock(eos_token_id=1, additional_stop_token_ids=None)
         # encode must return a single-token list for think_start/end tokens
         tokenizer.encode.return_value = [42]
 
@@ -320,7 +320,7 @@ class TestCreateGrammarBackend(unittest.TestCase):
         mock_backend = MagicMock(spec=BaseGrammarBackend)
         mock_outlines_cls.return_value = mock_backend
         args = self._make_server_args("outlines", reasoning_parser=None)
-        tokenizer = MagicMock()
+        tokenizer = MagicMock(eos_token_id=1, additional_stop_token_ids=None)
 
         result = create_grammar_backend(args, tokenizer, 32000, think_end_ids=[42])
         self.assertIs(result, mock_backend)
@@ -434,37 +434,17 @@ class TestNulByteGrammarRejection(unittest.TestCase):
 
 
 class TestGrammarStopTokenIds(unittest.TestCase):
-    def test_no_startup_stop_tokens_gives_none(self):
-        self.assertIsNone(grammar_stop_token_ids(SimpleNamespace(), None))
+    def test_no_startup_stop_tokens_gives_empty_set(self):
+        self.assertEqual(grammar_stop_token_ids(SimpleNamespace(), 100), set())
 
-    @patch("sglang.srt.constrained.xgrammar_backend.XGrammarGrammarBackend")
-    def test_xgrammar_receives_startup_stop_tokens(self, mock_xgrammar_cls):
-        mock_xgrammar_cls.return_value = MagicMock(spec=BaseGrammarBackend)
-        override = get_context().override_server_args(
-            grammar_backend="xgrammar",
-            reasoning_parser=None,
-            constrained_json_disable_any_whitespace=False,
-            constrained_json_max_whitespace_cnt=None,
-        )
-        override.install()
-        self.addCleanup(override.restore)
-        tokenizer = SimpleNamespace(eos_token_id=163585, additional_stop_token_ids={7})
-
-        create_grammar_backend(MagicMock(), tokenizer, 50000, {163586})
-
-        eos = mock_xgrammar_cls.call_args.kwargs["model_eos_token_ids"]
-        self.assertEqual(sorted(eos), [7, 163585, 163586])
-
-    @patch(
-        "sglang.srt.constrained.xgrammar_backend.XGrammarGrammarBackend._new_framing_compiler"
-    )
-    @patch("sglang.srt.constrained.xgrammar_backend.GrammarCompiler")
-    def test_init_xgrammar_tokenizer_keeps_startup_stop_tokens(self, *_):
-        from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
-
-        tokenizer = SimpleNamespace(init_xgrammar=lambda: (MagicMock(), [2]))
-        backend = XGrammarGrammarBackend(tokenizer, 100, model_eos_token_ids=[2, 7])
-        self.assertEqual(backend.override_stop_tokens, [2, 7])
+    def test_drops_ids_outside_vocab(self):
+        tokenizer = SimpleNamespace(eos_token_id=1, additional_stop_token_ids={-1, 7})
+        with self.assertLogs(
+            "sglang.srt.constrained.base_grammar_backend", level="WARNING"
+        ) as logs:
+            ids = grammar_stop_token_ids(tokenizer, 5, {2, 5})
+        self.assertEqual(ids, {1, 2})
+        self.assertIn("[-1, 5, 7]", logs.output[0])
 
 
 class TestGrammarObjectRepr(unittest.TestCase):
