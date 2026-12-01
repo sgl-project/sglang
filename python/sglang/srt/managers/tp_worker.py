@@ -59,6 +59,10 @@ from sglang.srt.model_executor.graph_memory_usage import (
     merge_graph_time_usage,
 )
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
+from sglang.srt.model_executor.swa_recompute import (
+    run_swa_recompute,
+    swa_recompute_batch,
+)
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
@@ -668,9 +672,11 @@ class TpModelWorker(BaseTpWorker):
         pp_loras: Optional[set[Optional[str]]] = None,
         return_iteration_ids: bool = False,
         input_ids_from_graph: bool = False,
+        swa_recompute_replay: Optional[ScheduleBatch] = None,
     ) -> GenerationBatchResult:
         # Get forward batch from schedule batch
         folded = None
+        swa_recompute_outputs = []
         if batch is not None:
             # update the consumer index of hicache to the running batch
             self.set_hicache_consumer(batch.hicache_consumer_index)
@@ -689,12 +695,15 @@ class TpModelWorker(BaseTpWorker):
                     # Replay reads restored main/indexer KV before the normal extend.
                     run_encoder_swa_replay(self, batch)
 
-            swa_recompute_outputs = []
             if batch.swa_recompute_starts is not None:
-                from sglang.srt.model_executor.swa_recompute import run_swa_recompute
-
                 swa_recompute_outputs = run_swa_recompute(
-                    self, batch, capture_hidden_mode
+                    runner=self.model_runner,
+                    replay=(
+                        swa_recompute_replay
+                        if swa_recompute_replay is not None
+                        else swa_recompute_batch(batch, self.model_runner)
+                    ),
+                    capture_hidden_mode=capture_hidden_mode,
                 )
 
             forward_batch = ForwardBatch.init_new(
@@ -710,7 +719,6 @@ class TpModelWorker(BaseTpWorker):
         else:
             # FIXME(lsyin): unify the interface of forward_batch
             assert forward_batch is not None
-            swa_recompute_outputs = []
             assert capture_hidden_mode is None, (
                 "capture_hidden_mode override requires a ScheduleBatch input"
             )

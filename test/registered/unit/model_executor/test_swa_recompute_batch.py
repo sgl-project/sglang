@@ -34,13 +34,12 @@ class TestSwaRecomputeBatch(CustomTestCase):
             global_num_tokens=[48],
             global_num_tokens_for_logprob=[3],
             swa_recompute_starts=[None, 512, 1280],
-            swa_recompute_replay=None,
         )
         return batch, runner
 
     def test_one_replay_batch_syncs_its_own_rows(self):
         """All replays of a step run as one batch whose MLP-sync count is its own
-        rows, not the scheduled extend's; the draft reuses the same batch."""
+        rows, not the scheduled extend's."""
         batch, runner = self._batch()
 
         replay = swa_recompute_batch(batch, runner)
@@ -50,7 +49,14 @@ class TestSwaRecomputeBatch(CustomTestCase):
         self.assertEqual(replay.global_num_tokens, [768])
         self.assertEqual(replay.out_cache_loc.shape[0], 768)
         self.assertIsNone(replay.swa_recompute_starts)
-        self.assertIs(swa_recompute_batch(batch, runner), replay)
+
+    def test_no_replay_when_every_start_was_taken(self):
+        """A later chunk of a replayed request owes no replay; prepared before the
+        earlier chunk's result frees the workspace, it must not run an empty one."""
+        batch, runner = self._batch()
+        batch.swa_recompute_starts = [None, None, None]
+
+        self.assertIsNone(swa_recompute_batch(batch, runner))
 
 
 if __name__ == "__main__":

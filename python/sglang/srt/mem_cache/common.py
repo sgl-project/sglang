@@ -208,7 +208,10 @@ def match_kv_cache(
     key = _req_radix_key(tree_cache, req, token_ids, max_prefix_len)
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(
-            key=key, cow_mamba=cow_mamba, defer_cow_slot=defer_cow_slot, req=req
+            key=key,
+            cow_mamba=cow_mamba,
+            defer_cow_slot=defer_cow_slot,
+            req=req,
         )
     )
     if envs.SGLANG_RADIX_FORCE_MISS.get():

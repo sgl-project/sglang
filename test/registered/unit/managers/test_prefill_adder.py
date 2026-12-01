@@ -2330,9 +2330,12 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_token_allocator.available_size.return_value = 100_000
         self.mock_tree_cache.swa_recompute_len = 512
         node = MagicMock()
-        self.mock_tree_cache.init_swa_recompute.return_value = (
-            (4096, node, SimpleNamespace(start=3584)) if bind else None
+        patcher = patch(
+            "sglang.srt.managers.schedule_policy.init_swa_recompute",
+            return_value=(4096, node, SimpleNamespace(start=3584)) if bind else None,
         )
+        self.init_swa_recompute = patcher.start()
+        self.addCleanup(patcher.stop)
         adder = self.create_adder(
             self.create_running_batch(), page_size=256, rem_chunk_tokens=chunk_tokens
         )
@@ -2369,7 +2372,7 @@ class TestPrefillAdder(CustomTestCase):
 
         adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
 
-        self.mock_tree_cache.init_swa_recompute.assert_not_called()
+        self.init_swa_recompute.assert_not_called()
         self.assertEqual(adder.can_run_list, [req])
         self.assertEqual((req.prefix_len, req.extend_end), (0, 512))
         self.assertEqual(adder.log_replay_tokens, 0)

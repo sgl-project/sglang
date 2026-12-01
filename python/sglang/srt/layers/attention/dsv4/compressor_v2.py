@@ -165,8 +165,8 @@ class CompressorBackendMixin:
     ) -> None:
         if forward_batch.forward_mode.is_idle():
             return
-        # A replay keeps the cached pools and rebuilds only the 4x state, which
-        # lives beside the SWA rows.
+        # A replay keeps the cached pools and rebuilds only the 4x state,
+        # which lives beside the SWA rows.
         store = not forward_batch.swa_recompute
         if not store and not is_overlap_compress(compressor.ratio):
             return

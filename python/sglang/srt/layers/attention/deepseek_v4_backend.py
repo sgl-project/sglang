@@ -1119,7 +1119,7 @@ def _pad_rows(t: torch.Tensor, *, num_rows: int) -> torch.Tensor:
     return torch.nn.functional.pad(t, (0, num_rows - t.shape[0]))
 
 
-def swa_recompute_floor(forward_batch: ForwardBatch) -> torch.Tensor:
+def _swa_recompute_floor(forward_batch: ForwardBatch) -> torch.Tensor:
     """Per-token replay start: window rows below it were never rebuilt."""
     extend_lens = forward_batch.extend_seq_lens.to(torch.int64)
     prefix_lens = forward_batch.seq_lens.to(torch.int64) - extend_lens
@@ -3354,7 +3354,7 @@ class DeepseekV4AttnBackend(
                 forward_batch=forward_batch,
                 real_num_tokens=real_num_tokens,
                 swa_replay_start=(
-                    swa_recompute_floor(forward_batch)
+                    _swa_recompute_floor(forward_batch)
                     if forward_batch.swa_recompute
                     else None
                 ),

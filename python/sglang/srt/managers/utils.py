@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
+    from sglang.srt.model_executor.swa_recompute import SWARecomputeOutput
     from sglang.srt.observability.forward_pass_metrics import (
         FpmTiming,
         ScheduledRequestMetrics,
@@ -129,7 +130,7 @@ class GenerationBatchResult:
     can_run_cuda_graph: bool = False
     # Replays that rebuilt cached SWA rows before this forward; a draft worker
     # that keeps per-token state rebuilds its own rows from them.
-    swa_recompute_outputs: Optional[List[Any]] = None
+    swa_recompute_outputs: Optional[List[SWARecomputeOutput]] = None
 
     # PP skip output comm: True when output send/recv was skipped and
     # next_token_ids are placeholder zeros. Used by process_batch_result_prefill

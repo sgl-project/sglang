@@ -32,6 +32,9 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.mem_cache.unified_cache.swa_recompute import (
+    release_swa_recompute_workspace,
+)
 from sglang.srt.model_executor.forward_batch_info import (
     get_required_capture_hidden_mode,
     get_server_return_hidden_states_mode,
@@ -410,7 +413,7 @@ class SchedulerBatchResultProcessor:
                 result.copy_done.synchronize()
             for req in batch.reqs:
                 if req.swa_recompute is not None:
-                    self.tree_cache.release_swa_recompute_workspace(req)
+                    release_swa_recompute_workspace(self.tree_cache, req)
             auxiliary_output_starts = self.snapshot_auxiliary_output_starts(
                 batch, result
             )

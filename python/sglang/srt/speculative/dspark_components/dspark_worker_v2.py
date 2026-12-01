@@ -916,6 +916,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             batch,
             pp_proxy_tensors=pp_proxy_tensors,
             capture_hidden_mode=CaptureHiddenMode.FULL,
+            swa_recompute_replay=replay,
         )
         # BCG replay skips model-side Python, so re-evaluate the same pure predicate.
         target_hidden_is_projected = (
@@ -936,12 +937,12 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._inject_prefill_target_hidden(
             batch, logits_output, placement, target_hidden_is_projected
         )
-        for replay, replay_placement in zip(
+        for recompute, replay_placement in zip(
             batch_output.swa_recompute_outputs or (), replay_placements, strict=True
         ):
             self._inject_prefill_target_hidden(
-                replay.batch,
-                replay.logits_output,
+                recompute.batch,
+                recompute.logits_output,
                 replay_placement,
                 target_hidden_is_projected,
             )

@@ -99,9 +99,8 @@ def swa_recompute_hit_length(
 def init_swa_recompute(
     cache: UnifiedRadixCache, req: Req, key: RadixKey
 ) -> Optional[tuple[int, NodeId, SWARecompute]]:
-    """Bind fresh SWA rows behind the FULL prefix and publish its last window.
-    The window holds no data until the returned replay runs, so the request must
-    enter the batch being built."""
+    """Bind fresh SWA rows behind the FULL prefix and publish its last window;
+    it holds no data until the replay runs, so the request must join this batch."""
     matched_len = req.prefix_len
     full_len, node_id = _recomputable_full_len(cache, key, matched_len)
     if node_id is None:

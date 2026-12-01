@@ -85,7 +85,10 @@ from sglang.srt.mem_cache.common import (
     touch_waiting_prefix,
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
-from sglang.srt.mem_cache.unified_cache.swa_recompute import replay_window_host_hits
+from sglang.srt.mem_cache.unified_cache.swa_recompute import (
+    init_swa_recompute,
+    replay_window_host_hits,
+)
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
 
@@ -2343,8 +2346,8 @@ class PrefillAdder:
 
             # Bind last: the published window holds no data until this batch runs.
             if req.swa_recompute_hit_length:
-                recomputed = self.tree_cache.init_swa_recompute(
-                    req, req.swa_recompute_key
+                recomputed = init_swa_recompute(
+                    self.tree_cache, req, req.swa_recompute_key
                 )
                 req.swa_recompute_hit_length = 0
                 req.swa_recompute_key = None

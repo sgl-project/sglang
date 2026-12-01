@@ -115,9 +115,6 @@ from sglang.srt.mem_cache.unified_cache.session_ref_tracker import (
 )
 from sglang.srt.mem_cache.unified_cache.storage_attachment import StorageAttachment
 from sglang.srt.mem_cache.unified_cache.swa_recompute import (
-    SWARecompute,
-    init_swa_recompute,
-    release_swa_recompute_workspace,
     supports_swa_recompute,
     swa_recompute_hit_length,
 )
@@ -788,14 +785,6 @@ class UnifiedRadixCache(BasePrefixCache):
         if self._heals_storage_swa_gap:
             result = self._branch_at_storage_swa_gap(params, result)
         return result
-
-    def init_swa_recompute(
-        self, req: Req, key: RadixKey
-    ) -> Optional[tuple[int, NodeId, SWARecompute]]:
-        return init_swa_recompute(self, req, key)
-
-    def release_swa_recompute_workspace(self, req: Req) -> None:
-        release_swa_recompute_workspace(self, req)
 
     def _linker_offload_skip_prefix(self, req: Req, token_ids):
         # Skip uploads delegated to another writer (e.g. PD prefill), keeping local tree inserts.
