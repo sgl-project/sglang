@@ -834,7 +834,11 @@ def dispatch_w8a8_block_fp8_linear(
         # Auto mode: Select based purely on hardware/backend availability
         linear = _dispatch_auto_backend(act_scale_ue8m0=act_scale_ue8m0)
     # Preserve the unwrapped callable when no activation policy needs binding.
-    if act_scale_ue8m0 and linear is deepgemm_w8a8_block_fp8_linear_with_fallback:
+    # Triton's group-128 UE8M0 path uses the CUDA JIT quantizer.
+    if act_scale_ue8m0 and (
+        linear is deepgemm_w8a8_block_fp8_linear_with_fallback
+        or (_is_cuda and linear is triton_w8a8_block_fp8_linear)
+    ):
         return partial(linear, act_scale_ue8m0=True)
     return linear
 
