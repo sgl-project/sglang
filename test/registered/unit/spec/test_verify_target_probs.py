@@ -63,6 +63,7 @@ def _case(device, logits, top_ks, *, need_top_p, seed, temperature=None):
         top_ks=torch.tensor(top_ks, dtype=torch.int32, device=device),
         top_ps=0.5 + 0.5 * torch.rand((bs,), generator=g, device=device),
         facts=SamplingFacts(need_top_k=True, need_top_p=need_top_p),
+        sampling_seeds=None,
     )
     uniform = top_ks[0] if len(set(top_ks)) == 1 else None
     return dict(
