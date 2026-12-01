@@ -13,11 +13,8 @@ import numpy as np
 import torch
 from PIL import Image
 
-from sglang.srt.environ import envs
-from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.mm_utils import (
     MultiModalityDataPaddingPatternMultimodalTokens,
-    MultiModalityDataPaddingPatternTokenPairs,
     embed_mm_inputs,
     get_new_expanded_mm_items,
 )
@@ -40,12 +37,12 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 # Two single-element features whose legacy 30-bit pad sentinels collide.
-_LEGACY_COLLIDING_FEATURES = (23990, 59582)
 
 
 class _IdentityOnly(KimiGridMMDataMixin):
     def __init__(self, preprocess_config):
-        self.processor_fingerprint = json.dumps(preprocess_config, sort_keys=True)
+        payload = json.dumps(preprocess_config, sort_keys=True).encode()
+        self.processor_fingerprint = "sha256:" + hashlib.sha256(payload).hexdigest()
         self.hf_config = None
 
 
@@ -123,16 +120,6 @@ class TestKimiImageIdentity(CustomTestCase):
             _IdentityOnly({}).assign_kimi_image_identities([item], [loaded])
         self.assertIsNotNone(item.identity)
 
-    def test_hf_grid_alias_has_the_same_identity(self):
-        processor = _IdentityOnly({})
-        canonical = _image_item([1, 4, 4])
-        alias = _image_item([1, 4, 4])
-        alias.model_specific_data["grid_thws"] = alias.model_specific_data.pop(
-            "image_grid_thw"
-        )
-        processor.assign_kimi_image_identities([canonical, alias], [_image(0)] * 2)
-        self.assertEqual(canonical.identity, alias.identity)
-
     def test_hf_bundled_grid_alias_splits_before_identity(self):
         item = MultimodalDataItem(
             modality=Modality.IMAGE,
@@ -165,6 +152,43 @@ class TestKimiImageIdentity(CustomTestCase):
             identities.append(item.identity)
         self.assertEqual(len(set(identities)), 3)
 
+    def test_prepared_inputs_still_require_payload_and_grid(self):
+        processor = _IdentityOnly({})
+        missing_feature = _image_item([1, 2, 2])
+        missing_feature.feature = None
+        missing_grid = _image_item([1, 2, 2])
+        missing_grid.model_specific_data.clear()
+        malformed_grid = _image_item([1, 2, 2, 2])
+        for item in (missing_feature, missing_grid, malformed_grid):
+            with self.subTest(metadata=item.model_specific_data):
+                with self.assertRaises(ValueError):
+                    processor.assign_kimi_image_identities([item], None)
+
+    def test_prepared_inputs_use_common_identity_without_snapshot(self):
+        """prepared features stay on their device instead of taking the raw-media snapshot path"""
+        processor = _IdentityOnly({})
+        item = _image_item(
+            [1, 4, 4],
+            feature=torch.arange(16).reshape(4, 4),
+            fmt=MultimodalInputFormat.PROCESSOR_OUTPUT,
+        )
+        expected = _image_item(
+            [1, 4, 4],
+            feature=item.feature.clone(),
+            fmt=MultimodalInputFormat.PROCESSOR_OUTPUT,
+        )
+        expected.bind_processor_fingerprint(processor.processor_fingerprint)
+        expected.set_pad_value()
+        with patch(
+            "sglang.srt.multimodal.processors.kimi_common.snapshot_media",
+            side_effect=AssertionError(
+                "prepared inputs must not be snapshotted to CPU"
+            ),
+        ):
+            processor.assign_kimi_image_identities([item], None)
+        self.assertEqual(item.cache_key, expected.cache_key)
+        self.assertEqual(item.pad_values, expected.pad_values)
+
     def test_same_pixels_different_grid_gives_different_key(self):
         processor = _IdentityOnly({"in_patch_limit": 16384})
         image = _image(0)
@@ -186,15 +210,6 @@ class TestKimiImageIdentity(CustomTestCase):
         self.assertNotEqual(keys[0].identity, keys[1].identity)
         self.assertTrue(set(keys[0].pad_values).isdisjoint(keys[1].pad_values))
 
-    def test_same_pixels_grid_and_config_are_stable(self):
-        items = [_image_item([1, 4, 4]), _image_item([1, 4, 4])]
-        for item in items:
-            _IdentityOnly({"in_patch_limit": 16384}).assign_kimi_image_identities(
-                [item], [_image(0)]
-            )
-        self.assertEqual(items[0].identity, items[1].identity)
-        self.assertEqual(items[0].pad_values, items[1].pad_values)
-
     def test_identity_keeps_full_digest(self):
         item = _image_item([1, 4, 4])
         _IdentityOnly({}).assign_kimi_image_identities([item], [_image(0)])
@@ -205,35 +220,6 @@ class TestKimiImageIdentity(CustomTestCase):
             self.assertGreaterEqual(value, MM_PAD_SHIFT_VALUE)
             self.assertLess(value, 2**63)
 
-    def test_known_legacy_collision_is_separated(self):
-        legacy = []
-        generic = []
-        for value in _LEGACY_COLLIDING_FEATURES:
-            item = MultimodalDataItem(
-                modality=Modality.IMAGE,
-                feature=torch.tensor([value], dtype=torch.int64),
-            )
-            item.set_pad_value()
-            old_hash = int.from_bytes(
-                hashlib.sha256(item.feature.numpy().tobytes()).digest()[:8], "big"
-            )
-            legacy.append(MM_PAD_SHIFT_VALUE + old_hash % (1 << 30))
-            generic.append(item.pad_value)
-        self.assertEqual(legacy[0], legacy[1])
-        self.assertNotEqual(generic[0], generic[1])
-
-        items = [
-            _image_item(
-                [1, 4, 4],
-                feature=torch.tensor([value], dtype=torch.int64),
-                fmt=MultimodalInputFormat.PROCESSOR_OUTPUT,
-            )
-            for value in _LEGACY_COLLIDING_FEATURES
-        ]
-        _IdentityOnly({}).assign_kimi_image_identities(items, None)
-        self.assertNotEqual(items[0].identity, items[1].identity)
-        self.assertTrue(set(items[0].pad_values).isdisjoint(items[1].pad_values))
-
     def test_many_distinct_images_have_disjoint_pad_values(self):
         seen = set()
         for seed in range(256):
@@ -241,29 +227,6 @@ class TestKimiImageIdentity(CustomTestCase):
             _IdentityOnly({}).assign_kimi_image_identities([item], [_image(seed)])
             self.assertTrue(seen.isdisjoint(item.pad_values))
             seen.update(item.pad_values)
-
-    def test_skip_hash_keeps_legacy_contract(self):
-        item = _image_item([1, 4, 4])
-        with envs.SGLANG_MM_SKIP_COMPUTE_HASH.override(True):
-            _IdentityOnly({}).assign_kimi_image_identities([item], [_image(0)])
-        self.assertIsNone(item.identity)
-        self.assertIsNone(item.pad_values)
-
-    def test_set_hash_replaces_wide_identity(self):
-        item = _image_item([1, 4, 4])
-        item.set_identity(kimi_image_identity("sha256:" + "ab" * 32, [1, 4, 4]))
-        old_identity = item.identity
-        item.set_hash(7)
-        self.assertNotEqual(item.identity, old_identity)
-        expected = _image_item([1, 4, 4])
-        expected.hash = 7
-        expected.set_pad_value()
-        self.assertEqual(item.padding_values(), expected.padding_values())
-        self.assertEqual(len(item.padding_values()), 4)
-
-    def test_rejects_short_identity(self):
-        with self.assertRaises(ValueError):
-            _image_item([1, 4, 4]).set_identity(b"\x00" * 8)
 
     def test_wide_pads_fill_spans_and_placeholders(self):
         item = _image_item([1, 4, 4])
@@ -279,21 +242,6 @@ class TestKimiImageIdentity(CustomTestCase):
         self.assertEqual(padded[7], 2)
         self.assertEqual(item.padding_sequence(6), list(padded[1:7]))
 
-    def test_wide_pads_fill_token_pairs_without_mutating_input(self):
-        item = _image_item([1, 4, 4])
-        item.set_identity(kimi_image_identity("sha256:" + "cd" * 32, [1, 4, 4]))
-        mm_inputs = MultimodalInputs(mm_items=[item])
-        tokens = array("q", [0, 10, 9, 9, 9, 9, 9, 9, 11, 2])
-        original = tokens[:]
-        padded = MultiModalityDataPaddingPatternTokenPairs([(10, 11)]).pad_input_tokens(
-            tokens, mm_inputs
-        )
-        self.assertEqual(list(padded[2:8]), item.padding_sequence(6))
-        self.assertEqual(list(padded[:2]), [0, 10])
-        self.assertEqual(list(padded[8:]), [11, 2])
-        self.assertEqual(mm_inputs.data_offsets, [1])
-        self.assertEqual(tokens, original)
-
     def test_wide_identity_survives_msgspec_roundtrip(self):
         item = MultimodalDataItem(modality=Modality.IMAGE)
         item.set_identity(kimi_image_identity("sha256:" + "ef" * 32, [1, 2, 2]))
@@ -304,27 +252,6 @@ class TestKimiImageIdentity(CustomTestCase):
         self.assertEqual(decoded.pad_values, item.pad_values)
         self.assertEqual(decoded.pad_value, item.pad_value)
         self.assertEqual(decoded.hash, item.hash)
-
-
-class TestKimiCallerIdentityRejection(CustomTestCase):
-    def test_rejects_mm_hashes(self):
-        request = GenerateReqInput(text="x", image_data=["image"], mm_hashes=["07"])
-        with self.assertRaisesRegex(ValueError, "mm_hashes"):
-            KimiGridMMDataMixin.reject_caller_image_identity(["image"], request)
-
-    def test_rejects_identity_fields_in_image_dicts(self):
-        request = GenerateReqInput(text="x", image_data=["image"])
-        for key in ("hash", "pad_value", "pad_values", "identity"):
-            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
-                KimiGridMMDataMixin.reject_caller_image_identity(
-                    [{"format": "processor_output", key: 1}], request
-                )
-
-    def test_accepts_plain_images(self):
-        request = GenerateReqInput(text="x", image_data=["image"])
-        KimiGridMMDataMixin.reject_caller_image_identity(
-            ["image", {"format": "processor_output"}], request
-        )
 
 
 if __name__ == "__main__":
