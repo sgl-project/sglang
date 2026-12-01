@@ -72,6 +72,7 @@ def test_pp_pool_mask_allocation_and_budget(start, end, ratio, shared):
             loc_space_scale=1,
             device="cpu",
             kv_cache_dtype=torch.float8_e4m3fn,
+            kv_cache_dtype_str="fp8_e4m3",
             pool_page_size=64,
             mambaish_config=None,
             kv_shard_rank=None,
