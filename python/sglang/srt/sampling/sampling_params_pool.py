@@ -74,6 +74,7 @@ class SamplingRows(NamedTuple):
                 need_min_p=False,
                 npu_top_k_top_p_eligible=True,
                 max_top_k=None,
+                max_bounded_top_k=0,
             ),
             # A deterministic idle batch still seeds, with no rows.
             sampling_seed=(
@@ -149,6 +150,7 @@ class SamplingParamsTable:
 
 class SamplingParamsPool:
     def __init__(self, num_rows: int, vocab_size: int, device):
+        self.vocab_size = vocab_size
         self.table = SamplingParamsTable(num_rows, device)
         self.logit_bias_store = LogitBiasStore(num_rows, device)
         # The pool the table's penalty indices point into.
@@ -229,6 +231,12 @@ class SamplingParamsPool:
             return SamplingRows.empty(self.table.values.device)
         top_ks = self.top_ks_host[slots]
         lo, hi = int(top_ks.min()), int(top_ks.max())
+        if hi < self.vocab_size:
+            max_bounded_top_k = hi
+        elif lo >= self.vocab_size:
+            max_bounded_top_k = 0
+        else:
+            max_bounded_top_k = int(top_ks[top_ks < self.vocab_size].max())
         # Each row of the [rows, bs] result is a contiguous [bs] tensor.
         values = self.table.values.index_select(1, req_pool_indices)
         floats = values.view(torch.float32)
@@ -245,6 +253,7 @@ class SamplingParamsPool:
             facts=SamplingFacts.from_top_ks(
                 lo,
                 hi,
+                max_bounded_top_k=max_bounded_top_k,
                 need_top_p=bool(self.uses_top_p_host[slots].any()),
                 need_min_p=bool(self.uses_min_p_host[slots].any()),
             ),

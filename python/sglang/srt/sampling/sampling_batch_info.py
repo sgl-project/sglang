@@ -57,6 +57,9 @@ class SamplingFacts(msgspec.Struct, frozen=True):
     # The largest top_k, or None when some row samples from the whole vocabulary.
     max_top_k: Optional[int] = None
 
+    # Largest top_k below the vocabulary size, zero if none, None if unknown.
+    max_bounded_top_k: Optional[int] = None
+
     # Which stages run this step, each set when some row has one.
     grammar: bool = False
     watermark: bool = False
@@ -70,7 +73,13 @@ class SamplingFacts(msgspec.Struct, frozen=True):
 
     @classmethod
     def from_top_ks(
-        cls, lo: int, hi: int, *, need_top_p: bool, need_min_p: bool
+        cls,
+        lo: int,
+        hi: int,
+        *,
+        need_top_p: bool,
+        need_min_p: bool,
+        max_bounded_top_k: Optional[int] = None,
     ) -> SamplingFacts:
         """The param facts of rows whose top_ks span [lo, hi]."""
         return cls(
@@ -81,6 +90,7 @@ class SamplingFacts(msgspec.Struct, frozen=True):
             need_min_p=need_min_p,
             npu_top_k_top_p_eligible=lo >= 1 and hi <= 1024,
             max_top_k=hi if lo >= 1 and hi < TOP_K_ALL else None,
+            max_bounded_top_k=max_bounded_top_k,
         )
 
     @property
