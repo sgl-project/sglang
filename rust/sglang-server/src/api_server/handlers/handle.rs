@@ -435,7 +435,7 @@ impl CoreHandle {
             sink: ResponseSink::Local(response_tx),
             kind,
             // Second drain guard for P/D: stays alive through Intake/Tokenizer/MM
-            // and the to-scheduler ring until `recv_requests` converts for Python.
+            // and the to-scheduler ring until the scheduler pops this entry.
             pipeline_guard,
         };
 

@@ -2730,10 +2730,13 @@ class Scheduler(
         """Prefill/Decode drain quiescence: ``is_fully_idle`` plus every
         request list empty, including lists that idle skips (PD_HELD,
         DEFERRED) so a held or deferred request cannot close the listener."""
-        if not self.is_fully_idle(require_empty_request_lists=True):
-            return False
         kv_manager = self._pd_drain_kv_manager()
-        return kv_manager is not None and kv_manager.is_shutdown_quiescent()
+        if kv_manager is None or not kv_manager.is_shutdown_quiescent():
+            return False
+        # Transfer workers can change state while the queue scan waits on HiCache.
+        return self.is_fully_idle(
+            require_empty_request_lists=True
+        ) and kv_manager.is_shutdown_quiescent()
 
     def maybe_init_rust_server(self, port_args: PortArgs) -> None:
         """Start the embedded Rust server (rank 0) if ``SGLANG_RUST_SERVER`` is

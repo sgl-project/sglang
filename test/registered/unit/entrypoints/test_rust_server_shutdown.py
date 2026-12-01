@@ -62,7 +62,7 @@ class _FakeServer:
         out, self.pending = self.pending[:limit], self.pending[limit:]
         return out
 
-    def recv_requests_with_drain_state(self, limit):
+    def recv_requests_with_idle_report(self, limit):
         return self.recv_requests(limit), self.scheduler_idle if self.drains else None
 
     def drain_complete(self):
@@ -537,10 +537,19 @@ def test_pd_drain_scheduler_idle_covers_held_deferred_and_transfer_lists():
         assert not Scheduler._pd_drain_scheduler_idle(scheduler), kind.name
 
     scheduler = _idle_scheduler(empty)
-    scheduler.disagg_prefill_bootstrap_queue.kv_manager.is_shutdown_quiescent = lambda: (
-        False
-    )
-    assert not Scheduler._pd_drain_scheduler_idle(scheduler)
+    queue = scheduler.disagg_prefill_bootstrap_queue
+    manager = queue.kv_manager
+    for unavailable in (None, SimpleNamespace(is_shutdown_quiescent=lambda: False)):
+        queue.kv_manager = unavailable
+        assert not scheduler._pd_drain_scheduler_idle()
+        scheduler.request_lists.assert_not_called()
+        scheduler.request_receiver.has_pending.assert_not_called()
+
+    # The transfer worker can become busy during the scheduler's idle scan.
+    queue.kv_manager = manager
+    manager.is_shutdown_quiescent = MagicMock(side_effect=[True, False])
+    assert not scheduler._pd_drain_scheduler_idle()
+    scheduler.request_lists.assert_called_once()
 
 
 @pytest.mark.parametrize(

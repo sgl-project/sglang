@@ -919,7 +919,7 @@ class RustServer:
             requests = self.server.recv_requests(limit)
             previous_idle = None
         else:
-            requests, previous_idle = self.server.recv_requests_with_drain_state(limit)
+            requests, previous_idle = self.server.recv_requests_with_idle_report(limit)
         for req in requests:
             buffers = dict(req.buffers)
             # Rust holds the unlink duty for every shm segment until this loop

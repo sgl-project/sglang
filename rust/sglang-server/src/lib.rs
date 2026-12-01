@@ -295,12 +295,12 @@ impl Server {
     /// idle report while popped generations still hold their pipeline guards.
     #[pyo3(signature = (max = 256))]
     pub fn recv_requests(&self, py: Python<'_>, max: usize) -> PyResult<Vec<IngressRequest>> {
-        Ok(self.recv_requests_with_drain_state(py, max)?.0)
+        Ok(self.recv_requests_with_idle_report(py, max)?.0)
     }
 
     /// Return the last reported idle value during an active P/D drain. Other
     /// polls return None and need no scheduler-idle check.
-    pub fn recv_requests_with_drain_state(
+    pub fn recv_requests_with_idle_report(
         &self,
         py: Python<'_>,
         max: usize,

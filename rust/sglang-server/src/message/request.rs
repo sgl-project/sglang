@@ -593,8 +593,8 @@ pub struct Request {
 pub struct SchedulerRequest {
     pub header: Bytes,
     pub buffers: Vec<Buffer>,
-    /// Moved from [`Request::pipeline_guard`]; dropped when `recv_requests`
-    /// converts this entry for Python.
+    /// Moved from [`Request::pipeline_guard`]. `Runtime::recv_requests` takes
+    /// and releases the poll's guards together before Python conversion.
     pub(crate) pipeline_guard: Option<crate::utils::inflight::InFlight>,
 }
 

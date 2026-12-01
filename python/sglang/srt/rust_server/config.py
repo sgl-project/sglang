@@ -77,10 +77,9 @@ def supports_pd_shutdown_drain() -> bool:
         and bool(get_serving().admin_api_key)
         and get_disagg().disaggregation_mode in ("prefill", "decode")
         and parallel.nnodes == 1
-        and parallel.attn_tp_size == 1
+        and parallel.tp_size == 1
         and parallel.pp_size == 1
         and parallel.num_dp_ranks == 1
-        and parallel.attn_cp_size == 1
         and not get_disagg().enable_pd_role_switch
         and get_disagg().disaggregation_transfer_backend == "mooncake"
         and envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get()
