@@ -341,6 +341,35 @@ def test_rpc_requires_owned_clean_terminal_even_after_scheduler_exit(
         drain._notify.close()
 
 
+def test_rpc_drain_kills_a_wedged_scheduler_and_reports_failure(monkeypatch):
+    class WedgedScheduler:
+        pid = os.getpid()
+        exitcode = None
+
+        def is_alive(self):
+            return self.exitcode is None
+
+        def kill(self):
+            self.exitcode = -signal.SIGKILL
+
+    proc = WedgedScheduler()
+    name = _name()
+    drain = rust_shutdown.RustServerSigtermDrain([proc], [proc], None, name)
+    monkeypatch.setattr(rust_shutdown, "_SCHEDULER_EXIT_TIMEOUT_SECS", 0)
+    # The current process is the credentialled sender; intercept its SIGTERM.
+    monkeypatch.setattr(os, "kill", lambda pid, sig: None)
+    try:
+        _notify(name, b"rpc-started")
+        _notify(name, b"rpc-drained")
+        with pytest.raises(SystemExit) as error:
+            drain.wait()
+        assert error.value.code == os.EX_TEMPFAIL
+        assert proc.exitcode == -signal.SIGKILL
+        assert drain._adopted_listener_drain
+    finally:
+        drain._notify.close()
+
+
 @pytest.mark.parametrize("mode", ["prefill", "decode"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_scheduler_configures_only_owning_pd_kv_manager(mode, enabled, pd_fake_server):

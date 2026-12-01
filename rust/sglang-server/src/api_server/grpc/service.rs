@@ -155,9 +155,7 @@ fn response_timeout(secs: u64) -> Duration {
     Duration::from_secs(secs)
 }
 
-/// Authentication must precede any management fan-out. The Shutdown opt-in
-/// permits a configured admin key with native gRPC, so existing management
-/// RPCs must enforce that key too.
+/// Authenticate the configured admin key before any management fan-out.
 fn require_admin_bearer<T>(request: &Request<T>, key: &str) -> Result<(), Status> {
     // Unlike HTTP, reject repeated metadata entries rather than choosing one.
     let authorization = request.metadata().get_all("authorization");
@@ -265,7 +263,7 @@ impl SglangService for GrpcService {
             .admin_key
             .as_deref()
             .filter(|key| !key.is_empty())
-            .ok_or_else(|| Status::failed_precondition("Shutdown requires --admin-api-key"))?;
+            .ok_or_else(|| Status::unimplemented("Shutdown requires --admin-api-key"))?;
         require_admin_bearer(&request, key)?;
         if !self.shutdown_topology_supported {
             return Err(Status::unimplemented(
@@ -282,14 +280,14 @@ impl SglangService for GrpcService {
                 ShutdownError::DifferentInstance => {
                     Status::failed_precondition("engine instance changed")
                 }
-                ShutdownError::AlreadyDraining => Status::failed_precondition(
-                    "engine is already draining independently of this RPC",
-                ),
+                ShutdownError::AlreadyDraining => {
+                    Status::aborted("engine is already draining independently of this RPC")
+                }
                 ShutdownError::SupervisorUnavailable => {
                     Status::unavailable("native shutdown supervisor could not be notified")
                 }
                 ShutdownError::NoOwner => {
-                    Status::failed_precondition("native shutdown supervisor is not installed")
+                    Status::unimplemented("native shutdown supervisor is not installed")
                 }
             })?;
         Ok(Response::new(api::ShutdownResponse {
@@ -1452,8 +1450,6 @@ impl SglangService for GrpcService {
     }
 }
 
-/// Without the Shutdown opt-in, `--grpc-port` still refuses an admin key.
-/// Attach and detach remain unavailable when no admin key is configured.
 const HICACHE_GRPC_UNAVAILABLE: &str = "HiCache attach/detach requires --admin-api-key.";
 
 fn hicache_status(error: HiCacheError) -> Status {
@@ -1685,6 +1681,16 @@ mod tests {
                 .code(),
             Code::FailedPrecondition
         );
+        let key = h.service.admin_key.take();
+        assert_eq!(
+            h.service
+                .shutdown(shutdown_request(&id, Some("Bearer sk-admin")))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unimplemented
+        );
+        h.service.admin_key = key;
         assert!(!h.service.core.is_draining());
         h.service.core.install_shutdown_owner(false, || Ok(()));
         let response = h
@@ -1716,7 +1722,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .code(),
-            Code::FailedPrecondition
+            Code::Unimplemented
         );
         h.service.core.install_shutdown_owner(false, || Ok(()));
         h.service.shutdown_topology_supported = false;
@@ -1729,6 +1735,31 @@ mod tests {
             Code::Unimplemented
         );
         assert!(!h.service.core.is_draining());
+    }
+
+    #[tokio::test]
+    async fn shutdown_distinguishes_an_external_drain_from_failed_notification() {
+        let mut h = Harness::new(4, true, Duration::from_secs(1));
+        h.service.shutdown_enabled = true;
+        let id = h.service.core.owning_instance_id().to_owned();
+        h.service
+            .core
+            .install_shutdown_owner(false, || Err(std::io::ErrorKind::WouldBlock.into()));
+        let request = || shutdown_request(&id, Some("Bearer sk-admin"));
+
+        // Failed delivery leaves the RPC unaccepted and the engine serving.
+        assert_eq!(
+            h.service.shutdown(request()).await.unwrap_err().code(),
+            Code::Unavailable
+        );
+        assert!(!h.service.core.is_draining());
+
+        h.service.core.begin_drain(false);
+        assert_eq!(
+            h.service.shutdown(request()).await.unwrap_err().code(),
+            Code::Aborted
+        );
+        assert_eq!(h.service.core.shutdown_notification(), b"drained");
     }
 
     #[test]

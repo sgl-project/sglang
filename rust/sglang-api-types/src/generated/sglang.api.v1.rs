@@ -3512,6 +3512,9 @@ pub struct SeparateReasoningResponse {
 /// whose launcher has installed the native SIGTERM drain and parent-supervisor
 /// notification. P/D requires TP=DP=PP=attention-CP=1, Mooncake and deferred KV release.
 /// Role switching is excluded. This is per-role support, not cluster shutdown.
+/// UNIMPLEMENTED: this listener lacks an enabled, configured Shutdown owner.
+/// ABORTED: a signal already started the drain; the RPC did not take ownership.
+/// UNAVAILABLE: the launcher could not be notified; the RPC did not start a drain.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ShutdownRequest {
     /// Required, nonempty, and equal to GetServerInfoResponse.instance_id.
@@ -3529,6 +3532,7 @@ pub struct ShutdownResponse {
     /// True when this runtime accepted shutdown, including an idempotent retry.
     #[prost(bool, tag = "2")]
     pub accepted: bool,
+    /// True only for a retry of an already accepted Shutdown RPC.
     #[prost(bool, tag = "3")]
     pub already_requested: bool,
 }

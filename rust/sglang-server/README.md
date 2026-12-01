@@ -42,6 +42,7 @@ listener could not confirm quiescence or a scheduler had to be killed. An ordina
 keeps its existing process-exit behavior.
 
 In supported P/D configurations the local drain gives KV transfers the configured
-`SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT` after frontend work finishes.
+`SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT` after frontend work finishes,
+with a 2-second minimum so an idle scheduler can report once after drain starts.
 Allow extra termination grace for active requests, the launcher's scheduler-exit window (15 seconds)
 and process teardown.

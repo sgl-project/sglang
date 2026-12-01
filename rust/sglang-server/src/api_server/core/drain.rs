@@ -25,6 +25,9 @@ use crate::utils::inflight::{InFlight, InFlightCount};
 
 // Older launch metadata omits the deferred KV release timeout (30s by default).
 pub(crate) const DEFAULT_PD_QUIESCENCE_TIMEOUT: Duration = Duration::from_secs(30);
+// A scheduler sleeping on idle polls once a second. It must get a chance to
+// report fresh quiescence even when the KV backend uses a shorter timeout.
+const MIN_PD_QUIESCENCE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(crate) struct DrainState {
@@ -81,7 +84,7 @@ impl DrainState {
     pub(crate) fn new(requires_scheduler_idle: bool, pd_quiescence_timeout: Duration) -> Self {
         Self {
             requires_scheduler_idle,
-            pd_quiescence_timeout,
+            pd_quiescence_timeout: pd_quiescence_timeout.max(MIN_PD_QUIESCENCE_TIMEOUT),
             ..Self::default()
         }
     }
@@ -343,6 +346,31 @@ mod tests {
         assert_eq!(settles(state.ended()).await, Some(DrainEnd::Drained));
         let _late = state.track();
         assert_eq!(settles(state.ended()).await, Some(DrainEnd::Drained));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn short_kv_timeouts_allow_a_fresh_idle_report_but_still_expire() {
+        for timeout in [Duration::ZERO, Duration::from_millis(250)] {
+            let state = DrainState::new(true, timeout);
+            state.begin(false);
+            let DrainProgress::AwaitingQuiescence(deadline) = state.drain_progress() else {
+                panic!("the scheduler has not had a chance to report idle");
+            };
+            assert_eq!(deadline - Instant::now(), MIN_PD_QUIESCENCE_TIMEOUT);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(matches!(
+                state.drain_progress(),
+                DrainProgress::AwaitingQuiescence(_)
+            ));
+            state.report_scheduler_idle(true);
+            assert_eq!(state.ended().await, DrainEnd::Drained);
+
+            let silent = DrainState::new(true, timeout);
+            silent.begin(false);
+            let started = Instant::now();
+            assert_eq!(silent.ended().await, DrainEnd::QuiescenceUnconfirmed);
+            assert_eq!(started.elapsed(), MIN_PD_QUIESCENCE_TIMEOUT);
+        }
     }
 
     #[tokio::test(start_paused = true)]
