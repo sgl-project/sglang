@@ -93,7 +93,7 @@ class DFlashSparseVerify:
     ) -> bool:
         """Whether the top-k support reproduces this sampled batch's dense verify."""
         # The facts' edits_logits covers grammar, penalties, logit bias, custom
-        # logit processors and the watermark.
+        # logit processors, the watermark and the NaN sanitize.
         facts = verify.facts
         if verify.batch.return_logprob or facts.edits_logits:
             return False
