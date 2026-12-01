@@ -2186,11 +2186,8 @@ class LowRatioCompressAscendBackendMixin:
         fm = self.forward_metadata if metadata is None else metadata
         # Window positions are relative to the staged span; the compressed
         # side still addresses the full sequence.
-        ori_lens = getattr(fm, "dsv41_window_kv_lens", None)
-        if ori_lens is not None:
-            ori_lens = ori_lens.to(device=seq_lens.device, dtype=torch.int32)
-        else:
-            ori_lens = seq_lens
+        layout = getattr(fm, "request_window_layout", None)
+        ori_lens = layout.kv_lens if layout is not None else seq_lens
         return dict(
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
             seqused_ori_kv=ori_lens,
@@ -2259,10 +2256,14 @@ class LowRatioCompressAscendBackendMixin:
                 softmax_scale=layer.scaling,
                 **kwargs,
             )
-            # Padded graph rows have no real cache slot, even if an operator
-            # leaves the result of a zero-length request unspecified.
+            # Scratch rows are padding; commit_mask only selects the ring's
+            # retained suffix and can exclude live prefill queries.
+            layout = getattr(fm, "request_window_layout", None)
             live = (
-                forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
+                layout.write_loc[: attention_q.shape[0]]
+                != self.request_window.workspace.shape[0] - 1
+                if layout is not None
+                else forward_batch.out_cache_loc.reshape(-1)[: attention_q.shape[0]]
                 >= self.page_size
             )
             attn_out = attn_out.masked_fill(~live[:, None, None], 0)
@@ -2283,8 +2284,6 @@ class LowRatioCompressAscendBackendMixin:
             ori_block_table=fm.swa_page_table.to(torch.int32),
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
             seqused_q=None,
-            # Reserved by the operator: accepted, not consumed.
-            seqused_ori_kv=fm.actual_seq_lengths_kv,
             sinks=self._dsv41_attention_sinks(
                 attn_sink, q.device, int(self._dsv4_q_head_num)
             ),
@@ -2307,16 +2306,12 @@ class LowRatioCompressAscendBackendMixin:
                 )
             if query_tokens is not None:
                 topk = topk[:query_tokens]
-            # Reserved by the operator; derived so the value stays live.
-            compressed_lens = (forward_batch.seq_lens // compress_ratio).to(torch.int32)
             cmp_kv = pool.get_compress_buffer(layer.layer_id, False).view(torch.uint8)
             cmp_bt = getattr(fm, f"c{compress_ratio}_page_table").to(torch.int32)
             attn_kwargs.update(
                 cmp_kv=cmp_kv,
                 cmp_sparse_indices=topk.view(-1, 1, topk.shape[-1]).to(torch.int32),
                 cmp_block_table=cmp_bt,
-                # Reserved by the operator.
-                seqused_cmp_kv=compressed_lens,
                 # One length per query row, from the position, capped by
                 # index_topk; the trailing -1 pad is skipped by the operator.
                 # Refreshed by the metadata pass (see _dsv41_cmp_topk_length);
@@ -2547,23 +2542,17 @@ class LowRatioCompressAscendBackendMixin:
                 f"dsv41_cmp_topk_length_c{ratio}",
                 torch.zeros((t, 1), dtype=torch.int32, device=device),
             )
-        # Fixed buffers the replay refresh writes into. Capture consumes the
-        # seeding directly: zero lengths plus a legal first index keep the
-        # skipped sides safe.
-        setattr(
-            metadata,
-            "dsv41_win_sparse_indices",
-            torch.zeros(
+        if getattr(metadata, "request_window_layout", None) is None:
+            # Non-window captures need standalone sparse buffers; zero lengths
+            # and a legal first index seed their skipped sides safely.
+            metadata.dsv41_win_sparse_indices = torch.zeros(
                 (t, 1, int(self._dsv4_sliding_window_size)),
                 dtype=torch.int32,
                 device=device,
-            ),
-        )
-        setattr(
-            metadata,
-            "dsv41_win_topk_length",
-            torch.zeros((t, 1), dtype=torch.int32, device=device),
-        )
+            )
+            metadata.dsv41_win_topk_length = torch.zeros(
+                (t, 1), dtype=torch.int32, device=device
+            )
         if not hasattr(metadata, "kernel_metadata") or metadata.kernel_metadata is None:
             metadata.kernel_metadata = {}
         if not is_npu_arch35():
@@ -2887,7 +2876,6 @@ class DeepseekV4AscendAttnBackend(
     CompressorAscendBackendMixin,
     LowRatioCompressAscendBackendMixin,
 ):
-    _window_in_graph = False
     _DSV4_CP_LOCAL_FIELDS = (
         "actual_seq_lengths_q",
         "actual_seq_lengths_q_pa",
@@ -3025,7 +3013,6 @@ class DeepseekV4AscendAttnBackend(
                 page_size=self.page_size,
                 sliding_window=self._dsv4_sliding_window_size,
                 device=self.device,
-                graph_metadata=lambda: self.graph_metadata,
                 graph_tokens_per_req=self._dsv4_graph_tokens_per_req,
             )
             if self.request_window is not None
@@ -3472,21 +3459,11 @@ class DeepseekV4AscendAttnBackend(
         block_tables_shape = self.graph_metadata["block_tables"].shape
         max_pages = block_tables_shape[1]
 
-        # -1 = invalid-page sentinel; full max_pages width keeps the replay
-        # in-place copy shape-aligned across seq lengths.
-        swa_max_pages = max_pages
-        window = getattr(self, "request_window", None)
-        if window is not None and not window.segmented:
-            swa_max_pages = max(
-                max_pages,
-                -(
-                    -(max_bs * self._dsv4_sliding_window_size + max_num_tokens)
-                    // self.page_size
-                ),
+        if getattr(self, "request_window", None) is None:
+            # Paged SWA needs a replay buffer; request windows bind bucket tables.
+            self.graph_metadata["swa_page_table"] = torch.full(
+                (max_bs, max_pages), -1, dtype=torch.int32, device=device
             )
-        self.graph_metadata["swa_page_table"] = torch.full(
-            (max_bs, swa_max_pages), -1, dtype=torch.int32, device=device
-        )
 
         if self._dsv4_has_c4:
             self.graph_metadata["c4_page_table"] = torch.full(
@@ -3623,7 +3600,7 @@ class DeepseekV4AscendAttnBackend(
         )
         self._refresh_graph_kernel_metadata(ctx)
         if torch.npu.is_current_stream_capturing():
-            self._window_in_graph = True
+            self.forward_metadata._window_in_graph_mode = mode
 
     def _init_dsv4_graph_metadata(
         self,
@@ -3674,7 +3651,8 @@ class DeepseekV4AscendAttnBackend(
             device=device,
         )
 
-        metadata.swa_page_table = self.graph_metadata["swa_page_table"][:bs, :]
+        if self.request_window_controller is None:
+            metadata.swa_page_table = self.graph_metadata["swa_page_table"][:bs, :]
         metadata.swa_loc = torch.zeros(n_tok, dtype=torch.int64, device=device)
         self._seed_draft_graph_page_table(bs, tokens_per_req)
         metadata.dsv4_max_input_capacity = tokens_per_req
@@ -3752,6 +3730,9 @@ class DeepseekV4AscendAttnBackend(
                 "kernel_metadata_c1a"
             ]
 
+        if self.request_window_controller is not None:
+            self.request_window_controller.init_graph_metadata(metadata, forward_batch)
+
         if self._dsv4_has_low_ratio:
             # The live-row mask the captured graphs read; filled per replay by
             # _refresh_graph_seq_metadata (never traced inside the graph).
@@ -3762,11 +3743,6 @@ class DeepseekV4AscendAttnBackend(
             self._init_dsv41_graph_metadata(
                 metadata, bs, tokens_per_req, device, forward_batch=forward_batch
             )
-
-        # Bind the request-window layout after _init_dsv41_graph_metadata,
-        # which allocates its window buffers and would otherwise overwrite it.
-        if self.request_window_controller is not None:
-            self.request_window_controller.init_graph_metadata(metadata, forward_batch)
 
         metadata.ori_sparse_indices = None
         metadata.ori_topk_length = None
@@ -4516,14 +4492,20 @@ class DeepseekV4AscendAttnBackend(
         self._refresh_cycle_state_block_table(ctx)
         self._refresh_graph_seq_metadata(ctx)
         window_layout = getattr(ctx.fm, "request_window_layout", None)
+        window_in_graph = (
+            getattr(ctx.fm, "_window_in_graph_mode", None) == ctx.graph_mode
+        )
         if (
             window_layout is not None
-            and not self._window_in_graph
+            and not window_in_graph
             and self.request_window_controller is not None
         ):
             # Eager fallback for capture paths without the in-graph hook.
             self.request_window_controller.refresh_graph_in_graph(
-                window_layout, ctx.forward_batch
+                window_layout,
+                ctx.forward_batch,
+                raw_bs=ctx.raw_bs,
+                is_idle=ctx.is_idle_replay,
             )
 
         # Generation page tables.
@@ -4542,7 +4524,7 @@ class DeepseekV4AscendAttnBackend(
         self._refresh_graph_explicit_state_block_tables(ctx)
         self._refresh_graph_swa_metadata_direct(ctx)
         self._refresh_graph_dspark_sparse_metadata(ctx)
-        if window_layout is None or not self._window_in_graph:
+        if window_layout is None or not window_in_graph:
             self._refresh_graph_kernel_metadata(ctx)
 
         self.forward_metadata = ctx.fm
@@ -5436,13 +5418,9 @@ class DeepseekV4AscendAttnBackend(
         swa_loc = self.get_swa_out_cache_loc(forward_batch)
         fm = self.forward_metadata
         layout = getattr(fm, "request_window_layout", None)
-        # Eager layouts carry workspace addresses; graph padding still uses
-        # the scratch-row mapping.
-        all_valid = (
-            swa_loc.numel() == swa_k.shape[0]
-            and layout is not None
-            and not self.graph_mode
-        )
+        # Layout slots already park padding on scratch; extra MLP rows still
+        # need the setter's padding and sink mapping.
+        all_valid = layout is not None and swa_loc.numel() == swa_k.shape[0]
         pool.set_swa_buffer(
             layer_id=layer_id,
             loc=swa_loc,

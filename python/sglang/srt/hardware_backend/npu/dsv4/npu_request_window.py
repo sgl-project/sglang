@@ -92,6 +92,8 @@ class NPUWindowLayout(WindowLayout, frozen=True):
     group_pages_max: int
 
     def copy_(self, other: "NPUWindowLayout") -> None:
+        if self.base is not other.base or self.group_pages is not other.group_pages:
+            raise ValueError("request-window graph geometry must stay fixed")
         super().copy_(other)
         # base/group_pages stay fixed per graph bucket; commit_tags aliases
         # positions, which the base copy already refreshed.
@@ -118,32 +120,30 @@ class _WindowGeometry(msgspec.Struct, frozen=True):
     max_pages: int
 
 
-def _cpu_max(values, rows: int) -> int:
-    """Largest of the first ``rows`` host values (``None`` and empty are 0)."""
-    if values is None:
-        return 0
-    values = values[:rows]
-    if torch.is_tensor(values):
-        return int(values.max()) if values.numel() else 0
-    values = list(values)
-    return max(values) if values else 0
-
-
 def _row_view(t: torch.Tensor) -> torch.Tensor:
     """Use byte views for NPU gather/scatter of one-byte row formats."""
     return t.view(torch.uint8) if t.element_size() == 1 else t
 
 
-def token_live_rows(forward_batch, rows: int, raw_bs: int, page_size: int, device):
-    """Per-token validity of a replay block's KV slots; None means idle."""
+def token_live_rows(
+    forward_batch,
+    rows: int,
+    raw_bs: int,
+    page_size: int,
+    device,
+    *,
+    tokens_per_req: int = 1,
+):
+    """Per-token validity within the live request prefix; None means idle."""
     if raw_bs <= 0 or forward_batch.positions.numel() < rows:
         return None
     loc = forward_batch.out_cache_loc.reshape(-1)
-    if loc.numel() >= rows:
+    count = min(rows, raw_bs * tokens_per_req, loc.numel())
+    if count == rows:
         return loc[:rows] >= page_size
     live = torch.zeros(rows, dtype=torch.bool, device=device)
-    if loc.numel():
-        live[: loc.numel()] = loc >= page_size
+    if count:
+        live[:count] = loc[:count] >= page_size
     return live
 
 
@@ -479,34 +479,22 @@ class NPURequestWindowController:
         page_size: int,
         sliding_window: int,
         device: torch.device,
-        graph_metadata,
         graph_tokens_per_req: int,
     ) -> None:
         self.window = window
         self.page_size = page_size
         self.sliding_window = sliding_window
         self.device = device
-        # The backend rebinds graph_metadata when graph buffers are built.
-        self.graph_metadata = graph_metadata
         self.graph_tokens_per_req = graph_tokens_per_req
         self._graph_page_tables: dict[tuple, torch.Tensor] = {}
 
-    def _page_table(self, layout, width: int):
+    def _page_table(self, layout):
+        width = max(1, layout.group_pages_max)
         base_pages = layout.base // self.page_size
         pages_per_req = layout.group_pages.clamp_min(1)
         columns = torch.arange(width, dtype=torch.int64, device=layout.base.device)
         pages = base_pages[:, None] + columns[None, :] % pages_per_req[:, None]
         return torch.where(layout.group_pages[:, None] > 0, pages, 0).to(torch.int32)
-
-    def _max_seq_len(self, fm, forward_batch, rows: int) -> int:
-        """Read the largest host-mirrored sequence length, falling back to device."""
-        max_seq = _cpu_max(forward_batch.seq_lens_cpu, rows)
-        mirror = getattr(fm, "seq_lens_cpu_int", None)
-        max_seq = max(max_seq, _cpu_max(mirror, rows))
-        if max_seq > 0:
-            return max_seq
-        seq_lens = forward_batch.seq_lens
-        return int(seq_lens.max()) if seq_lens.numel() else 1
 
     def init_forward(self, fm, forward_batch) -> None:
         window = self.window
@@ -544,24 +532,16 @@ class NPURequestWindowController:
             window=self.sliding_window,
             live=live,
         )
-        window.activate(layout)
-        fm.request_window_layout = layout
-        fm.dsv41_window_kv_lens = layout.kv_lens
-        fm.swa_loc = layout.write_loc
-        indices = layout.indices.unsqueeze(1).contiguous()
-        lengths = layout.lengths.unsqueeze(1).contiguous()
-        fm.dsv41_win_sparse_indices = indices
-        fm.dsv41_win_topk_length = lengths
-        fm.swa_page_table = self._page_table(
-            layout,
-            max(
-                layout.group_pages_max,
-                -(
-                    -self._max_seq_len(fm, forward_batch, forward_batch.batch_size)
-                    // self.page_size
-                ),
-                1,
-            ),
+        self._bind_layout(fm, layout)
+
+    def _bind_layout(self, metadata, layout, *, graph=False):
+        self.window.activate(layout)
+        metadata.request_window_layout = layout
+        metadata.swa_loc = layout.write_loc
+        metadata.dsv41_win_sparse_indices = layout.indices.unsqueeze(1).contiguous()
+        metadata.dsv41_win_topk_length = layout.lengths.unsqueeze(1).contiguous()
+        metadata.swa_page_table = (
+            self._cached_page_table(layout) if graph else self._page_table(layout)
         )
 
     def init_graph_metadata(self, metadata, forward_batch) -> None:
@@ -577,57 +557,73 @@ class NPURequestWindowController:
             return
         rows = bs * num_draft
         raw_bs = bs - int(getattr(forward_batch, "num_padding", 0) or 0)
-        live = token_live_rows(forward_batch, rows, raw_bs, self.page_size, self.device)
-        layout = window.build_layout(
+        live = token_live_rows(
+            forward_batch,
+            rows,
+            raw_bs,
+            self.page_size,
+            self.device,
+            tokens_per_req=num_draft,
+        )
+        req, positions = (
             forward_batch.req_pool_indices[:bs],
             forward_batch.positions[:rows],
+        )
+        if live is None:
+            req = torch.zeros(bs, dtype=torch.int64, device=self.device)
+            positions = torch.zeros(rows, dtype=torch.int64, device=self.device)
+            live = torch.zeros(rows, dtype=torch.bool, device=self.device)
+        layout = window.build_layout(
+            req,
+            positions,
             extend_lens_cpu=(num_draft,) * bs,
             window=self.sliding_window,
             live=live,
             graph=True,
         )
-        window.activate(layout)
-        metadata.request_window_layout = layout
-        metadata.swa_loc = layout.write_loc
-        metadata.dsv41_window_kv_lens = layout.kv_lens
-        metadata.dsv41_win_sparse_indices = layout.indices.unsqueeze(1).contiguous()
-        metadata.dsv41_win_topk_length = layout.lengths.unsqueeze(1).contiguous()
-        table_width = int(self.graph_metadata()["swa_page_table"].shape[1])
-        metadata.swa_page_table = self._cached_page_table(layout, table_width)
+        self._bind_layout(metadata, layout, graph=True)
+        metadata._window_in_graph_mode = None
 
-    def _cached_page_table(self, layout, width: int) -> torch.Tensor:
+    def _cached_page_table(self, layout) -> torch.Tensor:
         """The window page table is fixed by the bucket's base/group_pages."""
-        key = (
-            int(layout.base.numel()),
-            layout.base.data_ptr(),
-            layout.group_pages.data_ptr(),
-            self.device,
-        )
+        key = (layout.base.data_ptr(), layout.group_pages.data_ptr())
         table = self._graph_page_tables.get(key)
         if table is None:
-            table = self._page_table(layout, width)
+            table = self._page_table(layout)
             self._graph_page_tables[key] = table
         return table
 
-    def refresh_graph_in_graph(self, layout, forward_batch) -> None:
-        """Rebuild a graph layout in place from the captured batch buffers."""
-        mode = forward_batch.forward_mode
-        bs = int(forward_batch.batch_size)
-        if mode.is_decode():
-            num_draft = 1
-        elif mode.is_target_verify():
-            num_draft = self.graph_tokens_per_req
+    def refresh_graph_in_graph(
+        self, layout, forward_batch, *, raw_bs=None, is_idle=False
+    ) -> None:
+        """Refresh captured buffers; eager fallback also supplies live request bounds."""
+        bs, rows = layout.base.numel(), layout.pos.numel()
+        num_draft = rows // bs
+        live = (
+            None
+            if is_idle
+            else token_live_rows(
+                forward_batch,
+                rows,
+                bs if raw_bs is None else raw_bs,
+                self.page_size,
+                self.device,
+                tokens_per_req=num_draft,
+            )
+        )
+        if live is None:
+            req = layout.req.new_zeros(bs)
+            positions = layout.pos.new_zeros(rows)
+            live = torch.zeros(rows, dtype=torch.bool, device=self.device)
         else:
-            return
-        rows = bs * num_draft
-        loc = forward_batch.out_cache_loc.reshape(-1)[:rows]
-        if loc.numel() < rows:
-            loc = torch.cat([loc, loc.new_zeros(rows - loc.numel())])
-        live = loc >= self.page_size
+            req = forward_batch.req_pool_indices.reshape(-1)[:bs]
+            if req.numel() < bs:
+                req = torch.cat([req, req.new_zeros(bs - req.numel())])
+            positions = forward_batch.positions[:rows]
         layout.copy_(
             self.window.build_layout(
-                forward_batch.req_pool_indices[:bs],
-                forward_batch.positions[:rows],
+                req,
+                positions,
                 extend_lens_cpu=(num_draft,) * bs,
                 window=self.sliding_window,
                 live=live,
