@@ -845,7 +845,9 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             if (
                 _rocm_lossless()
                 and joint_qkv is None
-                and sp_txt_pad == 0
+                # The exchange is a collective, so gate it on the request-wide
+                # pad meta, which every rank shares, not on this rank's pad.
+                and attn_mask_meta is None
                 and attn_mask is None
                 and num_replicated_prefix == 0
                 and query.shape[0] == 1
