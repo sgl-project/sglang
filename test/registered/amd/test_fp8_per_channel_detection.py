@@ -261,5 +261,75 @@ class TestFnuzAiterPerTokenInputScale(unittest.TestCase):
         self.assertIsNone(layer.input_scale)
 
 
+def _absorb_v(*, kv_b_lora, bmm_into_buffer):
+    """``rocm_absorb_v_bmm`` with a block-FP8 ``o_proj`` on the gfx95 fused path,
+    the fused quant modelled on CPU; returns (output, bf16 reference)."""
+    from sglang.srt.models.deepseek_common.attention_forward_methods import (
+        forward_mla_rocm,
+    )
+
+    torch.manual_seed(0)
+    rows, heads, rank, v_dim = 3, 4, 8, 128
+    attn_output = torch.randn(rows, heads, rank, dtype=torch.bfloat16)
+    attn = SimpleNamespace(
+        num_local_heads=heads,
+        w_kc=torch.empty(heads, 1, rank, dtype=torch.bfloat16),
+        w_vc=torch.randn(heads, rank, v_dim, dtype=torch.bfloat16),
+        w_scale=1.0,
+        o_proj=_make_proj(
+            torch.float8_e4m3fn,
+            weight_scale_shape=(64, 4),
+            scale_name="weight_scale_inv",
+        ),
+        kv_b_proj=SimpleNamespace(set_lora=kv_b_lora),
+    )
+
+    def fused_quant(x, group_size, dtype_quant, transpose_scale):
+        flat = x.flatten(1, 2)
+        return flat, torch.ones(flat.shape[0], flat.shape[1] // group_size)
+
+    with (
+        mock.patch.object(forward_mla_rocm, "_use_aiter_gfx95", True),
+        mock.patch.object(forward_mla_rocm, "_use_aiter_bpreshuffle_gfx95", False),
+        mock.patch.object(
+            forward_mla_rocm, "fused_flatten_fp8_group_quant", fused_quant, create=True
+        ),
+        mock.patch.object(
+            forward_mla_rocm, "emit_transposed_bpreshuffle_scale", return_value=False
+        ),
+        mock.patch.object(
+            forward_mla_rocm,
+            "is_in_tc_piecewise_cuda_graph",
+            return_value=not bmm_into_buffer,
+        ),
+        mock.patch.object(
+            forward_mla_rocm,
+            "get_exec",
+            return_value=SimpleNamespace(
+                kernel=SimpleNamespace(enable_amd_monokernel=False)
+            ),
+        ),
+    ):
+        got = forward_mla_rocm.rocm_absorb_v_bmm(attn, attn_output)
+    want = torch.bmm(attn_output.transpose(0, 1), attn.w_vc).transpose(0, 1)
+    return got, want.flatten(1, 2)
+
+
+class TestKvBLoraKeepsVOutputBf16(CustomTestCase):
+    """The kv_b_proj LoRA correction adds into the absorbed V output with
+    ``.view()``; a fused (fp8, scale) tuple there raises AttributeError, so with
+    an adapter the output stays bf16 and o_proj quantizes it afterwards."""
+
+    def test_v_output_with_and_without_adapter(self):
+        for bmm_into_buffer in (True, False):
+            for kv_b_lora in (False, True):
+                with self.subTest(bmm_into_buffer=bmm_into_buffer, kv_b_lora=kv_b_lora):
+                    got, want = _absorb_v(
+                        kv_b_lora=kv_b_lora, bmm_into_buffer=bmm_into_buffer
+                    )
+                    self.assertEqual(isinstance(got, tuple), not kv_b_lora)
+                    torch.testing.assert_close(got[0] if not kv_b_lora else got, want)
+
+
 if __name__ == "__main__":
     unittest.main()
