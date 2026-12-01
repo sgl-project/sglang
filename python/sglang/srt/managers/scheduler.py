@@ -203,6 +203,7 @@ from sglang.srt.managers.io_struct import (
     ResumeMemoryOccupationReqInput,
     RpcReqInput,
     RpcReqOutput,
+    SaveShardedModelReqInput,
     ScaleElasticEPReqInput,
     ScaleElasticEPReqOutput,
     SendWeightsToRemoteInstanceReqInput,
@@ -2056,6 +2057,10 @@ class Scheduler(
                 (
                     PullWeightsReqInput,
                     self.weight_updater.pull_weights,
+                ),
+                (
+                    SaveShardedModelReqInput,
+                    self.weight_updater.save_sharded_model,
                 ),
                 (SlowDownReqInput, self.slow_down),
                 (PdRoleSwitchReqInput, self.handle_pd_role_switch),
@@ -6477,9 +6482,6 @@ class Scheduler(
 
     def save_remote_model(self, **kwargs):
         self.weight_updater.save_remote_model(kwargs)
-
-    def save_sharded_model(self, **kwargs):
-        self.weight_updater.save_sharded_model(kwargs)
 
     def handle_rpc_request(self, recv_req: RpcReqInput):
         # Handle RPC requests

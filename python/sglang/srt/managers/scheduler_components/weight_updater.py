@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import time
 import traceback
 from contextlib import contextmanager
@@ -50,6 +51,8 @@ from sglang.srt.managers.io_struct import (
     ReleaseMemoryOccupationReqOutput,
     ResumeMemoryOccupationReqInput,
     ResumeMemoryOccupationReqOutput,
+    SaveShardedModelReqInput,
+    SaveShardedModelReqOutput,
     UpdateWeightFromDiskReqInput,
     UpdateWeightFromDiskReqOutput,
     UpdateWeightsFromDistributedReqInput,
@@ -823,12 +826,36 @@ class SchedulerWeightUpdaterManager:
             )
             self.draft_worker.model_runner.weight_exporter.save_remote_model(draft_url)
 
-    def save_sharded_model(self, params):
-        self.tp_worker.model_runner.weight_exporter.save_sharded_model(
-            path=params["path"],
-            pattern=params["pattern"],
-            max_size=params["max_size"],
-        )
+    def save_sharded_model(self, recv_req: SaveShardedModelReqInput):
+        """Save this rank's weights; the reply reports success only once every TP rank saved."""
+        if GPU_MEMORY_TYPE_WEIGHTS in self.offload_tags:
+            success = False
+            message = (
+                "Cannot save the model while its weights are released; "
+                "call resume_memory_occupation first."
+            )
+        else:
+            try:
+                os.makedirs(recv_req.path, exist_ok=True)
+                self.tp_worker.model_runner.weight_exporter.save_sharded_model(
+                    path=recv_req.path,
+                    pattern=recv_req.pattern,
+                    max_size=recv_req.max_size,
+                )
+                success, message = True, "Success."
+            except Exception:
+                success, message = False, traceback.format_exc()
+                logger.error(message)
+
+        tp_size = torch.distributed.get_world_size(group=self.tp_cpu_group)
+        if tp_size > 1:
+            results = [None] * tp_size
+            torch.distributed.all_gather_object(
+                results, (success, message), group=self.tp_cpu_group
+            )
+            success = all(ok for ok, _ in results)
+            message = "; ".join(msg for ok, msg in results if not ok) or message
+        return SaveShardedModelReqOutput(success=success, message=message)
 
 
 def _export_static_state(model):

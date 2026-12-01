@@ -95,6 +95,7 @@ from sglang.srt.managers.io_struct import (
     ResumeMemoryOccupationReqInput,
     RpcReqInput,
     RpcReqOutput,
+    SaveShardedModelReqInput,
     UnloadLoRAAdapterReqInput,
     UpdateWeightFromDiskReqInput,
     UpdateWeightsFromDistributedReqInput,
@@ -1955,8 +1956,16 @@ class Engine(EngineScoreMixin, EngineBase):
     def save_remote_model(self, **kwargs):
         self.collective_rpc("save_remote_model", **kwargs)
 
-    def save_sharded_model(self, **kwargs):
-        self.collective_rpc("save_sharded_model", **kwargs)
+    def save_sharded_model(
+        self, path: str, pattern: Optional[str] = None, max_size: Optional[int] = None
+    ):
+        """Save every rank's shard of the served weights to `path` (load with --load-format sharded_state)."""
+        obj = SaveShardedModelReqInput(path=path, pattern=pattern, max_size=max_size)
+        success, message = self.loop.run_until_complete(
+            self.tokenizer_manager.save_sharded_model(obj, None)
+        )
+        if not success:
+            raise RuntimeError(message)
 
     # score() and async_score() are provided by EngineScoreMixin
 

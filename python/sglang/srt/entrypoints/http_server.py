@@ -165,6 +165,7 @@ from sglang.srt.managers.io_struct import (
     RegisterLoRAAdapterReqInput,
     ReleaseMemoryOccupationReqInput,
     ResumeMemoryOccupationReqInput,
+    SaveShardedModelReqInput,
     SendWeightsToRemoteInstanceReqInput,
     SeparateReasoningReqInput,
     SetInternalStateReq,
@@ -1344,6 +1345,21 @@ async def pull_weights(obj: Annotated[PullWeightsReqInput, Body()], request: Req
     local checkpoint (materialized from the model path on first use)."""
     success, message = await _global_state.tokenizer_manager.pull_weights(obj, request)
 
+    content = {"success": success, "message": message}
+    return ORJSONResponse(
+        content, status_code=HTTPStatus.OK if success else HTTPStatus.BAD_REQUEST
+    )
+
+
+@app.post("/save_sharded_model")
+@auth_level(AuthLevel.ADMIN_OPTIONAL)
+async def save_sharded_model(
+    obj: Annotated[SaveShardedModelReqInput, Body()], request: Request
+):
+    """Save every rank's shard of the served weights to `path` (load with --load-format sharded_state)."""
+    success, message = await _global_state.tokenizer_manager.save_sharded_model(
+        obj, request
+    )
     content = {"success": success, "message": message}
     return ORJSONResponse(
         content, status_code=HTTPStatus.OK if success else HTTPStatus.BAD_REQUEST
