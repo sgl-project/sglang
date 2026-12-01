@@ -6,14 +6,14 @@ everything a particular algorithm does lives behind them.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Optional, Protocol, Sequence
+from typing import TYPE_CHECKING, Optional, Protocol, Sequence
 
 from torch import Tensor
 
 if TYPE_CHECKING:
     from sglang.srt.arg_groups.fields.exec_ import ExecFeatures
     from sglang.srt.arg_groups.model_override_base import ResolvingConfig
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.sampling.sampling_params import SamplingParams
@@ -21,8 +21,10 @@ if TYPE_CHECKING:
 
 
 class WatermarkRows(Protocol):
-    """One step's per-row watermark policy, built by the scheduler at each
-    launch from the step's rows of ``SamplingParamsPool``.
+    """One step's per-row watermark policy, built by the scheduler from the
+    step's rows of ``SamplingParamsPool``. A running batch's decode launches
+    share one (``DecodeRows``), so it holds no per-launch state and its tensors
+    are never edited in place.
 
     Exists only if at least one row is a candidate (enabled and top_k > 1); the
     batch carries None otherwise. Only the algorithm's own engine reads its
@@ -82,13 +84,6 @@ class VerifyWatermark(Protocol):
         """The logits to verify against: ``logits`` watermarked in place, or a
         watermarked copy when ``keep_logits``.
 
-        The NV mega runtime path (SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION)
-        builds the provider's ``VerifySamplingView`` from the sampling info
-        before any apply (``make_post_verify_io``), and a provider forces
-        through the bound object's ABI v2 methods instead of apply, so an
-        algorithm with request-filtered rows must refuse that path in its
-        ``check_server_args``.
-
         ``custom_mask`` None means a chain draft: ``draft_tokens`` and
         ``positions`` are [batch, draft_token_num].
         """
@@ -121,16 +116,6 @@ class WatermarkEngine(Protocol):
     ) -> Optional[VerifyWatermark]:
         """The verify's watermark, or None when the batch has no watermark rows."""
         ...
-
-
-# Provider ABI v2 (``VerifySamplingView.watermark_*``) fields of a batch without
-# watermark rows.
-NO_WATERMARK_VIEW_FIELDS: dict[str, Any] = {
-    "watermark_keys": None,
-    "watermark_context_windows": None,
-    "watermark_enabled": None,
-    "has_watermark_candidates": False,
-}
 
 
 class WatermarkAdapter(Protocol):
@@ -183,8 +168,4 @@ class WatermarkAdapter(Protocol):
 
     def check_server_args(self, cfg: ResolvingConfig) -> None:
         """Server-argument checks; runs only with --enable-watermark."""
-        ...
-
-    def watermark_view_fields(self, rows: WatermarkRows) -> dict[str, Any]:
-        """The provider ABI v2 ``VerifySamplingView.watermark_*`` fields."""
         ...
