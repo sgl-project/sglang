@@ -8,6 +8,10 @@
 
 namespace sglang::host::distributed::push {
 
+// Both mHC entries release their dependents after the poll (TRIGGER_AFTER_POLL): on the DeepSeek V4.1 decode the next
+// sublayer's router GEMM then launches during the reduce, the mHC post, the norm and the quant. Every kernel that
+// follows them reads their outputs only after its own grid-dependency wait.
+
 // Attention post: the partial is the `partial` tensor, with collapse + RMSNorm.
 template <uint32_t kWorldSize, uint32_t kHiddenSize, uint32_t kClusterSize, bool kUsePDL>
 void all_reduce_mhc_post_combine_norm(
@@ -29,7 +33,7 @@ void all_reduce_mhc_post_combine_norm(
   const auto pro = Pro::make_params(shape, partial, kHiddenSize);
   const auto epi =
       Epi::make_params(shape, out, mhc_out, residual, post, comb, pre, norm_weight, eps, normalized, {}, {});
-  Launcher::template launch<EMPTY_FLAG, Pro, Epi>(comm, shape, pro, epi);
+  Launcher::template launch<TRIGGER_AFTER_POLL, Pro, Epi>(comm, shape, pro, epi);
 }
 
 // MoE post: the partial is the MoE finalize (+ `shared_output` when given).
@@ -64,7 +68,7 @@ void moe_finalize_all_reduce_mhc_post(
   CallShape shape;
   const auto epi =
       Epi::make_params(shape, out, mhc_out, residual, post, comb, pre, norm_weight, eps, normalized, quantized, scales);
-  launch_finalize<Launcher, EMPTY_FLAG, kHiddenSize, kTopK, WeightT, Epi>(
+  launch_finalize<Launcher, TRIGGER_AFTER_POLL, kHiddenSize, kTopK, WeightT, Epi>(
       comm, shape, gemm2_out, expanded_idx_to_permuted_idx, expert_weights, shared_output, epi);
 }
 
