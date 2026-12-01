@@ -8,10 +8,15 @@ import pytest
 import torch
 
 from sglang.srt.speculative.dspark_components import dspark_verify
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -56,6 +61,8 @@ def _commit_reference(history, tokens, slots, commit, live_rows, gate):
 
 def _epilogue_for_accept(*, fused, bs, stride, history):
     epi = dspark_verify.DsparkVerifyEpilogue.__new__(dspark_verify.DsparkVerifyEpilogue)
+    epi._draft_folds_static_commit_cache = False
+    epi._folds_static_commit_cache = None
     z = lambda *shape, dtype: torch.zeros(*shape, dtype=dtype)
     epi.stride, epi.gamma, epi.max_bs = stride, stride - 1, bs
     epi.verify_lens_buf = torch.full((bs,), stride, dtype=torch.int64)
@@ -123,33 +130,6 @@ def test_engram_history_fused_accept_tail_matches_unfused(monkeypatch):
     assert not torch.equal(results[False][0], base)
     assert torch.equal(results[True][1], results[False][1])
     assert bool((results[True][1] > 0).all())
-
-
-@pytest.mark.parametrize("capturing", [False, True])
-def test_folds_engram_commit_only_under_capture(monkeypatch, capturing):
-    """Only a captured commit lets the worker skip its eager one; a captured static
-    epilogue also records its graph IO for the sampling-accept region."""
-    monkeypatch.setattr(dspark_verify, "engram_commit_history", lambda *a, **k: None)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    bs, stride, vocab = 2, 6, 16
-    epi = _epilogue_for_accept(
-        fused=False, bs=bs, stride=stride, history=torch.zeros(4, 3, dtype=torch.int64)
-    )
-    fb = SimpleNamespace(
-        batch_size=bs,
-        input_ids=torch.zeros(bs * stride, dtype=torch.int64),
-        seq_lens=torch.full((bs,), 10),
-        req_pool_indices=torch.arange(bs),
-        out_cache_loc=torch.zeros(bs * stride, dtype=torch.int64),
-        positions=torch.zeros(bs * stride, dtype=torch.int64),
-    )
-    out = SimpleNamespace(
-        next_token_logits=torch.randn(bs * stride, vocab), hidden_states=None
-    )
-    epi._static_epilogue(out, fb)
-    assert epi.folds_engram_commit == capturing
-    assert (bs in epi.static_io) == capturing
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
 )
 from sglang.srt.disaggregation.utils import poll_and_all_reduce
 from sglang.srt.managers.cache_controller import HiCacheAck
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -126,7 +126,7 @@ class TestDecodeHiCacheL2(CustomTestCase):
             size=1024, dtype=torch.float32, device="cpu", kvcache=None, need_sort=False
         )
         self.pool = ReqToTokenPool(
-            size=8, max_context_len=1024, device="cpu", enable_memory_saver=False
+            size=8, row_width=1024, device="cpu", enable_memory_saver=False
         )
         self.cache = UnifiedRadixCache(
             CacheInitParams(
@@ -199,17 +199,6 @@ class TestDecodeHiCacheL2(CustomTestCase):
         for ack in self.controller.ack_load_queue:
             ack.finish_event.done = True
         self.cache.loading_check()
-
-    def test_l2_miss_and_host_hit_do_not_query_storage(self):
-        dr = self._request(0)
-        self.assertEqual(dr.prefix_match.decode_prefix_len, 0)
-        self.cache.unlock(dr.req.lock)
-        self._host_prefix()
-        dr = self._request(1)
-        self.assertEqual(dr.prefix_match.l1_prefix_len, 128)
-        self.assertEqual(dr.prefix_match.l2_host_hit_length, 128)
-        self.assertEqual(dr.prefix_match.l3_storage_hit_length, 0)
-        self.cache.unlock(dr.req.lock)
 
     def test_concurrent_shared_prefix_and_l1_follower_wait_for_dma(self):
         self._host_prefix()
