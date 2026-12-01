@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from functools import partial
 from typing import Optional
 
@@ -107,6 +108,25 @@ class AcceptSampling:
         )
 
 
+logger = logging.getLogger(__name__)
+_TOP_P_FUSED_SOFTMAX_LOGGED = False
+
+
+def _top_p_fused_softmax() -> bool:
+    """SGLANG_DSPARK_TOP_P_FUSED_SOFTMAX: the top-p accept's temperature softmax on
+    the tie-preserving row kernel instead of torch's softmax."""
+    global _TOP_P_FUSED_SOFTMAX_LOGGED
+    if not envs.SGLANG_DSPARK_TOP_P_FUSED_SOFTMAX.get():
+        return False
+    if not _TOP_P_FUSED_SOFTMAX_LOGGED:
+        _TOP_P_FUSED_SOFTMAX_LOGGED = True
+        logger.info(
+            "DSpark top-p accept: temperature softmax on the tie-preserving row "
+            "kernel (SGLANG_DSPARK_TOP_P_FUSED_SOFTMAX=1)."
+        )
+    return True
+
+
 def _accept_sampling_core(
     *,
     candidates: torch.Tensor,
@@ -179,6 +199,7 @@ def _accept_sampling_core(
             bs=bs,
             max_top_k=draft_input.max_top_k,
             uniform_top_k_value=draft_input.uniform_top_k_value,
+            fused_softmax=_top_p_fused_softmax(),
         )
     (
         retrieve_index,

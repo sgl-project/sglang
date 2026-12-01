@@ -1231,7 +1231,13 @@ def build_speculative_verify_target_probs(
     max_top_k: Optional[int] = None,
     uniform_top_k_value: Optional[int] = None,
     use_sparse_topk: bool = True,
+    fused_softmax: bool = False,
 ) -> torch.Tensor:
+    """``fused_softmax``: for top-p without top-k on CUDA, take the temperature
+    softmax from ``softmax_temp_keep_ties`` instead of ``F.softmax(logits / T)``. It
+    normalizes a row with one maximum and one sum, so tied logits stay tied and the
+    top-p cut still keeps or drops a tie group as a whole; only the last bits of the
+    normalizer differ from torch's."""
     from sglang.srt.utils import is_cuda
 
     device = next_token_logits.device
@@ -1294,7 +1300,23 @@ def build_speculative_verify_target_probs(
             sparse_topk_applied = True
 
     if not sparse_topk_applied:
-        target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
+        if (
+            fused_softmax
+            and need_top_p
+            and not need_top_k
+            and next_token_logits.is_cuda
+        ):
+            from sglang.kernels.ops.speculative.dspark.softmax_ties import (
+                softmax_temp_keep_ties,
+            )
+
+            target_probs = softmax_temp_keep_ties(
+                logits=next_token_logits.contiguous(),
+                temperatures=sampling_info.temperatures,
+                rows_per_request=draft_token_num,
+            )
+        else:
+            target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
         if need_top_p:
             target_probs = _dflash_top_p_renorm_prob(
                 target_probs,
