@@ -268,12 +268,13 @@ class SchedulerWeightUpdaterManager:
         success, message = self._gather_tp_result(success, message)
         return PullWeightsReqOutput(success=success, message=message)
 
+    def _tp_size(self) -> int:
+        if not torch.distributed.is_initialized():
+            return 1
+        return torch.distributed.get_world_size(group=self.tp_cpu_group)
+
     def _gather_tp_result(self, success: bool, message: str) -> Tuple[bool, str]:
-        tp_size = (
-            torch.distributed.get_world_size(group=self.tp_cpu_group)
-            if torch.distributed.is_initialized()
-            else 1
-        )
+        tp_size = self._tp_size()
         if tp_size == 1:
             return success, message
         results = [None] * tp_size
@@ -863,6 +864,9 @@ class SchedulerWeightUpdaterManager:
                 weight_exporter.remove_sharded_model(recv_req.path)
             except Exception:
                 logger.exception("Failed to remove this rank's partial save")
+        if not success and self._tp_size() > 1:
+            # The reply must not race other ranks still removing their files.
+            torch.distributed.barrier(group=self.tp_cpu_group)
         return SaveShardedModelReqOutput(success=success, message=message)
 
 
