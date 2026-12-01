@@ -27,7 +27,10 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 )
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
-from sglang.srt.layers.moe.utils import get_moe_padding_size, get_moe_runner_backend
+from sglang.srt.layers.moe.utils import (
+    get_moe_runner_backend,
+    resolve_moe_k_padding,
+)
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import (
     cpu_has_amx_support,
@@ -93,8 +96,6 @@ if not _is_cuda and not _is_hip and not _is_xpu:
     except ImportError:
         # Fallback: vllm not available, will use native PyTorch implementations
         _has_vllm_ops = False
-
-padding_size = get_moe_padding_size(_use_aiter)
 
 logger = logging.getLogger(__name__)
 
@@ -423,9 +424,15 @@ def _prepare_fused_moe_run(
     Shared by ``fused_experts_impl`` and ``pre_permute_standard_to_triton`` so
     both paths compute alignment from the same source.
     """
-    padded_size = padding_size
-    if not (use_fp8_w8a8 or use_int8_w8a8) or block_shape is not None or _use_aiter:
-        padded_size = 0
+    # K padding of the expert weights, measured from the tensors (int4 packs two
+    # values per byte, so its K is not comparable). w2 is padded by the same
+    # amount as w1, so this also gives the real intermediate size for the down
+    # config lookup.
+    padded_size = (
+        0
+        if use_int4_w4a16
+        else resolve_moe_k_padding(w1.shape[2], hidden_states.shape[1])
+    )
 
     num_tokens = hidden_states.shape[0]
     E = w1.shape[0]
@@ -1013,17 +1020,11 @@ def fused_experts_impl(
     a1_q: Optional[torch.Tensor] = None,
     fuse_swiglu_interleaved: bool = False,
 ):
-    padded_size = padding_size
-    if not (use_fp8_w8a8 or use_int8_w8a8) or block_shape is not None or _use_aiter:
-        padded_size = 0
-
     # Check constraints.
     if use_int4_w4a16:
         assert hidden_states.shape[1] // 2 == w1.shape[2], "Hidden size mismatch"
     else:
-        assert hidden_states.shape[1] == w1.shape[2] - padded_size, (
-            "Hidden size mismatch"
-        )
+        resolve_moe_k_padding(w1.shape[2], hidden_states.shape[1])
     assert topk_weights.shape == topk_ids.shape, "topk shape mismatch"
     assert hidden_states.is_contiguous(), "Hidden_states must be contiguous"
     assert w1.is_contiguous(), "Expert weights1 must be contiguous"

@@ -20,7 +20,7 @@ from sglang.kernels.ops.quantization.int8_kernel import (
     sglang_per_token_group_quant_int8,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.layers.moe.utils import get_moe_padding_size
+from sglang.srt.layers.moe.utils import resolve_moe_k_padding
 from sglang.srt.utils import (
     cpu_has_amx_support,
     get_bool_env_var,
@@ -49,8 +49,6 @@ elif _is_cpu and _is_cpu_amx_available:
     pass
 elif _is_hip:
     pass
-
-padding_size = get_moe_padding_size(_use_aiter)
 
 
 def support_tensor_descriptor():
@@ -842,12 +840,10 @@ def invoke_fused_moe_kernel(
     else:
         swap_ab = False
 
-    padded_size = 0
     if use_fp8_w8a8:
         assert B_scale is not None
         if block_shape is None:
             # activation tensor-wise fp8 quantization, dynamic or static
-            padded_size = padding_size
             # activations apply per-token quantization when weights apply per-channel quantization by default
             A, A_scale = scaled_fp8_quant(
                 A, A_scale, use_per_token_if_dynamic=per_channel_quant
@@ -900,6 +896,11 @@ def invoke_fused_moe_kernel(
         * triton.cdiv(B.shape[1], META["BLOCK_SIZE_N"]),
     )
 
+    # The real K is the activation's; any extra K columns of B are zero padding
+    # (int4 packs two values per byte, so its K is not comparable).
+    padded_size = (
+        0 if use_int4_w4a16 else resolve_moe_k_padding(B.shape[2], A.shape[-1])
+    )
     K = B.shape[2] - padded_size
     if K % config["BLOCK_SIZE_K"] == 0:
         even_Ks = True
