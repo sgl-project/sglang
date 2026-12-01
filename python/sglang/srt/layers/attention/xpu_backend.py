@@ -24,7 +24,7 @@ from sglang.srt.layers.attention.local_attention import (
 from sglang.srt.layers.attention.xpu_tree_verify import (
     TREE_EXPAND_MAX_DRAFT_TOKENS,
     tree_expand_attention,
-    tree_expand_scratch_page,
+    tree_expand_scratch_buffers,
     tree_verify_expand_metadata,
 )
 from sglang.srt.layers.dcp import cp_lse_ag_out_rs_mha, get_dcp_lens
@@ -288,18 +288,15 @@ class XPUAttentionBackend(AttentionBackend):
             if is_draft_step
             else self.speculative_num_draft_tokens
         )
-        # Expand-pass scratch pages, sized for every request at once and
-        # allocated on first use. Never reallocated, since captured graphs keep
-        # their addresses.
         self._tree_expand_uses_scratch = (
             self.topk > 1 and self._tree_expand_width <= TREE_EXPAND_MAX_DRAFT_TOKENS
         )
-        self._tree_expand_rows_cap = (
-            self.req_to_token.shape[0] * self._tree_expand_rows_per_req
-            if self.topk > 1
-            else 0
-        )
-        self._tree_expand_scratch_buffers = None
+        # Expand-pass scratch pages: one persistent buffer sized for the largest
+        # captured batch (allocated with the graph state; captured graphs keep
+        # its address), and one per eager forward whose batch does not fit it.
+        self._tree_expand_graph_scratch = None
+        self._tree_expand_forward_scratch = None
+        self.has_attention_sinks = model_runner.model_config.has_attention_sinks
         self.tree_expand_cuda_graph_buffers = None
         self.tree_expand_cuda_graph_metadata = {}
 
@@ -489,6 +486,7 @@ class XPUAttentionBackend(AttentionBackend):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
+        self._tree_expand_forward_scratch = None
         self.bidirectional_block_ids = None
         self.bidirectional_sliding_layers_only = False
         if self.dcp_size > 1:
@@ -1176,23 +1174,32 @@ class XPUAttentionBackend(AttentionBackend):
         return metadata.page_table, metadata.cache_seqlens_int32, True
 
     def _tree_expand_scratch(
-        self, key_cache: torch.Tensor, value_cache: torch.Tensor
+        self, *, key_cache: torch.Tensor, value_cache: torch.Tensor, rows: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Persistent scratch for tree_expand_attention, allocated on first use.
-
-        Zero-filled: page entries past a row's branch are never written, and
-        a masked entry must hold a finite value, since the kernel multiplies
-        it by a zero probability.
-        """
-        if self._tree_expand_scratch_buffers is None:
-            rows = self._tree_expand_rows_cap
-            page = tree_expand_scratch_page(self._tree_expand_width)
-            self._tree_expand_scratch_buffers = (
-                key_cache.new_zeros(rows, page, *key_cache.shape[-2:]),
-                value_cache.new_zeros(rows, page, *value_cache.shape[-2:]),
-                torch.arange(rows, dtype=torch.int32, device=key_cache.device)[:, None],
-            )
-        return self._tree_expand_scratch_buffers
+        """Scratch for ``rows`` expand rows: the graph scratch when the batch
+        fits it, else a buffer allocated once per eager forward and shared by
+        its layers."""
+        for scratch in (
+            self._tree_expand_graph_scratch,
+            self._tree_expand_forward_scratch,
+        ):
+            if (
+                scratch is not None
+                and scratch[0].shape[0] >= rows
+                and scratch[0].dtype == key_cache.dtype
+                and scratch[0].shape[2:] == key_cache.shape[2:]
+                and scratch[1].shape[2:] == value_cache.shape[2:]
+            ):
+                return scratch
+        self._tree_expand_forward_scratch = tree_expand_scratch_buffers(
+            rows=rows,
+            width=self._tree_expand_width,
+            k_shape=tuple(key_cache.shape[2:]),
+            v_shape=tuple(value_cache.shape[2:]),
+            dtype=key_cache.dtype,
+            device=key_cache.device,
+        )
+        return self._tree_expand_forward_scratch
 
     def _forward_tree_expand(
         self,
@@ -1211,7 +1218,9 @@ class XPUAttentionBackend(AttentionBackend):
         # eager-only (graph capture rejects these configs at init).
         if self._tree_expand_uses_scratch and sinks is None:
             scratch_k, scratch_v, scratch_page_table = self._tree_expand_scratch(
-                key_cache, value_cache
+                key_cache=key_cache,
+                value_cache=value_cache,
+                rows=expand.page_table.shape[0],
             )
             out, lse, *_ = tree_expand_attention(
                 q=q,
@@ -1888,11 +1897,17 @@ class XPUAttentionBackend(AttentionBackend):
         else:
             self.encoder_metadata = {}
         if self.topk > 1:
-            if self.has_swa or not self._tree_expand_uses_scratch:
+            # The scratch pass has no sliding window or sink logits, and the
+            # flat page_size=1 fallback cannot be captured.
+            if (
+                self.has_swa
+                or self.has_attention_sinks
+                or not self._tree_expand_uses_scratch
+            ):
                 raise NotImplementedError(
                     "intel_xpu graphs support topk > 1 only without sliding-window "
-                    f"layers and with at most {TREE_EXPAND_MAX_DRAFT_TOKENS} draft "
-                    "tokens."
+                    "layers or attention sinks, and with at most "
+                    f"{TREE_EXPAND_MAX_DRAFT_TOKENS} draft tokens."
                 )
             rows = max_bs * self._tree_expand_rows_per_req
             # A draft step's branch length is fixed; verify refills it per batch.
@@ -1914,9 +1929,17 @@ class XPUAttentionBackend(AttentionBackend):
                 ),
             }
             self.tree_expand_cuda_graph_metadata = {}
-            # Graph rows must fit the scratch, which is sized before first use.
-            assert self._tree_expand_scratch_buffers is None
-            self._tree_expand_rows_cap = max(self._tree_expand_rows_cap, rows)
+            # Draft steps arrive with the scratch their multi-step backend shares.
+            if self._tree_expand_graph_scratch is None and not self.use_mla:
+                pool = self.token_to_kv_pool
+                self._tree_expand_graph_scratch = tree_expand_scratch_buffers(
+                    rows=rows,
+                    width=self._tree_expand_width,
+                    k_shape=(pool.head_num, pool.head_dim),
+                    v_shape=(pool.head_num, pool.v_head_dim),
+                    dtype=self.kv_cache_dtype,
+                    device=self.device,
+                )
 
     def _init_full_cg_tree_verify_expand_metadata(
         self,
@@ -2035,6 +2058,7 @@ class XPUAttentionBackend(AttentionBackend):
           - replay:  in_capture=False → update pre-allocated buffers in-place
           - eager:   via init_forward_metadata() default wrapper
         """
+        self._tree_expand_forward_scratch = None
         bs = forward_batch.batch_size
         req_pool_indices = forward_batch.req_pool_indices
         seq_lens = forward_batch.seq_lens
@@ -2543,7 +2567,14 @@ class XPUMultiStepDraftBackend:
             attn_backend.init_forward_metadata(forward_batch)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
-        for attn_backend in self.attn_backends:
+        if not self.attn_backends:
+            return
+        # The draft steps run one after another, so they share the expand
+        # scratch of the last step, whose tree branches are the widest.
+        last = self.attn_backends[-1]
+        last.init_cuda_graph_state(max_bs, max_num_tokens)
+        for attn_backend in self.attn_backends[:-1]:
+            attn_backend._tree_expand_graph_scratch = last._tree_expand_graph_scratch
             attn_backend.init_cuda_graph_state(max_bs, max_num_tokens)
 
     def init_forward_metadata_out_graph(
