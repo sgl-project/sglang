@@ -906,5 +906,69 @@ def test_answer_tag_admits_calls_or_a_schema_answer(strict_arguments, thinking_m
     assert not _token_accepts(tag, prefix + response.format('{"other": 1}'))
 
 
+def test_reasoner_wrapper_enforces_schema_from_direct_response_opener():
+    """With Kimi thinking enabled via ReasonerGrammarBackend, jumping straight
+    from thinking into <|open|>response<|sep|> must still enforce the JSON
+    answer schema instead of allowing `{}` through."""
+    from types import SimpleNamespace
+
+    from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarBackend
+    from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
+    from sglang.srt.parser.reasoning_parser import (
+        KimiK3Detector as KimiK3ReasoningDetector,
+    )
+
+    tag = get_kimik3_answer_structural_tag(
+        [_tool(strict=True)],
+        {
+            "type": "object",
+            "properties": {"word": {"type": "string"}},
+            "required": ["word"],
+            "additionalProperties": False,
+        },
+        thinking_mode=False,
+        strict_arguments=True,
+    )
+    assert tag is not None
+
+    tokenizer = SimpleNamespace(
+        encode=lambda text, add_special_tokens=False: _encode_with_close_token(text),
+        decode=lambda ids, **kwargs: "",
+        init_xgrammar=lambda: (_TOKENIZER_INFO, None),
+    )
+    backend = XGrammarGrammarBackend(tokenizer, _TOKENIZER_INFO.vocab_size)
+    reasoner = ReasonerGrammarBackend(
+        backend,
+        SimpleNamespace(detector=KimiK3ReasoningDetector()),
+        tokenizer,
+    )
+
+    def accepts_wrapped(text):
+        obj = reasoner._init_value_dispatch(
+            ("structural_tag", tag.model_dump_json(by_alias=True)),
+            reasoning=True,
+        )
+        mask = obj.allocate_vocab_mask(_TOKENIZER_INFO.vocab_size, 1, "cpu")
+        for token_id in _encode_with_close_token(text):
+            mask.fill_(-1)
+            obj.fill_vocab_mask(mask, 0)
+            if not ((int(mask[0, token_id // 32]) >> (token_id % 32)) & 1):
+                return False
+            obj.accept_token(token_id)
+        return obj._is_generation() and obj.grammar.matcher.is_completed()
+
+    assert not accepts_wrapped(
+        "Plan.<|open|>response<|sep|>{}<|close|>response<|sep|>" + MESSAGE_CLOSE
+    )
+    assert accepts_wrapped(
+        'Plan.<|open|>response<|sep|>{"word":"hi"}<|close|>response<|sep|>'
+        + MESSAGE_CLOSE
+    )
+    assert not accepts_wrapped(
+        "Plan.<|close|>think<|sep|><|open|>response<|sep|>{}<|close|>response<|sep|>"
+        + MESSAGE_CLOSE
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

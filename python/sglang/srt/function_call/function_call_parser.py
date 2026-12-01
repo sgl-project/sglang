@@ -50,6 +50,7 @@ from sglang.srt.function_call.kimik3_detector import (
     KimiK3Detector,
     KimiK3JsonAnswerDetector,
 )
+from sglang.srt.function_call.kimik3_format import RESPONSE_OPEN
 from sglang.srt.function_call.lfm2_detector import Lfm2Detector
 from sglang.srt.function_call.ling3_detector import Ling3Detector
 from sglang.srt.function_call.llama32_detector import Llama32Detector
@@ -161,6 +162,10 @@ class FunctionCallParser:
         # A reasoning parser's grammar wrapper leaves the thinking unconstrained,
         # so it also ends the block at an earlier call marker, as the parser does.
         self._calls_end_thinking = bool(thinking_end) and unconstrained_thinking
+        self._json_answer_channel = json_answer_channel
+        self._answer_opener = (
+            RESPONSE_OPEN if json_answer_channel and self._calls_end_thinking else ""
+        )
         # The grammar makes a turn either start with a tool call or answer
         # without any, so an answer is never parsed for calls.
         self._answer_excludes_calls = answer_excludes_calls or bool(thinking_end)
@@ -200,8 +205,9 @@ class FunctionCallParser:
             )
 
         if isinstance(detector, Glm47MoeDetector):
-            detector.use_full_assistant_constraint = not any(
-                tool.function.strict for tool in tools
+            detector.use_full_assistant_constraint = not (
+                self.tool_strict_level >= ToolStrictLevel.PARAMETER
+                or any(tool.function.strict for tool in tools)
             )
         if isinstance(tool_choice, dict):
             tool_choice = ToolChoice(function={"name": tool_choice["name"]})
@@ -225,9 +231,14 @@ class FunctionCallParser:
         rest, which alone is parsed for tool calls."""
         if not self._thinking_end:
             return "", text
-        call = self._call_in_thinking(text)
-        if call != -1:
-            return text[:call] if self._keep_thinking_before_calls else "", text[call:]
+        idx, is_call = self._implicit_end_in_thinking(text)
+        if idx != -1:
+            if is_call:
+                return (
+                    text[:idx] if self._keep_thinking_before_calls else "",
+                    text[idx:],
+                )
+            return "", text[idx:]
         thinking, end, answer = text.partition(self._thinking_end)
         if not self._keep_thinking_before_calls:
             return "", answer
@@ -243,20 +254,29 @@ class FunctionCallParser:
         if not self._answer_excludes_calls:
             return False
         if self._thinking_end:
-            if self._call_in_thinking(text) != -1:
-                return False
+            idx, is_call = self._implicit_end_in_thinking(text)
+            if idx != -1:
+                return not is_call
             _, end, text = text.partition(self._thinking_end)
             if not end:
                 return True
         return not self._starts_with_call(text)
 
-    def _call_in_thinking(self, text: str) -> int:
-        # Where a call marker ends the thinking block before its end marker, or -1.
+    def _implicit_end_in_thinking(self, text: str) -> Tuple[int, bool]:
+        # Earliest call or response marker before thinking_end, and whether it is a call.
         if not self._calls_end_thinking:
-            return -1
-        call = text.find(self.detector.bot_token)
+            return -1, False
         end = text.find(self._thinking_end)
-        return call if call != -1 and (end == -1 or call < end) else -1
+        call = text.find(self.detector.bot_token)
+        resp = text.find(self._answer_opener) if self._answer_opener else -1
+        best_idx = -1
+        best_is_call = False
+        for idx, is_call in ((call, True), (resp, False)):
+            if idx != -1 and (end == -1 or idx < end):
+                if best_idx == -1 or idx < best_idx:
+                    best_idx = idx
+                    best_is_call = is_call
+        return best_idx, best_is_call
 
     def _starts_with_call(self, text: str) -> bool:
         return text.lstrip().startswith(self.detector.bot_token)
@@ -330,11 +350,18 @@ class FunctionCallParser:
         Each segment is sent text first, then calls; the segments are in
         generation order.
         """
-        leading_text = ""
-        if self._stream_phase is not None:
-            leading_text, chunk_text = self._advance_stream_phase(chunk_text)
-            if chunk_text is None:
-                return [(leading_text, [])]
+        if self._stream_phase is None:
+            if not self.tools and not self.detector.parses_without_tools():
+                return [(chunk_text, [])]
+            return [
+                (result.normal_text, result.calls)
+                for result in self.detector.parse_streaming_segments(
+                    chunk_text, self.tools
+                )
+            ]
+        leading_text, chunk_text = self._advance_stream_phase(chunk_text)
+        if chunk_text is None:
+            return [(leading_text, [])]
         if not self.tools and not self.detector.parses_without_tools():
             return [(leading_text + chunk_text, [])]
         segments = [
@@ -374,19 +401,27 @@ class FunctionCallParser:
             return chunk_text, None
         if self._stream_phase == "thinking":
             text = self._thinking_tail + chunk_text
-            call = self._call_in_thinking(text)
-            if call != -1:
+            idx, is_call = self._implicit_end_in_thinking(text)
+            if idx != -1:
                 self._thinking_tail = ""
                 self._stream_phase = None
-                thinking = "".join(self._held_thinking) + text[:call]
+                if is_call:
+                    thinking = "".join(self._held_thinking) + text[:idx]
+                    self._held_thinking = []
+                    return (
+                        thinking if self._keep_thinking_before_calls else "",
+                        text[idx:],
+                    )
                 self._held_thinking = []
-                return thinking if self._keep_thinking_before_calls else "", text[call:]
+                return "", text[idx:]
             end = text.find(self._thinking_end)
             if end == -1:
                 # Keep what may be the start of a marker split across chunks.
                 markers = [self._thinking_end]
                 if self._calls_end_thinking:
                     markers.append(self.detector.bot_token)
+                    if self._answer_opener:
+                        markers.append(self._answer_opener)
                 tail = max(map(len, markers)) - 1
                 self._thinking_tail = text[-tail:]
                 if self._keep_thinking_before_calls:
@@ -412,6 +447,9 @@ class FunctionCallParser:
         if head.startswith(bot_token):
             self._stream_phase = None
             return thinking, text
+        if self._json_answer_channel:
+            self._stream_phase = None
+            return "", text
         self._stream_phase = "answer"
         return text, None
 
@@ -648,6 +686,11 @@ class FunctionCallParser:
                 # grammar backend rejects the request with a 400.
                 return None
             return ("full_assistant_ebnf", grammar)
+        if not any_whitespace or (
+            max_whitespace_cnt is not None and max_whitespace_cnt <= 0
+        ):
+            # Structural-tag JSONSchemaFormat cannot disable arbitrary whitespace.
+            return None
         strict_arguments = self._constrains_auto_arguments()
         structural_tag = self.detector.get_answer_structural_tag(
             tools=self.structural_tag_tools() if strict_arguments else self.tools,

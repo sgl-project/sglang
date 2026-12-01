@@ -1,6 +1,6 @@
 import inspect
 import re
-from typing import Dict, List, Optional, Tuple, Type
+from typing import Dict, List, Optional, Sequence, Tuple, Type
 
 from transformers import PreTrainedTokenizerBase
 
@@ -80,11 +80,13 @@ class BaseReasoningFormatDetector:
         reasoning_default: str = "always",
         force_nonempty_content: bool = False,
         tool_start_at_line_start: bool = False,
+        extra_tool_start_tokens: Sequence[str] = (),
     ):
         self.think_start_token = think_start_token
         self.think_end_token = think_end_token
         self.think_excluded_tokens = think_excluded_tokens
         self.tool_start_token = tool_start_token
+        self.extra_tool_start_tokens = tuple(extra_tool_start_tokens)
         # Only a tool_start_token that begins a line interrupts reasoning, so
         # the model mentioning the tag mid-sentence does not end the block.
         self.tool_start_at_line_start = tool_start_at_line_start
@@ -788,6 +790,7 @@ class KimiK3Detector(BaseReasoningFormatDetector):
             force_reasoning=force_reasoning,
             stream_reasoning=stream_reasoning,
             tool_start_token=TOOLS_OPEN,
+            extra_tool_start_tokens=(RESPONSE_OPEN,),
             continue_final_message=continue_final_message,
             previous_content=previous_content,
             reasoning_default="thinking",

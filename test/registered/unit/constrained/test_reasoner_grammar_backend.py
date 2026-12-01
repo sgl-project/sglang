@@ -28,7 +28,11 @@ from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.inkling_detector import (
     InklingDetector as InklingToolDetector,
 )
-from sglang.srt.function_call.kimik3_format import THINK_CLOSE, TOOLS_OPEN
+from sglang.srt.function_call.kimik3_format import (
+    RESPONSE_OPEN,
+    THINK_CLOSE,
+    TOOLS_OPEN,
+)
 from sglang.srt.parser.inkling_tokenizer import (
     CONTENT_INVOKE_TOOL_JSON,
     CONTENT_MODEL_END_SAMPLING,
@@ -255,6 +259,34 @@ class TestReasonerGrammarBackend(CustomTestCase):
             for token_id in ids:
                 self.assertNotIn(token_id, excluded, f"{token} must stay generatable")
         self.assertEqual(set(think_end_ids) & set(excluded), set())
+
+    def test_kimi_k3_response_opener_is_registered_as_implicit_end(self):
+        """Kimi K3 exits thinking on <|open|>response<|sep|> as well as
+        <|open|>tools<|sep|>, so ReasonerGrammarObject must watch for both."""
+        backend = _DummyGrammarBackend()
+        backend._dispatch_result = _RecordingGrammar()
+        tokenizer = _DummyTokenizer(
+            {
+                THINK_CLOSE: [7, 8],
+                TOOLS_OPEN: [3, 4],
+                RESPONSE_OPEN: [5, 6],
+            }
+        )
+        reasoner = ReasonerGrammarBackend(
+            backend,
+            SimpleNamespace(detector=KimiK3ReasoningDetector()),
+            tokenizer,
+        )
+        obj = reasoner._init_value_dispatch(
+            ("structural_tag", json.dumps({"type": "test"})), reasoning=True
+        )
+        for token in (10, 5, 6, 20):
+            obj.accept_token(token)
+        self.assertTrue(obj._is_generation())
+        self.assertEqual(obj.grammar.tokens, [5, 6, 20])
+        obj.rollback(2)
+        self.assertTrue(obj._is_thinking())
+        self.assertEqual(obj.grammar.tokens, [])
 
     def test_init_strict_reasoning_grammar_none_when_strict_disabled(self):
         backend = _DummyGrammarBackend(support_token_filter=True)

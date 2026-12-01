@@ -86,8 +86,11 @@ class KimiK3Detector(BaseFormatDetector):
         self._argument_count = 0
         self.incomplete_tool_call_indices: set[int] = set()
 
+    def _find_tools_open(self, text: str) -> int:
+        return text.find(self.bot_token)
+
     def has_tool_call(self, text: str) -> bool:
-        return self.bot_token in text
+        return self._find_tools_open(text) != -1
 
     def supports_structural_tag(self) -> bool:
         return True
@@ -175,7 +178,7 @@ class KimiK3Detector(BaseFormatDetector):
         ]
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
-        open_idx = text.find(self.bot_token)
+        open_idx = self._find_tools_open(text)
         if open_idx == -1:
             return StreamingParseResult(normal_text=strip_response_wrappers(text))
         # Computed outside the try so the error path can reuse it instead of
@@ -208,7 +211,7 @@ class KimiK3Detector(BaseFormatDetector):
     ) -> StreamingParseResult:
         self._buffer += new_text
         try:
-            open_idx = self._buffer.find(self.bot_token)
+            open_idx = self._find_tools_open(self._buffer)
             if open_idx == -1:
                 return StreamingParseResult(normal_text=self._emit_normal_text())
 
@@ -337,7 +340,7 @@ class KimiK3Detector(BaseFormatDetector):
         return calls
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
-        open_idx = self._buffer.find(self.bot_token)
+        open_idx = self._find_tools_open(self._buffer)
         if open_idx != -1:
             section = self._buffer[open_idx + len(self.bot_token) :]
             if not self._parse_calls(section):
@@ -380,6 +383,66 @@ class KimiK3JsonAnswerDetector(KimiK3Detector):
         self._after_thinking = after_thinking
         self._start_checked = False
         self._answer_opener_seen = False
+        self._in_json_answer = False
+
+    def _scan_for_tools_open(self, text: str) -> tuple[int, bool]:
+        """Return `(tools_open_idx, json_answer_started)`. Once the JSON
+        answer begins, any later `<|open|>tools<|sep|>` is quoted text."""
+        pos = 0
+        if self._after_thinking:
+            tc_idx = text.find(THINK_CLOSE)
+            to_idx = text.find(self.bot_token)
+            ro_idx = text.find(RESPONSE_OPEN)
+            if (
+                to_idx != -1
+                and (tc_idx == -1 or to_idx < tc_idx)
+                and (ro_idx == -1 or to_idx < ro_idx)
+            ):
+                return to_idx, False
+            if ro_idx != -1 and (tc_idx == -1 or ro_idx < tc_idx):
+                pos = ro_idx
+            elif tc_idx != -1:
+                pos = tc_idx + len(THINK_CLOSE)
+            else:
+                return -1, False
+
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+        if text.startswith(RESPONSE_OPEN, pos):
+            pos += len(RESPONSE_OPEN)
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            if text.startswith(RESPONSE_CLOSE, pos):
+                pos += len(RESPONSE_CLOSE)
+                while pos < len(text) and text[pos].isspace():
+                    pos += 1
+                if text.startswith(self.bot_token, pos):
+                    return pos, False
+                if pos < len(text) and not self.bot_token.startswith(text[pos:]):
+                    return -1, True
+                return -1, False
+            if pos < len(text) and not RESPONSE_CLOSE.startswith(text[pos:]):
+                return -1, True
+            return -1, False
+        if text.startswith(self.bot_token, pos):
+            return pos, False
+        if pos < len(text) and not (
+            self.bot_token.startswith(text[pos:])
+            or RESPONSE_OPEN.startswith(text[pos:])
+        ):
+            return -1, True
+        return -1, False
+
+    def _find_tools_open(self, text: str) -> int:
+        if text is self._buffer:
+            if self._in_json_answer:
+                return -1
+            idx, in_json = self._scan_for_tools_open(text)
+            if in_json:
+                self._in_json_answer = True
+            return idx
+        idx, _ = self._scan_for_tools_open(text)
+        return idx
 
     def _emit_normal_text(self, limit: int | None = None) -> str:
         # A given limit ends the text, so closers there end the answer; until
@@ -389,9 +452,12 @@ class KimiK3JsonAnswerDetector(KimiK3Detector):
         end = len(self._buffer) if limit is None else limit
         pending = self._buffer[start:end]
         if limit is None:
-            partial = partial_suffix_len(
-                pending, [self.bot_token, RESPONSE_OPEN, THINK_THEN_RESPONSE]
-            )
+            if self._in_json_answer:
+                partial = 0
+            else:
+                partial = partial_suffix_len(
+                    pending, [self.bot_token, RESPONSE_OPEN, THINK_THEN_RESPONSE]
+                )
             holdback = partial + closing_markers_len(pending[: len(pending) - partial])
             pending = pending[: len(pending) - holdback]
             self._sent_normal_idx = start + len(pending)

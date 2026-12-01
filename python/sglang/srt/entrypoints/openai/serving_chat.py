@@ -104,14 +104,14 @@ from sglang.srt.entrypoints.openai.utils import (
     token_id_to_bytes,
 )
 from sglang.srt.entrypoints.request_headers import apply_header_overrides
-from sglang.srt.environ import envs
+from sglang.srt.environ import ToolStrictLevel, envs
 from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.glm4_moe_detector import GlmSpecialTokenConfig
 from sglang.srt.function_call.glm47_moe_detector import Glm47MoeDetector
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.function_call.kimik3_detector import KimiK3Detector
-from sglang.srt.function_call.kimik3_format import strip_response_markers
+from sglang.srt.function_call.kimik3_format import THINK_CLOSE, strip_response_markers
 from sglang.srt.function_call.utils import (
     get_json_schema_constraint,
     normalize_json_schema_types,
@@ -1869,6 +1869,7 @@ class OpenAIServingChat(OpenAIServingBase):
             is Glm47MoeDetector
             and bool(effective_tools)
             and request.tool_choice != "none"
+            and envs.SGLANG_TOOL_STRICT_LEVEL.get() < ToolStrictLevel.PARAMETER
             and not any(tool.function.strict for tool in effective_tools)
         )
         if glm_constraint:
@@ -1941,19 +1942,36 @@ class OpenAIServingChat(OpenAIServingBase):
                     thinking_mode=xgrammar_reasoning,
                 )
                 tool_call_constraint_covers_answer = tool_call_constraint is not None
+                request._response_parser_answer_excludes_calls = (
+                    tool_call_constraint_covers_answer
+                )
+                is_kimi_json_answer = tool_call_constraint_covers_answer and isinstance(
+                    parser.detector, KimiK3Detector
+                )
                 # The kimi_k3 reasoning parser unwraps a separated answer itself.
                 request._response_parser_json_answer_channel = (
-                    tool_call_constraint_covers_answer
-                    and isinstance(parser.detector, KimiK3Detector)
+                    is_kimi_json_answer
                     and not (
                         self.reasoning_parser == "kimi_k3"
                         and request.separate_reasoning
                     )
                 )
-                # A separating reasoning parser hands over the text after the
-                # thinking, where the answer grammar starts.
-                request._response_parser_answer_after_thinking = thinking_mode and not (
-                    self.reasoning_parser and request.separate_reasoning
+                # Unseparated reasoning reaches the tool parser as it does without a
+                # reasoning parser, so the same marker drops it on answer turns.
+                request._response_parser_thinking_end = (
+                    THINK_CLOSE
+                    if is_kimi_json_answer
+                    and thinking_mode
+                    and (not self.reasoning_parser or not request.separate_reasoning)
+                    and not _continues_closed_thinking(request, THINK_CLOSE)
+                    else ""
+                )
+                # A separating reasoning parser or thinking_end hands over the text
+                # after the thinking, where the answer grammar starts.
+                request._response_parser_answer_after_thinking = (
+                    thinking_mode
+                    and not (self.reasoning_parser and request.separate_reasoning)
+                    and not request._response_parser_thinking_end
                 )
                 if tool_call_constraint is None:
                     tool_call_constraint = parser.get_structure_constraint(
@@ -1981,7 +1999,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 required_parsed_natively = parser.detector.parses_required_natively()
                 if isinstance(parser.detector, ResponseTemplateToolDetector):
                     template_tool_parser = parser
-                if self.chat_encoding_spec == "kimi_k3":
+                if (
+                    self.chat_encoding_spec == "kimi_k3"
+                    and not tool_call_constraint_covers_answer
+                ):
                     tool_call_stop = parser.detector.eot_token
             if (
                 tool_call_constraint is None
@@ -3492,6 +3513,8 @@ class OpenAIServingChat(OpenAIServingBase):
                 thinking_end=thinking_end,
                 keep_thinking_before_calls=keep_thinking_before_calls,
                 answer_excludes_calls=answer_excludes_calls,
+                json_answer_channel=json_answer_channel,
+                json_answer_after_thinking=json_answer_after_thinking,
                 unconstrained_thinking=unconstrained_thinking,
             )
             answers = parser.answers_without_calls(text)
