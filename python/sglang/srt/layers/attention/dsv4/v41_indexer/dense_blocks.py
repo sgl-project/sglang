@@ -417,12 +417,22 @@ class DenseBlocksBackend:
                 torch.cat((slots, slots[:1].expand(pad))) if pad else slots
             )
         slots = padded_slots[0] if len(padded_slots) == 1 else torch.cat(padded_slots)
-        k, scale = widen_fp4_to_fp8(
-            *self.token_to_kv_pool.get_low_ratio_index_k_fp4(inputs.layer_id, slots)
+        payload, scales = self.token_to_kv_pool.get_low_ratio_index_k_fp4(
+            inputs.layer_id, slots
         )
-        k_bytes = k.view(torch.uint8).reshape(pages, -1)
-        scale_bytes = scale.view(torch.uint8).reshape(pages, -1)
-        cache = torch.cat((k_bytes, scale_bytes), dim=1).view(pages, page_size, 1, -1)
+        if payload.is_contiguous() and scales.is_contiguous() and pages:
+            from sglang.kernels.ops.attention.dsv4.sm90_paged_prefill import (
+                widen_fp4_into_pages,
+            )
+
+            cache = widen_fp4_into_pages(payload, scales, page_size)
+        else:
+            k, scale = widen_fp4_to_fp8(payload, scales)
+            k_bytes = k.view(torch.uint8).reshape(pages, -1)
+            scale_bytes = scale.view(torch.uint8).reshape(pages, -1)
+            cache = torch.cat((k_bytes, scale_bytes), dim=1).view(
+                pages, page_size, 1, -1
+            )
         request_page_starts = async_h2d(
             page_starts, dtype=torch.int32, device=data.q_fp4.device
         )
@@ -488,15 +498,29 @@ class DenseBlocksBackend:
                     ),
                 )
             )
-        clamped_ordinals = ordinals.clamp_min(0)
         if len(schedules) == 1:
-            positions, lens = _pack_candidate_positions(
-                blocks, data.compress_lens, self.block_size
-            )
-            score_columns = (
-                clamped_ordinals.repeat_interleave(self.block_size, dim=1) * page_size
-                + positions.remainder(page_size)
-            ).long()
+            if (
+                0 < blocks.shape[1] <= 4096
+                and blocks.is_contiguous()
+                and ordinals.is_contiguous()
+                and data.compress_lens.is_contiguous()
+            ):
+                from sglang.kernels.ops.attention.dsv4.sm90_paged_prefill import (
+                    prepare_candidate_columns,
+                )
+
+                positions, lens, score_columns = prepare_candidate_columns(
+                    blocks, ordinals, data.compress_lens, self.block_size, page_size
+                )
+            else:
+                positions, lens = _pack_candidate_positions(
+                    blocks, data.compress_lens, self.block_size
+                )
+                score_columns = (
+                    ordinals.clamp_min(0).repeat_interleave(self.block_size, dim=1)
+                    * page_size
+                    + positions.remainder(page_size)
+                ).long()
             return _Sm90PagedCandidateMap(
                 request_page_starts=request_page_starts,
                 context_lens=context_lens,
@@ -513,7 +537,7 @@ class DenseBlocksBackend:
             block_table=block_table,
             schedules=schedules,
             max_context_len=max_context_len,
-            ordinals=clamped_ordinals,
+            ordinals=ordinals.clamp_min(0),
         )
 
     # ---------- torch: per-request scores ----------

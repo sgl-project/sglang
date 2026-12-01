@@ -182,6 +182,35 @@ def dequant_fp4(payload, scales):
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class TestFp4ToFp8(CustomTestCase):
+    @unittest.skipUnless(torch.cuda.is_available() and is_hopper(), "Hopper pages")
+    def test_hopper_widen_directly_into_pages(self):
+        from sglang.kernels.ops.attention.dsv4.sm90_paged_prefill import (
+            widen_fp4_into_pages,
+        )
+
+        page_size = 64
+        rows = 2 * page_size
+        gen = torch.Generator(device="cuda").manual_seed(41)
+        payload = torch.randint(
+            -128, 128, (rows, 64), device="cuda", dtype=torch.int8, generator=gen
+        )
+        exponents = torch.randint(
+            0, 256, (rows, 4), device="cuda", dtype=torch.uint8, generator=gen
+        )
+        exponents[:8] = torch.arange(8, device="cuda", dtype=torch.uint8)[:, None]
+        scales = exponents.view(torch.int32).flatten()
+        keys, scale = widen_fp4_to_fp8(payload, scales)
+        expected = torch.cat(
+            (
+                keys.view(torch.uint8).reshape(2, -1),
+                scale.view(torch.uint8).reshape(2, -1),
+            ),
+            dim=1,
+        )
+        actual = widen_fp4_into_pages(payload, scales, page_size)
+        self.assertEqual(actual.shape, (2, page_size, 1, 132))
+        self.assertTrue(torch.equal(actual.flatten(1), expected))
+
     def test_exact_within_14_binades_of_the_largest_block(self):
         # e4m3 holds every fp4 value scaled into [2**-9, 384]: a vector whose
         # blocks span 15 binades loses its smallest nonzero codes.
@@ -231,6 +260,32 @@ class TestFp4ToFp8(CustomTestCase):
     "requires SM90 or SM100",
 )
 class TestDensePrefillIndexer(CustomTestCase):
+    @unittest.skipUnless(torch.cuda.is_available() and is_hopper(), "Hopper columns")
+    def test_hopper_candidate_columns_match_eager(self):
+        from sglang.kernels.ops.attention.dsv4.sm90_paged_prefill import (
+            prepare_candidate_columns,
+        )
+
+        # Duplicate page IDs, an all-padding row, partial last blocks and a
+        # width spanning more than one program with a masked final tile.
+        blocks = (
+            torch.arange(77, device="cuda", dtype=torch.int32).expand(3, -1).clone()
+        )
+        blocks[0].fill_(-1)
+        blocks[1, 47:] = -1
+        limits = torch.tensor([0, 373, 613], device="cuda", dtype=torch.int32)
+        pages = blocks // 8
+        new_page = (blocks >= 0) & (blocks * 8 < limits[:, None])
+        new_page[:, 1:] &= pages[:, 1:] != pages[:, :-1]
+        ordinals = new_page.cumsum(dim=1, dtype=torch.int32) - 1
+        positions, lens = dense_blocks._pack_candidate_positions(blocks, limits, 8)
+        columns = (
+            ordinals.clamp_min(0).repeat_interleave(8, dim=1) * 64 + positions % 64
+        ).long()
+        actual = prepare_candidate_columns(blocks, ordinals, limits, 8, 64)
+        for got, reference in zip(actual, (positions, lens, columns)):
+            torch.testing.assert_close(got, reference, rtol=0, atol=0)
+
     def assert_topk(self, inputs, selected, scores):
         columns = (selected - inputs["starts"][:, None]).long()
         valid = selected >= 0
