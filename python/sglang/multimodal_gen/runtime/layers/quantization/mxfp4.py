@@ -43,10 +43,15 @@ if _is_hip:
 # Layers with output_size falls below this threshold will stay unquantized
 _MXFP4_MIN_OUTPUT_DIM = 256
 
+# MXFP4 shares one E8M0 scale per block of 32 input elements, and the HIP
+# activation quantizer requires the input dim to be a multiple of this size.
+# Layers whose input size per partition is not a multiple stay unquantized.
+_MXFP4_BLOCK_SIZE = 32
+
 
 if _is_hip and gemm_a4w4 is not None and get_hip_quant is not None:
-    # AITER's HIP per-1x32 MX quantizer writes the same packed FP4 blob and
-    # E8M0 scales as dynamic_mxfp4_quant, and is the faster of the two on gfx95x.
+    # AITER's HIP per-1x32 MX quantizer writes the same packed-FP4 and
+    # E8M0-scale layout that gemm_a4w4 consumes.
     _activation_quant = get_hip_quant(QuantType.per_1x32)
 
     def _mxfp4_quant_gemm(
@@ -140,6 +145,17 @@ class Mxfp4Config(QuantizationConfig):
                 logger.info(
                     f"MXFP4: Keeping layer {prefix} unquantized "
                     f"(output_size={output_size} < {_MXFP4_MIN_OUTPUT_DIM})"
+                )
+                return UnquantizedLinearMethod()
+            # Skip layers whose input dim does not split into MXFP4 blocks
+            input_size = getattr(
+                layer, "input_size_per_partition", getattr(layer, "input_size", None)
+            )
+            if input_size is not None and input_size % _MXFP4_BLOCK_SIZE != 0:
+                logger.info(
+                    f"MXFP4: Keeping layer {prefix} unquantized "
+                    f"(input_size_per_partition={input_size} is not a multiple "
+                    f"of {_MXFP4_BLOCK_SIZE})"
                 )
                 return UnquantizedLinearMethod()
             logger.debug(f"MXFP4: Replacing layer {prefix} with MXFP4 linear method")
