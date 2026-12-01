@@ -529,7 +529,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             top_ks=self.top_ks[:num_seqs],
             min_ps=torch.zeros((num_seqs,), dtype=torch.float),
             vocab_size=self.model_runner.model_config.vocab_size,
-            sampling_seed=(
+            sampling_seeds=(
                 self.buffers.sampling_seed[:num_seqs]
                 if self.buffers.sampling_seed is not None
                 else None
