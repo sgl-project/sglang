@@ -2602,6 +2602,9 @@ class Envs:
     SGLANG_DSA_INDEXER_BF16_LOGITS = EnvBool(False)
     SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM = EnvBool(False)
     SGLANG_DSA_TOPK_BROADCAST = EnvBool(False)
+    # DSA sparse MLA on the trtllm route (trtllm-gen) writes its [rows, heads, 512] bf16 output into
+    # the caller's attention output buffer when that buffer matches exactly, so no copy follows the kernel.
+    SGLANG_OPT_DSA_ATTN_OUT_IN_PLACE = EnvBool(False)
     # DCP8 decode: the indexer's local top-k, candidate exchange, merge and
     # localization in one kernel (DcpFusedTopK, SM100, multicast).
     SGLANG_ENABLE_DSA_DCP_FUSED_TOPK = EnvBool(False)

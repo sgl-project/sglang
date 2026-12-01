@@ -97,6 +97,27 @@ def attention_input_scope(
         forward_batch._attn_output = previous_output
 
 
+def attention_result_is_buffer(result: torch.Tensor, buffer: torch.Tensor) -> bool:
+    """True only when this call's result is buffer itself, viewed as result's shape: same storage,
+    storage offset, size and strides. A matching data pointer alone is not enough."""
+    if result.numel() != buffer.numel() or not buffer.is_contiguous():
+        return False
+    target = buffer.view(result.shape)
+    return (
+        result.untyped_storage().data_ptr() == target.untyped_storage().data_ptr()
+        and result.storage_offset() == target.storage_offset()
+        and result.stride() == target.stride()
+    )
+
+
+def copy_attention_result(dst: torch.Tensor, result: torch.Tensor) -> bool:
+    """Copy a backend's result into dst unless the backend wrote dst itself; True when it copied."""
+    if attention_result_is_buffer(result, dst):
+        return False
+    dst.view(result.shape).copy_(result)
+    return True
+
+
 def allocate_attention_outputs(layer, query, value, index_query):
     """Allocate graph-owned buffers before entering the eager attention region."""
     rows = query.shape[0]
