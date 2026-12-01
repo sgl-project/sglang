@@ -83,7 +83,10 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
 
         padding_bytes = 0
         if self._is_v41 or self.swa_cap_tokens is None:
-            swa_layers = self.num_swa_layers + self._extra_paged_swa_layers
+            draft_layers = getattr(self, "_npu_dspark_draft_layers", None)
+            if draft_layers is None:
+                draft_layers = self._extra_paged_swa_layers
+            swa_layers = self.num_swa_layers + draft_layers
             padding_bytes = self.page_size * self.kv_bytes * swa_layers
 
         if self._is_v41:
