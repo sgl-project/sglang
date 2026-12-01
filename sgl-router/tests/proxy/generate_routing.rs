@@ -140,9 +140,7 @@ async fn pd_generate_prepends_prompt_routed_experts() {
     // decode rows exercise base64 padding at the boundary between workers.
     let prompt_rows: Vec<u8> = (0_i32..10).flat_map(i32::to_le_bytes).collect();
     let decode_rows: Vec<u8> = (10_i32..16).flat_map(i32::to_le_bytes).collect();
-    let answer = |rows: &[u8]| {
-        json!({"text": "ok", "meta_info": {"routed_experts": BASE64_STANDARD.encode(rows)}})
-    };
+    let answer = |rows: &[u8]| json!({"text": "ok", "meta_info": {"routed_experts": BASE64_STANDARD.encode(rows)}});
     let prefill = MockWorker::start_returning_error(StatusCode::OK, answer(&prompt_rows)).await;
     let decode = MockWorker::start_returning_error(StatusCode::OK, answer(&decode_rows)).await;
     let app = radix_router(
@@ -180,11 +178,9 @@ async fn pd_generate_merges_routed_experts_for_each_sample() {
         json!([sample(&[1, 2]), sample(&[3, 4])]),
     )
     .await;
-    let decode = MockWorker::start_returning_error(
-        StatusCode::OK,
-        json!([sample(&[5]), sample(&[6])]),
-    )
-    .await;
+    let decode =
+        MockWorker::start_returning_error(StatusCode::OK, json!([sample(&[5]), sample(&[6])]))
+            .await;
     let app = radix_router(
         &[
             (&prefill, WorkerMode::Prefill),
