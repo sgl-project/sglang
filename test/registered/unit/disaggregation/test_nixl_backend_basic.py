@@ -1413,6 +1413,7 @@ class TestNixlUnifiedMemory(CustomTestCase):
             state_item_lens=[[128], [512]],
             aux_data_ptrs=[0x30000],
             aux_data_lens=[64],
+            aux_item_lens=[64],
         )
         mgr.transport = NixlTransport(agent=self.agent)
         mgr._local_keys = BufferKeys.for_buffers(
