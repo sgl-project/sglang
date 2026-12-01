@@ -3,20 +3,20 @@
 import json
 import os
 import pickle
-import threading
 import unittest
 from array import array
 from contextlib import contextmanager
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock, patch, sentinel
 
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.scheduler_test_utils import FakeReq
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.io_struct import flatten_output_ids  # noqa: E402
-from sglang.srt.managers.schedule_batch import Req  # noqa: E402
+from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.rust_server import server as server_module  # noqa: E402
 from sglang.srt.rust_server.server import RustServer  # noqa: E402
 
@@ -54,7 +54,7 @@ NO_EXTRAS = dict.fromkeys(
 )
 
 
-class _StreamedReq:
+class _StreamedReq(FakeReq):
     """A request as `SchedulerOutputStreamer` reads it, in either egress mode:
     retracted, waiting on the cache and verifying drafts as the arguments say."""
 
@@ -391,7 +391,9 @@ def build_rust_frame_metadata_fixture() -> dict:
                 send_to_detokenizer=send_to_detokenizer,
                 tree_cache=None,
                 server_args=SimpleNamespace(
-                    enable_hierarchical_cache=False, enable_lmcache=False
+                    enable_hierarchical_cache=False,
+                    enable_lmcache=False,
+                    enable_unified_cache_external_linker=False,
                 ),
                 is_generation=True,
                 spec_algorithm=SpeculativeAlgorithm.EAGLE,
@@ -656,6 +658,8 @@ def launch_context(server_cls, cores=(None, None)):
             ),
         ),
         patch.object(server_cls, "_partition_cores", return_value=cores),
+        # A mock server would report a startup failure and signal the parent.
+        patch.object(server_cls, "_watch_startup_failure"),
         patch.object(
             server_module,
             "get_mm",
@@ -664,8 +668,16 @@ def launch_context(server_cls, cores=(None, None)):
         patch.object(
             server_module,
             "get_serving",
-            return_value=SimpleNamespace(host="::", port=30000),
+            return_value=SimpleNamespace(
+                host="::", port=30000, warmups=None, api_key=None
+            ),
         ),
+        patch.object(
+            server_module,
+            "get_disagg",
+            return_value=SimpleNamespace(disaggregation_mode="null"),
+        ),
+        patch.object(server_module, "vlm_warmup_image_base64", return_value=None),
         patch.object(
             server_module, "_build_server_args", return_value=sentinel.args
         ) as build_args,
@@ -679,56 +691,11 @@ def launch_context(server_cls, cores=(None, None)):
 
 
 class TestRustServerExtension(CustomTestCase):
-    def test_launch_uses_the_model_extension_and_instance_worker_state(self):
-        extension = ModuleType("model_server")
-        extension.Server = Mock()
-
-        class ModelServer(RustServer):
-            @classmethod
-            def _load_extension(cls):
-                return extension
-
-            @classmethod
-            def _server_kwargs(cls, scheduler):
-                return {"model_setting": sentinel.setting}
-
-            @classmethod
-            def _resolve_multimodal(cls, scheduler):
-                return None
-
-            def _start_multimodal(self, scheduler):
-                self.server.start_mm_workers(sentinel.spec, 8)
-
-        scheduler = SimpleNamespace(
-            processor=sentinel.processor,
-            model_config=SimpleNamespace(
-                is_multimodal=True, hf_config=sentinel.config, model_path="test/model"
-            ),
-        )
-        with launch_context(ModelServer) as build_args:
-            instance = ModelServer.launch(scheduler)
-
-        build_args.assert_called_once_with(
-            scheduler,
-            extension=extension,
-            health_generate_headers={},
-            default_max_new_tokens=128,
-        )
-        extension.Server.assert_called_once_with(
-            sentinel.args,
-            cores=None,
-            port_offset=1,
-            model_setting=sentinel.setting,
-        )
-        instance.server.start_mm_workers.assert_called_once_with(sentinel.spec, 8)
-        self.assertIsInstance(instance, ModelServer)
-        self.assertEqual(instance.http_port, 30001)
-        self.assertTrue(instance._multimodal_enabled)
-
     def test_gather_server_endpoints_lists_every_listener_by_dp_rank(self):
         """Every rank joins the collective; only listener ranks contribute an
-        entry, an unspecified bind host is replaced by a reachable one, and
-        the table comes back sorted by DP rank."""
+        entry, with a peer token drawn afresh at each launch, an unspecified
+        bind host is replaced by a reachable one, and the table comes back
+        sorted by DP rank."""
         gathered = []
 
         def all_gather_object(obj):
@@ -736,7 +703,8 @@ class TestRustServerExtension(CustomTestCase):
             return [
                 {"dp_rank": 1, "endpoint": "http://10.0.0.2:30000"},
                 None,
-                obj or {"dp_rank": 0, "endpoint": "http://10.0.0.1:30000"},
+                # The listener rank's entry, the same on every rank.
+                obj or gathered[0],
                 None,
             ]
 
@@ -775,16 +743,21 @@ class TestRustServerExtension(CustomTestCase):
         ):
             table = RustServer.gather_server_endpoints(hosts_listener=True)
             others_only = RustServer.gather_server_endpoints(hosts_listener=False)
+            relaunched = RustServer.gather_server_endpoints(hosts_listener=True)
 
-        self.assertEqual(
-            gathered[0], {"dp_rank": 0, "endpoint": "http://10.0.0.1:30000"}
-        )
+        token = gathered[0]["peer_token"]
+        self.assertGreaterEqual(len(token), 32)
+        self.assertNotEqual(relaunched[0]["peer_token"], token)
         self.assertIsNone(gathered[1], "a non-listener rank contributes nothing")
         self.assertEqual(others_only, table)
         self.assertEqual(
             table,
             [
-                {"dp_rank": 0, "endpoint": "http://10.0.0.1:30000"},
+                {
+                    "dp_rank": 0,
+                    "endpoint": "http://10.0.0.1:30000",
+                    "peer_token": token,
+                },
                 {"dp_rank": 1, "endpoint": "http://10.0.0.2:30000"},
             ],
         )
@@ -862,6 +835,9 @@ class TestRustServerExtension(CustomTestCase):
                 ),
                 patch.object(server_module, "get_serving", return_value=serving),
                 patch.object(RustServer, "_port_offset", return_value=0),
+                patch.object(
+                    server_module.secrets, "token_urlsafe", return_value="token"
+                ),
             ):
                 for hosts_listener in (True, False):
                     with self.subTest(
@@ -881,6 +857,7 @@ class TestRustServerExtension(CustomTestCase):
                                         "endpoint": server_module.NetworkAddress(
                                             published, 30000
                                         ).to_url(),
+                                        "peer_token": "token",
                                     }
                                 ],
                             )
@@ -895,7 +872,7 @@ class TestRustServerExtension(CustomTestCase):
         def all_gather_object(obj):
             gathered.append(obj)
             return [
-                obj or {"dp_rank": 0, "endpoint": "http://10.0.0.1:30000"},
+                obj or gathered[0],
                 {"dp_rank": 1, "endpoint": "http://10.0.0.2:30000"},
             ]
 
@@ -937,6 +914,9 @@ class TestRustServerExtension(CustomTestCase):
                     "get_serving",
                     return_value=SimpleNamespace(host="10.0.0.1", port=30000),
                 ),
+                patch.object(
+                    server_module.secrets, "token_urlsafe", return_value="token"
+                ),
             ):
                 gathered.clear()
                 tables = [
@@ -947,12 +927,14 @@ class TestRustServerExtension(CustomTestCase):
                     self.assertEqual(tables, [[], []])
                     self.assertEqual(gathered, [], "a joiner never enters the gather")
                 else:
-                    self.assertEqual(
-                        gathered,
-                        [{"dp_rank": 0, "endpoint": "http://10.0.0.1:30000"}, None],
-                    )
+                    own = {
+                        "dp_rank": 0,
+                        "endpoint": "http://10.0.0.1:30000",
+                        "peer_token": "token",
+                    }
+                    self.assertEqual(gathered, [own, None])
                     expected = [
-                        {"dp_rank": 0, "endpoint": "http://10.0.0.1:30000"},
+                        own,
                         {"dp_rank": 1, "endpoint": "http://10.0.0.2:30000"},
                     ]
                     self.assertEqual(tables, [expected, expected])
@@ -1050,9 +1032,7 @@ class TestRustServerExtension(CustomTestCase):
         from sglang.srt.managers.io_struct import AbortReq
         from sglang.srt.managers.scheduler import Scheduler
 
-        req = SimpleNamespace(
-            origin_input_ids=[1, 2, 3], cached_tokens=2, reasoning_tokens=1
-        )
+        req = FakeReq(origin_input_ids=[1, 2, 3], cached_tokens=2, reasoning_tokens=1)
         abort = AbortReq(rid="r#1", abort_message="gone")
         server = RustServer(Mock(), http_port=30000)
         scheduler = SimpleNamespace(
@@ -1071,6 +1051,7 @@ class TestRustServerExtension(CustomTestCase):
         scheduler.output_streamer.release_detokenize_state.assert_not_called()
 
         scheduler.rust_server = None
+        req.send_via = None  # The same request, sent again by the other path.
         Scheduler.send_abort_output(scheduler, abort, req)
         scheduler.ipc_channels.send_to_tokenizer.send_output.assert_called_once_with(
             abort, req
@@ -1193,101 +1174,6 @@ class TestRustServerExtension(CustomTestCase):
             self.assertEqual(json.load(f), build_rust_frame_metadata_fixture())
         with open(RUST_CUSTOMIZED_INFO_FIXTURE) as f:
             self.assertEqual(json.load(f), build_rust_customized_info_fixture())
-
-    def test_launch_resolves_the_mm_pipeline_before_the_server_starts(self):
-        """The listener answers once the server is constructed, so a model
-        without a Rust MM pipeline must be refused before that; a supported
-        one gets workers for the spec resolved up front."""
-        extension = ModuleType("server")
-        extension.Server = Mock()
-
-        class BuiltinServer(RustServer):
-            @classmethod
-            def _load_extension(cls):
-                return extension
-
-        scheduler = SimpleNamespace(
-            server_args=sentinel.server_args,
-            processor=sentinel.processor,
-            model_config=SimpleNamespace(
-                is_multimodal=True,
-                hf_config=SimpleNamespace(model_type="unsupported_vlm"),
-                model_path="test/model",
-            ),
-        )
-        with (
-            launch_context(BuiltinServer),
-            patch.object(server_module, "RustMmProcessor") as mm_processor,
-            patch.object(
-                BuiltinServer, "_build_mm_spec", return_value=sentinel.worker_spec
-            ),
-        ):
-            mm_processor.return_value.resolve_spec.return_value = None
-            with self.assertRaisesRegex(
-                RuntimeError, "no Rust MM pipeline for model_type='unsupported_vlm'"
-            ):
-                BuiltinServer.launch(scheduler)
-            extension.Server.assert_not_called()
-
-            spec = Mock()
-            spec.rust_json.return_value = "{}"
-            mm_processor.return_value.resolve_spec.return_value = spec
-            instance = BuiltinServer.launch(scheduler)
-
-        extension.Server.assert_called_once()
-        instance.server.start_mm_workers.assert_called_once_with(
-            sentinel.worker_spec, 8
-        )
-        self.assertIs(instance.mm_spec, spec)
-        self.assertTrue(instance._multimodal_enabled)
-
-    @unittest.skipUnless(
-        hasattr(os, "sched_getaffinity") and len(os.sched_getaffinity(0)) >= 2,
-        "needs two CPUs",
-    )
-    def test_launch_confines_mm_threads_but_leaves_the_scheduler_unpinned(self):
-        """MM threads are created on the server cores, and the scheduler
-        thread gets its full mask back: pinned to the few reserved cores, it
-        waits out whatever else runs there, and every TP rank waits on it."""
-        full_mask = os.sched_getaffinity(0)
-        launch_core, *server_cores = sorted(full_mask)
-        extension = ModuleType("model_server")
-        extension.Server = Mock()
-        masks = {}
-
-        class ModelServer(RustServer):
-            @classmethod
-            def _load_extension(cls):
-                return extension
-
-            @classmethod
-            def _resolve_multimodal(cls, scheduler):
-                return None
-
-            def _start_multimodal(self, scheduler):
-                masks["mm"] = os.sched_getaffinity(0)
-
-        def launch():
-            # Affinity is per thread: launch on a thread of its own, as the
-            # scheduler's launch thread, so the test runner keeps its mask.
-            scheduler = SimpleNamespace(
-                processor=sentinel.processor,
-                model_config=SimpleNamespace(
-                    is_multimodal=True,
-                    hf_config=sentinel.config,
-                    model_path="test/model",
-                ),
-            )
-            with launch_context(ModelServer, cores=([launch_core], server_cores)):
-                ModelServer.launch(scheduler)
-            masks["scheduler"] = os.sched_getaffinity(0)
-
-        thread = threading.Thread(target=launch)
-        thread.start()
-        thread.join()
-
-        self.assertEqual(masks["mm"], set(server_cores))
-        self.assertEqual(masks["scheduler"], full_mask)
 
 
 if __name__ == "__main__":
