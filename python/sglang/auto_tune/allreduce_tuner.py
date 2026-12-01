@@ -85,6 +85,16 @@ DEFAULT_NUM_WARMUP = 20
 # are brought back in step every this many calls or replays.
 _SYNC_EVERY = 10
 
+# Queue-filled pass (device time). Before each burst of calls a spin kernel
+# keeps the GPU busy, so the host queues the whole burst ahead of the GPU and
+# the event spans hold kernel time without launch gaps. The spin lasts
+# ``_SPIN_SAFETY`` times the host time to queue a burst, and at least
+# ``_SPIN_MIN_US``. A burst counts as late when queueing it took more than
+# ``_SPIN_LATE_FRACTION`` of the spin.
+_SPIN_SAFETY = 4
+_SPIN_MIN_US = 500.0
+_SPIN_LATE_FRACTION = 0.8
+
 # One timed call. The return is the reduced tensor.
 StepFn = Callable[[], "torch.Tensor"]
 BarrierFn = Callable[[], None]
@@ -105,10 +115,17 @@ class _ConfigDict(TypedDict):
 
 
 class _Measurement(TypedDict):
-    """Every backend's time at one message size. None means it was skipped."""
+    """Every backend's time at one message size. None means it was skipped.
+
+    ``dispatch_us`` is the host dispatch time per backend and ``device_us``
+    the queue-filled device time, both in eager mode only. They are empty in
+    graph mode, and ``device_us`` is also empty without ``device_time``.
+    """
 
     size_bytes: int
     times_us: Dict[str, Optional[float]]
+    dispatch_us: Dict[str, Optional[float]]
+    device_us: Dict[str, Optional[float]]
 
 
 class AllreduceTuneResult(TypedDict, total=False):
@@ -134,7 +151,7 @@ class AllreduceTuneResult(TypedDict, total=False):
 
 
 class ReadyParams(ScannedParams):
-    """Scan parameters plus the group this process will construct with."""
+    """Scan parameters plus the process group this rank will construct with."""
 
     cpu_group: "ProcessGroup"
     device: "torch.device"
@@ -311,11 +328,14 @@ def _time_eager(
     barrier: BarrierFn,
     sync_every: int,
     num_warmups: int = DEFAULT_NUM_WARMUP,
-) -> List[float]:
+) -> Tuple[List[float], List[float]]:
     """Microseconds of each call, launched from Python one call at a time.
 
-    This rank's own times, one per call. ``_combine_ranks`` turns the samples
-    of all ranks into one number.
+    Returns this rank's own ``(event_us, dispatch_us)``, one entry per call.
+    ``event_us`` is the CUDA-event span of the call, which is the benchmark
+    time. ``dispatch_us`` is the host time ``step()`` took to return, measured
+    with no sync, so it is the Python and launch cost. ``_combine_ranks``
+    turns the samples of all ranks into one number.
     """
     import torch
 
@@ -324,22 +344,133 @@ def _time_eager(
     barrier()
     starts = [torch.cuda.Event(enable_timing=True) for _ in range(num_iters)]
     ends = [torch.cuda.Event(enable_timing=True) for _ in range(num_iters)]
+    dispatch: List[float] = []
     for i in range(num_iters):
         starts[i].record()
+        t0 = time.perf_counter()
         step()
+        dispatch.append((time.perf_counter() - t0) * 1e6)
         ends[i].record()
         # Each event pair spans one call, so re-syncing between calls stays
         # out of the measurement.
         if sync_every and (i + 1) % sync_every == 0:
             barrier()
     torch.cuda.synchronize()
-    return [starts[i].elapsed_time(ends[i]) * 1000 for i in range(num_iters)]
+    event_us = [starts[i].elapsed_time(ends[i]) * 1000 for i in range(num_iters)]
+    # GPU time is NOT ``event_us - dispatch``. The two numbers measure
+    # different things and the subtraction is unreliable:
+    #   - The event span starts when the GPU reaches ``starts[i]``, which is
+    #     not when the host finished ``step()``. Only the part of ``step()``
+    #     before the kernel launch falls inside the span, and the part after
+    #     it does not. Dispatch covers all of ``step()``.
+    #   - If the GPU is busy, the launch queue is full and the host waits
+    #     inside ``step()``. That wait is in ``dispatch`` but not in the
+    #     device work, so subtracting it undercounts.
+    #   - If the GPU is idle, the span also includes the end-event latency,
+    #     which dispatch does not.
+    # Device time comes from a queue-filled spin kernel instead: a spin
+    # kernel is launched before each burst of calls, so the calls queue
+    # behind it and the event spans show kernel time without launch gaps.
+    # See ``_time_eager_queued``. The spin has the same length on every rank,
+    # and a burst is small enough to fit in the launch queue.
+    return event_us, dispatch
+
+
+def _spin_cycles_per_us() -> float:
+    """Cycles ``torch.cuda._sleep`` spins per microsecond on this GPU.
+
+    Measured, because the cycle length differs between GPUs and builds.
+    """
+    import torch
+
+    torch.cuda._sleep(1_000_000)  # the first call loads the kernel
+    torch.cuda.synchronize()
+    cycles = 50_000_000
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    torch.cuda._sleep(cycles)
+    end.record()
+    end.synchronize()
+    return cycles / (start.elapsed_time(end) * 1000)
+
+
+def _queued_burst(sync_every: int) -> int:
+    """Calls per spin kernel in the queue-filled pass.
+
+    It is the barrier interval, so that every burst starts together on every
+    rank. At least 2, because the first call of each burst is dropped.
+    """
+    return max(2, sync_every or _SYNC_EVERY)
+
+
+def _queued_sample_count(num_iters: int, sync_every: int) -> int:
+    """How many samples the queue-filled pass keeps: every call but the first of a burst."""
+    burst = _queued_burst(sync_every)
+    return num_iters - (num_iters + burst - 1) // burst
+
+
+def _time_eager_queued(
+    step: StepFn,
+    num_iters: int,
+    barrier: BarrierFn,
+    sync_every: int,
+    spin_us: float,
+    cycles_per_us: float,
+) -> List[float]:
+    """Device microseconds of each call, with the launch queue kept ahead of the GPU.
+
+    The calls run in bursts. Each burst starts with a spin kernel of
+    ``spin_us``, so the GPU is busy while the host launches the whole burst.
+    The calls then run one after the other on the GPU, and each event pair
+    spans only that call's kernels, with no launch gap before it.
+
+    The first call of every burst is dropped. The ranks leave the barrier
+    some microseconds apart, so the spins end apart, and the first all-reduce
+    of the burst waits for the last rank. ``_queued_sample_count`` is the
+    number of samples returned.
+    """
+    import torch
+
+    burst = _queued_burst(sync_every)
+    spin_cycles = int(spin_us * cycles_per_us)
+    starts = [torch.cuda.Event(enable_timing=True) for _ in range(num_iters)]
+    ends = [torch.cuda.Event(enable_timing=True) for _ in range(num_iters)]
+    late = 0
+    bursts = 0
+    barrier()
+    for begin in range(0, num_iters, burst):
+        bursts += 1
+        t0 = time.perf_counter()
+        torch.cuda._sleep(spin_cycles)
+        for i in range(begin, min(begin + burst, num_iters)):
+            starts[i].record()
+            step()
+            ends[i].record()
+        if (time.perf_counter() - t0) * 1e6 > _SPIN_LATE_FRACTION * spin_us:
+            late += 1
+        # ``barrier`` also synchronizes this rank's GPU, so every event of the
+        # burst has completed when it returns.
+        barrier()
+    if late:
+        logger.warning(
+            "The %.0f us spin was too short to hide the launches in %d of %d "
+            "bursts, so the device time may include launch gaps.",
+            spin_us,
+            late,
+            bursts,
+        )
+    return [
+        starts[i].elapsed_time(ends[i]) * 1000
+        for i in range(num_iters)
+        if i % burst != 0
+    ]
 
 
 def _replay(
     graph: "CUDAGraph", count: int, barrier: BarrierFn, sync_every: int
 ) -> None:
-    """Replay ``count`` times, letting the ranks drift at most a chunk apart."""
+    """Replay ``count`` times, letting the ranks drift at most ``sync_every`` replays apart."""
     for i in range(count):
         graph.replay()
         if i + 1 == count or (sync_every and (i + 1) % sync_every == 0):
@@ -407,6 +538,18 @@ def _time_graph(
     return samples
 
 
+def _backend_step(backend: _Backend, tensor: "torch.Tensor") -> StepFn:
+    """One timed call of ``backend`` on ``tensor``."""
+
+    def step() -> "torch.Tensor":
+        out = backend.call(tensor)
+        if out is None:
+            raise _Rejected("the kernel declined the tensor")
+        return out
+
+    return step
+
+
 def _time_backend(
     backend: _Backend,
     tensor: "torch.Tensor",
@@ -416,17 +559,15 @@ def _time_backend(
     barrier: BarrierFn,
     sync_every: int,
     num_warmups: int = DEFAULT_NUM_WARMUP,
-) -> List[float]:
-    """This rank's time of every timed call (eager) or replay (graph), in microseconds."""
+) -> Tuple[List[float], Optional[List[float]]]:
+    """This rank's times in microseconds, one per timed call (eager) or replay (graph).
 
-    def step() -> "torch.Tensor":
-        out = backend.call(tensor)
-        if out is None:
-            raise _Rejected("the kernel declined the tensor")
-        return out
-
+    Returns ``(event_us, dispatch_us)``. Graph mode has no per-call host
+    dispatch to measure, so ``dispatch_us`` is None there.
+    """
+    step = _backend_step(backend, tensor)
     if mode == "graph":
-        return _time_graph(
+        graph_us = _time_graph(
             step,
             backend.capture,
             num_iters,
@@ -435,7 +576,28 @@ def _time_backend(
             sync_every,
             num_warmups,
         )
+        return graph_us, None
     return _time_eager(step, num_iters, barrier, sync_every, num_warmups)
+
+
+def _time_backend_queued(
+    backend: _Backend,
+    tensor: "torch.Tensor",
+    num_iters: int,
+    barrier: BarrierFn,
+    sync_every: int,
+    spin_us: float,
+    cycles_per_us: float,
+) -> List[float]:
+    """This rank's device time of each kept call, see ``_time_eager_queued``."""
+    return _time_eager_queued(
+        _backend_step(backend, tensor),
+        num_iters,
+        barrier,
+        sync_every,
+        spin_us,
+        cycles_per_us,
+    )
 
 
 def _combine_ranks(
@@ -444,7 +606,7 @@ def _combine_ranks(
     use_median: bool,
     cpu_group: "ProcessGroup",
 ) -> Optional[float]:
-    """One time for the whole group, the same on every rank.
+    """One time for all ranks, the same on every rank.
 
     A collective ends when the slowest rank ends, so on each iteration the
     time is the largest over the ranks. The result is the median (or the mean)
@@ -626,7 +788,7 @@ def _construct(
     device: "torch.device",
     algorithm: Optional[str] = None,
 ) -> object:
-    """Build ``cls`` from the group, device, and FlyDSL schedule it asks for."""
+    """Build ``cls`` from the process group, device, and FlyDSL schedule it asks for."""
     import torch.distributed as dist
 
     kwargs: Dict[str, Union["ProcessGroup", "torch.device", str, int, bool]] = {}
@@ -927,12 +1089,12 @@ def _all_reduce_backend(
     )
 
 
-def _cpu_group(group: "ProcessGroup") -> "ProcessGroup":
-    """Custom all-reduce, QuickReduce and PyNccl attach to a gloo group, as in the server."""
+def _cpu_group(process_group: "ProcessGroup") -> "ProcessGroup":
+    """Custom all-reduce, QuickReduce and PyNccl attach to a gloo process group, as in the server."""
     import torch.distributed as dist
 
-    if dist.get_backend(group) != dist.Backend.NCCL:
-        return group
+    if dist.get_backend(process_group) != dist.Backend.NCCL:
+        return process_group
     return dist.new_group(backend="gloo")
 
 
@@ -993,7 +1155,7 @@ def tune_allreduce(
     sizes: List[int],
     tp_size: int,
     mode: str = "eager",
-    group: Optional["ProcessGroup"] = None,
+    process_group: Optional["ProcessGroup"] = None,
     num_iters: int = 100,
     ingraph_calls: int = 10,
     verbose: bool = True,
@@ -1004,6 +1166,7 @@ def tune_allreduce(
     fly_algorithm: str = "mesh",
     use_median: bool = True,
     sync_every: int = _SYNC_EVERY,
+    device_time: bool = True,
     aiter_dir: str = DEFAULT_AITER_DIR,
     sglang_dir: str = DEFAULT_SGLANG_DIR,
     num_warmups: int = DEFAULT_NUM_WARMUP,
@@ -1036,15 +1199,15 @@ def tune_allreduce(
         )
         return [], []
 
-    if group is None:
-        group = dist.group.WORLD
-    assert group is not None
-    world_size = dist.get_world_size(group)
+    if process_group is None:
+        process_group = dist.group.WORLD
+    assert process_group is not None
+    world_size = dist.get_world_size(process_group)
     if world_size != tp_size:
         logger.warning("World size %d != TP size %d; using %d", world_size, tp_size, world_size)
         tp_size = world_size
 
-    cpu_group = _cpu_group(group)
+    cpu_group = _cpu_group(process_group)
     device = torch.device("cuda", torch.cuda.current_device())
     sizes = _normalize_sizes(sizes)
     scan = scan_aiter(aiter_dir, scandirs)
@@ -1139,6 +1302,11 @@ def tune_allreduce(
     results: List[AllreduceConfig] = []
     measurements: List[_Measurement] = []
     total_start = time.perf_counter()
+    # Eager mode also times the calls with the launch queue kept ahead of the
+    # GPU, which is the device time. The decision is the same on every rank.
+    queued_pass = mode == "eager" and device_time
+    n_device = _queued_sample_count(num_iters, sync_every)
+    cycles_per_us = _spin_cycles_per_us() if queued_pass and n_device > 0 else 0.0
 
     def barrier() -> None:
         torch.cuda.synchronize()
@@ -1153,18 +1321,21 @@ def tune_allreduce(
             best_method = ""
             best_time = float("inf")
             row_times: Dict[str, Optional[float]] = {}
+            row_dispatch: Dict[str, Optional[float]] = {}
+            row_device: Dict[str, Optional[float]] = {}
             for name, backend in backends.items():
                 class_name = backend.impl or name
                 barrier()
                 reason = _check_backend(backend, tensor)
                 # Every rank must agree before any rank enters the collectives.
                 samples: Optional[List[float]]
+                dispatch: Optional[List[float]] = None
                 if not _agree(reason is None, cpu_group):
                     reason = reason or "another rank declined the tensor"
                     samples = None
                 else:
                     try:
-                        samples = _time_backend(
+                        samples, dispatch = _time_backend(
                             backend,
                             tensor,
                             mode,
@@ -1175,25 +1346,71 @@ def tune_allreduce(
                             num_warmups,
                         )
                     except _Rejected as e:
-                        samples = None
+                        samples = dispatch = None
                         reason = str(e)
                     except Exception as e:
-                        samples = None
+                        samples = dispatch = None
                         reason = _reason_from(e, "timing")
                 barrier()
-                # One time for the whole group, so the winner, ``time_us`` and
+                # One time for all ranks, so the winner, ``time_us`` and
                 # the measurements are the same on every rank.
                 t = _combine_ranks(samples, num_iters, use_median, cpu_group)
                 if t is None and reason is None:
                     reason = "another rank failed while timing"
+                # Every rank makes this call in eager mode, even one that
+                # skipped the backend, or the collective would not match.
+                dispatch_t: Optional[float] = None
+                if mode == "eager":
+                    dispatch_t = _combine_ranks(dispatch, num_iters, use_median, cpu_group)
+                    row_dispatch[class_name] = dispatch_t
+                # The queue-filled pass runs only for a backend that timed
+                # fine on every rank. ``t`` and ``dispatch_t`` are the same on
+                # every rank, so every rank takes this branch or none does.
+                device_t: Optional[float] = None
+                if queued_pass and n_device > 0 and t is not None and dispatch_t is not None:
+                    spin_us = max(
+                        _SPIN_MIN_US,
+                        _SPIN_SAFETY * _queued_burst(sync_every) * dispatch_t,
+                    )
+                    device: Optional[List[float]]
+                    try:
+                        device = _time_backend_queued(
+                            backend,
+                            tensor,
+                            num_iters,
+                            barrier,
+                            sync_every,
+                            spin_us,
+                            cycles_per_us,
+                        )
+                    except Exception as e:
+                        device = None
+                        logger.warning(
+                            "queue-filled timing of %s raised %s", class_name, e
+                        )
+                    barrier()
+                    device_t = _combine_ranks(device, n_device, use_median, cpu_group)
+                    row_device[class_name] = device_t
                 if verbose:
                     shown = f"{t:.2f} us" if t is not None else f"skipped: {reason}"
+                    if dispatch_t is not None:
+                        shown += f" (dispatch {dispatch_t:.2f} us"
+                        if device_t is not None:
+                            shown += f", device {device_t:.2f} us"
+                        shown += ")"
                     print(f"{tag}: {class_name} -> {shown}", flush=True)
                 row_times[class_name] = t
                 if t is not None and t < best_time:
                     best_time, best_backend, best_method = t, class_name, backend.method
 
-            measurements.append({"size_bytes": size_bytes, "times_us": row_times})
+            measurements.append(
+                {
+                    "size_bytes": size_bytes,
+                    "times_us": row_times,
+                    "dispatch_us": row_dispatch,
+                    "device_us": row_device,
+                }
+            )
             if best_backend is not None:
                 results.append(
                     AllreduceConfig(
@@ -1242,7 +1459,7 @@ def run_allreduce_tuning(
     sizes: List[int],
     tp_size: int,
     mode: str = "eager",
-    group: Optional["ProcessGroup"] = None,
+    process_group: Optional["ProcessGroup"] = None,
     output_dir: Optional[str] = None,
     verbose: bool = True,
     qr_quant: str = "INT4",
@@ -1254,6 +1471,7 @@ def run_allreduce_tuning(
     fly_algorithm: str = "mesh",
     use_median: bool = True,
     sync_every: int = _SYNC_EVERY,
+    device_time: bool = True,
     aiter_dir: str = DEFAULT_AITER_DIR,
     sglang_dir: str = DEFAULT_SGLANG_DIR,
     num_warmups: int = DEFAULT_NUM_WARMUP,
@@ -1269,7 +1487,7 @@ def run_allreduce_tuning(
         sizes,
         tp_size,
         mode=mode,
-        group=group,
+        process_group=process_group,
         num_iters=num_iters,
         ingraph_calls=ingraph_calls,
         verbose=verbose,
@@ -1280,6 +1498,7 @@ def run_allreduce_tuning(
         fly_algorithm=fly_algorithm,
         use_median=use_median,
         sync_every=sync_every,
+        device_time=device_time,
         aiter_dir=aiter_dir,
         sglang_dir=sglang_dir,
         num_warmups=num_warmups,
