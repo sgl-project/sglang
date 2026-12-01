@@ -2295,22 +2295,19 @@ def triton_w8a8_block_fp8_linear(
     bias: Optional[torch.Tensor] = None,
     act_scale_ue8m0: bool = False,
     weight_bf16: Optional[torch.Tensor] = None,
-    output_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
-    # Explicit FP32 output also needs precise FP8 Tensor Core accumulation.
-    gemm_kwargs = {"max_num_imprecise_acc": 0} if output_dtype == torch.float32 else {}
     if input_scale is not None:
         # Pre-quantized input: ``input`` is already fp8 and ``input_scale`` is
         # its per-group scale (row-major (M, cdiv(K, 128))). Produced on HIP by
         # fused act/rmsnorm+quant ops (e.g. fused_clamp_act_mul) that feed the
-        # GEMM directly. Skip re-quantization and default to bf16.
+        # GEMM directly. Skip re-quantization and emit bf16.
         q_input = input.view(-1, input.shape[-1])
         x_scale = input_scale
-        output_dtype = output_dtype or torch.bfloat16
+        output_dtype = torch.bfloat16
         output_shape = [*input.shape[:-1], weight.shape[0]]
     else:
         input_2d = input.view(-1, input.shape[-1])
-        output_dtype = output_dtype or input_2d.dtype
+        output_dtype = input_2d.dtype
         output_shape = [*input.shape[:-1], weight.shape[0]]
         if act_scale_ue8m0:
             # Power-of-two scales in fp32 storage, as ue8m0 checkpoints quantize.
@@ -2345,7 +2342,6 @@ def triton_w8a8_block_fp8_linear(
             weight_scale,
             block_size,
             output_dtype=output_dtype,
-            **gemm_kwargs,
         )
     if bias is not None:
         output += bias

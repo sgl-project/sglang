@@ -2281,9 +2281,11 @@ class Envs:
     SGLANG_OPT_DSV41_BF16_INDEX_LOGITS = EnvBool(None)
     # Use the shared FP8 scorer and ragged top-k for Hopper prefill candidates.
     SGLANG_OPT_DSV41_SM90_DEEPGEMM_PREFILL = EnvBool(False)
-    # Hopper block32 WoB: FP32 projection and attention-TP sum, then one BF16
-    # cast. Uses Triton instead of the BF16 GEMM and all-reduce/mHC fusion.
-    SGLANG_ENABLE_DSV41_WOB_FP32_REDUCTION = EnvBool(False)
+    # Hopper block32 WoB: eight K=1024 BF16 partials, gathered and summed in
+    # global K order with FP32 accumulation. Enable on both TP4 and TP8.
+    SGLANG_ENABLE_DSV41_WOB_TP_ALIGNMENT = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_ENABLE_DSV41_WOB_FP32_REDUCTION"
+    )
     # Prefill index top-k by the sampled-threshold indexers of kernels/ops/attention/dsa/litetopk_prefill
     # (after LiteTopK, https://arxiv.org/abs/2607.11976) instead of dense logits + top-k, on SM100.
     SGLANG_OPT_USE_PREFILL_LITE_TOPK = EnvBool(False)
