@@ -3804,6 +3804,14 @@ class TestPipelineParallelCompat(CustomTestCase):
     def test_no_speculative_decoding_is_fine(self):
         check_pipeline_parallel_compat(self._cfg())
 
+    def test_target_only_pd_prefill_context_parallel_is_fine(self):
+        check_pipeline_parallel_compat(
+            self._cfg(
+                attn_cp_size=8,
+                enable_prefill_cp=True,
+            )
+        )
+
     def test_dspark_pd_prefill_preserves_non_replicated_path(self):
         check_pipeline_parallel_compat(
             self._cfg(

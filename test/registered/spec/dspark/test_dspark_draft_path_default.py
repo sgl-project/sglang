@@ -62,6 +62,31 @@ class TestDsparkReplicatedPPDraft(CustomTestCase):
                 self.assertFalse(resolution_result(args, "enable_mixed_chunk"))
                 self.assertEqual(args.speculative_draft_scheduling_policy, "tail")
 
+    def test_prefill_cp_error_recommends_target_only_prefill(self):
+        args = self._replicated_args("prefill")
+        args.attn_cp_size = 8
+        args.enable_prefill_cp = True
+        args.attn_dp_size = 8
+        args.tp_size = 8
+        args.enable_dp_lm_head = True
+        with (
+            envs.SGLANG_RAGGED_VERIFY_MODE.override("static"),
+            self.assertRaisesRegex(
+                ValueError,
+                "target-only Prefill.*omit.*speculative",
+            ),
+        ):
+            _handle_dspark(args)
+
+    def test_decode_context_parallel_is_rejected(self):
+        args = self._replicated_args("decode")
+        args.attn_cp_size = 2
+        with (
+            envs.SGLANG_RAGGED_VERIFY_MODE.override("static"),
+            self.assertRaisesRegex(ValueError, "Decode.*CP=1"),
+        ):
+            _handle_dspark(args)
+
     def test_bubble_policy_requires_replicated_pp_draft(self):
         args = self._replicated_args("decode")
         args.speculative_draft_scheduling_policy = "bubble"

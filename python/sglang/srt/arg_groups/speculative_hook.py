@@ -729,6 +729,12 @@ def _handle_dspark(server_args: ServerArgs) -> None:
                 )
 
         if not _is_npu and cfg.attn_cp_size > 1:
+            if cfg.disaggregation_mode == "prefill":
+                raise ValueError(
+                    "DSpark with dp attention does not support context parallel "
+                    "on CUDA Prefill. Use a target-only Prefill and omit "
+                    "speculative decoding flags."
+                )
             raise ValueError(
                 "DSpark with dp attention does not support context parallel "
                 f"(attn_cp_size={cfg.attn_cp_size})."
@@ -776,7 +782,12 @@ def _handle_dspark(server_args: ServerArgs) -> None:
                 "checkpoint with the same target and draft model path."
             )
         if cfg.attn_cp_size != 1:
-            raise ValueError("PP DSpark currently requires attention CP=1.")
+            if cfg.disaggregation_mode == "prefill":
+                raise ValueError(
+                    "PP DSpark Prefill does not support attention CP. Use a "
+                    "target-only Prefill and omit DSpark speculative flags."
+                )
+            raise ValueError("PP DSpark Decode currently requires attention CP=1.")
         if not cfg.disable_radix_cache and cfg.disaggregation_mode != "prefill":
             raise ValueError(
                 "PP DSpark Decode currently requires --disable-radix-cache. "
