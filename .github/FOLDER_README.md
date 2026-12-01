@@ -2,6 +2,16 @@
 
 This folder contains tools and workflows for automating maintenance tasks.
 
+## CI Change Guard
+
+`workflows/ci-change-guard.yml` runs on every PR and fails when the author has no write
+access, is not listed in `CI_PERMISSIONS.json`, and is not a bot, yet the PR changes files
+that CI executes (`.github/` or `scripts/ci/`). It passes once a `.github` code owner from
+`CODEOWNERS` approves the PR's head commit; every push needs a new approval. Review events
+cannot re-trigger it safely, so the approver re-runs the failed job. It reads PR metadata
+only and never checks out PR code. Its job name `ci-change-guard` is listed in
+`scripts/lint/check_workflow_job_names.py`, so no other workflow can reuse it.
+
 ## CI Permissions
 
 `CI_PERMISSIONS.json` defines the CI permissions of users without write access; write access grants every CI permission, so those users are not listed.
