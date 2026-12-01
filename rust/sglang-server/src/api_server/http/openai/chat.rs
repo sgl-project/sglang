@@ -141,7 +141,7 @@ async fn chat_completions(
     // for them rather than answering 200 without the requested fields.
     if let Some(name) = ["return_sampling_logprobs", "return_sampling_mask"]
         .into_iter()
-        .find(|name| raw[*name].as_bool() == Some(true))
+        .find(|name| requests_sampling_output(&raw[*name]))
     {
         return openai_error(
             StatusCode::BAD_REQUEST,
@@ -481,6 +481,21 @@ pub(crate) fn prepare_chat_prompt(
 /// Python `_validate_media_content`'s test for a text-only model: a message
 /// content part of a media type, counting `input_audio`, which Python's
 /// request model turns into an `audio_url` part.
+/// Whether a sampling flag asks for output: anything but `null` or a value
+/// Python's request model reads as false (pydantic's lax booleans).
+fn requests_sampling_output(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::String(text) => !matches!(
+            text.to_ascii_lowercase().as_str(),
+            "0" | "off" | "f" | "false" | "n" | "no"
+        ),
+        _ => true,
+    }
+}
+
 fn has_media_part(messages: &Value) -> bool {
     messages.as_array().is_some_and(|messages| {
         messages.iter().any(|message| {
@@ -1269,7 +1284,7 @@ mod tests {
     };
     use super::{
         OutputParsing, SamplingDefaults, chat_event_stream, chat_logprobs, chat_media,
-        chat_sampling_params, merge_template_stops, unary_chat,
+        chat_sampling_params, merge_template_stops, requests_sampling_output, unary_chat,
     };
     use crate::message::config::{DefaultSamplingParams, ServerArgs};
     use crate::message::response::{ChunkEvent, ChunkExtras, ResponseItem};
@@ -1475,6 +1490,22 @@ mod tests {
         assert_eq!(token.token_id, Some(7));
         assert_eq!(token.top_logprobs.len(), 2);
         assert_eq!(token.top_logprobs[1].token, "y");
+    }
+
+    #[test]
+    fn sampling_flags_follow_python_bool_parsing() {
+        for (value, expected) in [
+            (serde_json::json!(null), false),
+            (serde_json::json!(false), false),
+            (serde_json::json!(0), false),
+            (serde_json::json!("false"), false),
+            (serde_json::json!("No"), false),
+            (serde_json::json!(true), true),
+            (serde_json::json!(1), true),
+            (serde_json::json!("true"), true),
+        ] {
+            assert_eq!(requests_sampling_output(&value), expected, "{value}");
+        }
     }
 
     #[tokio::test]

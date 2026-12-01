@@ -334,6 +334,15 @@ class ReqState:
     text: str = ""
     text_chunks: List[str] = dataclasses.field(default_factory=list)
 
+    # Whether responses carry the sampling fields; read for every streamed row,
+    # so it is decided once from the request's flags, which never change.
+    sampling_output_requested: bool = dataclasses.field(init=False, default=False)
+
+    def __post_init__(self):
+        self.sampling_output_requested = isinstance(
+            self.obj, GenerateReqInput
+        ) and returns_sampling_output(self.obj)
+
     def append_text(self, chunk: str):
         if chunk:
             self.text_chunks.append(chunk)
@@ -3238,9 +3247,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     i,
                     finished=recv_obj.finished_reasons[i] is not None,
                 )
-            if isinstance(state.obj, GenerateReqInput) and returns_sampling_output(
-                state.obj
-            ):
+            if state.sampling_output_requested:
                 output_sampling_mask = recv_obj.output_token_sampling_mask
                 _add_sampling_output_to_meta_info(
                     meta_info,
