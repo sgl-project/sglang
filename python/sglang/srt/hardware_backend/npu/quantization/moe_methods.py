@@ -19,6 +19,10 @@ from sglang.srt.hardware_backend.npu.moe.matmul import (
     GroupedMatmul,
     GroupedMatmulSwigluQuant,
 )
+from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+    prepare_mega_moe_arch22_weights,
+    release_mega_moe_stacked_weight,
+)
 from sglang.srt.hardware_backend.npu.moe.quant import HiddenStatesDynamicQuant
 from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
     _get_float4_e2m1fn_x2_dtype,
@@ -27,6 +31,11 @@ from sglang.srt.hardware_backend.npu.quantization.dtype_utils import (
 from sglang.srt.hardware_backend.npu.quantization.moe_utils import (
     prepare_w4a8_mxfp_weight,
 )
+from sglang.srt.utils.device import is_npu
+
+if is_npu():
+    from sgl_kernel_npu.operators import activation as npu_activation_ops
+    from sgl_kernel_npu.operators import quant as npu_quant_ops
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +75,7 @@ def w4a8_mxfp_gmm(
                 "block_size": 32,
                 "scale_alg": scale_alg,
             }
-        x, x_scale = torch.ops.npu.npu_dynamic_mx_quant(input, **dynamic_quant_kwargs)
+        x, x_scale = npu_quant_ops.dynamic_mx_quant(input, **dynamic_quant_kwargs)
     else:
         x, x_scale = input, input_scale
 
@@ -141,7 +150,7 @@ def fused_moe_npu(
 
     # act_fn:
     if moe_runner_config.activation == "silu":
-        hidden_states = torch.ops.npu.npu_swiglu(hidden_states)
+        hidden_states = npu_activation_ops.swiglu(hidden_states)
     else:
         from sglang.srt.layers.activation import GeluAndMul
 
@@ -265,7 +274,7 @@ class NPUW4A8MXFP4MoEMethod(_NPUMoEMethodBase):
             source = weight.data
             if not source.is_npu:
                 source = source.to(f"npu:{torch.npu.current_device()}")
-            packed, block_scale = torch.ops.npu.npu_dynamic_mx_quant(
+            packed, block_scale = npu_quant_ops.dynamic_mx_quant(
                 source,
                 dst_type=fp4_dtype,
                 round_mode="rint",
@@ -643,7 +652,12 @@ class NPUW8A8Int8MoEMethod(_NPUMoEMethodBase):
 
         # Process weight
         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight")
-        weight.data = npu_format_cast(weight.data.transpose(1, 2).contiguous())
+        weight.data = weight.data.transpose(1, 2).contiguous()
+        if prepare_mega_moe_arch22_weights(layer, weight_prefix, weight.data):
+            # fused_op owns the per-expert list; the grouped-matmul copy is dead.
+            release_mega_moe_stacked_weight(layer, weight_prefix)
+        else:
+            weight.data = npu_format_cast(weight.data)
 
         # Set dispatcher output dtype
         if weight_prefix == "w13":
@@ -747,8 +761,14 @@ class NPUW4A8Int8MoEMethod(_NPUMoEMethodBase):
         # Process weight
         weight = getattr(layer, f"{weight_prefix}_weight")
         weight.data = weight.data.transpose(1, 2).contiguous()
-        weight.data = npu_format_cast(weight.data)
-        weight.data = self._pack_to_int32(weight.data)
+        if prepare_mega_moe_arch22_weights(
+            layer, weight_prefix, weight.data, packed_int4=True
+        ):
+            # fused_op owns the per-expert list; the grouped-matmul copy is dead.
+            release_mega_moe_stacked_weight(layer, weight_prefix)
+        else:
+            weight.data = npu_format_cast(weight.data)
+            weight.data = self._pack_to_int32(weight.data)
 
         # Set dispatcher output dtype
         if weight_prefix == "w13":
@@ -1012,7 +1032,13 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
         self._validate_weight_prefix(layer, weight_prefix)
 
         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight")
-        weight.data = npu_format_cast(weight)
+        if prepare_mega_moe_arch22_weights(
+            layer, weight_prefix, weight.data.transpose(1, 2)
+        ):
+            # fused_op owns the per-expert list; the grouped-matmul copy is dead.
+            release_mega_moe_stacked_weight(layer, weight_prefix)
+        else:
+            weight.data = npu_format_cast(weight)
 
         if weight_prefix == "w13":
             self._set_moe_dispatch_dtype(layer, "bf16")
@@ -1092,7 +1118,7 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         # cpu offload may have moved the weight back to host memory.
         if not weight.is_npu:
             weight = weight.to(f"npu:{torch.npu.current_device()}")
-        return torch.ops.npu.npu_dynamic_mx_quant(weight, dst_type=torch.float8_e4m3fn)
+        return npu_quant_ops.dynamic_mx_quant(weight, dst_type=torch.float8_e4m3fn)
 
     def process_weights_after_loading(
         self, layer: torch.nn.Module, weight_prefix: str
@@ -1205,7 +1231,7 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
     ) -> torch.Tensor:
         if weight_prefix == "w13":
             if pertoken_scale is None:
-                hidden_states, pertoken_scale = torch.ops.npu.npu_dynamic_mx_quant(
+                hidden_states, pertoken_scale = npu_quant_ops.dynamic_mx_quant(
                     hidden_states, dst_type=torch.float8_e4m3fn
                 )
             pertoken_scale = pertoken_scale.reshape(
