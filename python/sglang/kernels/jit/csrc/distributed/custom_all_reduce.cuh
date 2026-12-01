@@ -147,7 +147,9 @@ struct MultiCastImpl {
 
 #define ALL_REDUCE_KERNEL __global__ __launch_bounds__(1024, 1)
 
-template <typename T, uint32_t kWorldSize, bool kUsePDL>
+inline constexpr uint32_t kSplitFinishCTASize = 128;
+
+template <typename T, uint32_t kWorldSize, bool kUsePDL, bool kMcBcast = false>
 ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllReducePushParams<kWorldSize> params) {
   using namespace device;
   constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
@@ -170,50 +172,96 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_push_kernel(const __grid_constant__ AllR
   const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
 
   // push to peer
-  void* push_ptrs[kWorldSize];
-#pragma unroll
-  for (uint32_t i = 0; i < kWorldSize; ++i) {
-    push_ptrs[i] = epoch.slot_ptr(/*dst=*/i, /*src=*/r);
-  }
-
-  for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
-    vec_t vec;
-    vec.load(params.input, vid);
-    Lamport::clear_pos_zero(vec.data());
+  if constexpr (kMcBcast) {
+    auto* const mc_push_ptr = params.ws.mc_workspace + epoch.slot_offset(r);
+    for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
+      vec_t vec;
+      vec.load(params.input, vid);
+      Lamport::clear_pos_zero(vec.data());
+      ptx::st_multimem_16B(vec, mc_push_ptr, vid);
+    }
+  } else {
+    void* push_ptrs[kWorldSize];
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
-      ptx::st_relaxed_16B(vec, push_ptrs[i], vid);
+      push_ptrs[i] = epoch.slot_ptr(/*dst=*/i, /*src=*/r);
+    }
+
+    for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
+      vec_t vec;
+      vec.load(params.input, vid);
+      Lamport::clear_pos_zero(vec.data());
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        ptx::st_relaxed_16B(vec, push_ptrs[i], vid);
+      }
     }
   }
 
-  // poll from local
-  void* poll_ptrs[kWorldSize];
-#pragma unroll
-  for (uint32_t i = 0; i < kWorldSize; ++i) {
-    poll_ptrs[i] = epoch.slot_ptr(/*dst=*/r, /*src=*/i);
-  }
+  // poll from local: linear in source rank, so one base + slot_vecs stride
+  const auto poll_base = epoch.slot_ptr(/*dst=*/r);
+  const auto slot_vecs = params.ws.slot_bytes / static_cast<uint32_t>(sizeof(vec_t));
   vec_t pos_zero_vec;
   Lamport::fill_pos_zero(pos_zero_vec.data());
 
   for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
-    vec_t vec[kWorldSize];
-    do {
-      bool has_zero = false;
+    if constexpr (kWorldSize <= 8) {
+      vec_t vec[kWorldSize];
+      do {
+        bool has_zero = false;
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+          ptx::ld_relaxed_16B(vec[i], poll_base, i * slot_vecs + vid);
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+          has_zero |= Lamport::has_pos_zero(vec[i].data());
+        }
+        if (!has_zero) break;
+      } while (true);
+      const auto out_vec = reduce_vec(vec);
+      out_vec.store(params.output, vid);
 #pragma unroll
       for (uint32_t i = 0; i < kWorldSize; ++i) {
-        ptx::ld_relaxed_16B(vec[i], poll_ptrs[i], vid);
+        ptx::st_global_16B(pos_zero_vec, poll_base, i * slot_vecs + vid);
       }
+    } else {
+      constexpr uint32_t kGroup = 8;
+      constexpr uint32_t kNumGroups = div_ceil(kWorldSize, kGroup);
+      fp32x2_t acc[kVecSize];
+      vec_t vec[kGroup];
 #pragma unroll
-      for (uint32_t i = 0; i < kWorldSize; ++i) {
-        has_zero |= Lamport::has_pos_zero(vec[i].data());
+      for (uint32_t g = 0; g < kNumGroups; ++g) {
+        const auto for_each = [&](auto&& fn) {
+#pragma unroll
+          for (uint32_t j = 0; j < kGroup; ++j) {
+            const auto i = g * kGroup + j;
+            if (i >= kWorldSize) continue;
+            fn(i, j);
+          }
+        };
+        do {
+          bool has_zero = false;
+          for_each([&](uint32_t i, uint32_t j) { ptx::ld_relaxed_16B(vec[j], poll_base, i * slot_vecs + vid); });
+          for_each([&](uint32_t, uint32_t j) { has_zero |= Lamport::has_pos_zero(vec[j].data()); });
+          if (!has_zero) break;
+        } while (true);
+        for_each([&](uint32_t i, uint32_t j) {
+#pragma unroll
+          for (uint32_t k = 0; k < kVecSize; ++k) {
+            const auto [x, y] = cast<fp32x2_t>(vec[j][k]);
+            acc[k].x = i == 0 ? x : acc[k].x + x;
+            acc[k].y = i == 0 ? y : acc[k].y + y;
+          }
+          ptx::st_global_16B(pos_zero_vec, poll_base, i * slot_vecs + vid);
+        });
       }
-      if (!has_zero) break;
-    } while (true);
-    const auto out_vec = reduce_vec(vec);
-    out_vec.store(params.output, vid);
+      vec_t out_vec;
 #pragma unroll
-    for (uint32_t i = 0; i < kWorldSize; ++i) {
-      ptx::st_global_16B(pos_zero_vec, poll_ptrs[i], vid);
+      for (uint32_t k = 0; k < kVecSize; ++k) {
+        out_vec[k] = cast<packed_t<T>>(acc[k]);
+      }
+      out_vec.store(params.output, vid);
     }
   }
 
@@ -270,11 +318,8 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
   vec_t pos_zero_vec;
   Lamport::fill_pos_zero(pos_zero_vec.data());
 
-  void* poll_ptrs[kWorldSize];
-#pragma unroll
-  for (uint32_t i = 0; i < kWorldSize; ++i) {
-    poll_ptrs[i] = epoch.slot_ptr(/*dst=*/r, /*src=*/i);
-  }
+  const auto poll_base = epoch.slot_ptr(/*dst=*/r);
+  const auto slot_vecs = params.ws.slot_bytes / static_cast<uint32_t>(sizeof(vec_t));
 
   // reduce my chunk, keep it and fan it out
   const auto my_len = get_chunk_len(r);
@@ -287,7 +332,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
       bool has_zero = false;
 #pragma unroll
       for (uint32_t i = 0; i < kWorldSize; ++i) {
-        if (i != r) ptx::ld_relaxed_16B(vec[i], poll_ptrs[i], j);
+        if (i != r) ptx::ld_relaxed_16B(vec[i], poll_base, i * slot_vecs + j);
       }
 #pragma unroll
       for (uint32_t i = 0; i < kWorldSize; ++i) {
@@ -309,7 +354,7 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
     out_vec.store(params.output, vid);
 #pragma unroll
     for (uint32_t i = 0; i < kWorldSize; ++i) {
-      if (i != r) ptx::st_global_16B(pos_zero_vec, poll_ptrs[i], j);
+      if (i != r) ptx::st_global_16B(pos_zero_vec, poll_base, i * slot_vecs + j);
     }
   }
 
@@ -326,6 +371,140 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_push_kernel(const __grid_constant__ AllR
     }
   }
 
+  PDLTriggerSecondary<kUsePDL>();
+  __syncthreads();
+  epoch.commit();
+}
+
+/// Split 2-shot Lamport push, phase 1 (scatter): warps stripe across peers so
+/// every peer receives tile 0.. simultaneously. Skips self-chunk (r, r).
+/// Immediately triggers PDL secondary so the finish kernel overlaps polling.
+template <typename T, uint32_t kWorldSize, bool kUsePDL>
+__global__ __launch_bounds__(256) void all_reduce_2shot_push_scatter_kernel(
+    const __grid_constant__ AllReducePushParams<kWorldSize> params) {
+  using namespace device;
+  constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
+  constexpr uint32_t kFan = kWorldSize - 1;
+  using vec_t = AlignedVector<packed_t<T>, kVecSize>;
+  using Lamport = distributed::LamportTrait<T, kVecSize * 2, /*kAtom=*/4>;
+  PDLWaitPrimary<kUsePDL>();
+  PDLTriggerSecondary<kUsePDL>();
+  const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
+  const auto r = params.rank;
+  const auto num_vecs = params.num_vecs;
+  const auto chunk_vecs = div_ceil(num_vecs, kWorldSize);
+  const auto num_threads = blockDim.x * gridDim.x;
+  const auto num_warps = num_threads / kWarpThreads;
+  const auto warp_in_block = threadIdx.x / kWarpThreads;
+  const auto lane_id = threadIdx.x % kWarpThreads;
+  const auto global_warp_id = blockIdx.x + gridDim.x * warp_in_block;
+
+  const auto peer = (r + 1 + global_warp_id % kFan) % kWorldSize;
+  const auto group_warps = num_warps / kFan + (global_warp_id % kFan < num_warps % kFan ? 1 : 0);
+  const auto group_tid = (global_warp_id / kFan) * kWarpThreads + lane_id;
+  const auto group_stride = group_warps * kWarpThreads;
+  const auto peer_len = min(chunk_vecs, num_vecs - min(num_vecs, peer * chunk_vecs));
+
+  const auto push_ptr = epoch.slot_ptr(/*dst=*/peer, /*src=*/r);
+  for (auto j = group_tid; j < peer_len; j += group_stride) {
+    vec_t vec;
+    vec.load(params.input, peer * chunk_vecs + j);
+    Lamport::clear_pos_zero(vec.data());
+    ptx::st_relaxed_16B(vec, push_ptr, j);
+  }
+}
+
+/// Split 2-shot Lamport push, phase 2 (finish): fine-grained 128-thread CTAs,
+/// one 16B vector per thread, owner CTAs launched first so reduce+broadcast runs
+/// as soon as scatter CTAs free SMs. Polls before PDLWaitPrimary; commits epoch
+/// after PDLWaitPrimary.
+template <typename T, uint32_t kWorldSize, bool kUsePDL, bool kMcBcast>
+__global__ __launch_bounds__(kSplitFinishCTASize) void all_reduce_2shot_push_finish_kernel(
+    const __grid_constant__ AllReducePushParams<kWorldSize> params) {
+  using namespace device;
+  constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
+  constexpr uint32_t kFan = kWorldSize - 1;
+  using vec_t = AlignedVector<packed_t<T>, kVecSize>;
+  using Lamport = distributed::LamportTrait<T, kVecSize * 2, /*kAtom=*/4>;
+  const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
+  const auto r = params.rank;
+  const auto num_vecs = params.num_vecs;
+  const auto chunk_vecs = div_ceil(num_vecs, kWorldSize);
+  const auto chunk_tiles = div_ceil(chunk_vecs, kSplitFinishCTASize);
+
+  uint32_t owner, tile;
+  if (blockIdx.x < chunk_tiles) {
+    owner = r;
+    tile = blockIdx.x;
+  } else {
+    const auto rem_b = blockIdx.x - chunk_tiles;
+    tile = rem_b / kFan;
+    const auto p_idx = rem_b - tile * kFan;
+    owner = p_idx + (p_idx >= r ? 1 : 0);
+  }
+
+  const auto j = tile * kSplitFinishCTASize + threadIdx.x;
+  const auto owner_len = min(chunk_vecs, num_vecs - min(num_vecs, owner * chunk_vecs));
+  if (j < owner_len) {
+    vec_t pos_zero_vec;
+    Lamport::fill_pos_zero(pos_zero_vec.data());
+    const auto vid = owner * chunk_vecs + j;
+    if (owner == r) {
+      const auto poll_base = epoch.slot_ptr(/*dst=*/r);
+      const auto slot_vecs = params.ws.slot_bytes / static_cast<uint32_t>(sizeof(vec_t));
+      vec_t vec[kWorldSize];
+      vec_t local_vec;
+      local_vec.load(params.input, vid);
+      do {
+        bool has_zero = false;
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+          if (i != r) ptx::ld_relaxed_16B(vec[i], poll_base, i * slot_vecs + j);
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+          has_zero |= ((i != r) & Lamport::has_pos_zero(vec[i].data()));
+        }
+        if (!has_zero) break;
+      } while (true);
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        if (i == r) vec[i] = local_vec;
+      }
+      auto out_vec = reduce_vec(vec);
+      Lamport::clear_pos_zero(out_vec.data());
+      if constexpr (kMcBcast) {
+        ptx::st_multimem_16B(out_vec, params.ws.mc_workspace + epoch.slot_offset(r), chunk_vecs + j);
+      } else {
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+          if (i != r) ptx::st_relaxed_16B(out_vec, epoch.slot_ptr(/*dst=*/i, /*src=*/r), chunk_vecs + j);
+        }
+      }
+      out_vec.store(params.output, vid);
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        if (i != r) ptx::st_global_16B(pos_zero_vec, poll_base, i * slot_vecs + j);
+      }
+      if constexpr (kMcBcast) {
+        vec_t got;
+        do {
+          ptx::ld_relaxed_16B(got, poll_base, r * slot_vecs + chunk_vecs + j);
+        } while (Lamport::has_pos_zero(got.data()));
+        ptx::st_global_16B(pos_zero_vec, poll_base, r * slot_vecs + chunk_vecs + j);
+      }
+    } else {
+      auto* const src = epoch.slot_ptr(/*dst=*/r, /*src=*/owner);
+      vec_t sum;
+      do {
+        ptx::ld_relaxed_16B(sum, src, chunk_vecs + j);
+      } while (Lamport::has_pos_zero(sum.data()));
+      sum.store(params.output, vid);
+      ptx::st_global_16B(pos_zero_vec, src, chunk_vecs + j);
+    }
+  }
+
+  PDLWaitPrimary<kUsePDL>();
   PDLTriggerSecondary<kUsePDL>();
   __syncthreads();
   epoch.commit();
@@ -356,7 +535,7 @@ ALL_REDUCE_KERNEL void all_reduce_1shot_pull_kernel(const __grid_constant__ AllR
   barrier.arrive_relaxed();
 }
 
-template <typename Impl, typename T, uint32_t kWorldSize, bool kUsePDL>
+template <typename Impl, typename T, uint32_t kWorldSize, bool kUsePDL, bool kUseMcBarrier = false>
 ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllReducePullParams<kWorldSize> params) {
   using namespace device;
   constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
@@ -368,8 +547,13 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   const auto vec_offset = params.rank * avg_vecs + min(params.rank, rem_vecs);
   const auto impl = Impl{params, vec_offset};
   PDLWaitPrimary<kUsePDL>();
-  const auto barrier = distributed::Barrier<kWorldSize>{params.ws.semaphores.data(), params.rank};
-  barrier.arrive_relaxed();
+  if constexpr (kUseMcBarrier) {
+    const auto barrier = distributed::McBarrier{params.ws.semaphores[params.rank], params.ws.mc_semaphore, kWorldSize};
+    barrier.arrive_relaxed();
+  } else {
+    const auto barrier = distributed::Barrier<kWorldSize>{params.ws.semaphores.data(), params.rank};
+    barrier.arrive_relaxed();
+  }
   __syncthreads();
 
   const auto num_threads = blockDim.x * gridDim.x;
@@ -387,7 +571,13 @@ ALL_REDUCE_KERNEL void all_reduce_2shot_pull_kernel(const __grid_constant__ AllR
   ptx::fence_release_sys();
 #endif
   __syncthreads();
-  barrier.arrive_rel_acq();
+  if constexpr (kUseMcBarrier) {
+    const auto barrier = distributed::McBarrier{params.ws.semaphores[params.rank], params.ws.mc_semaphore, kWorldSize};
+    barrier.arrive_rel_acq();
+  } else {
+    const auto barrier = distributed::Barrier<kWorldSize>{params.ws.semaphores.data(), params.rank};
+    barrier.arrive_rel_acq();
+  }
 }
 
 template <uint32_t N>
@@ -472,8 +662,30 @@ struct AllReduceKernel {
           .rank = push.rank,
           .ws = push.get_workspace<kWorldSize>(two_shot ? int64_t{2} * chunk_vecs * 16 : nbytes),
       };
+#ifndef USE_ROCM
+      const bool has_mc = params.ws.mc_workspace != nullptr;
+      // Multicast broadcast on the push plane wins for large world sizes (W >= 8);
+      // at smaller W (e.g. W = 4) unicast is faster.
+      const bool mc_bcast = (kWorldSize >= 8) && has_mc;
+      // Split 2-shot push (scatter + owner-first 128-thread finish with PDL overlap)
+      // beats monolithic 2-shot push across all sizes at W >= 8, and up to 4 MiB at W < 8.
+      if (two_shot && (kWorldSize >= 8 || nbytes <= 4 * 1024 * 1024)) {
+        LaunchKernel(push.default_blocks, 256u, stream)
+            .enable_pdl(kUsePDL)(all_reduce_2shot_push_scatter_kernel<T, kWorldSize, kUsePDL>, params);
+        const auto chunk_tiles = div_ceil(chunk_vecs, kSplitFinishCTASize);
+        const auto finish = mc_bcast ? all_reduce_2shot_push_finish_kernel<T, kWorldSize, kUsePDL, true>
+                                     : all_reduce_2shot_push_finish_kernel<T, kWorldSize, kUsePDL, false>;
+        LaunchKernel(kWorldSize * chunk_tiles, kSplitFinishCTASize, stream).enable_pdl(kUsePDL)(finish, params);
+        return out;
+      }
+      const bool one_shot_mc = !two_shot && mc_bcast && nbytes <= 2 * 1024 * 1024;
       const auto kernel = two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>
-                                   : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL>;
+                                   : (one_shot_mc ? all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL, true>
+                                                  : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL, false>);
+#else
+      const auto kernel = two_shot ? all_reduce_2shot_push_kernel<T, kWorldSize, kUsePDL>
+                                   : all_reduce_1shot_push_kernel<T, kWorldSize, kUsePDL, false>;
+#endif
       auto block_size = choose_block_size(num_vecs);
 #ifdef USE_ROCM
       // MI350X: from 128 KB a full block per CU beats the narrower pick for
@@ -519,6 +731,7 @@ struct AllReduceKernel {
     };
     const auto& ws = params.ws;
     CHECK_HOST(!use_multicast || ws.mc_workspace != nullptr) << "multicast needs a plane with an mc workspace";
+    const bool use_mc_barrier = use_multicast && ws.mc_semaphore != nullptr;
 
     const auto cuda_memcpy = [&](void* dst, const void* src) {
       if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {  // PDL memcpy is faster
@@ -560,15 +773,20 @@ struct AllReduceKernel {
       // then launch kernel to reduce in the workspace
       if (use_multicast) {
         CHECK_HOST(!use_graph);
-        const auto kernel = all_reduce_2shot_pull_kernel<MC, T, kWorldSize, kUsePDL>;
+#ifndef USE_ROCM
+        const auto kernel = use_mc_barrier ? all_reduce_2shot_pull_kernel<MC, T, kWorldSize, kUsePDL, true>
+                                           : all_reduce_2shot_pull_kernel<MC, T, kWorldSize, kUsePDL, false>;
+#else
+        const auto kernel = all_reduce_2shot_pull_kernel<MC, T, kWorldSize, kUsePDL, false>;
+#endif
         // NOTE: too much traffic will degrade performance in multicast impl
         constexpr uint32_t kMulticastNumThreads = 512u;
         const auto num_blocks = comm.get_pull_multicast_blocks();
         LaunchKernel(num_blocks, kMulticastNumThreads, stream)  //
             .enable_pdl(kUsePDL)(kernel, params);
       } else {
-        const auto kernel = use_graph ? all_reduce_2shot_pull_kernel<LS_GRAPH, T, kWorldSize, kUsePDL>
-                                      : all_reduce_2shot_pull_kernel<LS, T, kWorldSize, kUsePDL>;
+        const auto kernel = use_graph ? all_reduce_2shot_pull_kernel<LS_GRAPH, T, kWorldSize, kUsePDL, false>
+                                      : all_reduce_2shot_pull_kernel<LS, T, kWorldSize, kUsePDL, false>;
         LaunchKernel(num_blocks, choose_block_size(avg_vecs), stream)  //
             .enable_pdl(kUsePDL)(kernel, params);
       }
