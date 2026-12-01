@@ -183,8 +183,8 @@ class TestInGraphBlockAcceptLens(unittest.TestCase):
         )
         eager = build_chain_accept(**kw)
         out = BlockAccept(
-            correct_len=torch.zeros(bs, dtype=torch.int64),
-            bonus=torch.zeros(bs, dtype=torch.int64),
+            num_correct_drafts=torch.zeros(bs, dtype=torch.int64),
+            bonus_tokens=torch.zeros(bs, dtype=torch.int64),
             cap_trim_lens=torch.zeros(bs, dtype=torch.int32),
             accept_lens=torch.zeros(bs, dtype=torch.int32),
             new_seq_lens=torch.zeros(bs, dtype=torch.int64),

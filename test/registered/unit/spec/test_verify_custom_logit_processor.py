@@ -128,8 +128,8 @@ class TestFirstRowOnlyAccept(CustomTestCase):
         """Request 0 accepted 2 drafts and was cut to one token, request 1 accepted
         none, request 2 is not first-row-only."""
         accept = BlockAccept(
-            correct_len=torch.tensor([2, 0, 2]),
-            bonus=torch.tensor([23, 31, 43]),
+            num_correct_drafts=torch.tensor([2, 0, 2]),
+            bonus_tokens=torch.tensor([23, 31, 43]),
             cap_trim_lens=torch.tensor([1, 0, 0], dtype=torch.int32),
             accept_lens=torch.tensor([3, 1, 3], dtype=torch.int32),
             new_seq_lens=torch.tensor([13, 21, 33]),
@@ -138,7 +138,7 @@ class TestFirstRowOnlyAccept(CustomTestCase):
         accept.restrict_to_first_row(torch.tensor([0, 1]))
         self.assertEqual(accept.accept_lens.tolist(), [1, 1, 3])
         self.assertEqual(accept.accept_lens.dtype, torch.int32)
-        self.assertEqual(accept.bonus.tolist(), [21, 31, 43])
+        self.assertEqual(accept.bonus_tokens.tolist(), [21, 31, 43])
         self.assertEqual(accept.new_seq_lens.tolist(), [11, 21, 33])
         block_accept_lens = DSparkWorkerV2._block_accept_lens(
             SimpleNamespace(_verify_epilogue=None),

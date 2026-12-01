@@ -322,8 +322,8 @@ class TestSynthIDEngine(CustomTestCase):
         accept_lens = torch.tensor([1, 2, 3], dtype=torch.int32)
         verify.commit(
             BlockAccept(
-                correct_len=accept_lens - 1,
-                bonus=torch.tensor([1, 5, 12]),
+                num_correct_drafts=accept_lens - 1,
+                bonus_tokens=torch.tensor([1, 5, 12]),
                 accept_lens=accept_lens,
                 tokens=accept_tokens,
                 new_seq_lens=accept_lens,

@@ -83,13 +83,13 @@ class TreeAccept(VerifyAccept, frozen=True):
 
 class BlockAccept(VerifyAccept):
     """A block verify's (DFlash, DSpark, DFly) accept, per request: the first
-    ``correct_len`` drafts match the target, ``bonus`` follows them, and the
-    first ``accept_lens`` tokens of ``tokens`` [bs, width] commit:
-    ``correct_len + 1``, or one for a request that ``restrict_to_first_row``
-    cuts."""
+    ``num_correct_drafts`` drafts match the target, ``bonus_tokens`` follows
+    them, and the first ``accept_lens`` tokens of ``tokens`` [bs, width]
+    commit: ``num_correct_drafts + 1``, or one for a request that
+    ``restrict_to_first_row`` cuts."""
 
-    correct_len: torch.Tensor
-    bonus: torch.Tensor
+    num_correct_drafts: torch.Tensor
+    bonus_tokens: torch.Tensor
     # prefix_lens + accept_lens: every producer writes it so, and
     # restrict_to_first_row reads the prefix back from it.
     new_seq_lens: torch.Tensor
@@ -111,9 +111,9 @@ class BlockAccept(VerifyAccept):
 
     def restrict_to_first_row(self, indices: torch.Tensor) -> None:
         """Unlike the cutoff (``cap_trim_lens``), the verify ran the full width.
-        ``correct_len`` stays whole: the acceptance estimators read it. Replaces
-        ``accept_lens``, ``bonus``, and ``new_seq_lens`` with new tensors: the
-        accept's may be views of static graph or ring buffers."""
+        ``num_correct_drafts`` stays whole: the acceptance estimators read it.
+        Replaces ``accept_lens``, ``bonus_tokens``, and ``new_seq_lens`` with new
+        tensors: the accept's may be views of static graph or ring buffers."""
         cut = torch.zeros_like(self.accept_lens, dtype=torch.bool)
         cut.index_fill_(0, indices, True)
         self.new_seq_lens = torch.where(
@@ -122,8 +122,8 @@ class BlockAccept(VerifyAccept):
             self.new_seq_lens,
         )
         self.accept_lens = torch.where(cut, 1, self.accept_lens)
-        self.bonus = torch.where(
-            cut, self.tokens[:, 0].to(self.bonus.dtype), self.bonus
+        self.bonus_tokens = torch.where(
+            cut, self.tokens[:, 0].to(self.bonus_tokens.dtype), self.bonus_tokens
         )
 
     def compute_logprobs(

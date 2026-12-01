@@ -46,7 +46,7 @@ def test_greedy_accept_stops_at_planned_verify_len():
     target_predict = torch.tensor([[1, 2, 3, 4, 11], [7, 8, 12, 13, 14]])
 
     full = _greedy_accept(candidates, target_predict, None)
-    assert full.correct_len.tolist() == [4, 2]
+    assert full.num_correct_drafts.tolist() == [4, 2]
     assert full.cap_trim_lens is None
 
     accept = _greedy_accept(
@@ -54,9 +54,9 @@ def test_greedy_accept_stops_at_planned_verify_len():
     )
     # Row 0 verified 2 drafts: it keeps them and takes the target token after
     # the last verified row as its bonus. Row 1 rejected inside its window.
-    assert accept.correct_len.tolist() == [2, 2]
+    assert accept.num_correct_drafts.tolist() == [2, 2]
     assert accept.cap_trim_lens.tolist() == [2, 0]
-    assert accept.bonus.tolist() == [3, 12]
+    assert accept.bonus_tokens.tolist() == [3, 12]
     assert accept.accept_lens.tolist() == [3, 3]
     assert accept.tokens[:, :3].tolist() == [[1, 2, 3], [7, 8, 12]]
 

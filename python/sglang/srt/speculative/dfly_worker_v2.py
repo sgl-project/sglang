@@ -236,8 +236,8 @@ class DFlyWorkerV2(BaseSpecWorker):
                 self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, out_tokens)
         accept = verify.commit(
             BlockAccept(
-                correct_len=num_correct_drafts,
-                bonus=bonus,
+                num_correct_drafts=num_correct_drafts,
+                bonus_tokens=bonus,
                 accept_lens=commit_lens,
                 tokens=out_tokens,
                 new_seq_lens=prefix_lens + commit_lens.to(prefix_lens.dtype),
@@ -247,7 +247,9 @@ class DFlyWorkerV2(BaseSpecWorker):
         new_seq_lens = accept.new_seq_lens
         if on_publish is not None:
             on_publish(new_seq_lens)
-        source_rows = torch.arange(bs, device=self.device) * width + accept.correct_len
+        source_rows = (
+            torch.arange(bs, device=self.device) * width + accept.num_correct_drafts
+        )
         self._commit_state(batch, logits_output.hidden_states, source_rows)
         logits_output.hidden_states = None
         return GenerationBatchResult(
@@ -256,7 +258,7 @@ class DFlyWorkerV2(BaseSpecWorker):
             accept_lens=accept.accept_lens,
             can_run_cuda_graph=target_out.can_run_cuda_graph,
             next_draft_input=make_draft_input_v2(
-                bonus_tokens=accept.bonus, new_seq_lens=new_seq_lens
+                bonus_tokens=accept.bonus_tokens, new_seq_lens=new_seq_lens
             ),
             speculative_num_draft_tokens=width,
             new_seq_lens=new_seq_lens,

@@ -69,8 +69,8 @@ class TestDFlashRaggedVerify(CustomTestCase):
         )
 
         full = _selector_accept(candidates, target_tokens, None)
-        self.assertEqual(full.correct_len.tolist(), [4, 1, 4])
-        self.assertEqual(full.bonus.tolist(), [20, 21, 23])
+        self.assertEqual(full.num_correct_drafts.tolist(), [4, 1, 4])
+        self.assertEqual(full.bonus_tokens.tolist(), [20, 21, 23])
 
         accept = _selector_accept(
             candidates,
@@ -79,8 +79,8 @@ class TestDFlashRaggedVerify(CustomTestCase):
         )
         # Each request accepts at most verify_len - 1 drafts and takes its bonus
         # from its last verified row; the cutoff trims the rest.
-        self.assertEqual(accept.correct_len.tolist(), [2, 1, 0])
-        self.assertEqual(accept.bonus.tolist(), [3, 21, 10])
+        self.assertEqual(accept.num_correct_drafts.tolist(), [2, 1, 0])
+        self.assertEqual(accept.bonus_tokens.tolist(), [3, 21, 10])
         self.assertEqual(accept.cap_trim_lens.tolist(), [2, 0, 4])
         self.assertEqual(accept.accept_lens.tolist(), [3, 2, 1])
         self.assertEqual(accept.tokens[0, :3].tolist(), [1, 2, 3])

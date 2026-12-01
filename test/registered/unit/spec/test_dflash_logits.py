@@ -474,9 +474,9 @@ def test_selector_accept_uses_greedy_fallback_without_staged_sample(monkeypatch)
         bs=1,
     )
 
-    assert accept.correct_len.tolist() == [0]
+    assert accept.num_correct_drafts.tolist() == [0]
     assert accept.accept_lens.tolist() == [1]
-    assert accept.bonus.tolist() == [7]
+    assert accept.bonus_tokens.tolist() == [7]
     assert accept.tokens.tolist() == [[7, 0]]
     assert accept.cap_trim_lens is None
     assert observed["target_predict"].tolist() == [[1, 0]]

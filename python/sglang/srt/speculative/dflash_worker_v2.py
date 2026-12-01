@@ -2955,8 +2955,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
 
         return BlockAccept(
-            correct_len=accept_len,
-            bonus=bonus,
+            num_correct_drafts=accept_len,
+            bonus_tokens=bonus,
             accept_lens=commit_lens,
             tokens=out_tokens,
             cap_trim_lens=cap_trim_lens,
@@ -3687,7 +3687,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             logits_output.next_token_logits = None
         if self._acceptance_estimator is not None and SIMULATE_ACC_LEN <= 0:
             self._observe_acceptance(
-                correct_len=accept.correct_len,
+                correct_len=accept.num_correct_drafts,
                 cap_trim_lens=accept.cap_trim_lens,
                 layout=layout if run_compact else None,
             )
@@ -3734,9 +3734,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 verify_token_budget=verify_token_budget,
                 prefix_lens=prefix_lens,
                 draft_tokens=draft_tokens,
-                accept_len=accept.correct_len,
+                accept_len=accept.num_correct_drafts,
                 cap_trim_lens=accept.cap_trim_lens,
-                bonus=accept.bonus,
+                bonus=accept.bonus_tokens,
                 commit_lens=accept.accept_lens,
             )
 
@@ -3772,7 +3772,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         logits_output.hidden_states = None
 
         next_draft_input = self._make_next_draft_input_decode(
-            bonus_tokens=accept.bonus,
+            bonus_tokens=accept.bonus_tokens,
             new_seq_lens=accept.new_seq_lens,
         )
 
@@ -3788,11 +3788,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             # from the result; overlap carries it via next_draft_input instead.
             new_seq_lens=accept.new_seq_lens,
             # Both truncations added back: the cutoff's cap_trim_lens, and the
-            # first-row-only cut, which shortens accept_lens but not correct_len.
+            # first-row-only cut, which shortens accept_lens but not num_correct_drafts.
             block_accept_lens=(
                 None
                 if accept.cap_trim_lens is None
-                else accept.correct_len + 1 + accept.cap_trim_lens
+                else accept.num_correct_drafts + 1 + accept.cap_trim_lens
             ),
             cap_lens=None if layout is None else layout.verify_lens.to(torch.int32),
             routed_experts_output=routed_experts_output,

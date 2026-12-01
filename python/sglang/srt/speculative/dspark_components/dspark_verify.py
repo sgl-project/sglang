@@ -946,8 +946,8 @@ class DsparkVerifyEpilogue:
 
     def read_accept(self, bs: int) -> BlockAccept:
         return BlockAccept(
-            correct_len=self.correct_len_buf[:bs],
-            bonus=self.bonus_buf[:bs],
+            num_correct_drafts=self.correct_len_buf[:bs],
+            bonus_tokens=self.bonus_buf[:bs],
             cap_trim_lens=self.cap_trim_lens_buf[:bs],
             accept_lens=self.commit_lens_buf[:bs],
             new_seq_lens=self.new_seq_lens_buf[:bs],
@@ -1192,16 +1192,16 @@ def build_chain_accept(
         gamma=gamma,
     )
     accept = BlockAccept(
-        correct_len=correct_len,
-        bonus=bonus,
+        num_correct_drafts=correct_len,
+        bonus_tokens=bonus,
         cap_trim_lens=finalized.cap_trim_lens,
         accept_lens=finalized.commit_lens,
         new_seq_lens=finalized.new_seq_lens,
         tokens=out_tokens,
     )
     if out is not None:
-        out.correct_len.copy_(accept.correct_len)
-        out.bonus.copy_(accept.bonus)
+        out.num_correct_drafts.copy_(accept.num_correct_drafts)
+        out.bonus_tokens.copy_(accept.bonus_tokens)
         out.cap_trim_lens.copy_(accept.cap_trim_lens)
         out.accept_lens.copy_(accept.accept_lens)
         out.new_seq_lens.copy_(accept.new_seq_lens)

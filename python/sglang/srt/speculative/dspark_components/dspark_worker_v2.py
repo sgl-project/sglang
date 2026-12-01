@@ -639,13 +639,13 @@ class DSparkWorkerV2(BaseSpecWorker):
     ) -> None:
         bs = features.shape[0]
         num_graded_drafts = (
-            torch.full_like(accept.correct_len, self.gamma)
+            torch.full_like(accept.num_correct_drafts, self.gamma)
             if layout is None
             else torch.clamp(layout.verify_lens[:bs] - 1, max=self.gamma)
         )
         self._acceptance_estimator.observe(
             features=features,
-            num_correct_drafts=accept.correct_len + accept.cap_trim_lens,
+            num_correct_drafts=accept.num_correct_drafts + accept.cap_trim_lens,
             num_graded_drafts=num_graded_drafts,
         )
 
@@ -1395,9 +1395,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             draft_block=draft_block,
             sampling_info=sampling_info,
             facts=verify.facts,
-            correct_len=accept.correct_len,
+            correct_len=accept.num_correct_drafts,
             cap_trim_lens=accept.cap_trim_lens,
-            bonus=accept.bonus,
+            bonus=accept.bonus_tokens,
             commit_lens=accept.accept_lens,
             verify_token_budget=verify_token_budget,
             req_pool_indices=batch.req_pool_indices,
@@ -1406,7 +1406,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
         next_draft_input = make_next_draft_input(
-            bonus_tokens=accept.bonus,
+            bonus_tokens=accept.bonus_tokens,
             new_seq_lens=accept.new_seq_lens,
         )
         if relay is not None:
@@ -1493,8 +1493,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         if in_graph is not None:
             return in_graph
         # Both truncations added back: the cutoff's cap_trim_lens, and the
-        # first-row-only cut, which shortens accept_lens but not correct_len.
-        return accept.correct_len + 1 + accept.cap_trim_lens
+        # first-row-only cut, which shortens accept_lens but not num_correct_drafts.
+        return accept.num_correct_drafts + 1 + accept.cap_trim_lens
 
     def _commit_target_mamba_states_after_verify(
         self,
