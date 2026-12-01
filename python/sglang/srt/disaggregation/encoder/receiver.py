@@ -29,6 +29,7 @@ from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_processor
 from sglang.srt.managers.io_struct import (
+    AbortReq,
     EncoderDispatchErrorReq,
     GenerateReqInput,
     TokenizedGenerateReqInput,
@@ -668,6 +669,8 @@ class MultiModalEmbeddingData(EmbeddingData):
             val = getattr(embedding_data, attr, None)
             if val is not None:
                 extra[attr] = val
+        if embedding_data.dtype is not None:
+            extra["dtype"] = embedding_data.dtype
         mm_data = cls(
             part_idx=embedding_data.part_idx,
             num_parts=embedding_data.num_parts,
@@ -1596,9 +1599,10 @@ class WaitingRDMARequest(WaitingMMRequestBase):
         return True
 
     def _view_dtype(self):
-        # Parts carry no payload (aggregate dtype is None); use the model
-        # dtype the receiver was constructed with.
-        return self.dtype
+        # The encoder wrote its own dtype into the buffer; the model dtype is
+        # only a fallback for parts that carry none.
+        wire_dtype = self.recv_embedding_data.dtype
+        return self.dtype if wire_dtype is None else wire_dtype
 
     def _cleanup_gpu_buffer(self):
         """Latch _terminal and release the GPU buffer. While the receive
@@ -2337,6 +2341,11 @@ class MMReceiverBase(ABC):
                     )
                 continue
 
+            if isinstance(recv_req, AbortReq):
+                self.abort_waiting_requests(recv_req)
+                new_recv_reqs.append(recv_req)
+                continue
+
             if (
                 isinstance(recv_req, TokenizedGenerateReqInput)
                 and recv_req.need_wait_for_mm_inputs is True
@@ -2528,7 +2537,7 @@ class MMReceiverBase(ABC):
             on_dispatch_error(dispatch_error)
 
     def create_req(self, recv_req: TokenizedGenerateReqInput):
-        from sglang.srt.managers.schedule_batch import Req
+        from sglang.srt.managers.req import Req
 
         req = Req(
             recv_req.rid,
