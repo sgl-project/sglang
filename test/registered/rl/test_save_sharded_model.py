@@ -134,10 +134,7 @@ class TestSaveShardedModel(CustomTestCase):
         # A stale part from an earlier, larger save must not survive.
         os.makedirs(save_dir)
         open(f"{save_dir}/model-rank-0-part-9.safetensors", "w").close()
-        res = self._post(
-            "/save_sharded_model",
-            {"path": save_dir, "pattern": None, "max_size": None},
-        )
+        res = self._post("/save_sharded_model", {"path": save_dir, "max_size": None})
         self.assertEqual(res.status_code, 200, res.text)
         self.assertEqual(res.json(), {"success": True, "message": "Success."})
         self.assertEqual(

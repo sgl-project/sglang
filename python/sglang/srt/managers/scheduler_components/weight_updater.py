@@ -839,7 +839,6 @@ class SchedulerWeightUpdaterManager:
                 os.makedirs(recv_req.path, exist_ok=True)
                 self.tp_worker.model_runner.weight_exporter.save_sharded_model(
                     path=recv_req.path,
-                    pattern=recv_req.pattern,
                     max_size=recv_req.max_size,
                 )
                 success, message = True, "Success."

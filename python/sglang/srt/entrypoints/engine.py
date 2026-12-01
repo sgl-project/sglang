@@ -1956,11 +1956,9 @@ class Engine(EngineScoreMixin, EngineBase):
     def save_remote_model(self, **kwargs):
         self.collective_rpc("save_remote_model", **kwargs)
 
-    def save_sharded_model(
-        self, path: str, pattern: Optional[str] = None, max_size: Optional[int] = None
-    ):
+    def save_sharded_model(self, path: str, max_size: Optional[int] = None):
         """Save every rank's shard of the served weights to `path` (load with --load-format sharded_state)."""
-        obj = SaveShardedModelReqInput(path=path, pattern=pattern, max_size=max_size)
+        obj = SaveShardedModelReqInput(path=path, max_size=max_size)
         success, message = self.loop.run_until_complete(
             self.tokenizer_manager.save_sharded_model(obj, None)
         )

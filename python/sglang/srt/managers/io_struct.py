@@ -2291,7 +2291,6 @@ class SaveShardedModelReqInput(BaseReq, kw_only=True):
     # Directory every rank writes its own shard files into; loadable with
     # --load-format sharded_state once the HF config/tokenizer files are added.
     path: str
-    pattern: Optional[str] = None
     # Max bytes per safetensors file; None writes one file per rank.
     max_size: Optional[int] = None
 

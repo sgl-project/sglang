@@ -155,28 +155,28 @@ class WeightExporter:
         RemoteModelLoader.save_model(self.get_model(), self.get_model_path(), url)
 
     def save_sharded_model(
-        self: WeightExporter,
-        path: str,
-        pattern: Optional[str] = None,
-        max_size: Optional[int] = None,
+        self: WeightExporter, path: str, max_size: Optional[int] = None
     ):
         self._check_weight_export_supported()
         from sglang.srt.model_loader.loader import ShardedStateLoader
 
-        logger.info(
-            f"Save sharded model to {path} with pattern {pattern} and max_size {max_size}"
-        )
-        pattern = pattern or ShardedStateLoader.DEFAULT_PATTERN
-        own_files = os.path.join(
-            glob.escape(path), pattern.format(rank=self.tp_rank, part="*")
-        )
+        logger.info(f"Save sharded model to {path} with max_size {max_size}")
         # Stale parts from an earlier save into this dir would load as extra shards.
-        _remove_files(own_files)
+        self.remove_sharded_model(path)
         try:
-            ShardedStateLoader.save_model(self.get_model(), path, pattern, max_size)
+            ShardedStateLoader.save_model(self.get_model(), path, max_size=max_size)
         except BaseException:
-            _remove_files(own_files)
+            self.remove_sharded_model(path)
             raise
+
+    def remove_sharded_model(self: WeightExporter, path: str):
+        from sglang.srt.model_loader.loader import ShardedStateLoader
+
+        own_files = ShardedStateLoader.DEFAULT_PATTERN.format(
+            rank=self.tp_rank, part="*"
+        )
+        for file in glob.glob(os.path.join(glob.escape(path), own_files)):
+            os.remove(file)
 
     def get_weights_by_name(
         self: WeightExporter, name: str, truncate_size: int = 100
@@ -198,8 +198,3 @@ class WeightExporter:
         except Exception as e:
             logger.error(f"Error when getting parameter {name}: {e}")
             return None
-
-
-def _remove_files(pattern: str):
-    for file in glob.glob(pattern):
-        os.remove(file)

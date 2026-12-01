@@ -37,9 +37,6 @@ parser.add_argument(
     "--output", "-o", required=True, type=str, help="path to output checkpoint"
 )
 parser.add_argument(
-    "--file-pattern", type=str, help="string pattern of saved filenames"
-)
-parser.add_argument(
     "--max-file-size",
     type=str,
     default=5 * 1024**3,
@@ -56,9 +53,7 @@ def main(args):
     # Create LLM instance from arguments
     llm = Engine(server_args=engine_args)
     Path(args.output).mkdir(exist_ok=True)
-    llm.save_sharded_model(
-        path=args.output, pattern=args.file_pattern, max_size=args.max_file_size
-    )
+    llm.save_sharded_model(path=args.output, max_size=args.max_file_size)
 
     # Copy metadata files to output directory
     for file in os.listdir(model_path):
