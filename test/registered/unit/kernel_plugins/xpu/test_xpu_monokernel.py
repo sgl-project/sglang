@@ -187,5 +187,45 @@ class TestXpuMonokernel(CustomTestCase):
                 handle_nvidia_megakernel(cfg)
 
 
+class TestXpuCclDefaults(CustomTestCase):
+    """The Arc all-reduce default of the XPU bootstrap is not set with the monokernels."""
+
+    def _default(self, mono: bool):
+        from sglang.srt.distributed import bootstrap
+
+        kernel = SimpleNamespace(enable_xpu_monokernel=mono)
+        with (
+            patch.dict("os.environ", {}, clear=False) as env,
+            patch.object(
+                bootstrap, "get_exec", return_value=SimpleNamespace(kernel=kernel)
+            ),
+            patch.object(
+                torch.xpu, "get_device_name", return_value="Intel(R) Arc(TM) Pro B70"
+            ),
+        ):
+            env.pop("CCL_SYCL_ALLREDUCE_ARC", None)
+            bootstrap._set_xpu_ccl_defaults()
+            return env.get("CCL_SYCL_ALLREDUCE_ARC")
+
+    def test_arc_allreduce_is_default_without_the_monokernels(self):
+        self.assertEqual(self._default(False), "1")
+
+    def test_arc_allreduce_is_off_with_the_monokernels(self):
+        self.assertEqual(self._default(True), "0")
+
+    def test_a_user_value_wins_with_the_monokernels(self):
+        from sglang.srt.distributed import bootstrap
+
+        kernel = SimpleNamespace(enable_xpu_monokernel=True)
+        with (
+            patch.dict("os.environ", {"CCL_SYCL_ALLREDUCE_ARC": "1"}) as env,
+            patch.object(
+                bootstrap, "get_exec", return_value=SimpleNamespace(kernel=kernel)
+            ),
+        ):
+            bootstrap._set_xpu_ccl_defaults()
+            self.assertEqual(env["CCL_SYCL_ALLREDUCE_ARC"], "1")
+
+
 if __name__ == "__main__":
     unittest.main()
