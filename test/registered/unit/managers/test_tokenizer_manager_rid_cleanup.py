@@ -2824,6 +2824,55 @@ class TestEpdSchedulerBackendBatchDispatch(CustomTestCase):
             self.assertEqual(wire["urls"], encode["encode_urls"])
             self.assertEqual(wire["urls"], self.URLS)
 
+    def test_text_embedding_skips_encoder_dispatch(self):
+        """Text embeddings must reach the scheduler without generation-only fields."""
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        for backend in ("zmq_to_scheduler", "mooncake"):
+            with self.subTest(backend=backend):
+                tm, seen, threads, receiver = self._make_epd_tm(self)
+                # No encoder transport should run for text embeddings.
+                get_context().override(
+                    "embedding-backend-test", encoder_transfer_backend=backend
+                )
+                tm.is_generation = False
+                req = EmbeddingReqInput(text="embed this", rid="embedding")
+                req.normalize_batch_and_arguments()
+                state = ReqState(
+                    out_list=[],
+                    finished=False,
+                    event=asyncio.Event(),
+                    obj=req,
+                    time_stats=APIServerReqTimeStats(),
+                )
+                tm.rid_to_state[req.rid] = state
+                tm._handle_epd_disaggregation_encode_request(req)
+                tokenized = TokenizedEmbeddingReqInput(
+                    rid=req.rid,
+                    input_text=req.text,
+                    input_ids=array("q", [7]),
+                    mm_inputs=None,
+                    token_type_ids=None,
+                    sampling_params=SamplingParams(),
+                    time_stats=state.time_stats,
+                )
+                sent = []
+                tm._dispatch_to_scheduler = sent.append
+
+                with patch.object(
+                    receiver,
+                    "dispatch_encode_request",
+                    wraps=receiver.dispatch_encode_request,
+                ) as dispatch:
+                    asyncio.run(tm._send_one_request(tokenized))
+
+                self.assertEqual(sent, [tokenized])
+                self.assertTrue(state.dispatched)
+                dispatch.assert_not_called()
+                self.assertEqual(seen["encode"], [])
+                self.assertEqual(threads, [])
+                self.assertFalse(tm.encoder_dispatch_ready)
+
     def test_batch_two_prompts_one_image_each(self):
         tm, seen, threads, _ = self._make_epd_tm(self)
 

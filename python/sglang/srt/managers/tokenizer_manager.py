@@ -2250,7 +2250,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         ):
             return None
         state = self.rid_to_state.get(tokenized_obj.rid)
-        if state is None or state.obj.need_wait_for_mm_inputs is not True:
+        if (
+            state is None
+            or not isinstance(state.obj, GenerateReqInput)
+            or state.obj.need_wait_for_mm_inputs is not True
+        ):
             return None
         return self.mm_receiver.dispatch_encode_request(
             state.obj,
