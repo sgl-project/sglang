@@ -42,6 +42,7 @@ def _scheduler_for_typed_config(load_snapshot_writer=None):
                 return_value=[{"endpoint": "tcp://127.0.0.1:5557"}]
             ),
             local_kv_event_relay_endpoint=MagicMock(return_value=None),
+            kv_event_grpc_snapshot=MagicMock(return_value=False),
         ),
         page_size=16,
         tree_cache=None,

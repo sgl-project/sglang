@@ -674,6 +674,9 @@ pub struct DeploymentInfo {
     /// only as gRPC's `grpc_kv_event_sources`.
     #[serde(skip_serializing)]
     pub kv_event_relay_endpoint: Option<String>,
+    /// `grpc_snapshot` of the KV events config: the relay serves `GetKvSnapshot`.
+    #[serde(skip_serializing)]
+    pub kv_event_grpc_snapshot: bool,
     pub rust_server_endpoints: Vec<RustServerEndpoint>,
     /// Every Rust listener of this launch on this node; the same table on each.
     pub node_listeners: Vec<NodeRustListener>,
