@@ -194,15 +194,23 @@ def _sum2_rmsnorm_tanh_residual_kernel(
 
 
 def _flat_row_stride(x: torch.Tensor) -> int | None:
+    """Stride between the rows of ``x`` viewed as ``[rows, x.shape[-1]]``, or None.
+
+    Dimensions of size 1 are never stepped over, so their strides do not matter.
+    """
     if x.dim() < 2 or x.stride(-1) != 1:
         return None
-    row_stride = x.stride(-2)
-    expected_stride = row_stride * x.shape[-2]
-    for dim in range(x.dim() - 3, -1, -1):
-        if x.stride(dim) != expected_stride:
+    row_stride = None
+    expected_stride = None
+    for dim in range(x.dim() - 2, -1, -1):
+        if x.shape[dim] == 1:
+            continue
+        if row_stride is None:
+            row_stride = x.stride(dim)
+        elif x.stride(dim) != expected_stride:
             return None
-        expected_stride *= x.shape[dim]
-    return row_stride
+        expected_stride = x.stride(dim) * x.shape[dim]
+    return x.shape[-1] if row_stride is None else row_stride
 
 
 def _can_use_operand(
