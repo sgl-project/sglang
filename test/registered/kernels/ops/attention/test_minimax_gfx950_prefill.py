@@ -287,9 +287,12 @@ def test_fused_indexer_on_nvfp4_matches_two_pass_selection(
 )
 @pytest.mark.parametrize("prefix,q_len", [(20000, 300), (0, 2048)])
 @pytest.mark.parametrize("kv_scale", [1.0, 0.5])
-@pytest.mark.parametrize("pair_min_tokens", [1 << 30, 1], ids=["decode", "pair"])
-# 64 heads at tp8 leave 8 per KV head; the pair kernel needs 16 and is not used there
-@pytest.mark.parametrize("num_q_heads", [NUM_Q_HEADS, 8])
+@pytest.mark.parametrize(
+    "pair_min_tokens,num_q_heads",
+    # 64 heads at tp8 leave 8 per KV head; the pair kernel needs 16, so tp8 runs decode
+    [(1 << 30, NUM_Q_HEADS), (1, NUM_Q_HEADS), (1 << 30, 8)],
+    ids=["decode", "pair", "decode-tp8"],
+)
 def test_gluon_prefill_on_fp8_kv_matches_triton(
     monkeypatch, prefix, q_len, kv_scale, pair_min_tokens, num_q_heads
 ):
