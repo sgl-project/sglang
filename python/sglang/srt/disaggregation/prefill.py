@@ -155,11 +155,11 @@ def clamp_kv_send_end(
     req: Req,
     cache: BasePrefixCache,
     *,
-    last_chunk: bool = False,
     end_idx: Optional[int] = None,
 ) -> Optional[int]:
-    """Keep non-final transfers within the prefix protected from deduplication."""
-    if last_chunk or not cache.supports_prefix_sharing() or req.skip_radix_cache_insert:
+    """Clamp the end of a send that is not the request's last to the prefix
+    protected from deduplication."""
+    if not cache.supports_prefix_sharing() or req.skip_radix_cache_insert:
         return end_idx
     # A checkpoint can stop short of the computed chunk (e.g. at an SWA
     # branch). A later checkpoint may deduplicate and free the unprotected
@@ -337,7 +337,7 @@ class PrefillBootstrapQueue:
                     "(e.g. GQA, MHA). MLA models should not set this flag."
                 )
             page_size = self.scheduler.token_to_kv_pool_allocator.page_size
-            # Same source as send_kv_chunk's staging grid below, so validation
+            # Same source as send_kv's staging grid below, so validation
             # and the grid cannot disagree after a post-publish override.
             chunked_prefill_size = get_schedule().chunked_prefill_size
             cps = chunked_prefill_size or 8192
@@ -1423,7 +1423,7 @@ class SchedulerDisaggregationPrefillMixin:
                 ):
                     req.disagg_kv_sender.mark_prefill_complete()
                 if not req.pending_bootstrap:
-                    self.send_kv_chunk(req, last_chunk=True)
+                    self.send_kv(req)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
 
             else:
@@ -1470,7 +1470,7 @@ class SchedulerDisaggregationPrefillMixin:
                     assert req.metadata_buffer_index >= 0, (
                         f"Req {req.rid} does not have metadata buffer allocated"
                     )
-                    self.send_kv_chunk(req, last_chunk=False, end_idx=req.tmp_end_idx)
+                    self.send_kv(req, end_idx=req.end_send_idx)
                 req.time_stats.set_last_chunked_prefill_finish_time()
 
         if auxiliary_output is not None:
@@ -1559,7 +1559,7 @@ class SchedulerDisaggregationPrefillMixin:
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
                 if self.handle_pending_bootstrap(req, poll):
-                    self.send_kv_chunk(req, last_chunk=True)
+                    self.send_kv(req)
                 elif (
                     poll == KVPoll.Bootstrapping
                     and get_disagg().disaggregation_decode_allocation_policy
@@ -1831,7 +1831,7 @@ class SchedulerDisaggregationPrefillMixin:
         """
         for req, poll in zip(parked, polls, strict=True):
             if self.handle_pending_bootstrap(req, poll):
-                self.send_kv_chunk(req, last_chunk=True)
+                self.send_kv(req)
 
     def process_prefill_chunk(
         self: Scheduler,
@@ -1863,7 +1863,7 @@ class SchedulerDisaggregationPrefillMixin:
                 # else: still bootstrapping, keep computing without sending
             elif computed and get_schedule().decode_result_lags:
                 # Delay KV transfer to process_batch_result_disagg_prefill when overlap is enabled to ensure results are resolved
-                req.tmp_end_idx = min(
+                req.end_send_idx = min(
                     req.extend_end,
                     len(req.origin_input_ids),
                 )
@@ -1873,7 +1873,7 @@ class SchedulerDisaggregationPrefillMixin:
                 # send reads its indices on schedule_stream.
                 if get_schedule().max_forwards_in_flight > 0:
                     self.fence_next_send_on_launched_forwards(req)
-                self.send_kv_chunk(req)
+                self.send_kv(req)
 
             if self.chunked_req is not None:
                 running_batch.batch_is_full = False
@@ -1889,7 +1889,7 @@ class SchedulerDisaggregationPrefillMixin:
             if last_batch.batch_size() < last_bs:
                 running_batch.batch_is_full = False
 
-    def maybe_send_cached_prefix_chunk(
+    def maybe_send_cached_prefix(
         self: Scheduler, req: Req, allow_send: bool = True
     ) -> None:
         if not envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get():
@@ -1916,7 +1916,7 @@ class SchedulerDisaggregationPrefillMixin:
             return
         if cached_end % self.token_to_kv_pool_allocator.page_size != 0:
             # DCP radix hits can end on a logical cache-page boundary that is
-            # not a complete physical DCP page. The regular final send covers
+            # not a complete physical DCP page. The request's last send covers
             # the full range; only skip this optional early-send optimization.
             return
         # Early-send issues the KV read before this step's forward is enqueued,
@@ -1926,7 +1926,7 @@ class SchedulerDisaggregationPrefillMixin:
         # follows every earlier forward.)
         if get_schedule().decode_result_lags:
             self.fence_next_send_on_launched_forwards(req)
-        self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
+        self.send_kv(req, end_idx=cached_end)
 
     def fence_next_send_on_launched_forwards(self: Scheduler, req: Req) -> None:
         """Make the transfer worker wait, before it reads the source KV of
@@ -1936,19 +1936,16 @@ class SchedulerDisaggregationPrefillMixin:
         ev.record(self.forward_stream)
         req.disagg_kv_sender._next_send_wait_event = ev
 
-    def send_kv_chunk(
-        self,
-        req: Req,
-        last_chunk: bool = False,
-        end_idx: Optional[int] = None,
-    ) -> None:
+    def send_kv(self, req: Req, end_idx: Optional[int] = None) -> None:
+        """Send the request's KV computed so far, or up to end_idx. The send that
+        reaches the end of the input is the request's last."""
+        if end_idx is None:
+            end_idx = min(req.extend_end, len(req.origin_input_ids))
         computer: Optional[KvChecksumComputer] = self.kv_checksum_computer
-        if last_chunk and computer is not None:
+        if computer is not None and end_idx == len(req.origin_input_ids):
             if is_health_check_req(req):
                 digest = signature = 0
             else:
-                if end_idx is None:
-                    end_idx = min(req.extend_end, len(req.origin_input_ids))
                 # Only the pages this prefill sends; decode digests the same
                 # range of its row, past the prefix it promised at bootstrap.
                 start_idx = req.disagg_decode_prefix_len
@@ -1961,27 +1958,21 @@ class SchedulerDisaggregationPrefillMixin:
                 digest = computer.compute(page_indices_gpu, state_indices)
                 signature = self.disagg_prefill_bootstrap_queue.kv_checksum_signature
             self.disagg_metadata_buffers.set_kv_checksum(req, digest, signature)
-        self._send_kv_chunk(req, last_chunk=last_chunk, end_idx=end_idx)
+        self._send_kv(req, end_idx)
 
-    def _send_kv_chunk(
-        self: Scheduler,
-        req: Req,
-        last_chunk: bool = False,
-        end_idx: Optional[int] = None,
-    ) -> None:
-        """
-        Send a prefilled chunk to the decode server
-        """
+    def _send_kv(self: Scheduler, req: Req, end_idx: int) -> None:
+        """Send the request's KV from start_send_idx up to end_idx to decode. A
+        send ending before the input does stops at the protected prefix and a
+        page boundary; the last send, ending at the input's end, carries all KV
+        not yet sent, with its metadata and state."""
         page_size = self.token_to_kv_pool_allocator.page_size
         start_idx = req.start_send_idx
         transfer_input_len = len(req.origin_input_ids)
-        end_idx = (
-            end_idx if end_idx is not None else min(req.extend_end, transfer_input_len)
-        )
+        last = end_idx == transfer_input_len
 
-        if not last_chunk:
+        if not last:
             end_idx = clamp_kv_send_end(req, self.tree_cache, end_idx=end_idx)
-            # if not the last chunk and the last page is partial, delay the last partial page to the next send
+            # if not the last send and the last page is partial, delay the last partial page to the next send
             end_idx = end_idx - end_idx % page_size
             if self.enable_staging:
                 # Staging identifies chunks positionally against a uniform
@@ -1995,7 +1986,7 @@ class SchedulerDisaggregationPrefillMixin:
 
         if end_idx < start_idx:
             logger.debug(
-                "send_kv_chunk skip: rid=%s start_send_idx=%s end_idx=%s",
+                "send_kv skip: rid=%s start_send_idx=%s end_idx=%s",
                 req.rid,
                 start_idx,
                 end_idx,
@@ -2034,7 +2025,7 @@ class SchedulerDisaggregationPrefillMixin:
         state_indices: Optional[List] = None
         ledger_state_indices: Optional[List] = None
         state_types = ()
-        if last_chunk:
+        if last:
             try:
                 self.disagg_metadata_buffers.set_buf(req)
             except CustomizedInfoError as exc:
@@ -2202,8 +2193,8 @@ class SchedulerDisaggregationPrefillMixin:
         transfer_chunk_tokens = req.disagg_kv_sender.get_max_transfer_tokens()
         if self.enable_staging:
             # One sender.send per grid slot; the sender's cumulative page
-            # counter marks only the final sub-send of the final chunk as
-            # is_last, routing aux/state correctly.
+            # counter marks only the final sub-send of the request's last send
+            # as is_last, routing aux/state correctly.
             transfer_chunk_tokens = staging_grid_tokens(
                 get_schedule().chunked_prefill_size, page_size
             )
@@ -2239,8 +2230,10 @@ class SchedulerDisaggregationPrefillMixin:
             if host_indices:
                 indices_event = self.device_module.Event()
                 indices_event.record(self.device_module.current_stream())
-            segment_is_last = last_chunk and is_final_segment
-            if not sender.should_send_kv_chunk(len(page_indices), segment_is_last):
+            segment_is_last = last and is_final_segment
+            # The last send goes out even when empty: it carries the metadata
+            # and state, and the sender concludes on it.
+            if len(page_indices) == 0 and not segment_is_last:
                 continue
             send_state_indices = state_indices if segment_is_last else None
             # The engine reads these rows by physical id until it is done.
@@ -2314,7 +2307,7 @@ class SchedulerDisaggregationPrefillMixin:
         req.output_ids = array("q")
         req.customized_info = None
         req.start_send_idx = 0
-        req.tmp_end_idx = -1
+        req.end_send_idx = -1
         req.disagg_decode_prefix_len = 0
         req.early_send_prefix_end = None
         req.hidden_states_tensor = None

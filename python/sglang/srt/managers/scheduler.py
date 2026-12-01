@@ -230,6 +230,7 @@ from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
     resolve_min_free_slots,
 )
+from sglang.srt.managers.mm_schedule import clear_mm_embedding_cache
 from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.overlap_utils import (
@@ -263,7 +264,7 @@ from sglang.srt.managers.schedule_policy import (
     mamba_prefill_chunk_grid,
 )
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
-    SchedulerBatchResultProcessor,
+    get_batch_result_processor_class,
 )
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
@@ -1028,6 +1029,9 @@ class Scheduler(
             )
             if think_end_ids:
                 self.model_config.think_end_ids = think_end_ids
+                self.model_config.think_end_lookahead_id = (
+                    reasoning_parser.detector.get_think_end_lookahead_id(self.tokenizer)
+                )
                 self.model_config.self_opened_think_start_ids = (
                     reasoning_parser.detector.get_self_opened_think_start_token_ids(
                         self.tokenizer
@@ -1035,9 +1039,10 @@ class Scheduler(
                 )
             else:
                 logger.warning(
-                    "Reasoning parser think_end_token %r could not be encoded; "
-                    "grammar-gated reasoning is disabled.",
+                    "Reasoning parser think_end_token %r (tool_start_token %r) has "
+                    "no usable token ids; grammar-gated reasoning is disabled.",
                     reasoning_parser.detector.think_end_token,
+                    reasoning_parser.detector.tool_start_token,
                 )
 
             selectable_tokens = getattr(
@@ -1259,7 +1264,7 @@ class Scheduler(
             )
         self.init_streams(model_runner)
         device_module = torch.get_device_module(model_runner.device)
-        # Warm up where forwards run so the allocations stay reusable.
+        # Warm up on the forward stream so the allocations stay reusable.
         with device_module.stream(self.forward_stream):
             prewarm_graph_pool_borrow()
             if self.draft_worker is None:
@@ -1826,11 +1831,8 @@ class Scheduler(
             )
 
     def init_streams(self, model_runner) -> None:
-        # forward_stream is the stream forwards run on. A scheduler that runs
-        # ahead of them keeps its own stream so its GPU work does not queue
-        # behind them (run_event_loop may still alias it to forward_stream, see
-        # _gpu_work_on_forward_stream); otherwise both are the model runner's
-        # stream, which the cache and transfer components were built with.
+        # A scheduler that runs ahead of forwards gets its own stream so its
+        # work does not queue behind them; otherwise both share one stream.
         self.forward_stream = model_runner.forward_stream
         if get_schedule().max_forwards_in_flight > 0:
             self.schedule_stream = torch.get_device_module(model_runner.device).Stream(
@@ -2193,6 +2195,12 @@ class Scheduler(
             # The main process waits for this process's crash dump.
             result_dict["rust_server_pid"] = os.getpid()
         result_dict["hicache_object_layout"] = self._hicache_l3_layout()
+
+        # Reported only by a storage backend that owns a router source.
+        if self.enable_hierarchical_cache and (
+            hint_sources := self.tree_cache.storage_kv_hint_sources()
+        ):
+            result_dict["kv_hint_sources"] = hint_sources
         return result_dict
 
     def release_host_resources(self) -> None:
@@ -3144,7 +3152,8 @@ class Scheduler(
             )
 
     def init_batch_result_processor(self) -> None:
-        self.batch_result_processor = SchedulerBatchResultProcessor(
+        processor_class = get_batch_result_processor_class()
+        self.batch_result_processor = processor_class(
             is_generation=self.is_generation,
             disaggregation_mode=self.disaggregation_mode,
             model_config=self.model_config,
@@ -5597,7 +5606,7 @@ class Scheduler(
             # later request matched as device prefix; don't early-send them (#44070).
             load_pending = batch.hicache_consumer_index >= 0
             for req in batch.reqs:
-                self.maybe_send_cached_prefix_chunk(req, allow_send=not load_pending)
+                self.maybe_send_cached_prefix(req, allow_send=not load_pending)
 
         # Run forward
         if self.is_generation:
@@ -6407,7 +6416,7 @@ class Scheduler(
                 and (req := self.chunked_req) is not None
             ):
                 # Retract skips the chunk step that sets this result's KV send boundary.
-                req.tmp_end_idx = min(req.extend_end, len(req.origin_input_ids))
+                req.end_send_idx = min(req.extend_end, len(req.origin_input_ids))
             tmp_batch, tmp_result = self.result_queue.popleft()
             self.process_batch_result(tmp_batch, tmp_result)
 
@@ -6644,6 +6653,9 @@ class Scheduler(
 
             if self.draft_worker:
                 self.draft_worker.clear_cache_pool()
+
+            # Encoder outputs depend on the weights; drop them before empty_cache().
+            clear_mm_embedding_cache()
 
             if empty_cache:
                 current_platform.empty_cache()

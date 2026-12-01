@@ -1273,6 +1273,12 @@
                 "pages": [
                   "cookbook/autoregressive/intro",
                   {
+                    "group": "Amazon",
+                    "pages": [
+                      "cookbook/autoregressive/Amazon/Ergo"
+                    ]
+                  },
+                  {
                     "group": "Baidu",
                     "pages": [
                       "cookbook/autoregressive/Baidu/ERNIE-5.5-Flash",
@@ -1751,6 +1757,13 @@
                     "group": "Black Forest Labs",
                     "pages": [
                       "cookbook/vla/FLUX/FLUX-3-Action"
+                    ]
+                  },
+                  {
+                    "group": "GensPI",
+                    "tag": "NEW",
+                    "pages": [
+                      "cookbook/vla/GensPI/Motubrain-2.0"
                     ]
                   },
                   {
