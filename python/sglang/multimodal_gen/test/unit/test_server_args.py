@@ -2971,41 +2971,67 @@ class TestOffloadDefaults(_CudaPlatformTestCase):
                 self.assertNotIn("dit", args.layerwise_offload_components or [])
 
     def test_auto_sizes_an_expert_parallel_dit_by_its_local_experts(self):
+        cfg = LingBotVideoMoEPipelineConfig()
+        deployment = cfg.get_model_deployment_config()
+
         def params(*_args, name_suffixes=None, **_kwargs):
-            return 28_991_000_000 if name_suffixes else 30_085_000_000
+            if name_suffixes is None:
+                return 30_085_000_000
+            if name_suffixes == deployment.expert_parallel_param_suffixes:
+                return 28_991_000_000
+            if name_suffixes == deployment.tensor_parallel_param_suffixes:
+                return 805_000_000
+            return 0
 
         sizes = {
             "transformer": (30_085_000_000, 60_170_000_000),
             "text_encoder": (4_437_000_000, 8_874_000_000),
             "vae": (127_000_000, 508_000_000),
         }
-        for available_gb, tp_size, checkpoint_sizes, streams in (
-            (30, 1, None, True),
-            (50, 1, None, False),
-            (79, 1, sizes, False),
-            (24, 2, None, True),
+        for (
+            available_gb,
+            tp_size,
+            checkpoint_sizes,
+            pipeline_class_name,
+            streams,
+            dit_offload,
+        ) in (
+            (30, 1, None, None, True, None),
+            (50, 1, None, None, False, None),
+            (79, 1, sizes, None, False, False),
+            (79, 1, sizes, "LingBotVideoRefinerPipeline", False, True),
+            (140, 1, sizes, "LingBotVideoRefinerPipeline", False, False),
+            (35.2, 2, None, None, True, None),
+            (24, 2, None, None, True, None),
         ):
-            with self.subTest(available_gb=available_gb, tp_size=tp_size):
+            with self.subTest(
+                available_gb=available_gb,
+                tp_size=tp_size,
+                pipeline_class_name=pipeline_class_name,
+            ):
+                kwargs = {
+                    "model_path": "robbyant/lingbot-video-moe-30b-a3b",
+                    "performance_mode": "auto",
+                    "num_gpus": 2 * tp_size,
+                    "tp_size": tp_size,
+                    "ulysses_degree": 2,
+                    "ep_size": 2,
+                }
+                if pipeline_class_name is not None:
+                    kwargs["pipeline_class_name"] = pipeline_class_name
                 args = self._from_dict_with_pipeline_config(
                     LingBotVideoMoEPipelineConfig(),
                     available_memory_gb=available_gb,
                     dit_parameter_count=Mock(side_effect=params),
                     checkpoint_sizes=checkpoint_sizes,
-                    kwargs={
-                        "model_path": "robbyant/lingbot-video-moe-30b-a3b",
-                        "performance_mode": "auto",
-                        "num_gpus": 2 * tp_size,
-                        "tp_size": tp_size,
-                        "ulysses_degree": 2,
-                        "ep_size": 2,
-                    },
+                    kwargs=kwargs,
                 )
 
                 self.assertEqual(
                     "dit" in (args.layerwise_offload_components or []), streams
                 )
-                if checkpoint_sizes is not None:
-                    self.assertFalse(args.dit_cpu_offload)
+                if dit_offload is not None:
+                    self.assertEqual(args.dit_cpu_offload, dit_offload)
 
     def test_memory_wan_layerwise_offload_is_enabled_without_fsdp(self):
         args = self._from_dict_with_pipeline_config(

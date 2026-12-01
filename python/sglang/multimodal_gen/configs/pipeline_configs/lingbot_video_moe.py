@@ -98,7 +98,28 @@ class LingBotVideoMoEPipelineConfig(PipelineConfig):
                 ".ffn.experts.w1",
                 ".ffn.experts.w2",
                 ".ffn.experts.w3",
+                ".ffn.experts.w13_weight",
             ),
+            tensor_parallel_param_suffixes=(
+                ".attn.to_q.weight",
+                ".attn.to_q.bias",
+                ".attn.to_k.weight",
+                ".attn.to_k.bias",
+                ".attn.to_v.weight",
+                ".attn.to_v.bias",
+                ".attn.to_out.weight",
+            ),
+        )
+
+    def extra_dit_components(self, server_args) -> tuple[str, ...]:
+        from sglang.multimodal_gen.configs.sample.lingbot_video_moe import (
+            REFINER_PIPELINE_NAME,
+        )
+
+        return (
+            ("transformer_2",)
+            if server_args.pipeline_class_name == REFINER_PIPELINE_NAME
+            else ()
         )
 
     def validate_server_args(self, server_args) -> None:

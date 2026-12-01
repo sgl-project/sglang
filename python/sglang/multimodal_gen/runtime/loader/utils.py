@@ -434,16 +434,20 @@ def _index_shard_names(index_path: str) -> list[str]:
 
 def _metadata_parameter_counts(
     metadata, name_suffixes: tuple[str, ...] | None
-) -> Counter[str]:
+) -> Counter[str] | None:
     if name_suffixes is None:
         return Counter(metadata.parameter_count)
     counts: Counter[str] = Counter()
+    has_weights = False
     for name, info in metadata.tensors.items():
         if name.endswith(_NON_WEIGHT_BUFFER_SUFFIXES):
             continue
+        has_weights = True
+        if info.dtype not in _FLOAT_DTYPES:
+            return None
         if name.endswith(name_suffixes):
             counts[info.dtype] += info.parameter_count
-    return counts
+    return counts if has_weights else None
 
 
 def _local_dit_parameter_counts(
@@ -460,14 +464,18 @@ def _local_dit_parameter_counts(
     if not shards or not all(os.path.isfile(shard) for shard in shards):
         return None
     counts: Counter[str] = Counter()
+    has_weights = False
     for shard in shards:
         tensors = parse_local_safetensors_file_metadata(shard).tensors
         for name, info in tensors.items():
             if name.endswith(_NON_WEIGHT_BUFFER_SUFFIXES):
                 continue
+            has_weights = True
+            if name_suffixes is not None and info.dtype not in _FLOAT_DTYPES:
+                return None
             if name_suffixes is None or name.endswith(name_suffixes):
                 counts[info.dtype] += info.parameter_count
-    return counts
+    return counts if has_weights else None
 
 
 def _hub_dit_parameter_counts(
@@ -475,7 +483,7 @@ def _hub_dit_parameter_counts(
     folder: str,
     revision: str | None,
     name_suffixes: tuple[str, ...] | None = None,
-) -> Counter[str]:
+) -> Counter[str] | None:
     try:
         index_path = hf_hub_download(
             repo_id=repo_id,
@@ -486,7 +494,7 @@ def _hub_dit_parameter_counts(
     except RemoteEntryNotFoundError:
         shards = [_DIT_SINGLE_FILE]
 
-    def shard_counts(shard: str) -> Counter[str]:
+    def shard_counts(shard: str) -> Counter[str] | None:
         metadata = parse_safetensors_file_metadata(
             repo_id=repo_id, filename=f"{folder}/{shard}", revision=revision
         )
@@ -501,6 +509,8 @@ def _hub_dit_parameter_counts(
     counts: Counter[str] = Counter()
     with ThreadPoolExecutor(max_workers=4) as pool:
         for per_dtype in pool.map(shard_counts, shards):
+            if per_dtype is None:
+                return None
             counts.update(per_dtype)
     return counts
 
@@ -556,7 +566,9 @@ def dit_parameter_count(
     except Exception as exc:
         logger.debug("Could not size the transformer of %s: %s", model_path, exc)
         return None
-    if not counts or not counts.keys() <= _FLOAT_DTYPES:
+    if counts is None or not counts.keys() <= _FLOAT_DTYPES:
+        return None
+    if not counts and name_suffixes is None:
         return None
     return sum(counts.values())
 

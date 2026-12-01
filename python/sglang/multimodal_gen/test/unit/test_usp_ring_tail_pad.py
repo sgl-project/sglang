@@ -14,25 +14,26 @@ _LAYER = "sglang.multimodal_gen.runtime.layers.attention.layer"
 
 
 class TestRingTailPadDispatch(unittest.TestCase):
-    def _attn(self):
+    def _attn(self, backend=AttentionBackendEnum.FA):
         obj = USPAttention.__new__(USPAttention)
         obj.skip_sequence_parallel = False
         obj.sp_attention_mode = "ulysses"
         obj.sp_attention_mode_is_auto = False
         obj.softmax_scale = 0.5
-        obj.backend = AttentionBackendEnum.FA
+        obj.backend = backend
         obj.causal = False
         obj.dropout_p = 0.0
         obj.attn_impl = object()
         return obj
 
     def test_tail_pad_meta_reaches_the_ring_kernel(self):
-        for batch_size in (1, 2):
-            with self.subTest(batch_size=batch_size):
-                self._check_tail_pad(batch_size)
+        for backend in (AttentionBackendEnum.FA, AttentionBackendEnum.AITER):
+            for batch_size in (1, 2):
+                with self.subTest(backend=backend, batch_size=batch_size):
+                    self._check_tail_pad(batch_size, backend=backend)
 
-    def _check_tail_pad(self, batch_size):
-        obj = self._attn()
+    def _check_tail_pad(self, batch_size, *, backend=AttentionBackendEnum.FA):
+        obj = self._attn(backend=backend)
         q = torch.randn(batch_size, 4, 2, 8)
         meta = {"pad_start": 13, "pad_end": 16, "local_pad": 3}
         seen = {}
@@ -101,6 +102,14 @@ class TestRingTailPadDispatch(unittest.TestCase):
         ):
             with self.assertRaisesRegex(NotImplementedError, "ring"):
                 obj.forward(q, q, q, attn_mask=mask)
+            sdpa = self._attn(backend=AttentionBackendEnum.TORCH_SDPA)
+            with self.assertRaisesRegex(NotImplementedError, "FA and AITer"):
+                sdpa.forward(
+                    q,
+                    q,
+                    q,
+                    attn_mask_meta={"pad_start": 7, "pad_end": 8, "local_pad": 1},
+                )
 
     def test_causal_tail_pad_refuses_local_only_causal_mask(self):
         obj = self._attn()

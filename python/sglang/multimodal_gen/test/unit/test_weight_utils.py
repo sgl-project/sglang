@@ -144,6 +144,12 @@ class TestDitParameterCount(CustomTestCase):
                 ),
                 5,
             )
+            self.assertEqual(
+                dit_parameter_count(
+                    tmpdir, subfolder="sub", revision=None, name_suffixes=("missing",)
+                ),
+                0,
+            )
 
     def test_counts_the_canonical_file_over_a_precision_variant(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -188,14 +194,16 @@ class TestDitParameterCount(CustomTestCase):
             )
 
             for model_dir in ("missing", "quantized"):
-                with self.subTest(model_dir=model_dir):
-                    self.assertIsNone(
-                        dit_parameter_count(
-                            os.path.join(tmpdir, model_dir),
-                            subfolder=None,
-                            revision=None,
+                for name_suffixes in (None, ("missing",)):
+                    with self.subTest(model_dir=model_dir, name_suffixes=name_suffixes):
+                        self.assertIsNone(
+                            dit_parameter_count(
+                                os.path.join(tmpdir, model_dir),
+                                subfolder=None,
+                                revision=None,
+                                name_suffixes=name_suffixes,
+                            )
                         )
-                    )
 
     def test_single_file_checkpoint_is_not_sized(self):
         with tempfile.NamedTemporaryFile(suffix=".safetensors") as checkpoint:

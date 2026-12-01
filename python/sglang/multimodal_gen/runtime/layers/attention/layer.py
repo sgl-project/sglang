@@ -1322,13 +1322,14 @@ class USPAttention(nn.Module):
             if get_ring_parallel_world_size() > 1:
                 if (
                     meta_only_pad
-                    and self.backend == AttentionBackendEnum.FA
+                    and self.backend
+                    in (AttentionBackendEnum.FA, AttentionBackendEnum.AITER)
                     and not self.causal
                 ):
                     return self._forward_ring_tail_pad(q, k, v, attn_mask_meta)
                 raise NotImplementedError(
                     "USPAttention masked path supports ring parallelism only "
-                    "for non-causal tail-pad metadata on the FA backend."
+                    "for non-causal tail-pad metadata on the FA and AITer backends."
                 )
             if attn_mask is not None and attn_mask.dim() != 2:
                 raise NotImplementedError(

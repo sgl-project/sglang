@@ -702,6 +702,7 @@ def test_expert_parallel_shards_tile_the_dense_checkpoint():
         "blocks.0.ffn.experts.w2",
         "blocks.0.ffn.experts.w3",
     ]
+    assert "blocks.0.ffn.experts.w13_weight".endswith(suffixes)
 
     shards = [
         dict(
@@ -733,6 +734,24 @@ def test_expert_parallel_shards_tile_the_dense_checkpoint():
         ("blocks.0.ffn.experts.w2", w2),
     ):
         torch.testing.assert_close(torch.cat([s[key] for s in shards]), dense)
+
+    for bad_experts in (num_experts - 1, num_experts + 1):
+        for bad_name, bad_shape in (
+            ("blocks.0.ffn.experts.w2", (bad_experts, hidden_size, intermediate_size)),
+            ("blocks.0.ffn.experts.w1", (bad_experts, intermediate_size, hidden_size)),
+            (
+                "blocks.0.ffn.experts.w13_weight",
+                (bad_experts, 2 * intermediate_size, hidden_size),
+            ),
+        ):
+            for rank in range(ep_size):
+                with pytest.raises(ValueError, match="global experts on axis 0"):
+                    list(
+                        pack_expert_weights(
+                            iter([(bad_name, torch.zeros(bad_shape))]),
+                            ep_info=_ep_info(ep_size, rank, num_experts),
+                        )
+                    )
 
 
 def test_lingbot_uses_model_level_sequence_sharding():

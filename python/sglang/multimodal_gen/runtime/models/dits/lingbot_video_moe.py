@@ -106,9 +106,16 @@ def pack_expert_weights(
     *,
     ep_info: MoeExpertParallelInfo,
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    def shard(name: str, tensor: torch.Tensor) -> torch.Tensor:
-        if not ep_info.enabled or not is_expert_parallel_param(name):
+    expected_experts = ep_info.ep_size * ep_info.num_local_experts
+
+    def shard(param_name: str, source_name: str, tensor: torch.Tensor) -> torch.Tensor:
+        if not ep_info.enabled or not is_expert_parallel_param(param_name):
             return tensor
+        if tensor.ndim == 0 or tensor.shape[0] != expected_experts:
+            raise ValueError(
+                f"Expected {expected_experts} global experts on axis 0 for "
+                f"{source_name}, got shape {tuple(tensor.shape)}"
+            )
         start = ep_info.local_expert_start
         return tensor[start : start + ep_info.num_local_experts]
 
@@ -119,14 +126,14 @@ def pack_expert_weights(
             None,
         )
         if suffix is None:
-            sharded = shard(name, tensor)
+            sharded = shard(name, name, tensor)
             if ep_info.enabled and is_expert_parallel_param(name):
                 sharded = sharded.clone()
             yield name, sharded
             continue
         prefix = name[: -len(suffix)]
         packed_name = f"{prefix}.ffn.experts.w13_weight"
-        tensor = shard(packed_name, tensor)
+        tensor = shard(packed_name, name, tensor)
         pair = seen.setdefault(prefix, [None, None])
         pair[0 if suffix.endswith(".w1") else 1] = tensor
         if pair[0] is not None and pair[1] is not None:
@@ -657,6 +664,7 @@ class LingBotVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
             pF * pH * pW * C,
         )
         x = self.patch_embedder(patch_tokens)
+
         text = self.text_embedder(encoder_hidden_states)
         joint = torch.cat([x, text], dim=1)  # [video; text]
 
