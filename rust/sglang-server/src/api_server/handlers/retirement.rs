@@ -153,7 +153,7 @@ impl CoreHandle {
             } else {
                 if ops.entries.len() >= CAPACITY {
                     return Err(CoreError::Overloaded(
-                        "cancellation receipt capacity reached; retry later".into(),
+                        "frontend cancellation receipt table is full; retry with a new cancellation_id".into(),
                     ));
                 }
                 match self.inner.generations.capture_for_retirement(public_rid) {
@@ -363,7 +363,7 @@ impl CoreHandle {
                     {
                         // A definitive refusal: no cancellation reached the target.
                         return Err(CoreError::Overloaded(
-                            "scheduler cancellation receipt table is full".into(),
+                            "scheduler cancellation receipt table is full; retry with a new cancellation_id".into(),
                         ));
                     }
                     break output;

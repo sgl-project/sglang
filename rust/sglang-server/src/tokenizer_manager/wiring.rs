@@ -4,7 +4,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, AtomicUsize, Ordering},
+    atomic::{AtomicU8, AtomicU32, Ordering},
 };
 
 use crate::message::detok::DetokMsg;
@@ -68,7 +68,8 @@ pub struct RequestAdmission {
 
 struct AdmissionState {
     state: AtomicU8,
-    retirement_requests: AtomicUsize,
+    // The receipt table bounds concurrent claims on a generation to 256.
+    retirement_requests: AtomicU32,
 }
 
 impl RequestAdmission {
@@ -76,7 +77,7 @@ impl RequestAdmission {
         Self {
             inner: Arc::new(AdmissionState {
                 state: AtomicU8::new(ADMISSION_PENDING),
-                retirement_requests: AtomicUsize::new(0),
+                retirement_requests: AtomicU32::new(0),
             }),
         }
     }
