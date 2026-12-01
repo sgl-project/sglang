@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Parallel reads into pinned host slots, uploaded asynchronously to the device.
 
-Built for loads that end on the GPU. Mapping a checkpoint and copying each
-tensor with ``.to(device)`` reads one tensor at a time through pageable memory
-and pays a page fault per 4 KiB: on a B200 host the 66 GB MiniMax-H3 DiT takes
-8 s that way even when every page is already cached. Here worker threads
-``preadv`` large pieces of the selected tensors into a ring of pinned buffers
-and copy them to device tensors on their own streams, which loads the same DiT
-in about 2 s from the page cache and keeps several storage requests in flight
-when it is not.
+Built for loads that end on the GPU. ``.to(device)`` on a mapped tensor copies
+from pageable memory, which the CUDA driver stages through a buffer of its own;
+on a B200 host that path stays under 8 GB/s however many threads use it, so the
+66 GB MiniMax-H3 DiT takes 8 s even when every page is cached. Here worker
+threads ``preadv`` large pieces of the selected tensors into a ring of pinned
+buffers and copy them to device tensors on their own streams, which loads the
+same DiT in about 2 s from the page cache and keeps several storage requests in
+flight when it is not.
 
 Each selected tensor gets its own device allocation, so a caller that adopts a
 yielded tensor as a parameter keeps exactly that tensor alive.
