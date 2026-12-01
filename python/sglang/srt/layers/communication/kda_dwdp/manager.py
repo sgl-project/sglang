@@ -112,11 +112,7 @@ class DwdpWeights:
                 proj.quant_method, UnquantizedLinearMethod
             ):
                 return False
-        in_blocks = (
-            len(in_proj.output_sizes)
-            if hasattr(in_proj, "output_partition_sizes")
-            else 1
-        )
+        in_blocks = len(in_proj.output_sizes) if hasattr(in_proj, "output_sizes") else 1
         if in_proj.weight.shape[0] % (in_blocks * self._group_size) != 0:
             return False
         if out_proj.weight.shape[1] % self._group_size != 0:
@@ -132,7 +128,7 @@ class DwdpWeights:
                 )
         u = self._unit_index[layer_idx]
         in_w, out_w = in_proj.weight, out_proj.weight
-        is_merged = hasattr(in_proj, "output_partition_sizes")
+        is_merged = hasattr(in_proj, "output_sizes")
         in_blocks = len(in_proj.output_sizes) if is_merged else 1
         layout = UnitLayout(
             [(tuple(in_w.shape), in_blocks), (tuple(out_w.shape), 0)],
