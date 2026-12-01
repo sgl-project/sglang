@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import pickle
 import secrets
+import time
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import (
@@ -11,6 +12,7 @@ from typing import (
     Callable,
     List,
     Optional,
+    Tuple,
     Union,
 )
 
@@ -18,6 +20,7 @@ import torch
 import zmq
 from torch.distributed import ReduceOp, all_reduce, barrier
 
+from sglang.srt.constants import is_health_check_request
 from sglang.srt.disaggregation.utils import prepare_abort
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.environ import envs
@@ -84,6 +87,9 @@ class SchedulerRequestReceiver:
     rust_server_mode: bool
     scripted_scheduler_hook: Optional[ScriptedSchedulerHook] = None
     scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder] = None
+    idle_coalesce_ms: float = 0.0
+    idle_coalesce_target_bs: int = 0
+    can_coalesce_idle: Optional[Callable[[], bool]] = None
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         return self.max_recv_per_poll >= 0 and num_recv_reqs >= self.max_recv_per_poll
@@ -160,6 +166,7 @@ class SchedulerRequestReceiver:
                     except zmq.ZMQError:
                         break
                     recv_reqs.append(recv_req)
+                self._maybe_coalesce_idle_reqs(recv_reqs)
             else:
                 recv_reqs = None
         else:
@@ -352,6 +359,92 @@ class SchedulerRequestReceiver:
             else:
                 control_reqs.append(req)
         return work_reqs, control_reqs
+
+    def _maybe_coalesce_idle_reqs(self, recv_reqs: List) -> None:
+        """Briefly poll ZMQ on a fully idle scheduler to coalesce a concurrent burst."""
+        if (
+            self.idle_coalesce_ms <= 0.0
+            or self.idle_coalesce_target_bs <= 1
+            or not recv_reqs
+            or self.can_coalesce_idle is None
+        ):
+            return
+
+        gen_count, stop_now = _inspect_coalesce_batch(recv_reqs)
+        if (
+            stop_now
+            or gen_count <= 0
+            or gen_count >= self.idle_coalesce_target_bs
+            or self.recv_limit_reached(len(recv_reqs))
+        ):
+            return
+        if not self.can_coalesce_idle():
+            return
+
+        deadline_ns = time.monotonic_ns() + int(self.idle_coalesce_ms * 1_000_000)
+        while (
+            not stop_now
+            and gen_count < self.idle_coalesce_target_bs
+            and not self.recv_limit_reached(len(recv_reqs))
+        ):
+            rem_ns = deadline_ns - time.monotonic_ns()
+            if rem_ns <= 0:
+                break
+            wait_ms = max(1, (rem_ns + 999_999) // 1_000_000)
+            if not self.recv_from_tokenizer.poll(timeout=wait_ms, flags=zmq.POLLIN):
+                break
+            while not self.recv_limit_reached(len(recv_reqs)):
+                try:
+                    recv_req = sock_recv(self.recv_from_tokenizer, zmq.NOBLOCK)
+                except zmq.ZMQError:
+                    break
+                recv_reqs.append(recv_req)
+                delta_gen, req_stops = _inspect_single_coalesce_req(recv_req)
+                gen_count += delta_gen
+                stop_now = stop_now or req_stops
+                if (
+                    stop_now
+                    or gen_count >= self.idle_coalesce_target_bs
+                    or self.recv_limit_reached(len(recv_reqs))
+                    or time.monotonic_ns() >= deadline_ns
+                ):
+                    break
+
+
+def resolve_idle_coalesce_target_bs(
+    prefill_max_requests: Optional[int],
+    max_running_requests: Optional[int],
+) -> int:
+    caps = [
+        cap
+        for cap in (prefill_max_requests, max_running_requests)
+        if cap is not None and cap > 0
+    ]
+    return min(caps) if caps else 0
+
+
+def _inspect_single_coalesce_req(req: Any) -> Tuple[int, bool]:
+    if isinstance(req, TokenizedGenerateReqInput):
+        if is_health_check_request(req.rid):
+            return 0, True
+        return 1, False
+    if isinstance(req, BatchTokenizedGenerateReqInput):
+        if not req.batch or any(
+            is_health_check_request(sub_req.rid) for sub_req in req.batch
+        ):
+            return 0, True
+        return len(req.batch), False
+    return 0, True
+
+
+def _inspect_coalesce_batch(recv_reqs: List) -> Tuple[int, bool]:
+    gen_count = 0
+    for req in recv_reqs:
+        delta_gen, stop_now = _inspect_single_coalesce_req(req)
+        if stop_now:
+            return gen_count, True
+        gen_count += delta_gen
+    return gen_count, False
 
 
 def _draw_filler_seeds(recv_reqs: List) -> None:
