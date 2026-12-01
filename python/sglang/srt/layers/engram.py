@@ -16,7 +16,9 @@ import logging
 import mmap
 import os
 import re
+import struct
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 import msgspec
@@ -646,6 +648,64 @@ def _huge_pages_backing(addr: int) -> tuple[int, int]:
     except OSError:
         pass
     return mapped, huge
+
+
+# Checkpoint dtypes whose bytes are the host table's bytes.
+_SAFETENSORS_DTYPES = {
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E8M0": torch.float8_e8m0fnu,
+    "U8": torch.uint8,
+    "I8": torch.int8,
+}
+_PREAD_CHUNK_BYTES = 32 << 20
+_PREAD_THREADS = 8
+
+
+def _checkpoint_tensor(
+    model_path: str, name: str
+) -> Optional[tuple[str, int, tuple[int, ...], str]]:
+    """(file, byte offset of the data, shape, dtype) of ``name`` in a local
+    safetensors checkpoint, or None."""
+    index = os.path.join(model_path, "model.safetensors.index.json")
+    try:
+        if os.path.isfile(index):
+            with open(index) as f:
+                file = json.load(f)["weight_map"].get(name)
+            if file is None:
+                return None
+            path = os.path.join(model_path, file)
+        else:
+            path = os.path.join(model_path, "model.safetensors")
+        with open(path, "rb") as f:
+            header_bytes = struct.unpack("<Q", f.read(8))[0]
+            meta = json.loads(f.read(header_bytes)).get(name)
+    except (OSError, ValueError, KeyError):
+        return None
+    if meta is None:
+        return None
+    offset = 8 + header_bytes + meta["data_offsets"][0]
+    return path, offset, tuple(meta["shape"]), meta["dtype"]
+
+
+def _pread_into(path: str, offset: int, dst: torch.Tensor) -> None:
+    """Fill the contiguous host tensor ``dst`` from ``path`` at ``offset`` with
+    parallel preadv, without faulting the file in through an mmap."""
+    view = memoryview(dst.view(-1).view(torch.uint8).numpy())
+    fd = os.open(path, os.O_RDONLY)
+    try:
+
+        def read(start: int) -> None:
+            done, end = start, min(start + _PREAD_CHUNK_BYTES, len(view))
+            while done < end:
+                n = os.preadv(fd, [view[done:end]], offset + done)
+                if n == 0:
+                    raise EOFError(f"short read: {path} at {offset + done}")
+                done += n
+
+        with ThreadPoolExecutor(_PREAD_THREADS) as pool:
+            list(pool.map(read, range(0, len(view), _PREAD_CHUNK_BYTES)))
+    finally:
+        os.close(fd)
 
 
 _page_cache_dropped = False
@@ -1310,6 +1370,7 @@ class EngramEmbedding(nn.Module):
         storage: dict | None = None,
     ):
         super().__init__()
+        self.layer_id = layer_id
         self.dim = dim
         self.mxfp4 = mxfp4
         self.row_bytes = _table_row_bytes(dim, mxfp4)
@@ -1458,9 +1519,50 @@ class EngramEmbedding(nn.Module):
             f"{dst.dtype} {tuple(dst.shape)}; an MXFP4 table needs "
             "quantization_config.engram_embed_quant = 'mxfp4'"
         )
-        dst.copy_(src)
+        if not (self.host_table is not None and self._read_host_rows(param, dst)):
+            dst.copy_(src)
         if self.host_table is not None:
             self.host_table.dirty = True
+
+    def _read_host_rows(self, param: nn.Parameter, dst: torch.Tensor) -> bool:
+        """Read this rank's rows of a host table straight from the checkpoint file.
+        Copying from the safetensors mmap faults the file in one page at a time
+        (about 20 minutes for two 94 GiB tables on a network filesystem). Returns
+        False, reading nothing, when the tensor is not in a local checkpoint as
+        stored here, so the caller copies instead."""
+        try:
+            model_path = get_model().model_path
+        except (ValueError, AttributeError):
+            return False
+        kind = "weight" if param is self.weight else "scale"
+        name = f"layers.{self.layer_id}.engram.embed.{kind}"
+        found = _checkpoint_tensor(model_path, name)
+        if found is None:
+            return False
+        path, offset, shape, dtype = found
+        if (
+            _SAFETENSORS_DTYPES.get(dtype) != dst.dtype
+            or shape[0] < self.row_start + dst.shape[0]
+            or tuple(shape[1:]) != tuple(dst.shape[1:])
+            or not dst.is_contiguous()
+        ):
+            return False
+        if dst.numel() == 0:
+            return True
+        row_bytes = dst.stride(0) * dst.element_size()
+        start = time.perf_counter()
+        try:
+            _pread_into(path, offset + self.row_start * row_bytes, dst)
+        except OSError as e:
+            logger.warning("engram %s: preadv failed (%s), copying instead", name, e)
+            return False
+        logger.info(
+            "engram %s: %.1f GiB read in %.1f s",
+            name,
+            dst.nbytes / 2**30,
+            time.perf_counter() - start,
+        )
+        return True
 
     def finish_load(self, label: str):
         """Collective in the shared layout and with peer shards: every rank calls
