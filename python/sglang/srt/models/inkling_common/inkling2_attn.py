@@ -4,6 +4,7 @@ from typing import NamedTuple
 import torch
 from torch import nn
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.inkling2_attn import (
     combine_gate_sink,
     compute_log_scaling_tau,
@@ -21,11 +22,17 @@ from sglang.kernels.ops.gemm.inkling2_linear import (
     linear_k_group_partials_pair,
     uses_k_groups,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import MergedColumnParallelLinear, RowParallelLinear
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedLinearMethod,
+    get_bf16_gemm_backend,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models.inkling_common.attn import (
     RelLogitsProj,
     get_inkling_relative_attention_score_mod,
@@ -33,7 +40,13 @@ from sglang.srt.models.inkling_common.attn import (
 )
 from sglang.srt.models.inkling_common.inkling2_sconv import ShortConvolution
 from sglang.srt.models.inkling_common.sconv import SconvType
-from sglang.srt.runtime_context import get_model, get_parallel, get_platform
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_forward,
+    get_model,
+    get_parallel,
+    get_platform,
+)
 from sglang.srt.utils import get_device_core_count
 
 PADDED_DECODE_MIN_TOKENS = 8
@@ -85,6 +98,7 @@ class QKL2Clip(nn.Module):
         self.threshold = threshold
         self.eps = eps
         self.tp_rank = tp_rank
+        self.hip = get_platform().is_hip
         if learnable_scale:
             self.scale = nn.Parameter(torch.empty(num_heads, dim), requires_grad=False)
             set_weight_attrs(self.scale, {"weight_loader": self.weight_loader})
@@ -100,6 +114,12 @@ class QKL2Clip(nn.Module):
         param.data.copy_(loaded_weight)
 
     def forward(self, x, *, output_scale=None):
+        if self.hip:
+            from sglang.kernels.ops.layernorm.inkling2_norm_hip import l2_clip
+
+            return l2_clip(
+                x, self.threshold, self.eps, scale=self.scale, output_scale=output_scale
+            ).view(x.shape)
         from sglang.kernels.ops.layernorm.inkling2_qk_l2_clip import (
             qk_l2_clip_fwd_cutedsl,
         )
@@ -132,6 +152,7 @@ class Inkling2Attention(nn.Module):
         self.d_rel = config.d_rel
         self.is_local = is_local
         self.layer_id = layer_id
+        self.hip = get_platform().is_hip
         self.scaling = self.head_dim**-0.5
         self.rel_extent = config.sliding_window_size if is_local else config.rel_extent
         self.log_scaling_n_floor = config.log_scaling_n_floor
@@ -267,6 +288,10 @@ class Inkling2Attention(nn.Module):
             and self.q_l2_clip.eps == self.k_l2_clip.eps == self.rel_l2_clip.eps
             and self.k_sconv.use_residual
             and self.v_sconv.use_residual
+            # ROCm: its decode prologue rounds differently from the prefill route
+            and not (
+                self.hip and get_exec().deterministic.enable_deterministic_inference
+            )
         )
         self.attn_padded = (
             nn.ModuleList(
@@ -348,10 +373,12 @@ class Inkling2Attention(nn.Module):
         *,
         verify=False,
         shear=None,
+        kv_pool=None,
     ):
         """_prologue and rel_logits_proj in one kernel; q and the rel bias come out
         padded when padded. With verify (MTP verify tokens), the K/V conv windows
-        are saved instead of updating the conv cache; shear: see attention_prologue."""
+        are saved instead of updating the conv cache; shear: see attention_prologue.
+        kv_pool (k_buffer, v_buffer, loc) also stores K and V into the KV cache."""
         meta = self.k_sconv._conv_state(forward_batch)
         if self.is_local:
             k_weight, v_weight = self.k_sconv._weight_2d(), self.v_sconv._weight_2d()
@@ -362,7 +389,7 @@ class Inkling2Attention(nn.Module):
             k_proj = self.k_sconv.weight_proj.to(k.dtype)
             v_proj = self.v_sconv.weight_proj.to(v.dtype)
             if (
-                uses_k_groups(k_source, k_proj)
+                uses_k_groups(k_source, k_proj, partials=True)
                 and k_source.shape[0] <= PAIRED_PARTIALS_MAX_TOKENS
                 and k_source.stride() == v_source.stride()
                 and k_proj.stride() == v_proj.stride()
@@ -414,14 +441,64 @@ class Inkling2Attention(nn.Module):
                 if verify
                 else None
             ),
+            kv_pool=kv_pool,
         )
 
     def _project_qkvr(self, x):
         projected, _ = self.qkvr(x)
         return projected.split(self.split_sizes, dim=-1)[:6]
 
-    def _project_sources(self, sources):
+    def _can_use_qkvr_fast_path(self) -> bool:
+        return not (
+            type(self.qkvr) is not MergedColumnParallelLinear
+            or type(self.qkvr.quant_method) is not UnquantizedLinearMethod
+            or type(self.qkvr.weight.data) is not torch.Tensor
+            or self.qkvr.gather_output
+            or self.qkvr.skip_bias_add
+            or self.qkvr._forward_hooks
+            or self.qkvr._forward_pre_hooks
+            or (get_forward().sp_active and self.tp_size > 1)
+            or torch.compiler.is_compiling()
+            or is_batch_invariant_mode_enabled()
+            or get_exec().deterministic.enable_deterministic_inference
+            or not get_bf16_gemm_backend().is_auto()
+        )
+
+    def _project_sources(self, sources, forward_mode=None):
         if len({id(sources.q), id(sources.k), id(sources.v)}) == 3:
+            if (
+                get_platform().is_sm120
+                and get_is_capture_mode()
+                and (
+                    forward_mode is None
+                    or forward_mode.is_decode()
+                    or forward_mode.is_target_verify()
+                )
+                and self._can_use_qkvr_fast_path()
+            ):
+                from sglang.kernels.ops.gemm.sm12x_bf16_gemv import (
+                    sm12x_bf16_gemv_3src,
+                    use_sm12x_bf16_gemv_3src,
+                )
+
+                k_lo = self.split_sizes[0]
+                v_lo = k_lo + self.split_sizes[1]
+                r_lo = v_lo + self.split_sizes[2]
+                gemv_kwargs = dict(
+                    xq=sources.q,
+                    xk=sources.k,
+                    xv=sources.v,
+                    weight=self.qkvr.weight,
+                    k_lo=k_lo,
+                    v_lo=v_lo,
+                    r_lo=r_lo,
+                    bias=self.qkvr.bias,
+                )
+                if use_sm12x_bf16_gemv_3src(**gemv_kwargs):
+                    projected = sm12x_bf16_gemv_3src(
+                        **gemv_kwargs, use_pdl=current_arch().is_sm(12, 0)
+                    )
+                    return projected.split(self.split_sizes, dim=-1)[:6]
             q_proj, k_proj, v_proj = (
                 projected.split(self.split_sizes, dim=-1)[:6]
                 for projected in self.qkvr(_stacked(sources))[0].chunk(3)
@@ -458,9 +535,9 @@ class Inkling2Attention(nn.Module):
             )
 
     def _forward(self, hidden_states, positions, forward_batch, *, attn, attn_padded):
-        assert serving_attention_backend(forward_batch) == "fa4", (
-            "Inkling2 requires FA4 attention"
-        )
+        assert serving_attention_backend(forward_batch) == (
+            "triton" if self.hip else "fa4"
+        ), "Inkling2 requires FA4 attention (Triton on ROCm)"
         mxfp8 = get_model().kv_cache_dtype == "mxfp8"
         fa4_mxfp8 = mxfp8 and not get_platform().is_sm120
         sources = (
@@ -468,9 +545,15 @@ class Inkling2Attention(nn.Module):
             if isinstance(hidden_states, torch.Tensor)
             else hidden_states
         )
-        q, k, v, r, gate, sinks = self._project_sources(sources)
-        tokens = q.shape[0]
         mode = forward_batch.forward_mode
+        q, k, v, r, gate, sinks = self._project_sources(sources, mode)
+        tokens = q.shape[0]
+        if self.hip:
+            from sglang.srt.models.inkling_common.inkling2_attn_hip import forward
+
+            return forward(
+                self, attn, q, k, v, r, gate, sinks, sources, positions, forward_batch
+            )
         verify = mode.is_target_verify()
         compact = (
             not fa4_mxfp8
