@@ -42,6 +42,7 @@ from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
+from sglang.srt.multimodal.media_budget import MAX_REQUEST_BYTES, media_budget
 
 logger = init_logger(__name__)
 
@@ -83,6 +84,9 @@ class PipelineStage(StageDedupMixin, ABC):
     _registered_stage_name: str | None = None
     _profile_stage_name: str | None = None
     _progress_range: tuple[float, float] = (0.0, 1.0)
+    # MAIN_RANK_ONLY_AND_SEND_TO_OTHERS: move the received batch's device tensors,
+    # unpickled on the sender's device index, to the receiving rank's device.
+    relocate_broadcast_batch: bool = False
 
     def __init__(self):
         self.server_args = get_global_server_args()
@@ -158,7 +162,7 @@ class PipelineStage(StageDedupMixin, ABC):
         Verify the input for the stage.
 
         Example:
-            from sglang.multimodal_gen.runtime.pipelines.stages.validators import V, VerificationResult
+            from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import V, VerificationResult
 
             def verify_input(self, batch, server_args):
                 result = VerificationResult()
@@ -176,6 +180,9 @@ class PipelineStage(StageDedupMixin, ABC):
         Load the model for the stage.
         """
         pass
+
+    def drop_breakable_cuda_graphs(self, reason: str) -> None:
+        """Disable captured graphs whose weights changed; stages without graphs do nothing."""
 
     def iter_sequential_requests(
         self, batch: Req, server_args: ServerArgs
@@ -399,7 +406,6 @@ class PipelineStage(StageDedupMixin, ABC):
             The updated batch information after this stage's processing.
         """
         stage_name = self._active_profile_stage_name()
-        # Check if verification is enabled (simple approach for prototype)
 
         # Pre-execution input verification
         try:
@@ -428,7 +434,14 @@ class PipelineStage(StageDedupMixin, ABC):
                 and not (self.server_args and self.server_args.comfyui_mode),
                 perf_dump_path_provided=batch.perf_dump_path is not None,
             ):
-                result = self.forward(batch, server_args)
+                with media_budget(
+                    min(
+                        getattr(batch, "media_bytes_remaining", MAX_REQUEST_BYTES),
+                        MAX_REQUEST_BYTES,
+                    )
+                ) as budget:
+                    result = self.forward(batch, server_args)
+                    batch.media_bytes_remaining = budget.remaining
         finally:
             self._current_batch_is_warmup = previous_batch_is_warmup
             self._current_use_nvtx = False

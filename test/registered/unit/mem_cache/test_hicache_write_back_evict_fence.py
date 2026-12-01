@@ -3,6 +3,7 @@ in-flight forward, and the scheduler events they wait on. Streams are mocks."""
 
 import logging
 import unittest
+from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -27,6 +28,8 @@ def _controller(write_policy="write_back", forward_start_event="F"):
     cc.write_queue = []
     cc.ack_write_queue = []
     cc.write_fence_stream = "FWD_STREAM"
+    cc.load_fence_stream = None
+    cc.forward_on_fence_stream = False
     cc.forward_start_event = None
     cc.war_barrier_event = None
     cc.war_barrier_seq = 0
@@ -75,8 +78,13 @@ def _cache(
     cache.slot_id = MagicMock(return_value=ComponentType.MAMBA)
     cache._window_sub_pools_by_slot = MagicMock(return_value={})
     cache.ongoing_write_through = {}
+    cache._fenced_write_acks = deque()
+    cache.buffer_pipeline = None
+    cache.linker = None
+    cache.metrics_collector = None
     cache.tree_components = (ComponentType.FULL, ComponentType.MAMBA)
     cache.tree_core = MagicMock()
+    cache.enable_storage = False
     cache.tree_core.collect_path_info.side_effect = collect_path_info
     cache.is_write_back = write_policy == "write_back"
     cache._wb_evict_pd_prefill = True  # init_hicache on a PD prefill launch.
@@ -126,6 +134,44 @@ class TestRelaxedFencePredicate(_PrefillTestCase):
 
 
 class TestWritingCheckFence(_PrefillTestCase):
+    def test_relaxed_start_preserves_stream_fenced_completion(self):
+        for enabled in (True, False):
+            with (
+                self.subTest(enabled=enabled),
+                envs.SGLANG_ENABLE_HICACHE_WB_EVICT_RELAXED_FENCE.override(enabled),
+                patch.object(
+                    urc_mod,
+                    "get_memory",
+                    return_value=SimpleNamespace(enable_unified_memory=False),
+                ),
+            ):
+                cache = _cache()
+                cc = cache.cache_controller
+                cc.write_fence_stream = cc.load_fence_stream = MagicMock()
+                cc.forward_on_fence_stream = True
+                finish = MagicMock()
+                finish.query.return_value = False
+                ack = SimpleNamespace(finish_event=finish, node_ids=[7])
+                cc.ack_write_queue = [ack]
+                cache.ongoing_write_through = {7: object()}
+                cache._finish_write_through_ack = MagicMock(
+                    side_effect=cache.ongoing_write_through.pop
+                )
+
+                cache._wait_write_back_victims()
+
+                cc.start_writing.assert_called_once_with(
+                    **({"fence_event": "F"} if enabled else {})
+                )
+                cc.write_fence_stream.wait_event.assert_called_once_with(finish)
+                finish.synchronize.assert_not_called()
+                self.assertEqual(list(cache._fenced_write_acks), [ack])
+                self.assertFalse(cache.ongoing_write_through)
+                self.assertFalse(cc.ack_write_queue)
+                cache.wait_fenced_writes()
+                finish.synchronize.assert_called_once_with()
+                self.assertFalse(cache._fenced_write_acks)
+
     def test_victim_opt_in_fences_on_forward_start_and_logs_once(self):
         cache = _cache()
         with self.assertLogs(urc_mod.logger, level=logging.INFO) as logs:
