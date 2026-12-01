@@ -585,22 +585,19 @@ class CaptureFlags(_FlagGroupBase):
 
 class MoeFlags(_FlagGroupBase):
     """MoE runtime flags, materialized by ``initialize_moe_config`` (scheduler
-    init, after distributed setup). The backend fields are the process's
-    seeded choices, not the values layers read: each model's choices are
-    resolved from them into its ``MoeBackends`` (``moe_backends_from_flags``,
-    and ``draft_moe_backends`` for a draft) and selected through
-    ``get_model().moe_backends``; nothing swaps these fields. Values are the
-    parsed enums from ``layers.moe.utils``; ``None`` means "not initialized
-    yet" and ``moe_backends_from_flags`` falls back to the defaults.
+    init, after distributed setup). ``a2a_backend`` / ``runner_backend`` /
+    ``disable_fp4_allgather`` are the served model's choices as configured;
+    each model's resolved choices (``get_model().moe_backends``) start from
+    them, and the accessors in ``layers.moe.utils`` fall back to them only
+    when no model's choices are selected. Values are the parsed enums from
+    ``layers.moe.utils``; ``None`` means "not initialized yet" and the
+    accessors fall back lazily.
     """
 
     a2a_backend: Any = None
     runner_backend: Any = None
     # Whether the user passed runner_backend.
     runner_backend_explicit: bool = False
-    speculative_runner_backend: Any = None
-    speculative_runner_backend_explicit: bool = False
-    speculative_a2a_backend: Any = None
     deepep_mode: Any = None
     deepep_config: str | None = None
     moe_ascend_ops_config: Any = None
@@ -609,12 +606,6 @@ class MoeFlags(_FlagGroupBase):
     tbo_token_distribution_threshold: float | None = None
     disable_fp4_allgather: bool | None = None
     quantization: str | None = None
-    # Seeds MoeBackends.is_draft for the served model (False); a draft's
-    # entry carries its own value.
-    in_speculative_scope: bool = False
-    # Seeds MoeBackends.speculative_context (a draft's separate one-sided A2A
-    # workspace) for the served model; a draft's entry carries its own value.
-    speculative_context: bool = False
 
 
 class DpFlags(_FlagGroupBase):

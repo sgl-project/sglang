@@ -16,11 +16,8 @@ from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import (
     MoeRunnerBackend,
-    draft_model_build_scope,
     get_moe_runner_backend,
     is_moe_runner_backend_explicit,
-    speculative_moe_a2a_backend_context,
-    speculative_moe_backend_context,
 )
 from sglang.srt.managers import scheduler as scheduler_module
 from sglang.srt.managers.scheduler import Scheduler
@@ -28,13 +25,6 @@ from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.test_utils import CustomTestCase
-
-# The contexts a STANDALONE or EAGLE worker builds its draft in.
-_DRAFT_BUILD_CONTEXTS = (
-    speculative_moe_backend_context,
-    speculative_moe_a2a_backend_context,
-    draft_model_build_scope,
-)
 
 _DENSE = {
     "model_type": "qwen3",
@@ -102,14 +92,17 @@ class TestSchedulerMoeConfig(CustomTestCase):
     def test_moe_draft_of_a_dense_target_runs_the_users_runner(self):
         """With a dense target the MoE flags were never seeded, so an MoE draft
         built its layers with auto, as not passed explicitly, even under
-        --moe-runner-backend flashinfer_cutlass. STANDALONE and EAGLE drafts are
-        both built inside the speculative runner and all-to-all contexts."""
+        --moe-runner-backend flashinfer_cutlass. The draft is built with the MoE
+        choices resolved for it, which inherit the user's runner."""
+        from sglang.srt.configs.model_execution import ModelRole, build_moe_backends
+        from sglang.srt.runtime_context import get_model
+
         for algorithm in ("STANDALONE", "EAGLE"):
             with self.subTest(algorithm=algorithm):
                 self._init_dense_target_with_draft(draft="moe", algorithm=algorithm)
-                with ExitStack() as built:
-                    for context in _DRAFT_BUILD_CONTEXTS:
-                        built.enter_context(context())
+                with get_model().override(
+                    moe_backends=build_moe_backends(ModelRole.DRAFT)
+                ):
                     self.assertEqual(
                         get_moe_runner_backend(), MoeRunnerBackend.FLASHINFER_CUTLASS
                     )

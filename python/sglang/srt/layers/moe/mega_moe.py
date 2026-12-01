@@ -59,7 +59,7 @@ def _use_amd_flydsl_mega_moe() -> bool:
 def _mega_moe_mma_type(experts) -> str:
     if experts._mega_moe_nvfp4:
         return "nvfp4xnvfp4"
-    # Per layer: a draft may differ from the target (draft_model_build_scope).
+    # Per layer: a draft may differ from the target (its resolved MoE choices).
     if experts._mega_moe_w4a4:
         return "mxf4xmxf4"
     # The kernel dispatches on the weight dtype: E4M3 weights are the W8A8

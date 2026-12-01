@@ -3,7 +3,6 @@ build uses: the backend that builds it, the dtype it is built in, and the MoE
 choices its speculative worker builds the draft with."""
 
 import unittest
-from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest import mock
 
@@ -13,6 +12,7 @@ from sglang.srt.configs.model_execution import (
     ModelExecutionConfig,
     ModelRole,
     build_moe_backends,
+    draft_model_scope,
     resolve_model_execution_configs,
     resolve_role_shared_experts,
 )
@@ -20,12 +20,9 @@ from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.moe.utils import (
     MoeA2ABackend,
     current_moe_backends,
-    draft_model_build_scope,
     get_moe_a2a_backend,
     initialize_moe_config,
     resolve_shared_experts_config,
-    speculative_moe_a2a_backend_context,
-    speculative_moe_backend_context,
 )
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
     legacy_gpu_dtype,
@@ -36,8 +33,6 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
-
-_BOTH = (speculative_moe_backend_context, speculative_moe_a2a_backend_context)
 
 
 class _DenseModel:
@@ -205,11 +200,9 @@ class TestPluginDraftBuildPolicy(CustomTestCase):
         )
         return draft
 
-    def _built_under(self, scopes):
-        with ExitStack() as stack:
-            for scope in scopes:
-                stack.enter_context(scope())
-            stack.enter_context(draft_model_build_scope())
+    def _built(self):
+        """What a draft's layers see while its worker builds it."""
+        with draft_model_scope():
             return current_moe_backends(), resolve_shared_experts_config(
                 _GatedModel, SimpleNamespace(), None
             )
@@ -233,7 +226,7 @@ class TestPluginDraftBuildPolicy(CustomTestCase):
         self._seed(_EaglePlugin("EAGLE_PLUGIN_TEST", lambda server_args: object))
         draft = self._install()
         self.assertIs(draft.a2a_backend, MoeA2ABackend.DEEPEP)
-        seen, at_build = self._built_under(_BOTH)
+        seen, at_build = self._built()
         self.assertIs(seen, draft)
         resolved = self._resolved_layout()
         self.assertEqual(resolved, at_build)
@@ -245,17 +238,16 @@ class TestPluginDraftBuildPolicy(CustomTestCase):
         )
         draft = self._install()
         self.assertIs(draft.a2a_backend, MoeA2ABackend.DEEPEP)
-        seen, _ = self._built_under(_BOTH)
-        self.assertIs(seen, draft)
+        self.assertIs(self._built()[0], draft)
 
-    def test_a_worker_building_against_its_declaration_fails_to_build(self):
+    def test_default_plugin_draft_builds_with_the_targets_backends(self):
         self._seed(CustomSpecAlgo("TARGET_BACKENDS_PLUGIN_TEST", lambda sa: object))
         draft = self._install()
         self.assertIs(draft.a2a_backend, MoeA2ABackend.NONE)
-        self.assertIs(self._built_under(())[0], draft)
-        with self.assertRaisesRegex(RuntimeError, "draft_builds_with_own_moe_backends"):
-            self._built_under(_BOTH)
-
+        seen, at_build = self._built()
+        self.assertIs(seen, draft)
+        self.assertEqual(self._resolved_layout(), at_build)
+        self.assertFalse(at_build.fusion_disabled)
 
 class TestQuantConfigProbeKeepsTheLoadConfig(CustomTestCase):
     def test_probe_leaves_the_requested_loader_selectable(self):

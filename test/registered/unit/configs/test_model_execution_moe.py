@@ -2,7 +2,6 @@
 values its speculative worker builds it under."""
 
 import unittest
-from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest import mock
 
@@ -10,21 +9,20 @@ from sglang.srt.configs.model_execution import (
     ModelExecutionConfig,
     ModelRole,
     build_moe_backends,
+    draft_model_scope,
     resolve_role_shared_experts,
 )
 from sglang.srt.layers.moe.utils import (
+    MoeA2ABackend,
+    MoeRunnerBackend,
     current_moe_backends,
-    draft_model_build_scope,
     get_moe_a2a_backend,
     get_moe_runner_backend,
     initialize_moe_config,
     resolve_shared_experts_config,
-    speculative_moe_a2a_backend_context,
-    speculative_moe_backend_context,
 )
 from sglang.srt.runtime_context import (
     get_context,
-    get_model,
     install_model_execution_configs,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -32,18 +30,16 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
-_BOTH = (speculative_moe_backend_context, speculative_moe_a2a_backend_context)
-
-# (algorithm, multi-layer EAGLE) -> the contexts its worker enters around the
-# draft's construction, outside draft_model_build_scope.
+# (algorithm, multi-layer EAGLE) -> whether its draft is built and run with
+# (its own MoE runner, its own all-to-all backend), else the target's.
 _FAMILIES = {
-    ("EAGLE", False): _BOTH,
-    ("EAGLE3", False): _BOTH,
-    ("FROZEN_KV_MTP", False): _BOTH,
-    ("EAGLE", True): (speculative_moe_backend_context,),
-    ("STANDALONE", False): _BOTH,
-    ("DFLASH", False): (),
-    ("DSPARK", False): (),
+    ("EAGLE", False): (True, True),
+    ("EAGLE3", False): (True, True),
+    ("FROZEN_KV_MTP", False): (True, True),
+    ("EAGLE", True): (True, False),
+    ("STANDALONE", False): (True, True),
+    ("DFLASH", False): (False, False),
+    ("DSPARK", False): (False, False),
 }
 
 
@@ -75,55 +71,54 @@ class TestDraftMoeBackends(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         initialize_moe_config()
+        install_model_execution_configs(
+            {
+                role: ModelExecutionConfig(moe_backends=build_moe_backends(role))
+                for role in (ModelRole.TARGET, ModelRole.DRAFT)
+            }
+        )
 
-    def _built_under(self, scopes):
-        """What a draft's layers see while its worker builds it."""
-        with ExitStack() as stack:
-            for scope in scopes:
-                stack.enter_context(scope())
-            stack.enter_context(draft_model_build_scope())
-            return current_moe_backends(), resolve_shared_experts_config(
-                _FusesOnlyWithTargetChoices, SimpleNamespace(), None
-            )
-
-    def test_resolved_draft_choices_are_what_its_worker_builds_it_with(self):
-        for (algorithm, multi_layer), scopes in _FAMILIES.items():
-            with self.subTest(algorithm=algorithm, multi_layer=multi_layer):
-                self._seed(algorithm, multi_layer)
-                seen, _ = self._built_under(scopes)
-                self.assertEqual(seen, build_moe_backends(ModelRole.DRAFT))
-                self.assertTrue(seen.is_draft)
-                self.assertFalse(build_moe_backends(ModelRole.TARGET).is_draft)
-
-    def test_build_scope_selects_the_entry_and_rejects_other_choices(self):
-        for (algorithm, multi_layer), scopes in _FAMILIES.items():
+    def test_each_family_resolves_the_choices_its_draft_runs_with(self):
+        for (algorithm, multi_layer), (own_runner, own_a2a) in _FAMILIES.items():
             with self.subTest(algorithm=algorithm, multi_layer=multi_layer):
                 self._seed(algorithm, multi_layer)
                 draft = build_moe_backends(ModelRole.DRAFT)
-                install_model_execution_configs(
-                    {
-                        ModelRole.TARGET: ModelExecutionConfig(
-                            moe_backends=build_moe_backends(ModelRole.TARGET)
-                        ),
-                        ModelRole.DRAFT: ModelExecutionConfig(moe_backends=draft),
-                    }
-                )
-                seen, _ = self._built_under(scopes)
-                self.assertIs(seen, draft)
-                wrong = () if scopes else _BOTH
-                with self.assertRaisesRegex(RuntimeError, "differ from the ones"):
-                    self._built_under(wrong)
-                # Outside every scope: the served model's choices.
+                target = build_moe_backends(ModelRole.TARGET)
+                self.assertTrue(draft.is_draft)
+                self.assertFalse(target.is_draft)
                 self.assertEqual(
-                    current_moe_backends(), build_moe_backends(ModelRole.TARGET)
+                    draft.runner_backend,
+                    MoeRunnerBackend.DEEP_GEMM if own_runner else MoeRunnerBackend.TRITON,
                 )
+                self.assertEqual(
+                    draft.a2a_backend,
+                    MoeA2ABackend.NONE if own_a2a else MoeA2ABackend.DEEPEP,
+                )
+                self.assertEqual(draft.disable_fp4_allgather, own_a2a)
+                self.assertEqual(draft.speculative_context, own_a2a)
+
+    def test_draft_scope_selects_the_entry_and_restores(self):
+        self._seed("EAGLE", False)
+        ambient = current_moe_backends()
+        with draft_model_scope():
+            self.assertEqual(
+                current_moe_backends(), build_moe_backends(ModelRole.DRAFT)
+            )
+        self.assertEqual(current_moe_backends(), ambient)
+        with self.assertRaisesRegex(RuntimeError, "draft build failed"):
+            with draft_model_scope():
+                raise RuntimeError("draft build failed")
+        self.assertEqual(current_moe_backends(), ambient)
 
     def test_layout_is_decided_under_the_choices_the_draft_is_built_with(self):
         decided = {}
-        for (algorithm, multi_layer), scopes in _FAMILIES.items():
+        for (algorithm, multi_layer), _ in _FAMILIES.items():
             with self.subTest(algorithm=algorithm, multi_layer=multi_layer):
                 self._seed(algorithm, multi_layer)
-                _, at_build = self._built_under(scopes)
+                with draft_model_scope():
+                    at_build = resolve_shared_experts_config(
+                        _FusesOnlyWithTargetChoices, SimpleNamespace(), None
+                    )
 
                 def resolve(model_config, load_config):
                     return resolve_shared_experts_config(
@@ -145,11 +140,9 @@ class TestDraftMoeBackends(CustomTestCase):
                             decided[(algorithm, multi_layer)] = resolved
                         else:
                             self.assertEqual(resolved.num_fused_shared_experts, 1)
-                self.assertIsNone(get_model().moe_backends)
         # The families differ, so the comparison above is not vacuous.
         self.assertEqual(decided[("DFLASH", False)].num_fused_shared_experts, 1)
         self.assertEqual(decided[("STANDALONE", False)].num_fused_shared_experts, 0)
-        self.assertEqual(decided[("EAGLE", False)].num_fused_shared_experts, 0)
         self.assertEqual(decided[("EAGLE", True)].num_fused_shared_experts, 0)
 
 

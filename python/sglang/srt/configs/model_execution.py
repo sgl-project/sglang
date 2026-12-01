@@ -8,6 +8,7 @@ code reads a ``get_model()`` leaf without knowing which model it serves.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import enum
 from types import MappingProxyType
@@ -232,3 +233,39 @@ def model_execution_config(role: ModelRole) -> Optional[ModelExecutionConfig]:
     from sglang.srt.runtime_context import get_model
 
     return get_model().execution_configs.get(role)
+
+
+def entry_leaf_values(entry: Optional[ModelExecutionConfig]) -> dict:
+    """The ``get_model()`` leaves that select ``entry`` (None: no entry)."""
+    values = {
+        "linear_attn_backends": (
+            entry.linear_attn_backends if entry is not None else None
+        )
+    }
+    if entry is not None and entry.shared_experts is not None:
+        values["shared_experts"] = entry.shared_experts
+    if entry is not None and entry.moe_backends is not None:
+        values["moe_backends"] = entry.moe_backends
+    return values
+
+
+@contextlib.contextmanager
+def model_role_scope(role: ModelRole):
+    """Select ``role``'s installed entry for code that builds or runs that
+    model without a runner in hand (a speculative worker building its draft,
+    or running draft work between the draft runner's forwards). Restores the
+    previous values on exit, including on exceptions. Selects nothing when no
+    entry was resolved (tools and tests without a scheduler)."""
+    from sglang.srt.runtime_context import get_model
+
+    entry = model_execution_config(role)
+    if entry is None:
+        yield
+        return
+    with get_model().override(**entry_leaf_values(entry)):
+        yield
+
+
+def draft_model_scope():
+    """``model_role_scope`` for the process's speculative draft."""
+    return model_role_scope(ModelRole.DRAFT)

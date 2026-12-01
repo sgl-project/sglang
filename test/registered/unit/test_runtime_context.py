@@ -977,22 +977,38 @@ class TestMoeFlagsGroup(_IsolatedServerArgs):
         self.assertTrue(is_tbo_enabled())
         self.assertEqual(get_flags().moe.deepep_config, "")
 
-    def test_speculative_swap_and_restore(self):
+    def _install_entries(self):
+        from sglang.srt.configs.model_execution import (
+            ModelExecutionConfig,
+            ModelRole,
+            build_moe_backends,
+        )
+        from sglang.srt.runtime_context import install_model_execution_configs
+
+        install_model_execution_configs(
+            {
+                role: ModelExecutionConfig(moe_backends=build_moe_backends(role))
+                for role in (ModelRole.TARGET, ModelRole.DRAFT)
+            }
+        )
+
+    def test_draft_scope_selects_and_restores(self):
+        from sglang.srt.configs.model_execution import draft_model_scope
         from sglang.srt.layers.moe.utils import (
             current_moe_backends,
             get_moe_a2a_backend,
             get_moe_runner_backend,
-            speculative_moe_a2a_backend_context,
-            speculative_moe_backend_context,
         )
 
         self._init(
             moe_a2a_backend="deepep",
             moe_runner_backend="triton",
+            speculative_algorithm="EAGLE",
             speculative_moe_runner_backend="auto",
             speculative_moe_a2a_backend="none",
         )
-        with speculative_moe_backend_context(), speculative_moe_a2a_backend_context():
+        self._install_entries()
+        with draft_model_scope():
             self.assertEqual(get_moe_runner_backend().name, "AUTO")
             self.assertTrue(get_moe_a2a_backend().is_none())
             # MTP layers are unquantized: fp4 allgather is forced off
@@ -1003,36 +1019,41 @@ class TestMoeFlagsGroup(_IsolatedServerArgs):
         self.assertFalse(current_moe_backends().disable_fp4_allgather)
         self.assertFalse(current_moe_backends().speculative_context)
 
-    def test_speculative_swap_carries_backend_explicitness(self):
+    def test_draft_scope_carries_backend_explicitness(self):
         # NVFP4 MoE layers check only a backend the user did not pass, so the
         # draft must see its own answer and the target get its own back.
+        from sglang.srt.configs.model_execution import draft_model_scope
         from sglang.srt.layers.moe.utils import (
             MoeRunnerBackend,
             is_moe_runner_backend_explicit,
-            speculative_moe_backend_context,
         )
 
         self._init(
             moe_runner_backend="flashinfer_cutlass",
             _moe_runner_backend_explicitly_set=True,
+            speculative_algorithm="EAGLE",
             speculative_moe_runner_backend="auto",
             _speculative_moe_runner_backend_explicitly_set=False,
         )
+        self._install_entries()
         cutlass = MoeRunnerBackend.FLASHINFER_CUTLASS
         self.assertTrue(is_moe_runner_backend_explicit(backend=cutlass))
-        with speculative_moe_backend_context():
+        with draft_model_scope():
             self.assertFalse(is_moe_runner_backend_explicit(backend=cutlass))
         self.assertTrue(is_moe_runner_backend_explicit(backend=cutlass))
 
-    def test_swap_restores_on_exception(self):
-        from sglang.srt.layers.moe.utils import (
-            get_moe_runner_backend,
-            speculative_moe_backend_context,
-        )
+    def test_draft_scope_restores_on_exception(self):
+        from sglang.srt.configs.model_execution import draft_model_scope
+        from sglang.srt.layers.moe.utils import get_moe_runner_backend
 
-        self._init(moe_runner_backend="triton", speculative_moe_runner_backend="auto")
+        self._init(
+            moe_runner_backend="triton",
+            speculative_algorithm="EAGLE",
+            speculative_moe_runner_backend="auto",
+        )
+        self._install_entries()
         with self.assertRaises(RuntimeError):
-            with speculative_moe_backend_context():
+            with draft_model_scope():
                 raise RuntimeError("boom")
         self.assertEqual(get_moe_runner_backend().name, "TRITON")
 

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import logging
-from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 from typing import NamedTuple, Optional
@@ -550,24 +549,10 @@ def initialize_moe_config():
     """
     exec_moe = get_exec().moe
     overlap = get_exec().overlap
-    spec = get_spec()
     moe = get_flags().moe
     moe.a2a_backend = MoeA2ABackend(exec_moe.moe_a2a_backend)
     moe.runner_backend = resolve_moe_runner_backend(exec_moe.moe_runner_backend)
-    moe.speculative_runner_backend = (
-        resolve_moe_runner_backend(spec.speculative_moe_runner_backend)
-        if spec.speculative_moe_runner_backend is not None
-        else _default_speculative_moe_runner_backend(moe.runner_backend)
-    )
     moe.runner_backend_explicit = bool(exec_moe._moe_runner_backend_explicitly_set)
-    moe.speculative_runner_backend_explicit = bool(
-        spec._speculative_moe_runner_backend_explicitly_set
-    )
-    moe.speculative_a2a_backend = (
-        MoeA2ABackend(spec.speculative_moe_a2a_backend)
-        if spec.speculative_moe_a2a_backend is not None
-        else _default_speculative_a2a_backend(moe.a2a_backend)
-    )
     moe.deepep_mode = DeepEPMode(exec_moe.deepep_mode)
     moe.deepep_config = exec_moe.deepep_config or ""
     moe.moe_ascend_ops_config = AscendOpsConfig.from_json_str(
@@ -621,8 +606,6 @@ def moe_backends_from_flags() -> MoeBackends:
         runner_backend_explicit=moe.runner_backend_explicit,
         a2a_backend=moe.a2a_backend,
         disable_fp4_allgather=bool(moe.disable_fp4_allgather),
-        is_draft=moe.in_speculative_scope,
-        speculative_context=moe.speculative_context,
         boundary_reduction=(
             get_exec().comm.boundary_reduction if exec_published else None
         ),
@@ -643,19 +626,42 @@ def draft_moe_backends(
     """
     view = base
     if own_runner:
+        runner, explicit = draft_own_moe_runner_backend(base.runner_backend)
         view = msgspec.structs.replace(
-            view,
-            runner_backend=get_speculative_moe_runner_backend(),
-            runner_backend_explicit=get_flags().moe.speculative_runner_backend_explicit,
+            view, runner_backend=runner, runner_backend_explicit=explicit
         )
     if own_a2a:
         view = msgspec.structs.replace(
             view,
-            a2a_backend=get_speculative_moe_a2a_backend(),
+            a2a_backend=draft_own_moe_a2a_backend(base.a2a_backend),
             disable_fp4_allgather=True,
             speculative_context=True,
         )
     return view
+
+
+def draft_own_moe_runner_backend(
+    target_runner_backend: MoeRunnerBackendLike,
+) -> tuple[MoeRunnerBackendLike, bool]:
+    """The draft's own MoE runner, and whether the user passed it:
+    ``--speculative-moe-runner-backend``, else the target's (a
+    flashinfer_megamoe target's draft defaults to flashinfer_trtllm)."""
+    spec = get_spec()
+    runner = (
+        resolve_moe_runner_backend(spec.speculative_moe_runner_backend)
+        if spec.speculative_moe_runner_backend is not None
+        else _default_speculative_moe_runner_backend(target_runner_backend)
+    )
+    return runner, bool(spec._speculative_moe_runner_backend_explicitly_set)
+
+
+def draft_own_moe_a2a_backend(target_a2a_backend: MoeA2ABackend) -> MoeA2ABackend:
+    """The draft's own all-to-all backend: ``--speculative-moe-a2a-backend``,
+    else the target's (none for a flashinfer_megamoe target)."""
+    spec = get_spec()
+    if spec.speculative_moe_a2a_backend is not None:
+        return MoeA2ABackend(spec.speculative_moe_a2a_backend)
+    return _default_speculative_a2a_backend(target_a2a_backend)
 
 
 def draft_build_moe_backends(base: MoeBackends) -> MoeBackends:
@@ -703,15 +709,13 @@ def get_moe_a2a_backend() -> MoeA2ABackend:
 def is_draft_moe_model() -> bool:
     """Whether the model being built is a speculative draft."""
     bound = bound_moe_backends()
-    return get_flags().moe.in_speculative_scope if bound is None else bound.is_draft
+    return False if bound is None else bound.is_draft
 
 
 def uses_speculative_a2a_workspace() -> bool:
     """Whether the model being built uses the draft's own all-to-all workspace."""
     bound = bound_moe_backends()
-    if bound is None:
-        return get_flags().moe.speculative_context
-    return bound.speculative_context
+    return False if bound is None else bound.speculative_context
 
 
 def is_w4a4_mxfp4_megamoe_enabled() -> bool:
@@ -737,36 +741,17 @@ def is_moe_runner_backend_explicit(backend: MoeRunnerBackendLike) -> bool:
     built. A draft's layers count only if the draft's own runner (passed, or the
     target's it inherits) is ``backend``: a DFlash draft is built with the
     target's runner, which the user may not have picked for the draft."""
-    moe = get_flags().moe
     if is_draft_moe_model():
-        return (
-            moe.speculative_runner_backend_explicit
-            and moe.speculative_runner_backend == backend
+        runner, explicit = draft_own_moe_runner_backend(
+            moe_backends_from_flags().runner_backend
         )
+        return explicit and runner == backend
     bound = bound_moe_backends()
     return (
-        moe.runner_backend_explicit if bound is None else bound.runner_backend_explicit
+        get_flags().moe.runner_backend_explicit
+        if bound is None
+        else bound.runner_backend_explicit
     )
-
-
-def get_speculative_moe_runner_backend() -> MoeRunnerBackendLike:
-    moe = get_flags().moe
-    if moe.speculative_runner_backend is None:
-        logger.warning(
-            "SPECULATIVE_MOE_RUNNER_BACKEND is not initialized, using auto backend"
-        )
-        moe.speculative_runner_backend = MoeRunnerBackend.AUTO
-    return moe.speculative_runner_backend
-
-
-def get_speculative_moe_a2a_backend() -> MoeA2ABackend:
-    moe = get_flags().moe
-    if moe.speculative_a2a_backend is None:
-        logger.warning(
-            "SPECULATIVE_MOE_A2A_BACKEND is not initialized, using none backend"
-        )
-        moe.speculative_a2a_backend = MoeA2ABackend.NONE
-    return moe.speculative_a2a_backend
 
 
 def is_shared_experts_fusion_disabled() -> bool:
@@ -775,49 +760,6 @@ def is_shared_experts_fusion_disabled() -> bool:
 
 def get_num_fused_shared_experts() -> int:
     return get_model().shared_experts.num_fused_shared_experts
-
-
-@contextmanager
-def draft_model_build_scope():
-    """Build a draft's layers under its resolved build-time MoE choices,
-    restoring the previous value on exit (including on error).
-
-    Layers keep what they read here (the draft marker, boundary reduction and
-    MegaMoE MMA type). The worker's speculative contexts around this scope must
-    select the runner and all-to-all backend its algorithm declares.
-    """
-    from sglang.srt.configs.model_execution import ModelRole, model_execution_config
-
-    current = current_moe_backends()
-    entry = model_execution_config(ModelRole.DRAFT)
-    if entry is None or entry.moe_backends is None:
-        # No resolved draft entry (tests, tools): derive the values from the
-        # scope the worker built.
-        view = draft_build_moe_backends(current)
-    else:
-        view = entry.moe_backends
-        _check_draft_build_backends(current, view)
-    with get_model().override(moe_backends=view):
-        yield
-
-
-def _check_draft_build_backends(current: MoeBackends, resolved: MoeBackends) -> None:
-    keys = (
-        "runner_backend",
-        "runner_backend_explicit",
-        "a2a_backend",
-        "disable_fp4_allgather",
-        "speculative_context",
-    )
-    differs = [k for k in keys if getattr(current, k) != getattr(resolved, k)]
-    if differs:
-        raise RuntimeError(
-            "The draft is being built with MoE choices that differ from the ones "
-            f"resolved for it ({', '.join(differs)}): {current} vs {resolved}. "
-            "Its shared-expert layout was decided under the resolved ones; a "
-            "registered speculative algorithm whose worker builds its draft "
-            "otherwise declares that in draft_builds_with_own_moe_backends()."
-        )
 
 
 def shared_experts_fusion_reads_quant_config(model_class) -> bool:
@@ -1182,29 +1124,6 @@ def deferred_post_experts_all_reduce(hidden_states: torch.Tensor) -> torch.Tenso
     Called when the fused residual+LN kernel cannot service the shape.
     """
     return post_experts_reduction_group().all_reduce(hidden_states)
-
-
-@contextmanager
-def speculative_moe_backend_context():
-    """
-    Context manager to temporarily use the speculative MoE backend for draft model operations.
-    This ensures that draft models in speculative decoding use the configured speculative backend.
-
-    """
-    view = draft_moe_backends(current_moe_backends(), own_runner=True, own_a2a=False)
-    with get_model().override(moe_backends=view):
-        yield
-
-
-@contextmanager
-def speculative_moe_a2a_backend_context():
-    """
-    Context manager to temporarily use the speculative MoE A2A backend for draft model operations.
-    This ensures that draft models in speculative decoding use the configured speculative A2A backend.
-    """
-    view = draft_moe_backends(current_moe_backends(), own_runner=False, own_a2a=True)
-    with get_model().override(moe_backends=view):
-        yield
 
 
 # The type of method in top-K routing, for use in torch custom op

@@ -505,8 +505,9 @@ under `sglang/srt/arg_groups/model_overrides/`, with the helpers from
   derives from the fused count and frozen Waterfill policy, so ordinary routing
   and Waterfill cannot both claim the shared slots. `TopK`/`HashTopK` retain the
   same config; `top_k` counts only routed experts at construction.
-  `draft_model_build_scope` still selects draft boundary/MMA preferences; it
-  does not save shared-expert flags. Target and draft each own their layout.
+  The draft's boundary reduction and MegaMoE MMA type are part of its MoE
+  choices (`ModelExecutionConfig.moe_backends`), selected the same way. Target
+  and draft each own their layout.
   These values have model lifetime, so they do not belong in `get_forward()`.
   A process-level load-time fact (the sm80 dtype fallback —
   device-driven, identical for every runner) records directly via
@@ -527,7 +528,7 @@ resolution time.
 ## Runtime flags (`get_flags()`)
 
 For state that init-time code *derives* and runtime code reads — parsed enums, platform
-probes, swappable ACTIVE values. Not for config mirrors (read the bag leaf instead), and
+probes. Not for config mirrors (read the bag leaf instead), and
 not for a new per-model value: a flag group is process-wide, so it follows
 "Per-model values" instead.
 
@@ -537,10 +538,9 @@ not for a new per-model value: a flag group is process-wide, so it follows
   reads `exec.moe` / `spec` / `model`, and takes no record). Its runner, all-to-all and
   FP4-allgather fields are the served model's seeded choices, not the active values: each
   model's MoE choices are resolved into its execution entry, and accessors
-  (`get_moe_a2a_backend` etc.) read the `get_model().moe_backends` leaf the model scope
-  selects, falling back to the seeded fields when no table is installed. The speculative
-  contexts (`speculative_moe_backend_context`) select the draft's choices through a scoped
-  override of that leaf; they never write the flags.
+  (`get_moe_a2a_backend` etc.) read the current model's `get_model().moe_backends` and
+  fall back to these flags only when no model's choices are selected. A draft's MoE
+  choices are its own resolved entry, never a swapped flag.
 - `flags.dp` is materialized by `initialize_dp_attention`; `is_dp_attention_enabled()` is a
   shim over `flags.dp.enabled`.
 - Adding a leaf: declare the dataclass field with a default equal to the pre-init behavior,
@@ -668,11 +668,11 @@ Never module-skip a test "until the migration settles" — seed the context inst
   are the easiest thing to lose when relocating a method body. A draft is built from
   the target's published config — there is no draft config copy and no nested publish
   any more — so a body moved out of a draft-aware call site keeps reading the target's
-  bags, and only that guard tells the two apart. What the draft build *does* scope is
-  narrower and named: `draft_model_build_scope()` for the draft's construction-time
-  MoE settings (the speculative-scope marker, boundary reduction and the MegaMoE MMA
-  type), `speculative_moe_backend_context()` for the runner backends. Shared-expert
-  fusion is not among them: each model role's entry carries its own.
+  bags, and only that guard tells the two apart. What the draft build *does* select
+  is the draft's resolved per-model values: `draft_model_scope()` (and the draft
+  runner's `model_context()`) select its linear-attention kernels, shared-expert
+  layout and MoE choices, including the construction-time ones (the draft
+  marker, boundary reduction and the MegaMoE MMA type).
 - **Registry-completeness timing**: a gate that consults an extensible list is only correct
   after the registrars ran (platform `init_backend()` at module import). See "load-time vs
   resolution-time".

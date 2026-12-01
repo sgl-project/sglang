@@ -9,7 +9,6 @@ import torch
 from sglang.srt.configs.model_execution import ModelExecutionConfig
 from sglang.srt.layers.moe.utils import (
     current_moe_backends,
-    draft_model_build_scope,
     get_num_fused_shared_experts,
     resolve_shared_experts_config,
 )
@@ -20,6 +19,14 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+
+
+def _draft_build():
+    """Build as the speculative draft: select the draft role's MoE choices."""
+    from sglang.srt.configs.model_execution import ModelRole, build_moe_backends
+    from sglang.srt.runtime_context import get_model
+
+    return get_model().override(moe_backends=build_moe_backends(ModelRole.DRAFT))
 
 
 class _AlwaysDisables:
@@ -170,7 +177,7 @@ class TestSharedExpertsModelScope(CustomTestCase):
     def test_build_and_alternating_runners_keep_their_own_layout(self):
         ambient = get_model().shared_experts
         target_runner, target_layout = self._built_runner(2)
-        with draft_model_build_scope():
+        with _draft_build():
             draft_runner, draft_layout = self._built_runner(1, disabled=True)
         self.assertIs(get_model().shared_experts, ambient)
         for runner, layout in (
@@ -326,9 +333,9 @@ class TestDraftBoundaryPolicy(unittest.TestCase):
                 get_spec().override(speculative_boundary_reduction="ar"),
                 self.assertRaisesRegex(RuntimeError, "draft failed"),
             ):
-                with draft_model_build_scope():
+                with _draft_build():
                     self.assertEqual(current_moe_backends().boundary_reduction, "ar")
-                    with draft_model_build_scope():
+                    with _draft_build():
                         self.assertEqual(
                             current_moe_backends().boundary_reduction, "ar"
                         )

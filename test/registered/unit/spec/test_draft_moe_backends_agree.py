@@ -12,12 +12,11 @@ from sglang.srt.configs.model_execution import (
     ModelExecutionConfig,
     ModelRole,
     build_moe_backends,
+    draft_model_scope,
 )
 from sglang.srt.layers.moe.utils import (
     current_moe_backends,
     initialize_moe_config,
-    speculative_moe_a2a_backend_context,
-    speculative_moe_backend_context,
 )
 from sglang.srt.runtime_context import (
     get_context,
@@ -104,8 +103,8 @@ class TestDraftBuildMatchesDraftWork(CustomTestCase):
     def test_standalone_draft_is_built_with_what_it_runs_with(self):
         self._seed("STANDALONE", False)
         at_build = self._build(standalone, standalone.StandaloneDraftWorker)
-        # Its captures and forwards are EagleDraftWorker's, under both swaps.
-        with speculative_moe_backend_context(), speculative_moe_a2a_backend_context():
+        # Its captures and forwards are EagleDraftWorker's, in the draft scope.
+        with draft_model_scope():
             at_run = _choices()
         self.assertEqual(at_build, at_run)
         self.assertEqual(at_build, _choices_of(build_moe_backends(ModelRole.DRAFT)))
