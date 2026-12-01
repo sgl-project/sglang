@@ -201,6 +201,9 @@ async def preprocess_video(
 # Compatible with Qwen-VL & Qwen-Omni Series
 class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     causal_media_prefix_models = (Qwen2_5_VLForConditionalGeneration,)
+    # Qwen2.5-VL computes positions in input order. A later video can fence
+    # its own suffix without invalidating earlier image and text positions.
+    causal_media_prefix_modalities = (Modality.IMAGE, Modality.VIDEO)
     supports_transformers_backend = True
     generates_input_ids_from_raw_prompt = True
     artifact_modality = Modality.IMAGE

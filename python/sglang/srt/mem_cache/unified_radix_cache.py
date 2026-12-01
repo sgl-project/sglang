@@ -228,7 +228,11 @@ class UnifiedRadixCache(BasePrefixCache):
     def supports_media_prefix(self):
         # A configured external linker can reattach to a populated tree after
         # a detach. Keep the legacy namespace for its full lifetime.
-        return self.linker is None and self.linker_attachment is None
+        return (
+            self._enable_media_prefix
+            and self.linker is None
+            and self.linker_attachment is None
+        )
 
     # Unlimited-OCR v2 split-document KV reuse; None for every other model.
     uocr_doc_reuse: Optional[DocReuse] = None
@@ -244,6 +248,7 @@ class UnifiedRadixCache(BasePrefixCache):
         params: CacheInitParams,
     ):
         self.req_to_token_pool = params.req_to_token_pool
+        self._enable_media_prefix = params.enable_media_prefix
         self.token_to_kv_pool_allocator = params.token_to_kv_pool_allocator
         self.logical_page_size = params.page_size
         if self.token_to_kv_pool_allocator is not None:

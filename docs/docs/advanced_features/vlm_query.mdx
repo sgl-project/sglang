@@ -56,7 +56,8 @@ that collisions are impossible.
   one-token span (including a narrow Pixtral patch row; row separators remain
   ordinary tokens). Appending a screenshot can reuse the earlier text and images;
   replacing one cannot reuse KV conditioned on the old image. An inconsistent
-  padding sequence with a known position isolates the suffix, not the entire
+  padding sequence with a known position, or a video on native Qwen2.5-VL,
+  isolates the suffix starting at that span, not the entire
   prompt. Unknown media locations, unverified model or cache paths, and
   disaggregated serving keep the whole-request media namespace.
 - The caller's `cache_salt` remains an independent cache partition, not an

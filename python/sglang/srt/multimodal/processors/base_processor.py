@@ -29,6 +29,9 @@ from sglang.srt.multimodal.cache import (
     PreprocessFingerprintProvider,
     build_processor_fingerprint,
 )
+from sglang.srt.multimodal.cache.prefix_identity import (
+    supports_causal_media_architectures,
+)
 from sglang.srt.multimodal.media_budget import clear_inherited_media_budget
 from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
@@ -228,6 +231,7 @@ def _init_cpu_worker(media_url_policy: tuple) -> None:
 
 class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     causal_media_prefix_models = ()
+    causal_media_prefix_modalities = (Modality.IMAGE,)
     models = []
     # Redo preprocessing on CPU when the GPU runs out of memory (the tokenizer
     # process shares its GPU with the scheduler).
@@ -1578,14 +1582,16 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     def supports_causal_media_prefix(self) -> bool:
         if not self.causal_media_prefix_models:
             return False
-        architectures = self.hf_config.architectures
-        supported = {model.__name__ for model in self.causal_media_prefix_models}
-        return bool(architectures) and all(name in supported for name in architectures)
+        return supports_causal_media_architectures(
+            getattr(self.hf_config, "architectures", None),
+            processor_models=self.causal_media_prefix_models,
+        )
 
     def finalize_cache_identities(self, output: MultimodalProcessorOutput) -> None:
         """Common frontend boundary, including model-specific processor paths."""
         output.causal_media_prefix = self.supports_causal_media_prefix and all(
-            item.modality == Modality.IMAGE for item in output.mm_items
+            item.modality in self.causal_media_prefix_modalities
+            for item in output.mm_items
         )
         if (
             self._bind_cache_namespaces(output.mm_items)

@@ -57,6 +57,9 @@ from sglang.srt.mem_cache.registry import TreeCacheBuildContext, create_tree_cac
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_loader.utils import get_resolved_model_impl
+from sglang.srt.multimodal.cache.prefix_identity import (
+    supports_causal_media_architectures,
+)
 from sglang.srt.runtime_context import (
     get_context,
     get_disagg,
@@ -366,6 +369,27 @@ def validate_decode_radix_cache(
         )
 
 
+def _enable_media_prefix_tree(model_config, model_impl, disable_radix_cache) -> bool:
+    # The native media-aware token representation is larger even for text.
+    # Only select it for deployments that can actually publish causal media keys.
+    if (
+        disable_radix_cache
+        or not model_config.is_multimodal
+        or model_impl != ModelImpl.SGLANG
+        or envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
+        or not supports_causal_media_architectures(
+            getattr(model_config.hf_config, "architectures", None)
+        )
+    ):
+        return False
+    disagg = get_disagg()
+    return (
+        disagg.disaggregation_mode == "null"
+        and not disagg.encoder_only
+        and not disagg.language_only
+    )
+
+
 def build_kv_cache(
     *,
     server_args: ServerArgs,
@@ -385,9 +409,8 @@ def build_kv_cache(
     sliding_window_size: Optional[int] = None
     full_tokens_per_layer: Optional[int] = None
     swa_tokens_per_layer: Optional[int] = None
-    uses_transformers_backend = (
-        get_resolved_model_impl(model_config) == ModelImpl.TRANSFORMERS
-    )
+    model_impl = get_resolved_model_impl(model_config)
+    uses_transformers_backend = model_impl == ModelImpl.TRANSFORMERS
 
     # Hybrid memory pool
     token_to_kv_pool = tp_worker.model_runner.token_to_kv_pool
@@ -464,7 +487,9 @@ def build_kv_cache(
             else token_to_kv_pool_allocator.page_size
         ),
         is_eagle=spec_algorithm.is_eagle(),
-        enable_media_prefix=model_config.is_multimodal,
+        enable_media_prefix=_enable_media_prefix_tree(
+            model_config, model_impl, disable_radix_cache
+        ),
         tp_cache_group=get_dp_tp_group().cpu_group,
         attn_cp_cache_group=parallel.attn_cp_group.cpu_group,
         attn_tp_cache_group=parallel.attn_tp_group.cpu_group,

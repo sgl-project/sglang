@@ -13,6 +13,7 @@ from sglang.srt.multimodal.cache.prefix_identity import (
     MediaCacheSpan,
     MediaPrefixIdentity,
 )
+from sglang.srt.multimodal.modality import Modality
 
 
 def media_prefix_for_prompt(
@@ -49,6 +50,9 @@ def media_prefix_for_prompt(
             break
         if end >= len(ids):
             unsafe = min(start, len(ids))
+            break
+        if mm_items[index].modality != Modality.IMAGE:
+            unsafe = start
             break
         tokens = ids[start : end + 1]
         canonical = canonical_pads[index]

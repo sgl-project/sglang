@@ -10,6 +10,23 @@ from bisect import bisect_right
 from dataclasses import dataclass
 
 
+def supports_causal_media_architectures(
+    architectures, *, processor_models=None
+) -> bool:
+    """Only verified native decoders can reuse KV before an appended image."""
+    if not architectures or len(architectures) != 1:
+        return False
+    architecture = architectures[0]
+    return architecture in (
+        "KimiK3ForConditionalGeneration",
+        "PixtralForConditionalGeneration",
+        "Qwen2_5_VLForConditionalGeneration",
+    ) and (
+        processor_models is None
+        or any(model.__name__ == architecture for model in processor_models)
+    )
+
+
 @dataclass(frozen=True)
 class MediaCacheSpan:
     """A half-open padded-token span and its full, typed feature identity."""

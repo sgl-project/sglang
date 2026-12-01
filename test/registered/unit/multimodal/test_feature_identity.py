@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 import msgspec
 import torch
 
+from sglang.srt.configs.model_config import ModelImpl
 from sglang.srt.environ import envs
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.mm_utils import get_new_expanded_mm_items, hash_feature_digest
@@ -23,6 +24,7 @@ from sglang.srt.managers.req_types import (
     MultimodalProcessorOutput,
 )
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
+from sglang.srt.mem_cache.kv_cache_builder import _enable_media_prefix_tree
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.utils import get_storage_hash_str, hash_str_to_int64
@@ -37,6 +39,7 @@ from sglang.srt.multimodal.cache.prefix_identity import (
 )
 from sglang.srt.multimodal.media_artifacts.base import MediaArtifactInput
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.mrope_rope_index import get_rope_index
 from sglang.srt.multimodal.processors.kimi_k3 import KimiK3ImageProcessor
 from sglang.srt.multimodal.processors.llava import LlavaImageProcessor
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
@@ -70,6 +73,65 @@ def _item(value, **kwargs):
 
 
 class TestMediaPrefixIdentity(CustomTestCase):
+    def test_native_media_tree_only_for_verified_deployments(self):
+        arch = "Qwen2_5_VLForConditionalGeneration"
+        model = SimpleNamespace(
+            is_multimodal=True, hf_config=SimpleNamespace(architectures=[arch])
+        )
+        disagg = SimpleNamespace(
+            disaggregation_mode="null", encoder_only=False, language_only=False
+        )
+        with (
+            patch(
+                "sglang.srt.mem_cache.kv_cache_builder.get_disagg", return_value=disagg
+            ),
+            envs.SGLANG_FORCE_MM_KV_NAMESPACE.override(False),
+        ):
+
+            def enabled(impl=ModelImpl.SGLANG, disabled=False):
+                return _enable_media_prefix_tree(model, impl, disabled)
+
+            for candidate in (
+                arch,
+                "PixtralForConditionalGeneration",
+                "KimiK3ForConditionalGeneration",
+            ):
+                with (
+                    self.subTest(architecture=candidate),
+                    patch.object(model.hf_config, "architectures", [candidate]),
+                ):
+                    self.assertTrue(enabled())
+            for architectures in (
+                None,
+                [],
+                ["KimiK31ForConditionalGeneration"],
+                ["PixtralVisionModel"],
+                [arch, "FutureModel"],
+            ):
+                with (
+                    self.subTest(architectures=architectures),
+                    patch.object(model.hf_config, "architectures", architectures),
+                ):
+                    self.assertFalse(enabled())
+            self.assertFalse(enabled(disabled=True))
+            self.assertFalse(enabled(ModelImpl.TRANSFORMERS))
+            self.assertFalse(enabled(ModelImpl.MINDSPORE))
+            with patch.object(model, "is_multimodal", False):
+                self.assertFalse(enabled())
+            with envs.SGLANG_FORCE_MM_KV_NAMESPACE.override(True):
+                self.assertFalse(enabled())
+            for field, value in (
+                ("disaggregation_mode", "prefill"),
+                ("disaggregation_mode", "decode"),
+                ("encoder_only", True),
+                ("language_only", True),
+            ):
+                with (
+                    self.subTest(field=field, value=value),
+                    patch.object(disagg, field, value),
+                ):
+                    self.assertFalse(enabled())
+
     def test_processor_contract_reaches_scheduler_input(self):
         verified = {
             KimiK3ImageProcessor: "KimiK3ForConditionalGeneration",
@@ -92,7 +154,9 @@ class TestMediaPrefixIdentity(CustomTestCase):
             processor_type,
             architectures,
             verified_model,
-        ), modality in itertools.product(cases, (Modality.IMAGE, Modality.VIDEO)):
+        ), modality in itertools.product(
+            cases, (Modality.IMAGE, Modality.VIDEO, Modality.AUDIO)
+        ):
             with self.subTest(
                 processor=processor_type.__name__,
                 architectures=architectures,
@@ -112,7 +176,13 @@ class TestMediaPrefixIdentity(CustomTestCase):
                 processor.finalize_cache_identities(output)
                 transported = pickle.loads(pickle.dumps(output))
                 inputs = MultimodalInputs.from_processor_output(transported)
-                expected = verified_model and modality is Modality.IMAGE
+                expected = verified_model and (
+                    modality is Modality.IMAGE
+                    or (
+                        processor_type is QwenVLImageProcessor
+                        and modality is Modality.VIDEO
+                    )
+                )
                 self.assertEqual(inputs.causal_media_prefix, expected)
                 padded = output.build_padded_input_ids(
                     output.input_ids, inputs.mm_items
@@ -409,6 +479,55 @@ class TestFeatureIdentity(CustomTestCase):
                     core.match_prefix(MatchPrefixParams(key=keys[2])).device_prefix_len,
                     cached_len,
                 )
+
+    def test_qwen_video_fences_its_suffix_not_the_earlier_image(self):
+        start, image, video = 10, 11, 12
+        prefix = [1, start, image, 2, 3]
+        appended = prefix + [start, video, 2, 4]
+        geometry = dict(
+            spatial_merge_size=2,
+            image_token_id=image,
+            video_token_id=video,
+            vision_start_token_id=start,
+            model_type="qwen2_5_vl",
+            tokens_per_second=2,
+            image_grid_thw=torch.tensor([[1, 2, 2]]),
+        )
+        first_pos, _ = get_rope_index(input_ids=torch.tensor([prefix]), **geometry)
+        mixed_pos, _ = get_rope_index(
+            input_ids=torch.tensor([appended]),
+            video_grid_thw=torch.tensor([[1, 2, 2]]),
+            **geometry,
+        )
+        self.assertTrue(torch.equal(first_pos, mixed_pos[..., : len(prefix)]))
+
+        first = _item(torch.zeros(8))
+        first.offsets = [(2, 2)]
+        first.set_pad_value()
+
+        def mixed_key(value):
+            clip = MultimodalDataItem(
+                modality=Modality.VIDEO,
+                feature=torch.full((8,), value),
+                offsets=[(6, 6)],
+            )
+            # Deliberately use the same raw placeholder for two different clips:
+            # only the suffix's full media identity should separate them.
+            ids = appended.copy()
+            ids[2] = first.pad_value
+            req = Req("mixed", None, ids, SamplingParams(), cache_salt="tenant")
+            req.media_prefix_enabled = True
+            req.extend_image_inputs(
+                MultimodalInputs(mm_items=[first, clip], causal_media_prefix=True)
+            )
+            self.assertEqual(req.cache_salt, "tenant")
+            return RadixKey(
+                array("q", ids),
+                cache_salt=req.cache_salt,
+                media_identity=req.media_prefix_identity,
+            )
+
+        self.assertEqual(mixed_key(1).match(mixed_key(2)), 6)
 
     def test_append_reuses_media_before_short_scalar_or_malformed_span(self):
         def key(ids, items, salt="tenant"):
