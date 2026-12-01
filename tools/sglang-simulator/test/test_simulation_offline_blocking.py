@@ -140,6 +140,9 @@ def test_offline_idle_host_work_is_counted_once(
     stats_manager = RequestStatsManager()
     monkeypatch.setattr(scheduler_hooks, "time", clock)
     monkeypatch.setattr(scheduler_hooks, "request_stats_manager", stats_manager)
+    monkeypatch.setattr(
+        scheduler_hooks.ConfigManager, "ignore_cpu_overhead", lambda: False
+    )
     hook = scheduler_hooks.C_SchedulerHook
     monkeypatch.setattr(hook, "SIM_MODE", SimulationMode.OFFLINE)
     monkeypatch.setattr(hook, "ITERATION_STATS", [])
