@@ -39,7 +39,7 @@ from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QwenSparseAttnBackend,
     QwenSparseMultiStepDraftBackend,
 )
-from sglang.srt.mem_cache.qsa_kv_pool import qsa_pending_ring_size
+from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool, qsa_pending_ring_size
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_spec
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -543,6 +543,43 @@ def test_qsa_pending_ring_size(
         max_speculative_num_draft_tokens=max_draft_tokens,
     ):
         assert qsa_pending_ring_size(ratio) == expected
+
+
+@pytest.mark.parametrize("draft_tokens,ring_size", [(1, 4), (4, 8)])
+def test_qsa_pending_pool_allocation_and_transfer(
+    draft_tokens, ring_size, qsa_spec_config
+):
+    with qsa_spec_config.override(
+        speculative_num_draft_tokens=draft_tokens,
+        max_speculative_num_draft_tokens=None,
+    ):
+        pool = QSATokenToKVPool(
+            size=64,
+            dtype=torch.bfloat16,
+            page_size=4,
+            head_num=1,
+            head_dim=16,
+            full_attention_layer_ids=[3, 7],
+            device="cpu",
+            mamba_pool=None,
+            qsa_index_kv_heads=1,
+            qsa_index_head_dim=16,
+            qsa_compress_ratio=4,
+            qsa_token_topk=16,
+            num_request_slots=3,
+        )
+    assert pool.qsa_ring_size == ring_size
+    buffers = [*pool.qsa_key_state_buffer_pool, pool.qsa_rope_position_buffer]
+    assert all(buf.shape[0] == 3 * ring_size for buf in buffers)
+    _, total_bytes, item_bytes = pool.get_qsa_pending_state_buf_infos()
+    assert item_bytes == [ring_size * 16 * 2] * 2 + [ring_size * 3 * 8]
+    assert total_bytes == [3 * size for size in item_bytes]
+    base_k, base_v = pool.full_kv_pool.get_kv_size_bytes()
+    k_size, v_size = pool.get_kv_size_bytes()
+    assert k_size - base_k == sum(
+        buf.nbytes for buf in [*buffers, *pool.qsa_compressed_k_buffer_pool]
+    )
+    assert v_size == base_v
 
 
 @pytest.mark.parametrize("draft_tokens", [1, 2, 3, 4])
