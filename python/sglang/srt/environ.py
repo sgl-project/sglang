@@ -641,6 +641,10 @@ class Envs:
     # softmax over logits / T. Tied logits stay tied, so the unchanged top-p threshold
     # still keeps or drops a tie group as a whole.
     SGLANG_DSPARK_TOP_P_FUSED_SOFTMAX = EnvBool(False)
+    # DSpark top-p accept (top_p, no top_k): softmax, threshold and renorm in one kernel
+    # call. Same tie-preserving softmax and the same threshold as the switch above; the
+    # renorm adds the kept mass in a different order.
+    SGLANG_DSPARK_TOP_P_ONE_CALL = EnvBool(False)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)

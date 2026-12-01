@@ -1,6 +1,7 @@
 """DSpark accept target distribution with top-p and no top-k: the tie-preserving row
 softmax (SGLANG_DSPARK_TOP_P_FUSED_SOFTMAX) against torch's softmax, both followed
-by the deterministic top-p renormalization."""
+by the deterministic top-p renormalization, and the one-call chain
+(SGLANG_DSPARK_TOP_P_ONE_CALL) against that renormalization on its own softmax."""
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -13,6 +14,11 @@ from types import SimpleNamespace
 import torch
 
 from sglang.kernels.ops.speculative.dspark.softmax_ties import softmax_temp_keep_ties
+from sglang.kernels.ops.speculative.dspark.top_p_probs import (
+    top_p_mask_logits,
+    top_p_probs,
+    top_p_probs_softmax,
+)
 from sglang.srt.layers import sampling_renorm
 from sglang.srt.speculative import dflash_utils
 from sglang.test.test_utils import CustomTestCase
@@ -48,7 +54,7 @@ def _logits(kind: str, seed: int) -> torch.Tensor:
     return x.contiguous()
 
 
-def _target_probs(logits, top_p, temperature, *, fused):
+def _target_probs(logits, top_p, temperature, *, fused=False, one_call=False):
     info = SimpleNamespace(
         temperatures=torch.full((1, 1), temperature, device=DEVICE),
         top_ps=torch.full((1,), top_p, device=DEVICE),
@@ -62,6 +68,7 @@ def _target_probs(logits, top_p, temperature, *, fused):
         draft_token_num=ROWS,
         bs=1,
         fused_softmax=fused,
+        one_call_top_p=one_call,
     ).view(ROWS, VOCAB)
 
 
@@ -170,6 +177,132 @@ class TestTopPFusedSoftmax(CustomTestCase):
             torch.full((ROWS,), 0.9, device=DEVICE),
         )
         self.assertTrue(torch.equal(_target_probs(logits, 0.9, 1.3, fused=False), ref))
+
+
+class TestTopPOneCall(TestTopPFusedSoftmax):
+    """The one-call chain. Its softmax passes the tie-preserving softmax's tests; its
+    kept set is exactly what the deterministic renormalization keeps on that softmax."""
+
+    def _softmax(self, logits, temperature):
+        return top_p_probs_softmax(
+            logits=logits,
+            temperatures=torch.full((1, 1), temperature, device=logits.device),
+            rows_per_request=ROWS,
+        )
+
+    def test_softmax_is_bit_repeatable(self):
+        super().test_softmax_is_bit_repeatable()
+        for kind in KINDS:
+            logits = _logits(kind, 3)
+            runs = [_target_probs(logits, 0.95, 0.8, one_call=True) for _ in range(4)]
+            for other in runs[1:]:
+                self.assertTrue(torch.equal(runs[0], other), kind)
+            for index in range(1, torch.cuda.device_count()):
+                there = dflash_utils.build_speculative_verify_target_probs(
+                    next_token_logits=logits.to(torch.device("cuda", index)),
+                    sampling_info=SimpleNamespace(
+                        temperatures=torch.full((1, 1), 0.8, device=f"cuda:{index}"),
+                        top_ps=torch.full((1,), 0.95, device=f"cuda:{index}"),
+                        need_top_k_sampling=False,
+                        need_top_p_sampling=True,
+                    ),
+                    draft_token_num=ROWS,
+                    bs=1,
+                    one_call_top_p=True,
+                ).view(ROWS, VOCAB)
+                self.assertTrue(torch.equal(runs[0].cpu(), there.cpu()), (kind, index))
+
+    def test_kept_set_is_the_renorm_of_its_softmax(self):
+        worst = 0.0
+        for kind in KINDS:
+            for top_p in (0.5, 0.9, 0.95, 0.999, 1.0):
+                for temperature in (0.7, 1.0, 1.3):
+                    logits = _logits(kind, 11)
+                    ref = dflash_utils.top_p_renorm_prob(
+                        self._softmax(logits, temperature),
+                        torch.full((ROWS,), top_p, device=DEVICE),
+                    )
+                    new = _target_probs(logits, top_p, temperature, one_call=True)
+                    where = (kind, top_p, temperature)
+                    self.assertTrue(torch.equal(ref > 0, new > 0), where)
+                    for row in range(ROWS):
+                        self.assertTrue(
+                            _whole_tie_groups(logits[row], new[row] > 0), where
+                        )
+                        # Tied tokens that are kept stay tied after the rescale.
+                        self.assertLessEqual(
+                            new[row].unique().numel(),
+                            logits[row].unique().numel() + 1,
+                            where,
+                        )
+                    # The kept mass is added in another order: last bits only.
+                    torch.testing.assert_close(new, ref, rtol=2e-6, atol=0)
+                    worst = max(worst, float((new - ref).abs().max()))
+        print(f"one-call top-p vs renorm of its softmax: max |dp| {worst:.2e}")
+
+    def test_requests_take_their_own_temperature_and_top_p(self):
+        logits = _logits("lm_bf16", 7)
+        temperatures = torch.tensor([[0.7], [1.3]], device=DEVICE)
+        top_ps = torch.tensor([0.9, 0.5], device=DEVICE)
+        info = SimpleNamespace(
+            temperatures=temperatures,
+            top_ps=top_ps,
+            need_top_k_sampling=False,
+            need_top_p_sampling=True,
+        )
+        got = dflash_utils.build_speculative_verify_target_probs(
+            next_token_logits=logits,
+            sampling_info=info,
+            draft_token_num=ROWS // 2,
+            bs=2,
+            one_call_top_p=True,
+        ).view(ROWS, VOCAB)
+        half = ROWS // 2
+        for request in range(2):
+            rows = slice(request * half, (request + 1) * half)
+            want = _target_probs(
+                torch.cat([logits[rows]] * 2),
+                float(top_ps[request]),
+                float(temperatures[request]),
+                one_call=True,
+            )[:half]
+            self.assertTrue(torch.equal(got[rows], want), request)
+
+    def test_masked_logits_keep_the_same_tokens(self):
+        for kind in KINDS:
+            logits = _logits(kind, 13)
+            probs = _target_probs(logits, 0.9, 1.3, one_call=True)
+            args = dict(
+                temperatures=torch.full((1, 1), 1.3, device=DEVICE),
+                top_ps=torch.full((1,), 0.9, device=DEVICE),
+                rows_per_request=ROWS,
+            )
+            thresholds = torch.empty(ROWS, device=DEVICE)
+            masked = top_p_mask_logits(
+                logits=logits, logit_thresholds=thresholds, **args
+            )
+            kept = probs > 0
+            # The per-row logit threshold reproduces the kept set on the raw logits.
+            self.assertTrue(torch.equal(logits >= thresholds[:, None], kept), kind)
+            from_probs = torch.empty(ROWS, device=DEVICE)
+            again = top_p_probs(logits=logits, logit_thresholds=from_probs, **args)
+            self.assertTrue(torch.equal(again, probs), kind)
+            self.assertTrue(torch.equal(from_probs, thresholds), kind)
+            self.assertTrue(torch.equal(masked[kept], logits[kept]), kind)
+            self.assertTrue(bool(torch.isneginf(masked[~kept]).all()), kind)
+            in_place = logits.clone()
+            top_p_mask_logits(logits=in_place, out=in_place, **args)
+            self.assertTrue(torch.equal(in_place, masked), kind)
+
+    def test_other_logits_fall_back(self):
+        logits = _logits("lm", 5)
+        ref = _target_probs(logits.bfloat16(), 0.9, 1.3)
+        got = _target_probs(logits.bfloat16(), 0.9, 1.3, one_call=True)
+        self.assertTrue(torch.equal(got, ref))
+
+    # Inherited comparisons against the torch-softmax path belong to the parent.
+    test_kept_set_is_whole_tie_groups_and_close_to_torch_path = None
+    test_switch_off_is_the_torch_softmax_path = None
 
 
 if __name__ == "__main__":

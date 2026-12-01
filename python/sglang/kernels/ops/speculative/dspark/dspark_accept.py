@@ -127,6 +127,24 @@ def _top_p_fused_softmax() -> bool:
     return True
 
 
+_TOP_P_ONE_CALL_LOGGED = False
+
+
+def _top_p_one_call() -> bool:
+    """SGLANG_DSPARK_TOP_P_ONE_CALL: the top-p accept's softmax, threshold and renorm
+    as one kernel call."""
+    global _TOP_P_ONE_CALL_LOGGED
+    if not envs.SGLANG_DSPARK_TOP_P_ONE_CALL.get():
+        return False
+    if not _TOP_P_ONE_CALL_LOGGED:
+        _TOP_P_ONE_CALL_LOGGED = True
+        logger.info(
+            "DSpark top-p accept: softmax, threshold and renorm in one kernel call "
+            "(SGLANG_DSPARK_TOP_P_ONE_CALL=1)."
+        )
+    return True
+
+
 def _accept_sampling_core(
     *,
     candidates: torch.Tensor,
@@ -200,6 +218,7 @@ def _accept_sampling_core(
             max_top_k=draft_input.max_top_k,
             uniform_top_k_value=draft_input.uniform_top_k_value,
             fused_softmax=_top_p_fused_softmax(),
+            one_call_top_p=_top_p_one_call(),
         )
     (
         retrieve_index,
