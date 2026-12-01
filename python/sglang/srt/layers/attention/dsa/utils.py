@@ -205,12 +205,13 @@ def sparse_attention_balanced(
     top_k: int,
     tolerance: float = 1.1,
 ) -> bool:
-    """Whether row ``bounds`` split the sparse attention, whose row cost is
-    min(KV length, top_k), within ``tolerance`` x the even share."""
+    """Whether row ``bounds`` split the sparse attention within ``tolerance`` x
+    the even share. A row costs about top_k + min(KV length, top_k): a fixed
+    per-row part near top_k keys (measured on SM107) plus its selected keys."""
     row_kv = _extend_row_kv(seq_lens_cpu, extend_lens, bounds[-1])
     if row_kv is None:
         return False
-    cum = torch.cumsum(row_kv.clamp_(max=top_k), 0)
+    cum = torch.cumsum(row_kv.clamp_(max=top_k) + top_k, 0)
     block = torch.diff(cum[torch.tensor(bounds[1:]) - 1], prepend=cum.new_zeros(1))
     return block.max().item() * (len(bounds) - 1) <= tolerance * cum[-1].item()
 

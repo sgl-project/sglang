@@ -23,8 +23,14 @@ def _bounds_balanced(seq_lens, extend_lens):
 
 class TestDsaShardQBounds(CustomTestCase):
     def test_cold_prefill_is_not_shared(self):
-        bounds, ok = _bounds_balanced([16384], [16384])
-        self.assertGreater(bounds[1], 2 * 16384 // WORLD)
+        for rows in (2048, 4096, 16384):
+            with self.subTest(rows=rows):
+                bounds, ok = _bounds_balanced([rows], [rows])
+                self.assertGreater(bounds[1], 2 * rows // WORLD)
+                self.assertFalse(ok)
+
+    def test_short_prefix_is_not_shared(self):
+        _, ok = _bounds_balanced([8192 + 16384], [16384])
         self.assertFalse(ok)
 
     def test_long_prefix_is_shared(self):
