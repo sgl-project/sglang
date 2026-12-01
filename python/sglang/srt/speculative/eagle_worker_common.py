@@ -37,8 +37,8 @@ from sglang.srt.speculative.eagle_utils import (
     eagle_prepare_for_verify,
     eagle_sample,
 )
+from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.spec_utils import (
-    GrammarTree,
     commit_mamba_states_after_verify,
     move_accept_tokens_to_target_kvcache,
     record_stream_each,
@@ -229,6 +229,7 @@ def accept_draft_tree(
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
     )
+    verify.restrict_tree_accept_to_first_row(accept_lens, accept_index)
     return VerifyAccept(
         tokens=predict, accept_lens=accept_lens, accept_index=accept_index
     )
@@ -831,13 +832,13 @@ def run_eagle_verify(
         )
 
     # Must stay ahead of the target verify launch below.
-    grammar_tree = (
-        GrammarTree.from_device(
+    host_tree = (
+        HostVerifyTree.from_device(
             verify_input.retrieve_next_token,
             verify_input.retrieve_next_sibling,
             verify_input.draft_token.view(verify_input.retrieve_next_token.shape),
         )
-        if verify.facts.grammar
+        if verify.needs_host_tree
         else None
     )
 
@@ -854,8 +855,8 @@ def run_eagle_verify(
     )
     logits_output = forward_batch_output.logits_output
 
-    verify.build_grammar_mask(
-        grammar_tree, logits_output=logits_output, barrier=grammar_barrier
+    verify.build_row_inputs(
+        host_tree, logits_output=logits_output, barrier=grammar_barrier
     )
     kvcache = token_to_kv_pool_allocator.get_kvcache()
     clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)
