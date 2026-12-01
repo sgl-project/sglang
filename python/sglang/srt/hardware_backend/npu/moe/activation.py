@@ -124,15 +124,11 @@ class NPUSwigluDeepEPKernel(BaseActivation):
         alpha: Optional[float] = None,
         limit: Optional[float] = None,
         swiglu_limit: Optional[float] = None,
-        fused_limit: bool = False,
     ):
         self.need_quant = need_quant
         self.alpha = alpha
         self.limit = limit
-        self.swiglu_limit = swiglu_limit
-        # False keeps the eager clip-before-SiLU path; the fused kernel clamps
-        # as min(silu(gate), limit) instead.
-        self.fused_limit = fused_limit
+        self.swiglu_limit = float(swiglu_limit) if swiglu_limit is not None else None
         self._use_oai = alpha is not None and limit is not None
         if swiglu_limit is not None:
             assert need_quant and not self._use_oai
@@ -151,10 +147,24 @@ class NPUSwigluDeepEPKernel(BaseActivation):
         group_list: torch.Tensor,
         group_list_type: int,
     ):
-        if self.swiglu_limit is not None and not self.fused_limit:
-            return _clipped_swiglu_quant(
-                hidden_states, self.swiglu_limit, group_list, group_list_type
-            )
+        if self.swiglu_limit is not None:
+            # The fused op accepts packed rows and per-expert counts. The
+            # in-place clamp must also be exact in the FP16/BF16 GMM1 dtype.
+            if (
+                hidden_states.ndim != 2
+                or not hidden_states.is_contiguous()
+                or hidden_states.shape[0] == 0
+                or group_list_type != 1
+                or not (0 < self.swiglu_limit <= 256 and self.swiglu_limit.is_integer())
+            ):
+                return _clipped_swiglu_quant(
+                    hidden_states, self.swiglu_limit, group_list, group_list_type
+                )
+            # GMM1's output is consumed here. Once gate <= limit, SiLU(gate)
+            # cannot exceed this positive limit. The kernel's gate clamp
+            # is then redundant, while its up clamp still applies in FP32.
+            gate = hidden_states.chunk(2, dim=-1)[0]
+            gate.clamp_(max=self.swiglu_limit)
         if self._use_oai:
             hidden_states, per_token_scale = self._kernel(
                 hidden_states,
