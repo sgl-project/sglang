@@ -810,6 +810,7 @@ class DeepseekSparseAttnBackend(
     # branch of __init__ allocates one.
     _multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None
     draft_decode_len: int = 0
+    _is_hy4_flash_ada: bool = False
 
     def _call_flash_mla_sparse_fwd_small_heads(self, *args):
         from sglang.kernels.ops.attention.flash_mla_interface import (
@@ -3094,6 +3095,39 @@ class DeepseekSparseAttnBackend(
                         layer_id=layer.layer_id,
                     )
 
+                # Packed FP8 path for triton_sparse_mla: map ragged top-k
+                # indices directly to physical pool slots so the kernel reads
+                # the 656 B/tok FP8 KV cache without materializing BF16 KV.
+                if (
+                    dsa_impl == "triton_sparse_mla"
+                    and save_kv_cache
+                    and kv_cache.dtype in (torch.uint8, torch.float8_e4m3fn)
+                    and kv_cache.shape[-1] == 656
+                    and layer.v_head_dim == 512
+                ):
+                    slot_map = (
+                        self.forward_metadata.page_table_1_flattened
+                        if _has_prefix
+                        else forward_batch.out_cache_loc
+                    )
+                    if slot_map is not None:
+                        page_table_1 = torch.where(
+                            page_table_1 >= 0,
+                            slot_map[page_table_1.clamp(min=0)],
+                            -1,
+                        ).to(torch.int32)
+                        if q_rope is not None:
+                            q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+                        return self._forward_triton_sparse_mla(
+                            q_all=q_all,
+                            kv_cache=kv_cache,
+                            page_table_1=page_table_1,
+                            sm_scale=layer.scaling,
+                            v_head_dim=layer.v_head_dim,
+                            topk_length=metadata.dsa_cache_seqlens_int32,
+                            attn_sink=attn_sink,
+                        )
+
                 # bf16 path: `flashmla_sparse` and `triton_sparse_mla` take the
                 # same inputs (concatenated q, dequantized bf16 KV, top-k list
                 # as the slot table) and differ only in the kernel they call.
@@ -4030,6 +4064,7 @@ class DeepseekSparseAttnBackend(
                 from sglang.kernels.ops.attention.dsa.fp8_tc_sparse_mla import (
                     fp8_tc_sparse_mla_forward,
                 )
+
                 return fp8_tc_sparse_mla_forward(
                     q_all=q_all,
                     kv_cache=kv_cache,

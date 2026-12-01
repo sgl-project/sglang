@@ -6,6 +6,7 @@ directly on SM120 FP8 Tensor Cores (1.85x faster than BF16-dequant Triton Sparse
 """
 
 from typing import Optional
+
 import torch
 import triton
 import triton.language as tl
@@ -25,11 +26,11 @@ def _fp8_tc_sparse_mla_kernel(
     stride_idx_t,
     topk,
     H: tl.constexpr,
-    KV_DIM: tl.constexpr,     # 656
-    D_V: tl.constexpr,        # 512
-    D_TAIL: tl.constexpr,     # 64
-    BLOCK_H: tl.constexpr,    # 16
-    BLOCK_K: tl.constexpr,    # 64
+    KV_DIM: tl.constexpr,  # 656
+    D_V: tl.constexpr,  # 512
+    D_TAIL: tl.constexpr,  # 64
+    BLOCK_H: tl.constexpr,  # 16
+    BLOCK_K: tl.constexpr,  # 64
     HAS_SINK: tl.constexpr,
     HAS_LEN: tl.constexpr,
 ):
@@ -43,10 +44,18 @@ def _fp8_tc_sparse_mla_kernel(
     q_base = q_ptr + tok * stride_q_t + h_offs[:, None].to(tl.int64) * stride_q_h
 
     # Load Q and quantize each 128-dim group to FP8 E4M3 ONCE before the KV loop
-    q0_f = tl.load(q_base + (0 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
-    q1_f = tl.load(q_base + (128 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
-    q2_f = tl.load(q_base + (256 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
-    q3_f = tl.load(q_base + (384 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(tl.float32)
+    q0_f = tl.load(q_base + (0 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(
+        tl.float32
+    )
+    q1_f = tl.load(q_base + (128 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(
+        tl.float32
+    )
+    q2_f = tl.load(q_base + (256 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(
+        tl.float32
+    )
+    q3_f = tl.load(q_base + (384 + d0)[None, :], mask=h_mask[:, None], other=0.0).to(
+        tl.float32
+    )
     qt_bf = tl.load(q_base + (D_V + dt)[None, :], mask=h_mask[:, None], other=0.0)
 
     sq0 = tl.maximum(tl.max(tl.abs(q0_f), axis=1), 1e-6) / 448.0
@@ -60,7 +69,10 @@ def _fp8_tc_sparse_mla_kernel(
     q3_fp8 = (q3_f / sq3[:, None]).to(tl.float8e4nv)
 
     if HAS_SINK:
-        m_i = tl.load(sink_ptr + h_offs, mask=h_mask, other=-float("inf")).to(tl.float32) * 1.4426950408889634
+        m_i = (
+            tl.load(sink_ptr + h_offs, mask=h_mask, other=-float("inf")).to(tl.float32)
+            * 1.4426950408889634
+        )
         l_i = tl.full([BLOCK_H], 1.0, tl.float32)
     else:
         m_i = tl.full([BLOCK_H], -float("inf"), tl.float32)
@@ -79,7 +91,9 @@ def _fp8_tc_sparse_mla_kernel(
     ks = tl.arange(0, BLOCK_K)
     for k0 in tl.range(0, k_len, BLOCK_K):
         k_pos = k0 + ks
-        idx = tl.load(idx_ptr + tok * stride_idx_t + k_pos, mask=k_pos < k_len, other=-1)
+        idx = tl.load(
+            idx_ptr + tok * stride_idx_t + k_pos, mask=k_pos < k_len, other=-1
+        )
         valid = (k_pos < k_len) & (idx >= 0)
         row_byte = tl.where(valid, idx, 0).to(tl.int64) * KV_DIM
         kv_f8_base = kv_ptr + row_byte[:, None]
@@ -93,9 +107,15 @@ def _fp8_tc_sparse_mla_kernel(
 
         # Raw FP8 NoPE tiles
         k0_fp8 = tl.load(kv_f8_base + (0 + d0)[None, :], mask=valid[:, None], other=0.0)
-        k1_fp8 = tl.load(kv_f8_base + (128 + d0)[None, :], mask=valid[:, None], other=0.0)
-        k2_fp8 = tl.load(kv_f8_base + (256 + d0)[None, :], mask=valid[:, None], other=0.0)
-        k3_fp8 = tl.load(kv_f8_base + (384 + d0)[None, :], mask=valid[:, None], other=0.0)
+        k1_fp8 = tl.load(
+            kv_f8_base + (128 + d0)[None, :], mask=valid[:, None], other=0.0
+        )
+        k2_fp8 = tl.load(
+            kv_f8_base + (256 + d0)[None, :], mask=valid[:, None], other=0.0
+        )
+        k3_fp8 = tl.load(
+            kv_f8_base + (384 + d0)[None, :], mask=valid[:, None], other=0.0
+        )
 
         # Native FP8 Tensor-Core QK dots
         qk = tl.dot(q0_fp8, tl.trans(k0_fp8)) * (sq0[:, None] * sk0[None, :])
@@ -104,7 +124,9 @@ def _fp8_tc_sparse_mla_kernel(
         qk += tl.dot(q3_fp8, tl.trans(k3_fp8)) * (sq3[:, None] * sk3[None, :])
 
         # BF16 RoPE tail at bytes [528..656)
-        rt_ptr = (kv_ptr + row_byte + D_V + 16).to(tl.pointer_type(tl.bfloat16))[:, None]
+        rt_ptr = (kv_ptr + row_byte + D_V + 16).to(tl.pointer_type(tl.bfloat16))[
+            :, None
+        ]
         kt_bf = tl.load(rt_ptr + dt[None, :], mask=valid[:, None], other=0.0)
         qk = tl.dot(qt_bf, tl.trans(kt_bf), qk) * sm_scale_log2
         qk = tl.where(valid[None, :], qk, -float("inf"))
@@ -118,29 +140,55 @@ def _fp8_tc_sparse_mla_kernel(
         # Native FP8 Tensor-Core PV dots (fold per-key scale sk_g into p)
         p0 = p * sk0[None, :]
         sp0 = tl.maximum(tl.max(p0, axis=1), 1e-12) / 448.0
-        acc0 = acc0 * alpha[:, None] + tl.dot((p0 / sp0[:, None]).to(tl.float8e4nv), k0_fp8) * sp0[:, None]
+        acc0 = (
+            acc0 * alpha[:, None]
+            + tl.dot((p0 / sp0[:, None]).to(tl.float8e4nv), k0_fp8) * sp0[:, None]
+        )
 
         p1 = p * sk1[None, :]
         sp1 = tl.maximum(tl.max(p1, axis=1), 1e-12) / 448.0
-        acc1 = acc1 * alpha[:, None] + tl.dot((p1 / sp1[:, None]).to(tl.float8e4nv), k1_fp8) * sp1[:, None]
+        acc1 = (
+            acc1 * alpha[:, None]
+            + tl.dot((p1 / sp1[:, None]).to(tl.float8e4nv), k1_fp8) * sp1[:, None]
+        )
 
         p2 = p * sk2[None, :]
         sp2 = tl.maximum(tl.max(p2, axis=1), 1e-12) / 448.0
-        acc2 = acc2 * alpha[:, None] + tl.dot((p2 / sp2[:, None]).to(tl.float8e4nv), k2_fp8) * sp2[:, None]
+        acc2 = (
+            acc2 * alpha[:, None]
+            + tl.dot((p2 / sp2[:, None]).to(tl.float8e4nv), k2_fp8) * sp2[:, None]
+        )
 
         p3 = p * sk3[None, :]
         sp3 = tl.maximum(tl.max(p3, axis=1), 1e-12) / 448.0
-        acc3 = acc3 * alpha[:, None] + tl.dot((p3 / sp3[:, None]).to(tl.float8e4nv), k3_fp8) * sp3[:, None]
+        acc3 = (
+            acc3 * alpha[:, None]
+            + tl.dot((p3 / sp3[:, None]).to(tl.float8e4nv), k3_fp8) * sp3[:, None]
+        )
 
         m_i = m_new
 
     l_safe = tl.where(l_i == 0.0, 1.0, l_i)
     inv_l = 1.0 / l_safe[:, None]
     o_base = out_ptr + tok * (H * D_V) + h_offs[:, None].to(tl.int64) * D_V
-    tl.store(o_base + (0 + d0)[None, :], (acc0 * inv_l).to(tl.bfloat16), mask=h_mask[:, None])
-    tl.store(o_base + (128 + d0)[None, :], (acc1 * inv_l).to(tl.bfloat16), mask=h_mask[:, None])
-    tl.store(o_base + (256 + d0)[None, :], (acc2 * inv_l).to(tl.bfloat16), mask=h_mask[:, None])
-    tl.store(o_base + (384 + d0)[None, :], (acc3 * inv_l).to(tl.bfloat16), mask=h_mask[:, None])
+    tl.store(
+        o_base + (0 + d0)[None, :], (acc0 * inv_l).to(tl.bfloat16), mask=h_mask[:, None]
+    )
+    tl.store(
+        o_base + (128 + d0)[None, :],
+        (acc1 * inv_l).to(tl.bfloat16),
+        mask=h_mask[:, None],
+    )
+    tl.store(
+        o_base + (256 + d0)[None, :],
+        (acc2 * inv_l).to(tl.bfloat16),
+        mask=h_mask[:, None],
+    )
+    tl.store(
+        o_base + (384 + d0)[None, :],
+        (acc3 * inv_l).to(tl.bfloat16),
+        mask=h_mask[:, None],
+    )
 
 
 def fp8_tc_sparse_mla_forward(

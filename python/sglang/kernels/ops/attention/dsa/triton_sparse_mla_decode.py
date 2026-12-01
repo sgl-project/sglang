@@ -131,7 +131,11 @@ def triton_sparse_mla_decode_splitk(
 
     BLOCK_H = 16
     BLOCK_K = _sparse_mla_block_k(kv)
-    if q_nope.is_cuda and torch.cuda.get_device_capability(q_nope.device)[0] == 12:
+    if (
+        q_nope.is_cuda
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability(q_nope.device) in ((12, 0), (12, 1))
+    ):
         BLOCK_K = min(BLOCK_K, 32)
     n_head_blocks = (H + BLOCK_H - 1) // BLOCK_H
     h_padded = n_head_blocks * BLOCK_H
