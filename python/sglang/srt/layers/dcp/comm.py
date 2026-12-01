@@ -23,7 +23,6 @@ PR #25090 vs #14194):
 import itertools
 import logging
 import math
-import warnings
 from typing import Optional
 
 import torch

@@ -15,11 +15,11 @@ from unittest.mock import patch
 from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.model_runner_components import attention_backend_setup
 from sglang.srt.model_executor.model_runner import (
     ModelRunner,
     resolve_draft_attention_backend,
 )
+from sglang.srt.model_executor.model_runner_components import attention_backend_setup
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     resolve_attention_backend_strs,
 )
@@ -170,7 +170,9 @@ class TestDraftPerRunnerConfig(CustomTestCase):
                     is_draft_override=True,
                 )
                 with (
-                    patch.dict(attention_backend_setup.ATTENTION_BACKENDS, constructors),
+                    patch.dict(
+                        attention_backend_setup.ATTENTION_BACKENDS, constructors
+                    ),
                     patch.object(
                         attention_backend_setup,
                         "attn_backend_wrapper",
@@ -183,7 +185,9 @@ class TestDraftPerRunnerConfig(CustomTestCase):
                         init_new_workspace=False,
                     )
                 self.assertIsInstance(backend, HybridAttnBackend)
-                self.assertEqual(backend._select_backend(ForwardMode.EXTEND).name, "prefill")
+                self.assertEqual(
+                    backend._select_backend(ForwardMode.EXTEND).name, "prefill"
+                )
                 self.assertEqual(
                     backend._select_backend(ForwardMode.DRAFT_EXTEND_V2).name, expected
                 )

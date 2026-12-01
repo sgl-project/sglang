@@ -104,7 +104,7 @@ def update_trtllm_mha_graph_metadata_kernel(
                 token = tl.load(
                     row_in + page_idx.to(tl.int64) * PAGE_SIZE * DCP_SIZE + DCP_RANK,
                     mask=mask,
-                    other=0
+                    other=0,
                 )
                 local_token = token // DCP_SIZE
                 tl.store(row_out + page_idx, local_token // PAGE_SIZE, mask=mask)
