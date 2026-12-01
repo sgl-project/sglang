@@ -6,9 +6,11 @@ import unittest
 
 from sglang.test.ascend.test_ascend_utils import QWEN3_0_6B_WEIGHTS_PATH as MODEL
 from sglang.test.ascend.test_npu_rl_utils import (
+    LORA_LOGPROB_TOLERANCE,
     LORA_TEST_PROMPTS,
     LORA_TEST_SERVER_ARGS,
     assert_logprob_signature_equal,
+    assert_zero_lora_matches_base,
     load_lora_adapter,
     load_lora_adapter_from_tensors,
     logprob_signature,
@@ -45,6 +47,9 @@ class TestNpuLoraLoadFromTensorTP2(CustomTestCase):
                 os.path.join(temp_dir, "adapter"), tensors, config
             )
             baseline = logprob_signature(base_url, LORA_TEST_PROMPTS)
+            assert_zero_lora_matches_base(
+                base_url, os.path.join(temp_dir, "zero"), tensors, config, baseline
+            )
             load_lora_adapter(base_url, "disk-adapter", adapter_dir)
             from_disk = logprob_signature(
                 base_url, LORA_TEST_PROMPTS, lora_path="disk-adapter"
@@ -71,6 +76,7 @@ class TestNpuLoraLoadFromTensorTP2(CustomTestCase):
                     logprob_signature(base_url, LORA_TEST_PROMPTS, lora_path=name),
                     from_disk,
                     f"{name} does not match the disk adapter on TP=2",
+                    logprob_tolerance=LORA_LOGPROB_TOLERANCE,
                 )
 
 

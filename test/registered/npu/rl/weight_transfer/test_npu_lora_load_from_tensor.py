@@ -13,9 +13,11 @@ import unittest
 
 from sglang.test.ascend.test_ascend_utils import QWEN3_0_6B_WEIGHTS_PATH as MODEL
 from sglang.test.ascend.test_npu_rl_utils import (
+    LORA_LOGPROB_TOLERANCE,
     LORA_TEST_PROMPTS,
     LORA_TEST_SERVER_ARGS,
     assert_logprob_signature_equal,
+    assert_zero_lora_matches_base,
     load_lora_adapter,
     load_lora_adapter_from_tensors,
     logprob_signature,
@@ -41,20 +43,22 @@ class TestNpuLoraLoadFromTensor(CustomTestCase):
     def setUpClass(cls):
         cls.tensors = lora_adapter_tensors(MODEL)
         cls.config = lora_adapter_config(MODEL)
-        cls._adapter_dir = tempfile.TemporaryDirectory(prefix="npu-lora-adapter-")
+        adapter_dir = tempfile.TemporaryDirectory(prefix="npu-lora-adapter-")
+        cls.addClassCleanup(adapter_dir.cleanup)
         cls.adapter_dir = write_lora_adapter(
-            os.path.join(cls._adapter_dir.name, "adapter"), cls.tensors, cls.config
+            os.path.join(adapter_dir.name, "adapter"), cls.tensors, cls.config
         )
-        cls._server = npu_server(
-            MODEL, extra_args=LORA_TEST_SERVER_ARGS, env=npu_rl_env()
-        )
-        cls.base_url = cls._server.__enter__()
+        server = npu_server(MODEL, extra_args=LORA_TEST_SERVER_ARGS, env=npu_rl_env())
+        cls.base_url = server.__enter__()
+        cls.addClassCleanup(server.__exit__, None, None, None)
         cls.baseline = logprob_signature(cls.base_url, LORA_TEST_PROMPTS)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls._server.__exit__(None, None, None)
-        cls._adapter_dir.cleanup()
+        assert_zero_lora_matches_base(
+            cls.base_url,
+            os.path.join(adapter_dir.name, "zero"),
+            cls.tensors,
+            cls.config,
+            cls.baseline,
+        )
 
     def tearDown(self):
         for lora_name in (
@@ -89,6 +93,7 @@ class TestNpuLoraLoadFromTensor(CustomTestCase):
             self._signature("tensor-adapter"),
             from_disk,
             "adapter loaded from tensors does not match the same adapter on disk",
+            logprob_tolerance=LORA_LOGPROB_TOLERANCE,
         )
 
         # The adapter just loaded must not be aliased to the disk one: with the
@@ -98,11 +103,13 @@ class TestNpuLoraLoadFromTensor(CustomTestCase):
             self._signature("tensor-adapter"),
             from_disk,
             "unloading the disk adapter changed the tensor-loaded adapter",
+            logprob_tolerance=LORA_LOGPROB_TOLERANCE,
         )
         assert_logprob_signature_equal(
             logprob_signature(self.base_url, LORA_TEST_PROMPTS),
             self.baseline,
             "requests without lora_path changed while an adapter was loaded",
+            logprob_tolerance=LORA_LOGPROB_TOLERANCE,
         )
 
     def test_02_flattened_bucket_matches_per_tensor(self):
@@ -125,11 +132,13 @@ class TestNpuLoraLoadFromTensor(CustomTestCase):
             self._signature("flat-adapter"),
             per_tensor,
             "flattened_bucket adapter does not match the per-tensor payload",
+            logprob_tolerance=LORA_LOGPROB_TOLERANCE,
         )
         assert_logprob_signature_equal(
             self._signature("flat-adapter"),
             from_disk,
             "flattened_bucket adapter does not match the same adapter on disk",
+            logprob_tolerance=LORA_LOGPROB_TOLERANCE,
         )
 
 

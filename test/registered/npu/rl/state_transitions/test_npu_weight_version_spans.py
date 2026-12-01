@@ -207,6 +207,11 @@ class TestNpuWeightVersionSpans(CustomTestCase):
             meta_info["cached_tokens"],
             "the stale span does not end where the reused prefix ends",
         )
+        self.assertEqual(
+            prefill[-1]["end"],
+            meta_info["prompt_tokens"],
+            "prefill spans do not cover the entire prompt",
+        )
         output = _assert_contiguous(self, _spans(meta_info), label="output spans")
         self.assertEqual(
             [span["version"] for span in output],
@@ -232,8 +237,11 @@ class TestNpuWeightVersionSpans(CustomTestCase):
             meta_info = data["meta_info"]
             if meta_info["finish_reason"]["type"] != "abort":
                 continue
-            if "weight_versions" not in meta_info:
-                continue
+            self.assertIn(
+                "weight_versions",
+                meta_info,
+                f"aborted request {index} lost its weight-version metadata",
+            )
             spans = _assert_contiguous(
                 self, _spans(meta_info), label=f"aborted request {index} spans"
             )

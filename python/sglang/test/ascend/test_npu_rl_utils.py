@@ -10,6 +10,7 @@ import contextlib
 import glob
 import hashlib
 import json
+import math
 import os
 import threading
 import time
@@ -468,8 +469,7 @@ def logprob_signature(
         )
         meta = result.get("meta_info", {})
         token_logprobs = tuple(
-            round(float(item[0]), 3)
-            for item in (meta.get("output_token_logprobs") or ())
+            float(item[0]) for item in (meta.get("output_token_logprobs") or ())
         )
         if not token_logprobs:
             raise AssertionError(
@@ -508,6 +508,11 @@ def assert_logprob_signature_equal(
         for position, (actual_lp, expected_lp) in enumerate(
             zip(actual_logprobs, expected_logprobs)
         ):
+            if not (math.isfinite(actual_lp) and math.isfinite(expected_lp)):
+                raise AssertionError(
+                    f"{message}: non-finite logprob for prompt {index}, token {position} "
+                    f"({actual_lp} vs {expected_lp})"
+                )
             if abs(actual_lp - expected_lp) > logprob_tolerance:
                 raise AssertionError(
                     f"{message}: logprob differs for prompt {index}, token {position} "
@@ -807,6 +812,7 @@ def abort_all_requests(base_url: str, *, timeout: float = 120) -> None:
 
 LORA_RANK = 8
 LORA_ALPHA = 16
+LORA_LOGPROB_TOLERANCE = 1e-5
 # Adapter weight scale: large enough that the adapted model must answer
 # differently, small enough to stay in a sane numeric range.
 LORA_A_STD = 0.1
@@ -828,6 +834,8 @@ LORA_TEST_PROMPTS = (
 )
 LORA_TEST_SERVER_ARGS = (
     "--trust-remote-code",
+    "--dtype",
+    "bfloat16",
     "--attention-backend",
     "ascend",
     "--disable-decode-cuda-graph",
@@ -842,9 +850,11 @@ LORA_TEST_SERVER_ARGS = (
     "0.5",
     "--enable-lora",
     "--max-lora-rank",
-    str(LORA_RANK),
+    # Keep the rank-8 adapter but use aligned slots until Ascend SGEMMV expand
+    # correctly handles compact rank-8 weights for wide projections.
+    "16",
     "--lora-target-modules",
-    "all",
+    *_LORA_TARGET_MODULES,
     # The default csgmv backend is Triton-only; Ascend needs its own kernels.
     "--lora-backend",
     "ascend",
@@ -935,6 +945,29 @@ def write_lora_adapter(destination: str, tensors, config: dict) -> str:
         metadata={"format": "pt"},
     )
     return destination
+
+
+def assert_zero_lora_matches_base(base_url, destination, tensors, config, baseline):
+    name = "zero-adapter"
+    adapter_path = write_lora_adapter(
+        destination,
+        {
+            key: torch.zeros_like(tensor) if ".lora_B." in key else tensor
+            for key, tensor in tensors.items()
+        },
+        config,
+    )
+    load_lora_adapter(base_url, name, adapter_path)
+    try:
+        actual = logprob_signature(base_url, LORA_TEST_PROMPTS, lora_path=name)
+        assert_logprob_signature_equal(
+            actual,
+            baseline,
+            "zero-delta LoRA adapter changed base-model output",
+            logprob_tolerance=LORA_LOGPROB_TOLERANCE,
+        )
+    finally:
+        unload_lora_adapter(base_url, name)
 
 
 def load_lora_adapter(
