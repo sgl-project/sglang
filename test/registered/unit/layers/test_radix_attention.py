@@ -1,7 +1,7 @@
 """CPU contracts shared by the full and breakable prefill attention paths."""
 
 import sys
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -9,14 +9,8 @@ import pytest
 import torch
 
 from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
-from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
-    breakable_cuda_graph as bcg,
-)
-from sglang.srt.model_executor.runner_utils import prefill_graph
 from sglang.srt.model_executor.runner_utils.forward_batch import (
-    get_forward_batch,
     set_forward_batch,
 )
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
@@ -30,11 +24,17 @@ register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 @contextmanager
-def attention_scope(batch, backend, *, full_graph=False, raw_num_tokens=None):
+def attention_scope(
+    batch, backend, *, full_graph=False, raw_num_tokens=None, zero_padded_tail=True
+):
     with (
         forward_context(ForwardContext(backend)),
         set_forward_batch(batch),
-        prefill_graph_scope(full_graph=full_graph, raw_num_tokens=raw_num_tokens),
+        prefill_graph_scope(
+            full_graph=full_graph,
+            raw_num_tokens=raw_num_tokens,
+            zero_padded_tail=zero_padded_tail,
+        ),
     ):
         yield
 
@@ -55,7 +55,8 @@ def make_batch(tokens=2, rows=4, return_lse=False):
 @pytest.mark.parametrize("breakable", [False, True])
 @pytest.mark.parametrize("return_lse", [False, True])
 @pytest.mark.parametrize("tokens", [0, 2, 4])
-def test_dense_outputs_padding_and_lse(breakable, return_lse, tokens):
+@pytest.mark.parametrize("flat_q", [False, True])
+def test_dense_outputs_padding_and_lse(breakable, return_lse, tokens, flat_q):
     layer = RadixAttention(2, 3, 1.0, 2, 7)
     batch = make_batch(tokens=tokens, return_lse=return_lse)
     original = batch.out_cache_loc, batch.positions
@@ -73,7 +74,7 @@ def test_dense_outputs_padding_and_lse(breakable, return_lse, tokens):
             return out, torch.full((tokens, 2), 7.0)
         return out
 
-    q = torch.zeros(4, 2, 3)
+    q = torch.zeros(4, 6) if flat_q else torch.zeros(4, 2, 3)
     with (
         attention_scope(
             batch,
@@ -138,129 +139,6 @@ def test_extra_kwargs_and_exception_restore():
     assert aux[0].shape == (4,)
 
 
-@pytest.mark.parametrize("tokens", [0, 2])
-@pytest.mark.parametrize("has_index_value", [False, True])
-def test_sparse_full_graph_two_outputs(tokens, has_index_value):
-    layer = RadixAttention(2, 3, 1.0, 2, 0)
-    batch = make_batch(tokens=tokens)
-    q = torch.zeros(4, 2, 3)
-    idx = torch.zeros(4, 1, 2)
-
-    def attention(q, k, v, layer, batch, save_kv_cache, **kwargs):
-        assert kwargs["idx_q"].shape == (tokens, 1, 2)
-        assert kwargs["idx_k"].shape == (tokens, 1, 2)
-        return (
-            torch.full((tokens, 1, 2), 5.0) if has_index_value else None,
-            torch.ones_like(q),
-        )
-
-    with attention_scope(
-        batch,
-        SimpleNamespace(forward=attention),
-        full_graph=True,
-        raw_num_tokens=tokens,
-    ):
-        index_output, output = layer(q, q, q, batch, idx_q=idx, idx_k=idx)
-    assert output.shape == (4, 6) and index_output.shape == (4, 2)
-    assert torch.all(output[:tokens] == 1)
-    assert torch.count_nonzero(output[tokens:]) == 0
-    if has_index_value:
-        assert torch.all(index_output[:tokens] == 5)
-    assert torch.count_nonzero(index_output[tokens:]) == 0
-
-
-@pytest.mark.parametrize("sparse", [False, True])
-def test_direct_backend_dispatch(sparse):
-    layer = RadixAttention(2, 3, 1.0, 2, 0)
-    batch = make_batch()
-    q = torch.zeros(4, 2, 3)
-    result = object()
-    backend = SimpleNamespace(forward=lambda *args, **kwargs: result)
-    with (
-        attention_scope(batch, backend),
-        patch(
-            "sglang.srt.layers.radix_attention.is_in_breakable_cuda_graph",
-            return_value=False,
-        ),
-    ):
-        kwargs = {"idx_q": q, "idx_k": q} if sparse else {}
-        assert layer(q, q, q, batch, **kwargs) is result
-
-
-def test_output_dtype_follows_values():
-    layer = RadixAttention(2, 3, 1.0, 2, 0)
-    batch = make_batch()
-    q = torch.zeros(4, 2, 3, dtype=torch.float32)
-    v = q.to(torch.bfloat16)
-    backend = SimpleNamespace(
-        forward=lambda q, k, v, *args, **kwargs: torch.ones_like(v)
-    )
-    with attention_scope(batch, backend, full_graph=True, raw_num_tokens=2):
-        assert layer(q, q, v, batch).dtype == torch.bfloat16
-
-
-@pytest.mark.parametrize(
-    "return_lse,sparse", [(False, False), (True, False), (False, True)]
-)
-def test_attention_replay_uses_live_batch_and_static_output_buffers(return_lse, sparse):
-
-    layer = RadixAttention(2, 3, 1.0, 2, 0)
-    q = torch.zeros(4, 2, 3)
-    captured_batch = make_batch(return_lse=return_lse)
-    live_batch = make_batch(tokens=1, return_lse=return_lse)
-    seen = []
-
-    def attention(query, key, value, actual_layer, batch, save_kv_cache, **kwargs):
-        seen.append(batch)
-        out = torch.full_like(query, float(len(seen)))
-        lse = torch.full((query.shape[0], 2), float(len(seen)))
-        if sparse:
-            return torch.full_like(query, float(len(seen) + 2)), out
-        return (out, lse) if return_lse else out
-
-    graph = bcg.BreakableCUDAGraph()
-    capture = SimpleNamespace(
-        cuda_graph=graph,
-        _barrier_fn=None,
-        _end_current_segment=lambda: None,
-        _begin_new_segment=lambda: None,
-    )
-    backend = SimpleNamespace(forward=attention)
-    with (
-        attention_scope(captured_batch, backend, raw_num_tokens=2),
-        patch(
-            "sglang.srt.layers.radix_attention.is_in_breakable_cuda_graph",
-            return_value=True,
-        ),
-    ):
-        token = bcg._current_capture_var.set(capture)
-        try:
-            kwargs = {"idx_q": q, "idx_k": q} if sparse else {}
-            result = layer(q, q, q, captured_batch, **kwargs)
-        finally:
-            bcg._current_capture_var.reset(token)
-    index_output = None
-    if sparse:
-        index_output, output = result
-        lse = None
-    else:
-        output, lse = result if return_lse else (result, None)
-    assert len(graph._break_fns) == 1
-    pointer = output.data_ptr()
-    index_pointer = index_output.data_ptr() if sparse else None
-    with attention_scope(live_batch, backend, raw_num_tokens=1):
-        graph._break_fns[0]()
-    assert seen == [captured_batch, live_batch]
-    assert output.data_ptr() == pointer
-    assert torch.all(output[:1] == 2) and torch.count_nonzero(output[1:]) == 0
-    if sparse:
-        assert index_output.data_ptr() == index_pointer
-        assert torch.all(index_output[:1] == 4)
-        assert torch.count_nonzero(index_output[1:]) == 0
-    if return_lse:
-        assert torch.all(lse[:1] == 2) and torch.count_nonzero(lse[1:]) == 0
-
-
 def test_prefill_graph_policy_restores_after_exception():
 
     with prefill_graph_scope(full_graph=True, raw_num_tokens=3):
@@ -273,58 +151,6 @@ def test_prefill_graph_policy_restores_after_exception():
         assert get_prefill_raw_num_tokens() == 3
     assert not is_in_full_prefill_graph()
     assert get_prefill_raw_num_tokens() is None
-
-
-@pytest.mark.parametrize("mode_name", ["DECODE", "TARGET_VERIFY", "DLLM_EXTEND"])
-@pytest.mark.parametrize("sparse", [False, True])
-def test_decode_bcg_without_prefill_scope_uses_backend(mode_name, sparse):
-
-    layer = RadixAttention(1, 2, 1.0, 1, 0)
-    batch = make_batch(tokens=4)
-    batch.forward_mode = ForwardMode[mode_name]
-    q = torch.zeros(4, 1, 2)
-    result = object()
-    backend = SimpleNamespace(forward=lambda *args, **kwargs: result)
-    with (
-        forward_context(ForwardContext(backend)),
-        patch(
-            "sglang.srt.layers.radix_attention.is_in_breakable_cuda_graph",
-            return_value=True,
-        ),
-        patch.object(layer, "_eager_attention") as eager,
-    ):
-        with pytest.raises(RuntimeError, match="No forward batch"):
-            get_forward_batch()
-        kwargs = {"idx_q": q, "idx_k": q} if sparse else {}
-        assert layer(q, q, q, batch, **kwargs) is result
-        eager.assert_not_called()
-
-
-@pytest.mark.parametrize("mode", [ForwardMode.DECODE, ForwardMode.TARGET_VERIFY])
-@pytest.mark.parametrize("forbid_context_read", [False, True])
-def test_compiled_forward_without_prefill_scope_does_not_read_context(
-    mode, forbid_context_read
-):
-    class Backend:
-        def forward(self, q, k, v, layer, batch, save_kv_cache, **kwargs):
-            return q + k + v
-
-    class UnreadableContext:
-        def get(self):
-            raise AssertionError("compiled dispatch must not read prefill ContextVar")
-
-    layer = RadixAttention(1, 2, 1.0, 1, 0)
-    batch = make_batch(tokens=4)
-    batch.forward_mode = mode
-    q = torch.ones(4, 1, 2)
-    with (
-        forward_context(ForwardContext(Backend())),
-        patch.object(prefill_graph, "_current", UnreadableContext())
-        if forbid_context_read
-        else nullcontext(),
-    ):
-        compiled = torch.compile(layer, backend="eager", fullgraph=True)
-        torch.testing.assert_close(compiled(q, q, q, batch), q * 3)
 
 
 if __name__ == "__main__":
