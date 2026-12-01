@@ -458,6 +458,13 @@ class Fp8Config(QuantizationConfig):
 
                 return Mxfp4HummingMoEMethod(fp8_method, prefix=prefix)
 
+            if self.is_fp4_experts and get_moe_runner_backend().is_triton_mxfp4():
+                from sglang.srt.layers.quantization.mxfp4_triton_moe import (
+                    Mxfp4TritonMoEMethod,
+                )
+
+                return Mxfp4TritonMoEMethod(fp8_method, prefix=prefix)
+
             if self.is_fp4_experts and get_moe_runner_backend().is_flashinfer_mxfp4():
                 # SM100 uses TRT-LLM; SM90 uses W4A16 and SM120 uses MXFP8xMXFP4.
                 if get_platform().is_sm90 or get_platform().is_sm120:

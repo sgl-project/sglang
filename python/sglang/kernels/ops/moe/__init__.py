@@ -287,6 +287,16 @@ register_kernel(
         target="sglang.kernels.ops.moe.gemma4_routing:gemma4_fused_routing",
     )
 )
+# MXFP4 experts with a fixed-point expert sum (batch invariant), for SM80; the
+# triton_mxfp4 MoE runner backend calls it directly.
+register_kernel(
+    KernelSpec(
+        op="moe.mxfp4_triton_moe",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.mxfp4_triton_moe:mxfp4_triton_moe",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    )
+)
 register_kernel(
     KernelSpec(
         op="moe.mask_topk_ids",
