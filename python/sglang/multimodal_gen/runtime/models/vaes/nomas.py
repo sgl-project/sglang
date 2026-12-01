@@ -421,7 +421,11 @@ class GenMLP(nn.Module):
         self.down_proj = nn.Linear(arch.intermediate_size, arch.hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate, up = self.gate_proj(x), self.up_proj(x)
+        project_pair = getattr(self.gate_proj, "project_pair", None)
+        if project_pair is None:
+            gate, up = self.gate_proj(x), self.up_proj(x)
+        else:
+            gate, up = project_pair(x, self.up_proj)
         fused = _compiled_silu_mul() if _fused_ok(x) else _silu_mul
         return self.down_proj(fused(gate, up))
 
