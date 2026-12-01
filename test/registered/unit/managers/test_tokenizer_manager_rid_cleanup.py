@@ -15,9 +15,11 @@ Covers:
 """
 
 import asyncio
+import copy
 import itertools
 import pickle
 import sys
+import threading
 import time
 import unittest
 from array import array
@@ -1372,7 +1374,7 @@ class TestResponseBeforeSendResumes(CustomTestCase):
                     ):
                         asyncio.run(self._drive(request_type, path, stream))
 
-    def test_send_completion_preserves_reused_rid_and_encoder_gate(self):
+    def test_send_completion_preserves_reused_rid(self):
         override = get_context().override_server_args(batch_notify_size=100)
         with override:
             for path in ("single", "batch"):
@@ -1419,9 +1421,6 @@ class TestResponseBeforeSendResumes(CustomTestCase):
         obj = request_type(text="prompt" if path == "single" else ["a", "b"], **kwargs)
 
         def tokenize(req):
-            if reuse:
-                old_gates[req.rid] = asyncio.Event()
-                tm.encoder_dispatch_ready[req.rid] = old_gates[req.rid]
             tokenized = dict(
                 rid=req.rid,
                 input_text="prompt",
@@ -1451,7 +1450,6 @@ class TestResponseBeforeSendResumes(CustomTestCase):
         completed = []
         responders = []
         replacements = []
-        old_gates = {}
         completed_states = []
         dispatch_finish_before_enqueue = []
 
@@ -1504,11 +1502,7 @@ class TestResponseBeforeSendResumes(CustomTestCase):
                         replacement = GenerateReqInput(text="new", rid=req.rid)
                         replacement.normalize_batch_and_arguments()
                         tm._init_req_state(replacement)
-                        gate = asyncio.Event()
-                        tm.encoder_dispatch_ready[req.rid] = gate
-                        replacements.append(
-                            (tm.rid_to_state[req.rid], gate, old_gates[req.rid])
-                        )
+                        replacements.append(tm.rid_to_state[req.rid])
 
             responders.append(asyncio.create_task(respond()))
             return future
@@ -1545,13 +1539,9 @@ class TestResponseBeforeSendResumes(CustomTestCase):
                     self.assertEqual(out["embedding"], [1.0])
             if reuse:
                 self.assertEqual(len(tm.rid_to_state), expected)
-                for state, gate, old_gate in replacements:
+                for state in replacements:
                     self.assertIs(tm.rid_to_state[state.obj.rid], state)
                     self.assertFalse(state.dispatched)
-                    self.assertIs(tm.encoder_dispatch_ready[state.obj.rid], gate)
-                    self.assertFalse(gate.is_set())
-                    if path == "single":
-                        self.assertTrue(old_gate.is_set())
             else:
                 self.assertFalse(tm.rid_to_state)
             if check_timing:
@@ -2569,6 +2559,635 @@ class TestLoRARequestLifecycle(CustomTestCase):
                 asyncio.run(
                     self._drive_parallel_lora_failure("finished_first", pickle_ipc)
                 )
+
+
+class TestEpdSchedulerBackendBatchDispatch(CustomTestCase):
+    """zmq_to_scheduler/mooncake EPD dispatch identity for batch requests.
+
+    Regression guard: the tokenizer EPD handler used to pass the whole batch
+    parent (a list rid) to the encoder dispatch and crash with
+    ``TypeError: unhashable type: 'list'``. The scheduler-side receiver gates
+    on a scalar tokenized request's final rid with its own frozen URL
+    snapshot and per-modality assignment, so each request actually used by
+    tokenization must be prepared individually and physically dispatched
+    under its own final rid.
+    """
+
+    URLS = ["http://encoder-a.invalid", "http://encoder-b.invalid"]
+    IMAGE_A = (
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWZkAAAAASUVORK5CYII="
+    )
+    IMAGE_B = (
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )
+
+    def _make_epd_tm(
+        self,
+        case,
+        *,
+        backend="zmq_to_scheduler",
+        urls=None,
+        adaptive=False,
+        trace=False,
+    ):
+        from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
+        from sglang.srt.managers.io_struct import (
+            BatchTokenizedGenerateReqInput,
+            TokenizedGenerateReqInput,
+        )
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        tm = _make_tm_for_generate(case)
+        get_context().override("test", device="cpu")
+        urls_arg = list(self.URLS) if urls is None else list(urls)
+        get_context().override(
+            "epd-scheduler-test",
+            language_only=True,
+            encoder_transfer_backend=backend,
+            enable_adaptive_dispatch_to_encoder=adaptive,
+            encoder_urls=list(urls_arg),
+            language_model_only=False,
+            disaggregation_transfer_backend="mooncake",
+            disaggregation_mode="null",
+        )
+        tm.disaggregation_mode = DisaggregationMode.NULL
+        tm.enable_trace = trace
+        tm.model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["Qwen2_5_VLForConditionalGeneration"]
+            ),
+            vocab_size=1000,
+            token_id_vocab_size=1000,
+            is_embedding_gemma=False,
+            joint_head_config=None,
+            pointer_head=None,
+        )
+        tm.context_len = tm.max_req_len = tm.max_req_input_len = 4096
+        tm.num_reserved_tokens = 0
+        tm.validate_total_tokens = tm.is_generation = True
+        tm.preferred_sampling_params = None
+        tm.sampling_params_class = SamplingParams
+        tm.tokenized_generate_req_type = TokenizedGenerateReqInput
+        tm.batch_tokenized_generate_req_type = BatchTokenizedGenerateReqInput
+        tm.tokenizer = SimpleNamespace(
+            is_fast=False, encode=lambda text: [7], eos_token_id=2
+        )
+        tm.async_dynamic_batch_tokenizer = None
+        tm.canary_info_hook = None
+        tm.cuda_vmm_feature_transport = SimpleNamespace(
+            prepare_for_dispatch_async=AsyncMock(return_value=[]),
+            cancel_for_dispatch=Mock(),
+        )
+        tm.positional_embeds_transport = SimpleNamespace(
+            prepare_for_dispatch=Mock(return_value=[]),
+            cancel_for_dispatch=Mock(),
+        )
+        seen = {
+            "encode": [],
+            "local": [],
+            "wire": [],
+            "publish_order": [],
+            "respond": True,
+        }
+        threads = []
+
+        async def local_process(**kwargs):
+            seen["local"].append(kwargs["request_obj"].rid)
+            return SimpleNamespace(
+                input_ids=[202],
+                token_type_ids=None,
+                mm_items=[],
+                shm_model_specific_data=None,
+            )
+
+        tm.mm_processor = SimpleNamespace(
+            prefer_tokenized_input=False, process_mm_data_async=local_process
+        )
+
+        receiver = create_mm_receiver(
+            None, dtype=None, hf_config=None, scheduler=None, encode_urls=urls_arg
+        )
+
+        async def encode(**kwargs):
+            seen["encode"].append(copy.deepcopy(kwargs))
+
+        receiver.encode = encode
+        # Track every worker thread at construction time — before it can be
+        # scheduled — by intercepting the Thread factory only for the
+        # duration of one dispatch. Patch whichever entry point the receiver
+        # exposes (dispatch_encode_request on the fixed tree,
+        # send_encode_request on the pre-fix tree) so the fixture and its
+        # baseline controls keep working on both. Patching the class method
+        # (not an instance attribute) keeps this wrapper composable with
+        # mutations applied to MMReceiverBase.
+        dispatch_attr = (
+            "dispatch_encode_request"
+            if hasattr(type(receiver), "dispatch_encode_request")
+            else "send_encode_request"
+        )
+        original_dispatch = getattr(type(receiver), dispatch_attr)
+
+        def tracked_dispatch(receiver_self, *args, **kwargs):
+            real_thread_factory = threading.Thread
+
+            def tracking_thread(*thread_args, **thread_kwargs):
+                worker = real_thread_factory(*thread_args, **thread_kwargs)
+                threads.append(worker)
+                return worker
+
+            with patch.object(threading, "Thread", tracking_thread):
+                return original_dispatch(receiver_self, *args, **kwargs)
+
+        dispatch_patch = patch.object(type(receiver), dispatch_attr, tracked_dispatch)
+        dispatch_patch.start()
+        case.addCleanup(dispatch_patch.stop)
+        # Bounded cleanup even when the test body fails mid-way; the lenient
+        # variant never masks the original failure.
+        case.addCleanup(self._cleanup_threads, threads)
+        tm.mm_receiver = receiver
+
+        def wire(obj):
+            from sglang.srt.managers.io_struct import (
+                AbortReq,
+                BatchTokenizedGenerateReqInput,
+                EncoderDispatchErrorReq,
+            )
+
+            if isinstance(obj, AbortReq):
+                seen["publish_order"].append(("abort", obj.rid))
+                return
+            if isinstance(obj, EncoderDispatchErrorReq):
+                seen["wire"].append(
+                    {"rid": obj.rid, "error": obj.error_msg, "wait": None}
+                )
+                seen["publish_order"].append(("error", obj.rid))
+                asyncio.create_task(
+                    tm._handle_batch_output(
+                        _make_batch_str_output(
+                            obj.rid,
+                            {
+                                "type": "abort",
+                                "message": obj.error_msg,
+                                "status_code": obj.error_code,
+                            },
+                        )
+                    )
+                )
+                return
+            items = (
+                obj.batch if isinstance(obj, BatchTokenizedGenerateReqInput) else [obj]
+            )
+            for w in items:
+                seen["wire"].append(
+                    {
+                        "rid": w.rid,
+                        "text": w.input_text,
+                        "wait": w.need_wait_for_mm_inputs,
+                        "assigned": w.num_items_assigned,
+                        "urls": w.encoder_urls,
+                    }
+                )
+                seen["publish_order"].append(("req", w.rid))
+                if seen["respond"]:
+                    asyncio.get_running_loop().call_soon(
+                        lambda rid=w.rid: asyncio.create_task(
+                            tm._handle_batch_output(_make_batch_str_output(rid))
+                        )
+                    )
+
+        tm._dispatch_to_scheduler = wire
+
+        return tm, seen, threads, receiver
+
+    def _drive(self, tm, req, *, settle=None, threads=None):
+        async def collect():
+            tm.event_loop = asyncio.get_running_loop()
+
+            async def consume():
+                return [r async for r in tm.generate_request(req)]
+
+            results = await asyncio.wait_for(consume(), timeout=3)
+            if settle is not None:
+                await settle()
+            return results
+
+        results = asyncio.run(collect())
+        # Await every started worker before any observation: returning from
+        # generation does not imply the encoder thread has run yet.
+        if threads is not None:
+            self._join_threads(threads)
+        return results
+
+    def _cleanup_threads(self, threads):
+        for t in threads:
+            t.join(timeout=5)
+
+    def _join_threads(self, threads):
+        for t in threads:
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive(), "encode thread blocked after test body")
+
+    def _assert_remote_consistency(self, seen, media_by_prompt):
+        """Each remote wire rid matches exactly one encode under the same rid
+        with that prompt's own media, per-modality per-encoder assignment,
+        and frozen URL snapshot.
+
+        The scheduler-side waiting request resolves encoder endpoints from
+        the wire assignment while the encoder dispatch indexes the frozen URL
+        snapshot by its own counts, so equal totals are not enough: any
+        per-encoder drift sends a part to a different encoder than the one
+        the scheduler registered with.
+        """
+        from sglang.srt.multimodal.modality import Modality
+
+        waiting_wires = [w for w in seen["wire"] if w["wait"] is True]
+        encode_ids = [e["req_id"] for e in seen["encode"]]
+        self.assertTrue(waiting_wires)
+        self.assertTrue(all(isinstance(rid, str) for rid in encode_ids))
+        wire_rids = [w["rid"] for w in waiting_wires]
+        self.assertEqual(sorted(encode_ids), sorted(wire_rids))
+        for wire in waiting_wires:
+            (encode,) = [e for e in seen["encode"] if e["req_id"] == wire["rid"]]
+            media = media_by_prompt(wire["text"])
+            urls = [item["url"] for item in encode["mm_data"]]
+            self.assertEqual(urls, media)
+            self.assertEqual(encode["num_items_assigned"], wire["assigned"])
+            # Per-modality counts are derived from the request inputs, not
+            # from either side of the wire.
+            expected_counts = {Modality.IMAGE: len(media)}
+            self.assertEqual(set(wire["assigned"]), set(expected_counts))
+            for modality, count in expected_counts.items():
+                self.assertEqual(sum(wire["assigned"][modality]), count)
+                self.assertEqual(sum(encode["num_items_assigned"][modality]), count)
+            self.assertEqual(wire["urls"], encode["encode_urls"])
+            self.assertEqual(wire["urls"], self.URLS)
+
+    def test_batch_two_prompts_one_image_each(self):
+        tm, seen, threads, _ = self._make_epd_tm(self)
+
+        def media(text):
+            return [self.IMAGE_A if text == "describe-a" else self.IMAGE_B]
+
+        req = GenerateReqInput(
+            text=["describe-a", "describe-b"],
+            image_data=[[self.IMAGE_A], [self.IMAGE_B]],
+            rid=["req-a", "req-b"],
+            sampling_params={"max_new_tokens": 4},
+        )
+        self._drive(tm, req, threads=threads)
+
+        self._assert_remote_consistency(seen, media)
+        self.assertEqual(sorted(seen["local"]), [])
+        self.assertFalse(tm.encoder_dispatch_ready)
+        self.assertFalse(tm.rid_to_state)
+        self._join_threads(threads)
+
+    def test_unequal_media_counts_dispatch_per_request(self):
+        tm, seen, threads, _ = self._make_epd_tm(self)
+
+        def media(text):
+            return (
+                [self.IMAGE_A] if text == "describe-a" else [self.IMAGE_A, self.IMAGE_B]
+            )
+
+        req = GenerateReqInput(
+            text=["describe-a", "describe-b"],
+            image_data=[[self.IMAGE_A], [self.IMAGE_A, self.IMAGE_B]],
+            rid=["req-a", "req-b"],
+            sampling_params={"max_new_tokens": 4},
+        )
+        self._drive(tm, req, threads=threads)
+
+        self._assert_remote_consistency(seen, media)
+        self.assertFalse(tm.encoder_dispatch_ready)
+        self._join_threads(threads)
+
+    def test_parallel_sampling_dispatches_warmup_and_samples(self):
+        tm, seen, threads, _ = self._make_epd_tm(self)
+        req = GenerateReqInput(
+            text="describe-a",
+            image_data=[self.IMAGE_A],
+            rid="req-a",
+            sampling_params={"max_new_tokens": 4, "n": 2},
+        )
+
+        def media(text):
+            return [self.IMAGE_A]
+
+        self._drive(tm, req, threads=threads)
+
+        waiting_wires = [w for w in seen["wire"] if w["wait"] is True]
+        self.assertEqual(len(waiting_wires), 3)  # one warmup plus two samples
+        self.assertNotIn("req-a", [w["rid"] for w in waiting_wires])
+        self._assert_remote_consistency(seen, media)
+        self.assertFalse(tm.encoder_dispatch_ready)
+        self.assertFalse(tm.rid_to_state)
+        self._join_threads(threads)
+
+    def test_no_media_sibling_stays_local(self):
+        tm, seen, threads, _ = self._make_epd_tm(self)
+        req = GenerateReqInput(
+            text=["plain", "describe-a"],
+            image_data=[None, self.IMAGE_A],
+            rid=["req-a", "req-b"],
+            sampling_params={"max_new_tokens": 4},
+        )
+        self._drive(tm, req, threads=threads)
+
+        by_rid = {w["rid"]: w for w in seen["wire"]}
+        self.assertIs(by_rid["req-a"]["wait"], False)
+        self.assertNotIn("req-a", seen["local"])
+        (encode,) = seen["encode"]
+        self.assertEqual(encode["req_id"], "req-b")
+        self.assertEqual([i["url"] for i in encode["mm_data"]], [self.IMAGE_A])
+        self._join_threads(threads)
+
+    def test_empty_registry_prepares_local_and_stays_local(self):
+        tm, seen, threads, receiver = self._make_epd_tm(self, urls=[])
+        # A request prepared against an empty registry must not flip to remote
+        # when an encoder registers between preparation and dispatch.
+        original_tokenize = tm._tokenize_one_request
+
+        async def tokenize_then_register(obj):
+            receiver.encode_urls.append(self.URLS[0])
+            return await original_tokenize(obj)
+
+        tm._tokenize_one_request = tokenize_then_register
+        req = GenerateReqInput(
+            text="describe-a",
+            image_data=[self.IMAGE_A],
+            rid="req-a",
+            sampling_params={"max_new_tokens": 4},
+        )
+        self._drive(tm, req, threads=threads)
+
+        self.assertEqual(seen["encode"], [])
+        self.assertEqual(seen["local"], ["req-a"])
+        (wire,) = [w for w in seen["wire"]]
+        self.assertIs(wire["wait"], False)
+        self._join_threads(threads)
+
+    def test_registry_clear_after_prepare_keeps_frozen_snapshot(self):
+        tm, seen, threads, receiver = self._make_epd_tm(self)
+        original_tokenize = tm._tokenize_one_request
+
+        async def tokenize_then_clear(obj):
+            result = await original_tokenize(obj)
+            receiver.encode_urls.clear()
+            return result
+
+        tm._tokenize_one_request = tokenize_then_clear
+        req = GenerateReqInput(
+            text="describe-a",
+            image_data=[self.IMAGE_A],
+            rid="req-a",
+            sampling_params={"max_new_tokens": 4},
+        )
+        self._drive(tm, req, threads=threads)
+
+        self.assertEqual(len(seen["encode"]), 1)
+        self.assertEqual(seen["encode"][0]["encode_urls"], self.URLS)
+        (wire,) = [w for w in seen["wire"] if w["wait"] is True]
+        self.assertEqual(wire["urls"], self.URLS)
+        self._join_threads(threads)
+
+    def test_adaptive_policy_still_skips_batch_parents(self):
+        tm, seen, threads, _ = self._make_epd_tm(self, adaptive=True)
+        tm.mm_receiver.prepare_encode_request = Mock(
+            side_effect=AssertionError("batch parent must not be prepared")
+        )
+        req = GenerateReqInput(
+            text=["describe-a", "describe-b"],
+            image_data=[[self.IMAGE_A], [self.IMAGE_B]],
+            rid=["req-a", "req-b"],
+            sampling_params={"max_new_tokens": 4},
+        )
+        self._drive(tm, req, threads=threads)
+
+        self.assertEqual(seen["encode"], [])
+        self.assertEqual(sorted(seen["local"]), ["req-a", "req-b"])
+        self._join_threads(threads)
+
+    def test_traced_batch_uses_final_rid_state(self):
+        tm, seen, threads, _ = self._make_epd_tm(self, trace=True)
+        req = GenerateReqInput(
+            text=["describe-a", "describe-b"],
+            image_data=[[self.IMAGE_A], [self.IMAGE_B]],
+            rid=["req-a", "req-b"],
+            sampling_params={"max_new_tokens": 4},
+        )
+        self._drive(tm, req, threads=threads)
+
+        self.assertEqual(len([w for w in seen["wire"] if w["wait"] is True]), 2)
+        self._join_threads(threads)
+
+    def test_abort_before_send_starts_no_encoder_work(self):
+        tm, seen, threads, _ = self._make_epd_tm(self)
+        original_tokenize = tm._tokenize_one_request
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def blocked_tokenize(obj):
+            entered.set()
+            await release.wait()
+            return await original_tokenize(obj)
+
+        tm._tokenize_one_request = blocked_tokenize
+        req = GenerateReqInput(
+            text="describe-a",
+            image_data=[self.IMAGE_A],
+            rid="req-a",
+            sampling_params={"max_new_tokens": 4},
+        )
+
+        async def drive():
+            task = asyncio.create_task(tm.generate_request(req).__anext__())
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            tm.abort_request(req.rid)
+            release.set()
+            return await asyncio.wait_for(task, timeout=2)
+
+        out = asyncio.run(drive())
+        self._join_threads(threads)
+        self.assertEqual(out["meta_info"]["id"], req.rid)
+        self.assertEqual(seen["encode"], [])
+        self.assertNotIn(
+            ("req", "req-a"),
+            seen["publish_order"],
+            "aborted request must not reach the scheduler wire",
+        )
+        self.assertNotIn("req-a", tm.rid_to_state)
+        self._join_threads(threads)
+
+    def test_encoder_error_gate_follows_enqueue_outcome(self):
+        """Returning a pending send is not enqueue success; failure frees the worker."""
+        from sglang.srt.managers.io_struct import EncoderDispatchErrorReq
+
+        async def drive(outcome):
+            tm, seen, threads, receiver = self._make_epd_tm(self)
+            seen["respond"] = False
+            loop = asyncio.get_running_loop()
+            tm.event_loop = loop
+            future = loop.create_future()
+            submitted, encoded = asyncio.Event(), asyncio.Event()
+            gates = []
+            start_dispatch = receiver.dispatch_encode_request
+
+            def track(*args, **kwargs):
+                gate = start_dispatch(*args, **kwargs)
+                gates.append(gate)
+                return gate
+
+            receiver.dispatch_encode_request = track
+
+            async def encode(**kwargs):
+                loop.call_soon_threadsafe(encoded.set)
+                return EncoderDispatchErrorReq(
+                    rid=kwargs["req_id"],
+                    error_msg="expected encoder failure",
+                    error_code=503,
+                )
+
+            receiver.encode = encode
+            record_wire = tm._dispatch_to_scheduler
+
+            def enqueue(packet):
+                if isinstance(packet, TokenizedGenerateReqInput):
+                    record_wire(packet)
+                    submitted.set()
+                    return future
+                return record_wire(packet)
+
+            tm._dispatch_to_scheduler = enqueue
+            req = GenerateReqInput(
+                text="describe",
+                image_data=[self.IMAGE_A],
+                rid="enqueue-test",
+                sampling_params={"max_new_tokens": 1},
+            )
+            generator = tm.generate_request(req)
+            task = asyncio.create_task(anext(generator))
+            try:
+                await asyncio.wait_for(submitted.wait(), 2)
+                await asyncio.wait_for(encoded.wait(), 2)
+                self.assertEqual(len(gates), 1)
+                self.assertFalse(gates[0].is_set())
+                self.assertFalse(tm.rid_to_state[req.rid].dispatched)
+                self.assertNotIn(("error", req.rid), seen["publish_order"])
+                if outcome == "success":
+                    future.set_result(None)
+                    with self.assertRaises(HTTPException) as raised:
+                        await asyncio.wait_for(task, 2)
+                    self.assertEqual(raised.exception.status_code, 503)
+                    self.assertIn(("error", req.rid), seen["publish_order"])
+                    tm.cuda_vmm_feature_transport.cancel_for_dispatch.assert_not_called()
+                elif outcome == "failure":
+                    future.set_exception(RuntimeError("expected enqueue failure"))
+                    with self.assertRaisesRegex(
+                        RuntimeError, "expected enqueue failure"
+                    ):
+                        await asyncio.wait_for(task, 2)
+                else:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                self.assertTrue(gates[0].is_set())
+                await asyncio.to_thread(self._join_threads, threads)
+                if outcome != "success":
+                    self.assertNotIn(("error", req.rid), seen["publish_order"])
+                    tm.cuda_vmm_feature_transport.cancel_for_dispatch.assert_called_once()
+                    tm.positional_embeds_transport.cancel_for_dispatch.assert_called_once()
+                self.assertFalse(tm.rid_to_state)
+                self.assertFalse(tm.encoder_dispatch_ready)
+            finally:
+                future.cancel()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                await generator.aclose()
+                for gate in gates:
+                    gate.set()
+                await asyncio.to_thread(self._join_threads, threads)
+
+        for outcome in ("success", "failure", "cancel"):
+            with self.subTest(outcome=outcome):
+                try:
+                    asyncio.run(drive(outcome))
+                finally:
+                    self.doCleanups()
+
+    def test_sync_dispatch_failure_releases_ready_event(self):
+        tm, seen, threads, receiver = self._make_epd_tm(self)
+        returned_events = []
+        original_dispatch = receiver.dispatch_encode_request
+
+        def tracking_dispatch(*args, **kwargs):
+            event = original_dispatch(*args, **kwargs)
+            returned_events.append(event)
+            return event
+
+        receiver.dispatch_encode_request = tracking_dispatch
+
+        def failing_wire(obj):
+            raise RuntimeError("scheduler send failed")
+
+        tm._dispatch_to_scheduler = failing_wire
+        req = GenerateReqInput(
+            text="describe-a",
+            image_data=[self.IMAGE_A],
+            rid="req-a",
+            sampling_params={"max_new_tokens": 4},
+        )
+
+        async def drive():
+            with self.assertRaisesRegex(RuntimeError, "scheduler send failed"):
+                await tm.generate_request(req).__anext__()
+
+        asyncio.run(drive())
+        self._join_threads(threads)
+        self.assertEqual(len(returned_events), 1)
+        self.assertTrue(returned_events[0].is_set())
+        self.assertFalse(tm.encoder_dispatch_ready)
+        self.assertFalse(tm.rid_to_state)
+        self._join_threads(threads)
+
+    def test_immediate_encoder_error_forwards_only_after_scheduler_wire(self):
+        from sglang.srt.managers.io_struct import EncoderDispatchErrorReq
+
+        tm, seen, threads, receiver = self._make_epd_tm(self)
+
+        async def failing_encode(**kwargs):
+            return EncoderDispatchErrorReq(
+                rid=kwargs["req_id"], error_msg="encoder exploded", error_code=502
+            )
+
+        receiver.encode = failing_encode
+
+        seen["respond"] = False
+
+        req = GenerateReqInput(
+            text="describe-a",
+            image_data=[self.IMAGE_A],
+            rid="req-a",
+            sampling_params={"max_new_tokens": 4},
+        )
+
+        with self.assertRaises(HTTPException) as raised:
+            self._drive(tm, req, threads=threads)
+        self.assertEqual(raised.exception.status_code, 502)
+        self.assertFalse(tm.rid_to_state)
+        self._join_threads(threads)
+
+        kinds = [kind for kind, _ in seen["publish_order"]]
+        self.assertIn(("req", "req-a"), seen["publish_order"])
+        self.assertIn(("error", "req-a"), seen["publish_order"])
+        self.assertLess(
+            kinds.index("req"),
+            kinds.index("error"),
+            "dispatch error must be published after the scheduler wire",
+        )
+        self.assertFalse(tm.encoder_dispatch_ready)
+        self._join_threads(threads)
 
 
 class TestPriorityRange(CustomTestCase):

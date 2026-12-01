@@ -2206,62 +2206,47 @@ class MMReceiverBase(ABC):
         finally:
             recv_socket.close()
 
-    def send_encode_request(
-        self, obj, time_stats_json=None, on_dispatch_error=None
-    ) -> Optional[threading.Event]:
+    def prepare_encode_request(self, obj) -> None:
+        """Freeze one child's assignment before tokenization, without sending."""
         mm_data = self._extract_url_data(obj)
-        if obj.rid is None:
-            obj.rid = uuid.uuid4().hex
-
-        # ``self.encode_urls`` is the shared list maintained by the bootstrap
-        # server (and pre-populated with --encoder-urls); take a snapshot for
-        # the duration of this dispatch.
         encode_urls = list(self.encode_urls)
-
-        if mm_data and encode_urls:
-            logger.info(
-                f"Dispatching {len(mm_data)} mm items to {len(encode_urls)} "
-                f"encoder(s) {encode_urls} for request {obj.rid}"
-            )
-            obj.need_wait_for_mm_inputs = True
-
-            num_items_assigned = self._assign_items_by_modality(
+        obj.need_wait_for_mm_inputs = bool(mm_data and encode_urls)
+        if obj.need_wait_for_mm_inputs:
+            obj.num_items_assigned = self._assign_items_by_modality(
                 mm_data, len(encode_urls)
             )
-            obj.num_items_assigned = num_items_assigned
-            # Freeze the encoder URL snapshot onto obj so the scheduler
-            # subprocess uses the same list when indexing encoder_idx.
             obj.encoder_urls = encode_urls
-            scheduler_dispatch_ready = threading.Event()
-
-            encode_thread = threading.Thread(
-                target=self._run_encode_in_thread,
-                args=(
-                    obj.rid,
-                    mm_data,
-                    "encode",
-                    num_items_assigned,
-                    encode_urls,
-                    time_stats_json,
-                    scheduler_dispatch_ready,
-                    on_dispatch_error,
-                ),
-                daemon=True,
+        elif mm_data:
+            logger.warning(
+                f"No encoder URLs available for request {obj.rid}; "
+                "processing without encoder disaggregation."
             )
-            encode_thread.start()
-            return scheduler_dispatch_ready
-        else:
-            # No encoder URLs available (bootstrap may not have any registered yet);
-            # reset the flag so the scheduler does not wait for embeddings that will
-            # never arrive.  A warning is emitted so the user can diagnose why
-            # disaggregation is not happening for this request.
-            if mm_data:
-                logger.warning(
-                    f"No encoder URLs available for request {obj.rid}; "
-                    "processing without encoder disaggregation."
-                )
-            obj.need_wait_for_mm_inputs = False
-            return None
+
+    def dispatch_encode_request(
+        self, obj, time_stats_json=None, on_dispatch_error=None
+    ) -> threading.Event:
+        """Send a prepared request with its final RID and frozen assignment.
+
+        The caller releases the returned gate after scheduler enqueue succeeds
+        or fails. Errors are forwarded only after that gate is released.
+        """
+        scheduler_dispatch_ready = threading.Event()
+        encode_thread = threading.Thread(
+            target=self._run_encode_in_thread,
+            args=(
+                obj.rid,
+                self._extract_url_data(obj),
+                "encode",
+                obj.num_items_assigned,
+                obj.encoder_urls,
+                time_stats_json,
+                scheduler_dispatch_ready,
+                on_dispatch_error,
+            ),
+            daemon=True,
+        )
+        encode_thread.start()
+        return scheduler_dispatch_ready
 
     def _sync_fail_info_across_tp(self, waiting_req: WaitingMMRequestBase) -> None:
         """Share encoder error fields across TP ranks before abort.

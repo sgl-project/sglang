@@ -2177,12 +2177,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         pending_handles = []
         dispatched = False
         state = self.rid_to_state.get(tokenized_obj.rid)
-        dispatch_ready = self.encoder_dispatch_ready.get(tokenized_obj.rid)
+        dispatch_ready = None
 
         def mark_dispatched():
             nonlocal dispatched
             dispatched = True
-            self._mark_request_dispatched(tokenized_obj.rid, state, dispatch_ready)
+            try:
+                self._mark_request_dispatched(tokenized_obj.rid, state, dispatch_ready)
+            finally:
+                if dispatch_ready is not None:
+                    dispatch_ready.set()
+
+        def on_encoder_error(error):
+            # A failed enqueue has no scheduler wait entry to reject.
+            if dispatched:
+                self._schedule_encoder_dispatch_error(error)
 
         try:
             prepared_mm_items = (
@@ -2205,6 +2214,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
             time_stats = tokenized_obj.time_stats
             tokenized_obj.wrap_pickle_fields()
+            dispatch_ready = self._start_prepared_encoder_dispatch(
+                tokenized_obj, on_encoder_error
+            )
             send_future = self._dispatch_to_scheduler(tokenized_obj)
             try:
                 tokenized_obj.time_stats = time_stats
@@ -2219,11 +2231,34 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
         finally:
             if not dispatched:
+                if dispatch_ready is not None:
+                    dispatch_ready.set()
                 for pointer in pending_handles:
                     pointer.close_and_unlink()
                 self.cuda_vmm_feature_transport.cancel_for_dispatch(prepared_mm_items)
                 self.positional_embeds_transport.cancel_for_dispatch(prepared_embeds)
                 self._cancel_cuda_ipc_features((tokenized_obj,))
+
+    def _start_prepared_encoder_dispatch(
+        self, tokenized_obj, on_dispatch_error
+    ) -> Optional[threading.Event]:
+        """Dispatch each prepared child only after its final RID and abort gate."""
+        if (
+            not get_disagg().language_only
+            or get_disagg().encoder_transfer_backend
+            not in ["zmq_to_scheduler", "mooncake"]
+        ):
+            return None
+        state = self.rid_to_state.get(tokenized_obj.rid)
+        if state is None or state.obj.need_wait_for_mm_inputs is not True:
+            return None
+        return self.mm_receiver.dispatch_encode_request(
+            state.obj,
+            time_stats_json=state.time_stats.encode_json()
+            if self.enable_trace
+            else None,
+            on_dispatch_error=on_dispatch_error,
+        )
 
     def _drop_aborted_before_dispatch(self, tokenized_objs):
         """Return *tokenized_objs* without the requests aborted before dispatch.
@@ -4827,19 +4862,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "zmq_to_scheduler",
                     "mooncake",
                 ]:
-                    time_stats_json = None
-                    if self.enable_trace:
-                        state = self.rid_to_state.get(obj.rid)
-                        if state is not None:
-                            time_stats_json = state.time_stats.encode_json()
-
-                    dispatch_ready = self.mm_receiver.send_encode_request(
-                        obj,
-                        time_stats_json=time_stats_json,
-                        on_dispatch_error=self._schedule_encoder_dispatch_error,
+                    # Tokenization consumes cached children, not the batch parent.
+                    # Prepare now; n>1 assigns new RIDs before _send_one_request.
+                    subs = (
+                        [obj]
+                        if obj.is_single
+                        else [obj[i] for i in range(obj.batch_size)]
                     )
-                    if dispatch_ready is not None:
-                        self.encoder_dispatch_ready[obj.rid] = dispatch_ready
+                    for sub in subs:
+                        self.mm_receiver.prepare_encode_request(sub)
             else:
                 obj.need_wait_for_mm_inputs = False
 
