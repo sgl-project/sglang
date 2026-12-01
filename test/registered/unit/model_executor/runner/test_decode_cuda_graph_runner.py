@@ -26,6 +26,7 @@ server is constructed.
 import os
 import tempfile
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
@@ -292,6 +293,91 @@ class TestPrePlannedReplayRestage(CustomTestCase):
         # SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS on
         runner._restage_skip, runner._staged_inputs = True, None
         return runner
+
+    def test_full_load_metadata_reads_the_fresh_registry_inputs(self):
+        from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import (
+            GraphMetadataPhaseAdapter,
+            GraphOwner,
+            GraphOwnerRegistry,
+            GraphReplayPreparation,
+        )
+        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
+            CudaGraphBufferRegistry,
+            GraphSlot,
+        )
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        for plugin in (False, True):
+            with self.subTest(plugin=plugin):
+                runner = self._runner(["forward"])
+                runner.capture_bs = [2]
+                runner._restage_skip = False
+                runner.enable_two_batch_overlap = False
+                runner.model_runner.hisparse_coordinator = None
+                runner._validate_capture_hidden_mode = lambda fb: None
+                runner._take_early_verify_metadata = lambda *a, **kw: False
+                runner._glue_key = lambda *key: key
+                runner._resolve_logits_variant = lambda *a, **kw: None
+                runner._replay_pads_rows = lambda **kw: False
+                registry = CudaGraphBufferRegistry(
+                    device=torch.device("cpu"), max_bs=2, max_num_tokens=4
+                )
+                slot = registry.register_slot(
+                    GraphSlot("input_ids", lambda bs, tokens: (tokens,), torch.int64),
+                    bind=runner.buffers.input_ids,
+                )
+                runner.buffer_registry = registry
+                seen = []
+
+                def prepare():
+                    seen.append(slot.buffer.clone())
+
+                runner._init_replay_attn_metadata = lambda *a, **kw: prepare()
+                if plugin:
+
+                    class Adapter(GraphMetadataPhaseAdapter):
+                        def replay_prepare(self, phase, stock):
+                            return GraphReplayPreparation(prepare_metadata=prepare)
+
+                    owners = runner._dspark_graph_owners = GraphOwnerRegistry()
+                    shape_key = runner._make_graph_key(2, None, None)
+                    key = runner._dspark_graph_key(shape_key)
+                    owners.register(key, GraphOwner("plugin", None, Adapter()))
+                    owners.select(key)
+                    hidden = torch.zeros(4, 2)
+                    owners.captured(key, hidden)
+                    owners.active_owner = "plugin"
+                    runner.backend = SimpleNamespace(
+                        captured_output=lambda key: SimpleNamespace(
+                            hidden_states=hidden
+                        )
+                    )
+                    runner._dspark_metadata_phases = {
+                        shape_key: runner._graph_metadata_phase(key, object(), None)
+                    }
+                batch = SimpleNamespace(
+                    needs_forward_metadata_init=lambda: True,
+                    batch_size=2,
+                    input_ids=torch.arange(4),
+                    positions=torch.arange(4),
+                    input_embeds=None,
+                    forward_mode=ForwardMode.DECODE,
+                )
+                # A stock replay must not enter plugin preparation machinery.
+                guard = (
+                    nullcontext()
+                    if plugin
+                    else mock.patch.object(
+                        mod,
+                        "GraphReplayPreparation",
+                        side_effect=AssertionError("plugin prep"),
+                    )
+                )
+                with guard:
+                    for value in (7, 31):
+                        batch.input_ids.fill_(value)
+                        runner.load_batch(batch)
+                        self.assertEqual(seen[-1].tolist(), [value] * 4)
 
     def test_replay_copies_unless_the_full_load_staged_the_same_inputs(self):
         import torch
