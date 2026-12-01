@@ -35,6 +35,8 @@ concurrency:
 jobs:
   # Like the other AMD PR workflows, every test job needs `run-ci` on a non-draft
   # PR. Without it the gate passes with opted-in=false and the test jobs skip.
+  # A `labeled` run tests only for the label just added, or for everything
+  # when that label is `run-ci`; any other label would rerun the GPU jobs.
   call-gate:
     uses: ./.github/workflows/pr-gate.yml
     secrets: inherit
@@ -70,11 +72,12 @@ jobs:
   mori-gemm-ar:
     needs: [call-gate, check-changes]
     if: |
-      always() && needs.call-gate.result == 'success' && needs.call-gate.outputs.opted-in != 'false' && (
+      !cancelled() && needs.call-gate.result == 'success' && needs.call-gate.outputs.opted-in != 'false' && (
         github.event_name == 'workflow_dispatch' ||
-        needs.check-changes.outputs.gemm_ar == 'true' ||
-        (github.event.action == 'labeled' && github.event.label.name == 'run-mori-gemm-ar') ||
-        (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-mori-gemm-ar'))
+        github.event.label.name == 'run-mori-gemm-ar' ||
+        ((github.event.action != 'labeled' || github.event.label.name == 'run-ci') && (
+          needs.check-changes.outputs.gemm_ar == 'true' ||
+          contains(github.event.pull_request.labels.*.name, 'run-mori-gemm-ar')))
       )
     runs-on: linux-mi35x-gpu-8
     timeout-minutes: 60
@@ -123,8 +126,9 @@ jobs:
     if: |
       needs.call-gate.outputs.opted-in != 'false' && (
         github.event_name == 'workflow_dispatch' ||
-        (github.event.action == 'labeled' && github.event.label.name == 'run-mori-pd') ||
-        (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-mori-pd'))
+        github.event.label.name == 'run-mori-pd' ||
+        ((github.event.action != 'labeled' || github.event.label.name == 'run-ci') &&
+          contains(github.event.pull_request.labels.*.name, 'run-mori-pd'))
       )
     runs-on: linux-mi35x-gpu-8.fabric
     timeout-minutes: 90
@@ -169,8 +173,9 @@ jobs:
     if: |
       needs.call-gate.outputs.opted-in != 'false' && (
         github.event_name == 'workflow_dispatch' ||
-        (github.event.action == 'labeled' && github.event.label.name == 'run-mori-hicache') ||
-        (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'run-mori-hicache'))
+        github.event.label.name == 'run-mori-hicache' ||
+        ((github.event.action != 'labeled' || github.event.label.name == 'run-ci') &&
+          contains(github.event.pull_request.labels.*.name, 'run-mori-hicache'))
       )
     runs-on: linux-mi35x-gpu-8
     timeout-minutes: 120
