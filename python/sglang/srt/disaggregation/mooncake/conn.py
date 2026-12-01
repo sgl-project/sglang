@@ -113,6 +113,8 @@ _REPLICATED_STATE_TYPES = frozenset(
         StateType.QSA_COMPRESSED,
         StateType.DRAFT_RING,
         StateType.REQUEST_ROW,
+        StateType.DSA,
+        StateType.DSA_TAIL,
     }
 )
 
@@ -2833,6 +2835,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         or rc
                     )
             elif st == StateType.DSA_TAIL:
+                has_heterogeneous_attn_tp_tail = (
+                    target_rank_registration_info is not None
+                    and self.attn_tp_size
+                    != target_rank_registration_info.dst_attn_tp_size
+                )
+                if has_heterogeneous_attn_tp_tail and not should_send_replicated_state(
+                    src_attn_tp_size=self.attn_tp_size,
+                    dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
+                    local_tp_rank_in_group=self.kv_args.engine_rank % self.attn_tp_size,
+                ):
+                    continue
                 rc = (
                     self._send_slot_state(
                         req,
@@ -2859,7 +2872,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 # Identical on every prefill rank that writes one decode rank: one
                 # region per entry, no head slicing, one elected sender.
-                is_replicated_state = st in _REPLICATED_STATE_TYPES
+                # Page-sharded DSA KV still owns disjoint pages per rank, so never skip it.
+                is_replicated_state = st in _REPLICATED_STATE_TYPES and not (
+                    st == StateType.DSA and get_parallel().enable_kv_cache_sharding
+                )
                 has_heterogeneous_attn_tp = (
                     target_rank_registration_info is not None
                     and self.attn_tp_size
