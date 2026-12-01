@@ -47,7 +47,7 @@ pub(super) struct RetirementRegistry {
     ops: Mutex<HashMap<String, Operation>>,
     /// Published after the embedded scheduler finishes configuring its owners.
     /// Until then, wait-mode requests fail closed.
-    scope_error: RwLock<Option<String>>,
+    scope_error: RwLock<Option<&'static str>>,
 }
 
 impl RetirementRegistry {
@@ -75,7 +75,7 @@ impl Default for RetirementRegistry {
         Self {
             ops: Mutex::new(HashMap::new()),
             scope_error: RwLock::new(Some(
-                "cancellation retirement capability has not been published by the scheduler".into(),
+                "cancellation retirement capability has not been published by the scheduler",
             )),
         }
     }
@@ -107,7 +107,7 @@ impl CoreHandle {
             ));
         }
         if let Some(reason) = self.retirement_scope_error() {
-            return Err(CoreError::Unimplemented(reason));
+            return Err(CoreError::Unimplemented(reason.into()));
         }
 
         let rx = {
@@ -192,8 +192,10 @@ impl CoreHandle {
     }
 
     pub(crate) fn set_cancel_retirement_scope(&self, verdict: &str) {
-        *self.inner.retirements.scope_error.write().unwrap() =
-            (!verdict.is_empty()).then(|| scheduler_retirement_reason(verdict).to_owned());
+        *self.inner.retirements.scope_error.write().unwrap() = (!verdict.is_empty()).then(|| {
+            scheduler_retirement_reason(verdict)
+                .unwrap_or("the scheduler reported an unsupported cancellation retirement scope")
+        });
     }
 
     #[cfg(test)]
@@ -227,29 +229,21 @@ impl CoreHandle {
             .unwrap_or(0)
     }
 
-    fn retirement_scope_error(&self) -> Option<String> {
-        if let Some(error) = self.inner.retirements.scope_error.read().unwrap().as_ref() {
-            return Some(error.clone());
+    fn retirement_scope_error(&self) -> Option<&'static str> {
+        if let Some(reason) = *self.inner.retirements.scope_error.read().unwrap() {
+            return Some(reason);
         }
         if self.inner.multimodal {
-            return Some(
-                "cancellation retirement receipts do not support multimodal models".into(),
-            );
+            return Some("cancellation retirement receipts do not support multimodal models");
         }
         if self.inner.is_disaggregation {
-            return Some(
-                "cancellation retirement receipts do not support disaggregated serving".into(),
-            );
+            return Some("cancellation retirement receipts do not support disaggregated serving");
         }
         if self.inner.metadata.deployment_info.dp_size > 1 {
-            return Some(
-                "cancellation retirement receipts do not support distributed DP serving".into(),
-            );
+            return Some("cancellation retirement receipts do not support distributed DP serving");
         }
         if !self.inner.peer_endpoints.is_empty() {
-            return Some(
-                "cancellation retirement receipts do not support multi-rank peer fan-out".into(),
-            );
+            return Some("cancellation retirement receipts do not support multi-rank peer fan-out");
         }
         None
     }
@@ -316,9 +310,7 @@ impl CoreHandle {
 
         // Already accepted: do not send legacy Abort first — its priority lane
         // can remove the request before the independent receipt observer runs.
-        let mut hash = DefaultHasher::new();
-        scheduler_cancellation_id.hash(&mut hash);
-        let jitter = hash.finish();
+        let mut jitter = None;
         let mut retry_ms = INITIAL_RETRY_DELAY_MS;
         let (correlation, bytes) = loop {
             let correlation = Rid::new();
@@ -334,6 +326,11 @@ impl CoreHandle {
                 // Retry a full ring or lost response. A closed Intake inbox
                 // is terminal. Retain the captured RID and scheduler key.
                 Err(CoreError::Overloaded(_)) | Ok(None) => {
+                    let jitter = *jitter.get_or_insert_with(|| {
+                        let mut hash = DefaultHasher::new();
+                        scheduler_cancellation_id.hash(&mut hash);
+                        hash.finish()
+                    });
                     let half = retry_ms / 2;
                     tokio::time::sleep(Duration::from_millis(half + jitter % (half + 1))).await;
                     retry_ms = (retry_ms * 2).min(MAX_RETRY_DELAY_MS);
@@ -371,14 +368,18 @@ impl CoreHandle {
                 Err(CoreError::Unimplemented(if output.reason.is_empty() {
                     "cancellation retirement is unsupported for this configuration".into()
                 } else {
-                    scheduler_retirement_reason(&output.reason).to_owned()
+                    scheduler_retirement_reason(&output.reason)
+                        .map(str::to_owned)
+                        .unwrap_or(output.reason)
                 }))
             }
             CancellationRetirementStatus::Unknown => {
                 Err(CoreError::FailedPrecondition(if output.reason.is_empty() {
                     "cancellation retirement is unknown".into()
                 } else {
-                    scheduler_retirement_reason(&output.reason).to_owned()
+                    scheduler_retirement_reason(&output.reason)
+                        .map(str::to_owned)
+                        .unwrap_or(output.reason)
                 }))
             }
         }
@@ -428,8 +429,8 @@ impl CoreHandle {
     }
 }
 
-fn scheduler_retirement_reason(reason: &str) -> &str {
-    match reason {
+fn scheduler_retirement_reason(reason: &str) -> Option<&'static str> {
+    Some(match reason {
         "feature_disabled" => DISABLED,
         "distributed_scheduler" => "cancellation retirement requires one scheduler rank",
         "disaggregated_scheduler" => "cancellation retirement requires unified serving",
@@ -453,8 +454,8 @@ fn scheduler_retirement_reason(reason: &str) -> &str {
         "too_many_waiters" => "too many callers are already waiting on this cancellation",
         "operation_conflict" => "the cancellation is already bound to a different request instance",
         "receipt_expired" => "the scheduler's cancellation receipt expired",
-        _ => reason,
-    }
+        _ => return None,
+    })
 }
 
 fn retirement_expired() -> CoreError {

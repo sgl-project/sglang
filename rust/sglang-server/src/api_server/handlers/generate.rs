@@ -759,11 +759,12 @@ impl Generations {
         let Some(group) = entries.get(public_rid) else {
             return Err(CaptureError::NotFound);
         };
-        if group.len() != 1 {
-            return Err(CaptureError::Ambiguous);
+        let mut requests = group.keys();
+        match (requests.next(), requests.next()) {
+            (Some(rid), None) => Ok(CapturedGeneration { rid: rid.clone() }),
+            (Some(_), Some(_)) => Err(CaptureError::Ambiguous),
+            _ => Err(CaptureError::NotFound),
         }
-        let (rid, _) = group.iter().next().expect("len checked");
-        Ok(CapturedGeneration { rid: rid.clone() })
     }
 
     /// Cancel a still-pending admission for `rid` without aborting accepted

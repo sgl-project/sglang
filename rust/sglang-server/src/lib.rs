@@ -490,7 +490,7 @@ impl Server {
     /// [`HttpLayer`]), `generate_hook` adds the package's keys to native
     /// `/generate` frames (see [`GenerateHook`]), `generate_validator`
     /// refuses generations from every ingress (see [`GenerateValidator`]),
-    /// `abort_hook` is told of every abort that names live requests (see
+    /// `abort_hook` receives named cancellation notifications (see
     /// [`AbortHook`]), and `server_info_state_keys` names the package
     /// scheduler's own `internal_state` fields, which `/server_info` reports
     /// as the scheduler set them; a name it already reports, or one given

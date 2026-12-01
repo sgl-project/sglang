@@ -1103,16 +1103,6 @@ impl SglangService for GrpcService {
                     "wait_for_retirement_ms requires an exact rid, not abort_all",
                 ));
             }
-            if request.cancellation_id.is_empty() || request.cancellation_id.len() > 128 {
-                return Err(Status::invalid_argument(
-                    "wait_for_retirement_ms requires a nonempty cancellation_id of at most 128 UTF-8 bytes",
-                ));
-            }
-            if wait_ms > 30_000 {
-                return Err(Status::invalid_argument(
-                    "wait_for_retirement_ms must be <= 30000",
-                ));
-            }
             let outcome = self
                 .core
                 .abort_and_wait(&request.rid, &request.cancellation_id, wait_ms)

@@ -120,12 +120,13 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Block size (in MB) for sequential checkpoint prefetch reads that warm the OS page cache before workers load weights via mmap</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>16</code></td>
     </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable the experimental per-request retirement wait for native gRPC <code>Abort</code> and Python HTTP <code>/abort_request</code> on supported single-rank deployments. Set before startup.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
 </tbody>
 </table>
-
-### Cancellation retirement receipts
-
-`SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS` defaults to `false`. Set it to `true` before server startup to enable the experimental, bounded per-request retirement receipt path on a single scheduler rank. See [Cancel a request and wait for retirement](/docs/basic_usage/native_api#cancel-a-request-and-wait-for-retirement) for the API, supported configurations and completion boundary.
 
 ## Performance Tuning
 

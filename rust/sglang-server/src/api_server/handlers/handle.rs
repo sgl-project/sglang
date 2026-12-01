@@ -57,8 +57,7 @@ pub(crate) struct CoreConfig {
     /// A model package's admission check, run on every client generation
     /// before media prefetch.
     pub(crate) generate_validator: Option<Arc<dyn GenerateValidator>>,
-    /// A model package's hook, told of every abort that names live requests
-    /// ([`CoreHandle::abort`]).
+    /// A model package's named cancellation hook (see [`AbortHook`]).
     pub(crate) abort_hook: Option<Arc<dyn AbortHook>>,
 }
 
