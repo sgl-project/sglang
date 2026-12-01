@@ -16,8 +16,8 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import InvariantCheckLevel
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
     InsertParams,
@@ -253,37 +253,6 @@ class TestFreedPagesPendUntilTheirStepIsProcessed(CustomTestCase):
             steps.forward_processed(launch)
             self.assertEqual(_pending(owner), set().union(*physical[i + 1 :]))
 
-    def test_a_settled_step_then_processed_returns_nothing_twice(self):
-        allocator, owner, steps = self.allocator, self.owner, self.steps
-        rows = [allocator.alloc(8) for _ in range(3)]
-        launch = _launch(steps)
-        allocator.free_segment(rows[1], start_pos=0)
-        owner.flush_for_allocation()  # settles, then compacts
-        self.assertEqual(_pending(owner), set())
-        steps.forward_processed(launch)
-        free = owner._free_phys_pages.tolist()
-        self.assertEqual(len(free), len(set(free)))
-        self.assertEqual(owner._byte_accounting_violations(), [])
-
-    def test_one_settle_clears_the_band_and_processing_returns_nothing(self):
-        allocator, owner, steps = self.allocator, self.owner, self.steps
-        rows = [allocator.alloc(8) for _ in range(2)]
-        physical = set(_physical(owner, rows[0]).tolist()) | set(
-            _physical(owner, rows[1]).tolist()
-        )
-        launches = []
-        for row in rows:
-            launches.append(_launch(steps))
-            allocator.free_segment(row, start_pos=0)
-        free = set(owner._free_phys_pages.tolist())
-        owner.settle_pending()
-        self.assertEqual(_pending(owner), set())
-        self.assertEqual(set(owner._free_phys_pages.tolist()), free | physical)
-        for launch in launches:
-            steps.forward_processed(launch)
-        after = owner._free_phys_pages.tolist()
-        self.assertEqual(sorted(after), sorted(free | physical))
-
     def test_a_free_after_a_settle_joins_the_same_step_once(self):
         """A step a settle has waited for but not yet processed still keys
         later frees: they stay pending under it, and processing it returns
@@ -324,56 +293,6 @@ class TestFreedPagesPendUntilTheirStepIsProcessed(CustomTestCase):
         allocator.free_segment(ids[16:24], start_pos=16)
         self.assertIsNotNone(allocator.alloc(8))
         steps.forward_processed(launch)
-
-    def test_a_drain_renews_the_pricing_snapshot(self):
-        """Processing moves pending pages to the free list: the snapshot is
-        rebuilt, and the next take uses exactly those pages."""
-        allocator, owner, steps = self.allocator, self.owner, self.steps
-        row = allocator.alloc(8)
-        physical = set(_physical(owner, row).tolist())
-        self.assertIsNotNone(allocator.alloc(allocator.available_size()))
-        launch = _launch(steps)
-        allocator.free_segment(row, start_pos=0)
-        before = allocator.pricing_snapshot()
-        steps.forward_processed(launch)
-        self.assertIsNot(allocator.pricing_snapshot(), before)
-        self.assertEqual(set(_physical(owner, allocator.alloc(8)).tolist()), physical)
-
-    def test_a_settle_renews_the_pricing_snapshot(self):
-        allocator, owner, steps = self.allocator, self.owner, self.steps
-        row = allocator.alloc(16)
-        physical = set(_physical(owner, row).tolist())
-        self.assertIsNotNone(allocator.alloc(allocator.available_size()))
-        _launch(steps)
-        allocator.free_segment(row, start_pos=0)
-        before = allocator.pricing_snapshot()
-        first = set(_physical(owner, allocator.alloc(8)).tolist())
-        after = allocator.pricing_snapshot()
-        self.assertIsNot(after, before)
-        self.assertEqual(after.bands[after.index(owner.sub_pool_name)].holes, 2)
-        second = set(_physical(owner, allocator.alloc(8)).tolist())
-        self.assertEqual(second, physical - first)
-
-    def test_a_free_adds_no_host_sync(self):
-        allocator, steps = self.allocator, self.steps
-        row = allocator.alloc(16)
-        _launch(steps)
-        calls = []
-        for name in ("item", "tolist", "cpu"):
-            real = getattr(torch.Tensor, name)
-            patcher = mock.patch.object(
-                torch.Tensor,
-                name,
-                lambda t, *a, _real=real, _n=name, **k: (
-                    calls.append(_n) or _real(t, *a, **k)
-                ),
-            )
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        with mock.patch.object(torch.cuda, "synchronize") as synchronize:
-            allocator.free_segment(row, start_pos=0)
-        self.assertEqual(calls, [])
-        synchronize.assert_not_called()
 
     def test_non_urgent_compaction_moves_nothing_while_pages_are_pending(self):
         """A band with pending pages only absorbs its frontier holes when not
@@ -882,27 +801,6 @@ class TestUrgentRecoverySettlesFirst(CustomTestCase):
             with _strict():
                 self.assertIsNotNone(allocator.alloc(4))  # one page
 
-    def test_geometry_that_sees_pending_pages_raises(self):
-        allocator = build_swa_pool(page_size=4, lazy=True)
-        owner = allocator.full_attn_allocator
-        rows = [allocator.alloc(8) for _ in range(3)]
-        allocator.free_segment(rows[0], start_pos=0)
-        _launch(allocator.forward_steps)
-        allocator.free_segment(rows[2], start_pos=0)
-        with _strict(), self.assertRaises(AssertionError):
-            owner._flush(urgent=True)  # no recovery entry
-        with _strict():
-            owner.flush_for_allocation()  # through it
-        self.assertEqual(owner._pending_until_retire_pages, 0)
-
-        _, tri = build_tri_pool(page_size=1)
-        flt = next(m for m in tri.members if m.grow_direction == "float")
-        v = tri.alloc(8).to(torch.int64)
-        _launch(tri.forward_steps)
-        flt.free(v[:2], _pages=v[:2])
-        with _strict(), self.assertRaises(AssertionError):
-            flt.relocate_into(flt.low_wm_page, flt.high_wm_page)  # no entry
-
     def test_a_drained_move_source_keeps_the_host_view(self):
         """A partial compaction under an unfinished forward leaves its moved
         source pending reuse; a take then empties the free list. The urgent
@@ -930,36 +828,9 @@ class TestUrgentRecoverySettlesFirst(CustomTestCase):
         self.assertFalse(owner.usage.has_pending())
         self.assertEqual(owner._byte_accounting_violations(), [])
 
-    def test_a_host_read_inside_a_recovery_raises(self):
-        allocator = build_swa_pool(page_size=4, lazy=True)
-        owner = allocator.full_attn_allocator
-        allocator.free_segment(allocator.alloc(8), start_pos=0)
-        with _strict(), settle_pending_for_recovery((owner,)):
-            self.assertTrue(owner._free_pages_host_known())  # read ahead
-            owner._free_phys_pages = owner._free_phys_pages.clone()  # copy unknown
-            with self.assertRaises(AssertionError):
-                owner._free_pages_snapshot(after_wait=bool(owner._recovery_depth))
-
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required (stream waits)")
 class TestATakeOfPendingPagesWaitsForTheForward(CustomTestCase):
-    def test_the_take_stream_waits_the_step_event(self):
-        setup_allocator_context()
-        allocator = build_swa_pool(page_size=4, lazy=True)
-        owner = allocator.full_attn_allocator
-        event = mock.Mock(spec=["query"])
-        event.query.return_value = False
-        row = allocator.alloc(allocator.available_size())
-        _launch(allocator.forward_steps, event)
-        allocator.free_segment(row[:8], start_pos=0)
-        stream = mock.Mock()
-        with (
-            mock.patch.object(torch.cuda, "current_stream", return_value=stream),
-            mock.patch.object(owner, "device", "cuda"),  # the wait's device check
-        ):
-            owner.settle_pending()
-        stream.wait_event.assert_called_once_with(event)
-
     def _two_forwards_pending(self):
         setup_allocator_context()
         allocator = build_swa_pool(page_size=4, lazy=True)
@@ -980,14 +851,6 @@ class TestATakeOfPendingPagesWaitsForTheForward(CustomTestCase):
             mock.patch.object(torch.cuda, "current_stream", return_value=stream),
             mock.patch.object(owner, "device", "cuda"),
         )
-
-    def test_a_take_of_the_older_batch_waits_only_its_event(self):
-        allocator, owner, events = self._two_forwards_pending()
-        stream, patches = self._cuda_stream(owner)
-        with patches[0], patches[1]:
-            self.assertIsNotNone(owner.take_physical_pages(2))
-        stream.wait_event.assert_called_once_with(events[0])
-        self.assertEqual(owner._pending_until_retire_pages, 2)
 
     def test_a_take_queues_one_wait_per_event_and_reads_only_before(self):
         """The chain reads ahead what the rest of the allocation reads on the

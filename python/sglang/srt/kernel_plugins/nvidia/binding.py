@@ -37,7 +37,6 @@ from sglang.kernels.plugin_kernels.nvidia.spec import (
     BuiltMegakernel,
     Feature,
     MegakernelSpec,
-    PostVerifyStrategy,
     SpeculativeRuntimeHooks,
     Step,
     SupportsDecodeTensorEntry,
@@ -72,6 +71,7 @@ from sglang.srt.runtime_context import (
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
+    from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.layers.attention.graph_variants import AttentionGraphVariants
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -263,6 +263,9 @@ class KvPoolView:
 
     def get_swa_key_buffer_radix(self, layer_id: int) -> torch.Tensor:
         return self.pool.get_swa_key_buffer_radix(layer_id)
+
+    def get_swa_key_layout(self) -> KVLayout:
+        return self.pool.get_swa_key_layout()
 
     def get_swa_key_page_size(self) -> int:
         return self.pool.get_swa_key_page_size()
@@ -1156,12 +1159,11 @@ def bind_speculative_runtime_hooks(
     model: torch.nn.Module,
     defaults: SpeculativeRuntimeHooks,
 ) -> SpeculativeRuntimeHooks:
-    """Resolve target-side speculative strategies once at the binding boundary.
+    """Resolve the target-side speculative runtime hooks once, at binding.
 
-    The caller's stock strategies are returned by identity when the runtime master
+    The caller's stock hooks are returned by identity when the runtime master
     switch is off or the built provider has no factory. Provider presence must agree
-    across ranks before any rank can call it. The provider may change the local key
-    builder, but the runtime-owned verification runner cannot be replaced.
+    across ranks before any rank can call it.
     """
     if not envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get():
         return defaults
@@ -1180,12 +1182,8 @@ def bind_speculative_runtime_hooks(
         raise TypeError(
             "speculative runtime hooks factory must return SpeculativeRuntimeHooks"
         )
-    if not isinstance(hooks.post_verify, PostVerifyStrategy):
-        raise TypeError("post_verify must be a PostVerifyStrategy")
-    if hooks.post_verify.run is not defaults.post_verify.run:
-        raise ValueError("a provider cannot replace the runtime post-verify runner")
-    if not callable(hooks.post_verify.local_keys):
-        raise TypeError("post_verify.local_keys must be callable")
+    if not callable(hooks.local_keys):
+        raise TypeError("local_keys must be callable")
     return hooks
 
 
@@ -1608,7 +1606,11 @@ def megakernel_can_run_graph(
     model: torch.nn.Module, forward_batch: ForwardBatch
 ) -> bool:
     installed = _installed(model)
-    if installed is None or not _decode_entry_kind(installed.built):
+    if (
+        installed is None
+        or installed.tensor_entry is None
+        or not _decode_entry_kind(installed.built)
+    ):
         return True
     return installed.tensor_entry.can_run_graph(installed.built, forward_batch)
 
