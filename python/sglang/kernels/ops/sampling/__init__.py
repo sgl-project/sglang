@@ -49,6 +49,13 @@ register_op(
     target="sglang.kernels.ops.sampling.verify_penalties:apply_verify_penalties",
 )
 register_op(
+    "sampling.verify_topp_chain",
+    KernelBackend.JIT,
+    # Thread-block clusters and distributed shared memory.
+    spec.CUDA_SM90_PLUS,
+    target="sglang.kernels.ops.sampling.verify_topp_chain:verify_topp_chain_sample",
+)
+register_op(
     "sampling.accumulate_penalty_counts",
     KernelBackend.JIT,
     spec.CUDA_ONLY,
