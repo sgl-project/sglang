@@ -122,7 +122,7 @@ _Q38_ATTN_GATE_V2 = get_bool_env_var("Q38_ATTN_GATE_V2", "False")
 _Q38_QSA_PDL_INDEX = get_bool_env_var("Q38_QSA_PDL_INDEX", "False")
 _Q38_QSA_KV_PRESTORE = get_bool_env_var("SGLANG_QSA_QPF_KV_PRESTORE", "False")
 _Q38_MK_MTP = get_bool_env_var("SGLANG_Q38C_MK_MTP", "False")
-# K14: in the MTP draft extend, only each request's last accepted row (select_index) feeds the
+# In the MTP draft extend, only each request's last accepted row (select_index) feeds the
 # lm_head and the next draft step; the rows after attention run on those rows only.
 _K14_EXTEND_PRUNE = get_bool_env_var("SGLANG_K14_DRAFT_EXTEND_PRUNE", "False")
 _K14_LOGGED: set = set()
@@ -132,7 +132,7 @@ _QSA_TOPK_BRIDGE_LOGGED = [False]
 # SGLANG_PLE_PREFILL_FUSED_GATE: the prefill PLE gate after its reduction (scale, signed sqrt,
 # sigmoid, broadcast multiply by value) as one kernel (kernels/ops/elementwise/qwen4_gate.py).
 _PLE_PREFILL_FUSED_GATE = get_bool_env_var("SGLANG_PLE_PREFILL_FUSED_GATE", "False")
-# K46 (SGLANG_K46_PLE_TAIL): the breakable prefill PLE tail -- `gated_value + conv_output`, torch.where(valid),
+# SGLANG_K46_PLE_TAIL: the breakable prefill PLE tail -- `gated_value + conv_output`, torch.where(valid),
 # _pad_token_rows and the caller's torch.add(hidden, ., out=) -- as one pass with every BF16 rounding kept (bitwise).
 _K46_PLE_TAIL = get_bool_env_var("SGLANG_K46_PLE_TAIL", "False")
 _K46_PLE_TAIL_LOGGED = [False]
@@ -2669,7 +2669,7 @@ class Qwen4ExpAttentionDecoderLayer(
             and getattr(forward_batch, "_k14_attn_selected", False)
             and attn_output.shape[0] != gate.shape[0]
         ):
-            # K14: the backend attended only the select_index rows (SGLANG_K14_DRAFT_EXTEND_SELECT_ATTN).
+            # The backend attended only the select_index rows (SGLANG_K14_DRAFT_EXTEND_SELECT_ATTN).
             gate = gate.index_select(0, forward_batch.spec_info.select_index.to(torch.int64))
         if gate is not None and not gate_applied:
             if attn_output.is_cuda:

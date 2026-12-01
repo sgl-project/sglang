@@ -1645,7 +1645,7 @@ if _QSA_GROUPED4_VERIFY_PIPELINE_STAGES < 0:
         f"stage count, got {_QSA_GROUPED4_VERIFY_PIPELINE_STAGES}"
     )
 # The grouped4 kernels' grid is (requests, CTAs per request) and no tile, buffer or index depends
-# on the row count. K21: logits bit-identical to the per-row kernel up to 1024 rows (256 requests),
+# on the row count. Logits bit-identical to the per-row kernel up to 1024 rows (256 requests),
 # bf16 and fp8; larger batches keep the stock path. The verify path also needs
 # SGLANG_QSA_GROUPED_SCORE_MAX_REQUESTS (env) at or above the request count.
 _QSA_GROUPED4_VERIFY_MAX_ROWS = int(os.environ.get("SGLANG_QSA_GROUPED4_VERIFY_MAX_ROWS", "") or 1024)
@@ -1654,7 +1654,7 @@ _QSA_GROUPED4_VERIFY_MAX_ROWS = int(os.environ.get("SGLANG_QSA_GROUPED4_VERIFY_M
 # fp8 kernels it replaces); without it fp8 falls back to the per-group v7 kernel.
 QSA_K10_FP8_FAST = os.environ.get("SGLANG_QSA_K10_FP8_FAST", "0").strip() == "1"
 # CTAs per request of the fp8 grouped4 pipe/chain kernel (0: the bf16 setting). Same logits for
-# any value (each tile's GEMM and epilogue are unchanged); 64 measured fastest at B 61/80 on VR200.
+# any value (each tile's GEMM and epilogue are unchanged).
 _QSA_K10_FP8_CHAIN_CTAS = int(os.environ.get("SGLANG_QSA_K10_FP8_CHAIN_CTAS", "0") or 0)
 # SGLANG_QSA_K21_VSCORE=1 (default off): the fp8 grouped4 verify / draft-extend scorer runs
 # verify_score_k21.py's CuTe DSL tcgen05 kernel instead of the TileLang pipe kernel.

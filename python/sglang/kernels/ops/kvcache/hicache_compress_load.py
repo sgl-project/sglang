@@ -1,4 +1,4 @@
-"""HiCache compressed host pool: load-back entry points (C4 read path, c4/INTERFACE.md section 6).
+"""HiCache compressed host pool: load-back entry points.
 
 The decoder reads the compressed host slots in place (pinned, device-addressable) and writes the device KV / indexer
 pages, so it replaces the stock per-layer copy kernel at the same call site and keeps the per-layer overlap with the

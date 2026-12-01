@@ -42,10 +42,10 @@ FLAG_TANH = 2
 FLAG_WRITE_NORMED = 4
 FLAGS_DEFAULT = FLAG_DISCARD | FLAG_TANH
 _logged = False
-# K13: SGLANG_HC_BOUNDARY_KS_V4 = schedule variant bits of hc_boundary_ks4 (2 phase-2 partials by TMA, 8 tanh gate
+# SGLANG_HC_BOUNDARY_KS_V4 = schedule variant bits of hc_boundary_ks4 (2 phase-2 partials by TMA, 8 tanh gate
 # sigmoid compiled in, 16 relaxed counter polling); 0 keeps this module's kernel. Outputs are bitwise the same.
 _V4 = int(os.environ.get("SGLANG_HC_BOUNDARY_KS_V4", "0"))
-# K37: SGLANG_HC_BOUNDARY_K37 = variant bits of hc_boundary_k37 (K13 v10 + 32 epoch-banked counters / no exit
+# SGLANG_HC_BOUNDARY_K37 = variant bits of hc_boundary_k37 (the _V4 = 10 schedule + 32 epoch-banked counters / no exit
 # atomics, 1024 32-lane normed loads, 2048 split gated-mean epilogue); wins over _V4. Outputs are bitwise the same.
 # The counters advance by a launch epoch, so the workspace must only be used by launches in one stream order.
 _K37 = int(os.environ.get("SGLANG_HC_BOUNDARY_K37", "0"))
@@ -1184,7 +1184,7 @@ static_assert(kStageBytes + kStageSsBytes <= kWuEarly * kWBox2, "staging overlap
 constexpr int kCtrP = 0;
 constexpr int kCtrT = 8;
 constexpr int kCtrExit = 16;
-// K37 fast exit (variant bit 32): two counter banks picked by the launch epoch's parity. A launch uses bank
+// Fast exit (variant bit 32): two counter banks picked by the launch epoch's parity. A launch uses bank
 // epoch & 1 (P at +0, T at +8, arrive at +16); CTA 0 zeroes the other bank (the previous launch's, complete) and the
 // last CTA to arrive bumps the epoch, so nothing is left to reset at exit.
 constexpr int kCtrBank = 20;
@@ -1200,20 +1200,20 @@ constexpr int kVarP2T = 2;    // phase 2: partials staged into shared memory by 
 constexpr int kVarSwapD = 4;  // down MMA swap-AB: M = 128 W rows (3 tiles), N = 64 token rows
 constexpr int kVarTanh = 8;   // gate sigmoid fixed to the tanh form at compile time (caller passes FLAG_TANH)
 constexpr int kVarPoll = 16;  // counter waits: relaxed loads with a short backoff, then one acquire fence
-constexpr int kVarFast = 32;  // K37: epoch-banked counters, no exit fence / atomic / reset
-constexpr int kVarPreR = 64;  // K37: residual + gate totals (written >= 2 kernels back) loaded before the PDL wait
-// K37 lamport t exchange (needs kVarFast): t goes to a sentinel-filled buffer picked by the epoch parity and every CTA
+constexpr int kVarFast = 32;  // epoch-banked counters, no exit fence / atomic / reset
+constexpr int kVarPreR = 64;  // residual + gate totals (written >= 2 kernels back) loaded before the PDL wait
+// Fine-grained sync t exchange (needs kVarFast): t goes to a sentinel-filled buffer picked by the epoch parity and every CTA
 // polls the 64 x 320 t block it needs straight into its MMA operand (no t counter, release or TMA). The other buffer
 // is refilled with the sentinel during the launch (it belongs to the previous launch, complete).
 constexpr int kVarLamT = 128;
-constexpr int kVarLateDiscard = 256;  // K37: the L2 discard of consumed partials moves after barrier 2
-// K37: the epilogue's normed operand (R' x rstd x (1 + w), 64 rows x 64 cols x 4 branches) loads right after
-// barrier 1 and is normalized before the t exchange, instead of after barrier 2 (it is ~2.5 us of latency).
+constexpr int kVarLateDiscard = 256;  // the L2 discard of consumed partials moves after barrier 2
+// The epilogue's normed operand (R' x rstd x (1 + w), 64 rows x 64 cols x 4 branches) loads right after
+// barrier 1 and is normalized before the t exchange, instead of after barrier 2.
 constexpr int kVarEarlyXn = 512;
-// K37: the epilogue's normed operand loads with all 32 lanes (lane l: row l & 15, column half l >> 4) and the
+// The epilogue's normed operand loads with all 32 lanes (lane l: row l & 15, column half l >> 4) and the
 // upper half moves to lanes 0-15 by shuffle: half the load / normalize instructions per warp, same values.
 constexpr int kVarXn32 = 1024;
-// K37 (needs kVarXn32): lanes 16-31 take the second 8-column half of the gated mean (their TMEM values come from
+// Needs kVarXn32: lanes 16-31 take the second 8-column half of the gated mean (their TMEM values come from
 // lanes 0-15 by shuffle, their normed chunk is already theirs), so each lane computes 8 outputs instead of 16.
 constexpr int kVarEpiSplit = 2048;
 
@@ -1311,7 +1311,7 @@ SGL_DEVICE void st_relaxed_v4(void* p, uint4 v) {
                : "memory");
 }
 
-// bf16 0xFFFF is a NaN pattern cvt.rn.bf16.f32 never produces (its NaN is 0x7FFF): the lamport "not written" mark.
+// bf16 0xFFFF is a NaN pattern cvt.rn.bf16.f32 never produces (its NaN is 0x7FFF): the fine-grained sync "not written" mark.
 SGL_DEVICE bool no_sentinel(uint4 v) {
   const uint32_t w[4] = {v.x, v.y, v.z, v.w};
   bool ok = true;
@@ -1516,7 +1516,7 @@ __global__ __launch_bounds__(kThreads, 1) void hc_boundary_k37_kernel(
   constexpr bool kXn32 = (kVar & kVarXn32) != 0;
   constexpr bool kEpiSplit = (kVar & kVarEpiSplit) != 0;
   static_assert(!kEpiSplit || kXn32, "the split epilogue uses the 32-lane normed chunks");
-  static_assert(!kLamT || kFast, "the lamport t exchange needs the launch epoch");
+  static_assert(!kLamT || kFast, "the fine-grained sync t exchange needs the launch epoch");
   auto wait_ctr = [&](const int* c, int target) {
     if constexpr (kPoll) {
       wait_ge_relaxed(c, target);
@@ -2599,7 +2599,7 @@ def _workspace(device: torch.device):
             torch.zeros((MAX_ROWS, LOWRANK), dtype=torch.bfloat16, device=dev),
             torch.zeros(64 if _K37 else _CTR_SIZE, dtype=torch.int32, device=dev),
         )
-        if _K37:  # lamport t buffers (variant bit 128), sentinel 0xFFFF; the K37 launcher always takes them
+        if _K37:  # fine-grained sync t buffers (variant bit 128), sentinel 0xFFFF; the hc_boundary_k37 launcher always takes them
             ws = ws + (torch.full((2 * MAX_ROWS, LOWRANK), -1, dtype=torch.int16, device=dev).view(torch.bfloat16),)
         _workspaces[key] = ws
     return ws

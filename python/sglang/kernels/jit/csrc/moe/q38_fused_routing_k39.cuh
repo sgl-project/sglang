@@ -14,7 +14,7 @@
 // to Qwen3.8's softmax top-10 of 512 with NVFP4 quant, and for M <= 32 rows one
 // CTA builds the metadata from per-expert token bitmasks (no grid-wide counter).
 //
-// Bit-exactness contract (checked against the unfused chain by the H502 bench):
+// Bit-exactness contract (checked against the unfused chain):
 //   * Selection is FlashInfer 0.7.2's TopKRedType order: key =
 //     (cub-twiddled BF16 bits << 16) | (65535 - expert), largest first, so ties
 //     go to the smaller expert id and column k holds the k-th largest.
@@ -97,7 +97,7 @@ struct Params {
   int64_t x_stride;
   int32_t num_tokens;
   int32_t tile_tokens;
-  // K39 die-local split (cluster kernel only): experts 0-255 / 256-511 get separate metadata (local expert ids, own
+  // Die-local split (cluster kernel only): experts 0-255 / 256-511 get separate metadata (local expert ids, own
   // permuted row space); the fields above are half 0, the h1_* fields half 1. expanded_idx_to_permuted_idx is one
   // combined map: half-1 rows are offset by h1_row_offset (the half-0 GEMM2 rows), so one finalize reads both.
   int32_t split;
@@ -565,7 +565,7 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads)  //
   }
   if (warp_id < kExpertWarps && lane == 31) s_warp_sum[warp_id] = incl;
   __syncthreads();
-  // K39 split: each expert half scans only its own warps (half 1 starts its CTA / row space at 0).
+  // Die-local split: each expert half scans only its own warps (half 1 starts its CTA / row space at 0).
   const bool split = params.split != 0;
   const int scan_lo = split && warp_id >= kHalfWarps ? kHalfWarps : 0;
   const int base = static_cast<int>(__reduce_add_sync(
@@ -615,7 +615,7 @@ __global__ void __cluster_dims__(kCtas, 1, 1) __launch_bounds__(kThreads)  //
   asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
 }
 
-// kCtas x kThreads: the 33-512 row cluster's shape. 16 x 512 measured fastest on VR200 (H560 bench); a 16-CTA
+// kCtas x kThreads: the 33-512 row cluster's shape. 16 x 512 by default; a 16-CTA
 // cluster is non-portable, so a device that cannot run one gets the portable 8 x 1024 shape (same outputs).
 template <bool kUsePDL, int kCtas = 16, int kThreads = 512>
 struct Q38FusedRoutingK39Kernel {
@@ -730,7 +730,7 @@ struct Q38FusedRoutingK39Kernel {
     RuntimeCheck(cta_idx_xy_to_mn_limit.size(0) >= max_ctas, "q38_fused_routing_k39: CTA limit map too small");
     RuntimeCheck(num_non_exiting_ctas.size(0) >= 1 && total_num_padded_tokens.size(0) >= 1, "q38_fused_routing_k39: scalars");
     RuntimeCheck(num_tokens_per_expert.size(0) >= R::kNumExperts, "q38_fused_routing_k39: per-expert counts too small");
-    // K39: the split metadata is built by the 33-512 row cluster kernel only; each half sized as the full map.
+    // The die-local split metadata is built by the 33-512 row cluster kernel only; each half sized as the full map.
     RuntimeCheck(M > R::kMaxTokens, "q38_fused_routing_k39: the split needs 33-512 rows");
     RuntimeCheck(
         h1_permuted_idx_to_token_idx.size(0) >= max_ctas * tile_tokens + 1 && h1_cta_idx_xy_to_batch_idx.size(0) >= max_ctas &&

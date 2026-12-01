@@ -81,18 +81,18 @@ _QSA_UNION_OUT_ALIAS_LOGGED = [False]
 # Opt-in, read once. MTP draft decode: the native deferred lookup (SGLANG_Q38C_LOOKUP_NATIVE)
 # at any batch, not only one request; _qsa_fused_kv_prepare already resolves it per row.
 _QSA_MTP_LOOKUP_BATCHED = os.environ.get("SGLANG_ENABLE_QSA_MTP_LOOKUP_BATCHED", "0") == "1"
-# K14 (default off, read once): MTP draft decode steps on an FP8 pool read the borrowed selection
+# Default off, read once: MTP draft decode steps on an FP8 pool read the borrowed selection
 # straight from the pool (qsa/pool_decode.k14_mtp_lookup_pool_decode) instead of pack + trtllm.
 _K14_MTP_POOL_DECODE = os.environ.get("SGLANG_K14_MTP_POOL_DECODE", "0") == "1"
-# K14 (default 0 = off, read once): cap on the context tokens one union-prefill pack holds; larger batches
+# Default 0 = off, read once: cap on the context tokens one union-prefill pack holds; larger batches
 # are packed and attended in request groups (see _qsa_union_chunk_prefill). 2097152 = 2 GiB per BF16 K or V.
 _K14_UNION_PACK_MAX_TOKENS = int(os.environ.get("SGLANG_K14_UNION_PACK_MAX_TOKENS", "0") or 0)
-# K31 (default 0 = off, read once): cap in MiB on the BF16 K + V one chunk-prefill pack holds, on every
+# Default 0 = off, read once: cap in MiB on the BF16 K + V one chunk-prefill pack holds, on every
 # kernel path (union, TMA, stock). Past it the batch is packed and attended in request groups; see
 # _k31_grouped_chunk_prefill. 1024 = 512K context tokens at 2 KV heads x 256 dims.
 _K31_PACK_MAX_MB = int(os.environ.get("SGLANG_QSA_PREFILL_PACK_MAX_MB", "0") or 0)
 _K31_LOGGED: set = set()
-# K14 (default off, read once; needs SGLANG_K14_DRAFT_EXTEND_PRUNE=1 in the model): the MTP draft extend
+# Default off, read once; needs SGLANG_K14_DRAFT_EXTEND_PRUNE=1 in the model: the MTP draft extend
 # attends only each request's select_index row (qsa/pool_decode.k14_selected_rows_attend).
 _K14_EXTEND_SELECT = (
     os.environ.get("SGLANG_K14_DRAFT_EXTEND_SELECT_ATTN", "0") == "1"
@@ -2115,7 +2115,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             and not kv_prestored
             and qsa_pool_decode.k14_admits(rows, kc, q, width)
         ):
-            # K14: MTP draft decode read straight from the FP8 pool (no packed copy).
+            # MTP draft decode read straight from the FP8 pool (no packed copy).
             row_requests = metadata.row_req_pool_indices
             if row_requests is None:
                 row_requests = forward_batch.req_pool_indices
@@ -2374,7 +2374,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         return self._pad_extend_output(output, num_output_rows)
 
     def _k14_extend_selected(self, q, k, v, kc, vc, loc, layer, forward_batch, metadata, indices, rows):
-        """K14 (SGLANG_K14_DRAFT_EXTEND_SELECT_ATTN, with SGLANG_K14_DRAFT_EXTEND_PRUNE): write every row's new
+        """SGLANG_K14_DRAFT_EXTEND_SELECT_ATTN (with SGLANG_K14_DRAFT_EXTEND_PRUNE): write every row's new
         K/V, then attend only each request's select_index row (the one the lm_head and the next draft step
         read) over its valid selected tokens, read from the FP8 pool. Returns [B, QH*256] and marks the
         batch (forward_batch._k14_attn_selected) so the layer gathers the gate and the streams to those rows;
@@ -2527,10 +2527,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         max_q,
         out=None,
     ):
-        """K31 (SGLANG_QSA_PREFILL_PACK_MAX_MB=N, default off): a chunk prefill whose BF16 K + V pack
+        """SGLANG_QSA_PREFILL_PACK_MAX_MB=N (default off): a chunk prefill whose BF16 K + V pack
         would pass N MiB is packed and attended in consecutive request groups under N (a request is
         never split), so the pack peaks at max(N MiB, the longest request's) instead of the whole
-        batch's contexts (S9b: a 4.9M-token batch's 2 x 4.70 GiB pack ran the MTP draft extend OOM).
+        batch's contexts (a multi-million-token batch's pack can otherwise run the MTP draft extend out of memory).
 
         Bitwise to one pass: the pack copies per token; each kernel computes a (row, KV head) from its
         own request's packed rows only; and every group runs the kernel and tile the one-pass code
@@ -2661,7 +2661,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         """SGLANG_ENABLE_QSA_UNION_PREFILL: the stock pack, then row-group union attention on
         tcgen05 (qsa/union_prefill.py; not bitwise). None keeps the code below.
 
-        K14 (SGLANG_K14_UNION_PACK_MAX_TOKENS=N, default off): a batch whose contexts sum past N
+        SGLANG_K14_UNION_PACK_MAX_TOKENS=N (default off): a batch whose contexts sum past N
         tokens is packed and attended in consecutive request groups of at most N context tokens
         (a request is never split), so the BF16 pack peaks at N rows instead of every context of
         the batch. Bitwise to one pass: the pack is per token, the union groups are per request,
@@ -2748,7 +2748,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         if torch.cuda.is_current_stream_capturing():
             return None
         layer_kv = self.token_to_kv_pool.layer_router.read(layer.layer_id)
-        grouped = kv_max is not None  # a K14 request group of a batch that passed applies() whole
+        grouped = kv_max is not None  # a request group of a batch that passed applies() whole
         if kv_max is None:
             kv_max = max(sequence_lens, default=1)
         total_k = sum(sequence_lens)

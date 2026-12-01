@@ -282,7 +282,7 @@ def run(*, hidden_states, topk_output, quant_info, moe_kwargs: dict) -> Optional
     return [gemm2_out, weights, routed.metadata.expanded_idx_to_permuted_idx]
 
 
-# K39: one graph-stable body workspace per half and tactic, prepared once at the largest row count (512) and shared by
+# One graph-stable body workspace per half and tactic, prepared once at the largest row count (512) and shared by
 # every call and layer (the MoE layers run one after another on one stream). Both halves' GEMM2 fields are swapped for
 # two slices of one buffer, half 1 at row S0. Per-call workspaces would cost every breakable prefill graph segment
 # (one per layer) its own copy.
@@ -332,7 +332,7 @@ def _k39_workspaces(halves, tactic, tile_n, device, hidden):
 
 
 def _run_die_local(hidden_states, router_logits, quant_info, moe_kwargs, inputs, tactic, tile_n, ids, weights):
-    """K39: per-half metadata on the whole card, then the two expert halves' FC1+FC2 bodies on their dies' green
+    """Die-local split: per-half metadata on the whole card, then the two expert halves' FC1+FC2 bodies on their dies' green
     streams, both writing GEMM2 rows into one buffer (half 1 at row offset S0) that the unchanged finalize reads."""
     from sglang.kernels.ops.moe import q38_fused_routing as op
     from sglang.srt.layers.moe.moe_runner import k39_die_local

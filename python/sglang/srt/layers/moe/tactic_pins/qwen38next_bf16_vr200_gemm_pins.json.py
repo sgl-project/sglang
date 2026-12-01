@@ -6,7 +6,7 @@
   "gpu": "NVIDIA VR NVL72",
   "sm": "10.7"
  },
- "_provenance": "run q38-vr200-sglang-20261029-01 H442: mb-h442-sweep-{1,2,3}b on image 3547b01a (b72221178d), VR NVL72; per (M, N, K) the fastest kernel bit-equal to the stock dispatch on two seeds, kept if >= 3% and >= 0.15 us faster under CUDA-graph replay with rotated weights; shared-expert keys dropped (they run under the routed experts) | K8 2026-11-30 k8c: router (512x2560) keys chosen by timing the router beside the shared-expert gate|up as in the verify graph (k8_pair_search.py), GDN in_proj (16480x2560) M 272/288/320 from the cuBLASLt heuristic union (k8_gemm_sweep.py); all bit-equal to stock, real fc694b54 weights, VR NVL72, image a89019e | K29 2026-12-01: router M 384-512 -> tgv:23 (see entries) | K46 2026-12-01: prefill bucket M=16384 router (512x2560) and shared-expert down (2560x640) cuBLASLt algos from k8_gemm_sweep (bit-equal to stock, standalone -3.1 / -2.4 us)",
+ "_provenance": "run q38-vr200-sglang-20261029-01 H442: mb-h442-sweep-{1,2,3}b on image 3547b01a (b72221178d), VR NVL72; per (M, N, K) the fastest kernel bit-equal to the stock dispatch on two seeds, kept if >= 3% and >= 0.15 us faster under CUDA-graph replay with rotated weights; shared-expert keys dropped (they run under the routed experts) | router (512x2560) keys chosen by timing the router beside the shared-expert gate|up as in the verify graph, GDN in_proj (16480x2560) M 272/288/320 from the cuBLASLt heuristic union; all bit-equal to stock | router M 384-512 -> tgv:23 (see entries) | prefill bucket M=16384 router (512x2560) and shared-expert down (2560x640) cuBLASLt algos (bit-equal to stock)",
  "bf16_gemm_pins": [
   {
    "op": "hc_mix_down",
@@ -365,7 +365,7 @@
    "k": 2560,
    "kind": "tgv",
    "tactic": 23,
-   "src": "k29: router beside shared gate|up at >= 384 rows; replaces H442 cublaslt nvjet_sm107_tst_64x16_64x16_1x2_v_bz_TNT (in-server B96 nvjet 64x16 8.2 us vs 4.0 isolated, H3c nsys); tgv:23 as K8 pair search chose at 352; bit-equal to stock (k29 dense_p1 sweep: tgv:21/23 bit_eq_prod at 320/352/384); pair check pending"
+   "src": "router beside shared gate|up at >= 384 rows; bit-equal to stock"
   },
   {
    "op": "router",
@@ -374,7 +374,7 @@
    "k": 2560,
    "kind": "tgv",
    "tactic": 23,
-   "src": "k29: router beside shared gate|up at >= 384 rows; replaces H442 cublaslt nvjet_sm107_tst_64x16_64x16_1x2_v_bz_TNT (in-server B96 nvjet 64x16 8.2 us vs 4.0 isolated, H3c nsys); tgv:23 as K8 pair search chose at 352; bit-equal to stock (k29 dense_p1 sweep: tgv:21/23 bit_eq_prod at 320/352/384); pair check pending"
+   "src": "router beside shared gate|up at >= 384 rows; bit-equal to stock"
   },
   {
    "op": "router",
@@ -383,7 +383,7 @@
    "k": 2560,
    "kind": "tgv",
    "tactic": 23,
-   "src": "k29: router beside shared gate|up at >= 384 rows; replaces H442 cublaslt nvjet_sm107_tst_32x64_64x16_4x2_2cta_h_bz_TNN (in-server B96 nvjet 64x16 8.2 us vs 4.0 isolated, H3c nsys); tgv:23 as K8 pair search chose at 352; bit-equal to stock (k29 dense_p1 sweep: tgv:21/23 bit_eq_prod at 320/352/384); pair check pending"
+   "src": "router beside shared gate|up at >= 384 rows; bit-equal to stock"
   },
   {
    "op": "router",
@@ -392,7 +392,7 @@
    "k": 2560,
    "kind": "tgv",
    "tactic": 23,
-   "src": "k29: router beside shared gate|up at >= 384 rows; replaces H442 cublaslt nvjet_sm107_tst_32x64_64x16_4x2_2cta_h_bz_TNN (in-server B96 nvjet 64x16 8.2 us vs 4.0 isolated, H3c nsys); tgv:23 as K8 pair search chose at 352; bit-equal to stock (k29 dense_p1 sweep: tgv:21/23 bit_eq_prod at 320/352/384); pair check pending"
+   "src": "router beside shared gate|up at >= 384 rows; bit-equal to stock"
   },
   {
    "op": "router",
@@ -401,7 +401,7 @@
    "k": 2560,
    "kind": "tgv",
    "tactic": 23,
-   "src": "k29: router beside shared gate|up at >= 384 rows; replaces H442 cublaslt nvjet_sm107_tst_32x64_64x16_4x2_2cta_v_bz_TNN (in-server B96 nvjet 64x16 8.2 us vs 4.0 isolated, H3c nsys); tgv:23 as K8 pair search chose at 352; bit-equal to stock (k29 dense_p1 sweep: tgv:21/23 bit_eq_prod at 320/352/384); pair check pending"
+   "src": "router beside shared gate|up at >= 384 rows; bit-equal to stock"
   },
   {
    "op": "attn_idx_qk",

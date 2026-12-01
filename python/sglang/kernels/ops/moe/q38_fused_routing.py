@@ -66,7 +66,7 @@ def _jit_module() -> Module:
     )
 
 
-# K13: SGLANG_Q38_ROUTING_WIDE_MIN_ROWS = N (0 = off) routes N..512 rows with a 16 x 1024 routing cluster: one row
+# SGLANG_Q38_ROUTING_WIDE_MIN_ROWS = N (0 = off) routes N..512 rows with a 16 x 1024 routing cluster: one row
 # per warp up to 512 rows (16 x 512 gives warp 0 two rows above 256). Same kernel source and template, same outputs.
 _WIDE_MIN_ROWS = int(os.environ.get("SGLANG_Q38_ROUTING_WIDE_MIN_ROWS", "0"))
 
@@ -197,7 +197,7 @@ def fused_routing(
     return FusedRouting(ids, metadata)
 
 
-# K39 (SGLANG_K39_MOE_DIE_LOCAL): the 33-512 row cluster kernel also emits the trtllm-gen metadata split by expert
+# SGLANG_K39_MOE_DIE_LOCAL: the 33-512 row cluster kernel also emits the trtllm-gen metadata split by expert
 # half (experts 0-255 / 256-511, local ids, each half its own permuted row space) for two die-local DA bodies, and one
 # combined expanded->permuted map whose half-1 rows are offset by h1_row_offset. Separate JIT module (own .cuh).
 @cache_once

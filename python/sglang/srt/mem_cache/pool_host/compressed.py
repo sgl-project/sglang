@@ -1,5 +1,5 @@
 """Compressed HiCache host pools (``SGLANG_HICACHE_COMPRESS=kv[,idx]``; format, tables and sizing in
-``sglang.srt.mem_cache.hicache_compress``, the shared interface in c4/INTERFACE.md v1).
+``sglang.srt.mem_cache.hicache_compress``).
 
 - ``CompressedMHATokenToKVPoolHost``: the FP8 KV host pool as one fixed-size slot per host page (header + entropy
   coded blocks) plus a pool of spill tails. The radix tree, the host allocator (token slots, page aligned), eviction
@@ -7,7 +7,7 @@
 - ``CompressedQSAIndexerPoolHost``: the FP8 QSA indexer host pool the same way; it rides the KV host indices.
 - Write-back: one encoder launch per op writes slots (and tails) straight to pinned host memory
   (``sglang.kernels.ops.kvcache.hicache_compress_encode``). Load-back: the decoder of
-  ``sglang.kernels.ops.kvcache.hicache_compress_load`` (C4b).
+  ``sglang.kernels.ops.kvcache.hicache_compress_load``.
 - Lossless whatever the data: a page that does not fit its slot is stored raw, its first ``payload`` bytes in the slot
   and the rest in a tail reserved when its host page was allocated. ``TailBook`` reserves one KV tail (and one indexer
   tail) per page in ``alloc``; too few free tails make ``alloc`` return None, the stock "host full" path (the tree

@@ -56,7 +56,7 @@ QSA_PREFILL_TOPK_BRIDGE_DIRECT = os.environ.get(
 ).strip().lower() in ("1", "true", "yes", "on")
 _PREFILL_TOPK_OUT: list = [None]
 
-# K46 (SGLANG_K46_QSA_ROPE_NOSYNC, default off): target prefill (extend, not draft extend / verify) skips
+# SGLANG_K46_QSA_ROPE_NOSYNC (default off): target prefill (extend, not draft extend / verify) skips
 # project_qk's `_ensure_cos_sin_cache_length(int(positions.max().item()))` -- a device->host sync in every QSA layer --
 # when the RoPE cache already has >= context_length rows: every prefill position is < context_length, so the stock
 # call returns without touching the cache. Same cache, same kernels: bitwise.

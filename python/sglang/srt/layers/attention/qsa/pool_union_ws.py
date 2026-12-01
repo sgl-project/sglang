@@ -67,12 +67,12 @@ SPLITS = _env_num("SGLANG_QSA_FP8_POOL_VERIFY_WS_SPLITS", None, int)
 # PDL into this kernel (gdc_wait after its setup); off by default until measured in the engine.
 PDL = _env_flag("SGLANG_QSA_FP8_POOL_VERIFY_WS_PDL")
 # Conditional-rescale threshold (log2): O and L are rescaled only when a q row's max grows by more than this, so
-# P <= 2^RESCALE_LOG2. K21b: 8 (FA4's) makes the rescale (wait for PV, TMEM round trip of O) frequent on real score
-# ranges and doubles ws4 at a score spread of ~5 (log2); P is BF16 and O, L accumulate in FP32, so up to ~100 cannot
+# P <= 2^RESCALE_LOG2. 8 (FA4's) makes the rescale (wait for PV, TMEM round trip of O) frequent at realistic
+# score spreads; P is BF16 and O, L accumulate in FP32, so up to ~100 cannot
 # overflow (|P V| <= 2^T * 448 per token, <= 2^14 tokens). SGLANG_QSA_K21B_WS_RESCALE_LOG2 (64 suggested); the math is
 # the same, P's rounding follows the stale max.
 RESCALE_LOG2 = _env_num("SGLANG_QSA_K21B_WS_RESCALE_LOG2", 8.0, float)
-# Split count by batch, "min_requests:splits,..." (K6, measured on VR200 with real verify top-k): the row with the
+# Split count by batch, "min_requests:splits,..." (tuned on VR200 with real verify top-k): the row with the
 # largest min_requests <= requests applies; no row (or unset) keeps SPLITS / choose_ws_splits.
 _SPLITS_BY_REQ = sorted(
     (int(a), int(b))
@@ -88,28 +88,28 @@ def _splits_for(requests):
     return pick
 
 
-# K6c: kernel 2 as _qsa_pool_union_ws2 (softmax on the W x GQ valid q columns only, P^T in WS2_NP buffers);
+# Kernel 2 as _qsa_pool_union_ws2 (softmax on the W x GQ valid q columns only, P^T in WS2_NP buffers);
 # same partials bit for bit. Off by default.
 WS2 = _env_flag("SGLANG_QSA_K6C_WS2")
 WS2_NP = _env_num("SGLANG_QSA_K6C_WS2_NP", 2, int)
 WS2_NBV = _env_num("SGLANG_QSA_K6C_WS2_NBV", 2, int)
-# K6c: kernel 2 as _qsa_pool_union_ws3 (K converted a tile ahead of V, K / V FP8 rings, Q loaded in the softmax
+# Kernel 2 as _qsa_pool_union_ws3 (K converted a tile ahead of V, K / V FP8 rings, Q loaded in the softmax
 # partition); same partials bit for bit. Off by default; wins over WS2 when both are set.
 WS3 = _env_flag("SGLANG_QSA_K6C_WS3")
 WS3_NS = _env_num("SGLANG_QSA_K6C_WS3_NS", 2, int)
 WS3_NBV = _env_num("SGLANG_QSA_K6C_WS3_NBV", 2, int)
-# K6c: kernel 2 as _qsa_pool_union_ws4 (one balanced wave: request r gets max(1, ceil(tiles_r / T)) CTAs per kv
+# Kernel 2 as _qsa_pool_union_ws4 (one balanced wave: request r gets max(1, ceil(tiles_r / T)) CTAs per kv
 # head, T the smallest cap that fits one CTA per SM; merge over each item's slots). Applies while kv_heads x requests
 # <= SMs (the split grid serves larger batches). Off by default; wins over WS3 / WS2 when set.
 WS4 = _env_flag("SGLANG_QSA_K6C_WS4")
 WS4_PIPE = _env_num("SGLANG_QSA_K6C_WS4_PIPE", 1, int)  # 1: ws's load / convert, 3: ws3's
-# K21: past one wave (kv_heads x requests > SMs, B > 106 on VR200) ws4 on a grid of WS4_WAVES x SMs balanced
-# segments instead of the split grid (0: off, the K6c behaviour). Merge order only, like ws4 itself.
+# Past one wave (kv_heads x requests > SMs, B > 106 on VR200) ws4 on a grid of WS4_WAVES x SMs balanced
+# segments instead of the split grid (0: off). Merge order only, like ws4 itself.
 WS4_WAVES = _env_num("SGLANG_QSA_K21_WS4_WAVES", 0, int)
-# K21b: ws4's loader. 0: TMA gather4 (K6c); 1: cp.async (16 bytes a thread) into the same swizzled FP8 staging,
+# ws4's loader. 0: TMA gather4; 1: cp.async (16 bytes a thread) into the same swizzled FP8 staging,
 # no TMA messages (a 256-byte row is two 512-byte gather4 messages under the 128-byte swizzle). Same bytes, same math.
 WS4_LOADER = _env_num("SGLANG_QSA_K21B_WS4_LOADER", 0, int)
-# K21b: ws4 -> ws5 (two P^T buffers, ws4's PIPE 1 load / convert); bit-identical to ws4.
+# ws4 -> ws5 (two P^T buffers, ws4's PIPE 1 load / convert); bit-identical to ws4.
 WS5 = _env_flag("SGLANG_QSA_K21B_WS5")
 
 _LOGGED_ROWS: set = set()
@@ -244,7 +244,7 @@ if _GLUON:
     @gluon.jit
     def _ca_load(KP, VP, TS, TM, k8, v8, f8_ready, f8_empty, r, head, start, end, n_tiles,
                  NT: gl.constexpr, D: gl.constexpr, BN: gl.constexpr, NS: gl.constexpr, ROWB: gl.constexpr):
-        # K21b: cp.async gather of the tile's FP8 K and V rows (16 bytes a thread, 16 threads a 256-byte row) into
+        # cp.async gather of the tile's FP8 K and V rows (16 bytes a thread, 16 threads a 256-byte row) into
         # the swizzled staging _ws_load's TMA writes; masked rows are zero-filled (src-size 0), as TMA's
         # out-of-bounds rows. Every loader thread arrives (noinc) on f8_ready once its copies have landed.
         HB: gl.constexpr = BN // 2
@@ -524,7 +524,7 @@ if _GLUON:
             [112, 56, 56],
         )
 
-    # ---- K6c: ws2 = the union-ws kernel with the softmax on the W x GQ valid q columns only ----
+    # ---- ws2 = the union-ws kernel with the softmax on the W x GQ valid q columns only ----
     # S^T, P^T, Q, O^T and L are split into a QA = 32-column part A and a QB-column part B (QB = W x GQ - 32: 16 at
     # W 4 x GQ 12), so the softmax partition (the pipeline's slowest stage) loads, masks, exponentiates and stores
     # 48 columns instead of 64. P^T has NP buffers, so a tile's P store does not wait for the previous tile's PV.
@@ -788,8 +788,8 @@ if _GLUON:
             [112, 56, 56],
         )
 
-    # ---- K6c: ws3 = the union-ws kernel with the converter's K one tile ahead of its V ----
-    # ncu (B 61, split 3): the softmax partition waits on S most of the time; the converter, the stage that gates
+    # ---- ws3 = the union-ws kernel with the converter's K one tile ahead of its V ----
+    # ncu: the softmax partition waits on S most of the time; the converter, the stage that gates
     # it, converted K of tile i + 1 only after V of tile i, and V of tile i waits for PV of tile i - 2, so every
     # QK sat behind the previous tiles' softmax + PV; the shared K + V FP8 stage also held K's refill back until V
     # was converted, and the Q load ran before the partitions started. ws3 gives K and V their own FP8 rings
@@ -975,10 +975,10 @@ if _GLUON:
             [112, 56, 56],
         )
 
-    # ---- K6c: ws4 = ws3's pipeline on a balanced one-wave grid ----
+    # ---- ws4 = ws3's pipeline on a balanced one-wave grid ----
     # The split grid pays a per-CTA fill and drain (pool-row lookup, first gather, first tile's cross-lane max,
-    # epilogue: ~11 us per CTA at B 61 against ~1.4 us per 128-token tile, fitted on splits 1-4) once per wave,
-    # and split 3 at 61 requests runs 1.7 waves. ws4 launches one CTA per SM (or one per (request, kv head) when
+    # epilogue) that is large next to one 128-token tile, once per wave, and a split grid that runs a fractional
+    # number of waves pays it again. ws4 launches one CTA per SM (or one per (request, kv head) when
     # there are more of those) and gives request r max(1, ceil(tiles_r / T)) CTAs per kv head, T the smallest
     # tile cap that fits the grid, so every CTA runs at most T tiles of one (request, kv head) in one wave. Each
     # CTA writes its partial at slot = CTA; the merge reads each (request, kv head)'s slots SEG0 .. SEG0 + SEGN.
@@ -1028,7 +1028,7 @@ if _GLUON:
         _ws_softmax(s_tmem, o_tmem, l_tmem, p_smem, a_smem, s_ready, p_ready, p_free, TM, NINV, M_OUT, L_OUT, ACC_OUT,
                     qk_scale, r, phead, split, start, end, n_tiles, 1, H, D, GQ, QP, W, NT, BN, OC, LM, RESCALE)
 
-    # ---- K21b: ws5 = ws4 with two P^T buffers ----
+    # ---- ws5 = ws4 with two P^T buffers ----
     # ws4's single P^T buffer makes the softmax of tile i wait for PV of tile i - 1 before it stores P; with two,
     # it waits for PV of tile i - 2, so PV and the next softmax overlap. A rescale still waits for PV of tile i - 1
     # (O must hold every earlier tile). Same per-tile math and order of accumulation as ws4: bit-identical.
@@ -1378,7 +1378,7 @@ if _GLUON:
             mbarrier.arrive(v_ready.index(bv))
             _ps_stamp(DBG, pid, 3, i, MODE)
 
-    # ---- K6b: persistent stream-K variant (SGLANG_QSA_K6B_PERSIST=1) ----
+    # ---- Persistent stream-K variant (SGLANG_QSA_K6B_PERSIST=1) ----
     # One CTA per SM walks an even share of all (request, kv head) tiles in one global order, so the grid is one
     # wave whatever the batch and the per-request union sizes. A CTA's range is cut into segments at item
     # boundaries; each segment writes its own partial (slot = CTA + item, unique and consecutive per item) for the
@@ -2061,7 +2061,7 @@ def _qsa_union_tokens_bm2(
     tl.store(nib + wd, 0, mask=owner)  # leave the map zero for the next call
 
 
-# K6b: kernel U with a bitmap instead of the sort (default off); the same lists, so attention is unchanged bit for bit
+# Kernel U with a bitmap instead of the sort (default off); the same lists, so attention is unchanged bit for bit
 UNION_BM = _env_flag("SGLANG_QSA_K6B_UNION_BM")
 UNION_BM_WARPS = _env_num("SGLANG_QSA_K6B_UNION_BM_WARPS", 16, int)
 UNION_BM_V = _env_num("SGLANG_QSA_K6B_UNION_BM_V", 2, int)
@@ -2096,7 +2096,7 @@ def union_tokens_bm(block_indices, sequence_lens, query_positions, loc, req_to_t
     )
 
 
-# K6b: persistent stream-K attention in place of the split grid (default off)
+# Persistent stream-K attention in place of the split grid (default off)
 PERSIST = _env_flag("SGLANG_QSA_K6B_PERSIST")
 # Q buffers of the persistent kernel (2 lets the next segment's Q load ahead when shared memory allows)
 PERSIST_NQ = _env_num("SGLANG_QSA_K6B_PERSIST_NQ", 1, int)

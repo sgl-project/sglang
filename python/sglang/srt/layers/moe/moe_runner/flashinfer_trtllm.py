@@ -884,10 +884,10 @@ def _run_fp8_per_tensor_scale_moe(
     return output
 
 
-# K46 (SGLANG_K46_MTP_FP8_TACTIC="tile_n,config", default off): the DeepSeek-FP8 block-scale MoE (the MTP layer's)
+# SGLANG_K46_MTP_FP8_TACTIC="tile_n,config" (default off): the DeepSeek-FP8 block-scale MoE (the MTP layer's)
 # runs that FlashInfer tactic at >= SGLANG_K46_MTP_FP8_MIN_TOKENS tokens (default 16000, the 16K draft-extend
 # bucket) instead of the untuned default; any other size, or a tactic not valid there, keeps the tuner's choice.
-# Every valid tactic at 4K-16K tokens was bit-equal to the default (k46/results/mtp2.json); (128, 7) is -48 us at 16K.
+# Every valid tactic at 4K-16K tokens was bit-equal to the default.
 _K46_MTP_FP8_TACTIC = os.environ.get("SGLANG_K46_MTP_FP8_TACTIC", "").strip()
 _K46_MTP_FP8_MIN_TOKENS = int(os.environ.get("SGLANG_K46_MTP_FP8_MIN_TOKENS", "16000"))
 _K46_FP8_OP = "flashinfer::trtllm_fp8_block_scale_moe"

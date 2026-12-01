@@ -1,11 +1,11 @@
 // HiCache compressed host tier: write-back encoder (sglang.srt.mem_cache.pool_host.compressed,
-// SGLANG_HICACHE_COMPRESS; format in sglang.srt.mem_cache.hicache_compress and c4/INTERFACE.md v1).
+// SGLANG_HICACHE_COMPRESS; format in sglang.srt.mem_cache.hicache_compress).
 //
 // KV: one CTA per page, one warp per block b = 2 * layer + kv ([64 tok][512 B] of one device layer page).
 //   1. Size pass: each lane replays the decoder's refill rule on its own code lengths, so the block's word
 //      count is the warp sum of the lanes' reserved words (no ballots, no stores).
 //   2. A CTA prefix sum places the blocks in the slot (16 B aligned); a page that does not fit is spilled.
-//   3. Encode pass: the C3 prototype's encoder (c3_encode) word for word, its words staged in a per-warp
+//   3. Encode pass: the reference encoder in hicache_compress.py word for word, its words staged in a per-warp
 //      shared-memory ring and written to the pinned host slot as whole 128 B lines once every lane has passed
 //      them (the minimum of the lanes' oldest pending word). A ring that would wrap over unwritten words
 //      (pathological lane skew) abandons the code and spills the page.
@@ -137,8 +137,8 @@ SGL_DEVICE void flush_lines(uint32_t* dst, const uint32_t* ring, uint32_t head, 
   }
 }
 
-// The C3 prototype encoder for one block, its words written to dst (host, 16 B aligned, nwords rounded up
-// to 4 words with zeros). Returns false when the ring would wrap (the caller spills the page).
+// The reference encoder (hicache_compress.py) for one block, its words written to dst (host, 16 B aligned,
+// nwords rounded up to 4 words with zeros). Returns false when the ring would wrap (the caller spills the page).
 template <int R, int Q, class Src>
 SGL_DEVICE bool encode_block(
     const Src& src, const uint32_t* enc_s, const uint8_t* grp_s, uint32_t* ring, uint32_t* dst, uint32_t nwords, int lane) {

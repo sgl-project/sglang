@@ -26,8 +26,8 @@ _MAX_SESSIONS = 1 << 17
 _MAX_NODES_PER_SESSION = 256
 # A child session whose FIRST prompt is shorter than this many tokens is taken for a
 # sub-agent, and the node each of its requests ends on is ranked host evict-first as soon as that
-# request is released, not only once the parent sends its next request (median ~270 s later on
-# AgentX, by when LRU has usually evicted it already). Long first prompts are mostly flat-async
+# request is released, not only once the parent sends its next request (by when LRU has often
+# evicted it already). Long first prompts are mostly flat-async
 # chains, which live as long as a main session and keep the old rule. A later match clears the
 # mark. Input length only, known at the child's first request. 0 = off.
 _S6_SUBAGENT_FIRST_PROMPT_MAX = int(
@@ -37,7 +37,7 @@ _S6_SUBAGENT_FIRST_PROMPT_MAX = int(
 # in flight and no release for this many seconds, so its short-gap next turn keeps its
 # path. Due marks are applied in on_admit: the scheduler matches (and so unmarks) every
 # waiting request before any admission evicts, so a turn that already arrived keeps its
-# path. Time-based: meant for single-rank workers. 0 = mark at every release (S6 F2).
+# path. Time-based: meant for single-rank workers. 0 = mark at every release.
 _S12_SUBAGENT_IDLE_MARK_S = float(
     os.environ.get("SGLANG_S12_SUBAGENT_IDLE_MARK_S", "0")
 )

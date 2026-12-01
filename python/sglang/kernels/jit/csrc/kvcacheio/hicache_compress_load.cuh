@@ -1,18 +1,18 @@
-// HiCache compressed host pool: load-back decoder (C4 read path).
+// HiCache compressed host pool: load-back decoder.
 //
 // Reads static-Huffman compressed host slots in place (zero-copy, pinned host memory) and writes the decoded bytes
-// straight into the device KV / indexer pages, replacing the per-layer copy kernel. Bitstream = C3 prototype
-// (c3_codec.cu): one warp per block, lane l owns channel quads l, l+32, ...; 32 lane streams interleaved in 32-bit
-// words in decoder order (KSTEP = 2 symbols per refill check, refill when < T = 22 bits buffered); canonical codes,
-// MSB-first, length <= 11.
+// straight into the device KV / indexer pages, replacing the per-layer copy kernel. Bitstream (reference coder in
+// sglang.srt.mem_cache.hicache_compress): one warp per block, lane l owns channel quads l, l+32, ...; 32 lane
+// streams interleaved in 32-bit words in decoder order (KSTEP = 2 symbols per refill check, refill when < T = 22
+// bits buffered); canonical codes, MSB-first, length <= 11.
 //
 // Host bytes reach shared memory through cp.async.bulk: each warp streams its block in kChunkBytes chunks into its
 // own kRingChunks-deep smem ring (one mbarrier per ring slot), so many host reads stay in flight per SM without
 // registers; the lanes then read stream words from smem (no shuffles). Blocks go to warps warp-major across CTAs so
-// a partial last round spreads over every SM; small loads use fewer warps per CTA (one lone warp per SM decodes a
-// 32 KiB block in ~100 us). VR200, 100K tokens x 13 layers at 64 CTAs: 3.5 ms (stock copy at quota 8: 3.7 ms).
+// a partial last round spreads over every SM; small loads use fewer warps per CTA.
 //
-// Slot format (c4/INTERFACE.md): 64 B header at the slot start, then the blocks, each 16 B aligned.
+// Slot format (see sglang.srt.mem_cache.hicache_compress): 64 B header at the slot start, then the blocks,
+// each 16 B aligned.
 //   header u16 off16[27] at byte 0 (16 B units): block b spans [16 * off16[b], 16 * off16[b + 1]) from the slot base;
 //   u16 table tag at byte 54, u32 flags at byte 56 (bit 0: spill), u32 tail id at byte 60.
 // Spilled page: raw page bytes (block-major) [0, P) at slot + kHdrBytes, [P, raw) at tail + tail_id * tail_bytes,

@@ -1,11 +1,10 @@
 """FlashInfer v0.7.2's SM100 CP T precompute (``CPDeltaRuleTPrecomputeSm100``) with its math barrier on named
 barrier 1 instead of 6 (part of SGLANG_GDN_CP_K9). The stock kernel's CTA (128 threads, 64 registers, 25 KB smem)
-uses barrier ids up to 6, so each CTA reserves 7 of the SM's hardware barriers and only 2 CTAs fit per SM (ncu on
-VR200: "Block Limit Barriers 2", 25% theoretical occupancy, issue slots 27% busy); on barrier 1 the register / smem /
-warp limit (8 CTAs) applies. Only the barrier id changes: outputs are bitwise the stock kernel's. Measured (16K
-single sequence, 48 heads): 85.9 -> 56.6 us.
+uses barrier ids up to 6, so each CTA reserves 7 of the SM's hardware barriers and the barrier limit caps the CTAs
+per SM; on barrier 1 the register / smem / warp limit applies. Only the barrier id changes: outputs are bitwise the
+stock kernel's.
 
-Generated from the v0.7.2 tag by k9/bench/mk_t_occ.py; regenerate rather than edit.
+Derived from FlashInfer v0.7.2 flashinfer/gdn_kernels/delta_rule_dsl/delta_rule_cp_sm120.py (CPDeltaRuleTPrecomputeSm120).
 """
 
 import functools

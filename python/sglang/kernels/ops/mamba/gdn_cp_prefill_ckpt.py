@@ -1,15 +1,43 @@
+# Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions are met:
+
+# 1. Redistributions of source code must retain the above copyright notice, this
+# list of conditions and the following disclaimer.
+
+# 2. Redistributions in binary form must reproduce the above copyright notice,
+# this list of conditions and the following disclaimer in the documentation
+# and/or other materials provided with the distribution.
+
+# 3. Neither the name of the copyright holder nor the names of its
+# contributors may be used to endorse or promote products derived from
+# this software without specific prior written permission.
+
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+# AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+# DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+# FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+# DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+# SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+# CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+# OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+# Modified for SGLang: compute_group_1_chunk re-reads the state checkpoint from TMEM (see the docstring).
+
 """FlashInfer v0.7.2's SM100 CP prefill kernel (SGLang's #8854 TMEM-dealloc subclass) whose per-chunk state
 checkpoint is re-read from TMEM per 32-column slice (part of SGLANG_GDN_CP_K9).
 
 With checkpoints enabled the stock compute-group-1 code converts the checkpoint from the fp32 state row it keeps in
 registers, so that row stays live past its in-place decay scaling; at 168 registers the warps then spill part of it
-on every chunk (ncu on VR200, 16K single sequence: 166k local spill requests vs 8k without checkpoints). Here the
+on every chunk. Here the
 checkpoint branch re-reads the still unscaled state from TMEM (the scaled row is written back only after the
 branch). Only ``compute_group_1_chunk`` changes: same values, conversion and addresses, so outputs and checkpoints
-are bitwise the stock kernel's. Measured (16K single sequence, one sparse checkpoint row at token 16320): CP
-prefill 110.3 -> 100.7 us (98.3 without checkpoints).
+are bitwise the stock kernel's.
 
-Generated from the v0.7.2 tag by k9/bench/mk_p_ckpt.py; regenerate rather than edit.
+Derived from FlashInfer v0.7.2 flashinfer/gdn_kernels/blackwell/gated_delta_net_cp_prefill.py.
 """
 
 import hashlib as _hashlib

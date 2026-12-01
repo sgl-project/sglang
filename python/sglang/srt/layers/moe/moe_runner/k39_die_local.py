@@ -1,10 +1,10 @@
-"""K39 die-local decode MoE (SGLANG_K39_MOE_DIE_LOCAL=1, default off).
+"""Die-local decode MoE (SGLANG_K39_MOE_DIE_LOCAL=1, default off).
 
 Rubin has two locality domains (LDs, one per die). At load, each 512-expert NVFP4 MoE weight tensor (w13, w2 and
 their block scales, trtllm-gen layout, expert dim outermost) is copied into one VMM range whose first half (experts
 0-255) is backed by LD 0 memory and second half (256-511) by LD 1, so the full tensor stays one contiguous view
-(prefill and every non-split path read it as before). Two green contexts hold each LD's SMs (coscheduled 2: 100 SMs
-per die). In decode, q38_fused_routing builds per-half metadata on the whole card and the two halves' FC1+FC2 DA bodies
+(prefill and every non-split path read it as before). Two green contexts hold each LD's SMs (coscheduled 2).
+In decode, q38_fused_routing builds per-half metadata on the whole card and the two halves' FC1+FC2 DA bodies
 run on the two green streams, each reading only its own die's experts (fork / join, graph capturable). Every (token,
 expert) GEMM2 row is the same kernel on the same bytes, and the finalize is unchanged, so outputs are bitwise equal.
 """

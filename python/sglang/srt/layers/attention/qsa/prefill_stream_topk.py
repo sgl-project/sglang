@@ -30,7 +30,7 @@
 #   3. Keys are read from the packed per-request compressed-key buffer at each
 #      request's first slot (request_indices carries that slot) instead of 64-slot pages.
 #   4. Only the overlap (capacity > 4096) algorithm is kept; the dispatch uses ragged groups.
-#   5. (2026-11-30, K10) An e4m3 variant for --qsa-indexer-dtype fp8_e4m3 under
+#   5. An e4m3 variant for --qsa-indexer-dtype fp8_e4m3 under
 #      SGLANG_QSA_K10_FP8_FAST=1: e4m3 q and keys, tcgen05 kind::f8f6f4 MMA (fp32
 #      accumulation), one 128-byte swizzle band per row instead of two; the score
 #      epilogue and selection are unchanged.
@@ -92,7 +92,7 @@ _MMA_WARP = 9
 _MAX_CAPACITY = 131072
 _NO_ID_LIMIT = 0x7FFFFFFF
 _FP8_FAST = os.environ.get("SGLANG_QSA_K10_FP8_FAST", "0").strip() == "1"
-# K19: floor selection (sample -> floor -> append -> exact select) for e4m3 (default off).
+# Floor selection (sample -> floor -> append -> exact select) for e4m3 (default off).
 _K19_FLOOR = os.environ.get("SGLANG_QSA_K19_FLOOR_SELECT", "0").strip() == "1"
 _K19_CFG = tuple(int(x) for x in os.environ.get("SGLANG_QSA_K19_CFG", "16,4,4").split(","))
 _K19_SAMPLE_CFG = tuple(int(x) for x in os.environ.get("SGLANG_QSA_K19_SAMPLE_CFG", "16,2,2").split(","))
@@ -101,14 +101,14 @@ _K19_PAIR = os.environ.get("SGLANG_QSA_K19_PAIR", "0").strip() == "1"
 _K19_FUSE_SELECT = os.environ.get("SGLANG_QSA_K19_FUSE_SELECT", "1").strip() == "1"
 _K19_PDL = os.environ.get("SGLANG_QSA_K19_PDL", "1").strip() == "1"
 _K19_FALLBACK_CTAS = 32
-# K38: SGLANG_QSA_K38_FB=1 launches the N2 skip-empty fallback with one CTA per SM (at most one per eight-row
+# SGLANG_QSA_K38_FB=1 launches the N2 skip-empty fallback with one CTA per SM (at most one per eight-row
 # window) instead of 32; SGLANG_QSA_K38_FB_CTAS=<n> overrides the count. The selection is unchanged.
 _K38_FB = os.environ.get("SGLANG_QSA_K38_FB", "0").strip() == "1"
 _K38_FB_CTAS = int(os.environ.get("SGLANG_QSA_K38_FB_CTAS", "0"))
 # SGLANG_QSA_K38_FB_COMPACT=1 (with K38_FB): the flagged rows are packed into consecutive rows (order kept, so each
 # request's rows stay contiguous) before the fallback, which reads q and writes selected through the row map.
 _K38_COMPACT = _K38_FB and os.environ.get("SGLANG_QSA_K38_FB_COMPACT", "0").strip() == "1"
-# K38 bench only: per-call fallback statistics (jsonl in this directory) and sampled select-input dumps.
+# Bench only: per-call fallback statistics (jsonl in this directory) and sampled select-input dumps.
 _K38_STATS = os.environ.get("SGLANG_QSA_K38_STATS", "")
 _K38_DUMP = os.environ.get("SGLANG_QSA_K38_DUMP", "")
 _K38_DUMP_MAX = int(os.environ.get("SGLANG_QSA_K38_DUMP_MAX", "48"))
@@ -315,9 +315,9 @@ class StreamPrefillTopK:
     ):
         self.debug_scores = debug_scores
         self.fallback_ctas = fallback_ctas
-        # K38: compacted fallback rows; row_map[i] is compacted row i's original row (q read, selected written)
+        # Compacted fallback rows; row_map[i] is compacted row i's original row (q read, selected written)
         self.compact = compact and skip_empty
-        # K19 fallback: only rows with complete > 0 are selected and written; a small
+        # Fallback: only rows with complete > 0 are selected and written; a small
         # persistent grid walks the eight-row windows and skips windows without such rows.
         self.skip_empty = skip_empty
         # Operand element: e4m3 rows are one 128-byte swizzle band, bf16 rows two.
@@ -3149,7 +3149,7 @@ def select_blocks(
     keep the smallest block ids. ``debug_out`` [rows, capacity] fp32 also
     receives every score of rows with more than 512 blocks (tests). With
     ``skip_empty`` only rows with complete > 0 are selected and written (into ``out``).
-    SGLANG_QSA_K19_FLOOR_SELECT=1 routes e4m3 calls to the K19 floor selection."""
+    SGLANG_QSA_K19_FLOOR_SELECT=1 routes e4m3 calls to the floor selection."""
     rows = query.shape[0]
     if (
         _K19_FLOOR
@@ -3225,7 +3225,7 @@ def warmup(device: torch.device, enable_pdl: bool = False,
 
 
 
-# ---- K19: N1 selection (sample -> floor -> append -> exact select) on N2's producer ----
+# ---- N1 selection (sample -> floor -> append -> exact select) on N2's producer ----
 # Same TMA key ring, tcgen05 kind::f8f6f4 scorer and TMEM epilogue as StreamPrefillTopK with 16/32-row query
 # groups and no streaming selector. Per (row, key) u = (relu(h0) + relu(h1)) + (relu(h2) + relu(h3)) and the
 # production score is mul.rn(u, 1/sqrt(128)) (prefill_scorer_tc's bits: 0 + relu(h) == relu(h) since max.ftz
@@ -3249,7 +3249,7 @@ _K19_CAND = 2048
 _K19_BINS = 1024
 _K19_TIES = 64
 _K19_MAX_CAPACITY = 64 * _K19_SAMPLES
-# PG: per-shape dispatch; batches whose longest row sees more blocks than this take N2 (default = K19's own limit)
+# Per-shape dispatch; batches whose longest row sees more blocks than this take N2 (default = the N1 selection's own limit)
 _K19_CAP_GATE = int(os.environ.get("SGLANG_QSA_K19_MAX_CAPACITY", str(_K19_MAX_CAPACITY)))
 _K19_PACKED = os.environ.get("SGLANG_QSA_K19_PACKED", "1").strip() == "1"
 
@@ -4380,7 +4380,7 @@ def k19_sample_stride(capacity: int) -> int:
 
 def k19_select_blocks(query, keys, request_starts, complete, capacity, cfg=None, buffers=None,
                       sample_cfg=None, fuse_select=None, compact=None):
-    """select_blocks' result via K19: sample + floor, append, exact select, then N2 (skip_empty) on the
+    """select_blocks' result via the floor selection: sample + floor, append, exact select, then N2 (skip_empty) on the
     rows that need an exact reselection. query / keys e4m3. buffers (tests): dict to receive the work tensors."""
     cfg = tuple(cfg or _K19_CFG)
     if not _K19_LOGGED[0]:
@@ -4438,7 +4438,7 @@ def k19_select_blocks(query, keys, request_starts, complete, capacity, cfg=None,
 
 
 def k19_warmup(device: torch.device) -> None:
-    """Compile K19's kernels and N2's skip-empty fallback without launching them."""
+    """Compile the floor selection's kernels and N2's skip-empty fallback without launching them."""
     q = torch.zeros((8, _HEADS, _HEAD_DIM), dtype=torch.uint8, device=device)
     k = torch.zeros((64, 1, _HEAD_DIM), dtype=torch.uint8, device=device)
     i32 = torch.zeros(8, dtype=torch.int32, device=device)
@@ -4520,7 +4520,7 @@ def _sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-# ---- K38 bench instrumentation (SGLANG_QSA_K38_STATS / SGLANG_QSA_K38_DUMP; off in production) ----
+# ---- Bench instrumentation (SGLANG_QSA_K38_STATS / SGLANG_QSA_K38_DUMP; off in production) ----
 _K38_STATE = {"n": 0, "pending": [], "file": None, "dumps": 0}
 # complete-block bins for the per-bin fallback histogram: <= 2K, (2K, 8K], (8K, 24,576] (98K tokens), (24,576, 49,152], > 49,152
 _K38_BINS = (2048, 8192, 24576, 49152)

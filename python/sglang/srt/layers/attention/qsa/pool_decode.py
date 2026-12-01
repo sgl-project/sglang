@@ -578,7 +578,7 @@ def qsa_pool_sparse_decode(
 
 
 # ---------------------------------------------------------------------------------------------
-# K14 (SGLANG_K14_MTP_POOL_DECODE, default off): MTP draft decode steps on an FP8 (E4M3) pool
+# SGLANG_K14_MTP_POOL_DECODE (default off): MTP draft decode steps on an FP8 (E4M3) pool
 # with the borrowed draft-extend selection (DeferredMtpSparseIndices), read straight from the
 # pool instead of fused_kv_prepare's packed copy + trtllm decode. Same positions, valid mask and
 # per-row count as fused_kv_prepare(LOOKUP) + trtllm (entries c < count that are not valid are
@@ -733,7 +733,7 @@ def k14_mtp_lookup_pool_decode(
 ):
     """q [rows, QH*256] or [rows, QH, 256] bf16; k/v_cache [slots, H, 256] e4m3; k/v_new [rows, H, 256]
     (already e4m3); lookup: DeferredMtpSparseIndices. Returns [rows, QH*256] bf16.
-    Defaults (waves 4, BN 64, 4 stages, slot table) are the fastest measured at 48/64/80 rows (k14/README §4)."""
+    Defaults (waves 4, BN 64, 4 stages, slot table) are tuned for 48-80 rows."""
     rows = loc.numel()
     kv_heads, dim = k_cache.shape[1], k_cache.shape[2]
     q3 = q.reshape(rows, -1, dim)

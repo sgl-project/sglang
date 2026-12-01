@@ -1,4 +1,4 @@
-"""K21: target-verify / draft-extend QSA indexer scorer for the fp8 index cache (CuTe DSL, tcgen05).
+"""Target-verify / draft-extend QSA indexer scorer for the fp8 index cache (CuTe DSL, tcgen05).
 
 Opt-in (``SGLANG_QSA_K21_VSCORE=1``, with ``--qsa-indexer-dtype fp8_e4m3`` and ``SGLANG_QSA_K10_FP8_FAST=1``):
 replaces mqa.py's TileLang grouped4 pipe kernel on the fp8 cache. Same inputs and output: e4m3 q

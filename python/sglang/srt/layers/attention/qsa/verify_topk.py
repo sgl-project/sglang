@@ -27,8 +27,8 @@ if MODE not in _MODES:
 _CHECK_CALLS = int(os.environ.get("SGLANG_QSA_VERIFY_TOPK_CHECK_CALLS", "0") or 0)
 _TOPK = 512
 _state = {"logged": set(), "checked": 0}
-# K21 (SGLANG_QSA_K21_TOPK_ZERO_STARTS=1, default off): verify rows start at column 0; take the row starts from a
-# zero buffer kept per device instead of a torch.zeros per call (a ~1 us memset node per layer in the graph).
+# SGLANG_QSA_K21_TOPK_ZERO_STARTS=1 (default off): verify rows start at column 0; take the row starts from a
+# zero buffer kept per device instead of a torch.zeros per call (one memset node per layer in the graph).
 _ZERO_STARTS = os.environ.get("SGLANG_QSA_K21_TOPK_ZERO_STARTS", "0").strip() == "1"
 _zeros: dict = {}
 
@@ -50,8 +50,7 @@ def _num_sms(device_index: int) -> int:
 
 
 # Past one row per SM: "half" (default) or "onepass" (SGLANG_QSA_K6_VERIFY_TOPK_WIDE=onepass), the prefill
-# select's one-pass top-k with the same winners; on real verify logits (K6, VR200) onepass took 21.6 / 24.3 / 24.1 us
-# against half's 23.6 / 25.5 / 26.3 us at 244 / 320 / 384 rows.
+# select's one-pass top-k with the same winners.
 _WIDE = os.environ.get("SGLANG_QSA_K6_VERIFY_TOPK_WIDE", "").strip().lower() or "half"
 if _WIDE not in ("half", "onepass"):
     raise ValueError(f"SGLANG_QSA_K6_VERIFY_TOPK_WIDE must be half or onepass, got {_WIDE!r}")

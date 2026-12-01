@@ -65,11 +65,11 @@ KV_ENABLED = "kv" in POOLS
 IDX_ENABLED = "idx" in POOLS
 SLOT_KV = float(os.environ.get(SLOT_KV_ENV, "") or 0.795)
 SLOT_IDX = float(os.environ.get(SLOT_IDX_ENV, "") or 0.823)
-TAIL_PAGES = int(os.environ.get(TAIL_PAGES_ENV, "") or 16384)  # 4096 refused large batched-eviction allocs (C4b ev3)
+TAIL_PAGES = int(os.environ.get(TAIL_PAGES_ENV, "") or 16384)  # 4096 refused large batched-eviction allocs
 ENC_CTAS = int(os.environ.get(ENC_CTAS_ENV, "") or 0)  # 0: every SM (the next prefill waits on the write)
 VERIFY = int(os.environ.get(VERIFY_ENV, "") or 0)
 RUNTIME = os.environ.get(TABLES_ENV, "") == RUNTIME_TABLES
-RUNTIME_PAGES = int(os.environ.get(RUNTIME_PAGES_ENV, "") or 2048)  # 512: indexer table 0.9 pt worse (C4b ev4)
+RUNTIME_PAGES = int(os.environ.get(RUNTIME_PAGES_ENV, "") or 2048)  # fewer pages give a worse indexer table
 for _name, _v in ((SLOT_KV_ENV, SLOT_KV), (SLOT_IDX_ENV, SLOT_IDX)):
     if not 0.1 < _v <= 1.0:
         raise ValueError(f"{_name}={_v}: expected a slot fraction in (0.1, 1]")
@@ -85,7 +85,7 @@ def enc_ctas(device) -> int:
 
     return torch.cuda.get_device_properties(device).multi_processor_count
 
-# ---------------------------------------------------------------- format (INTERFACE.md v1)
+# ---------------------------------------------------------------- format
 FORMAT_VERSION = 1
 MAGIC = 0xC4
 LMAX = 11
@@ -126,7 +126,7 @@ def _round_up(x: int, m: int) -> int:
 
 @dataclasses.dataclass(frozen=True)
 class SlotGeometry:
-    """Byte geometry of one pool's slots and tails (INTERFACE.md §2-§5)."""
+    """Byte geometry of one pool's slots and tails."""
 
     raw: int  # raw page bytes
     slot: int  # slot stride
@@ -332,7 +332,7 @@ def _lane_symbols(block: np.ndarray, A: int, R: int, D: int) -> tuple[np.ndarray
 
 
 def ref_encode_block(block: np.ndarray, grp: np.ndarray, enc: np.ndarray, A: int, R: int, D: int) -> np.ndarray:
-    """Reference for the GPU encoder: block bytes -> interleaved words (uint32), INTERFACE.md §1."""
+    """Reference for the GPU encoder: block bytes -> interleaved words (uint32)."""
     if (A * D) % 128:
         raise ValueError("channels per row must be a multiple of 128")
     sym, chan = _lane_symbols(np.asarray(block, dtype=np.uint8).reshape(-1), A, R, D)
@@ -490,7 +490,7 @@ def size_host_tier(*, kv_share_gb: float, idx_layers: int, idx_item: int, kv_geo
 
 # ---------------------------------------------------------------- offline table builder
 def _package_merge(freq: np.ndarray, L: int) -> np.ndarray:
-    """Optimal code lengths <= L for positive weights (package-merge), as in the C3 prototype."""
+    """Optimal code lengths <= L for positive weights (package-merge)."""
     n = len(freq)
     order = np.argsort(freq, kind="stable")
     w0 = freq[order].astype(np.float64)
@@ -510,7 +510,7 @@ def _package_merge(freq: np.ndarray, L: int) -> np.ndarray:
 
 
 def _group_channels(H: np.ndarray, G: int, iters: int = 25) -> np.ndarray:
-    """k-means of channels (rows of H: symbol counts) into G groups by coding cost (C3 prototype)."""
+    """k-means of channels (rows of H: symbol counts) into G groups by coding cost."""
     C = H.shape[0]
     p = (H + 0.5) / (H + 0.5).sum(1, keepdims=True)
     ent = -(p * np.log2(p)).sum(1)
@@ -546,7 +546,7 @@ def _bits(H: np.ndarray, grp: np.ndarray, lens: np.ndarray) -> float:
 
 
 def build_from_dump(dump: str, out: str, *, kv_pages: int = 0, idx_pages: int = 0) -> dict:
-    """Tables from a C2-format host-pool dump (kv_k.u8 / kv_v.u8 [page][64][13][512], idx.u8
+    """Tables from a host-pool dump (meta.json, kv_k.u8 / kv_v.u8 [page][64][13][512], idx.u8
     [page][13][item]); even pages build, odd pages are held out."""
     meta = json.load(open(os.path.join(dump, "meta.json")))
     row = KV_LAYERS * KV_ROW
@@ -591,7 +591,9 @@ def _main(argv=None) -> None:
 
     ap = argparse.ArgumentParser(prog="python -m sglang.srt.mem_cache.hicache_compress")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    b = sub.add_parser("build", help="build tables from a C2-format host-pool dump")
+    b = sub.add_parser(
+        "build", help="build tables from a host-pool dump (kv_k.u8 / kv_v.u8 / idx.u8 + meta.json)"
+    )
     b.add_argument("dump")
     b.add_argument("out")
     b.add_argument("--kv-pages", type=int, default=0)

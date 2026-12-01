@@ -97,8 +97,7 @@ _HALF_MAX_KEYS = _env_int("SGLANG_QSA_PREFILL_FAST_SELECT_HALF_MAX_KEYS", 57344)
 _SCORER_CTAS_PER_SM = _env_int("SGLANG_QSA_PREFILL_FAST_SELECT_SCORER_CTAS_PER_SM", 1)
 # prefill_stream_topk.py (TokenSpeed's CuTe stream top-k, smallest-index ties): the
 # same selected set without the logits workspace, on calls wider than 4096 keys with
-# at least _STREAM_MIN_ROWS rows (on VR200 it lost at 2,048 rows and won from 4,096,
-# one CTA per 8 rows). Default off.
+# at least _STREAM_MIN_ROWS rows (one CTA per 8 rows). Default off.
 _STREAM_TOPK = os.environ.get("SGLANG_QSA_PREFILL_STREAM_TOPK", "0").strip() == "1"
 _STREAM_MIN_ROWS = _env_int("SGLANG_QSA_PREFILL_STREAM_TOPK_MIN_ROWS", 4096)
 _STREAM_MIN_KEYS = 4097  # narrower calls take the kernels below (upstream's dense/small paths)
@@ -106,7 +105,7 @@ _STREAM_MIN_KEYS = 4097  # narrower calls take the kernels below (upstream's den
 # SGLANG_QSA_K10_FP8_FAST=1 (default off): an fp8 index (--qsa-indexer-dtype fp8_e4m3, q and
 # keys both e4m3) takes this path too, scoring with e4m3 GEMMs as the stock fp8 kernels do.
 _FP8_FAST = os.environ.get("SGLANG_QSA_K10_FP8_FAST", "0").strip() == "1"
-# K46: _expand_into on _k46_expand_kernel (several rows per program, one block-row load); integer only,
+# _expand_into on _k46_expand_kernel (several rows per program, one block-row load); integer only,
 # bitwise to the stock expand. Default off.
 _K46_EXPAND = os.environ.get("SGLANG_K46_EXPAND", "0").strip() == "1"
 _K46_EXPAND_ROWS = _env_int("SGLANG_K46_EXPAND_ROWS", 1)
@@ -689,7 +688,7 @@ def _expand_into(qsa_kernel, block_indices, query_positions, sequence_lengths, o
     )
 
 
-# ---- K46 expand (bench source: k46/bench/k46_kern.py) ----
+# ---- _k46_expand_kernel ----
 import triton  # noqa: E402
 import triton.language as tl  # noqa: E402
 

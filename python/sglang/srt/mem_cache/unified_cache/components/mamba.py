@@ -207,9 +207,9 @@ def _env_on(name: str) -> bool:
 
 # SGLANG_S8_MAMBA_SNAPSHOT_D2H (default off): a host-only checkpoint of a request
 # that keeps running is first copied device-to-device into a spare state slot on
-# the forward stream (tens of us), and the D2H reads that slot. The next forward
+# the forward stream, and the D2H reads that slot. The next forward
 # then no longer waits for the D2H (stock: forward_stream.wait_event(done), which
-# puts the ~0.5 ms/state copy between two forwards). Same bytes reach the host.
+# puts the per-state copy between two forwards). Same bytes reach the host.
 _S8_SNAPSHOT = _env_on("SGLANG_S8_MAMBA_SNAPSHOT_D2H")
 # SGLANG_S8_MAMBA_SNAPSHOT_VERIFY=N (debug, syncs): the first N snapshot copies
 # also run the stock copy into a second host slot; both land, then compare bytes.
