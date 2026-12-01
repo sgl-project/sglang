@@ -162,16 +162,22 @@ _is_cpu = is_cpu()
 _is_gfx95 = is_gfx95_supported()
 _is_hip = is_hip()
 _QWEN3_5_MOE_TEXT_MODEL_TYPES = ("qwen3_5_moe_text", "qwen4_exp_text")
-# qwen4_exp shares these classes; on ROCm it packs only the Quark FP8 projections.
+# qwen4_exp shares these classes; on ROCm it packs Quark FP8 and BF16 projections.
 _QWEN3_5_ROCM_PACKED_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
 _QWEN3_5_ROCM_PACKED_FP8_MODEL_TYPES = _QWEN3_5_ROCM_PACKED_MODEL_TYPES + (
     "qwen4_exp_text",
 )
+# Models whose GDN layers pack BF16 in_proj_qkvz and in_proj_ba into one GEMM on ROCm.
+_ROCM_PACKED_IN_PROJ_MODEL_TYPES = _QWEN3_5_ROCM_PACKED_FP8_MODEL_TYPES
 _is_xpu = is_xpu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 if _use_aiter:
     from aiter.tuned_gemm import tgemm
 
+    from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
+        rowmajor_gemm,
+        rowmajor_gemm_applies,
+    )
     from sglang.kernels.ops.gemm.smallm_fp8_gfx950 import (
         smallm_fp8_gemm_config,
         smallm_fp8_gemm_enabled,
@@ -746,7 +752,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             return
         if (
             _use_aiter
-            and self.config.model_type not in _QWEN3_5_ROCM_PACKED_MODEL_TYPES
+            and self.config.model_type not in _ROCM_PACKED_IN_PROJ_MODEL_TYPES
         ):
             return
         if not (
@@ -879,9 +885,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                             fused_out[:, split : split + self._fused_in_proj_ba_width],
                         )
                 else:
-                    fused_out = tgemm.mm(
-                        x, self._fused_in_proj_weight, None, otype=x.dtype
-                    )
+                    if _is_gfx95 and rowmajor_gemm_applies(
+                        x, self._fused_in_proj_weight
+                    ):
+                        fused_out = rowmajor_gemm(x, self._fused_in_proj_weight)
+                    else:
+                        fused_out = tgemm.mm(
+                            x, self._fused_in_proj_weight, None, otype=x.dtype
+                        )
                     return (
                         fused_out[:, : self._fused_in_proj_qkvz_width],
                         fused_out[:, self._fused_in_proj_qkvz_width :],
