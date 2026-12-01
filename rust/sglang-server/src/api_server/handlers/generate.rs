@@ -757,7 +757,10 @@ impl Generations {
 
     /// Bind the wait-mode terminal convention to one exact live generation.
     /// Nothing changes on an unknown or ambiguous public ID.
-    pub(super) fn capture_for_retirement(&self, public_rid: &str) -> Result<Rid, CaptureError> {
+    pub(super) fn capture_for_retirement(
+        &self,
+        public_rid: &str,
+    ) -> Result<(Rid, RequestAdmission), CaptureError> {
         let entries = self.0.lock().unwrap();
         let Some(group) = entries.get(public_rid) else {
             return Err(CaptureError::NotFound);
@@ -766,24 +769,11 @@ impl Generations {
         match (requests.next(), requests.next()) {
             (Some((rid, entry)), None) => {
                 entry.admission.request_retirement();
-                Ok(rid.clone())
+                Ok((rid.clone(), entry.admission.clone()))
             }
             (Some(_), Some(_)) => Err(CaptureError::Ambiguous),
             _ => Err(CaptureError::NotFound),
         }
-    }
-
-    /// Cancel a still-pending admission for `rid` without aborting accepted
-    /// work. `true` means Intake never claimed it.
-    pub(super) fn fence_pending(&self, rid: &Rid) -> bool {
-        let entries = self.0.lock().unwrap();
-        let Some(group) = entries.get(rid.client_facing()) else {
-            return false;
-        };
-        let Some(entry) = group.get(rid) else {
-            return false;
-        };
-        entry.admission.cancel_if_pending()
     }
 
     fn abort(
@@ -797,16 +787,34 @@ impl Generations {
         Self::notify(self.detach(rid), rid.is_none(), ending, abort_tx)
     }
 
-    /// End one previously captured internal generation after a positive
-    /// retirement proof. Removes only that internal entry (public-ID reuse is
-    /// untouched), notifies the call with [`Cancellation::Error`] first, then
-    /// sends [`AbortSource::Local`] for detok/local cleanup only — never a
-    /// scheduler Guard/Request abort that could hit a newer request.
-    pub(super) fn notify_retired(&self, rid: &Rid, abort_tx: &flume::Sender<AbortSource>) -> bool {
-        let Some(entry) = self.detach_exact(rid) else {
-            return false;
+    /// Detach the exact captured generation. A pending admission must be fenced
+    /// before detaching; accepted work requires a positive scheduler receipt.
+    /// Its internal RID cannot be reused, even when the public RID is reused.
+    pub(super) fn notify_retired(
+        &self,
+        rid: &Rid,
+        pending: Option<&RequestAdmission>,
+        abort_tx: &flume::Sender<AbortSource>,
+    ) -> bool {
+        let entry = {
+            let mut entries = self.0.lock().unwrap();
+            let Some(group) = entries.get_mut(rid.client_facing()) else {
+                return false;
+            };
+            if pending.is_some_and(|admission| !admission.cancel_if_pending()) {
+                return false;
+            }
+            let Some(entry) = group.remove(rid) else {
+                return false;
+            };
+            if group.is_empty() {
+                entries.remove(rid.client_facing());
+            }
+            entry
         };
-        let _ = entry.admission.cancel_requires_abort();
+        if pending.is_none() {
+            let _ = entry.admission.cancel_requires_abort();
+        }
         // Notify the call before Local deregistration can tear down its sink.
         let _ = entry.cancelled.send((Cancellation::Error, false));
         let _ = abort_tx.send(AbortSource::Local(rid.clone()));
@@ -821,16 +829,6 @@ impl Generations {
             Some(rid) => entries.remove(rid).into_iter().collect(),
             None => std::mem::take(&mut *entries).into_values().collect(),
         }
-    }
-
-    fn detach_exact(&self, rid: &Rid) -> Option<Entry> {
-        let mut entries = self.0.lock().unwrap();
-        let group = entries.get_mut(rid.client_facing())?;
-        let entry = group.remove(rid)?;
-        if group.is_empty() {
-            entries.remove(rid.client_facing());
-        }
-        Some(entry)
     }
 
     /// End the `selected` entries' generations as `ending` says;

@@ -27,7 +27,7 @@ const DISABLED: &str =
     "cancellation retirement receipts require SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS=1";
 
 type RetirementResult = Result<bool, CoreError>;
-type SharedOutcome = Arc<watch::Sender<Option<RetirementResult>>>;
+type SharedOutcome = watch::Sender<Option<RetirementResult>>;
 
 struct Operation {
     public_rid: String,
@@ -122,7 +122,8 @@ impl CoreHandle {
 
         let rx = {
             let mut ops = self.inner.retirements.ops.lock().unwrap();
-            ops.expire(Instant::now());
+            let created = Instant::now();
+            ops.expire(created);
             if let Some(existing) = ops.entries.get(cancellation_id) {
                 if existing.public_rid != public_rid {
                     return Err(CoreError::FailedPrecondition(
@@ -137,10 +138,8 @@ impl CoreHandle {
                     ));
                 }
                 match self.inner.generations.capture_for_retirement(public_rid) {
-                    Ok(captured) => {
-                        let (tx, rx) = watch::channel(None);
-                        let outcome = Arc::new(tx);
-                        let created = Instant::now();
+                    Ok((captured, admission)) => {
+                        let (outcome, rx) = watch::channel(None);
                         ops.insert(
                             cancellation_id,
                             Operation {
@@ -153,10 +152,11 @@ impl CoreHandle {
                         self.notify_named_abort(public_rid);
                         // The ingress gate can prove non-admission synchronously.
                         // Publish it before answering even a zero-duration poll.
-                        if self.inner.generations.fence_pending(&captured) {
-                            self.inner
-                                .generations
-                                .notify_retired(&captured, &self.inner.abort_tx);
+                        if self.inner.generations.notify_retired(
+                            &captured,
+                            Some(&admission),
+                            &self.inner.abort_tx,
+                        ) {
                             outcome.send_if_modified(|value| {
                                 if value.is_some() {
                                     return false;
@@ -167,12 +167,11 @@ impl CoreHandle {
                         } else {
                             // Keep the scheduler's key distinct from both the
                             // client key and Python HTTP receipt operations.
-                            let scheduler_cancellation_id = format!("rust-{}", Rid::new().as_str());
-                            let request_instance_id = captured.as_str().to_owned();
+                            let scheduler_cancellation_id =
+                                format!("rust-{}", uuid::Uuid::new_v4().simple());
                             self.spawn_retirement(
                                 captured,
                                 scheduler_cancellation_id,
-                                request_instance_id,
                                 created,
                                 outcome,
                             );
@@ -196,8 +195,8 @@ impl CoreHandle {
                             cancellation_id,
                             Operation {
                                 public_rid: public_rid.to_owned(),
-                                created: Instant::now(),
-                                outcome: Arc::new(tx),
+                                created,
+                                outcome: tx,
                             },
                         );
                         drop(ops);
@@ -271,7 +270,6 @@ impl CoreHandle {
         &self,
         captured: Rid,
         scheduler_cancellation_id: String,
-        request_instance_id: String,
         created: Instant,
         outcome: SharedOutcome,
     ) {
@@ -280,12 +278,7 @@ impl CoreHandle {
             let deadline = created + RETENTION;
             let result = match tokio::time::timeout_at(
                 deadline,
-                handle.run_retirement(
-                    captured,
-                    scheduler_cancellation_id,
-                    request_instance_id,
-                    deadline,
-                ),
+                handle.run_retirement(captured, scheduler_cancellation_id, deadline),
             )
             .await
             {
@@ -308,7 +301,6 @@ impl CoreHandle {
         &self,
         captured: Rid,
         scheduler_cancellation_id: String,
-        request_instance_id: String,
         deadline: Instant,
     ) -> RetirementResult {
         // Already accepted: do not send legacy Abort first — its priority lane
@@ -324,7 +316,7 @@ impl CoreHandle {
                 ControlRequest::CancellationRetirementReq(CancellationRetirementReq::new(
                     correlation.as_str().to_owned(),
                     scheduler_cancellation_id.clone(),
-                    request_instance_id.clone(),
+                    captured.as_str().to_owned(),
                     Some(captured.as_str().to_owned()),
                 ));
             match self.submit_retirement_control(control).await {
@@ -337,7 +329,7 @@ impl CoreHandle {
                         .map_err(|e| CoreError::InvalidResponse(e.to_string()))?;
                     if output.rid != correlation.as_str()
                         || output.cancellation_id != scheduler_cancellation_id
-                        || output.request_instance_id != request_instance_id
+                        || output.request_instance_id != captured.as_str()
                     {
                         return Err(CoreError::FailedPrecondition(
                             "cancellation retirement receipt identity mismatch".into(),
@@ -365,10 +357,10 @@ impl CoreHandle {
         };
         match output.status {
             CancellationRetirementStatus::Retired => {
-                let _ = self
-                    .inner
-                    .generations
-                    .notify_retired(&captured, &self.inner.abort_tx);
+                let _ =
+                    self.inner
+                        .generations
+                        .notify_retired(&captured, None, &self.inner.abort_tx);
                 Ok(true)
             }
             CancellationRetirementStatus::Unsupported => {
@@ -530,12 +522,7 @@ mod tests {
         drop(intake_rx);
         let result = tokio::time::timeout(
             Duration::from_millis(1),
-            core.run_retirement(
-                Rid::new(),
-                "op-closed".into(),
-                "instance".into(),
-                Instant::now() + RETENTION,
-            ),
+            core.run_retirement(Rid::new(), "op-closed".into(), Instant::now() + RETENTION),
         )
         .await;
         assert!(matches!(result, Ok(Err(CoreError::Unavailable))));
@@ -561,8 +548,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn pruning_expires_existing_waiters_before_background_timer_runs() {
-        let (tx, rx) = watch::channel(None);
-        let outcome = Arc::new(tx);
+        let (outcome, rx) = watch::channel(None);
         let created = Instant::now();
         let mut ops = Operations::default();
         ops.insert(
