@@ -215,7 +215,7 @@ class QuickAllReduce:
         # A qr_max_size of 0 keeps the kernel default (2GB).
         self._ptr = ops.init_custom_qr(self.rank, self.world_size, qr_max_size)
         self.qr_max_size = qr_max_size if qr_max_size > 0 else ops.qr_max_size()
-        if self.first_min_bytes > self.qr_max_size:
+        if self.rank == 0 and self.first_min_bytes > self.qr_max_size:
             logger.warning(
                 "SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES (%d) is above the quick "
                 "all-reduce maximum size (%d), so it has no effect.",

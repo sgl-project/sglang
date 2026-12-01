@@ -328,17 +328,20 @@ def _quick_all_reduce_before_init(monkeypatch, rank=0):
     return quick_reduce
 
 
-def test_quick_allreduce_first_min_bytes_above_max_size_warns(monkeypatch, caplog):
+@pytest.mark.parametrize("rank,warns", [(0, True), (1, False)])
+def test_quick_allreduce_first_min_bytes_above_max_size_warns_on_rank_0(
+    monkeypatch, caplog, rank, warns
+):
     from sglang.srt.distributed.device_communicators import quick_all_reduce
 
     monkeypatch.setenv("ROCM_QUICK_REDUCE_QUANTIZATION", "INT4")
     monkeypatch.setenv("ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB", "1")
     monkeypatch.setenv("SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES", "4:2097152")
-    quick_reduce = _quick_all_reduce_before_init(monkeypatch)
+    quick_reduce = _quick_all_reduce_before_init(monkeypatch, rank=rank)
     with caplog.at_level("WARNING", logger=quick_all_reduce.logger.name):
         quick_reduce.init_quick_all_reduce()
     assert quick_reduce.first_min_bytes == 2097152
-    assert "has no effect" in caplog.text
+    assert ("has no effect" in caplog.text) == warns
 
 
 # A malformed value must not raise after init_custom_qr: GroupCoordinator would
