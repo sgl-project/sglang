@@ -187,7 +187,7 @@ def test_qk_gemma_rmsnorm_rope_matches_reference(
 @pytest.mark.parametrize("is_neox_style", [True, False])
 @pytest.mark.parametrize(
     "num_tokens,q_heads,k_heads,idx_q_heads,head_dim,rotary_dim",
-    # the last is a tp8 rank of 64 query heads: 8 per KV head, one index head
+    # the last is a tp8 rank
     [(1, 16, 1, 16, 128, 64), (19, 16, 1, 16, 128, 64), (19, 8, 1, 1, 128, 64)],
 )
 @torch.inference_mode()
@@ -436,7 +436,7 @@ def test_sparse_cache_fusion_matches_unfused_pool_store(
         assert torch.equal(got_idx, ref_idx)
 
 
-# 16 and 8 query heads per KV head: 64 heads at tp4 and tp8
+# a tp4 and a tp8 rank
 @pytest.mark.parametrize("q_heads", [16, 8])
 @torch.inference_mode()
 def test_sparse_cache_kernel_matches_the_per_head_kernel_on_a_prefill_chunk(q_heads):

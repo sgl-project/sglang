@@ -161,9 +161,7 @@ def _m31_gfx950_all_reduce(cfg: Any) -> None:
 def _require_attention_tp_within_kv_heads(
     cfg: Any, hf_config: Any, *, allow_kv_replication: bool
 ) -> None:
-    # The model replicates KV and index heads past one per rank, as on CUDA. The M3.1
-    # Quark export has been served at two ranks per KV head; online quark_mxfp4 has not
-    # been run with replicated heads.
+    # KV and index heads replicate past one per rank; only M3.1 Quark has run that way
     kv_heads = getattr(hf_config, "text_config", hf_config).num_key_value_heads
     attn_tp = derive_attn_tp_size(
         tp_size=cfg.tp_size,

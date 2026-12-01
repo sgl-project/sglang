@@ -192,7 +192,7 @@ CASES = [
     _case(2, 32, 8, 128, 64, 16, False, "aligned"),
     # GQA 16:1 (production)
     _case(2, 16, 1, 128, 64, 32, False, "aligned"),
-    # GQA 8:1 at block 128 (a tp8 rank of 64 query / 4 KV heads)
+    # GQA 8:1, block 128 (tp8 rank)
     _case(64, 8, 1, 128, 128, 16, False, "mixed"),
     # head_dim=64
     _case(2, 8, 4, 64, 64, 16, False, "aligned"),
