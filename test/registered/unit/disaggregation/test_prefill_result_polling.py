@@ -1193,7 +1193,9 @@ class TestPPPrefillEarlySend(CustomTestCase):
         stage = _PPEarlySendScheduler(is_last_rank=False)
         stage._pp_pd_early_send_last_chunks(batch, None, launch_event)
         no_aux = dict(first_output_id=None, send_aux=False)
-        self.assertEqual(stage.sent, [("done", len(done.origin_input_ids), no_aux, launch_event)])
+        self.assertEqual(
+            stage.sent, [("done", len(done.origin_input_ids), no_aux, launch_event)]
+        )
         self.assertEqual(stage.disagg_prefill_early_sent_rids, {"done"})
 
         # The last stage waits for its forward's first token, then sends it as aux.
@@ -1205,7 +1207,15 @@ class TestPPPrefillEarlySend(CustomTestCase):
         ready.ready = True
         last._pp_pd_flush_early_sends()
         self.assertEqual(
-            last.sent, [("done", len(done.origin_input_ids), dict(first_output_id=7, send_aux=True), None)]
+            last.sent,
+            [
+                (
+                    "done",
+                    len(done.origin_input_ids),
+                    dict(first_output_id=7, send_aux=True),
+                    None,
+                )
+            ],
         )
         self.assertFalse(last.disagg_prefill_early_send_pending)
 
