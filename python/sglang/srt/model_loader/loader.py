@@ -3587,11 +3587,38 @@ class RemoteModelLoader(BaseModelLoader):
         return model.eval()
 
 
+def _move_tensor_to_device(
+    tensor: torch.Tensor, target_device: torch.device
+) -> torch.Tensor:
+    if tensor.is_meta or tensor.device == target_device:
+        return tensor
+    return tensor.to(target_device)
+
+
 def _move_module_to_device(module: nn.Module, target_device: torch.device) -> None:
-    """Move non-meta parameters and buffers of ``module`` to ``target_device`` in-place."""
-    module._apply(
-        lambda t: t if t.is_meta or t.device == target_device else t.to(target_device)
-    )
+    """Move non-meta parameters, buffers, and cached tensor attributes to ``target_device``."""
+    module._apply(lambda t: _move_tensor_to_device(t, target_device))
+    for sub in module.modules():
+        for attr, val in list(sub.__dict__.items()):
+            if attr.startswith("_"):
+                continue
+            if isinstance(val, torch.Tensor):
+                moved = _move_tensor_to_device(val, target_device)
+                if moved is not val:
+                    setattr(sub, attr, moved)
+            elif isinstance(val, tuple) and any(
+                isinstance(x, torch.Tensor) for x in val
+            ):
+                moved_tuple = tuple(
+                    (
+                        _move_tensor_to_device(x, target_device)
+                        if isinstance(x, torch.Tensor)
+                        else x
+                    )
+                    for x in val
+                )
+                if any(m is not x for m, x in zip(moved_tuple, val)):
+                    setattr(sub, attr, moved_tuple)
 
 
 def load_model_with_cpu_quantization(

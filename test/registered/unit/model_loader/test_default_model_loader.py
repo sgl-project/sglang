@@ -228,12 +228,20 @@ class TestCpuQuantizationLoader(CustomTestCase):
         model.lm_head = torch.nn.Module()
         model.lm_head.weight = shared
         model.offloaded = torch.nn.Parameter(torch.empty(4, 4, device="meta"))
+        # Plain cached tensor views (e.g. RadixLinearAttention.conv_weights) are not
+        # registered as parameters or buffers and must also move to target_device.
+        model.attn = torch.nn.Module()
+        model.attn.conv_weights = torch.ones(4, 4)
+        model.attn.extra_views = (torch.ones(2, 2), None)
 
         target = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         loader_mod._move_module_to_device(model, target)
 
         self.assertIs(model.embed.weight, model.lm_head.weight)
         self.assertEqual(model.embed.weight.device, target)
+        self.assertEqual(model.attn.conv_weights.device, target)
+        self.assertEqual(model.attn.extra_views[0].device, target)
+        self.assertIsNone(model.attn.extra_views[1])
         self.assertTrue(model.offloaded.is_meta)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for GPU memory test")
