@@ -116,6 +116,9 @@ message PdRoleSwitchRequest {
   optional Int64List decode_cuda_graph_bs = 2;
   optional double decode_cuda_graph_memory_gb = 3;
   bool prepare_only = 4;
+  // Per-rank decode staging capacity in MiB; omitted values retain the current
+  // setting, initially SGLANG_DISAGG_STAGING_POOL_SIZE_MB.
+  optional int64 decode_staging_buffer_size_mb = 5;
 }
 
 // Python's `PdRoleSwitchReqOutput`.

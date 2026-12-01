@@ -650,6 +650,7 @@ impl SglangService for GrpcService {
                 new_role: request.new_role.unwrap_or_default(),
                 decode_cuda_graph_bs: request.decode_cuda_graph_bs.map(|list| list.items),
                 decode_cuda_graph_memory_gb: request.decode_cuda_graph_memory_gb,
+                decode_staging_buffer_size_mb: request.decode_staging_buffer_size_mb,
                 prepare_only: request.prepare_only,
             })
             .await

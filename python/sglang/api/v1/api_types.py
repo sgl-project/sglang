@@ -1000,6 +1000,7 @@ class PdRoleSwitchRequest(msgspec.Struct, kw_only=True, frozen=True):
     decode_cuda_graph_bs: Optional[Int64List] = None
     decode_cuda_graph_memory_gb: Optional[float] = None
     prepare_only: bool = False
+    decode_staging_buffer_size_mb: Optional[int] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "PdRoleSwitchRequest":
@@ -6227,6 +6228,8 @@ def decode_PdRoleSwitchRequest(value: Any) -> PdRoleSwitchRequest:
             kw["decode_cuda_graph_memory_gb"] = None if x is None else _expect_float(x, expected="f64")
         elif key == "prepare_only":
             kw["prepare_only"] = _expect_bool(x, expected="a boolean")
+        elif key == "decode_staging_buffer_size_mb":
+            kw["decode_staging_buffer_size_mb"] = None if x is None else _expect_int(x, expected="i64")
     return PdRoleSwitchRequest(**kw)
 
 
@@ -6239,6 +6242,8 @@ def encode_PdRoleSwitchRequest(v: PdRoleSwitchRequest) -> Dict[str, Any]:
     if v.decode_cuda_graph_memory_gb is not None:
         d["decode_cuda_graph_memory_gb"] = float(v.decode_cuda_graph_memory_gb)
     d["prepare_only"] = v.prepare_only
+    if v.decode_staging_buffer_size_mb is not None:
+        d["decode_staging_buffer_size_mb"] = v.decode_staging_buffer_size_mb
     return d
 
 

@@ -1514,6 +1514,7 @@ mod tests {
             new_role: "decode".into(),
             decode_cuda_graph_bs: None,
             decode_cuda_graph_memory_gb: None,
+            decode_staging_buffer_size_mb: Some(512),
             prepare_only: false,
         };
         let (outcome, prepare_flags) = tokio::join!(handle.pd_role_switch(switch), async {
@@ -1528,8 +1529,9 @@ mod tests {
                 else {
                     panic!("positional wire");
                 };
-                // [tag, rid, ipc, new_role, decode_cuda_graph_bs, memory_gb, prepare_only]
-                flags.push(items[6].as_bool().unwrap());
+                // [tag, rid, ipc, new_role, graph_bs, graph_gb, staging_mb, prepare_only]
+                assert_eq!(items[6].as_i64(), Some(512));
+                flags.push(items[7].as_bool().unwrap());
                 request
                     .sink
                     .try_send(ResponseItem::Control(reply(true)))
@@ -1563,6 +1565,7 @@ mod tests {
                 new_role: "decode".into(),
                 decode_cuda_graph_bs: None,
                 decode_cuda_graph_memory_gb: None,
+                decode_staging_buffer_size_mb: None,
                 prepare_only: false,
             })
             .await

@@ -836,6 +836,16 @@
       "canonical": "{\"new_role\":\"\",\"decode_cuda_graph_bs\":[1,8],\"prepare_only\":true}"
     },
     {
+      "type": "PdRoleSwitchRequest",
+      "name": "staging capacity survives JSON decoding for role-switch preflight",
+      "input": {
+        "new_role": "decode",
+        "decode_staging_buffer_size_mb": 512,
+        "prepare_only": true
+      },
+      "canonical": "{\"new_role\":\"decode\",\"prepare_only\":true,\"decode_staging_buffer_size_mb\":512}"
+    },
+    {
       "type": "UpdateWeightVersionRequest",
       "name": "abort_all_requests defaults on",
       "input": {
