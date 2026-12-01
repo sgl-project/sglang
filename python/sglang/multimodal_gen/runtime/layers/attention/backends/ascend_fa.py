@@ -33,6 +33,13 @@ from sglang.multimodal_gen.runtime.platforms import (
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
+if current_platform.is_npu():
+    from sgl_kernel_npu.operators.attention import (
+        fused_infer_attention_score,
+        fused_infer_attention_score_v2,
+    )
+    from sgl_kernel_npu.operators.quant import dynamic_mx_quant
+
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
@@ -50,7 +57,9 @@ def resolve_mx_fa_scheme(quant_config) -> str | None:
     if type(quant_config).__name__ not in ("MXFP8Config", "ModelSlimConfig"):
         return None
 
-    if torch.npu.get_soc_version() < 260:
+    from sglang.srt.hardware_backend.npu.utils import is_ascend_950, is_npu_op_supported
+
+    if not is_ascend_950():
         logger.warning_once(
             "MXFP8 attention is disabled because MXFP8 quantization is only "
             "supported on Ascend 950 devices."
@@ -70,6 +79,14 @@ def resolve_mx_fa_scheme(quant_config) -> str | None:
             "MXFP8 attention is disabled because the installed torch_npu does not "
             f"provide the required APIs: {', '.join(missing_features)}. "
             "Please install torch==2.10.0, torch_npu>=2.10.0.post4, and CANN>=9.1.1."
+        )
+        return None
+    if not all(
+        is_npu_op_supported(op)
+        for op in (dynamic_mx_quant, fused_infer_attention_score_v2)
+    ):
+        logger.warning_once(
+            "MXFP8 attention requires registered MX quantization and FIA V2 on this NPU."
         )
         return None
     return "MXFP8"
@@ -186,7 +203,7 @@ def fused_infer_attention_varlen(
         else:
             q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
 
-    output, lse = torch.ops.npu.npu_fused_infer_attention_score(
+    output, lse = fused_infer_attention_score(
         q,
         k,
         v,
@@ -256,10 +273,6 @@ class AscendFABackend(AttentionBackend):
     @staticmethod
     def get_impl_cls() -> type["AscendFAImpl"]:
         return AscendFAImpl
-
-    @staticmethod
-    def get_metadata_cls() -> type["AttentionMetadata"]:
-        return AscendFAMetadata
 
     @staticmethod
     def get_builder_cls() -> type["AttentionMetadataBuilder"]:
@@ -515,7 +528,7 @@ class AscendFAImpl(AttentionImpl):
         query = query.transpose(1, 2)
         key = key.transpose(1, 2).contiguous()
         value = value.transpose(1, 2).contiguous()
-        output, lse = torch.ops.npu.npu_fused_infer_attention_score(
+        output, lse = fused_infer_attention_score(
             query,
             key,
             value,
@@ -680,16 +693,16 @@ class AscendFAImpl(AttentionImpl):
         query = query.contiguous()
         key = key.contiguous()
         value = value.contiguous()
-        query_fp8, query_scale = torch.ops.npu.npu_dynamic_mx_quant(
+        query_fp8, query_scale = dynamic_mx_quant(
             query, dst_type=quant_dtype, axis=self._MXFP8_QK_QUANT_AXIS
         )
-        key_fp8, key_scale = torch.ops.npu.npu_dynamic_mx_quant(
+        key_fp8, key_scale = dynamic_mx_quant(
             key, dst_type=quant_dtype, axis=self._MXFP8_QK_QUANT_AXIS
         )
-        value_fp8, value_scale = torch.ops.npu.npu_dynamic_mx_quant(
+        value_fp8, value_scale = dynamic_mx_quant(
             value, dst_type=quant_dtype, axis=self._MXFP8_V_QUANT_AXIS
         )
-        return torch.ops.npu.npu_fused_infer_attention_score_v2(
+        return fused_infer_attention_score_v2(
             query_fp8,
             key_fp8,
             value_fp8,

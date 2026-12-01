@@ -27,12 +27,15 @@ from sglang.multimodal_gen.runtime.models.parameter import (
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.srt.layers.quantization.modelslim.schemes import ModelSlimLinearScheme
 
-if current_platform.is_npu():
-    import torch_npu  # noqa: E402
+_is_npu = current_platform.is_npu()
+
+if _is_npu:
+    from sgl_kernel_npu.operators import data_move as npu_data_move_ops
+    from sgl_kernel_npu.operators import matmul as npu_matmul_ops
+    from sgl_kernel_npu.operators import quant as npu_quant_ops
 
 MXFP4_BLOCK_SIZE = 32
-# L1 (dual) scale groups this many L0 blocks together.
-# L1 block covers 16 * 32 = 512 elements.
+# One coarse L0 scale covers 16 fine L1 scales of 32 elements each.
 MXFP4_DUAL_LEVEL_RATIO = 16
 MXFP4_PACK_FACTOR = 2
 
@@ -188,7 +191,7 @@ class ModelSlimMXFP4Scheme(ModelSlimLinearScheme):
         # the ND packed layout is rejected by DualLevelQuantMatmulWeightNz.
         from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
 
-        weight = torch_npu.npu_format_cast(
+        weight = npu_data_move_ops.format_cast(
             weight.view(torch.int8),
             NPUACLFormat.ACL_FORMAT_FRACTAL_NZ,
             customize_dtype=torch.int8,
@@ -256,12 +259,12 @@ class ModelSlimMXFP4Scheme(ModelSlimLinearScheme):
             if getattr(layer, "use_mul_scale", False)
             else None
         )
-        x1, l0_scale, l1_scale = torch_npu.npu_dynamic_dual_level_mx_quant(
+        x1, l0_scale, l1_scale = npu_quant_ops.dynamic_dual_level_mx_quant(
             x_2d, smooth_scale=smooth_scale
         )
 
         # Dual-level MXFP4 matmul
-        output = torch_npu.npu_dual_level_quant_matmul(
+        output = npu_matmul_ops.dual_level_quant_matmul(
             x1,
             layer.weight,
             l0_scale,
