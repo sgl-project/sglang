@@ -8,6 +8,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.speculative.dispatch import inputs_on_triton_device
 from sglang.srt.utils import is_npu
 
 _is_npu = is_npu()
@@ -43,7 +44,7 @@ class MarkovGreedyStep:
         prev_embeds: torch.Tensor,
         w2_weight: torch.Tensor,
     ) -> torch.Tensor:
-        if base_logits.is_cuda:
+        if inputs_on_triton_device(base_logits):
             return cls.triton(
                 base_logits=base_logits, prev_embeds=prev_embeds, w2_weight=w2_weight
             )
@@ -212,7 +213,9 @@ class CommitKvProj:
         wkv_linears: list[torch.nn.Module],
         allow_strided_output: bool = False,
     ) -> list[torch.Tensor]:
-        if main_x.is_cuda and _fused_commit_kv_proj_supported(wkv_linears=wkv_linears):
+        if inputs_on_triton_device(main_x) and _fused_commit_kv_proj_supported(
+            wkv_linears=wkv_linears
+        ):
             return cls.triton(
                 main_x=main_x,
                 wkv_linears=wkv_linears,

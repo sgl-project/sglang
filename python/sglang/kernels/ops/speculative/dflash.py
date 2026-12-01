@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.speculative.dispatch import inputs_on_triton_device
+
 
 @triton.jit
 def _prepare_dflash_mamba_commit_kernel(
@@ -559,7 +561,7 @@ def compute_dflash_correct_drafts_and_bonus(
     if block_size <= 0:
         raise ValueError(f"block_size must be positive, got {block_size}.")
 
-    if candidates.is_cuda:
+    if inputs_on_triton_device(candidates):
         num_correct_drafts = torch.empty(
             bs, dtype=torch.int32, device=candidates.device
         )

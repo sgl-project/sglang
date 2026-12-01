@@ -105,6 +105,7 @@ from sglang.srt.utils import (
     is_cuda_alike,
     is_hip,
     is_npu,
+    is_xpu,
 )
 from sglang.srt.utils.device import async_h2d
 from sglang.srt.utils.log_utils import log_info_on_rank0
@@ -459,7 +460,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         # so no accept broadcast is needed.
         self._rejection_noise = (
             make_rejection_noise(self.target_worker.random_seed, self.device)
-            if is_cuda() and envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION.get()
+            if (is_cuda() or is_xpu())
+            and envs.SGLANG_OPT_DSV41_BLOCKWISE_REJECTION.get()
             else None
         )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"

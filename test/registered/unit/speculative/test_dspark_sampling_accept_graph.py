@@ -15,18 +15,26 @@ from sglang.srt.speculative.dspark_components import (
 )
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync
+from sglang.srt.utils import get_device
 from sglang.test.ci.ci_register import (
     register_amd_ci,
     register_cpu_ci,
     register_cuda_ci,
+    register_xpu_ci,
 )
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
+register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
 
 STRIDE = 6
 GAMMA = STRIDE - 1
+
+needs_accelerator = pytest.mark.skipif(
+    not (torch.cuda.is_available() or torch.xpu.is_available()),
+    reason="needs CUDA or XPU",
+)
 
 
 def _tp_sync():
@@ -39,8 +47,8 @@ def _tp_sync():
 
 
 def _gpu_case(*, bs, graph_bs, vocab, seed):
-    gen = torch.Generator(device="cuda").manual_seed(seed)
-    dev = "cuda"
+    dev = get_device()
+    gen = torch.Generator(device=dev).manual_seed(seed)
     target = torch.randn(graph_bs * STRIDE, vocab, device=dev, generator=gen) * 3
     step_logits = torch.randn(8, GAMMA, vocab, device=dev, generator=gen) * 3
     candidates = torch.randint(0, vocab, (graph_bs, STRIDE), device=dev, generator=gen)
@@ -108,7 +116,7 @@ def _eager_reference(io, sampler, bs, rejection_noise=None):
 
 @contextlib.contextmanager
 def _single_rank_capture():
-    yield SimpleNamespace(stream=torch.cuda.Stream())
+    yield SimpleNamespace(stream=torch.get_device_module(get_device()).Stream())
 
 
 def _graph(epi, sampler, monkeypatch, rejection_noise=None):
@@ -118,7 +126,7 @@ def _graph(epi, sampler, monkeypatch, rejection_noise=None):
         resolve_draft_sampler=lambda: sampler,
         tp_sync=_tp_sync(),
         block_verification=False,
-        device="cuda",
+        device=get_device(),
         rejection_noise=rejection_noise,
     )
 
@@ -126,18 +134,19 @@ def _graph(epi, sampler, monkeypatch, rejection_noise=None):
 _FIELDS = ("correct_len", "bonus", "commit_lens", "new_seq_lens", "out_tokens")
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@needs_accelerator
 @pytest.mark.parametrize("bs", [1, 3, 8])
 def test_replay_equals_eager_at_same_seed(monkeypatch, bs):
     # Same batch size as the graph, so the generator draws have the same shapes.
     io, sampler, epi = _gpu_case(bs=bs, graph_bs=bs, vocab=2048, seed=bs)
     graph = _graph(epi, sampler, monkeypatch)
+    device_module = torch.get_device_module(get_device())
     for step in range(4):  # eager warm-up, capture + replay, then replays
-        torch.cuda.manual_seed(1234 + step)
+        device_module.manual_seed(1234 + step)
         ref = _eager_reference(io, sampler, bs)
-        torch.cuda.manual_seed(1234 + step)
+        device_module.manual_seed(1234 + step)
         out = graph.run(bs=bs, target_logits=io.logits)
-        torch.cuda.synchronize()
+        device_module.synchronize()
         got, want = msgspec.structs.asdict(out), msgspec.structs.asdict(ref)
         for name in _FIELDS:
             assert torch.equal(got[name], want[name]), (step, name)
@@ -178,7 +187,7 @@ def test_replay_survives_the_chain_buffers_growing(monkeypatch):
     assert all(bool((s == -7).all()) for s in sentinels)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@needs_accelerator
 @pytest.mark.parametrize("bs", [3])
 def test_blockwise_replay_equals_eager_at_same_counter(monkeypatch, bs):
     """SGLANG_OPT_DSV41_BLOCKWISE_REJECTION in the region: its draws depend only on (seed,
@@ -189,12 +198,13 @@ def test_blockwise_replay_equals_eager_at_same_counter(monkeypatch, bs):
     )
 
     io, sampler, epi = _gpu_case(bs=bs, graph_bs=bs, vocab=2048, seed=100 + bs)
-    graph = _graph(epi, sampler, monkeypatch, make_rejection_noise(1234, "cuda"))
-    ref_noise = make_rejection_noise(1234, "cuda")
+    dev = get_device()
+    graph = _graph(epi, sampler, monkeypatch, make_rejection_noise(1234, dev))
+    ref_noise = make_rejection_noise(1234, dev)
     for step in range(4):  # eager warm-up, capture + replay, then replays
         ref = _eager_reference(io, sampler, bs, rejection_noise=ref_noise)
         out = graph.run(bs=bs, target_logits=io.logits)
-        torch.cuda.synchronize()
+        torch.get_device_module(dev).synchronize()
         got, want = msgspec.structs.asdict(out), msgspec.structs.asdict(ref)
         for name in _FIELDS:
             assert torch.equal(got[name], want[name]), (step, name)

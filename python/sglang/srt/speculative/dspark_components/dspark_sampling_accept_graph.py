@@ -150,7 +150,9 @@ class DsparkSamplingAcceptGraph:
         self._rejection_noise = rejection_noise
         # The region always commits; padded rows are gated by verify_lens.
         self._gate = torch.ones((1,), dtype=torch.int32, device=device)
-        self._graphs: dict[Hashable, torch.cuda.CUDAGraph] = {}
+        self._device_module = torch.get_device_module(device)
+        self._is_xpu = torch.device(device).type == "xpu"
+        self._graphs: dict[Hashable, torch.cuda.CUDAGraph | torch.xpu.XPUGraph] = {}
         self._warmed_up: set[Hashable] = set()
         self._pool = None
         self.disabled = False
@@ -218,20 +220,15 @@ class DsparkSamplingAcceptGraph:
 
     def _capture(
         self, key: Hashable, region: Callable[[], object]
-    ) -> Optional[torch.cuda.CUDAGraph]:
+    ) -> Optional[torch.cuda.CUDAGraph | torch.xpu.XPUGraph]:
         if self._pool is None:
-            self._pool = torch.cuda.graph_pool_handle()
-        graph = torch.cuda.CUDAGraph()
+            self._pool = self._device_module.graph_pool_handle()
+        graph = torch.xpu.XPUGraph() if self._is_xpu else torch.cuda.CUDAGraph()
         try:
             # graph_capture() enables pynccl, which the in-graph accept broadcast needs.
             with (
                 graph_capture() as ctx,
-                torch.cuda.graph(
-                    graph,
-                    pool=self._pool,
-                    stream=ctx.stream,
-                    capture_error_mode="thread_local",
-                ),
+                self._graph_scope(graph, stream=ctx.stream),
             ):
                 region()
         except Exception:
@@ -248,3 +245,10 @@ class DsparkSamplingAcceptGraph:
         logger.info("Captured the DSpark sampling-accept region for %s.", key)
         self._graphs[key] = graph
         return graph
+
+    def _graph_scope(self, graph, *, stream):
+        if self._is_xpu:
+            return torch.xpu.graph(graph, pool=self._pool, stream=stream)
+        return torch.cuda.graph(
+            graph, pool=self._pool, stream=stream, capture_error_mode="thread_local"
+        )

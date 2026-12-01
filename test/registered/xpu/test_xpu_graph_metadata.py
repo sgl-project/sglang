@@ -21,10 +21,12 @@ from sglang.srt.hardware_backend.xpu.xpu_scratchpad_patch import (
 )
 from sglang.srt.layers.attention.xpu_backend import XPUAttentionBackend
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
 )
 from sglang.srt.runtime_context import get_context
+from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -631,6 +633,115 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertEqual(len(backend._graphs), 0)
         self.assertEqual(len(backend._outputs), 0)
         self.assertEqual(reset_called, [True])
+
+    @unittest.skipUnless(torch.xpu.is_available(), "Intel XPU not available")
+    def test_graph_replay_without_host_lens_bounds_the_key_span(self):
+        """DSpark replays its graphs without a host copy of seq_lens; attention that
+        runs outside the graph still reads the key bound, so a capture-time bound
+        left stale at replay hides most of the KV cache."""
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend.device = "xpu"
+        backend.page_size = 1
+        backend.max_kv_len = 64
+        backend.max_num_pages = 64
+        backend.use_sliding_window_kv_pool = False
+        backend.is_encoder_decoder = False
+        backend.req_to_token = torch.arange(
+            2 * 64, dtype=torch.int32, device="xpu"
+        ).view(2, 64)
+        backend.init_cuda_graph_state(max_bs=2, max_num_tokens=16)
+        spec_info = SimpleNamespace(num_tokens_per_req=8)
+
+        def run(seq_lens, *, in_capture):
+            backend._init_full_cg_decode_metadata(
+                SimpleNamespace(
+                    batch_size=2,
+                    forward_mode=ForwardMode.TARGET_VERIFY,
+                    spec_info=spec_info,
+                    seq_lens=torch.tensor(seq_lens, dtype=torch.int64, device="xpu"),
+                    seq_lens_cpu=None,
+                    req_pool_indices=torch.tensor([0, 1], device="xpu"),
+                    encoder_lens=None,
+                    out_cache_loc=None,
+                ),
+                in_capture=in_capture,
+            )
+            return backend.decode_cuda_graph_metadata[2]
+
+        run([1, 1], in_capture=True)
+        metadata = run([40, 50], in_capture=False)
+        self.assertGreaterEqual(metadata.max_seq_len_k, 50 + 8)
+        self.assertTrue(
+            torch.equal(
+                metadata.cache_seqlens_int32.cpu(),
+                torch.tensor([48, 58], dtype=torch.int32),
+            )
+        )
+
+    def test_eager_target_verify_follows_ragged_layout(self):
+        """A compact (ragged) DSpark verify packs only each request's verify_len
+        queries; uniform-width metadata would misalign every request after the
+        first and read past the packed query buffer. DSpark runs without a host
+        copy of seq_lens, so the metadata must also build from device lens alone."""
+        for host_lens in (True, False):
+            with self.subTest(host_lens=host_lens):
+                self._check_eager_ragged_target_verify(host_lens=host_lens)
+
+    def _check_eager_ragged_target_verify(self, *, host_lens):
+        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
+        backend.dcp_size = 1
+        backend.topk = 1
+        backend.page_size = 1
+        backend.attention_chunk_size = None
+        backend.use_sliding_window_kv_pool = False
+        backend.use_mla = False
+        backend.max_kv_len = 64
+        backend.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.arange(2 * 64, dtype=torch.int32).view(2, 64)
+        )
+        verify_lens = [3, 7]
+        seq_lens = torch.tensor([32, 33], dtype=torch.int64)
+        layout = RaggedVerifyLayout(
+            verify_lens=torch.tensor(verify_lens, dtype=torch.int32),
+            graph_num_tokens=sum(verify_lens),
+            extend_start_loc=torch.tensor([0, 3], dtype=torch.int32),
+            qo_indptr_device=torch.tensor([0, 3, 10], dtype=torch.int32),
+            verify_lens_cpu=verify_lens,
+            total_verify_tokens=sum(verify_lens),
+        )
+        forward_batch = SimpleNamespace(
+            batch_size=2,
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            seq_lens=seq_lens,
+            seq_lens_cpu=seq_lens if host_lens else None,
+            req_pool_indices=torch.tensor([0, 1], dtype=torch.int64),
+            spec_info=SimpleNamespace(num_tokens_per_req=8),
+            ragged_verify_layout=layout,
+            encoder_lens=None,
+            out_cache_loc=None,
+        )
+
+        backend.init_forward_metadata(forward_batch)
+
+        metadata = backend.forward_metadata
+        self.assertTrue(
+            torch.equal(
+                metadata.cu_seqlens_q, torch.tensor([0, 3, 10], dtype=torch.int32)
+            )
+        )
+        self.assertEqual(metadata.max_seq_len_q, 7)
+        self.assertTrue(
+            torch.equal(
+                metadata.cache_seqlens_int32, torch.tensor([35, 40], dtype=torch.int32)
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                metadata.cu_seqlens_k, torch.tensor([0, 35, 75], dtype=torch.int32)
+            )
+        )
+        expected_max_k = (33 if host_lens else backend.max_kv_len) + 8
+        self.assertEqual(metadata.max_seq_len_k, expected_max_k)
 
 
 if __name__ == "__main__":
