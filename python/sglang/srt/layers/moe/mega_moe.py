@@ -164,6 +164,9 @@ def _get_mega_moe_symm_buffer(
 ) -> SymmBuffer:
     import deep_gemm
 
+    # Allocate the symmetric buffer at the full (min_reserved_num_sms=0) SM budget
+    # so launching fp8_fp4_mega_moe with a lower active SM cap during CUDA graph
+    # capture reuses this buffer instead of triggering a fresh NVSHMEM allocation.
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
         key = (
             id(group),

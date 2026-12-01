@@ -81,6 +81,11 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             with (
                 patch.object(mega_moe, "_device_sm", 103),
                 patch.object(
+                    mega_moe.envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS,
+                    "get",
+                    return_value=2,
+                ),
+                patch.object(
                     torch.cuda,
                     "get_device_properties",
                     return_value=SimpleNamespace(multi_processor_count=148),
