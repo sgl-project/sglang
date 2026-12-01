@@ -9,6 +9,7 @@ expand_token_placeholders(IDs, spec, start_len)
 strategy.locate_media(expanded IDs, media, spec) -> tower output spans per media
   [t I I t V V ts V V t I] -> each modality in list order; the video splits at ts
   [I I I] for two images -> one run divided by their counts
+  [V ts V V] for two videos -> the split video ends at its count, inside the run
   placeholder tokens without media (prefix media not sent) -> ValueError
 
 TokenSpaceProcessor.process(media, IDs)
@@ -40,6 +41,7 @@ get_mm_processor -> TokenSpaceSGLangProcessor
   M-RoPE fallback -> none for a spec without M-RoPE, also for int item fields; else the strategy's
   equal features, different grids -> different item hashes
   equal feature bytes, different feature shapes -> different item hashes
+  a layout field as an int or as its int64 tensor -> the same item hash
   chat turns' media + partially expanded IDs -> prefix kept, new turn expanded
 """
 
@@ -229,6 +231,16 @@ class TestLocateMedia(unittest.TestCase):
                 [IMAGE] * 3, _IMAGES_THEN_VIDEO[:2], {IMAGE: [[IMAGE, IMAGE], [IMAGE]]}
             ),
             [[(0, 2)], [(2, 3)]],
+        )
+        # A video split by a timestamp stops at its count even where the next one's
+        # tokens continue its last run.
+        self.assertEqual(
+            strategy.locate_media(
+                [VIDEO, TEXT, VIDEO, VIDEO],
+                [(Modality.VIDEO,), (Modality.VIDEO,)],
+                {VIDEO: [[VIDEO, TEXT, VIDEO], [VIDEO]]},
+            ),
+            [[(0, 1), (2, 3)], [(3, 4)]],
         )
 
     def test_rejects_placeholder_tokens_the_request_has_no_media_for(self):
@@ -1057,6 +1069,31 @@ class TestTokenSpaceSGLangProcessor(unittest.TestCase):
                     processor.compute_mrope_positions(input_ids, items(width_of)),
                     positions,
                 )
+
+    def test_int_layout_fields_hash_as_their_int64_tensors(self):
+        """A layout field held as a plain int, e.g. a grid size after a split, must hash
+        as the int64 tensor torch.as_tensor makes of it, or item hashes shift with its type."""
+
+        def grid_strategy(as_value):
+            class _GridStrategy(_ImageWidthStrategy):
+                mm_item_fields = {
+                    "pixel_values": Modality.IMAGE,
+                    "grid_h": Modality.IMAGE,
+                }
+
+                def process_image(self, image, processor, preprocess_kwargs, **kwargs):
+                    return {
+                        "pixel_values": torch.zeros(2, 1),
+                        "grid_h": as_value(image.height),
+                        "num_image_tokens": [2],
+                    }
+
+            return _GridStrategy
+
+        self.assertEqual(
+            self._item_hash(grid_strategy(int), (1, 3)),
+            self._item_hash(grid_strategy(torch.tensor), (1, 3)),
+        )
 
 
 class TestStrategyLoaders(unittest.TestCase):
