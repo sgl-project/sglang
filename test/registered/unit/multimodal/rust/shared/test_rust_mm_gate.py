@@ -19,11 +19,11 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.multimodal_processor import (  # noqa: E402
     get_mm_processor_cls,
     import_processors,
 )
-from sglang.srt.environ import envs
 from sglang.srt.runtime_context import publish
 from sglang.srt.rust_server.multimodal import (  # noqa: E402
     RustMmAudioSpec,
