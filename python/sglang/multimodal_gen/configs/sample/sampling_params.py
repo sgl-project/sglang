@@ -635,6 +635,10 @@ class SamplingParams:
         """Resolve model-specific admission facts before a video job is queued."""
         del req
 
+    def prepare_rollout_request_for_queue(self, req: Any) -> None:
+        """Resolve model-specific admission facts before a rollout request is queued."""
+        del req
+
     def expand_video_request_outputs_for_queue(self, req: Any) -> list[Any] | None:
         """Return per-output requests when a model owns grouped execution.
 
