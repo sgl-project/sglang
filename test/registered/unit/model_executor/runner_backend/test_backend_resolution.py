@@ -61,6 +61,23 @@ class TestGraphBackendTypes(CustomTestCase):
 
 
 class TestResolveDecodeBackend(CustomTestCase):
+    def test_mlu_loads_full_graph_backend(self):
+        runner = _make_graph_runner(device="mlu")
+        runner.device_module = SimpleNamespace()
+        with (
+            mock.patch.object(
+                backend_utils, "get_exec", return_value=_make_exec_config()
+            ),
+            mock.patch("sglang.srt.runtime_context.get_parallel"),
+        ):
+            backend = backend_utils.resolve_decode_backend(runner)
+
+        from sglang.srt.hardware_backend.mlu.graph_runner.full_graph_backend import (
+            FullMLUGraphBackend,
+        )
+
+        self.assertIsInstance(backend, FullMLUGraphBackend)
+
     def test_retired_backend_is_not_replaced_with_full(self):
         runner = _make_graph_runner(device="cuda")
         exec_config = _make_exec_config(backend=Backend.TC_PIECEWISE)

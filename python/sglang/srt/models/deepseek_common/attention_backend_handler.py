@@ -263,6 +263,10 @@ def _get_mlu_chunked_prefix_cache_threshold(attn):
 
 
 def handle_attention_mlu(attn, forward_batch):
+    # BCG must capture one projection path regardless of the runtime prefix.
+    if is_in_breakable_cuda_graph():
+        return AttnForwardMethod.MLA
+
     if forward_batch.forward_mode != ForwardMode.EXTEND:
         return AttnForwardMethod.MLA
 
