@@ -253,8 +253,7 @@ class DecodingStage(PipelineStage):
         normalized_on_frames = (
             (lambda frames: on_frames(_to_unit_range(frames)))
             if on_frames is not None
-            and isinstance(self.vae, ParallelTiledVAE)
-            and self.vae.supports_decode_on_frames
+            and getattr(self.vae, "supports_decode_on_frames", False)
             else None
         )
         image = self.decode_raw(
@@ -318,10 +317,7 @@ class DecodingStage(PipelineStage):
             if not vae_autocast_enabled:
                 latents = latents.to(vae_dtype)
             decode_kwargs = {}
-            streams_frames = (
-                isinstance(self.vae, ParallelTiledVAE)
-                and self.vae.supports_decode_on_frames
-            )
+            streams_frames = getattr(self.vae, "supports_decode_on_frames", False)
             if on_frames is not None and streams_frames:
                 decode_kwargs["on_frames"] = on_frames
             with temporary_module_dtype(
