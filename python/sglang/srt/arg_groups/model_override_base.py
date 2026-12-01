@@ -348,7 +348,7 @@ def _sm100_mha_backend(model_config) -> str:
     if model_config.has_asymmetric_kv:
         return "fa4"
     if trtllm_gen_mha_serves_head_dims(model_config):
-        return "trtllm_mha"
+        return "trtllm_mha" if get_platform().has_flashinfer else "triton"
     backend = "fa4" if fa4_sm100_serves_head_dims(model_config) else "triton"
     missing = sorted(
         {
@@ -452,7 +452,7 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
         # MLA architecture
         if get_platform().is_hopper_with_cuda_12_3:
             return "fa3"
-        elif get_platform().is_sm100:
+        elif get_platform().is_sm100 and get_platform().has_flashinfer:
             return "flashinfer"
         elif get_platform().is_hip:
             head_num = model_config.get_num_kv_heads(cfg.tp_size)

@@ -473,6 +473,10 @@ def init_fi_a2a_workspace(cp_group: "GroupCoordinator") -> None:
         return
     if cp_group.world_size == 1:
         return
+    if not get_platform().has_flashinfer:
+        raise ValueError(
+            "--dcp-comm-backend fi_a2a requires enabled FlashInfer support"
+        )
 
     import torch.distributed as dist
 

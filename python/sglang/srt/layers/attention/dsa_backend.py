@@ -242,7 +242,9 @@ def _supports_dsa_mha_one_shot(device_sm: int) -> bool:
         return True
     if not _is_cuda:
         return False
-    return device_sm == 90 or 100 <= device_sm < 110 or device_sm == 120
+    return device_sm in (90, 120) or (
+        100 <= device_sm < 110 and get_platform().has_flashinfer
+    )
 
 
 def _dsa_mha_one_shot_runtime_options_supported(

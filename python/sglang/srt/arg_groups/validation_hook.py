@@ -285,6 +285,117 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
     )
 
 
+_FLASHINFER_ATTENTION_BACKENDS = frozenset(
+    {
+        "flashinfer",
+        "llada2_cfg_flashinfer",
+        "minicpm_flashinfer",
+        "trtllm_mha",
+        "trtllm_mla",
+        "cutedsl_mla",
+    }
+)
+_FLASHINFER_BACKEND_OPTIONS = (
+    ("attention_backend", _FLASHINFER_ATTENTION_BACKENDS),
+    ("prefill_attention_backend", _FLASHINFER_ATTENTION_BACKENDS),
+    ("decode_attention_backend", _FLASHINFER_ATTENTION_BACKENDS),
+    ("speculative_draft_attention_backend", _FLASHINFER_ATTENTION_BACKENDS),
+    ("mm_attention_backend", {"flashinfer_cudnn"}),
+    ("sampling_backend", {"flashinfer"}),
+    ("mamba_backend", {"flashinfer"}),
+    ("linear_attn_backend", {"flashinfer"}),
+    ("linear_attn_prefill_backend", {"flashinfer"}),
+    ("linear_attn_decode_backend", {"flashinfer"}),
+    ("linear_attn_verify_backend", {"flashinfer"}),
+    ("dsa_prefill_backend", {"flashinfer_sparse_mla", "trtllm", "prims_ts"}),
+    ("dsa_decode_backend", {"flashinfer_sparse_mla", "trtllm", "prims_ts"}),
+    ("dsa_topk_backend", {"flashinfer"}),
+    ("speculative_dsa_topk_backend", {"flashinfer"}),
+    ("dsv4_attn_backend", {"trtllm"}),
+    ("dcp_comm_backend", {"fi_a2a"}),
+    ("bf16_gemm_backend", {"cutedsl"}),
+    (
+        "fp4_gemm_runner_backend",
+        {
+            "flashinfer_cudnn",
+            "flashinfer_cutedsl",
+            "flashinfer_cutlass",
+            "flashinfer_trtllm",
+        },
+    ),
+    (
+        "fp8_gemm_runner_backend",
+        {
+            "flashinfer_cutedsl",
+            "flashinfer_cutlass",
+            "flashinfer_trtllm",
+            "flashinfer_deepgemm",
+        },
+    ),
+    (
+        "moe_runner_backend",
+        {
+            "experimental_sgl_trtllm",
+            "flashinfer_trtllm",
+            "flashinfer_trtllm_routed",
+            "flashinfer_cutlass",
+            "flashinfer_cutedsl",
+            "flashinfer_mxfp4",
+            "flashinfer_megamoe",
+        },
+    ),
+    (
+        "speculative_moe_runner_backend",
+        {
+            "experimental_sgl_trtllm",
+            "flashinfer_trtllm",
+            "flashinfer_trtllm_routed",
+            "flashinfer_cutlass",
+            "flashinfer_cutedsl",
+            "flashinfer_mxfp4",
+            "flashinfer_megamoe",
+        },
+    ),
+    ("moe_a2a_backend", {"flashinfer_nvlink_one_sided", "flashinfer_megamoe"}),
+    (
+        "speculative_moe_a2a_backend",
+        {"flashinfer_nvlink_one_sided", "flashinfer_megamoe"},
+    ),
+    ("kv_cache_dtype", {"nvfp4"}),
+    ("speculative_draft_kv_cache_dtype", {"nvfp4"}),
+)
+
+
+_GEMM_BACKEND_FLAGS = {
+    "fp4_gemm_runner_backend": "--fp4-gemm-backend",
+    "fp8_gemm_runner_backend": "--fp8-gemm-backend",
+}
+
+
+def validate_flashinfer_backends(server_args: Any) -> None:
+    if get_platform().has_flashinfer:
+        return
+
+    cfg = resolving_view(server_args)
+    required = [
+        f"{_GEMM_BACKEND_FLAGS.get(field, _field_to_cli_name(field))}={getattr(cfg, field)}"
+        for field, backends in _FLASHINFER_BACKEND_OPTIONS
+        if getattr(cfg, field) in backends
+    ]
+    if (
+        cfg.flashinfer_allreduce_fusion_backend is not None
+        and not cfg.enforce_disable_flashinfer_allreduce_fusion
+    ):
+        required.append(
+            f"--flashinfer-allreduce-fusion-backend={cfg.flashinfer_allreduce_fusion_backend}"
+        )
+    if required:
+        raise ValueError(
+            f"{', '.join(required)} requires FlashInfer, which is unavailable on "
+            "this platform, uninstalled, or disabled by SGLANG_IS_FLASHINFER_AVAILABLE=0."
+        )
+
+
 def check_server_args(server_args: Any):
     from sglang.srt.arg_groups.lora_hook import check_lora_server_args
 

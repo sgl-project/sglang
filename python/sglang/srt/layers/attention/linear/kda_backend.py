@@ -75,6 +75,9 @@ def _validate_flashinfer_kda_prefill(
 
 def flashinfer_kda_prefill_default(model_runner: ModelRunner) -> Optional[str]:
     """Default safe-gate KDA prefill to FlashInfer on SM100/SM103/SM107."""
+    if not get_platform().has_flashinfer:
+        return None
+
     from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
     from sglang.srt.configs.hybrid_arch import hybrid_kda_config
 

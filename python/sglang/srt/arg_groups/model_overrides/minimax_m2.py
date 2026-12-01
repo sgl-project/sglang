@@ -22,6 +22,7 @@ def _minimax_m2_overrides(server_args: Any, hf_config: Any) -> dict:
     )
     if (
         get_platform().is_sm100
+        and get_platform().has_flashinfer
         and cfg.moe_runner_backend == "auto"
         and model_config_of(server_args).quantization == "modelopt_fp4"
     ):

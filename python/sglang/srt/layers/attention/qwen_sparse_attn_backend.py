@@ -56,7 +56,7 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_spec, get_stream
+from sglang.srt.runtime_context import get_platform, get_spec, get_stream
 from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
@@ -135,7 +135,7 @@ def _resolve_trtllm_sparse_decode():
     # This path is numerically validated on SM100 and SM120. Do not widen it
     # to every SM12x device: it silently corrupts long-context decode on
     # SM121/GB10.
-    if not (is_sm100_supported() or is_sm120()):
+    if not get_platform().has_flashinfer or not (is_sm100_supported() or is_sm120()):
         return None
     try:
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache

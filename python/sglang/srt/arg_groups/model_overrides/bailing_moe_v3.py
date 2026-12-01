@@ -24,6 +24,7 @@ def _bailing_moe_v3_overrides(server_args: Any, hf_config: Any) -> dict:
         or cfg.device != "cuda"
         or cfg.moe_a2a_backend != "none"
         or get_platform().is_hip
+        or not get_platform().has_flashinfer
     ):
         return {}
     if not (

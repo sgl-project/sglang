@@ -50,9 +50,13 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     cfg = resolving_view(server_args)
 
-    from sglang.srt.arg_groups.validation_hook import validate_removed_options
+    from sglang.srt.arg_groups.validation_hook import (
+        validate_flashinfer_backends,
+        validate_removed_options,
+    )
 
     run_hook(validate_removed_options, server_args)
+    run_hook(validate_flashinfer_backends, server_args)
 
     from sglang.srt.arg_groups.mega_moe_hook import handle_mega_moe
 
@@ -415,5 +419,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # Validate after all batch-size declarations are visible.
     run_hook(validate_deepep_v2_speculative_draft, server_args)
     run_hook(validate_deepep_v2_dispatch_token_budget, server_args)
+
+    run_hook(validate_flashinfer_backends, server_args)
 
     server_args._resolution_finished = True

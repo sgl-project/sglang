@@ -41,23 +41,27 @@ from sglang.srt.runtime_context import (
     get_flags,
     get_forward,
     get_parallel,
+    get_platform,
     max_prefill_buffer_tokens,
 )
 
-try:
-    from flashinfer import nvfp4_block_scale_interleave
-    from flashinfer.moe_ep import (
-        BootstrapConfig,
-        MoEEpCommParams,
-        NVLinkOneSidedAlltoAll,
-        NVLinkOneSidedConfig,
-        create_communication,
-    )
+if get_platform().has_flashinfer:
+    try:
+        from flashinfer import nvfp4_block_scale_interleave
+        from flashinfer.moe_ep import (
+            BootstrapConfig,
+            MoEEpCommParams,
+            NVLinkOneSidedAlltoAll,
+            NVLinkOneSidedConfig,
+            create_communication,
+        )
 
-    from sglang.srt.layers.quantization.fp4_utils import fp4_quantize
+        from sglang.srt.layers.quantization.fp4_utils import fp4_quantize
 
-    use_flashinfer = True
-except ImportError:
+        use_flashinfer = True
+    except ImportError:
+        use_flashinfer = False
+else:
     use_flashinfer = False
 
 logger = logging.getLogger(__name__)

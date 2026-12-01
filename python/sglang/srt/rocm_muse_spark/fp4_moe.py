@@ -27,6 +27,7 @@ from sglang.srt.rocm_muse_spark.fused_post_expert_norm_weighted_sum_trtllm impor
 from sglang.srt.rocm_muse_spark.nvfp4_moe import (
     MuseSparkNvFp4FusedMoEMethod,
 )
+from sglang.srt.runtime_context import get_platform
 
 # 1 / (fp8_e4m3_max * 6)
 _NVFP4_PER_TOKEN_SCALE_INV = 1.0 / (448.0 * 6.0)
@@ -71,6 +72,10 @@ class MuseSpark1xFp4Experts(nn.Module):
         quant_config: QuantizationConfig,
         params_dtype: torch.dtype | None = None,
     ) -> None:
+        if not get_platform().has_flashinfer:
+            raise ValueError(
+                "Muse Spark NVFP4 experts require enabled FlashInfer support"
+            )
         super().__init__()
         # create_weights sizes the activation scales from ``num_experts``, so it
         # must be the LOCAL count; the kernel separately wants the global count.

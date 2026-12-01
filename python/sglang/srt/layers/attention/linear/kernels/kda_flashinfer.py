@@ -20,6 +20,7 @@ import torch
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_cuda
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,8 @@ def _get_flashinfer_kda_kernel():
     Returns (available, recurrent_kda_fn).
     """
     global _flashinfer_kda_available, _flashinfer_recurrent_kda
+    if not get_platform().has_flashinfer:
+        return False, None
     if _flashinfer_kda_available is None:
         try:
             os.environ.setdefault("FLASHINFER_DISABLE_VERSION_CHECK", "1")

@@ -302,6 +302,7 @@ def handle_linear_attn_backend(server_args: Any):
         cfg.linear_attn_decode_backend is None
         and cfg.linear_attn_backend != "helion"
         and get_platform().is_sm100
+        and get_platform().has_flashinfer
         and cfg.mamba_ssm_dtype == "bfloat16"
         # Stage 4: flashinfer's recurrent_kda compiles the state slot stride
         # as a free int64, so it reads the page-major/unified envelope-strided

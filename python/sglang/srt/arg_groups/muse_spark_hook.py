@@ -89,7 +89,7 @@ def _apply_muse_spark_launch_defaults(server_args: Any) -> None:
     if quantization == "modelopt_fp4" and cfg.moe_runner_backend == "auto":
         # TRT-LLM FP4 MoE supports data-center Blackwell (SM100/SM103),
         # not the SM120 consumer cards handled by the generic Cutlass default.
-        if platform.is_sm100:
+        if platform.is_sm100 and platform.has_flashinfer:
             defaults["moe_runner_backend"] = "flashinfer_trtllm"
         elif platform.is_sm90:
             defaults["moe_runner_backend"] = "marlin"
@@ -101,6 +101,7 @@ def _apply_muse_spark_launch_defaults(server_args: Any) -> None:
     if cfg.enable_megamoe_for_layernorm_sp is None:
         defaults["enable_megamoe_for_layernorm_sp"] = (
             platform.is_sm100
+            and platform.has_flashinfer
             and quantization == "modelopt_fp4"
             and cfg.disaggregation_mode != "decode"
             and cfg.enable_layernorm_sp

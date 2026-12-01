@@ -28,7 +28,7 @@ from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
-from sglang.srt.runtime_context import get_lora, get_parallel
+from sglang.srt.runtime_context import get_lora, get_parallel, get_platform
 from sglang.srt.utils.device import get_device
 
 _MASK_DP_PAD_MOE = _envs.SGLANG_OPT_MASK_DP_PAD_MOE.get()
@@ -37,15 +37,19 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.utils import MoeRunnerBackendLike
 
 
-try:
-    from flashinfer import (
-        nvfp4_block_scale_interleave as nvfp4_block_scale_interleave_flashinfer,
-    )
+if get_platform().has_flashinfer:
+    try:
+        from flashinfer import (
+            nvfp4_block_scale_interleave as nvfp4_block_scale_interleave_flashinfer,
+        )
 
-    from sglang.srt.layers.quantization.fp4_utils import (
-        fp4_quantize as fp4_quantize_flashinfer,
-    )
-except ImportError:
+        from sglang.srt.layers.quantization.fp4_utils import (
+            fp4_quantize as fp4_quantize_flashinfer,
+        )
+    except ImportError:
+        fp4_quantize_flashinfer = None
+        nvfp4_block_scale_interleave_flashinfer = None
+else:
     fp4_quantize_flashinfer = None
     nvfp4_block_scale_interleave_flashinfer = None
 

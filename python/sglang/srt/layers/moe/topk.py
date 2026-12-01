@@ -73,6 +73,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_model,
     get_parallel,
+    get_platform,
     get_server_args,
 )
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
@@ -223,7 +224,8 @@ def _use_aiter_topk_gating_softmax(
     )
 
 
-if _is_cuda:
+fused_topk_deepseek = None
+if _is_cuda and get_platform().has_flashinfer and not _is_sail:
     try:
         from flashinfer.fused_moe import fused_topk_deepseek as _fused_topk_deepseek
 

@@ -91,6 +91,10 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
 
         prefill_backend, decode_backend = attention_backends_of(cfg)
         if decode_backend == "cutedsl_mla" or decode_backend is None:
+            if not get_platform().has_flashinfer:
+                raise ValueError(
+                    "Kimi-K3 DCP with cutedsl_mla requires enabled FlashInfer support"
+                )
             _require_kimi_k3_cutedsl_dcp_support()
             logger.info(
                 "Kimi-K3 DCP keeps decode attention backend 'cutedsl_mla' "
@@ -127,7 +131,11 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
             overrides["dcp_replicate_q_proj"] = True
         return overrides
 
-    if not (get_platform().is_sm100 and get_platform().device_sm in (100, 103)):
+    if not (
+        get_platform().is_sm100
+        and get_platform().has_flashinfer
+        and get_platform().device_sm in (100, 103)
+    ):
         return {}
     backends_unset = is_attention_backend_not_set(cfg)
     if cfg.speculative_algorithm != "DSPARK":
@@ -282,7 +290,7 @@ def _kimi_k3_moe_runner_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     if cfg.moe_runner_backend == "flashinfer_mxfp4":
         _reject_flashinfer_mxfp4_cutlass_situ(hf_config)
-    if cfg.moe_runner_backend != "auto":
+    if cfg.moe_runner_backend != "auto" or not get_platform().has_flashinfer:
         return {}
     if not (get_platform().is_sm100 and get_platform().device_sm in (100, 103, 107)):
         return {}

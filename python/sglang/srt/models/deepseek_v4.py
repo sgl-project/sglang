@@ -3562,7 +3562,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             )
             return y, post, comb, norm is not None
 
-        if envs.SGLANG_OPT_USE_FLASHINFER_MHC.get():
+        if get_platform().has_flashinfer and envs.SGLANG_OPT_USE_FLASHINFER_MHC.get():
             y, post, comb = _flashinfer_hc_pre(
                 x,
                 hc_fn,

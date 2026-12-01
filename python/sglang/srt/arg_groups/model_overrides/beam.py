@@ -24,8 +24,12 @@ def _beam_overrides(server_args: Any, hf_config: Any) -> dict:
     # Beam serves on TRT-LLM MHA (FMHA-v2/XQA on Hopper and SM120, trtllm-gen
     # on Blackwell) rather than the generic Hopper default (fa3). Other
     # platforms keep the generic selection.
-    if is_attention_backend_not_set(cfg) and (
-        get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_sm120
+    if (
+        is_attention_backend_not_set(cfg)
+        and get_platform().has_flashinfer
+        and (
+            get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_sm120
+        )
     ):
         logger.info("Use trtllm_mha as default attention backend for Beam")
         overrides["attention_backend"] = "trtllm_mha"
@@ -37,6 +41,7 @@ def _beam_overrides(server_args: Any, hf_config: Any) -> dict:
     if (
         quantization in ("modelopt_fp4", "NVFP4")
         and get_platform().is_sm100
+        and get_platform().has_flashinfer
         and cfg.moe_runner_backend == "auto"
         and cfg.moe_a2a_backend == "none"
     ):
