@@ -234,9 +234,7 @@ def _discard_mismatched_cached_embedding(
     embedding_cache.free(cache_key, None)
 
 
-def _encoder_owner_class_name(
-    data_embedding_func: DataEmbeddingFunc,
-) -> Optional[str]:
+def _encoder_owner_class_name(data_embedding_func: DataEmbeddingFunc) -> Optional[str]:
     """The model class a bound ``get_image_feature``/``get_video_feature`` belongs to."""
     owner = getattr(data_embedding_func, "__self__", None)
     if owner is None:
@@ -267,8 +265,8 @@ def _can_skip_pre_embed_feature_move(data_embedding_func: DataEmbeddingFunc) -> 
     }
 
 
-# HIP batches per-image encodes across requests only for these models; NPU and
-# XPU always encode per request.
+# ROCm CI regressed with one large cross-request ViT batch, so HIP batches
+# per-image encodes across requests only for these models.
 _HIP_CROSS_REQUEST_ENCODE_ARCHS = frozenset({"Lfm2VlForConditionalGeneration"})
 
 

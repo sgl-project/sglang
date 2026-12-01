@@ -212,14 +212,14 @@ class Lfm2VlForConditionalGeneration(nn.Module):
             all_attention_masks.append(am)
             all_spatial_shapes.append(ss)
 
+        attention_mask = torch.cat(all_attention_masks, dim=0)
+        spatial_shapes = torch.cat(all_spatial_shapes, dim=0)
+
         pixel_values = materialize_multimodal_features(
             all_pixel_values,
             device=self.vision_tower.device,
             dtype=self.vision_tower.dtype,
         )
-        attention_mask = torch.cat(all_attention_masks, dim=0)
-        spatial_shapes = torch.cat(all_spatial_shapes, dim=0)
-
         spatial_shapes_cpu = spatial_shapes.cpu()
 
         # Pack padded pixel values using attention mask
