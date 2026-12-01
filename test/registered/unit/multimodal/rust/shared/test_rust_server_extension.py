@@ -1229,5 +1229,6 @@ class TestRustServerExtension(CustomTestCase):
         )
         self.assertEqual(admitted_http.request_instance_id, "http-minted-uuid")
 
+
 if __name__ == "__main__":
     unittest.main()
