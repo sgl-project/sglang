@@ -12,6 +12,7 @@ use crate::discovery::{ModelId, WorkerId, WorkerMode};
 use crate::policies::dp_rank::{expected_rank_tokens, select_dp_rank};
 use crate::proxy::grpc::{Additions, EngineRpc, GrpcResponse};
 use crate::proxy::sse::{self, ErrorEventScanner, PumpItem, StreamEnd, StreamEndReason};
+use crate::policies_reorg::supernode_balance::SupernodePrefillPlan;
 use crate::proxy::Proxy;
 use crate::server::app_context::AppContext;
 use crate::server::error::ApiError;
@@ -39,6 +40,7 @@ use tokio_util::sync::CancellationToken;
 const X_SGL_DECODE_URL: HeaderName = HeaderName::from_static("x-sgl-decode-url");
 // SGLang's DP controller dispatches to this rank; it outranks `routed_dp_rank` in the body.
 const X_DATA_PARALLEL_RANK: HeaderName = HeaderName::from_static("x-data-parallel-rank");
+const X_SGL_SUPERNODE_PEER: HeaderName = HeaderName::from_static("x-sgl-supernode-peer");
 type LoadGuards = (LoadGuard, RouterInflightLoadGuard, Option<DpRankGuard>);
 
 /// A plain worker, or a prefill worker paired with a decode worker for PD.
@@ -46,6 +48,7 @@ pub(super) struct SelectedWorkers {
     pub(super) prefill: Arc<Worker>,
     pub(super) decode: Option<Arc<Worker>>,
     pub(super) track_dispatch_timestamps: bool,
+    pub(super) supernode_prefetch: Option<SupernodePrefillPlan>,
 }
 
 /// PD sends to both workers and returns the decode response.
@@ -176,6 +179,7 @@ async fn dispatch<T: Transport>(
         prefill,
         decode,
         track_dispatch_timestamps,
+        supernode_prefetch,
     } = workers;
     let decode_url_header = decode
         .as_ref()
@@ -185,6 +189,7 @@ async fn dispatch<T: Transport>(
     }
     // Only the router chooses DP ranks; a client-supplied rank is never forwarded.
     headers.remove(X_DATA_PARALLEL_RANK);
+    headers.remove(X_SGL_SUPERNODE_PEER);
     let dp_aware = ctx.config.model.dp_aware && request.accepts_dp_rank();
     // The engine gives fan-out item i the room `room + i`, so in PD decode looks
     // for each item on a different prefill rank; one pinned rank would break that.
@@ -194,7 +199,9 @@ async fn dispatch<T: Transport>(
         .flatten();
 
     // Track worker occupancy and the prompt's contribution to active load.
-    let worker_load_guard = if track_dispatch_timestamps {
+    let worker_load_guard = if let Some(plan) = &supernode_prefetch {
+        prefill.prefill_load_guard(plan.prefill_work)
+    } else if track_dispatch_timestamps {
         prefill.timestamped_load_guard()
     } else {
         prefill.load_guard()
@@ -244,9 +251,15 @@ async fn dispatch<T: Transport>(
         pd.as_ref().map(|(_, bootstrap)| bootstrap),
         engine_rid.as_deref(),
     )?;
+    let mut prefill_headers = headers.clone();
+    if let Some(source) = supernode_prefetch.and_then(|plan| plan.peer_hint) {
+        if let Ok(value) = HeaderValue::from_str(&source) {
+            prefill_headers.insert(X_SGL_SUPERNODE_PEER, value);
+        }
+    }
     let prefill_leg = Leg::new(
         dp_aware,
-        headers.clone(),
+        prefill_headers,
         &body,
         &additions,
         prefill_rank,

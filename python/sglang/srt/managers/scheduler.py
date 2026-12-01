@@ -2102,6 +2102,14 @@ class Scheduler(
             # The main process waits for this process's crash dump.
             result_dict["rust_server_pid"] = os.getpid()
         result_dict["hicache_object_layout"] = self._hicache_l3_layout()
+        if (
+            self.enable_unified_cache_external_linker
+            and self.tree_cache.linker is not None
+            and self.tree_cache.linker.cache_linker.supernode_domain is not None
+        ):
+            result_dict["supernode_domain"] = (
+                self.tree_cache.linker.cache_linker.supernode_domain
+            )
 
         if get_serving().grpc_port is not None:
             result_dict["kv_event_sources"] = (

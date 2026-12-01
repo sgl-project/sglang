@@ -53,6 +53,8 @@ pub struct EngineProfile {
     pub grpc_port: Option<u16>,
     /// The engine's chat template renders a system message after the first.
     pub supports_inline_system: bool,
+    /// Same-domain NVLink/supernode peer sharing group advertised by the engine.
+    pub supernode_domain: Option<String>,
 }
 
 impl From<WireProtocol> for EngineProfile {
@@ -63,6 +65,7 @@ impl From<WireProtocol> for EngineProfile {
             openai: None,
             grpc_port: None,
             supports_inline_system: false,
+            supernode_domain: None,
         }
     }
 }
@@ -133,7 +136,7 @@ fn parse_bootstrap_host(url: &str) -> String {
 /// explicitly opt into timestamp tracking.
 #[derive(Debug, Default)]
 pub struct SlotRegistry {
-    slots: Mutex<HashMap<u64, Instant>>,
+    slots: Mutex<HashMap<u64, (Instant, u64)>>,
     next_id: AtomicU64,
 }
 
@@ -147,8 +150,15 @@ impl SlotRegistry {
 
     /// Records one timestamped slot and returns its identity.
     fn claim(&self) -> u64 {
+        self.claim_with_prefill_work(0)
+    }
+
+    fn claim_with_prefill_work(&self, tokens: u64) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.slots.lock().unwrap().insert(id, Instant::now());
+        self.slots
+            .lock()
+            .unwrap()
+            .insert(id, (Instant::now(), tokens));
         id
     }
 
@@ -169,8 +179,17 @@ impl SlotRegistry {
             .lock()
             .unwrap()
             .values()
-            .filter(|&&t| t >= since)
+            .filter(|&&(t, _)| t >= since)
             .count()
+    }
+
+    fn prefill_work_since(&self, since: Instant) -> u64 {
+        self.slots
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|&&(time, _)| time >= since)
+            .fold(0_u64, |tokens, &(_, work)| tokens.saturating_add(work))
     }
 }
 
@@ -264,6 +283,7 @@ pub struct Worker {
     dp_rank_turn: AtomicUsize,
     openai: Option<Arc<OpenAiSettings>>,
     supports_inline_system: bool,
+    supernode_domain: Option<String>,
 }
 
 impl Worker {
@@ -285,6 +305,7 @@ impl Worker {
             openai,
             grpc_port,
             supports_inline_system,
+            supernode_domain,
         } = profile.into();
         let breaker = match cb {
             Some(cfg) => Arc::new(CircuitBreaker::with_config(cfg)),
@@ -316,6 +337,7 @@ impl Worker {
             dp_rank_turn: AtomicUsize::new(0),
             openai,
             supports_inline_system,
+            supernode_domain,
         }
     }
 
@@ -325,6 +347,10 @@ impl Worker {
 
     pub fn supports_inline_system(&self) -> bool {
         self.supports_inline_system
+    }
+
+    pub fn supernode_domain(&self) -> Option<&str> {
+        self.supernode_domain.as_deref()
     }
 
     pub fn services(&self) -> BTreeSet<String> {
@@ -461,6 +487,10 @@ impl Worker {
         self.slots.count_acquired_since(since)
     }
 
+    pub(crate) fn prefill_work_since(&self, since: Instant) -> u64 {
+        self.slots.prefill_work_since(since)
+    }
+
     /// Returns a RAII guard that increments `active_requests` now and
     /// decrements when the guard is dropped.
     pub fn load_guard(&self) -> LoadGuard {
@@ -473,7 +503,11 @@ impl Worker {
 
     /// Returns a load guard that also records when the request was dispatched.
     pub(crate) fn timestamped_load_guard(&self) -> LoadGuard {
-        let slot_id = self.slots.claim();
+        self.prefill_load_guard(0)
+    }
+
+    pub(crate) fn prefill_load_guard(&self, tokens: u64) -> LoadGuard {
+        let slot_id = self.slots.claim_with_prefill_work(tokens);
         self.active_requests.fetch_add(1, Ordering::Relaxed);
         LoadGuard {
             active_requests: Arc::clone(&self.active_requests),

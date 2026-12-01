@@ -13,7 +13,8 @@ use futures::future::BoxFuture;
 use sgl_kv_indexer::{PrefixIndex, PrefixIndexError, PrefixOutcome};
 use tokio::sync::OnceCell;
 
-use crate::config::{AffinityConfig, AffinityMode};
+use crate::config::{AffinityConfig, AffinityMode, BalancedBy};
+use crate::discovery::WorkerId;
 use crate::state::kv_events::{
     BlockSizeOracle, CacheNamespace, PrefixLookupResult, RadixTreePrefixProvider,
 };
@@ -28,6 +29,7 @@ use super::admission::{
 };
 use super::affinity;
 use super::power_of_two::PowerOfTwoPolicy;
+use super::supernode_balance::{SupernodeBalance, SupernodePrefillPlan};
 use super::{Pick, PickError, PickRequest, Policy, Rejection, Stage};
 
 type Signal = Option<Arc<PrefixLookupResult>>;
@@ -101,6 +103,7 @@ impl CacheSource {
 #[derive(Default)]
 pub struct PrefixMemo {
     cells: Mutex<Vec<(Arc<CacheSource>, Lookup)>>,
+    supernode_prefill_work: Mutex<Option<(WorkerId, SupernodePrefillPlan)>>,
 }
 
 impl fmt::Debug for PrefixMemo {
@@ -110,6 +113,22 @@ impl fmt::Debug for PrefixMemo {
 }
 
 impl PrefixMemo {
+    pub(crate) fn supernode_prefill_plan(&self, engine: &Worker) -> Option<SupernodePrefillPlan> {
+        self.supernode_prefill_work
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(worker, _)| *worker == engine.id)
+            .map(|(_, plan)| plan.clone())
+    }
+
+    fn set_supernode_prefill_plan(&self, plan: Option<(WorkerId, SupernodePrefillPlan)>) {
+        *self
+            .supernode_prefill_work
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = plan;
+    }
+
     /// The local tree's answer, once a policy has looked it up.
     pub fn local_signal(&self) -> Option<Arc<PrefixLookupResult>> {
         let cells = self.cells.lock().unwrap_or_else(|e| e.into_inner());
@@ -178,6 +197,7 @@ pub struct CacheAwarePolicy {
     source: Arc<CacheSource>,
     engine_load: Arc<EngineReportedLoadTable>,
     config: AffinityConfig,
+    supernode: Option<SupernodeBalance>,
     pub admission: Arc<dyn EngineAdmission>,
     /// Picks among the engines this policy's admission accepts.
     pub fallback: Arc<dyn Policy>,
@@ -203,8 +223,16 @@ impl CacheAwarePolicy {
                 "invalid cache candidate bounds or affinity settings".into(),
             ));
         }
+        let supernode = if config.mode == AffinityMode::Balanced
+            && config.balanced_by == BalancedBy::PrefillTokens
+        {
+            Some(SupernodeBalance::from_env()?)
+        } else {
+            None
+        };
         Ok(Self {
             source,
+            supernode,
             fallback: Arc::new(PowerOfTwoPolicy::new(Arc::clone(&engine_load))),
             engine_load,
             config,
@@ -351,6 +379,25 @@ impl Policy for CacheAwarePolicy {
             if pool.is_empty() && affinity.is_none() && !rejections.is_empty() {
                 return Err(PickError::NoAdmissibleEngine(rejections));
             }
+            if let Some(supernode) = &self.supernode {
+                if let Some(decision) = supernode.pick(
+                    &self.config,
+                    engines,
+                    affinity.as_ref(),
+                    &pool,
+                    &uncached,
+                    request,
+                    &load,
+                ) {
+                    if let Some(memo) = request.prefix {
+                        memo.set_supernode_prefill_plan(Some((
+                            decision.pick.engine.id.clone(),
+                            decision.plan,
+                        )));
+                    }
+                    return Ok(decision.pick);
+                }
+            }
             let fallback = async {
                 let mut pick = self.pick_fallback(&pool, request).await?;
                 if !pool.iter().any(|e| Arc::ptr_eq(e, &pick.engine)) {
@@ -370,7 +417,18 @@ impl Policy for CacheAwarePolicy {
                     .map_or(0, |&tokens| request.input_tokens - tokens);
                 request.total_input_tokens.saturating_sub(cached)
             };
-            affinity::choose(&self.config, affinity, fallback, &load, uncached_tokens)
+            let picked =
+                affinity::choose(&self.config, affinity, fallback, &load, uncached_tokens)?;
+            if let (Some(supernode), Some(memo)) = (&self.supernode, request.prefix) {
+                memo.set_supernode_prefill_plan(supernode.fallback_plan(
+                    engines,
+                    &picked.engine,
+                    &uncached,
+                    request.input_tokens,
+                    uncached_tokens(&picked.engine),
+                ));
+            }
+            Ok(picked)
         })
     }
 

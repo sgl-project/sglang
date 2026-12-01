@@ -612,6 +612,7 @@ async fn register_one(
         openai: info.openai.map(Arc::new),
         grpc_port: info.grpc_port,
         supports_inline_system: info.supports_inline_system,
+        supernode_domain: info.supernode_domain,
     };
     if let Err(e) = registry.add_with_cb(spec, cb, profile) {
         // Mixed PD + plain on the same model is rejected at registration

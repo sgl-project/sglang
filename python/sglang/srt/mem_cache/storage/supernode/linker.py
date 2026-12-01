@@ -155,6 +155,9 @@ class SupernodeLinker(UnifiedCacheLinker):
 
         self.publishes_inserted_kv = self.peer_tier is not None
         self.supports_peer_hint = self.peer_tier is not None
+        self.supernode_domain = (
+            self.peer_tier.domain if self.peer_tier is not None else None
+        )
         primary = (
             self.peer_tier if self.peer_tier is not None else self.fallback_linkers[0]
         )

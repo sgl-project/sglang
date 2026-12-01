@@ -201,6 +201,7 @@ class UnifiedCacheLinker(ABC):
     prefetch_policy = "timeout"
     publishes_inserted_kv = False
     supports_peer_hint = False
+    supernode_domain: Optional[str] = None
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
 

@@ -84,6 +84,9 @@ pub struct ServerInfo {
     /// Whether the engine's chat template renders a system message after the
     /// first; `false` when `/server_info` predates the field or did not answer.
     pub supports_inline_system: bool,
+    /// Same-domain NVLink/supernode peer sharing group advertised by the engine
+    /// when `SupernodeLinker` has an active peer tier.
+    pub supernode_domain: Option<String>,
 }
 
 /// PD classification derived from a worker's `/server_info` response.
@@ -220,6 +223,7 @@ impl WorkerIntrospector {
                         == Some("prefill_complete")
             }),
             supports_inline_system: parsed.supports_inline_system,
+            supernode_domain: parsed.supernode_domain.and_then(non_empty),
         }
     }
 
@@ -454,6 +458,9 @@ struct ServerInfoBody {
     /// `/v1/messages` acts on; only its HTTP `/server_info` reports it.
     #[serde(default)]
     supports_inline_system: bool,
+    /// Active `SupernodeLinker` peer-tier domain advertised in `scheduler_info`.
+    #[serde(default)]
+    supernode_domain: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -951,6 +958,19 @@ mod tests {
             let (url, _shutdown) = spawn_fake_worker(body).await;
             let info = fast_introspector().fetch(&url).await;
             assert_eq!(info.supports_inline_system, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_reads_supernode_domain() {
+        for (body, want) in [
+            (json!({"supernode_domain": "node0"}), Some("node0")),
+            (json!({"supernode_domain": ""}), None),
+            (json!({}), None),
+        ] {
+            let (url, _shutdown) = spawn_fake_worker(body).await;
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(info.supernode_domain.as_deref(), want);
         }
     }
 

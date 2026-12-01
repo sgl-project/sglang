@@ -502,6 +502,7 @@ async fn select_workers(
         prefill,
         decode,
         track_dispatch_timestamps: policy.needs_dispatch_timestamps(),
+        supernode_prefetch: None,
     })
 }
 
