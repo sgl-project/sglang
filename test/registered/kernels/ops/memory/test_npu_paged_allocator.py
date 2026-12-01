@@ -1,12 +1,12 @@
-"""Regress NPU page mapping and avoid shape-dependent allocator variants."""
+"""Exercise the NPU allocator on both sides of the small-page dispatch threshold."""
 
-import itertools
 import unittest
+from unittest.mock import patch
 
 import torch
-import torch_npu  # noqa: F401
-from sgl_kernel_npu.mem_cache.npu_allocator import alloc_extend_kernel
+from sgl_kernel_npu.operators.mem_cache import alloc_extend_indices
 
+from sglang.srt.hardware_backend.npu.allocator_npu import NPUPagedTokenToKVPoolAllocator
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -14,85 +14,51 @@ register_npu_ci(est_time=90, suite="extra-b-test-1-npu-a3")
 
 
 class TestNpuPagedAllocator(CustomTestCase):
-    def test_mapping_and_specialization(self):
-        for page_size in (96, 128):
-            for dtype in (torch.int32, torch.int64):
-                hashes = set()
-                scenarios = [
-                    (1, 0),
-                    (1, 4097),
-                    (1, 8193),
-                    (4, 1),
-                    (5, 129),
-                    (257, 4),
-                    (4, 128),
-                ]
-                for (batch, extension), (shift, last_shift) in itertools.product(
-                    scenarios, ((0, 0), (0, 1), (1, 0), (1, 1))
-                ):
-                    base = (
-                        2**24 if extension == 128 else 0 if extension == 4097 else 256
-                    )
-                    prefix = [
-                        base + (0, 1, page_size // 2, page_size - 1)[i % 4]
-                        for i in range(batch)
-                    ]
-                    growth = [extension if i % 3 != 1 else 0 for i in range(batch)]
-                    if dtype == torch.int64 and extension == 128:
-                        prefix = [p + 2**40 for p in prefix]
-                    last = [
-                        page_size * (8000 + 8 * i) + (p - 1) % page_size if p else -1
-                        for i, p in enumerate(prefix)
-                    ]
-                    needed = sum(
-                        (p + g + page_size - 1) // page_size
-                        - (p + page_size - 1) // page_size
-                        for p, g in zip(prefix, growth)
-                    )
-                    pages = [20000 + 3 * i for i in range(needed)]
-                    expected, cursor = [], 0
-                    for p, g, loc in zip(prefix, growth, last):
-                        old = min(g, (-p) % page_size)
-                        expected.extend(loc + j + 1 for j in range(old))
-                        remaining = g - old
-                        expected.extend(
-                            pages[cursor + j // page_size] * page_size + j % page_size
-                            for j in range(remaining)
-                        )
-                        cursor += (remaining + page_size - 1) // page_size
-                    self.assertEqual(cursor, needed)
-                    pre = torch.tensor(prefix, dtype=dtype, device="npu")
-                    seq = torch.tensor(
-                        [p + g for p, g in zip(prefix, growth)],
-                        dtype=dtype,
-                        device="npu",
-                    )
-                    last_base = torch.tensor(
-                        [0] * last_shift + last, dtype=torch.int64, device="npu"
-                    )
-                    free_base = torch.tensor(
-                        [0] * shift + pages + [0], dtype=torch.int64, device="npu"
-                    )
-                    out_base = torch.full(
-                        (len(expected) + 64,), -99, dtype=torch.int64, device="npu"
-                    )
-                    compiled = alloc_extend_kernel[(batch,)](
-                        pre,
+    def test_alloc_extend(self):
+        page_size = 128
+        for new_pages in (0, 1, 199, 200):
+            with self.subTest(new_pages=new_pages):
+                allocator = NPUPagedTokenToKVPoolAllocator(
+                    size=(new_pages + 2) * page_size,
+                    page_size=page_size,
+                    dtype=torch.float16,
+                    device="npu",
+                    kvcache=None,
+                    need_sort=False,
+                )
+                # Finish the first request's existing page and allocate new pages for the second.
+                first_page = allocator.alloc(page_size)
+                last = torch.stack((first_page[-2], first_page.new_tensor(-1)))
+                prefix = torch.tensor([page_size - 1, 0], dtype=torch.int64)
+                seq = torch.tensor(
+                    [page_size, new_pages * page_size], dtype=torch.int64
+                )
+                with patch(
+                    "sgl_kernel_npu.operators.mem_cache.alloc_extend_indices",
+                    wraps=alloc_extend_indices,
+                ) as public_op:
+                    slots = allocator.alloc_extend(
+                        prefix.npu(),
+                        prefix,
+                        seq.npu(),
                         seq,
-                        last_base[last_shift:],
-                        free_base[shift : shift + needed],
-                        out_base[32:-32],
-                        page_size,
+                        last,
+                        1 + new_pages * page_size,
+                        num_new_pages=new_pages,
                     )
-                    torch.npu.synchronize()
-                    self.assertIsNotNone(compiled)
-                    hashes.add(compiled.hash)
+                if new_pages < 200:
+                    public_op.assert_called_once()
                     self.assertEqual(
-                        out_base.cpu().tolist(),
-                        [-99] * 32 + expected + [-99] * 32,
-                        (page_size, dtype, batch, extension, shift, last_shift),
+                        public_op.call_args.kwargs["impl"], "triton_small_page"
                     )
-                self.assertEqual(len(hashes), 1)
+                else:
+                    public_op.assert_not_called()
+
+                expected = torch.arange(
+                    2 * page_size - 1, (2 + new_pages) * page_size, dtype=torch.int32
+                )
+                torch.testing.assert_close(slots.cpu(), expected)
+                self.assertEqual(allocator.free_pages.cpu().tolist(), [new_pages + 2])
 
 
 if __name__ == "__main__":

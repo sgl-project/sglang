@@ -55,21 +55,22 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             return None
 
         if num_new_pages_item < 200:
-            from sgl_kernel_npu.mem_cache.npu_allocator import alloc_extend_kernel
+            from sgl_kernel_npu.operators.mem_cache import alloc_extend_indices
 
             out_indices = torch.empty(
                 (extend_num_tokens,),
                 dtype=torch.int64,
                 device=self.device,
             )
-            bs = prefix_lens.shape[0]
-            alloc_extend_kernel[(bs,)](
+            alloc_extend_indices(
                 prefix_lens,
                 seq_lens,
                 last_loc,
                 self.free_pages,
-                out_indices,
                 self.page_size,
+                out_indices,
+                extend_num_tokens,
+                impl="triton_small_page",
             )
 
         else:
