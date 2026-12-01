@@ -1,6 +1,6 @@
 name: Nightly Test (NPU)
-# TEMP (validation only): validate the PR #1529 Ascend backport (same product
-# diff as #53732) on B060, with lower DSV4 accuracy memory and 128/512 buckets.
+# TEMP (validation only): GLM-5.3 A/B — prefill graph DISABLED, same B060 image
+# and same PD-mix config, to check whether the 69% accuracy drop is graph-related.
 on:
   schedule:
     - cron: '0 16 * * *'  # Execute at 0:00 a.m. Beijing Time every day
@@ -100,7 +100,7 @@ jobs:
           JOB_FILTER="$(echo "${JOB_FILTER}" | tr -d '[:space:]')"
           # TEMP (validation only): PR runs validate the three PR1 cases on B060.
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            JOB_FILTER="temp-pr1-acc-16-npu-a3,temp-pr1-glm53-mix-a3"
+            JOB_FILTER="temp-pr1-glm53-mix-a3"
           fi
           echo "job_filter=${JOB_FILTER:-all}" | tee -a $GITHUB_OUTPUT
           if [ -z "${{ inputs.image_a3 }}" ]; then
@@ -382,7 +382,7 @@ jobs:
       run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
 
   # TEMP (validation only): PR1 GLM-5.3-w8a8 16P two-node PD-mix GPQA with the
-  # breakable prefill graph enabled, on the B060 A3 image.
+  # prefill graph DISABLED (A/B vs the 69.2% breakable run), on the B060 A3 image.
   temp-pr1-glm53-mix-a3:
     name: temp-pr1-glm53-mix-a3
     if: ${{ github.event_name == 'pull_request' && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',temp-pr1-glm53-mix-a3,')) }}

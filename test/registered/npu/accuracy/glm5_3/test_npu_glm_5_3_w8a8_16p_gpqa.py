@@ -57,7 +57,7 @@ GLM_5_3_W8A8_16P_TWO_NODE_OTHER_ARGS = [
     "--context-length",
     135000,
     "--cuda-graph-backend-prefill",
-    "breakable",
+    "disabled",
     "--cuda-graph-bs-prefill",
     128,
     512,
