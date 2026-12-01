@@ -2793,8 +2793,9 @@ class Envs:
     # QSA (Qwen sparse attention) sparse-attention compute: route through the
     # SAIL FA3 flash_attn_with_kvcache, passing the per-row top-k token-slot
     # table as page_table, instead of the Triton prefill / packed-FA2 decode
-    # paths. Requires a flash_attn_interface build with QSA support; falls
-    # back to the original paths otherwise.
+    # paths. Also enables FA3 for eligible interleave CP prefill with BF16
+    # or FP8 KV. Requires a flash_attn_interface build with QSA support;
+    # standard paths fall back when that build is unavailable.
     SGLANG_SAIL_QSA_FA3_SPARSE_ATTN = EnvBool(False)
     # QSA indexer prefill scoring: route the weight-free MQA logits through
     # the SAIL DeepGEMM fp8_mqa_avg_logits kernel (q/k are quantized to

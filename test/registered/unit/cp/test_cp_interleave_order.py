@@ -10,6 +10,7 @@ import torch
 
 from sglang.srt.layers.cp.interleave import (
     InterleaveContextParallelMetadata,
+    InterleaveCPStrategy,
     cp_interleave_to_sequence_order,
     cp_sequence_to_interleave_order,
 )
@@ -53,6 +54,23 @@ class TestCpInterleaveOrder(CustomTestCase):
                     torch.testing.assert_close(restored, seq, rtol=0, atol=0)
                     # Padding rows come back zero, not stale.
                     torch.testing.assert_close(back, gathered, rtol=0, atol=0)
+
+    def test_shard_mrope_along_tokens_and_pad(self):
+        positions = torch.arange(45).reshape(3, 15)
+        lengths = [5, 3, 7]
+        strategy = InterleaveCPStrategy(cp_size=4)
+        meta = strategy.build_metadata(15, lengths, lengths)
+        meta.per_rank_logical_token = meta.per_rank_actual_token
+        meta.per_rank_actual_token = [4] * 4
+        batch = SimpleNamespace(attn_cp_metadata=meta)
+        for rank in range(4):
+            with self.subTest(rank=rank), get_parallel().override(attn_cp_rank=rank):
+                expected = positions[:, rank::4]
+                actual = strategy.shard_position_ids(positions, batch)
+                torch.testing.assert_close(actual[:, : expected.shape[1]], expected)
+                self.assertEqual(actual.shape, (3, 4))
+                self.assertTrue(actual.is_contiguous())
+                self.assertEqual(actual[:, expected.shape[1] :].count_nonzero(), 0)
 
     def test_non_interleave_batch_passes_through(self):
         rows = torch.randn(6, 4)

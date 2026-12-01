@@ -118,7 +118,12 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         return
     model_config = model_config_of(server_args)
     model_arch = model_config.hf_config.architectures[0]
-    if mega_moe_needs_token_budget(
+    qwen_interleave = (
+        model_arch == "Qwen4ExpForConditionalGeneration"
+        and cfg.enable_prefill_cp
+        and cfg.cp_strategy == "interleave"
+    )
+    if qwen_interleave or mega_moe_needs_token_budget(
         model_arch, model_config.hf_quant_config, cfg.quantization
     ):
         validate_mega_moe_token_budget(server_args, model_arch)
@@ -279,7 +284,11 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
     if cfg.enable_prefill_cp:
         token_partition_size = cfg.attn_cp_size
         token_partition_name = "attn_cp_size"
-        token_alignment = token_partition_size if kimi else 1
+        qwen_interleave = (
+            model_label == "Qwen4ExpForConditionalGeneration"
+            and cfg.cp_strategy == "interleave"
+        )
+        token_alignment = token_partition_size if kimi or qwen_interleave else 1
         local_chunked_prefill_size = (
             prefill_tokens + token_partition_size - 1
         ) // token_partition_size

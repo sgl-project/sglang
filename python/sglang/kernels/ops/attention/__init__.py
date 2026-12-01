@@ -813,6 +813,26 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
+        op="attention.qsa_index_k_interleave_compress_store",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.qsa_indexer:qsa_index_k_interleave_compress_store",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="attention.sparse_qsa_flashattn",
+        backend=KernelBackend.AOT,
+        target="sglang.kernels.ops.attention.qsa_flashattn:sparse_qsa_flashattn",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(8, 9), max_sm=(8, 9))}
+        ),
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="attention.qsa_fp8_avg_mqa_prefill",
         backend=KernelBackend.DEEPGEMM,
         target="sglang.kernels.ops.attention.qsa.deep_gemm_avg:deep_gemm_fp8_avg_mqa_prefill",
