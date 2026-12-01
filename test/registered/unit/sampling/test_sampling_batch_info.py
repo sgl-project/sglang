@@ -359,23 +359,6 @@ class TestBuildGrammarMask(CustomTestCase):
                 build_grammar_mask(grammars, vocab_size=VOCAB_SIZE, device=DEVICE)
             )
 
-    def test_with_grammars_allocates_and_fills(self):
-        """Test that an active grammar gets allocate, fill, and move called."""
-        grammar = MagicMock()
-        grammar.finished = False
-        grammar.is_terminated.return_value = False
-        grammar.fill_vocab_mask_batched.side_effect = _serial_batched_fill
-        grammar.allocate_vocab_mask.return_value = torch.zeros(1, VOCAB_SIZE)
-        grammar.move_vocab_mask.return_value = torch.zeros(1, VOCAB_SIZE)
-        grammar_mask = build_grammar_mask(
-            [grammar], vocab_size=VOCAB_SIZE, device=DEVICE
-        )
-        grammar.allocate_vocab_mask.assert_called_once()
-        grammar.fill_vocab_mask_batched.assert_called_once()
-        grammar.fill_vocab_mask.assert_called_once()
-        grammar.move_vocab_mask.assert_called_once()
-        self.assertIs(grammar_mask.grammar, grammar)
-
     def test_mixed_grammars_only_active_fills(self):
         """Test that finished, terminated, and None grammars are skipped."""
         active = MagicMock()

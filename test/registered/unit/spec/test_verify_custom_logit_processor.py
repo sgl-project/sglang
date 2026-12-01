@@ -139,7 +139,6 @@ class TestFirstRowOnlyAccept(CustomTestCase):
         self.assertEqual(cut.accept_lens.dtype, torch.int32)
         self.assertEqual(cut.bonus_tokens.tolist(), [21, 31, 43])
         self.assertEqual(cut.new_seq_lens.tolist(), [11, 21, 33])
-        # The input's tensors may be graph or ring buffers: the cut leaves them.
         self.assertEqual(accept.accept_lens.tolist(), [3, 1, 3])
         self.assertEqual(accept.bonus_tokens.tolist(), [23, 31, 43])
         self.assertEqual(accept.new_seq_lens.tolist(), [13, 21, 33])
