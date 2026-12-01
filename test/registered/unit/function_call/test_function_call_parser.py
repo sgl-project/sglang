@@ -4680,6 +4680,31 @@ class TestLfm2Detector(unittest.TestCase):
         params = json.loads(result.calls[0].parameters)
         self.assertEqual(params["city"], "Berlin")
 
+    def test_detect_and_parse_json_array_with_whitespace(self):
+        """Accept whitespace before the first JSON object and preserve arguments."""
+        arguments = {"query": "  Berlin\tweather\r\nforecast  "}
+        call_json = json.dumps({"name": "search", "arguments": arguments})
+
+        for whitespace in (" ", "\t", "\n", "\r", "\r\n  "):
+            with self.subTest(whitespace=whitespace):
+                array = whitespace.join(("[", call_json, "]"))
+                text = f"<|tool_call_start|>{array}<|tool_call_end|>"
+                calls = self.detector.detect_and_parse(text, self.tools).calls
+
+                self.assertEqual(
+                    [(call.name, json.loads(call.parameters)) for call in calls],
+                    [("search", arguments)],
+                )
+
+    def test_detect_and_parse_json_array_with_non_object_item(self):
+        """Discard a formatted array containing null after a valid call."""
+        text = (
+            "<|tool_call_start|>[\n"
+            '{"name": "search", "arguments": {"query": "x"}}, null'
+            "]<|tool_call_end|>"
+        )
+        self.assertEqual(self.detector.detect_and_parse(text, self.tools).calls, [])
+
     def test_detect_and_parse_json_multiple_calls(self):
         """Test parsing multiple JSON format tool calls."""
         text = '<|tool_call_start|>[{"name": "get_weather", "arguments": {"city": "Paris"}}, {"name": "search", "arguments": {"query": "hotels"}}]<|tool_call_end|>'
