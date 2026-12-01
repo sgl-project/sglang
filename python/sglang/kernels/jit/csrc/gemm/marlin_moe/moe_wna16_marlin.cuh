@@ -953,7 +953,7 @@ template <
     bool kExpertIdsAreSorted,
     bool kZeroInactiveOutput,
     bool kHasInactivePrefixCount,
-    int kVerifyK = 0>
+    int kTunedK = 0>
 void moe_wna16_marlin_gemm(
     tvm::ffi::TensorView a,
     tvm::ffi::TensorView c,
@@ -1217,7 +1217,7 @@ void moe_wna16_marlin_gemm(
   // Early return for zero-size M (moved after all validation)
   if (size_m == 0) return;
 
-  if constexpr (kVerifyK == 0) {
+  if constexpr (kTunedK == 0) {
     device::marlin_moe::
         marlin_mm<scalar_t, kIsEP, kHasBias, kExpertIdsAreSorted, kZeroInactiveOutput, kHasInactivePrefixCount>(
             a.data_ptr(),
@@ -1260,21 +1260,24 @@ void moe_wna16_marlin_gemm(
             use_fp32_reduce,
             is_zp_float);
   } else {
-    // Tuned on H200 for speculative-verify batches: 16 x 256 x 64 tiles, 128 threads, 3 stages. NVFP4 also
-    // gives each (M block, N tile) one CTA over all of K instead of the split-K schedule MXFP8 keeps.
-    auto launch = [&](auto fp4_tag) {
+    // Tuned on H200 for Inkling-2-Mini experts: 256-wide N tiles, 128 threads, M from the routing block. 16-row
+    // blocks (speculative-verify batches) take 3 stages, and only NVFP4 gives each (M block, N tile) one CTA over
+    // all of K there; MXFP8 keeps split-K. 32- and 64-row blocks (larger batches) are full-K for both formats.
+    auto launch = [&](auto fp4_tag, auto m_blocks_tag) {
       constexpr bool kFp4 = decltype(fp4_tag)::value;
-      constexpr int kCtasPerSm = kFp4 ? 4 : 3;
+      constexpr int kMBlocks = decltype(m_blocks_tag)::value;
+      constexpr bool kFullK = kFp4 || kMBlocks > 1;
+      constexpr int kCtasPerSm = kMBlocks == 4 ? 2 : (kMBlocks == 2 || !kFp4) ? 3 : 4;
       constexpr auto kernel = device::marlin_moe::Marlin<
           scalar_t,
           (kFp4 ? kFE2M1f : kFE4M3fn).id(),
           (kFp4 ? kFE4M3fn : kBFloat16).id(),
           128,
-          1,
+          kMBlocks,
           16,
           4,
           false,
-          3,
+          (kMBlocks == 4 ? 4 : 3),
           (kFp4 ? 1 : 2),
           false,
           kIsEP,
@@ -1282,12 +1285,12 @@ void moe_wna16_marlin_gemm(
           kExpertIdsAreSorted,
           kZeroInactiveOutput,
           kHasInactivePrefixCount,
-          (kFp4 ? kVerifyK : 0)>;
+          (kFullK ? kTunedK : 0)>;
       int smem = 0;
       RuntimeDeviceCheck(cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
       smem = smem / kCtasPerSm - device::marlin_moe::kSharedMemoryLaunchReserve;
       RuntimeDeviceCheck(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-      const int blocks = kFp4 ? static_cast<int>(expert_ids.size(0) * (size_n / 256)) : sms * kCtasPerSm;
+      const int blocks = kFullK ? static_cast<int>(expert_ids.size(0) * (size_n / 256)) : sms * kCtasPerSm;
       // clang-format off
       kernel<<<blocks, 128, smem, stream>>>(
           static_cast<const int4*>(a.data_ptr()), static_cast<const int4*>(b_q_weight.data_ptr()),
@@ -1301,10 +1304,20 @@ void moe_wna16_marlin_gemm(
           static_cast<int*>(workspace.data_ptr()), has_bias, use_atomic_add, use_fp32_reduce, smem);
       // clang-format on
     };
+    auto dispatch = [&](auto fp4_tag) {
+      if (moe_block_size == 16)
+        launch(fp4_tag, std::integral_constant<int, 1>{});
+      else if (moe_block_size == 32)
+        launch(fp4_tag, std::integral_constant<int, 2>{});
+      else {
+        RuntimeCheck(moe_block_size == 64, "tuned tiles take 16, 32 or 64-row blocks, got ", moe_block_size);
+        launch(fp4_tag, std::integral_constant<int, 4>{});
+      }
+    };
     if (b_q_type == kFE2M1f)
-      launch(std::true_type{});
+      dispatch(std::true_type{});
     else
-      launch(std::false_type{});
+      dispatch(std::false_type{});
   }
 }
 

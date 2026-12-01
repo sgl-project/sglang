@@ -279,7 +279,7 @@ class Inkling2Experts(nn.Module):
             ROUTE_MAX_ROWS * config.num_experts_per_tok, ROUTE_MAX_IDS
         )
         self.top_k = config.num_experts_per_tok
-        self._verify_gemm_tokens = range(0)
+        self._tuned_gemm_tokens = range(0)
         self.route_scale = config.route_scale
         self.mega = None
         self._mega_padded = None
@@ -619,7 +619,7 @@ class Inkling2Experts(nn.Module):
                 weight.data = weight.data.new_empty((weight.shape[0], 0, 0))
                 scale.data = scale.data.new_empty((scale.shape[0], 0, 0))
             if self._marlin:
-                self._verify_gemm_tokens = marlin_sm90.verify_gemm_tokens(
+                self._tuned_gemm_tokens = marlin_sm90.tuned_gemm_tokens(
                     top_k=self.top_k,
                     experts=self.w13_weight.shape[0],
                     hidden=self.output_sizes["w2"],
@@ -841,16 +841,16 @@ class Inkling2Experts(nn.Module):
                 tokens=tokens,
             )
         else:
-            verify_gemm = tokens in self._verify_gemm_tokens
+            tuned = tokens in self._tuned_gemm_tokens
             routing = marlin_sm90.route(
                 counts,
                 offsets,
                 n,
                 tokens,
                 dst2src,
-                block_size=16 if verify_gemm else None,
+                block_size=marlin_sm90.tuned_block_size(tokens) if tuned else None,
             )
-            matmul = partial(marlin_sm90.gemm, routing=routing, verify_gemm=verify_gemm)
+            matmul = partial(marlin_sm90.gemm, routing=routing, tuned=tuned)
         caps = (self.gate_cap, self.up_cap)
         if nvfp4:
             xq, x_amax = experts_sm90.fake_quantize(x.contiguous())

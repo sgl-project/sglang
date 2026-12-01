@@ -5,6 +5,7 @@ the BF16 output is the rounded raw accumulator and the outer scales are applied 
 the consumer, like the native path's raw accumulator."""
 
 import functools
+import sys
 
 import torch
 import triton
@@ -188,16 +189,22 @@ def _block_size(rows_per_expert):
     return 64
 
 
-def verify_gemm_tokens(top_k, experts, hidden, intermediate, nvfp4):
-    """Batch sizes (tokens) for which gemm(verify_gemm=True) beats the generic tile:
-    speculative-verify batches of Inkling-2-Mini's experts, tuned on H200."""
+def tuned_gemm_tokens(top_k, experts, hidden, intermediate, nvfp4):
+    """Batch sizes (tokens) for which gemm(tuned=True) beats the generic tile:
+    Inkling-2-Mini's experts from speculative-verify batches up, tuned on H200."""
     mini = (top_k, experts, hidden, intermediate) == (8, 128, 2304, 1152)
     if not (mini and current_arch().is_sm(9)):
         return range(0)
-    return range(64 if nvfp4 else 96, 193)
+    return range(64 if nvfp4 else 96, sys.maxsize)
 
 
-def gemm(xq, marlin, out_size, routing, top_k, verify_gemm=False):
+def tuned_block_size(tokens):
+    """Routing block of gemm(tuned=True) for Inkling-2-Mini, which routes tokens / 16
+    rows to an expert on average."""
+    return 16 if tokens < 192 else 32 if tokens < 1024 else 64
+
+
+def gemm(xq, marlin, out_size, routing, top_k, tuned=False):
     """BF16-rounded raw accumulator rows: row r of the result is xq[r // top_k] times
     the weights of the expert r is routed to (routed rows only)."""
     weight, scales, global_scale = marlin
@@ -238,8 +245,8 @@ def gemm(xq, marlin, out_size, routing, top_k, verify_gemm=False):
             is_k_full=True,
             use_atomic_add=False,
             use_fp32_reduce=True,
-            expert_ids_are_sorted=verify_gemm,
-            verify_k=width if verify_gemm else 0,
+            expert_ids_are_sorted=tuned,
+            tuned_k=width if tuned else 0,
         )
     return out
 

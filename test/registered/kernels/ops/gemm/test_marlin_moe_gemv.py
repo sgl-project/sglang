@@ -85,25 +85,30 @@ class TestMarlinMoeGemv(unittest.TestCase):
         for tokens in (1, 2):
             self._check_matches_gemm(marlin, tokens)
 
-    def test_verify_gemm_matches_gemm(self):
+    def test_tuned_gemm_matches_gemm(self):
         from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as m
 
-        tokens = 96
-        counts, offsets, dst2src = _metadata(tokens, torch.Generator().manual_seed(0))
-        rows = tokens * TOP_K
-        routing = m.route(counts, offsets, rows, tokens, dst2src)
-        verify = m.route(counts, offsets, rows, tokens, dst2src, block_size=16)
-        for marlin in (_nvfp4_marlin(), _mxfp8_marlin()):
-            # up projection (top_k rows per token) and down projection (one per route)
-            for x, top_k in (
-                (torch.randn(tokens, K), TOP_K),
-                (torch.randn(rows, K), 1),
-            ):
-                x = x.to("cuda", torch.bfloat16)
-                ref = m.gemm(x, marlin, N, routing, top_k).float()
-                out = m.gemm(x, marlin, N, verify, top_k, verify_gemm=True).float()
-                err = (out - ref).abs().max().item() / ref.abs().max().item()
-                self.assertLess(err, 1e-2, (marlin[2] is not None, top_k, err))
+        for tokens in (96, 512):
+            generator = torch.Generator().manual_seed(tokens)
+            counts, offsets, dst2src = _metadata(tokens, generator)
+            rows = tokens * TOP_K
+            routing = m.route(counts, offsets, rows, tokens, dst2src)
+            for marlin in (_nvfp4_marlin(), _mxfp8_marlin()):
+                # up projection (top_k rows per token) and down projection (one per route)
+                for x, top_k in (
+                    (torch.randn(tokens, K), TOP_K),
+                    (torch.randn(rows, K), 1),
+                ):
+                    x = x.to("cuda", torch.bfloat16)
+                    ref = m.gemm(x, marlin, N, routing, top_k).float()
+                    for block_size in (16, 32, 64):
+                        tuned = m.route(
+                            counts, offsets, rows, tokens, dst2src, block_size
+                        )
+                        out = m.gemm(x, marlin, N, tuned, top_k, tuned=True).float()
+                        err = (out - ref).abs().max().item() / ref.abs().max().item()
+                        case = (tokens, marlin[2] is not None, top_k, block_size)
+                        self.assertLess(err, 1e-2, (case, err))
 
     def test_rejects_bad_inputs(self):
         from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as m
