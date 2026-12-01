@@ -112,6 +112,8 @@ class MuseSparkNvFp4FusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
                     torch.empty(shape, dtype=dtype), requires_grad=False
                 ),
             )
+        # Read by the inherited restore_weights_before_loading.
+        layer._w13_scales_folded = False
 
     # The base method's Marlin branch, and prepare_moe_nvfp4_layer_for_marlin
     # underneath it, address the experts by their pre-rename names.

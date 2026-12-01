@@ -2401,7 +2401,7 @@ def _share_w13_scale(
     """Fold w13's halves onto one per-expert scale, the larger of
     ``gate_scale`` and ``up_scale``, and return it.
 
-    The smaller half's E4M3 block scales absorb the ratio, which is at most 1,
+    The smaller half's E4M3 block scales absorb the ratio, which is below 1,
     so none overflows; each takes one more E4M3 rounding, keeps fewer bits
     below E4M3's normal range, and rounds to zero below its smallest subnormal.
     An expert whose two scales are equal, zero included, keeps its block
@@ -2410,11 +2410,13 @@ def _share_w13_scale(
     global _w13_scale_fold_warned
     shared = torch.maximum(gate_scale, up_scale)
     untied = gate_scale != up_scale
-    if not untied.any():
+    layer._w13_scales_folded = bool(untied.any())
+    if not layer._w13_scales_folded:
         return shared
-    halves = (up_scale, gate_scale) if up_first else (gate_scale, up_scale)
     experts = untied.nonzero().squeeze(1)
-    ratios = torch.stack(halves, dim=1)[experts] / shared[experts, None]
+    # Index of the smaller half in each untied expert's block-scale rows.
+    small = ((up_scale[experts] < gate_scale[experts]) ^ up_first).long()
+    ratios = torch.minimum(gate_scale, up_scale)[experts] / shared[experts]
     if not _w13_scale_fold_warned:
         _w13_scale_fold_warned = True
         smallest = (torch.minimum(gate_scale, up_scale) / shared)[untied].min()
@@ -2426,10 +2428,10 @@ def _share_w13_scale(
             untied.numel(),
             smallest.item(),
         )
-    # Only the untied experts' block scales change, so only they are copied.
+    # Only the smaller halves change, so only they are copied.
     block_scales = layer.w13_weight_scale.data.unflatten(1, (2, -1))
-    folded = block_scales[experts].float() * ratios[:, :, None, None]
-    block_scales[experts] = folded.to(block_scales.dtype)
+    folded = block_scales[experts, small].float() * ratios[:, None, None]
+    block_scales[experts, small] = folded.to(block_scales.dtype)
     return shared
 
 
@@ -2816,6 +2818,18 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         )
         w2_input_scale._sglang_require_global_experts = True
         layer.register_parameter("w2_input_scale", w2_input_scale)
+        # Set when weight prep rescaled w13's E4M3 block scales in place.
+        layer._w13_scales_folded = False
+
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        # The fold's E4M3 rounding has no inverse, so its blocks stay folded.
+        if layer._w13_scales_folded:
+            logger.warning_once(
+                "w1 and w3 global scales differ, so weight prep rescaled w13's "
+                "block scales in place and cannot restore them before a weight "
+                "update: experts the update does not rewrite are folded twice. "
+                "Update every expert tensor."
+            )
 
     def _build_mega_moe_weights(self, layer: torch.nn.Module) -> None:
         assert not self.use_flashinfer_trtllm_weight_layout, (

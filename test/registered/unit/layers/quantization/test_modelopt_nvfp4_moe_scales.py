@@ -51,6 +51,9 @@ from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
     resolve_cutedsl_standard_scales,
 )
 from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
+    MuseSparkNvFp4FusedMoEMethod,
+)
 from sglang.srt.runtime_context import get_flags
 from sglang.test.test_utils import CustomTestCase
 
@@ -132,6 +135,7 @@ def _nvfp4_loader_layer(*, is_gated=True, tp_rank=0, hidden_size=4096, num_exper
         "w2_input_scale": torch.ones(num_experts),
     }.items():
         layer.register_parameter(name, torch.nn.Parameter(data, requires_grad=False))
+    layer._w13_scales_folded = False  # as create_weights sets it
     return layer
 
 
@@ -526,6 +530,7 @@ class TestShareW13Scale(CustomTestCase):
                 self._load(layer, interleaved=False)
                 with self.assertRaises(_Stop):
                     layer.quant_method.process_weights_after_loading(layer)
+                layer.quant_method.restore_weights_before_loading(layer)
                 expected = self._load(layer, interleaved=False, load_globals=False)
                 with self.assertRaises(_Stop):
                     layer.quant_method.process_weights_after_loading(layer)
@@ -535,6 +540,53 @@ class TestShareW13Scale(CustomTestCase):
                     torch.testing.assert_close(
                         w1_alpha, layer.g1_alphas, rtol=0, atol=0
                     )
+
+    def test_restore_warns_only_after_a_fold(self):
+        """The fold has no inverse, so a refit that skips w13's block scales
+        folds them again; restore must warn on a folded layer and stay silent
+        once a full refit loads equal w1 and w3 scales."""
+
+        class _Stop(Exception):
+            pass
+
+        with get_flags().moe.override(
+            runner_backend=MoeRunnerBackend.FLASHINFER_CUTLASS,
+            a2a_backend=MoeA2ABackend.NONE,
+        ):
+            layer = _nvfp4_loader_layer(num_experts=len(self.W1_SCALE))
+        layer.inference_moe_w13_interleaved = False
+        layer.dispatcher = SimpleNamespace(
+            set_quant_config=mock.Mock(side_effect=_Stop)
+        )
+        # Untied scales first, then a full refit of the same layer with tied ones.
+        for w3_scales, folds in ((self.W3_SCALE, True), (self.W1_SCALE, False)):
+            with (
+                self.subTest(folds=folds),
+                get_flags().moe.override(
+                    runner_backend=MoeRunnerBackend.FLASHINFER_CUTLASS,
+                    a2a_backend=MoeA2ABackend.NONE,
+                ),
+                mock.patch.object(self, "W3_SCALE", w3_scales),
+                mock.patch.object(modelopt_quant.logger, "warning_once") as warn,
+            ):
+                self._load(layer, interleaved=False)
+                with self.assertRaises(_Stop):
+                    layer.quant_method.process_weights_after_loading(layer)
+                self.assertIs(layer._w13_scales_folded, folds)
+                layer.quant_method.restore_weights_before_loading(layer)
+                self.assertEqual(warn.call_count, int(folds))
+
+    def test_muse_layer_restores_without_a_fold(self):
+        """Muse Spark allocates its own expert tensors; the inherited restore
+        must still find the fold state and stay silent."""
+        method = MuseSparkNvFp4FusedMoEMethod.__new__(MuseSparkNvFp4FusedMoEMethod)
+        method.quant_config = SimpleNamespace(group_size=16)
+        layer = torch.nn.Module()
+        method.create_weights(layer, 2, 128, 64, torch.bfloat16)
+        with mock.patch.object(modelopt_quant.logger, "warning_once") as warn:
+            method.restore_weights_before_loading(layer)
+        self.assertFalse(layer._w13_scales_folded)
+        warn.assert_not_called()
 
     def test_trtllm_weight_prep_needs_no_method_runner_config(self):
         """Muse Spark's FP4 experts (rocm_muse_spark/fp4_moe.py) run this weight
