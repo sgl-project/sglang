@@ -1,5 +1,10 @@
+import base64
+import io
 import json
 import unittest
+
+import requests
+from PIL import Image, ImageDraw
 
 from sglang.test.ascend.e2e.test_npu_multi_node_utils import (
     NIC_NAME,
@@ -225,6 +230,19 @@ QWEN3_5_397B_A17B_PD_SEP_DECODE_ARGS = [
 ]
 
 
+def _red_circle_data_uri(image_size: int = 512) -> str:
+    """Build a self-contained PNG (red circle on white) as a data URI."""
+    image = Image.new("RGB", (image_size, image_size), "white")
+    margin = image_size // 6
+    ImageDraw.Draw(image).ellipse(
+        (margin, margin, image_size - margin, image_size - margin), fill="red"
+    )
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
+
+
 class TestNPUQwen3_5_397B_W4A8_1P1D_16P_Mooncake(
     BasicDecodeCorrectnessMixin, TestNpuPerfMultiNodePdSepTestCaseBase
 ):
@@ -234,6 +252,12 @@ class TestNPUQwen3_5_397B_W4A8_1P1D_16P_Mooncake(
     The tests cover the L2 host / L3 storage hit-rate tiers and run the shared
     basic-decode sanity probes over the prefill -> decode hand-off.
     """
+
+    # The merged shared-prefix bench must exercise both HiCache tiers.
+    min_hit_rate_pcts = {"host": 0, "storage": 0}
+    # 6 groups x 8 prompts; every request must succeed because a dropped one
+    # would make the hit-rate accounting meaningless.
+    expected_successful_requests = 48
 
     @classmethod
     def setUpClass(cls):
@@ -282,74 +306,30 @@ class TestNPUQwen3_5_397B_W4A8_1P1D_16P_Mooncake(
         }
         super().setUpClass()
 
-    def _run_gsp_tier_bench(self, tiers, *, seed, **bench_kwargs):
-        """Run one GSP bench and assert only the requested HiCache tiers.
-
-        L2 and L3 cannot both be hit by one uniform shared-prefix workload with
-        a fixed device/host split: keeping a prefix in host until reuse needs
-        ``working_set <= device + host``, while forcing traffic to L3 needs
-        ``working_set > device + host``. Each tier therefore gets its own bench.
-        """
+    @check_role(allowed_roles=["router"])
+    def test_npu_qwen3_5_397b_w4a8_1p1d_cache_hit_rate(self):
+        """Check the L2 host and L3 Mooncake storage hit rates in one bench."""
+        # 6 groups x ~32k prefix = ~192k unique prefix tokens, above the ~144k
+        # device+host pool, so evicted prefixes reach the L3 store. 8 prompts
+        # per group give each prefix several repeats while it is still resident
+        # in the host tier, so the same workload exercises L2 and L3.
         metrics = run_bench_serving(
             host=self.host,
             port=self.port,
             model_path=self.model_config.get("model_path"),
             dataset_name="generated-shared-prefix",
-            seed=seed,
-            cache_report=True,
-            **bench_kwargs,
-        )
-        # A failed request drops its cached-token accounting, which would make
-        # the hit-rate numbers meaningless.
-        expected_requests = bench_kwargs.get("num_prompts")
-        if expected_requests:
-            successful = int(metrics.get("successful_requests") or 0)
-            self.assertEqual(
-                successful,
-                expected_requests,
-                f"only {successful}/{expected_requests} benchmark requests "
-                "succeeded; the hit-rate numbers would be meaningless",
-            )
-        previous = getattr(self, "min_hit_rate_pcts", None)
-        self.min_hit_rate_pcts = tiers
-        try:
-            assert_metrics(self, metrics)
-        finally:
-            self.min_hit_rate_pcts = previous
-
-    @check_role(allowed_roles=["router"])
-    def test_npu_qwen3_5_397b_w4a8_1p1d_cache_hit_rate(self):
-        """Check the L2 host and L3 Mooncake storage hit rates."""
-        # 3 groups x ~32k prefix = ~96k unique prefix tokens, above the 64k
-        # device pool. Two neighbouring prefixes (~64k) fit the 1.2x host pool,
-        # so a prefix evicted by the third is reused from host.
-        self._run_gsp_tier_bench(
-            {"host": 0},
-            seed=7,
-            num_prompts=24,
+            num_prompts=self.expected_successful_requests,
             input_len=32768,
             output_len=32,
-            max_concurrency=3,
-            gsp_num_groups=3,
+            max_concurrency=4,
+            gsp_num_groups=6,
             gsp_prompts_per_group=8,
             repeat_rate=0.98,
+            seed=7,
             warmup_requests=2,
+            cache_report=True,
         )
-        # 12 groups x ~16k prefix = ~192k unique prefix tokens, above the ~144k
-        # device+host pool, so evicted prefixes are dropped to the Mooncake
-        # store and read back from L3.
-        self._run_gsp_tier_bench(
-            {"storage": 0},
-            seed=11,
-            num_prompts=36,
-            input_len=16384,
-            output_len=32,
-            max_concurrency=4,
-            gsp_num_groups=12,
-            gsp_prompts_per_group=3,
-            repeat_rate=0.98,
-            warmup_requests=2,
-        )
+        assert_metrics(self, metrics)
 
     @check_role(allowed_roles=["router"])
     def test_npu_qwen3_5_397b_w4a8_1p1d_multimodal_throughput(self):
@@ -387,6 +367,72 @@ class TestNPUQwen3_5_397B_W4A8_1P1D_16P_Mooncake(
         self.assertIsNotNone(
             metrics.get("total_tps"), "no output token throughput reported"
         )
+
+    @check_role(allowed_roles=["router"])
+    def test_npu_qwen3_5_397b_w4a8_1p1d_image_understanding(self):
+        """A red circle on white must be described with the right color."""
+        response = requests.post(
+            f"{self.base_url}/v1/chat/completions",
+            json={
+                "model": self.model_config.get("model_path"),
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": _red_circle_data_uri()},
+                            },
+                            {
+                                "type": "text",
+                                "text": "What color is the shape in the image? "
+                                "Answer with one word.",
+                            },
+                        ],
+                    }
+                ],
+                "temperature": 0,
+                "max_tokens": 64,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            timeout=1800,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        content = (
+            response.json()["choices"][0]["message"].get("content") or ""
+        ).lower()
+        # The image is entirely red; a model that did not see it cannot answer
+        # "red" without guessing from the prompt.
+        self.assertIn("red", content, content)
+
+    def test_color_completion(self):
+        """Thinking-off chat variant of the shared color probe.
+
+        Qwen3.5 opens its free-form ``/generate`` continuation with a
+        ``<think>`` block, so the mixin's 64-token budget is spent reasoning
+        and the answer word never appears. Ask the unambiguous RYB question
+        over the OpenAI chat path with thinking disabled instead.
+        """
+        response = requests.post(
+            f"{self.base_url}/v1/chat/completions",
+            json={
+                "model": self.model_config.get("model_path"),
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "In the traditional RYB color model, the three "
+                        "primary colors are red, blue, and ___. Fill in the blank.",
+                    }
+                ],
+                "temperature": 0,
+                "max_tokens": 64,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            timeout=1800,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        content = response.json()["choices"][0]["message"].get("content") or ""
+        self.assertIn("yellow", content.lower(), content)
 
 
 if __name__ == "__main__":
