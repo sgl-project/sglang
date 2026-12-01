@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from sglang.srt.arg_groups.arg_utils import record_fields
@@ -34,6 +35,15 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     # Before any step reads the environment; spawned processes inherit it.
     apply_k31_gb_runtime_optimization()
+    if (
+        getattr(server_args, "dwdp_size", 1) > 1
+        and "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
+        and "PYTORCH_ALLOC_CONF" not in os.environ
+    ):
+        # DWDP migrates expert weights from PyTorch caching-allocator segments to
+        # CUDA VMM handles; without expandable_segments, freed weight pages stay
+        # pinned inside fragmented allocator segments (tens of GiB lost to KV/Mamba).
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
     # What the caller asked for, before any handler runs; this plus the
     # stash is the resolution result the projection reads.

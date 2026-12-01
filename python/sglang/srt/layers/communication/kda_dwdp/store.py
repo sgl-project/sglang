@@ -274,9 +274,9 @@ class ShardStore:
             peer_groups[-1].append((None, args, 0))
         gather_t = (
             (
-                torch.tensor(dst_list, dtype=torch.int64),
-                torch.tensor(src_list, dtype=torch.int64),
-                torch.tensor(len_list, dtype=torch.int64),
+                torch.tensor(dst_list, dtype=torch.int64, device="cpu"),
+                torch.tensor(src_list, dtype=torch.int64, device="cpu"),
+                torch.tensor(len_list, dtype=torch.int64, device="cpu"),
             )
             if all_1d_aligned and dst_list
             else None

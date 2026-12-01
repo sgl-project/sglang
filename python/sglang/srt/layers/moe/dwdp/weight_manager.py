@@ -118,9 +118,9 @@ class DWDPWeightManager:
                     len_list.append(nb)
             self._copy_ops[li] = per_peer
             self._gather_tensors[li] = (
-                torch.tensor(dst_list, dtype=torch.int64),
-                torch.tensor(src_list, dtype=torch.int64),
-                torch.tensor(len_list, dtype=torch.int64),
+                torch.tensor(dst_list, dtype=torch.int64, device="cpu"),
+                torch.tensor(src_list, dtype=torch.int64, device="cpu"),
+                torch.tensor(len_list, dtype=torch.int64, device="cpu"),
             )
 
         num_ops = len(self._rotated_peers) * len(self._weight_names)
