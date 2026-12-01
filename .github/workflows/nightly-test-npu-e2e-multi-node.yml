@@ -56,9 +56,10 @@ on:
         description: image for pods
         default: "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-a3"
       prefill_decode_deployment:
-        required: true
+        required: false
         type: string
-        description: "The deployment of prefill and decode nodes. ['separation', 'mix']"
+        default: ''
+        description: "The deployment of prefill and decode nodes. ['separation', 'mix']. Empty reads the test case's NPU_TEST_RESOURCE_INFO mapping, which then also supplies the node counts."
       transformers_version:
         required: false
         type: string
@@ -284,6 +285,10 @@ jobs:
             kube_job_type=multi-pd-separation
           elif [ "$prefill_decode_deployment" = "mix" ];then
             kube_job_type=multi-pd-mix
+          elif [ -z "$prefill_decode_deployment" ];then
+            # Case-level topology: the runner reads NPU_TEST_RESOURCE_INFO from
+            # the test case and derives the job type and node counts.
+            echo "Deployment topology is read from the test case"
           else
             echo "Unsupported deployment type: ${prefill_decode_deployment}"
             exit 1
@@ -298,9 +303,12 @@ jobs:
             --metrics-data-file ${sglang_test_results_output_path} \
             --test-case ${test_case} \
             --kube-name-space ${NAMESPACE} \
-            --kube-job-type ${kube_job_type} \
             --kube-job-name-prefix ${KUBE_JOB_NAME} \
             --run-id ${{ github.run_id }}"
+
+          if [ -n "${kube_job_type}" ];then
+            CMD="${CMD} --kube-job-type ${kube_job_type}"
+          fi
 
           container_patches="${CONTAINER_PATCH_DIRS:-}"
           if [ -n "${container_patches}" ]; then
@@ -345,7 +353,7 @@ jobs:
               --router-size ${{ inputs.router_size }}"
           elif [ "$prefill_decode_deployment" = "mix" ];then
             CMD="${CMD} --node-size ${{ inputs.node_size }}"
-          else
+          elif [ -n "$prefill_decode_deployment" ];then
             echo "Unsupported deployment type: ${prefill_decode_deployment}"
             exit 1
           fi
@@ -425,7 +433,7 @@ jobs:
               sleep 30
               kubectl get pods | grep "${pod_name_prefix}" | awk '{print $1}' | xargs kubectl delete pod -n $NAMESPACE || true
             else
-              echo "No sglang job exist, start test case..."
+              echo "No sglang job exist, finish test."
               break
             fi
           done

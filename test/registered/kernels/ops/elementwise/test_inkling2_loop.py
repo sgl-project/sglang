@@ -8,10 +8,16 @@ import torch
 
 from sglang.kernels.ops.elementwise.inkling2_loop import message_controllers
 from sglang.kernels.ops.gemm.inkling2_linear import linear
-from sglang.kernels.ops.layernorm.inkling2_rms_norm import rms_norm
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+
+if torch.version.hip is not None:
+    from sglang.kernels.ops.layernorm.inkling2_norm_hip import rms_norm
+else:
+    from sglang.kernels.ops.layernorm.inkling2_rms_norm import rms_norm
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+# backend-specific: the loop kernels run on MI35x for Inkling-2-Mini
+register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 WIDTH, RANK = 2304, 64
 
