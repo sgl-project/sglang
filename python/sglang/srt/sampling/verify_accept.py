@@ -22,13 +22,19 @@ class VerifyAccept(msgspec.Struct):
     tokens: torch.Tensor
     accept_lens: torch.Tensor
 
+    @property
+    def width(self) -> int:
+        """Positions per request in ``accept_tokens`` and ``accept_rows``."""
+        raise NotImplementedError
+
     def accept_tokens(self) -> torch.Tensor:
         """[bs, width]; row i's first ``accept_lens[i]`` are its accepted tokens."""
         raise NotImplementedError
 
     def accept_mask(self) -> torch.Tensor:
-        """[bs, width] bool."""
-        raise NotImplementedError
+        """[bs, width] bool: row i's first ``accept_lens[i]`` positions."""
+        positions = torch.arange(self.width, device=self.accept_lens.device)
+        return positions < self.accept_lens[:, None]
 
     def accept_rows(self) -> torch.Tensor:
         """[bs, width]: the verify row (of its flat logits) each position of
@@ -54,11 +60,12 @@ class TreeAccept(VerifyAccept, frozen=True):
 
     accept_index: torch.Tensor
 
+    @property
+    def width(self) -> int:
+        return self.accept_index.shape[1]
+
     def accept_tokens(self) -> torch.Tensor:
         return self.tokens[self.accept_index]
-
-    def accept_mask(self) -> torch.Tensor:
-        return self.accept_index >= 0
 
     def accept_rows(self) -> torch.Tensor:
         return self.accept_index
@@ -77,7 +84,7 @@ class TreeAccept(VerifyAccept, frozen=True):
             logits_output,
             logits_output.next_token_logits[flat_accept_idx],
             self.tokens[flat_accept_idx],
-            self.accept_index.shape[1],
+            self.width,
         )
 
 
@@ -96,12 +103,12 @@ class BlockAccept(VerifyAccept):
     # The accepted drafts a planned verify length cut; None without a cutoff.
     cap_trim_lens: Optional[torch.Tensor] = None
 
+    @property
+    def width(self) -> int:
+        return self.tokens.shape[1]
+
     def accept_tokens(self) -> torch.Tensor:
         return self.tokens
-
-    def accept_mask(self) -> torch.Tensor:
-        positions = torch.arange(self.tokens.shape[1], device=self.tokens.device)
-        return positions < self.accept_lens[:, None]
 
     def accept_rows(self) -> torch.Tensor:
         """Token (b, j) comes from verify row ``b * width + j``."""
@@ -130,7 +137,7 @@ class BlockAccept(VerifyAccept):
         self, batch: ScheduleBatch, logits_output: LogitsProcessorOutput
     ) -> None:
         bs = len(batch.seq_lens)
-        width = self.tokens.shape[1]
+        width = self.width
         next_token_logits = logits_output.next_token_logits
         assert next_token_logits.shape[0] == bs * width, (
             f"block layout expects {bs * width} logits rows, got "
