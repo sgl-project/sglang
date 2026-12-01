@@ -295,6 +295,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         reduce_results: bool = True,
     ):
         super().__init__()
+        # The all-to-all backend this module is built for; its methods read this.
+        self.moe_a2a_backend = get_moe_a2a_backend()
         # The MoE runner this block is built for; its forward paths read this.
         self.moe_runner_backend = get_moe_runner_backend()
         # False when a stage boundary completes this output's sum.
@@ -843,11 +845,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             return self._forward_mega_moe(hidden_states, forward_batch)
 
         if (
-            get_moe_a2a_backend().is_deepep()
-            or get_moe_a2a_backend().is_ascend_ops()
-            or get_moe_a2a_backend().is_deepep_v2()
-            or get_moe_a2a_backend().is_mori()
-            or get_moe_a2a_backend().is_ascend_fuseep()
+            self.moe_a2a_backend.is_deepep()
+            or self.moe_a2a_backend.is_ascend_ops()
+            or self.moe_a2a_backend.is_deepep_v2()
+            or self.moe_a2a_backend.is_mori()
+            or self.moe_a2a_backend.is_ascend_fuseep()
         ):
             return self._forward_deepep(hidden_states, forward_batch)
 
