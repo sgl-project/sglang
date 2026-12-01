@@ -199,6 +199,9 @@ class _UploadPool:
 
     @staticmethod
     def _upload(load, fd, piece, slot, stream) -> None:
+        # preadv rather than a copy from a mapping: faulting the pages in and
+        # unmapping them costs about what the faster copy saves, and a truncated
+        # file raises here instead of killing the process with SIGBUS.
         view = memoryview(slot.numpy())
         done = 0
         while done < piece.length:
