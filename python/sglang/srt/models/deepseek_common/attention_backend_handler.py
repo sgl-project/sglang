@@ -1,3 +1,9 @@
+import torch
+
+from sglang.srt.compilation.compile_phase import (
+    get_pcg_capture_stream,
+    is_in_torch_compile_warmup,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
 from sglang.srt.layers.cp.utils import is_cp_active
@@ -180,18 +186,28 @@ def handle_attention_trtllm_mla(attn, forward_batch):
         return _dispatch_mla_subtype(attn, forward_batch)
 
 
+def _is_graph_capturing() -> bool:
+    return (
+        is_in_torch_compile_warmup()
+        or get_pcg_capture_stream() is not None
+        or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+    )
+
+
 def handle_attention_aiter(attn, forward_batch):
-    # Over-capacity extends run eagerly (graph replay rejects them), but the HIP
-    # eager fallback still sits in the PCG context: keep them chunked so the
-    # cached prefix is never materialized in one piece.
-    if forward_batch.forward_mode.is_extend_without_speculative() and not (
-        _support_mha_one_shot(attn, forward_batch, "aiter")
-    ):
-        return AttnForwardMethod.MHA_CHUNKED_KV
     # During PCG/BCG capture on ROCm, aiter fp8 MLA prefill has no capture
     # kernels; route through the MHA path (radix_attention swaps attn_mqa for
     # its attn_mha companion) so capture/replay use valid head/dim metadata.
     if is_in_tc_piecewise_cuda_graph() or is_in_breakable_cuda_graph():
+        # Over-capacity extends run eagerly during replay (not capture), while
+        # still inside the PCG/BCG context: keep them chunked so the cached
+        # prefix is never materialized in one piece.
+        if (
+            not _is_graph_capturing()
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not _support_mha_one_shot(attn, forward_batch, "aiter")
+        ):
+            return AttnForwardMethod.MHA_CHUNKED_KV
         return AttnForwardMethod.MHA
     if forward_batch.forward_mode.is_extend_without_speculative():
         if not _support_mha_one_shot(attn, forward_batch, "aiter"):

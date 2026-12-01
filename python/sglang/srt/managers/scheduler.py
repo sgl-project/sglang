@@ -4701,6 +4701,49 @@ class Scheduler(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).release_state_slot(req)
 
+    def _batch_full_latch_state(
+        self, running_batch: ScheduleBatch
+    ) -> Optional[Tuple[int, int, int, Tuple[str, ...]]]:
+        observer = getattr(self, "pool_stats_observer", None)
+        if observer is None:
+            return None
+        pool_stats = observer.get_pool_stats()
+        full_avail = pool_stats.full_available_size + pool_stats.full_evictable_size
+        mamba_avail = (pool_stats.mamba_available_size or 0) + (
+            pool_stats.mamba_evictable_size or 0
+        )
+        allocatable_reqs = self.get_num_allocatable_reqs(
+            len(running_batch.reqs), running_batch=running_batch
+        )
+        running_rids = tuple(req.rid for req in running_batch.reqs)
+        return (full_avail, mamba_avail, allocatable_reqs, running_rids)
+
+    def _latch_batch_full(self, running_batch: ScheduleBatch) -> None:
+        running_batch.batch_is_full = True
+        running_batch.batch_is_full_latch_state = self._batch_full_latch_state(
+            running_batch
+        )
+
+    def _should_clear_batch_full_latch(self, running_batch: ScheduleBatch) -> bool:
+        if running_batch.is_empty():
+            # An empty batch has no request left to leave, and only a leaving
+            # request clears the flag elsewhere, so admission would stay shut.
+            return True
+        latched = running_batch.batch_is_full_latch_state
+        if latched is None:
+            return False
+        current = self._batch_full_latch_state(running_batch)
+        if current is None:
+            return False
+        cur_full, cur_mamba, cur_slots, cur_rids = current
+        latched_full, latched_mamba, latched_slots, latched_rids = latched
+        return (
+            cur_rids != latched_rids
+            or cur_full > latched_full
+            or cur_mamba > latched_mamba
+            or cur_slots > latched_slots
+        )
+
     def _get_new_batch_prefill_raw(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
@@ -4713,9 +4756,16 @@ class Scheduler(
             for req in ready_grammar_requests:
                 self._add_request_to_queue(req)
 
-        # A latched flag is otherwise only cleared when the running batch shrinks,
-        # stalling the queue until an unrelated finish. PrefillAdder enforces limits.
-        running_batch.batch_is_full = False
+        if self.enable_priority_preemption or self.is_hybrid_swa:
+            # Reset batch_is_full to try preemption with a prefill adder.
+            running_batch.batch_is_full = False
+        elif running_batch.batch_is_full and self._should_clear_batch_full_latch(
+            running_batch
+        ):
+            running_batch.batch_is_full = False
+
+        if not running_batch.batch_is_full:
+            running_batch.batch_is_full_latch_state = None
 
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
@@ -4755,7 +4805,7 @@ class Scheduler(
             and self.chunked_req is None
             and not self.enable_priority_preemption
         ):
-            running_batch.batch_is_full = True
+            self._latch_batch_full(running_batch)
             return None, running_batch
 
         # After the early returns, so a full-batch pass does not scan the queue.
@@ -4880,6 +4930,30 @@ class Scheduler(
         )
         if (
             chunk_parked
+            and running_batch.is_empty()
+            and not self.prefill_launched_reqs
+            and not self.disagg_prefill_transfer_queue
+            and not (
+                self.enable_overlap
+                and self.last_batch is not None
+                and not self.last_batch.is_empty()
+            )
+            and get_parallel().pp_size == 1
+        ):
+            # Nothing running will free KV memory for this continuation; abort
+            # it instead of parking it forever. Keep chunk_parked=True for this
+            # pass so the next pass rebuilds PrefillAdder with the freed KV.
+            if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                self.release_prefill_sender(resumed_req, abort_sender=True)
+            self._abort_unavailable(
+                resumed_req,
+                message=(
+                    "The chunked prefill request cannot continue: insufficient "
+                    "KV memory remains and no other running request will free it."
+                ),
+            )
+        if (
+            chunk_parked
             and self.disaggregation_mode == DisaggregationMode.PREFILL
             and self.has_bootstrapped_parked_chunk()
         ):
@@ -4936,7 +5010,7 @@ class Scheduler(
                 num_held_rows=num_held_rows,
                 admitted_reqs=adder.can_run_list,
             ):
-                running_batch.batch_is_full = True
+                self._latch_batch_full(running_batch)
 
             if running_batch.batch_is_full:
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
@@ -5007,9 +5081,11 @@ class Scheduler(
 
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:
-                    running_batch.batch_is_full = adder.batch_is_full_after_rejection(
-                        req
-                    )
+                    if adder.batch_is_full_after_rejection(req):
+                        self._latch_batch_full(running_batch)
+                    else:
+                        running_batch.batch_is_full = False
+                        running_batch.batch_is_full_latch_state = None
                 # revert matched mamba idx to avoid memory leak, if req is not added.
                 # Only free if the slot was freshly allocated in this batch (not
                 # pre-existing from a session). Session-held slots have their own

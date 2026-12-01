@@ -25,7 +25,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     KVDemand,
     WindowRetirement,
 )
-from sglang.srt.mem_cache.prefill_budget import PrefillBudget
+from sglang.srt.mem_cache.prefill_budget import PrefillBudget, SWAPrefillBudget
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -643,18 +643,61 @@ class TestRunningDecodeReservation(CustomTestCase):
 
 
 class TestContinuingChunkCap(CustomTestCase):
-    def _budget(self, free_tokens):
-        allocator = SimpleNamespace(page_size=16, available_size=lambda: free_tokens)
+    def _budget(self, free_tokens, *, page_size=16, num_mixed_decode_tokens=0):
+        allocator = SimpleNamespace(
+            page_size=page_size, available_size=lambda: free_tokens
+        )
         tree_cache = SimpleNamespace(
             supports_mamba=lambda: False, evictable_size=lambda: 0
         )
-        return PrefillBudget(allocator, tree_cache)
+        return PrefillBudget(
+            allocator, tree_cache, num_mixed_decode_tokens=num_mixed_decode_tokens
+        )
 
     def test_chunk_leaves_the_page_alloc_extend_over_asks(self):
         self.assertEqual(self._budget(64).available_chunk_tokens(1024), 48)
 
     def test_chunk_is_deferred_without_free_kv(self):
         self.assertIsNone(self._budget(16).available_chunk_tokens(1024))
+
+    def test_page_size_one_and_non_empty_current_offset(self):
+        # page_size=1 subtracts 1 token and floors to multiples of 1.
+        self.assertEqual(self._budget(64, page_size=1).available_chunk_tokens(1024), 63)
+        self.assertIsNone(self._budget(1, page_size=1).available_chunk_tokens(1024))
+        # Non-empty current_offset (mixed decode rows) reduces free before rounding:
+        # (64 - 10 - 16) = 38 -> floored to 32 for page_size=16.
+        self.assertEqual(
+            self._budget(
+                64, page_size=16, num_mixed_decode_tokens=10
+            ).available_chunk_tokens(1024),
+            32,
+        )
+        # With page_size=1, (64 - 10 - 1) = 53.
+        self.assertEqual(
+            self._budget(
+                64, page_size=1, num_mixed_decode_tokens=10
+            ).available_chunk_tokens(1024),
+            53,
+        )
+
+    def test_swa_budget_applies_same_continuing_chunk_cap(self):
+        allocator = object.__new__(SWATokenToKVPoolAllocator)
+        allocator.page_size = 16
+        allocator.full_available_size = lambda: 64
+        allocator.swa_available_size = lambda: 256
+        tree_cache = SimpleNamespace(
+            full_evictable_size=lambda: 0,
+            window_evictable_size=lambda _sub_pool: 0,
+        )
+        budget = SWAPrefillBudget(allocator, tree_cache)
+        # Full pool caps at 64 - 16 = 48 even though window has 256 free.
+        self.assertEqual(budget.available_chunk_tokens(1024), 48)
+        # Window pool caps tighter when smaller than full.
+        allocator.swa_available_size = lambda: 40
+        self.assertEqual(budget.available_chunk_tokens(1024), 24)
+        # Deferred when full pool only has one page left.
+        allocator.full_available_size = lambda: 16
+        self.assertIsNone(budget.available_chunk_tokens(1024))
 
 
 class TestFixedPrefillMemoryBudget(unittest.TestCase):

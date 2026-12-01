@@ -413,6 +413,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # the check of whether to prefill new requests.
     # This is an optimization to reduce the overhead of the prefill check.
     batch_is_full: bool = False
+    # Snapshot of (full_avail, mamba_avail, allocatable_reqs, running_rids) when
+    # batch_is_full was latched; cleared once the latch resets.
+    batch_is_full_latch_state: Optional[Tuple[int, int, int, Tuple[str, ...]]] = None
 
     # For chunked prefill in PP
     chunked_req: Optional[Req] = None

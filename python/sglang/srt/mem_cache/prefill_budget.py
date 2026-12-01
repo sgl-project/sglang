@@ -260,8 +260,10 @@ class PrefillBudget:
         available_tokens = int(self.remaining_total)
         if is_cp_sharded_padded():
             available_tokens = get_cp_sharded_padded_available_tokens(available_tokens)
-        # Cap by the KV alloc_extend can really get (it over-asks one page).
-        free = self._available_and_evictable() - self.current_offset - self.page_size
+        # Cap by the KV alloc_extend can really get. When prefix_len is not
+        # page-aligned, alloc_extend can need one extra page (matching reserve()'s
+        # + self.page_size); this conservatively costs one page even when aligned.
+        free = self.remaining_current - self.page_size
         free = free // self.page_size * self.page_size
         available = min(chunk_limit, available_tokens, free)
         # Park the continuation rather than take running decodes' headroom.
@@ -464,13 +466,9 @@ class SWAPrefillBudget(PrefillBudget):
         return super().has_capacity() and self.remaining_window_tokens > 0
 
     def available_chunk_tokens(self, chunk_limit: int) -> int | None:
-        available_tokens = int(self.remaining_total)
-        if is_cp_sharded_padded():
-            available_tokens = get_cp_sharded_padded_available_tokens(available_tokens)
-        available = min(
-            chunk_limit,
-            available_tokens,
-        )
+        available = super().available_chunk_tokens(chunk_limit)
+        if available is None:
+            return None
         if not self.req_ring:
             available_tokens = int(self.remaining_window_tokens)
             if is_cp_sharded_padded():
