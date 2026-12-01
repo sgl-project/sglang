@@ -31,6 +31,7 @@ from sglang.srt.multimodal.media_io import (
     download_remote_media,
     media_url_timeout,
     read_local_media_file,
+    resolve_media_url,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
@@ -478,6 +479,10 @@ class MiMoProcessor:
         ):
             timeout = media_url_timeout(10)
             path_or_data = download_remote_media(path_or_data, timeout=timeout)
+        elif isinstance(path_or_data, str) and (
+            (resolved := resolve_media_url(path_or_data)) is not None
+        ):
+            path_or_data = resolved
 
         if isinstance(path_or_data, bytes):
             source = BytesIO(path_or_data)

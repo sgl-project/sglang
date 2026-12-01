@@ -138,12 +138,16 @@ def _read_media_bytes(media: str | bytes) -> bytes:
         get_image_bytes,
         image_extension_names,
         read_local_media_file,
+        resolve_media_url,
     )
 
     if media.startswith("file://"):
         return read_local_media_file(unquote(urlparse(media).path))
     if media.startswith(("http://", "https://", "data:")):
         return get_image_bytes(media)
+    resolved = resolve_media_url(media)
+    if resolved is not None:
+        return resolved
     # ``load_image`` accepts relative local paths only by image extension.
     # Match that contract instead of probing arbitrary base64 as a filename;
     # base64 has no ".", so it never takes this branch.

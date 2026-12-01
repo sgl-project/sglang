@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
-from typing import BinaryIO, Dict, Optional, Sequence, Union
+from typing import BinaryIO, Callable, Dict, Optional, Sequence, Union
 from urllib.parse import unquote, urljoin, urlparse
 
 import numpy as np
@@ -170,6 +170,29 @@ def configure_worker_media_policy(config):
         config.allow_local_media_files,
         config.allow_private_media_hosts,
     )
+
+
+MediaUrlResolver = Callable[[str], bytes]
+_media_url_resolvers: dict[str, MediaUrlResolver] = {}
+
+
+def register_media_url_resolver(scheme: str, resolver: MediaUrlResolver) -> None:
+    """Fetch ``<scheme>://`` media URLs with ``resolver``.
+
+    Lets a deployment plug in object stores the loaders don't know about
+    (``s3://``, ``gs://``, ...). Unregistered schemes keep the historical
+    behavior of being decoded as bare base64.
+    """
+    _media_url_resolvers[scheme.lower()] = resolver
+
+
+def resolve_media_url(url: str) -> Optional[bytes]:
+    """Bytes from the resolver registered for ``url``'s scheme, or None."""
+    scheme, separator, _ = url.partition("://")
+    if not separator:
+        return None
+    resolver = _media_url_resolvers.get(scheme.lower())
+    return None if resolver is None else resolver(url)
 
 
 def media_url_security_config() -> tuple:
@@ -684,6 +707,10 @@ def load_audio(
         source = download_remote_media(audio_file, timeout=timeout)
     elif isinstance(audio_file, str) and audio_file.startswith("file://"):
         source = check_local_media_file(unquote(urlparse(audio_file).path))
+    elif isinstance(audio_file, str) and (
+        (resolved := resolve_media_url(audio_file)) is not None
+    ):
+        source = resolved
     elif isinstance(audio_file, str):
         source = check_local_media_file(audio_file)
     else:
@@ -989,6 +1016,9 @@ def get_image_bytes(image_file: Union[str, bytes]) -> bytes:
         _, encoded = image_file.split(",", 1)
         return pybase64.b64decode(encoded, validate=True)
     if isinstance(image_file, str):
+        resolved = resolve_media_url(image_file)
+        if resolved is not None:
+            return resolved
         return _decode_bare_base64(image_file)
     raise NotImplementedError(f"Invalid image: {image_file}")
 
@@ -1013,7 +1043,9 @@ def _normalize_video_input(
             return pybase64.b64decode(encoded, validate=True)
         elif video_file.startswith("file://"):
             return check_local_media_file(unquote(urlparse(video_file).path))
-        elif is_local_media_path(video_file):
+        elif (resolved := resolve_media_url(video_file)) is not None:
+            return resolved
+        elif "://" not in video_file and is_local_media_path(video_file):
             return check_local_media_file(video_file)
         else:
             return _decode_bare_base64(video_file)
