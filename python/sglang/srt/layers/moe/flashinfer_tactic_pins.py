@@ -59,7 +59,7 @@ _INDETERMINATE_METADATA = ("unknown", "None")
 _SUPPORTED_FLASHINFER = ("0.7.2",)
 # Index of hidden_states among MoeRunnerInputs in those builds.
 _HIDDEN_STATES_INPUT = 4
-_MAX_DECODE_BUCKET = 512
+_MAX_DECODE_BUCKET = 2048
 
 
 class MoeTacticPins(msgspec.Struct, frozen=True):
@@ -139,11 +139,14 @@ def parse_moe_tactic_pins(document: dict) -> Optional[MoeTacticPins]:
     if decode is not None:
         decode = _parse_table(decode, f"{where}.decode")
         for bucket in decode:
-            # The decode-shaped tune stores power-of-two buckets up to 512 tokens.
-            if bucket > _MAX_DECODE_BUCKET or bucket & (bucket - 1):
+            # FlashInfer 0.7.2's MoE tuning buckets: powers of two up to 256, then every 256 tokens (its hybrid
+            # buckets, rounding up); verify rows of 257-768 land in 512 and 768.
+            if bucket > _MAX_DECODE_BUCKET or (
+                bucket & (bucket - 1) if bucket <= 256 else bucket % 256
+            ):
                 raise ValueError(
-                    f"{where}.decode: bucket {bucket} is not a power of two up to "
-                    f"{_MAX_DECODE_BUCKET}"
+                    f"{where}.decode: bucket {bucket} is not a FlashInfer MoE tuning bucket up to "
+                    f"{_MAX_DECODE_BUCKET} (a power of two up to 256, then a multiple of 256)"
                 )
     return MoeTacticPins(
         flashinfer_version=version,

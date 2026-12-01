@@ -6,7 +6,7 @@
   "gpu": "NVIDIA VR NVL72",
   "sm": "10.7"
  },
- "_provenance": "run q38-vr200-sglang-20261029-01 H442: mb-h442-sweep-{1,2,3}b on image 3547b01a (b72221178d), VR NVL72; per (M, N, K) the fastest kernel bit-equal to the stock dispatch on two seeds, kept if >= 3% and >= 0.15 us faster under CUDA-graph replay with rotated weights; shared-expert keys dropped (they run under the routed experts)",
+ "_provenance": "run q38-vr200-sglang-20261029-01 H442: mb-h442-sweep-{1,2,3}b on image 3547b01a (b72221178d), VR NVL72; per (M, N, K) the fastest kernel bit-equal to the stock dispatch on two seeds, kept if >= 3% and >= 0.15 us faster under CUDA-graph replay with rotated weights; shared-expert keys dropped (they run under the routed experts) | K8 2026-11-30 k8c: router (512x2560) keys chosen by timing the router beside the shared-expert gate|up as in the verify graph (k8_pair_search.py), GDN in_proj (16480x2560) M 272/288/320 from the cuBLASLt heuristic union (k8_gemm_sweep.py); all bit-equal to stock, real fc694b54 weights, VR NVL72, image a89019e | K29 2026-12-01: router M 384-512 -> tgv:23 (see entries) | K46 2026-12-01: prefill bucket M=16384 router (512x2560) and shared-expert down (2560x640) cuBLASLt algos from k8_gemm_sweep (bit-equal to stock, standalone -3.1 / -2.4 us)",
  "bf16_gemm_pins": [
   {
    "op": "hc_mix_down",
@@ -253,120 +253,155 @@
    "m": 176,
    "n": 512,
    "k": 2560,
-   "kind": "cublaslt",
-   "algo": "420000000c00000023000000010000000000000000000000000000000000050001007c08f1fe01000e0000000e0000000e000e00440000000000000000000000",
-   "workspace": 0,
-   "us": 3.867,
-   "stock_us": 4.039,
-   "kernel": "nvjet_sm107_tst_32x64_64x16_1x2_2cta_v_bz_TNN"
+   "kind": "tgv",
+   "tactic": 21,
+   "us_beside_shared": 11.035,
+   "stock_us_beside_shared": 11.393,
+   "src": "k8 pair search tgv:21 (router beside shared gate|up, crit mode)"
   },
   {
    "op": "router",
    "m": 192,
    "n": 512,
    "k": 2560,
-   "kind": "cublaslt",
-   "algo": "420000000c00000023000000010000000000000000000000000000000000050001007c08f1fe01000e0000000e0000000e000e00440000000000000000000000",
-   "workspace": 0,
-   "us": 3.876,
-   "stock_us": 4.033,
-   "kernel": "nvjet_sm107_tst_32x64_64x16_1x2_2cta_v_bz_TNN"
+   "kind": "tgv",
+   "tactic": 21,
+   "us_beside_shared": 10.983,
+   "stock_us_beside_shared": 11.365,
+   "src": "k8 pair search tgv:21 (router beside shared gate|up, crit mode)"
   },
   {
    "op": "router",
    "m": 208,
    "n": 512,
    "k": 2560,
-   "kind": "cublaslt",
-   "algo": "420000000c00000023000000010000000000000000000000000000000000050001007c08f1fe01000e0000000e0000000e000e00440000000000000000000000",
-   "workspace": 0,
-   "us": 3.885,
-   "stock_us": 4.104,
-   "kernel": "nvjet_sm107_tst_32x64_64x16_1x2_2cta_v_bz_TNN"
+   "kind": "tgv",
+   "tactic": 23,
+   "us_beside_shared": 11.742,
+   "stock_us_beside_shared": 15.095,
+   "src": "k8 pair search tgv:23 (router beside shared gate|up, crit mode)"
+  },
+  {
+   "op": "router",
+   "m": 224,
+   "n": 512,
+   "k": 2560,
+   "kind": "tgv",
+   "tactic": 23,
+   "us_beside_shared": 11.754,
+   "stock_us_beside_shared": 14.549,
+   "src": "k8 pair search tgv:23 (router beside shared gate|up, crit mode)"
+  },
+  {
+   "op": "router",
+   "m": 240,
+   "n": 512,
+   "k": 2560,
+   "kind": "tgv",
+   "tactic": 21,
+   "us_beside_shared": 11.534,
+   "stock_us_beside_shared": 11.874,
+   "src": "k8 pair search tgv:21 (router beside shared gate|up, crit mode)"
   },
   {
    "op": "router",
    "m": 256,
    "n": 512,
    "k": 2560,
-   "kind": "cublaslt",
-   "algo": "420000000c00000023000000010000000000000000000000000000000000050001007c08f1fe01000e0000000e0000000e000e00440000000000000000000000",
-   "workspace": 0,
-   "us": 3.887,
-   "stock_us": 4.047,
-   "kernel": "nvjet_sm107_tst_32x64_64x16_1x2_2cta_v_bz_TNN"
+   "kind": "tgv",
+   "tactic": 21,
+   "us_beside_shared": 11.559,
+   "stock_us_beside_shared": 12.056,
+   "src": "k8 pair search tgv:21 (router beside shared gate|up, crit mode)"
+  },
+  {
+   "op": "router",
+   "m": 272,
+   "n": 512,
+   "k": 2560,
+   "kind": "tgv",
+   "tactic": 21,
+   "us_beside_shared": 12.633,
+   "stock_us_beside_shared": 13.14,
+   "src": "k8 pair search tgv:21 (router beside shared gate|up, crit mode)"
+  },
+  {
+   "op": "router",
+   "m": 288,
+   "n": 512,
+   "k": 2560,
+   "kind": "tgv",
+   "tactic": 21,
+   "us_beside_shared": 12.636,
+   "stock_us_beside_shared": 13.347,
+   "src": "k8 pair search tgv:21 (router beside shared gate|up, crit mode)"
+  },
+  {
+   "op": "router",
+   "m": 320,
+   "n": 512,
+   "k": 2560,
+   "kind": "tgv",
+   "tactic": 21,
+   "us_beside_shared": 12.211,
+   "stock_us_beside_shared": 12.5,
+   "src": "k8 pair search tgv:21 (router beside shared gate|up, crit mode)"
   },
   {
    "op": "router",
    "m": 352,
    "n": 512,
    "k": 2560,
-   "kind": "cublaslt",
-   "algo": "420000003801000023000000010000000000000000000000010000000000050001007c08f1fe01000e0000000e0000000e000e00440000000000000000000000",
-   "workspace": 33554432,
-   "us": 3.979,
-   "stock_us": 4.15,
-   "kernel": "nvjet_sm107_tst_64x16_64x16_1x2_v_bz_TNT"
+   "kind": "tgv",
+   "tactic": 23,
+   "us_beside_shared": 13.119,
+   "stock_us_beside_shared": 16.917,
+   "src": "k8 pair search tgv:23 (router beside shared gate|up, crit mode)"
   },
   {
    "op": "router",
    "m": 384,
    "n": 512,
    "k": 2560,
-   "kind": "cublaslt",
-   "algo": "420000003801000023000000010000000000000000000000010000000000050001007c08f1fe01000e0000000e0000000e000e00440000000000000000000000",
-   "workspace": 33554432,
-   "us": 4.002,
-   "stock_us": 4.2,
-   "kernel": "nvjet_sm107_tst_64x16_64x16_1x2_v_bz_TNT"
+   "kind": "tgv",
+   "tactic": 23,
+   "src": "k29: router beside shared gate|up at >= 384 rows; replaces H442 cublaslt nvjet_sm107_tst_64x16_64x16_1x2_v_bz_TNT (in-server B96 nvjet 64x16 8.2 us vs 4.0 isolated, H3c nsys); tgv:23 as K8 pair search chose at 352; bit-equal to stock (k29 dense_p1 sweep: tgv:21/23 bit_eq_prod at 320/352/384); pair check pending"
   },
   {
    "op": "router",
    "m": 416,
    "n": 512,
    "k": 2560,
-   "kind": "cublaslt",
-   "algo": "420000003801000023000000010000000000000000000000010000000000050001007c08f1fe01000e0000000e0000000e000e00440000000000000000000000",
-   "workspace": 33554432,
-   "us": 3.967,
-   "stock_us": 4.319,
-   "kernel": "nvjet_sm107_tst_64x16_64x16_1x2_v_bz_TNT"
+   "kind": "tgv",
+   "tactic": 23,
+   "src": "k29: router beside shared gate|up at >= 384 rows; replaces H442 cublaslt nvjet_sm107_tst_64x16_64x16_1x2_v_bz_TNT (in-server B96 nvjet 64x16 8.2 us vs 4.0 isolated, H3c nsys); tgv:23 as K8 pair search chose at 352; bit-equal to stock (k29 dense_p1 sweep: tgv:21/23 bit_eq_prod at 320/352/384); pair check pending"
   },
   {
    "op": "router",
    "m": 448,
    "n": 512,
    "k": 2560,
-   "kind": "cublaslt",
-   "algo": "420000000c00000023000000010000000000000000000000020000000000070001007c08f1fe01000e0000000e0000000e000e00440000000000000000000000",
-   "workspace": 0,
-   "us": 4.014,
-   "stock_us": 4.298,
-   "kernel": "nvjet_sm107_tst_32x64_64x16_4x2_2cta_h_bz_TNN"
+   "kind": "tgv",
+   "tactic": 23,
+   "src": "k29: router beside shared gate|up at >= 384 rows; replaces H442 cublaslt nvjet_sm107_tst_32x64_64x16_4x2_2cta_h_bz_TNN (in-server B96 nvjet 64x16 8.2 us vs 4.0 isolated, H3c nsys); tgv:23 as K8 pair search chose at 352; bit-equal to stock (k29 dense_p1 sweep: tgv:21/23 bit_eq_prod at 320/352/384); pair check pending"
   },
   {
    "op": "router",
    "m": 480,
    "n": 512,
    "k": 2560,
-   "kind": "cublaslt",
-   "algo": "420000000c00000023000000010000000000000000000000020000000000070001007c08f1fe01000e0000000e0000000e000e00440000000000000000000000",
-   "workspace": 0,
-   "us": 4.031,
-   "stock_us": 4.25,
-   "kernel": "nvjet_sm107_tst_32x64_64x16_4x2_2cta_h_bz_TNN"
+   "kind": "tgv",
+   "tactic": 23,
+   "src": "k29: router beside shared gate|up at >= 384 rows; replaces H442 cublaslt nvjet_sm107_tst_32x64_64x16_4x2_2cta_h_bz_TNN (in-server B96 nvjet 64x16 8.2 us vs 4.0 isolated, H3c nsys); tgv:23 as K8 pair search chose at 352; bit-equal to stock (k29 dense_p1 sweep: tgv:21/23 bit_eq_prod at 320/352/384); pair check pending"
   },
   {
    "op": "router",
    "m": 512,
    "n": 512,
    "k": 2560,
-   "kind": "cublaslt",
-   "algo": "420000000c00000023000000010000000000000000000000000000000000070001007c08f1fe01000e0000000e0000000e000e00440000000000000000000000",
-   "workspace": 0,
-   "us": 3.972,
-   "stock_us": 4.262,
-   "kernel": "nvjet_sm107_tst_32x64_64x16_4x2_2cta_v_bz_TNN"
+   "kind": "tgv",
+   "tactic": 23,
+   "src": "k29: router beside shared gate|up at >= 384 rows; replaces H442 cublaslt nvjet_sm107_tst_32x64_64x16_4x2_2cta_v_bz_TNN (in-server B96 nvjet 64x16 8.2 us vs 4.0 isolated, H3c nsys); tgv:23 as K8 pair search chose at 352; bit-equal to stock (k29 dense_p1 sweep: tgv:21/23 bit_eq_prod at 320/352/384); pair check pending"
   },
   {
    "op": "attn_idx_qk",
@@ -1523,28 +1558,40 @@
    "kernel": "nvjet_sm107_tst_160x128_64x12_1x2_2cta_v_bz_TNN"
   },
   {
-   "op": "gdn_in_proj",
+   "op": "gdn_in",
    "m": 272,
    "n": 16480,
    "k": 2560,
    "kind": "cublaslt",
-   "algo": "420000004601000023000000010000000000000000000000030000000000060001003708f1fe01000e0000000e0000000e000e00440000000000000000000000",
-   "workspace": 0,
-   "us": 14.672,
-   "stock_us": 23.189,
-   "kernel": "nvjet_sm107_tst_64x160_64x16_2x2f_2cta_h_bz_TNT"
+   "algo": "42000000d101000023000000010000000000000000000000030000000000060001003908f1fe01000e0000000e0000000e000e00440000000000000000000000",
+   "workspace": 33554432,
+   "us": 12.843,
+   "stock_us": 14.183,
+   "src": "k8 lt:63@240"
   },
   {
-   "op": "gdn_in_proj",
+   "op": "gdn_in",
    "m": 288,
    "n": 16480,
    "k": 2560,
    "kind": "cublaslt",
-   "algo": "420000004601000023000000010000000000000000000000030000000000060001003708f1fe01000e0000000e0000000e000e00440000000000000000000000",
-   "workspace": 0,
-   "us": 14.501,
-   "stock_us": 23.608,
-   "kernel": "nvjet_sm107_tst_64x160_64x16_2x2f_2cta_h_bz_TNT"
+   "algo": "42000000d101000023000000010000000000000000000000030000000000060001003908f1fe01000e0000000e0000000e000e00440000000000000000000000",
+   "workspace": 33554432,
+   "us": 12.914,
+   "stock_us": 14.22,
+   "src": "k8 lt:63@240"
+  },
+  {
+   "op": "gdn_in",
+   "m": 320,
+   "n": 16480,
+   "k": 2560,
+   "kind": "cublaslt",
+   "algo": "42000000d101000023000000010000000000000000000000030000000000060001003908f1fe01000e0000000e0000000e000e00440000000000000000000000",
+   "workspace": 33554432,
+   "us": 13.145,
+   "stock_us": 16.357,
+   "src": "k8 lt:64@240"
   },
   {
    "op": "gdn_in_proj",
@@ -1677,6 +1724,30 @@
    "us": 168.004,
    "stock_us": 211.075,
    "kernel": "nvjet_sm107_tst_128x192_64x11_2x2f_2cta_h_bz_TNT"
+  },
+  {
+   "op": "router",
+   "m": 16384,
+   "n": 512,
+   "k": 2560,
+   "kind": "cublaslt",
+   "algo": "420000001d00000023000000010000000000000000000000010000000000030001003a08f1fe01000e0000000e0000000e000e00440000000000000000000000",
+   "workspace": 0,
+   "us": 16.993,
+   "stock_us": 20.097,
+   "kernel": "K46 prefill bucket 16384 (k8_gemm_sweep, bit-equal to stock)"
+  },
+  {
+   "op": "shared_down",
+   "m": 16384,
+   "n": 2560,
+   "k": 640,
+   "kind": "cublaslt",
+   "algo": "420000001700000023000000010000000000000000000000030000000000060001003a08f1fe01000e0000000e0000000e000e00440000000000000000000000",
+   "workspace": 0,
+   "us": 18.935,
+   "stock_us": 21.324,
+   "kernel": "K46 prefill bucket 16384 (k8_gemm_sweep, bit-equal to stock)"
   }
  ]
 }
