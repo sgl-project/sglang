@@ -177,6 +177,7 @@ class StorageAttachment:
                 model_name=served_model_name,
                 storage_backend_extra_config=extra_config,
                 host_pools=controller.mem_pool_host.entries,
+                sidecar_pool_specs=tuple(cache.sidecar_pool_specs),
             )
         except Exception as e:
             (

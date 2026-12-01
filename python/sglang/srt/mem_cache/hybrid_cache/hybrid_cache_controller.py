@@ -369,7 +369,6 @@ class HybridCacheController(BaseHiCacheController):
         kv_storage: Optional[KVStorage] = None,
     ):
         startup_storage_backend = storage_backend
-        self.storage_sidecars: tuple[SidecarPoolSpec, ...] = ()
         self.is_kv_sharded = isinstance(
             mem_pool_host.anchor_entry.host_pool, PageInterleaveHostPool
         )
@@ -491,6 +490,7 @@ class HybridCacheController(BaseHiCacheController):
         model_name: Optional[str] = None,
         storage_backend_extra_config: Optional[dict] = None,
         host_pools: Optional[list[PoolEntry]] = None,
+        sidecar_pool_specs: tuple[SidecarPoolSpec, ...] = (),
     ):
         if any(
             isinstance(entry.host_pool, UnifiedPageEnvelopeHostPool)
@@ -542,14 +542,9 @@ class HybridCacheController(BaseHiCacheController):
 
         for entry in host_pools or []:
             self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
-        if self.storage_sidecars:
-            self.storage_backend.configure_sidecars(self.storage_sidecars)
+        if sidecar_pool_specs:
+            self.storage_backend.configure_sidecars(sidecar_pool_specs)
         self.storage_backend.on_host_pools_registered()
-
-    def configure_storage_sidecars(self, specs: list[SidecarPoolSpec]) -> None:
-        self.storage_sidecars = tuple(specs)
-        if self.enable_storage:
-            self.storage_backend.configure_sidecars(self.storage_sidecars)
 
     def detach_storage_backend(self):
         super().detach_storage_backend()

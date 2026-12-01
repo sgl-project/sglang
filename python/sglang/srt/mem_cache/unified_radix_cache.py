@@ -707,8 +707,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 raise RuntimeError("HiCache controller is not attached.")
             self.cache_controller.register_host_pool_entry(entry)
         self.sidecar_pool_specs.append(spec)
-        if self.cache_controller is not None:
-            self.cache_controller.configure_storage_sidecars(self.sidecar_pool_specs)
+        if self.cache_controller is not None and self.cache_controller.enable_storage:
+            self.cache_controller.storage_backend.configure_sidecars(
+                tuple(self.sidecar_pool_specs)
+            )
 
     def release_host_resources(self) -> None:
         # Storage workers can still read host buffers after requests finish.
