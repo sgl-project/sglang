@@ -31,15 +31,17 @@ from sglang.kernels.ops.layernorm.hy4_ihc import (
     hy4_ihc_post_pre_norm,
     ihc_fuses_out_norm,
 )
+from sglang.kernels.ops.layernorm.hy4_ihc_single_pass import (
+    hy4_ihc_single_pass_supported,
+    prepare_hy4_ihc_single_pass,
+)
 from sglang.srt.configs.hy_v4_flash import (
     SLIDING_ATTENTION,
+    HYV4FlashConfig,
     HYV4FlashTextConfig,
+    parse_dfly_config,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
-from sglang.srt.distributed.parallel_state import (
-    get_tensor_model_parallel_rank,
-    get_tensor_model_parallel_world_size,
-)
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.engram import EngramHasher
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
@@ -50,16 +52,27 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.moe.utils import RoutingMethodType
+from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
     get_embedding_tp_kwargs,
+)
+from sglang.srt.managers.mm_utils import (
+    MultiModalityDataPaddingPatternMultimodalTokens,
+    prepare_mm_inputs,
+)
+from sglang.srt.managers.req_types import (
+    MM_PAD_SHIFT_VALUE,
+    MultimodalDataItem,
+    MultimodalInputs,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
 )
@@ -69,7 +82,9 @@ from sglang.srt.models.hunyuan_v4 import (
     HYV4HCHeadLayer,
     HYV4HCLayer,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.models.hunyuan_v4_vl import HYV4VisionTransformer
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.utils import BumpAllocator
 
 logger = logging.getLogger(__name__)
@@ -82,9 +97,74 @@ _DIRECT_WEIGHT_UPDATE_ERROR = (
 
 
 def _maybe_all_reduce(x: torch.Tensor) -> torch.Tensor:
-    if get_tensor_model_parallel_world_size() > 1:
+    if get_parallel().tp_size > 1:
         return tensor_model_parallel_all_reduce(x)
     return x
+
+
+def _mrope_rows_are_equal(forward_mode: ForwardMode) -> bool:
+    return (
+        forward_mode.is_decode()
+        or forward_mode.is_target_verify()
+        or forward_mode.is_draft_extend_v2()
+    )
+
+
+class _FlashMRotaryEmbedding(nn.Module):
+    def __init__(self, rope, mrope):
+        super().__init__()
+        self.rope = rope
+        self.mrope = mrope
+
+    @property
+    def cos_sin_cache(self):
+        return self.rope.cos_sin_cache
+
+    @property
+    def is_neox_style(self):
+        return self.rope.is_neox_style
+
+    def forward(self, positions, query, key):
+        if positions.ndim == 1:
+            return self.rope(positions, query, key)
+        query_out, key_out = self.mrope(positions, query.flatten(1), key.flatten(1))
+        return query_out.view_as(query), key_out.view_as(key)
+
+
+def _build_mrope(rope_dim, max_position, theta, section, interleaved, neox_style):
+    return get_rope(
+        rope_dim,
+        rotary_dim=rope_dim,
+        max_position=max_position,
+        base=theta,
+        is_neox_style=neox_style,
+        rope_scaling={
+            "rope_type": "default",
+            "mrope_section": list(section),
+            "mrope_interleaved": interleaved,
+        },
+    )
+
+
+class _MRopePositionStore:
+    def __init__(self, section):
+        self.section = tuple(section)
+        self.buffer: Optional[torch.Tensor] = None
+
+    def write(self, positions: torch.Tensor, out_cache_loc: torch.Tensor):
+        if self.buffer is None:
+            pool = get_token_to_kv_pool()
+            slots = pool.size + 2 * pool.page_size + 1
+            self.buffer = torch.zeros(
+                (slots, 3), dtype=torch.int32, device=positions.device
+            )
+        rows = min(out_cache_loc.shape[0], positions.shape[-1])
+        if positions.ndim == 2:
+            xyz = positions[:, :rows].t()
+        else:
+            xyz = positions[:rows, None].expand(-1, 3)
+        slots = layout_clamp(out_cache_loc[:rows].to(torch.int64), self.buffer.shape[0])
+        self.buffer[slots] = xyz.to(torch.int32)
 
 
 # ---------------------------------------------------------------------------
@@ -103,11 +183,14 @@ class _RowLayout:
             row_to_batch = torch.arange(num_rows, device=device)
         else:
             lengths = metadata.get_seqlens_expanded()[:num_rows].to(torch.int64)
-            row_to_batch = torch.repeat_interleave(
-                torch.arange(forward_batch.batch_size, device=device),
-                forward_batch.extend_seq_lens.to(torch.int64),
-                output_size=num_rows,
-            )
+            if mode.is_target_verify():
+                row_to_batch = torch.arange(num_rows, device=device)
+            else:
+                row_to_batch = torch.repeat_interleave(
+                    torch.arange(forward_batch.batch_size, device=device),
+                    forward_batch.extend_seq_lens.to(torch.int64),
+                    output_size=num_rows,
+                )
         self.lengths = lengths
         self.positions = (lengths - 1).contiguous()
         self.seq_lens_cpu = forward_batch.seq_lens_cpu
@@ -200,9 +283,12 @@ class FlashIndexPool(nn.Module):
         config: HYV4FlashTextConfig,
         layer_id: int,
         prefix: str,
+        rope_store: Optional[_MRopePositionStore] = None,
     ):
         super().__init__()
         self.layer_id = layer_id
+        self.rope_store = rope_store
+        self.mrope_section = rope_store.section if rope_store is not None else None
         self.ratio = config.compressed_indexer_compress_ratio
         if self.ratio != 4:
             raise ValueError("The Hy4-Flash IndexPool kernels assume 4-token groups")
@@ -259,6 +345,7 @@ class FlashIndexPool(nn.Module):
         self._weights_t = None
         self._key_head_weight = None
         self._direct_weight_update_error = _DIRECT_WEIGHT_UPDATE_ERROR
+        self.dfly_topk_capture: Optional[torch.Tensor] = None
 
     @staticmethod
     def _copy_loader(param, loaded_weight):
@@ -324,6 +411,7 @@ class FlashIndexPool(nn.Module):
             self.inv_freq,
             buf,
             page_size,
+            mrope_section=self.mrope_section,
         )
 
     def _decode_update_cache(self, raw_key_proj, forward_batch, layout: "_RowLayout"):
@@ -347,6 +435,8 @@ class FlashIndexPool(nn.Module):
             self.inv_freq,
             buf,
             page_size,
+            rope_xyz=self.rope_store.buffer if self.rope_store is not None else None,
+            mrope_section=self.mrope_section,
         )
 
     def _update_cache(self, keys, forward_batch, layout: "_RowLayout"):
@@ -378,7 +468,46 @@ class FlashIndexPool(nn.Module):
         group = first_group[batch] + torch.arange(total, device=device) - prefix[batch]
         members = group[:, None] * ratio + torch.arange(ratio, device=device)
         member_slots = layout.slots(members, batch)
-        self._pool_groups(member_slots, members[:, 0], member_slots[:, 0])
+        first_positions = members[:, 0]
+        if self.rope_store is not None:
+            first_positions = self.rope_store.buffer[member_slots[:, 0]]
+        self._pool_groups(member_slots, first_positions, member_slots[:, 0])
+
+    def _verify_update_cache(self, raw_key_proj, forward_batch, layout: "_RowLayout"):
+        """Target verify: one kernel normalizes and stores the block's raw keys
+        and pools the groups the block completes."""
+        raw_buf = self._raw_key_buffer(raw_key_proj.device)
+        buf, page_size = self._index_buffer()
+        rows = raw_key_proj.shape[0]
+        indexpool_kernels.indexpool_verify_update(
+            raw_key_proj,
+            self.token_key_norm.weight,
+            self.token_key_norm.eps,
+            forward_batch.out_cache_loc[:rows],
+            forward_batch.seq_lens[: forward_batch.batch_size],
+            layout.metadata.get_page_table_64(),
+            raw_buf,
+            *self._transposed_weights(),
+            self.intra_group_ape,
+            self.key_norm,
+            self.eps,
+            self.inv_freq,
+            buf,
+            page_size,
+            rope_xyz=self.rope_store.buffer if self.rope_store is not None else None,
+            mrope_section=self.mrope_section,
+        )
+
+    def _capture_dfly_topk(self, indices, forward_batch):
+        mode = forward_batch.forward_mode
+        capture = self.dfly_topk_capture
+        if mode.is_target_verify():
+            capture[: indices.shape[0]].copy_(indices)
+        elif mode.is_extend():
+            lens = forward_batch.extend_seq_lens.to(torch.int64)
+            last = torch.cumsum(lens, 0) - 1
+            seeds = get_attn_backend().prepare_mtp_seed_indices(indices[last], mode)
+            capture[: last.shape[0]].copy_(seeds)
 
     def _select(self, layout: "_RowLayout", q_fp8, weights, decode: bool):
         """Top groups strictly before each query's group, expanded to tokens, plus
@@ -400,6 +529,40 @@ class FlashIndexPool(nn.Module):
         count = min(self.group_budget, num_groups)
         rows = positions.shape[0]
         chunk = max(1, self._LOGITS_BUDGET // (4 * num_groups)) if not decode else rows
+
+        if decode and count > 0:
+            from flashinfer.topk import top_k_ragged_transform
+
+            # Decode CUDA graphs size the logits for the longest context; select
+            # each row's top groups within its own length instead of over that width.
+            lengths = torch.empty((rows,), dtype=torch.int32, device=positions.device)
+            logits = indexpool_kernels.indexpool_logits(
+                q_fp8,
+                weights,
+                pages,
+                row_to_batch,
+                positions,
+                buf,
+                page_size,
+                num_groups,
+                lengths=lengths,
+            )
+            picked = top_k_ragged_transform(
+                logits,
+                torch.zeros_like(lengths),
+                lengths,
+                count,
+                dsa_graph_safe=True,
+            )
+            return indexpool_kernels.indexpool_expand(
+                picked,
+                None,
+                positions,
+                pages,
+                row_to_batch,
+                _ragged_offsets(layout),
+                self.index_topk,
+            )
 
         def score(begin, end):
             logits = indexpool_kernels.indexpool_logits(
@@ -436,6 +599,14 @@ class FlashIndexPool(nn.Module):
             self.index_topk,
         )
 
+    def _query_rope_positions(self, positions, layout: "_RowLayout"):
+        if self.rope_store is None:
+            return layout.positions
+        rows = layout.num_rows
+        if positions.ndim == 2:
+            return positions[:, :rows].t()
+        return positions[:rows]
+
     def forward(
         self, x, q_lora, positions, forward_batch, layer_id, return_indices=True
     ):
@@ -447,19 +618,29 @@ class FlashIndexPool(nn.Module):
         raw_key_proj, head_weights = self._project_key_and_head_weights(x)
         if forward_batch.forward_mode.is_decode():
             self._decode_update_cache(raw_key_proj, forward_batch, layout)
+        elif forward_batch.forward_mode.is_target_verify():
+            self._verify_update_cache(raw_key_proj, forward_batch, layout)
         else:
             keys = self.token_key_norm(raw_key_proj)
             self._update_cache(keys, forward_batch, layout)
         q_fp8, weights = indexpool_kernels.indexpool_query(
             self.query_projection(q_lora)[0],
-            layout.positions,
+            self._query_rope_positions(positions, layout),
             head_weights,
             self.inv_freq,
             self.num_heads,
+            mrope_section=self.mrope_section,
         )
-        return self._select(
-            layout, q_fp8, weights, decode=forward_batch.forward_mode.is_decode()
+        mode = forward_batch.forward_mode
+        indices = self._select(
+            layout,
+            q_fp8,
+            weights,
+            decode=mode.is_decode() or mode.is_target_verify(),
         )
+        if self.dfly_topk_capture is not None:
+            self._capture_dfly_topk(indices, forward_batch)
+        return indices
 
 
 def _topk(logits: torch.Tensor, k: int):
@@ -535,8 +716,10 @@ class FlashEngramHasher(EngramHasher):
         self.pad_id = 0
         self.history: Optional[torch.Tensor] = None
         self.pad_row = 0
+        self.visual_token_ids: tuple[int, ...] = ()
         self._cpu_hash_params = None
         self._loaded = False
+        self.verify_recent: Optional[torch.Tensor] = None
 
     def load_lookup(self, value: torch.Tensor) -> None:
         if self._loaded:
@@ -568,10 +751,25 @@ class FlashEngramHasher(EngramHasher):
             self.init_history(get_req_to_token_pool().size + 1, device)
         return self.history
 
+    def _restore_visual_ids(self, tokens, mm_pad_ids):
+        pads = tokens >= MM_PAD_SHIFT_VALUE
+        restored = torch.full_like(tokens, self.visual_token_ids[0])
+        if mm_pad_ids is not None:
+            pad_values, token_ids = mm_pad_ids
+            match = tokens[..., None] == pad_values
+            first = match.int().argmax(-1)
+            restored = torch.where(match.any(-1), token_ids[first], restored)
+        return torch.where(pads, restored, tokens)
+
+    def commit_verify(self, req_pool_indices: torch.Tensor, rows: torch.Tensor):
+        recent = self.verify_recent[rows]
+        self.history[req_pool_indices] = recent.flip(-1).to(self.history.dtype)
+
     def forward(
         self,
         input_ids: torch.Tensor,
         forward_batch: ForwardBatch,
+        mm_pad_ids: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ):
         n = self.max_ngram_size
         device = input_ids.device
@@ -589,16 +787,22 @@ class FlashEngramHasher(EngramHasher):
             commit_rows, commit_last = req[:num_tokens], row
         else:
             token_index = torch.arange(num_tokens, device=device)
-            lens = forward_batch.extend_seq_lens.to(torch.int64)
-            starts = torch.cumsum(lens, 0) - lens
-            row = torch.repeat_interleave(
-                torch.arange(lens.shape[0], device=device),
-                lens,
-                output_size=num_tokens,
-            )
-            offset = token_index - starts[row]
-            staged = forward_batch.engram_history
-            past = staged if staged is not None else history[req]
+            if mode.is_target_verify():
+                width = num_tokens // req.shape[0]
+                row = token_index // width
+                offset = token_index % width
+                past = history[req]
+            else:
+                lens = forward_batch.extend_seq_lens.to(torch.int64)
+                starts = torch.cumsum(lens, 0) - lens
+                row = torch.repeat_interleave(
+                    torch.arange(lens.shape[0], device=device),
+                    lens,
+                    output_size=num_tokens,
+                )
+                offset = token_index - starts[row]
+                staged = forward_batch.engram_history
+                past = staged if staged is not None else history[req]
             shifts = torch.arange(n, device=device)
             in_batch = shifts[None] <= offset[:, None]
             from_batch = ids[(token_index[:, None] - shifts).clamp_min(0)]
@@ -606,8 +810,15 @@ class FlashEngramHasher(EngramHasher):
             from_hist = past.to(torch.int64)[row].gather(1, hist_col)
             tokens = torch.where(in_batch, from_batch, from_hist)
             positions = forward_batch.positions[:num_tokens].to(torch.int64)
-            commit_rows = req
-            commit_last = (starts + lens - 1).clamp_min(0)
+            if mode.is_target_verify():
+                commit_rows = None
+                if self.verify_recent is not None:
+                    self.verify_recent[:num_tokens].copy_(tokens[:, : n - 1])
+            else:
+                commit_rows = req
+                commit_last = (starts + lens - 1).clamp_min(0)
+        if self.visual_token_ids and not mode.is_decode_or_idle():
+            tokens = self._restore_visual_ids(tokens, mm_pad_ids)
         shifts = torch.arange(n, device=device)
         blocked = positions[:, None] < shifts
         compressed = torch.where(blocked, self.pad_id, self.token_map[tokens])
@@ -618,8 +829,11 @@ class FlashEngramHasher(EngramHasher):
             hashes.append(rolling[..., None] % self.primes[None, :, i - 1])
         hash_ids = torch.cat(hashes, -1) + self.offsets[None]
         no_hash = input_ids == self.pad_token_id
+        if self.visual_token_ids:
+            for token_id in self.visual_token_ids:
+                no_hash |= input_ids == token_id
         hash_ids = hash_ids.masked_fill(no_hash[:, None, None], -1)
-        if num_tokens:
+        if commit_rows is not None and num_tokens:
             last = tokens[commit_last]
             # out_cache_loc 0 marks padded rows that must not commit.
             out_loc = forward_batch.out_cache_loc
@@ -634,10 +848,7 @@ class FlashEngramHasher(EngramHasher):
 class FlashEngramEmbedding(nn.Module):
     def __init__(self, sizes, dim: int, fp8: bool):
         super().__init__()
-        tp, rank = (
-            get_tensor_model_parallel_world_size(),
-            get_tensor_model_parallel_rank(),
-        )
+        tp, rank = get_parallel().tp_size, get_parallel().tp_rank
         self.head_start, self.head_end = _engram_head_range(sizes, tp, rank)
         self.vocab_start = sum(sizes[: self.head_start])
         self.vocab_end = sum(sizes[: self.head_end])
@@ -693,7 +904,7 @@ class FlashEngram(nn.Module):
         self.total_width = len(sizes) * self.head_dim
         self.start = self.multi_head_embedding.head_start * self.head_dim
         self.stop = self.multi_head_embedding.head_end * self.head_dim
-        self.rank = get_tensor_model_parallel_rank()
+        self.rank = get_parallel().tp_rank
         self.lookup_gamma = nn.Parameter(
             torch.ones(local, self.head_dim, dtype=torch.bfloat16)
         )
@@ -857,6 +1068,8 @@ class HYV4FlashAttention(HYV4Attention):
         quant_config,
         prefix,
         alt_stream,
+        rope_store: Optional[_MRopePositionStore] = None,
+        external_indexer: Optional[nn.Module] = None,
     ):
         self.is_window_layer = config.layer_types[layer_id] == SLIDING_ATTENTION
         layer_config = copy(config)
@@ -869,15 +1082,31 @@ class HYV4FlashAttention(HYV4Attention):
             layer_config.qk_rope_head_dim = config.swa_qk_rope_head_dim
             layer_config.v_head_dim = config.swa_v_head_dim
         super().__init__(layer_config, layer_id, quant_config, prefix, alt_stream)
+        if rope_store is not None:
+            self.rotary_emb = _FlashMRotaryEmbedding(
+                self.rotary_emb,
+                _build_mrope(
+                    rope_dim=layer_config.qk_rope_head_dim,
+                    max_position=config.max_position_embeddings,
+                    theta=layer_config.rope_parameters["rope_theta"],
+                    section=rope_store.section,
+                    interleaved=config.mrope_interleaved,
+                    neox_style=self.rotary_emb.is_neox_style,
+                ),
+            )
         # The sandwich norm needs the full sum before the post-projection norm.
         self.o_proj.reduce_results = True
-        if self.is_window_layer:
+        if external_indexer is not None:
+            self.indexer = external_indexer
+        elif self.is_window_layer:
             # The window holds at most `sliding_window` keys; a selection that
             # narrow lets the sparse kernel stop scanning there.
             width = min(config.index_topk, triton.cdiv(config.sliding_window, 64) * 64)
             self.indexer = FlashWindowIndexer(config.sliding_window, width)
         else:
-            self.indexer = FlashIndexPool(config, layer_id, f"{prefix}.indexer")
+            self.indexer = FlashIndexPool(
+                config, layer_id, f"{prefix}.indexer", rope_store=rope_store
+            )
         self.post_proj_norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             if config.sandwich_norm
@@ -1038,15 +1267,26 @@ class HYV4FlashMoE(nn.Module):
 
 
 class HYV4FlashDecoderLayer(nn.Module):
-    def __init__(self, config, layer_id, quant_config, prefix, alt_stream):
+    def __init__(
+        self,
+        config,
+        layer_id,
+        quant_config,
+        prefix,
+        alt_stream,
+        rope_store=None,
+        ihc_single_pass=False,
+    ):
         super().__init__()
         self.layer_id = layer_id
+        self.ihc_single_pass = ihc_single_pass
         self.self_attn = HYV4FlashAttention(
             config,
             layer_id,
             quant_config,
             f"{prefix}.self_attn",
             alt_stream,
+            rope_store=rope_store,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -1059,7 +1299,15 @@ class HYV4FlashDecoderLayer(nn.Module):
         self.engram_layer: Optional[FlashEngram] = None
 
     @staticmethod
-    def _ihc_pre(hc_layer, norm, residual, output=None, post=None, out_norm=None):
+    def _ihc_pre(
+        hc_layer,
+        norm,
+        residual,
+        output=None,
+        post=None,
+        out_norm=None,
+        single_pass=False,
+    ):
         """iHC pre and the block's input RMSNorm, with the previous block's
         output RMSNorm (`out_norm`) and iHC post folded in when given."""
         p = hc_layer.hc_pre
@@ -1077,6 +1325,7 @@ class HYV4FlashDecoderLayer(nn.Module):
             norm.variance_epsilon,
             out_norm.weight if out_norm is not None else None,
             out_norm.variance_epsilon if out_norm is not None else 0.0,
+            single_pass=single_pass,
         )
 
     @staticmethod
@@ -1097,7 +1346,9 @@ class HYV4FlashDecoderLayer(nn.Module):
     ):
         """`pending` is the previous layer's (mlp output, post gates, deferred out
         norm); its iHC post is fused into this layer's iHC pre when possible."""
-        defer_norm = ihc_fuses_out_norm(hidden_states.shape[0])
+        defer_norm = ihc_fuses_out_norm(
+            hidden_states.shape[0], single_pass=self.ihc_single_pass
+        )
         if pending is not None and self.engram_layer is not None:
             hidden_states = self._finish_post(hidden_states, pending)
             pending = None
@@ -1106,11 +1357,18 @@ class HYV4FlashDecoderLayer(nn.Module):
             if self.engram_layer is not None:
                 residual = self.engram_layer(residual, engram_hashes)
             residual, x, post = self._ihc_pre(
-                self.hc_attn_layer, self.input_layernorm, residual
+                self.hc_attn_layer,
+                self.input_layernorm,
+                residual,
+                single_pass=self.ihc_single_pass,
             )
         else:
             residual, x, post = self._ihc_pre(
-                self.hc_attn_layer, self.input_layernorm, hidden_states, *pending
+                self.hc_attn_layer,
+                self.input_layernorm,
+                hidden_states,
+                *pending,
+                single_pass=self.ihc_single_pass,
             )
         context = get_attn_tp_context()
         context.set_attn_inputs(
@@ -1133,6 +1391,7 @@ class HYV4FlashDecoderLayer(nn.Module):
             x,
             post,
             self.self_attn.out_norm if defer_norm else None,
+            single_pass=self.ihc_single_pass,
         )
         x = self.mlp(x, forward_batch, apply_out_norm=not defer_norm)
         return residual, (x, post, self.mlp.out_norm if defer_norm else None)
@@ -1144,6 +1403,7 @@ class HYV4FlashModel(nn.Module):
         config: HYV4FlashTextConfig,
         quant_config=None,
         prefix="",
+        visual_token_ids: Optional[tuple[int, int]] = None,
     ):
         super().__init__()
         if get_parallel().pp_group.world_size != 1:
@@ -1158,6 +1418,16 @@ class HYV4FlashModel(nn.Module):
             **get_embedding_tp_kwargs(),
         )
         self.alt_stream = None
+        ihc_single_pass = hy4_ihc_single_pass_supported(
+            hc_mult=config.hc_mult,
+            hidden_size=config.hidden_size,
+            dtype=self.embed_tokens.weight.dtype,
+        )
+        self.rope_store = (
+            _MRopePositionStore(config.mrope_section)
+            if visual_token_ids is not None
+            else None
+        )
         self.layers = nn.ModuleList(
             HYV4FlashDecoderLayer(
                 config,
@@ -1165,13 +1435,24 @@ class HYV4FlashModel(nn.Module):
                 quant_config,
                 f"{prefix}.layers.{i}",
                 self.alt_stream,
+                rope_store=self.rope_store,
+                ihc_single_pass=ihc_single_pass,
             )
             for i in range(config.num_hidden_layers)
         )
+        if ihc_single_pass:
+            out_norms = [layer.self_attn.out_norm for layer in self.layers]
+            out_norms += [layer.mlp.out_norm for layer in self.layers]
+            prepare_hy4_ihc_single_pass(
+                device=torch.device("cuda", torch.cuda.current_device()),
+                out_norm_variants=tuple({n is not None for n in out_norms}),
+            )
         self.engram_hasher = None
         self.engram_index = {}
         if config.engram_layer_ids:
             self.engram_hasher = FlashEngramHasher(config)
+            if visual_token_ids is not None:
+                self.engram_hasher.visual_token_ids = visual_token_ids
             for index, layer_number in enumerate(config.engram_layer_ids):
                 layer = self.layers[layer_number - 1]
                 layer.engram_layer = FlashEngram(
@@ -1183,13 +1464,17 @@ class HYV4FlashModel(nn.Module):
         self.hc_head = HYV4HCHeadLayer(config, f"{prefix}.hc_head")
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
-    def forward(self, input_ids, positions, forward_batch, input_embeds=None):
+    def forward(
+        self, input_ids, positions, forward_batch, input_embeds=None, mm_pad_ids=None
+    ):
         hidden_states = (
             self.embed_tokens(input_ids) if input_embeds is None else input_embeds
         )
+        if self.rope_store is not None and not forward_batch.forward_mode.is_idle():
+            self.rope_store.write(positions, forward_batch.out_cache_loc)
         hashes = None
         if self.engram_hasher is not None:
-            hashes = self.engram_hasher(input_ids, forward_batch)
+            hashes = self.engram_hasher(input_ids, forward_batch, mm_pad_ids)
         forward_batch.hy4f_layouts = {}
         zero_allocator = BumpAllocator(
             buffer_size=2 * len(self.layers),
@@ -1234,7 +1519,26 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
         self.quant_config = quant_config
         self.pp_group = get_parallel().pp_group
         self.num_fused_shared_experts = 0
-        self.model = HYV4FlashModel(text_config, quant_config, "model")
+        self.visual = None
+        self.visual_token_ids = None
+        if (
+            isinstance(config, HYV4FlashConfig)
+            and config.vision_config is not None
+            and not config.language_model_only
+        ):
+            if text_config.mrope_section is None:
+                raise ValueError("Hy4-Flash vision serving requires mrope_section")
+            self.visual = HYV4VisionTransformer(
+                config.vision_config, quant_config=None, prefix="visual"
+            )
+            self.visual_token_ids = (config.image_token_id, config.video_token_id)
+        self.is_mrope_enabled = self.visual is not None
+        self.model = HYV4FlashModel(
+            text_config,
+            quant_config,
+            "model",
+            visual_token_ids=self.visual_token_ids,
+        )
         self.lm_head = ParallelLMHead(
             text_config.vocab_size,
             text_config.hidden_size,
@@ -1243,26 +1547,107 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
             use_attn_tp_group=get_parallel().enable_dp_lm_head,
         )
         self.logits_processor = LogitsProcessor(text_config)
+        self.dfly = None
+        if get_spec().speculative_algorithm == "DFLY":
+            from sglang.srt.models.hunyuan_v4_flash_dfly import HYV4FlashDFly
+
+            self.dfly = HYV4FlashDFly(
+                text_config,
+                parse_dfly_config(text_config, get_spec().speculative_num_draft_tokens),
+                quant_config,
+            )
+            self.dfly.bind_target(self.model.embed_tokens, self.lm_head)
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None, **kwargs):
-        hidden_states = self.model(input_ids, positions, forward_batch, input_embeds)
+        mm_pad_ids = None
+        if self.is_mrope_enabled:
+            positions = forward_batch.mrope_positions
+            if _mrope_rows_are_equal(forward_batch.forward_mode):
+                positions = positions[0]
+        if self.dfly is not None and forward_batch.forward_mode.is_target_verify():
+            self.dfly.draft_into_verify(input_ids, positions, forward_batch)
+        if self.is_mrope_enabled and input_embeds is None:
+            mm_pad_ids = self._mm_pad_ids(forward_batch, input_ids.device)
+            input_embeds = prepare_mm_inputs(
+                input_ids=input_ids,
+                forward_batch=forward_batch,
+                language_model=self,
+                kwargs={},
+                multimodal_model=self,
+            )
+        hidden_states = self.model(
+            input_ids, positions, forward_batch, input_embeds, mm_pad_ids=mm_pad_ids
+        )
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch
         )
 
+    def _mm_pad_ids(self, forward_batch, device):
+        if forward_batch.forward_mode.is_decode() or not (
+            forward_batch.contains_mm_inputs()
+        ):
+            return None
+        image_id, video_id = self.visual_token_ids
+        token_of_pad = {}
+        for mm_input in forward_batch.mm_inputs:
+            if mm_input is None:
+                continue
+            for item in mm_input.mm_items:
+                token_id = video_id if item.modality == Modality.VIDEO else image_id
+                for pad in item.padding_values():
+                    token_of_pad.setdefault(pad, token_id)
+        return (
+            torch.tensor(list(token_of_pad), dtype=torch.int64, device=device),
+            torch.tensor(list(token_of_pad.values()), dtype=torch.int64, device=device),
+        )
+
     def get_input_embeddings(self):
         return self.model.embed_tokens
+
+    def pad_input_ids(self, input_ids, mm_inputs: MultimodalInputs):
+        if mm_inputs and mm_inputs.mm_items and self.visual is None:
+            raise RuntimeError(
+                "Hy4-Flash was loaded language_model_only; multimodal inputs are "
+                "not supported."
+            )
+        pattern = MultiModalityDataPaddingPatternMultimodalTokens()
+        return pattern.pad_input_tokens(input_ids, mm_inputs)
+
+    def get_image_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
+        return self._get_visual_feature(items, "image_grid_thw")
+
+    def get_video_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
+        return self._get_visual_feature(items, "video_grid_thw")
+
+    def _get_visual_feature(self, items, grid_key: str) -> torch.Tensor:
+        pixel_values = torch.cat([item.feature for item in items], dim=0)
+        grid_thw = torch.cat([getattr(item, grid_key) for item in items], dim=0)
+        return torch.cat(self.visual(pixel_values, grid_thw.tolist()), dim=0)
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         model = self.model
+        dfly_weights = []
+        vision_weights = []
 
         def mapped_weights():
             for name, loaded_weight in weights:
-                if name.startswith(("vit.", "model.dfly_layers.", "model.mtp_layers.")):
+                if name.startswith("vit."):
+                    if self.visual is not None:
+                        vision_weights.append(
+                            (name.removeprefix("vit."), loaded_weight)
+                        )
+                    continue
+                if name.startswith("model.dfly_layers."):
+                    if self.dfly is not None:
+                        dfly_weights.append(
+                            (name.removeprefix("model.dfly_layers."), loaded_weight)
+                        )
+                    continue
+                if name.startswith("model.mtp_layers."):
                     continue
                 if ".engram_layer." in name:
                     self._load_engram(name, loaded_weight)
@@ -1288,6 +1673,10 @@ class HYV4FlashForConditionalGeneration(nn.Module, DeepseekV2WeightLoaderMixin):
         for module in model.modules():
             if isinstance(module, (FlashIndexPool, FlashEngram)):
                 module.refresh_derived_weights()
+        if self.visual is not None:
+            self.visual.load_weights(vision_weights)
+        if self.dfly is not None:
+            self.dfly.load_weights(dfly_weights)
         if model.engram_hasher is not None and not model.engram_hasher._loaded:
             raise ValueError("Hy4-Flash checkpoint is missing the Engram lookup_table")
 
