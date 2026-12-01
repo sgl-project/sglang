@@ -904,8 +904,17 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 self._full_per_token += index_elements * torch._utils._element_size(
                     DSATokenToKVPool.index_k_with_scale_buffer_dtype
                 )
+                arch = (
+                    getattr(model_config.hf_config, "architectures", None) or [None]
+                )[0]
+                if arch == "HYV4FlashForConditionalGeneration":
+                    # Account for FlashIndexPool BF16 raw keys allocated per
+                    # full-attention layer during warmup / first prefill.
+                    self._full_per_token += index_head_dim * 2
+            arch = (getattr(model_config.hf_config, "architectures", None) or [None])[0]
             if (
                 is_deepseek_dsa(model_config.hf_config)
+                and arch == "HYV4FlashForConditionalGeneration"
                 and model_config.swa_kv_lora_rank == model_config.kv_lora_rank
                 and model_config.swa_qk_rope_head_dim == model_config.qk_rope_head_dim
             ):

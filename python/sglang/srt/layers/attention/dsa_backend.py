@@ -2774,9 +2774,12 @@ class DeepseekSparseAttnBackend(
         self, forward_batch: ForwardBatch, layer: RadixAttention
     ) -> KVWriteLoc:
         if self._is_swa_layer(layer.layer_id):
-            swa_loc = self.token_to_kv_pool.translate_loc_from_full_to_swa(
-                forward_batch.out_cache_loc
-            )
+            swa_loc = getattr(self.forward_metadata, "_swa_out_cache_loc", None)
+            if swa_loc is None:
+                swa_loc = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                    forward_batch.out_cache_loc
+                )
+                self.forward_metadata._swa_out_cache_loc = swa_loc
             return KVWriteLoc.for_layer(
                 forward_batch,
                 layer,

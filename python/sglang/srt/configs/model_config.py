@@ -3068,6 +3068,14 @@ def _is_listed_hybrid_swa_model(
             and not getattr(hf_text_config, "sliding_window", 0)
         ):
             return False
+        # Only treat Hy4-Flash as hybrid SWA when layer_types includes at least
+        # one sliding_attention layer (omitting layer_types yields all-sparse).
+        if (
+            "HYV4FlashForConditionalGeneration" in model_architectures
+            and hf_text_config is not None
+        ):
+            layer_types = getattr(hf_text_config, "layer_types", None) or []
+            return any(lt == "sliding_attention" for lt in layer_types)
         return True
     # Also recognize models that explicitly opt-in via their HF text config,
     # so custom hybrid-SWA architectures don't need to be added to the allowlist.

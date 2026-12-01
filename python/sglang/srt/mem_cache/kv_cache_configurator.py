@@ -2702,8 +2702,15 @@ class KVCacheConfigurator:
                 self.model_config.swa_kv_lora_rank
                 + self.model_config.swa_qk_rope_head_dim
             )
+            # Only use packed DSA FP8 layout on the window sub-pool when the
+            # window layers themselves run through DSA (e.g. Hy4-Flash), not
+            # MHA/FA3 window backends such as Dots3.
+            arch = (
+                getattr(self.model_config.hf_config, "architectures", None) or [None]
+            )[0]
             if (
-                self.model_config.swa_kv_lora_rank == self.model_config.kv_lora_rank
+                arch == "HYV4FlashForConditionalGeneration"
+                and self.model_config.swa_kv_lora_rank == self.model_config.kv_lora_rank
                 and self.model_config.swa_qk_rope_head_dim
                 == self.model_config.qk_rope_head_dim
                 and mla_kv_cache_dim != swa_raw_dim
