@@ -5,7 +5,7 @@ use super::forward::SelectedWorkers;
 use crate::discovery::{ModelId, WorkerId};
 use crate::server::app_context::AppContext;
 use crate::server::error::ApiError;
-use crate::server::weighted_queue::{QueueError, QueuePermit};
+use crate::server::weighted_queue::{QueueError, QueuePermit, QueueReadiness};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -68,7 +68,7 @@ where
         Arc::new(move || {
             let mut slot = slot.lock().unwrap();
             if slot.committed {
-                return true;
+                return QueueReadiness::Ready;
             }
             match slot.selected.as_mut() {
                 Some(Ok(workers)) => {
@@ -78,20 +78,21 @@ where
                         workers.reserved_prefill = Some(reserved.prefill);
                         workers.reserved_decode = reserved.decode;
                         slot.committed = true;
-                        return true;
+                        return QueueReadiness::Ready;
                     }
                 }
                 Some(Err(_)) => {
                     slot.committed = true;
-                    return true;
+                    return QueueReadiness::Ready;
                 }
                 None => {}
             }
             if tokio::time::Instant::now() >= slot.retry_at && backend.has_capacity(&model) {
                 notify.notify_one();
+                return QueueReadiness::Pending;
             }
-            false
-        }) as Arc<dyn Fn() -> bool + Send + Sync>
+            QueueReadiness::Blocked
+        }) as Arc<dyn Fn() -> QueueReadiness + Send + Sync>
     };
     backend.start_polling(queue);
     let admission = queue.acquire_for_when(tenant, weight, body_bytes, deadline, Some(ready));

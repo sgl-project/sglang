@@ -118,6 +118,13 @@ impl fmt::Display for QueueError {
 }
 impl std::error::Error for QueueError {}
 
+pub enum QueueReadiness {
+    Ready,
+    Blocked,
+    Pending,
+}
+
+type ReadyCheck = dyn Fn() -> QueueReadiness + Send + Sync;
 type Key = (u128, u128);
 type Delivery = (
     oneshot::Sender<Result<QueuePermit, QueueError>>,
@@ -127,7 +134,7 @@ struct Waiter {
     bytes: usize,
     deadline: Instant,
     sender: oneshot::Sender<Result<QueuePermit, QueueError>>,
-    ready: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ready: Option<Arc<ReadyCheck>>,
 }
 struct Tenant {
     waiting: VecDeque<(u128, Waiter)>,
@@ -199,7 +206,7 @@ impl WeightedQueue {
         weight: u8,
         body_bytes: usize,
         deadline: Instant,
-        ready: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        ready: Option<Arc<ReadyCheck>>,
     ) -> Result<QueuePermit, QueueError> {
         let tenant = if self.config.mode == QueueMode::Tenant {
             Some(
@@ -330,13 +337,21 @@ impl WeightedQueue {
             // A successful callback reserves capacity, so the selected waiter must be granted.
             let available = |waiter: &Waiter| {
                 if waiter.sender.is_closed() {
-                    Some(Some(QueueError::Closed))
+                    Some(Ok(Some(QueueError::Closed)))
                 } else if waiter.deadline <= now {
-                    Some(Some(QueueError::Timeout))
-                } else if waiter.ready.as_ref().is_none_or(|ready| ready()) {
-                    Some(None)
+                    Some(Ok(Some(QueueError::Timeout)))
                 } else {
-                    None
+                    match waiter
+                        .ready
+                        .as_ref()
+                        .map_or(QueueReadiness::Ready, |ready| ready())
+                    {
+                        QueueReadiness::Ready => Some(Ok(None)),
+                        QueueReadiness::Blocked => None,
+                        // Selection is still running for the next eligible request.
+                        // Preserve its turn without claiming capacity or virtual time.
+                        QueueReadiness::Pending => Some(Err(())),
+                    }
                 }
             };
             let (finish, waiter, error) = if self.config.mode == QueueMode::Tenant {
@@ -346,18 +361,21 @@ impl WeightedQueue {
                 }) else {
                     break;
                 };
+                let Ok(error) = error else {
+                    break;
+                };
                 state.eligible.remove(&key);
                 let entry = state.tenants.get_mut(&id).unwrap();
                 let (_, waiter) = entry.waiting.pop_front().unwrap();
                 entry.bytes -= waiter.bytes;
                 state.queued -= 1;
                 if let Some((sequence, _)) = entry.waiting.front() {
-                    // Only successful service advances the tenant's virtual finish.
+                    // Keep backlogged work on its tenant's finish sequence. Rebasing to
+                    // global progress would erase its share after a blocked dispatch.
                     let next = if error.is_some() {
                         key.0
                     } else {
                         key.0
-                            .max(state.progress)
                             .saturating_add(1_000_000u128.div_ceil(u128::from(entry.weight)))
                     };
                     entry.key = (next, *sequence);
@@ -372,6 +390,9 @@ impl WeightedQueue {
                     .iter()
                     .find_map(|(key, waiter)| available(waiter).map(|error| (*key, error)))
                 else {
+                    break;
+                };
+                let Ok(error) = error else {
                     break;
                 };
                 let waiter = state.waiting.remove(&key).unwrap();
@@ -943,6 +964,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_selection_preserves_turn_ahead_of_ready_waiters() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for mode in [QueueMode::Tenant, QueueMode::Request] {
+            let q = WeightedQueue::new(WeightedQueueConfig {
+                mode,
+                ..Default::default()
+            })
+            .unwrap();
+            let selected = Arc::new(AtomicBool::new(false));
+            let pending: Arc<ReadyCheck> = {
+                let selected = selected.clone();
+                Arc::new(move || {
+                    if selected.load(Ordering::SeqCst) {
+                        QueueReadiness::Ready
+                    } else {
+                        QueueReadiness::Pending
+                    }
+                })
+            };
+            let mut high =
+                Box::pin(q.acquire_for_when(Some("high"), 4, 0, deadline(), Some(pending)));
+            assert!(poll!(&mut high).is_pending());
+            let mut low = Box::pin(q.acquire_for_when(
+                Some("low"),
+                1,
+                0,
+                deadline(),
+                Some(Arc::new(|| QueueReadiness::Ready)),
+            ));
+            assert!(poll!(&mut low).is_pending());
+            q.refresh_dispatch();
+            assert!(poll!(&mut low).is_pending());
+            assert_eq!(q.state.lock().unwrap().progress, 0);
+            assert_eq!(q.state.lock().unwrap().inflight, 0);
+            selected.store(true, Ordering::SeqCst);
+            q.refresh_dispatch();
+            let high = high.await.unwrap();
+            assert!(poll!(&mut low).is_pending());
+            assert_eq!(q.state.lock().unwrap().progress, 250_000);
+            drop(high);
+            drop(low.await.unwrap());
+            assert_eq!(q.state.lock().unwrap().inflight, 0);
+        }
+    }
+
+    #[tokio::test]
     async fn backend_blocked_requests_preserve_virtual_time_and_weight_order() {
         use std::sync::atomic::{AtomicBool, Ordering};
         for mode in [QueueMode::Tenant, QueueMode::Request] {
@@ -952,9 +1019,15 @@ mod tests {
             })
             .unwrap();
             let ready = Arc::new(AtomicBool::new(false));
-            let check: Arc<dyn Fn() -> bool + Send + Sync> = {
+            let check: Arc<ReadyCheck> = {
                 let ready = ready.clone();
-                Arc::new(move || ready.load(Ordering::SeqCst))
+                Arc::new(move || {
+                    if ready.load(Ordering::SeqCst) {
+                        QueueReadiness::Ready
+                    } else {
+                        QueueReadiness::Blocked
+                    }
+                })
             };
             let mut low =
                 Box::pin(q.acquire_for_when(Some("low"), 1, 1, deadline(), Some(check.clone())));
@@ -977,8 +1050,13 @@ mod tests {
     #[tokio::test]
     async fn backend_blocked_tenant_head_allows_other_tenants_but_preserves_fifo() {
         let q = tenant_queue();
-        let mut blocked =
-            Box::pin(q.acquire_for_when(Some("A"), 100, 1, deadline(), Some(Arc::new(|| false))));
+        let mut blocked = Box::pin(q.acquire_for_when(
+            Some("A"),
+            100,
+            1,
+            deadline(),
+            Some(Arc::new(|| QueueReadiness::Blocked)),
+        ));
         let mut behind = Box::pin(q.acquire_for(Some("A"), 100, 1, deadline()));
         assert!(poll!(&mut blocked).is_pending());
         assert!(poll!(&mut behind).is_pending());
@@ -1003,11 +1081,11 @@ mod tests {
         let held = q.acquire_for(Some("held"), 1, 0, deadline()).await.unwrap();
         let initial_progress = q.state.lock().unwrap().progress;
         let reservations = Arc::new(AtomicUsize::new(0));
-        let reserve: Arc<dyn Fn() -> bool + Send + Sync> = {
+        let reserve: Arc<ReadyCheck> = {
             let reservations = reservations.clone();
             Arc::new(move || {
                 reservations.fetch_add(1, Ordering::SeqCst);
-                true
+                QueueReadiness::Ready
             })
         };
         let mut expired = Box::pin(q.acquire_for_when(

@@ -1052,3 +1052,59 @@ async fn backend_missing_feedback_timeout_and_cancel_do_not_leak_after_recovery(
     running.await.unwrap();
     assert_no_arrival(&mut engine).await;
 }
+
+#[tokio::test]
+async fn backend_tenant_four_to_one_share_reaches_worker_with_both_backlogged() {
+    let mut engine = engine().await;
+    let ctx = backend_context(&engine);
+    report_load(&ctx, &engine, 1, std::time::Instant::now());
+    let mut tasks = Vec::new();
+    for i in 0..64 {
+        tasks.push(tokio::spawn(finish(tenant_enqueue(
+            &ctx,
+            &format!("low-{i}"),
+            "low",
+            "1",
+        ))));
+        tasks.push(tokio::spawn(finish(tenant_enqueue(
+            &ctx,
+            &format!("high-{i}"),
+            "high",
+            "4",
+        ))));
+    }
+    assert_no_arrival(&mut engine).await;
+    report_load(&ctx, &engine, 0, std::time::Instant::now());
+    let mut first_fifty_high = 0;
+    let mut next_high = 0;
+    let mut next_low = 0;
+    let mut trace = Vec::new();
+    for position in 0..128 {
+        let a = arrival(&mut engine).await;
+        if a.id.starts_with("high-") {
+            assert_eq!(a.id, format!("high-{next_high}"));
+            next_high += 1;
+            if position < 50 {
+                first_fifty_high += 1;
+            }
+        } else {
+            assert_eq!(a.id, format!("low-{next_low}"));
+            next_low += 1;
+        }
+        if position < 50 {
+            trace.push(a.id.clone());
+        }
+        // Keep the backend feedback fresh throughout the public HTTP workload.
+        report_load(&ctx, &engine, 0, std::time::Instant::now());
+        a.release.send(()).unwrap();
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert_eq!((next_high, next_low), (64, 64));
+    assert!(
+        (38..=42).contains(&first_fifty_high),
+        "backend worker observed {first_fifty_high}:{} instead of 4:1; first fifty={trace:?}",
+        50 - first_fifty_high
+    );
+}
