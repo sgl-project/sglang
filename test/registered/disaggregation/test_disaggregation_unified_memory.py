@@ -11,7 +11,7 @@ from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
 )
 
-register_cuda_ci(est_time=315, stage="extra-a", runner_config="2-gpu-large")
+register_cuda_ci(est_time=215, stage="extra-a", runner_config="2-gpu-large")
 
 KIMI_LINEAR_MODEL = "yujiepan/kimi-linear-tiny-random"
 # Smallest in-tree GDN hybrid: MHA full attention + gated-delta-net linear
@@ -72,23 +72,6 @@ class TestUnifiedMemoryDisaggregation(PDLogprobParityMixin, PDDisaggregationServ
         )
 
 
-class TestUnifiedMemoryDisaggregationChunkedPrefill(TestUnifiedMemoryDisaggregation):
-    """Multi-chunk prefill (257-token prompt, 64-token chunks): each chunk's KV
-    pages are translated to physical ids and shipped while later chunks still
-    run, exercising the chunked send path and the prefill-side move gate
-    (`chunked_req.start_send_idx > 0`). The reference server uses the same
-    chunk size so any parity break isolates to the PD transfer.
-    """
-
-    _chunked_args = UNIFIED_MEMORY_ARGS + ["--chunked-prefill-size", "64"]
-    baseline_args = _chunked_args
-    extra_prefill_args = TestUnifiedMemoryDisaggregation.extra_prefill_args + [
-        "--chunked-prefill-size",
-        "64",
-    ]
-    extra_decode_args = extra_prefill_args
-
-
 class TestUnifiedMemoryDisaggregationMHA(TestUnifiedMemoryDisaggregation):
     """The MHA full-attention sub-pool over the wire.
 
@@ -100,9 +83,21 @@ class TestUnifiedMemoryDisaggregationMHA(TestUnifiedMemoryDisaggregation):
     single registered region into K and V, computes `num_kv_layers = 0` and
     transfers NOTHING, which shows up as garbage decode rather than an error.
     Logprob parity against a non-PD unified reference is what catches that.
+
+    It also prefills in chunks (257-token prompt, 64-token chunks): each chunk's
+    KV pages are translated to physical ids and shipped while later chunks still
+    run, exercising the chunked send path and the prefill-side move gate
+    (`chunked_req.start_send_idx > 0`). The reference server uses the same
+    chunk size so any parity break isolates to the PD transfer.
     """
 
     model = QWEN_GDN_MODEL
+    baseline_args = UNIFIED_MEMORY_ARGS + ["--chunked-prefill-size", "64"]
+    extra_prefill_args = TestUnifiedMemoryDisaggregation.extra_prefill_args + [
+        "--chunked-prefill-size",
+        "64",
+    ]
+    extra_decode_args = extra_prefill_args
 
 
 if __name__ == "__main__":
