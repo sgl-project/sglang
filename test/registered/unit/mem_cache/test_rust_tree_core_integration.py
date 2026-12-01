@@ -88,6 +88,10 @@ from sglang.srt.mem_cache.utils import (
     get_storage_hash_str,
     hash_str_to_int64,
 )
+from sglang.srt.multimodal.cache.prefix_identity import (
+    MediaCacheSpan,
+    MediaPrefixIdentity,
+)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -216,6 +220,51 @@ def test_multimodal_hash_collision_does_not_reuse_image_kv(
     assert _path_indices(core, different.last_device_node).tolist() == list(
         range(text_hit_len)
     )
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("page_size", [1, 4, 16])
+@pytest.mark.parametrize("is_eagle", [False, True])
+def test_media_query_identity_survives_partial_matches_and_node_splits(
+    backend, page_size, is_eagle
+):
+    """Full media history, not colliding token IDs, bounds each reusable prefix."""
+    core = _tree_core(
+        backend, page_size=page_size, is_eagle=is_eagle, enable_media_prefix=True
+    )
+    tokens = array("q", [7] * (32 + is_eagle))
+    first = MediaCacheSpan(5, 6, b"a" * 32)
+    second = MediaCacheSpan(19, 20, b"b" * 32)
+    original = MediaPrefixIdentity.from_spans([first, second])
+    key = RadixKey(tokens, is_bigram=is_eagle, media_identity=original)
+    _pump_insert(core, InsertParams(key=key, value=torch.arange(32)))
+
+    for spans, raw_hit in (
+        ([first, second], len(tokens)),
+        ([first, second, MediaCacheSpan(27, 28, b"c" * 32)], 27),
+        ([first, MediaCacheSpan(19, 20, b"b" * 31 + b"c")], 19),
+        ([MediaCacheSpan(5, 6, b"a" * 31 + b"b"), second], 5),
+        ([], 5),
+    ):
+        query = RadixKey(
+            tokens,
+            is_bigram=is_eagle,
+            media_identity=MediaPrefixIdentity.from_spans(spans),
+        )
+        expected = max(0, raw_hit - is_eagle) // page_size * page_size
+        assert core.match_full_device_prefix(query)[0] == expected
+        result = core.match_prefix(MatchPrefixParams(key=query))
+        assert result.device_prefix_len == expected
+        assert _path_indices(core, result.last_device_node).tolist() == list(
+            range(expected)
+        )
+        assert core.match_full_device_prefix(query)[0] == expected
+
+    # previous partial matches split nodes but must preserve the original full path
+    result = core.match_prefix(MatchPrefixParams(key=key))
+    assert result.device_prefix_len == 32
+    assert _path_indices(core, result.last_device_node).tolist() == list(range(32))
+    core.reset()
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])

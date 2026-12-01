@@ -256,6 +256,9 @@ class RustUnifiedTreeCoreInspector(
             params.key.cache_salt,
             value_chunks,
             best_value_len,
+            media_boundaries=params.key.media_identity.slice(
+                0, params.key._raw_len()
+            ).boundaries,
         )
         return self._match_result_from_binding(binding_result)._replace(
             cache_protected_len=result.cache_protected_len,

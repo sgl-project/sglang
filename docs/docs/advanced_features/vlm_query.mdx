@@ -49,17 +49,20 @@ that collisions are impossible.
 - `mm_content_hashes` describes source content. Keep
   `--trust-mm-content-hashes` disabled for untrusted clients; enabling it allows
   preprocessing-cache lookup before verifying the supplied media.
-- Embedding caching and batch deduplication retain the full identity. KV caching
-  keeps only `cache_salt` when every pad-sentinel token in the prompt lies in a
-  span of the request's own media, padded with the four 62-bit sentinels derived
-  from that media's identity (spans of at least four tokens). The padded prompt
-  then separates different media: requests share their common text prefix and
-  earlier media, and a turn that appends an image reuses the previous turn; the
-  first token of a span is separated by one 62-bit sentinel. Otherwise KV caching
-  namespaces the request by its ordered media identities and `cache_salt`, so a
-  short placeholder collision cannot reuse another image's KV state; sentinel
-  tokens without matching media get a namespace of their own. Set
-  `SGLANG_FORCE_MM_KV_NAMESPACE=1` to namespace every multimodal request.
+- Embedding caching and batch deduplication retain the full identity. On the
+  supported Qwen2.5-VL, Kimi-K3 and native Pixtral conditional-generation image
+  paths, each media span adds its
+  full identity to the KV key starting at its first token, even for a
+  one-token span (including a narrow Pixtral patch row; row separators remain
+  ordinary tokens). Appending a screenshot can reuse the earlier text and images;
+  replacing one cannot reuse KV conditioned on the old image. An inconsistent
+  padding sequence with a known position isolates the suffix, not the entire
+  prompt. Unknown media locations, unverified model or cache paths, and
+  disaggregated serving keep the whole-request media namespace.
+- The caller's `cache_salt` remains an independent cache partition, not an
+  automatically assigned user or session ID. Set `SGLANG_FORCE_MM_KV_NAMESPACE=1`
+  to restore whole-request media isolation. These engine keys do not change a
+  router's placement policy.
 - Pin model revisions when sharing encoder caches. Clear caches or restart when
   replacing weights or processor implementations in place; a configuration
   fingerprint is not a checksum of all model weights.

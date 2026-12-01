@@ -19,6 +19,7 @@ from sglang.srt.managers.uniboost_gamma_ada import (
     GAMMA_ADA_REFIT_EVERY,
     GammaAdaController,
 )
+from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -60,6 +61,7 @@ class FakeReq:
         self.finished_reason = None
         self.extra_key = None
         self.cache_salt = None
+        self.media_prefix_identity = EMPTY_MEDIA_PREFIX
         self.priority = 0
 
 

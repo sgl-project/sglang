@@ -81,6 +81,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
 from sglang.srt.mem_cache.utils import (
     get_eviction_strategy,
 )
+from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import assert_int64_array
 
@@ -570,6 +571,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 # when it is submitted, after any page move.
                 self._swa_backup_index_mapper = lambda ids: ids
         self.is_eagle = params.is_eagle and TREE_STATE not in families
+        self.enable_media_prefix = params.enable_media_prefix
 
         # The cache owns allocation; keep its allocator for resolving current
         # unified SWA addresses when building a host backup.
@@ -653,6 +655,10 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def _binding_class(self) -> type:
         """The extension binding class this core constructs."""
+        if self.enable_media_prefix:
+            if self.is_eagle:
+                return self._bindings.RustMediaBigramUnifiedTreeCoreBinding
+            return self._bindings.RustMediaUnifiedTreeCoreBinding
         if self.is_eagle:
             return self._bindings.RustBigramUnifiedTreeCoreBinding
         return self._bindings.RustUnifiedTreeCoreBinding
@@ -693,6 +699,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 key=_radix_key_buffer(key),
                 extra_key=key.extra_key,
                 cache_salt=key.cache_salt,
+                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
             ),
             start,
             end,
@@ -714,6 +721,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                     key=_radix_key_buffer(key),
                     extra_key=key.extra_key,
                     cache_salt=key.cache_salt,
+                    media_boundaries=key.media_identity.slice(
+                        0, key._raw_len()
+                    ).boundaries,
                 ),
                 window_start,
                 window_end,
@@ -932,6 +942,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 key=_radix_key_buffer(key),
                 extra_key=key.extra_key,
                 cache_salt=key.cache_salt,
+                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
             )
         )
         return self._match_result_from_binding(result)
@@ -942,6 +953,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 key=_radix_key_buffer(key),
                 extra_key=key.extra_key,
                 cache_salt=key.cache_salt,
+                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
             )
         )
 
@@ -977,6 +989,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 value=value,
                 extra_key=key.extra_key,
                 cache_salt=key.cache_salt,
+                media_boundaries=key.media_identity.slice(0, key._raw_len()).boundaries,
                 session_id=params.session_id,
                 mamba_value=params.mamba_value,
                 mamba_host_value=params.mamba_host_value,
@@ -1111,6 +1124,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             host_value,
             list(hash_value),
             key.cache_salt,
+            key.media_identity.slice(0, key._raw_len()).boundaries,
         )
         return InsertResult(
             prefix_len=result.prefix_len,
@@ -1272,6 +1286,12 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 extra_key=snapshot.extra_key,
                 is_bigram=snapshot.is_bigram,
                 cache_salt=snapshot.cache_salt,
+                media_identity=MediaPrefixIdentity(
+                    tuple(
+                        (offset, bytes(digest))
+                        for offset, digest in snapshot.media_boundaries
+                    )
+                ),
             ),
             prefix_keys=snapshot.prefix_keys,
         )

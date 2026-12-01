@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -47,6 +48,8 @@ logger = logging.getLogger(__name__)
 
 class LMCacheUnifiedRadixCache(UnifiedRadixCache):
     """Unified radix tree with device-direct LMCache MP KV/state I/O."""
+
+    supports_media_prefix = False
 
     def __init__(
         self,
@@ -186,7 +189,9 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         storage_hit_end: Optional[int] = None,
         *,
         kv_hints: Optional[KvHintsEnvelope] = None,
+        media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
     ) -> None:
+        assert not media_identity.boundaries
         del last_hash, prefix_keys, storage_hit_end, kv_hints
         req_id = request.rid
         if req_id in self._external_flows:

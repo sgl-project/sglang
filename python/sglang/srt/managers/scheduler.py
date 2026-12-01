@@ -3763,6 +3763,11 @@ class Scheduler(
                 return
 
             SessionController.adjust_mm_offsets(recv_req, req, image_inputs)
+            req.media_prefix_enabled = (
+                self.tree_cache.supports_media_prefix
+                and self.disaggregation_mode == DisaggregationMode.NULL
+                and not get_disagg().language_only
+            )
 
             # The following steps are already fast, execute locally on each rank.
             # Expand a single image token into multiple dummy tokens for receiving image embeddings.
@@ -3960,6 +3965,7 @@ class Scheduler(
                     cache_salt=req.cache_salt,
                     storage_hit_end=storage_hit_end,
                     kv_hints=req.kv_hints,
+                    media_identity=req.media_prefix_identity,
                 )
 
     def _process_storage_prefetch_retries(self):

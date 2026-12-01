@@ -11,6 +11,7 @@ from sglang.srt.mem_cache.utils import (
     get_storage_hash_str,
     hash_str_to_int64,
 )
+from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -23,6 +24,7 @@ def storage_key_to_event_hashes(
     last_hash: str | None,
     *,
     namespace_seed: bytes | None,
+    media_identity: MediaPrefixIdentity | None = None,
 ) -> dict[str, int]:
     """Map namespaced storage pages to published event IDs.
 
@@ -35,11 +37,21 @@ def storage_key_to_event_hashes(
 
     tokens = array("q", prefix)
     tokens.extend(key.raw_token_ids())
+    if media_identity is None:
+        # A suffix alone does not identify earlier media boundaries.
+        if prefix and key.media_identity.boundaries:
+            return {}
+        media_identity = key.media_identity
+    elif media_identity.slice(len(prefix), len(tokens)) != key.media_identity.slice(
+        0, len(tokens) - len(prefix)
+    ):
+        return {}
     full_key = type(key)(
         tokens,
         extra_key=key.extra_key,
         cache_salt=key.cache_salt,
         is_bigram=key.is_bigram,
+        media_identity=media_identity.slice(0, len(tokens)),
     )
     storage_hashes = get_storage_hash_str(full_key, page_size=page_size)
     prefix_pages = len(prefix) // page_size

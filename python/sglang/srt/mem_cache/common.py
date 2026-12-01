@@ -148,6 +148,7 @@ def _req_radix_key(
         extra_key=req.extra_key,
         limit=key_limit,
         cache_salt=req.cache_salt,
+        media_identity=req.media_prefix_identity,
     )
 
 

@@ -464,6 +464,7 @@ def build_kv_cache(
             else token_to_kv_pool_allocator.page_size
         ),
         is_eagle=spec_algorithm.is_eagle(),
+        enable_media_prefix=model_config.is_multimodal,
         tp_cache_group=get_dp_tp_group().cpu_group,
         attn_cp_cache_group=parallel.attn_cp_group.cpu_group,
         attn_tp_cache_group=parallel.attn_tp_group.cpu_group,

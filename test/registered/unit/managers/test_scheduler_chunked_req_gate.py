@@ -21,6 +21,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -51,6 +52,7 @@ def _make_req(
     req.positional_embed_overrides = None
     req.extra_key = None
     req.cache_salt = None
+    req.media_prefix_identity = EMPTY_MEDIA_PREFIX
     req.kv.mamba_pool_idx = None
     req.sampling_params = SimpleNamespace(max_new_tokens=128, ignore_eos=False)
     return req

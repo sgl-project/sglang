@@ -36,6 +36,7 @@ from sglang.srt.dllm.mixin.req import ReqDllmMixin
 from sglang.srt.environ import envs
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.kv_hints import KvHintsEnvelope
+from sglang.srt.managers.mm_prefix_key import media_prefix_for_prompt
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     FINISH_LENGTH,
@@ -48,7 +49,6 @@ from sglang.srt.managers.req_types import (
     ReturnHiddenStatesMode,
     SamplingLogprobsMode,
     get_return_hidden_states_mode,
-    padded_prompt_binds_media,
 )
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -57,6 +57,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.common import RetractionBackup, match_kv_cache
 from sglang.srt.multimodal.cache.digest import structured_digest
+from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 from sglang.srt.observability.req_time_stats import (
     APIServerReqTimeStats,
@@ -451,6 +452,8 @@ class Req(ReqDllmMixin):
         self.extra_key = extra_key
         self.cache_salt = cache_salt or None
         self._user_cache_salt = self.cache_salt
+        self.media_prefix_enabled = False
+        self.media_prefix_identity = EMPTY_MEDIA_PREFIX
         self.lora_id = lora_id
         self.routing_key = routing_key
 
@@ -484,8 +487,6 @@ class Req(ReqDllmMixin):
 
         # For multimodal inputs
         self.multimodal_inputs: Optional[MultimodalInputs] = None
-        # Client ids or inherited session history may carry sentinels without media.
-        self.bind_multimodal_cache_namespace()
         # Pre-computed multimodal prompt token counts; populated on the prefill
         # node and transferred to decode via the metadata buffer in disagg (PD) mode.
         self.mm_image_tokens: int = 0
@@ -904,26 +905,21 @@ class Req(ReqDllmMixin):
         self.bind_multimodal_cache_namespace()
 
     def bind_multimodal_cache_namespace(self) -> None:
-        """Scope KV by ordered media identities unless the padded prompt binds them.
-
-        Only the user salt is kept when every pad-sentinel id lies in a span of
-        this request's own items padded from that item's identity, so KV under
-        sentinel ids always comes from the media they name; text prefixes and
-        earlier media then stay shareable when a turn appends media. Sentinel ids
-        without matching items get a namespace no item-bearing request produces.
-        """
-        mm_items = (
-            self.multimodal_inputs.mm_items
-            if self.multimodal_inputs is not None
-            else []
-        )
-        force = bool(mm_items) and envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
-        if not force and padded_prompt_binds_media(
-            input_ids=self.origin_input_ids, mm_items=mm_items
-        ):
-            self.cache_salt = self._user_cache_salt
+        self.cache_salt = self._user_cache_salt
+        self.media_prefix_identity = EMPTY_MEDIA_PREFIX
+        if self.multimodal_inputs is None or not self.multimodal_inputs.mm_items:
             return
-        identities = tuple(item.cache_key for item in mm_items)
+        items = self.multimodal_inputs.mm_items
+        if (
+            self.media_prefix_enabled
+            and self.multimodal_inputs.causal_media_prefix
+            and not envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
+        ):
+            prefix = media_prefix_for_prompt(self.origin_input_ids, items)
+            if prefix is not None:
+                self.media_prefix_identity = prefix
+                return
+        identities = tuple(item.cache_key for item in items)
         self.cache_salt = (
             "sglang-mm-v1:"
             + structured_digest((self._user_cache_salt, identities)).hex()

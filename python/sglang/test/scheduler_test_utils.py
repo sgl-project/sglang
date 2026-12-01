@@ -17,6 +17,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 from sglang.srt.sampling.penalties import PenaltyStatusPool
 
 if TYPE_CHECKING:
@@ -31,6 +32,7 @@ class FakeReq(SimpleNamespace):
     __hash__ = object.__hash__
 
     owner_list = None
+    media_prefix_identity = EMPTY_MEDIA_PREFIX
     # Req's exit_ledger fields.
     exit_via = None
     send_via = None

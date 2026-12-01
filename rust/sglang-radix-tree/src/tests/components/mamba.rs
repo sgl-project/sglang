@@ -3,6 +3,7 @@ use crate::cache_action::{BackupKV, FreeComponentHostSlot, MambaEvictExcessPathS
 use crate::components::{ComponentSet, FULL, MAMBA, SWA};
 use crate::test_utils::{accumulate_step, action_kinds, expect_action};
 use crate::unified_lru_list::UnifiedLRUList;
+use crate::unified_tree_core::InsertParams;
 
 fn mamba_core(page_size: usize) -> UnifiedTreeCore<Vec<i64>> {
     mamba_core_with_chunk(page_size, /* chunk = */ 256)
@@ -618,11 +619,19 @@ fn tombstone_refill_moves_the_node_from_host_to_device_lru() {
     set_mamba_host(&mut tc, a, 8);
     tc.host_lru_list_mut(MAMBA).insert_mru(a);
     let mut result = InsertResult::default();
+    let mamba_value = Tensor::from_slice(&[9i64]);
     mamba_component().commit_insert_component_data(
         &mut tc,
         a,
         /* is_new_leaf = */ false,
-        &insert_params_mamba(&vec![1], &[10], Some(9)),
+        &InsertCommitParams {
+            aligned_key_len: 1,
+            swa_evicted_seqlen: 0,
+            swa_branching_seqlen: None,
+            mamba_value: Some(&mamba_value),
+            mamba_host_value: None,
+            allow_missing_mamba: false,
+        },
         &mut result,
         &mut Vec::new(),
     );

@@ -628,6 +628,7 @@ class SchedulePolicy:
                         token_ids=key_ids,
                         extra_key=extra_key,
                         cache_salt=cache_salt,
+                        media_identity=r.media_prefix_identity,
                     )
                 )
             )
@@ -648,6 +649,7 @@ class SchedulePolicy:
                             token_ids=key_ids,
                             extra_key=extra_key,
                             cache_salt=cache_salt,
+                            media_identity=r.media_prefix_identity,
                         ),
                         value=torch.empty(len(key_ids), dtype=torch.bool),
                     )

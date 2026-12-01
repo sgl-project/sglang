@@ -126,6 +126,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     NodeId,
     uses_joint_lru,
 )
+from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 from sglang.srt.observability.metrics_collector import (
     StorageMetrics,
     StorageMetricsCollector,
@@ -223,6 +224,12 @@ class _OngoingPrefetch(NamedTuple):
 
 
 class UnifiedRadixCache(BasePrefixCache):
+    @property
+    def supports_media_prefix(self):
+        # A configured external linker can reattach to a populated tree after
+        # a detach. Keep the legacy namespace for its full lifetime.
+        return self.linker is None and self.linker_attachment is None
+
     # Unlimited-OCR v2 split-document KV reuse; None for every other model.
     uocr_doc_reuse: Optional[DocReuse] = None
     # Whether eviction walks every component in one joint LRU order; set from the
@@ -770,6 +777,7 @@ class UnifiedRadixCache(BasePrefixCache):
             req.extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=req.cache_salt,
+            media_identity=req.media_prefix_identity,
         ).page_aligned(self.page_size)
         return self.linker.skip_offload_prefix(len(skip_key))
 
@@ -1733,6 +1741,7 @@ class UnifiedRadixCache(BasePrefixCache):
             req.extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=req.cache_salt,
+            media_identity=req.media_prefix_identity,
         )
 
         if (
@@ -1803,6 +1812,7 @@ class UnifiedRadixCache(BasePrefixCache):
             req.extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=req.cache_salt,
+            media_identity=req.media_prefix_identity,
         ).page_aligned(self.page_size)
         if (
             len(self._components_tuple) == 1
@@ -1930,6 +1940,7 @@ class UnifiedRadixCache(BasePrefixCache):
             req.extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=req.cache_salt,
+            media_identity=req.media_prefix_identity,
         )
         if envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get():
             for comp in self._components_tuple:
@@ -2717,6 +2728,7 @@ class UnifiedRadixCache(BasePrefixCache):
         key: RadixKey,
         matched_prefix_tokens: Optional[list[int]],
         last_hash: Optional[str],
+        media_identity: Optional[MediaPrefixIdentity] = None,
     ) -> Optional[dict[str, Any]]:
         # Binding rehashes the whole prefix, so skip it unless a backend reads it.
         if not self.forwards_kv_hint_actions(kv_hints):
@@ -2728,6 +2740,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.page_size,
                 matched_prefix_tokens,
                 last_hash,
+                media_identity=media_identity,
                 namespace_seed=self.tree_core.kv_events.namespace_seed(
                     key.extra_key, key.cache_salt
                 ),
@@ -2745,6 +2758,7 @@ class UnifiedRadixCache(BasePrefixCache):
         *,
         kv_hints: Optional[KvHintsEnvelope] = None,
         matched_prefix_tokens: Optional[list[int]] = None,
+        media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
     ) -> int:
         """Probe L3 with the request namespace."""
         if (
@@ -2759,6 +2773,10 @@ class UnifiedRadixCache(BasePrefixCache):
             extra_key=extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=cache_salt,
+            media_identity=media_identity.slice(
+                len(matched_prefix_tokens or ()),
+                len(matched_prefix_tokens or ()) + len(new_input_tokens),
+            ),
         ).page_aligned(self.page_size)
         if len(prefetch_key) < self.prefetch_threshold:
             return 0
@@ -2769,7 +2787,7 @@ class UnifiedRadixCache(BasePrefixCache):
             last_hash,
             prefix_keys,
             storage_read_metadata=self._storage_read_metadata(
-                kv_hints, prefetch_key, matched_prefix_tokens, last_hash
+                kv_hints, prefetch_key, matched_prefix_tokens, last_hash, media_identity
             ),
         )
         _, storage_hit_count = self.cache_controller._storage_hit_query(operation)
@@ -2795,6 +2813,7 @@ class UnifiedRadixCache(BasePrefixCache):
         storage_hit_end: Optional[int] = None,
         *,
         kv_hints: Optional[KvHintsEnvelope] = None,
+        media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
     ) -> Optional[bool]:
         if not self.enable_storage or self.cache_controller is None:
             return
@@ -2845,6 +2864,9 @@ class UnifiedRadixCache(BasePrefixCache):
             extra_key=extra_key,
             is_bigram=self.tree_core.is_eagle,
             cache_salt=cache_salt,
+            media_identity=media_identity.slice(
+                storage_start, storage_start + len(new_input_tokens)
+            ),
         ).page_aligned(self.page_size)
         assume_stored = (
             assume_stored and storage_start + len(prefetch_key) == storage_hit_end
@@ -2904,6 +2926,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     extra_key=extra_key,
                     is_bigram=self.tree_core.is_eagle,
                     cache_salt=cache_salt,
+                    media_identity=media_identity.slice(0, storage_start),
                 ),
             )
             if transfers:
@@ -2923,8 +2946,9 @@ class UnifiedRadixCache(BasePrefixCache):
             matched_prefix_tokens,
             aux_xfers or None,
             assume_stored=assume_stored,
+            media_identity=media_identity,
             storage_read_metadata=self._storage_read_metadata(
-                kv_hints, prefetch_key, matched_prefix_tokens, last_hash
+                kv_hints, prefetch_key, matched_prefix_tokens, last_hash, media_identity
             ),
         )
         operation = submission.operation
@@ -2959,6 +2983,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 matched_prefix_tokens,
                 extra_key=extra_key,
                 cache_salt=cache_salt,
+                media_identity=media_identity,
             )
         else:
             # Cache mode reserves the requested span up front; buffer mode
@@ -3141,6 +3166,7 @@ class UnifiedRadixCache(BasePrefixCache):
             ticket.matched_prefix_tokens,
             extra_key=prefetch_key.extra_key,
             cache_salt=prefetch_key.cache_salt,
+            media_identity=ticket.media_identity,
         )
         self.buffer_pipeline.try_lock_anchor(request, operation.completed_tokens)
         self.cache_controller.append_host_mem_release(
@@ -3815,7 +3841,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         old_key = info.prefetch_key
         prefix_ctx = self.buffer_pipeline._prefetch_prefix_ctx[request]
-        prefix_tokens, extra_key, cache_salt = prefix_ctx
+        prefix_tokens, extra_key, cache_salt, media_identity = prefix_ctx
         # Prefix context excludes the boundary token; the suffix owns it even
         # when all FULL pages are trimmed and only sidecars remain to fetch.
         new_prefix_tokens = prefix_tokens + list(old_key.token_ids[:trim_tokens])
@@ -3823,6 +3849,7 @@ class UnifiedRadixCache(BasePrefixCache):
             new_prefix_tokens,
             extra_key,
             cache_salt,
+            media_identity,
         )
         info = info._replace(
             prefetch_key=RadixKey(
@@ -3830,6 +3857,10 @@ class UnifiedRadixCache(BasePrefixCache):
                 extra_key=old_key.extra_key,
                 is_bigram=old_key.is_bigram,
                 cache_salt=old_key.cache_salt,
+                # a fully trimmed EAGLE span retains its one raw boundary token
+                media_identity=old_key.media_identity.slice(
+                    trim_tokens, old_key._raw_len()
+                ),
             )
         )
         self.ongoing_prefetch[request] = info

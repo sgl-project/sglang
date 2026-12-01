@@ -227,6 +227,7 @@ def _init_cpu_worker(media_url_policy: tuple) -> None:
 
 
 class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
+    causal_media_prefix_models = ()
     models = []
     # Redo preprocessing on CPU when the GPU runs out of memory (the tokenizer
     # process shares its GPU with the scheduler).
@@ -1573,8 +1574,19 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             changed |= item.bind_processor_fingerprint(self.processor_fingerprint)
         return changed
 
+    @property
+    def supports_causal_media_prefix(self) -> bool:
+        if not self.causal_media_prefix_models:
+            return False
+        architectures = self.hf_config.architectures
+        supported = {model.__name__ for model in self.causal_media_prefix_models}
+        return bool(architectures) and all(name in supported for name in architectures)
+
     def finalize_cache_identities(self, output: MultimodalProcessorOutput) -> None:
         """Common frontend boundary, including model-specific processor paths."""
+        output.causal_media_prefix = self.supports_causal_media_prefix and all(
+            item.modality == Modality.IMAGE for item in output.mm_items
+        )
         if (
             self._bind_cache_namespaces(output.mm_items)
             and output.padded_input_ids is not None
