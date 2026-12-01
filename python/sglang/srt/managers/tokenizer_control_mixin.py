@@ -181,7 +181,7 @@ def _merge_lora_update_results(results: List[LoRAUpdateOutput]) -> LoRAUpdateOut
     )
 
 
-def _save_sharded_model_unsupported_reason() -> Optional[str]:
+def _save_sharded_model_unsupported_reason(*, quantization: Optional[str]) -> Optional[str]:
     # A save is valid only if a fresh engine launched with the same flags and
     # --load-format sharded_state rebuilds the same per-rank weights.
     parallel = get_parallel()
@@ -222,6 +222,10 @@ def _save_sharded_model_unsupported_reason() -> Optional[str]:
         return "save_sharded_model does not support LoRA (--enable-lora)."
     if get_spec().speculative_algorithm is not None:
         return "save_sharded_model does not support speculative decoding."
+    # The loader re-runs process_weights_after_loading on empty parameters before
+    # copying the saved ones, so value-dependent quantized state is rebuilt wrong.
+    if quantization is not None:
+        return f"save_sharded_model does not support quantized models (quantization={quantization})."
     return None
 
 
@@ -1139,8 +1143,12 @@ class TokenizerControlMixin:
         request: Optional[fastapi.Request] = None,
     ) -> Tuple[bool, str]:
         self.auto_create_handle_loop()
-        if error := _save_sharded_model_unsupported_reason():
+        if error := _save_sharded_model_unsupported_reason(
+            quantization=self.model_config.quantization
+        ):
             return False, error
+        if obj.max_size is not None and obj.max_size <= 0:
+            return False, f"max_size must be positive, got {obj.max_size}."
 
         async def first_reply(req: SaveShardedModelReqInput):
             # Every replying rank holds the same TP-group-wide gathered result.
