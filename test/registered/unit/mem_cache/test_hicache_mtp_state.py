@@ -98,6 +98,14 @@ def test_dspark_draft_swa_rows_decide_pack_eligibility(
     monkeypatch, draft_row_bytes, expected
 ):
     monkeypatch.setattr(spec, "uses_compressed_kv_attention", lambda _: True)
+    monkeypatch.setattr(
+        spec,
+        "get_memory",
+        lambda: SimpleNamespace(
+            enable_hierarchical_cache=True,
+            enable_unified_cache_external_linker=False,
+        ),
+    )
     target_pool = _dsv4_pool_stub(544 * 128)
     draft_pool = _dsv4_pool_stub(draft_row_bytes)
 
@@ -105,7 +113,6 @@ def test_dspark_draft_swa_rows_decide_pack_eligibility(
         _dspark_algorithm(),
         (_dspark_runner(draft_pool),),
         target_pool=target_pool,
-        uses_host_pool=True,
     )
 
     assert eligible is expected
@@ -113,6 +120,14 @@ def test_dspark_draft_swa_rows_decide_pack_eligibility(
 
 def test_linker_only_keeps_packed_for_differing_draft_rows(monkeypatch):
     monkeypatch.setattr(spec, "uses_compressed_kv_attention", lambda _: True)
+    monkeypatch.setattr(
+        spec,
+        "get_memory",
+        lambda: SimpleNamespace(
+            enable_hierarchical_cache=False,
+            enable_unified_cache_external_linker=True,
+        ),
+    )
     target_pool = _dsv4_pool_stub(544 * 128)
     draft_pool = _dsv4_pool_stub(608 * 128)
 
@@ -120,7 +135,6 @@ def test_linker_only_keeps_packed_for_differing_draft_rows(monkeypatch):
         _dspark_algorithm(),
         (_dspark_runner(draft_pool),),
         target_pool=target_pool,
-        uses_host_pool=False,
     )
 
     assert eligible is True

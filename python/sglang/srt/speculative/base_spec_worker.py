@@ -52,7 +52,6 @@ def _can_pack_hicache_mtp(
     draft_runners: tuple[ModelRunner, ...],
     *,
     target_pool,
-    uses_host_pool: bool,
 ) -> bool:
     is_nextn_mtp = (
         spec_algorithm.is_eagle()
@@ -67,6 +66,11 @@ def _can_pack_hicache_mtp(
     )
     if not (is_nextn_mtp or is_dspark_compressed_kv):
         return False
+    memory = get_memory()
+    uses_host_pool = memory.enable_hierarchical_cache or (
+        not memory.enable_unified_cache_external_linker
+        and get_disagg().disaggregation_decode_retraction_backup == "host_pool"
+    )
     if not uses_host_pool:
         return True
     draft_pools = tuple(runner.token_to_kv_pool for runner in draft_runners)
@@ -341,14 +345,11 @@ class BaseSpecWorker(ABC):
         target_model_runner.mtp_draft_device_pools = ()
         target_model_runner.mtp_draft_mamba_pools = ()
         spec_algorithm = target_model_runner.spec_algorithm
-        memory = get_memory()
-        # A linker-only plan has no host pages; retraction host-pool is the
-        # other host-pool mode.
-        uses_host_pool = memory.enable_hierarchical_cache or (
-            not memory.enable_unified_cache_external_linker
-            and get_disagg().disaggregation_decode_retraction_backup == "host_pool"
-        )
-        if not (uses_host_pool or memory.enable_unified_cache_external_linker):
+        if not (
+            get_memory().enable_hierarchical_cache
+            or get_memory().enable_unified_cache_external_linker
+            or get_disagg().disaggregation_decode_retraction_backup == "host_pool"
+        ):
             return HiCacheDraftPlan()
 
         draft_runners = self._draft_model_runners()
@@ -373,7 +374,6 @@ class BaseSpecWorker(ABC):
             spec_algorithm,
             draft_runners,
             target_pool=target_model_runner.token_to_kv_pool,
-            uses_host_pool=uses_host_pool,
         )
         if pack_eligible:
             _check_hicache_draft_dcp_layout(HiCacheDraftMode.PACKED, draft_pools)
