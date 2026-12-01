@@ -21,7 +21,7 @@ from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
     apply_dflash_simulated_acceptance,
-    commit_accept,
+    block_accept_tokens,
     compute_dflash_sampling_correct_drafts_and_bonus,
     is_dflash_sampling_verify_available,
 )
@@ -220,18 +220,23 @@ class DFlyWorkerV2(BaseSpecWorker):
         logits, info = verify.adjust(
             logits_output, draft_tokens=candidates, host_tree=host_tree, barrier=None
         )
-        num_correct_drafts, bonus, target_predict = self._accept(
-            draft_input, candidates, logits, info
+        num_correct_drafts, bonus_tokens, target_predict = self._accept(
+            candidates=candidates,
+            next_token_logits=logits,
+            sampling_info=info,
+            draft_input=draft_input,
         )
-        out_tokens, commit_lens = commit_accept(candidates, num_correct_drafts, bonus)
+        accept_tokens, accept_lens = block_accept_tokens(
+            candidates, num_correct_drafts, bonus_tokens
+        )
         if SIMULATE_ACC_LEN > 0:
             apply_dflash_simulated_acceptance(
                 candidates=candidates,
                 target_predict=target_predict,
-                accept_len=num_correct_drafts,
-                commit_lens=commit_lens,
-                bonus=bonus,
-                out_tokens=out_tokens,
+                num_correct_drafts=num_correct_drafts,
+                accept_lens=accept_lens,
+                bonus_tokens=bonus_tokens,
+                accept_tokens=accept_tokens,
                 simulate_acc_len=SIMULATE_ACC_LEN,
                 simulate_acc_method=SIMULATE_ACC_METHOD,
                 simulate_acc_token_mode=SIMULATE_ACC_TOKEN_MODE,
@@ -239,15 +244,15 @@ class DFlyWorkerV2(BaseSpecWorker):
                 generator=self._simulated_acc_len_rng,
             )
             if target_predict is None:
-                self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus)
-                self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, out_tokens)
+                self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus_tokens)
+                self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, accept_tokens)
         accept = verify.commit(
             BlockAccept(
                 num_correct_drafts=num_correct_drafts,
-                bonus_tokens=bonus,
-                accept_lens=commit_lens,
-                tokens=out_tokens,
-                new_seq_lens=prefix_lens + commit_lens.to(prefix_lens.dtype),
+                bonus_tokens=bonus_tokens,
+                accept_lens=accept_lens,
+                tokens=accept_tokens,
+                new_seq_lens=prefix_lens + accept_lens.to(prefix_lens.dtype),
             ),
             logits_output=logits_output,
         )
@@ -319,9 +324,9 @@ class DFlyWorkerV2(BaseSpecWorker):
         batch.seq_lens_cpu, batch.seq_lens_sum = seq_lens_cpu, seq_lens_sum
         return verify_forward_batch
 
-    def _accept(self, draft_input, candidates, next_token_logits, sampling_info):
+    def _accept(self, *, candidates, next_token_logits, sampling_info, draft_input):
         if not sampling_info.facts.all_greedy and is_dflash_sampling_verify_available():
-            num_correct_drafts, bonus = (
+            num_correct_drafts, bonus_tokens = (
                 compute_dflash_sampling_correct_drafts_and_bonus(
                     candidates=candidates,
                     next_token_logits=next_token_logits,
@@ -331,14 +336,14 @@ class DFlyWorkerV2(BaseSpecWorker):
                 )
             )
             self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, num_correct_drafts)
-            self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus)
-            return num_correct_drafts, bonus, None
+            self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_SAMPLE, bonus_tokens)
+            return num_correct_drafts, bonus_tokens, None
         target_predict = torch.argmax(next_token_logits, dim=-1).view(candidates.shape)
         self._tp_sync.sync(SpecTpSyncSite.DFLY_ACCEPT_GREEDY, target_predict)
-        num_correct_drafts, bonus = compute_dflash_correct_drafts_and_bonus(
+        num_correct_drafts, bonus_tokens = compute_dflash_correct_drafts_and_bonus(
             candidates=candidates, target_predict=target_predict
         )
-        return num_correct_drafts, bonus, target_predict
+        return num_correct_drafts, bonus_tokens, target_predict
 
     def _commit_state(self, batch, hidden_states, source_rows) -> None:
         self.state.write(

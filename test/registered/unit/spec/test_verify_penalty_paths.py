@@ -67,7 +67,6 @@ def _verify(batch):
         batch=batch,
         facts=batch.sampling_info.facts,
         watermark=None,
-        watermark_full_mask=True,
     )
 
 
@@ -148,9 +147,9 @@ class TestVerifyPenaltyPaths(CustomTestCase):
             all_greedy=True, any_greedy=True, grammar=True, custom_logit_processor=True
         )
         info.custom_params = [{"req": 0}, {"req": 1}]
-        info.custom_logit_processors = {
-            0: ProcessorRows(processor=_Record(), rows=[1], indices=torch.tensor([1]))
-        }
+        info.custom_logit_processors = [
+            ProcessorRows(processor=_Record(), rows_host=[1], rows=torch.tensor([1]))
+        ]
         verify_input = SimpleNamespace(
             draft_token_num=width,
             draft_token=verify_tokens.reshape(-1),
@@ -166,7 +165,7 @@ class TestVerifyPenaltyPaths(CustomTestCase):
         logits_output = LogitsProcessorOutput(next_token_logits=logits)
         host_tree = HostVerifyTree.from_host(next_child, next_sibling, verify_tokens)
         with patch(
-            "sglang.srt.sampling.sampling_pipeline.build_grammar_vocab_mask",
+            "sglang.srt.sampling.sampling_pipeline.build_verify_grammar_mask",
             return_value=grammar_mask,
         ):
             _adjust(_verify(batch), verify_input, logits_output, host_tree=host_tree)

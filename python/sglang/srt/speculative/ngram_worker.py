@@ -459,7 +459,6 @@ class NGRAMWorker(BaseSpecWorker):
                 batch_result.can_run_cuda_graph,
             )
 
-            verify_input: NgramVerifyInput = batch.spec_info
             host_tree = None
             if verify.needs_host_tree:
                 # From the host tree rather than the device output: no readback to

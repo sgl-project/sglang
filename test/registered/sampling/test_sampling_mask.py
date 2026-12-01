@@ -218,13 +218,13 @@ class TestSamplingMaskCapture(CustomTestCase):
                     ),
                     vocab_size=5,
                     custom_params=[{"token_ids": [2]}, None],
-                    custom_logit_processors={
-                        0: ProcessorRows(
+                    custom_logit_processors=[
+                        ProcessorRows(
                             processor=DisallowedTokensLogitsProcessor(),
-                            rows=[0],
-                            indices=torch.tensor([0], device="cuda"),
+                            rows_host=[0],
+                            rows=torch.tensor([0], device="cuda"),
                         )
-                    },
+                    ],
                     sampling_mask_batch_indices=torch.tensor([0, 1], device="cuda"),
                 )
                 logits = _adjust_after_watermark(logits, info)

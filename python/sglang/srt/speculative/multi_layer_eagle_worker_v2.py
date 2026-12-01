@@ -715,7 +715,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.sampling_info.top_ks
                     if self.use_fused_draft_sample
                     else None,
-                    sampling_seed=forward_batch.sampling_info.sampling_seeds,
+                    sampling_seeds=forward_batch.sampling_info.sampling_seeds,
                     positions=forward_batch.seq_lens,
                     draft_step=step,
                     fused=self.use_fused_draft_sample,
@@ -930,7 +930,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                             forward_batch.sampling_info.top_ks
                             if self.use_fused_draft_sample
                             else None,
-                            sampling_seed=forward_batch.sampling_info.sampling_seeds,
+                            sampling_seeds=forward_batch.sampling_info.sampling_seeds,
                             positions=forward_batch.seq_lens,
                             draft_step=step,
                             fused=self.use_fused_draft_sample,
@@ -1013,7 +1013,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                         forward_batch.sampling_info.top_ks
                         if self.use_fused_draft_sample
                         else None,
-                        sampling_seed=forward_batch.sampling_info.sampling_seeds,
+                        sampling_seeds=forward_batch.sampling_info.sampling_seeds,
                         positions=forward_batch.seq_lens,
                         draft_step=step,
                         fused=self.use_fused_draft_sample,

@@ -94,54 +94,6 @@ def bind_eagle_runtime_hooks(
     return hooks
 
 
-def accept_draft_tree(
-    batch: ScheduleBatch,
-    logits: torch.Tensor,
-    sampling_info: SamplingBatchInfo,
-    *,
-    watermark: bool,
-    verify_input: Any,
-    logits_output: Any,
-    speculative_runtime_hooks: Any,
-    post_verify_graphs: Optional[EaglePostVerifyGraphs] = None,
-    uno_target_max_top_k: Optional[int] = None,
-    simulated_acc_len_rng: Optional[torch.Generator] = None,
-    sparse_bonus_argmax: bool = False,
-) -> TreeAccept:
-    """eagle_sample, with the runtime hooks' local keys under the NV mega runtime."""
-    local_keys = None
-    simulated_acc_len = None
-    # Custom logit processor rounds keep the forced length drawn on the host, and
-    # need no local keys: verify gathers the logits a stage edits.
-    if (
-        envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-        and not sampling_info.facts.custom_logit_processor
-    ):
-        local_keys = speculative_runtime_hooks.local_keys
-        # Without its forced length on the device, eagle_sample would leave the fused
-        # chain for the tree kernels and draw the length on the host instead.
-        if post_verify_graphs is not None and not batch.forward_mode.is_idle():
-            simulated_acc_len = post_verify_graphs.eager_simulated_accept_length(
-                max_tree_depth=verify_input.max_tree_depth, device=batch.device
-            )
-    predict, accept_lens, accept_index = eagle_sample(
-        verify_input,
-        batch,
-        logits_output,
-        logits,
-        sampling_info,
-        watermark=watermark,
-        uno_target_max_top_k=uno_target_max_top_k,
-        simulated_acc_len=simulated_acc_len,
-        simulated_acc_len_rng=simulated_acc_len_rng,
-        sparse_bonus_argmax=sparse_bonus_argmax,
-        local_keys=local_keys,
-    )
-    return TreeAccept(
-        tokens=predict, accept_lens=accept_lens, accept_index=accept_index
-    )
-
-
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.managers.tp_worker import TpModelWorker
@@ -647,6 +599,54 @@ def _compact_accept_to_front(
     out = x.clone()
     out.view(bs, nd, *x.shape[1:])[:, :s1] = gathered.view(bs, s1, *x.shape[1:])
     return out
+
+
+def accept_draft_tree(
+    batch: ScheduleBatch,
+    logits: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
+    *,
+    watermark: bool,
+    verify_input: Any,
+    logits_output: Any,
+    speculative_runtime_hooks: Any,
+    post_verify_graphs: Optional[EaglePostVerifyGraphs] = None,
+    uno_target_max_top_k: Optional[int] = None,
+    simulated_acc_len_rng: Optional[torch.Generator] = None,
+    sparse_bonus_argmax: bool = False,
+) -> TreeAccept:
+    """eagle_sample, with the runtime hooks' local keys under the NV mega runtime."""
+    local_keys = None
+    simulated_acc_len = None
+    # Custom logit processor rounds keep the forced length drawn on the host, and
+    # need no local keys: verify gathers the logits a stage edits.
+    if (
+        envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+        and not sampling_info.facts.custom_logit_processor
+    ):
+        local_keys = speculative_runtime_hooks.local_keys
+        # Without its forced length on the device, eagle_sample would leave the fused
+        # chain for the tree kernels and draw the length on the host instead.
+        if post_verify_graphs is not None and not batch.forward_mode.is_idle():
+            simulated_acc_len = post_verify_graphs.eager_simulated_accept_length(
+                max_tree_depth=verify_input.max_tree_depth, device=batch.device
+            )
+    predict, accept_lens, accept_index = eagle_sample(
+        verify_input,
+        batch,
+        logits_output,
+        logits,
+        sampling_info,
+        watermark=watermark,
+        uno_target_max_top_k=uno_target_max_top_k,
+        simulated_acc_len=simulated_acc_len,
+        simulated_acc_len_rng=simulated_acc_len_rng,
+        sparse_bonus_argmax=sparse_bonus_argmax,
+        local_keys=local_keys,
+    )
+    return TreeAccept(
+        tokens=predict, accept_lens=accept_lens, accept_index=accept_index
+    )
 
 
 def run_eagle_verify(

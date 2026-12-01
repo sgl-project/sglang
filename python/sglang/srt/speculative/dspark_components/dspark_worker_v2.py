@@ -152,12 +152,14 @@ def _configure_target_hidden_projection(
     )
 
 
-def sim_draw_ahead_enabled(simulated_correct_len: Optional[torch.Tensor]) -> bool:
+def sim_draw_ahead_enabled(
+    simulated_num_correct_drafts: Optional[torch.Tensor],
+) -> bool:
     """SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD, only under simulated acceptance: with
     real acceptance there is no draw, so the step order stays as it was."""
     return (
         envs.SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD.get()
-        and simulated_correct_len is not None
+        and simulated_num_correct_drafts is not None
     )
 
 
@@ -412,15 +414,17 @@ class DSparkWorkerV2(BaseSpecWorker):
             block_pos_offsets=self._block_pos_offsets,
         )
         self._simulate_acc_len = float(envs.SGLANG_SIMULATE_ACC_LEN.get())
-        # The step's simulated correct length, read by the eager and graph accepts.
-        self._simulated_correct_len = (
+        # The step's simulated correct-draft count, read by the eager and graph accepts.
+        self._simulated_num_correct_drafts = (
             torch.zeros((1,), dtype=torch.int64, device=self.device)
             if self._simulate_acc_len > 0
             else None
         )
         # The simulated acceptance draw (and sim bonus seed) before the draft launch,
         # where the host waits on the previous verify anyway; off with real acceptance.
-        self._sim_draw_ahead = sim_draw_ahead_enabled(self._simulated_correct_len)
+        self._sim_draw_ahead = sim_draw_ahead_enabled(
+            self._simulated_num_correct_drafts
+        )
         self.num_sim_draws_ahead = 0
         self._greedy_draft = envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get()
         markov_head = self.draft_model.markov_head
@@ -511,7 +515,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 verify_num_draft_tokens=self.verify_num_draft_tokens,
                 device=self.device,
                 tp_sync=self._tp_sync,
-                simulated_correct_len=self._simulated_correct_len,
+                simulated_correct_len=self._simulated_num_correct_drafts,
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
                 fused_accept_tail=envs.SGLANG_DSPARK_FUSED_ACCEPT_TAIL.get(),
                 accept_tail_min_bs=envs.SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS.get(),
@@ -587,7 +591,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             tp_sync=self._tp_sync,
             verify_epilogue=self._verify_epilogue,
             simulate_acc_len=self._simulate_acc_len,
-            simulated_correct_len=self._simulated_correct_len,
+            simulated_correct_len=self._simulated_num_correct_drafts,
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
         )
@@ -1115,12 +1119,12 @@ class DSparkWorkerV2(BaseSpecWorker):
         verify = self.target_worker.model_runner.sampling_pipeline.plan_verify(
             batch, watermark_full_mask=False
         )
-        # Simulated acceptance overrides correct_len; the bonus is drawn at that row
-        # with the request's sampling params. SGLANG_SIMULATE_ACC_GREEDY also runs the
-        # draft and accept greedy, on a greedy stand-in for the batch's info.
+        # Simulated acceptance overrides num_correct_drafts; the bonus is drawn at that
+        # row with the request's sampling params. SGLANG_SIMULATE_ACC_GREEDY also runs
+        # the draft and accept greedy, on a greedy stand-in for the batch's info.
         simulate_bonus_sampling_info = None
         if (
-            self._simulated_correct_len is not None
+            self._simulated_num_correct_drafts is not None
             and not sampling_info.facts.all_greedy
         ):
             simulate_bonus_sampling_info = sampling_info
@@ -1191,9 +1195,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         # Must stay ahead of the target verify launch below.
         host_tree = (
-            HostVerifyTree.from_linear_chain(verify_ids_2d)
-            if verify.needs_host_tree
-            else None
+            HostVerifyTree.from_block(verify_ids_2d) if verify.needs_host_tree else None
         )
 
         fold_eligible = (
@@ -1327,7 +1329,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.model_runner.ngram_embedding_manager.update_after_verify(
                 verify_ids_2d=verify_ids_2d,
                 req_pool_indices=batch.req_pool_indices,
-                commit_lens=accept.accept_lens,
+                accept_lens=accept.accept_lens,
             )
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
@@ -1339,8 +1341,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         if sampling_mask_capture is not None:
             logits_output.sampling_mask_output = sampling_mask_capture.build_output(
-                out_tokens=accept.tokens,
-                commit_lens=accept.accept_lens,
+                accept_tokens=accept.tokens,
+                accept_lens=accept.accept_lens,
             )
         relay = self._future_relay_in_graph(
             run_compact=run_compact, folded_accept=graph_accept
@@ -1394,10 +1396,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             draft_block=draft_block,
             sampling_info=sampling_info,
             facts=verify.facts,
-            correct_len=accept.num_correct_drafts,
+            num_correct_drafts=accept.num_correct_drafts,
             cap_trim_lens=accept.cap_trim_lens,
-            bonus=accept.bonus_tokens,
-            commit_lens=accept.accept_lens,
+            bonus_tokens=accept.bonus_tokens,
+            accept_lens=accept.accept_lens,
             verify_token_budget=verify_token_budget,
             req_pool_indices=batch.req_pool_indices,
             verify_tier_num_tokens=int(batch.spec_verify_tier_num_tokens),

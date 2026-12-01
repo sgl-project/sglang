@@ -92,13 +92,13 @@ def _sampling_info(processor, *, greedy, device):
             all_greedy=greedy, any_greedy=greedy, custom_logit_processor=True
         ),
         custom_params=[{"__req__": req}, None],
-        custom_logit_processors={
-            0: ProcessorRows(
+        custom_logit_processors=[
+            ProcessorRows(
                 processor=processor,
-                rows=[0],
-                indices=torch.tensor([0], device=device),
+                rows_host=[0],
+                rows=torch.tensor([0], device=device),
             )
-        },
+        ],
         device=device,
     )
 
@@ -119,7 +119,6 @@ def _verify(batch):
         batch=batch,
         facts=batch.sampling_info.facts,
         watermark=None,
-        watermark_full_mask=True,
     )
 
 

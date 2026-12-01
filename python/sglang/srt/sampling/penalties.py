@@ -84,26 +84,26 @@ def _default_params(capacity: int, device) -> torch.Tensor:
 class PenaltyTables(NamedTuple):
     """One row, or one `params` column, per penalty index."""
 
-    counts: torch.Tensor  # [rows, vocab] int32 output-token counts
-    lens: torch.Tensor  # [rows] int32 output lengths
-    params: torch.Tensor  # [4, rows] int32
-    # [rows, k] int64, padded with vocab_size; empty unless min_new_tokens > 0.
+    counts: torch.Tensor  # [capacity, vocab] int32 output-token counts
+    lens: torch.Tensor  # [capacity] int32 output lengths
+    params: torch.Tensor  # [4, capacity] int32
+    # [capacity, k] int64, padded with vocab_size; empty unless min_new_tokens > 0.
     stop_token_ids: torch.Tensor
 
     @property
-    def frequency(self) -> torch.Tensor:  # [rows] fp32
+    def frequency(self) -> torch.Tensor:  # [capacity] fp32
         return self.params.view(torch.float32)[_FREQUENCY_ROW]
 
     @property
-    def presence(self) -> torch.Tensor:  # [rows] fp32
+    def presence(self) -> torch.Tensor:  # [capacity] fp32
         return self.params.view(torch.float32)[_PRESENCE_ROW]
 
     @property
-    def repetition(self) -> torch.Tensor:  # [rows] fp32
+    def repetition(self) -> torch.Tensor:  # [capacity] fp32
         return self.params.view(torch.float32)[_REPETITION_ROW]
 
     @property
-    def min_new_tokens(self) -> torch.Tensor:  # [rows] int32
+    def min_new_tokens(self) -> torch.Tensor:  # [capacity] int32
         return self.params[_MIN_NEW_TOKENS_ROW]
 
 
@@ -337,7 +337,7 @@ class PenaltyStatePool:
         tables.lens.index_add_(0, indices, weights.sum(dim=1, dtype=torch.int32))
 
 
-class _StepParams(NamedTuple):
+class _PenaltyParams(NamedTuple):
     """Each None when no request of the step uses that penalty."""
 
     frequency: Optional[torch.Tensor]
@@ -346,9 +346,9 @@ class _StepParams(NamedTuple):
     min_new_tokens: Optional[torch.Tensor]
     stop_token_ids: Optional[torch.Tensor]
 
-    def gather(self, indices: torch.Tensor) -> _StepParams:
+    def gather(self, indices: torch.Tensor) -> _PenaltyParams:
         """[n, 1] values, or [n, k] stop ids, of the n rows at `indices`."""
-        return _StepParams(
+        return _PenaltyParams(
             *(
                 None if t is None else t[indices].view(indices.shape[0], -1)
                 for t in self
@@ -394,9 +394,9 @@ class PenaltyRows:
         from the counts at its launch."""
         return dataclasses.replace(self)
 
-    def _params(self, tables: PenaltyTables) -> _StepParams:
+    def _params(self, tables: PenaltyTables) -> _PenaltyParams:
         uses_min_new_tokens = bool(self.kinds & _MIN_NEW_TOKENS)
-        return _StepParams(
+        return _PenaltyParams(
             frequency=tables.frequency if self.kinds & _FREQUENCY else None,
             presence=tables.presence if self.kinds & _PRESENCE else None,
             repetition=tables.repetition if self.kinds & _REPETITION else None,
@@ -504,7 +504,7 @@ class PenaltyRows:
         next_child: Optional[torch.Tensor],
         next_sibling: Optional[torch.Tensor],
         tables: PenaltyTables,
-        params: _StepParams,
+        params: _PenaltyParams,
     ) -> None:
         vocab_size = self.pool.vocab_size
         num_requests = self.penalty_indices.numel()

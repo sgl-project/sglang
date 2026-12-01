@@ -274,10 +274,11 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
     """eagle_sample over the slot's staged inputs with the hooks' local keys."""
     staged = slot.staged
     unused = slot.unused_sampling_tensor
-    # Only the staged tensors change between replays. Keys exclude min-p,
-    # watermark and seeded rounds, and greedy keys read no sampling tensor, so the
-    # remaining fields are empty or None: a reader fails rather than seeing the
-    # capture round's values.
+    # Only the staged tensors change between replays. Post-verify graph
+    # eligibility excludes every stage, seeded, and min-p round, so the slot's
+    # facts hold all that eagle_sample reads; greedy keys read no sampling tensor.
+    # The remaining fields are empty or None: a reader fails rather than seeing
+    # the capture round's values.
     assert slot.facts.all_greedy or "temperatures" in staged
     sampling_info = SimpleNamespace(
         penalties=None,
@@ -310,8 +311,6 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
         req_pool_indices=staged["req_pool_indices"],
         return_logprob=slot.return_logprob,
     )
-    # Post-verify graph eligibility excludes every stage, seeded, and min-p round,
-    # so the slot's facts hold all that eagle_sample reads.
     return eagle_sample(
         verify_view,
         batch,

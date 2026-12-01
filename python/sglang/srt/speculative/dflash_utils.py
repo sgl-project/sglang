@@ -941,10 +941,10 @@ def apply_dflash_simulated_acceptance(
     *,
     candidates: torch.Tensor,
     target_predict: Optional[torch.Tensor],
-    accept_len: torch.Tensor,
-    commit_lens: torch.Tensor,
-    bonus: torch.Tensor,
-    out_tokens: torch.Tensor,
+    num_correct_drafts: torch.Tensor,
+    accept_lens: torch.Tensor,
+    bonus_tokens: torch.Tensor,
+    accept_tokens: torch.Tensor,
     simulate_acc_len: float,
     simulate_acc_method: str,
     simulate_acc_token_mode: str,
@@ -961,10 +961,10 @@ def apply_dflash_simulated_acceptance(
     real_draft_tokens = simulate_acc_token_mode == "real-draft-token"
 
     # sample_simulated_acc_len clamps to [1, block_size].
-    forced_commit_len = sample_simulated_acc_len(
+    forced_num_accept_tokens = sample_simulated_acc_len(
         simulate_acc_len, simulate_acc_method, block_size, generator=generator
     )
-    forced_accept_len = forced_commit_len - 1
+    forced_num_correct_drafts = forced_num_accept_tokens - 1
 
     target_bonus_tokens = None
     if real_draft_tokens and target_predict is None:
@@ -972,39 +972,45 @@ def apply_dflash_simulated_acceptance(
         # argmax; only the forced row of each request is read.
         vocab_size = next_token_logits.shape[-1]
         target_bonus_tokens = sampling_argmax(
-            next_token_logits.view(bs, block_size, vocab_size)[:, forced_accept_len]
+            next_token_logits.view(bs, block_size, vocab_size)[
+                :, forced_num_correct_drafts
+            ]
         )
     elif real_draft_tokens:
-        target_bonus_tokens = target_predict[:, forced_accept_len]
+        target_bonus_tokens = target_predict[:, forced_num_correct_drafts]
 
     if _is_cuda and candidates.is_cuda:
         dflash_simulated_accept(
             candidates=candidates,
             target_bonus_tokens=target_bonus_tokens,
-            forced_num_accept_tokens=forced_commit_len,
-            num_correct_drafts_out=accept_len,
-            num_accept_tokens_out=commit_lens,
-            bonus_tokens_out=bonus,
-            out_tokens=out_tokens,
+            forced_num_accept_tokens=forced_num_accept_tokens,
+            num_correct_drafts_out=num_correct_drafts,
+            num_accept_tokens_out=accept_lens,
+            bonus_tokens_out=bonus_tokens,
+            out_tokens=accept_tokens,
             fixed_token=fixed_token_id,
             prefix_lens=prefix_lens,
             new_seq_lens_out=new_seq_lens,
         )
         return new_seq_lens
 
-    accept_len.fill_(forced_accept_len)
-    commit_lens.fill_(forced_commit_len)
+    num_correct_drafts.fill_(forced_num_correct_drafts)
+    accept_lens.fill_(forced_num_accept_tokens)
 
     if not real_draft_tokens:
-        bonus.fill_(fixed_token_id)
-        out_tokens.fill_(fixed_token_id)
+        bonus_tokens.fill_(fixed_token_id)
+        accept_tokens.fill_(fixed_token_id)
         return None
 
-    out_tokens.zero_()
-    if forced_accept_len > 0:
-        out_tokens[:, :forced_accept_len].copy_(candidates[:, 1:forced_commit_len])
-    bonus.copy_(target_bonus_tokens.to(dtype=bonus.dtype))
-    out_tokens[:, forced_accept_len].copy_(bonus.to(dtype=out_tokens.dtype))
+    accept_tokens.zero_()
+    if forced_num_correct_drafts > 0:
+        accept_tokens[:, :forced_num_correct_drafts].copy_(
+            candidates[:, 1:forced_num_accept_tokens]
+        )
+    bonus_tokens.copy_(target_bonus_tokens.to(dtype=bonus_tokens.dtype))
+    accept_tokens[:, forced_num_correct_drafts].copy_(
+        bonus_tokens.to(dtype=accept_tokens.dtype)
+    )
     return None
 
 
@@ -1226,7 +1232,7 @@ def build_speculative_verify_target_probs(
                     sampling_info.top_ps, draft_token_num, dim=0
                 )
                 scaled_logits = next_token_logits / expanded_temperature
-                if is_cuda() and getattr(sampling_info, "sampling_seeds", None) is None:
+                if is_cuda() and sampling_info.sampling_seeds is None:
                     adjusted_top_ps = _adjust_top_p_for_top_k(
                         topk_logits, scaled_logits, repeated_top_ps[:, None]
                     ).squeeze(-1)
@@ -1263,12 +1269,14 @@ def build_speculative_verify_target_probs(
     return target_probs.view(bs, draft_token_num, -1).contiguous()
 
 
-def commit_accept(candidates, accept_len, bonus_tokens):
-    out_tokens = torch.empty_like(candidates, dtype=torch.int64)
-    out_tokens[:, :-1].copy_(candidates[:, 1:])
-    out_tokens[:, -1].fill_(0)
-    out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus_tokens[:, None])
-    return out_tokens, accept_len.to(torch.int32) + 1
+def block_accept_tokens(candidates, num_correct_drafts, bonus_tokens):
+    accept_tokens = torch.empty_like(candidates, dtype=torch.int64)
+    accept_tokens[:, :-1].copy_(candidates[:, 1:])
+    accept_tokens[:, -1].fill_(0)
+    accept_tokens.scatter_(
+        1, num_correct_drafts.to(torch.int64)[:, None], bonus_tokens[:, None]
+    )
+    return accept_tokens, num_correct_drafts.to(torch.int32) + 1
 
 
 def validate_dflash_request(

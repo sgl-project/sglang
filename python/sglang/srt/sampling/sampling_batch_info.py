@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import dataclasses
-import logging
 import operator
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -27,16 +26,14 @@ if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_params_pool import SamplingRows
 
 
-logger = logging.getLogger(__name__)
-
-
 @dataclasses.dataclass
 class ProcessorRows:
-    """A custom logit processor and the batch rows it applies to."""
+    """A custom logit processor and the batch rows it applies to, on the device
+    (`rows`) and on the host (`rows_host`)."""
 
     processor: CustomLogitProcessor
-    rows: List[int]
-    indices: torch.Tensor
+    rows_host: List[int]
+    rows: torch.Tensor
 
 
 class SamplingFacts(msgspec.Struct, frozen=True):
@@ -126,7 +123,7 @@ class SamplingBatchInfo:
     # The step's grammar objects, None when no request has one (see grammar_mask.py).
     grammars: Optional[List[Optional[BaseGrammarObject]]] = None
     custom_params: Optional[List[Optional[Dict[str, Any]]]] = None
-    custom_logit_processors: Optional[Dict[int, ProcessorRows]] = None
+    custom_logit_processors: Optional[List[ProcessorRows]] = None
     # The watermark rows' seeds and unfinished prefill chunks (see
     # `WatermarkPrefill`), None when no row seeds and every row commits.
     watermark_prefill: Optional[WatermarkPrefill] = None
@@ -190,14 +187,14 @@ class SamplingBatchInfo:
                 if r.custom_logit_processor is not None:
                     rows_by_processor.setdefault(r.custom_logit_processor, []).append(i)
             self.custom_params = [r.sampling_params.custom_params for r in reqs]
-            self.custom_logit_processors = {
-                hash(processor_str): ProcessorRows(
+            self.custom_logit_processors = [
+                ProcessorRows(
                     processor=CustomLogitProcessor.from_str(processor_str),
-                    rows=rows,
-                    indices=async_h2d(rows, dtype=torch.long, device=self.device),
+                    rows_host=rows,
+                    rows=async_h2d(rows, dtype=torch.long, device=self.device),
                 )
                 for processor_str, rows in rows_by_processor.items()
-            }
+            ]
         else:
             self.custom_params = None
             self.custom_logit_processors = None
