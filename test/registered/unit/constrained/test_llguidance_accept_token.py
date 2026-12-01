@@ -8,7 +8,7 @@ import torch
 from llguidance import LLTokenizer, grammar_from
 
 from sglang.srt.constrained.llguidance_backend import GuidanceGrammar
-from sglang.srt.speculative.spec_utils import traverse_tree
+from sglang.srt.sampling.grammar_mask import traverse_tree
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -40,11 +40,8 @@ class TestGuidanceAcceptTokenReject(CustomTestCase):
         grammar.accept_token(self._tok("c"))
 
     def test_traverse_tree_survives_reject_below_root(self):
-        # Verify tree: root -> "a" -> {"x", "b"}. Keep every mask row all-allow so
-        # the matcher, not the parent row, is what rejects "x" (a mask/matcher
-        # desync). The parent "a" then rolls back after its children; before the
-        # fix that rollback raised out of traverse_tree, and the valid sibling
-        # "b" was pruned too.
+        # Tree: root -> "a" -> {"x", "b"}. Mask rows all-allow, so the matcher
+        # (not the parent row) rejects "x"; "a" must still roll back cleanly.
         grammar = self.grammar
         grammar.fill_vocab_mask = lambda vocab_mask, idx: None
         a, x, b = self._tok("a"), self._tok("x"), self._tok("b")
@@ -66,6 +63,35 @@ class TestGuidanceAcceptTokenReject(CustomTestCase):
         # "x" is masked off its parent row; its valid sibling "b" is not.
         self.assertEqual(int(bitmask[1, x // 32] & (1 << (x % 32))), 0)
         self.assertNotEqual(int(bitmask[1, b // 32] & (1 << (b % 32))), 0)
+
+
+class TestGuidanceAcceptEosLiteral(CustomTestCase):
+    """A grammar may end on a literal token that is also an EOS id."""
+
+    def setUp(self):
+        self.tokenizer = LLTokenizer("byte")
+        self.eos = self.tokenizer.eos_tokens[0]
+        self.grammar = GuidanceGrammar(
+            llguidance_tokenizer=self.tokenizer,
+            serialized_grammar=grammar_from(
+                "lark", f'start: "ab" end\nend: <[{self.eos}]>'
+            ),
+        )
+
+    def _accept(self, text):
+        for char in text:
+            self.grammar.accept_token(self.tokenizer.tokenize_str(char)[0])
+
+    def test_closing_eos_literal_terminates(self):
+        self._accept("ab")
+        self.grammar.accept_token(self.eos)
+        self.assertTrue(self.grammar.is_terminated())
+
+    def test_early_eos_literal_is_rejected(self):
+        self._accept("a")
+        with self.assertRaises(ValueError):
+            self.grammar.accept_token(self.eos)
+        self.assertFalse(self.grammar.ll_matcher.is_error())
 
 
 if __name__ == "__main__":

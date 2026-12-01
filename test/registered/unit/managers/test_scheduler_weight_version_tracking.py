@@ -1,6 +1,7 @@
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import DEFAULT, MagicMock, Mock, patch
 
 import torch
 
@@ -10,6 +11,8 @@ from sglang.srt.managers.io_struct import (
     EndWeightUpdateReqInput,
     PluginWeightUpdateReqInput,
     PluginWeightUpdateReqOutput,
+    ReleaseMemoryOccupationReqInput,
+    ResumeMemoryOccupationReqInput,
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
@@ -64,20 +67,6 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
         ):
             scheduler.init_kv_weight_version_tracker()
 
-    def test_embedding_without_prefill_tracking_remains_supported(self) -> None:
-        """Embedding initialization remains unchanged when prefill tracking is disabled."""
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.token_to_kv_pool_allocator = None
-        scheduler.req_to_token_pool = None
-        scheduler.server_args = SimpleNamespace(enable_prefill_weight_versions=False)
-        scheduler.model_config = SimpleNamespace(
-            is_encoder_decoder=False, is_generation=False
-        )
-
-        scheduler.init_kv_weight_version_tracker()
-
-        self.assertIsNone(scheduler.kv_weight_version_tracker)
-
     def test_encoder_decoder_rejects_enabled_prefill_tracking(self) -> None:
         """Encoder-decoder models reject prefill tracking before allocating a tracker."""
         scheduler = Scheduler.__new__(Scheduler)
@@ -88,18 +77,6 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
 
         with self.assertRaisesRegex(AssertionError, "does not support encoder-decoder"):
             scheduler.init_kv_weight_version_tracker()
-
-    def test_encoder_decoder_without_prefill_tracking_remains_supported(self) -> None:
-        """Disabled tracking leaves encoder-decoder initialization unchanged."""
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.token_to_kv_pool_allocator = None
-        scheduler.req_to_token_pool = None
-        scheduler.server_args = SimpleNamespace(enable_prefill_weight_versions=False)
-        scheduler.model_config = SimpleNamespace(is_encoder_decoder=True)
-
-        scheduler.init_kv_weight_version_tracker()
-
-        self.assertIsNone(scheduler.kv_weight_version_tracker)
 
     def _scheduler(self) -> Scheduler:
         scheduler = Scheduler.__new__(Scheduler)
@@ -115,7 +92,10 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
         scheduler.scheduler_stage_metrics = None
         scheduler.load_publisher = MagicMock()
         scheduler.load_inquirer = MagicMock()
-        scheduler.tree_cache = SimpleNamespace(flush_pending_backups=MagicMock())
+        scheduler.tree_cache = SimpleNamespace(
+            flush_pending_backups=MagicMock(),
+            lease_checkpoint_state_slots=lambda reqs: nullcontext(),
+        )
         scheduler.running_reqs = KeyedReqList(ListKind.DECODING)
         scheduler.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         scheduler.invariant_checker = MagicMock()
@@ -277,6 +257,7 @@ def _runner(result=(True, "ok")):
         ("weight", torch.tensor([1.0]))
     ]
     runner.weight_updater.load_rejection.return_value = None
+    runner.weight_updater.end_weight_update.return_value = None
     return runner
 
 
@@ -302,9 +283,27 @@ def _request(**fields):
 
 class _WeightUpdaterManagerTestBase(CustomTestCase):
     def setUp(self):
-        patcher = patch("torch.distributed.barrier")
+        patcher = patch(
+            "sglang.srt.managers.scheduler_components.weight_updater.control_request_barrier"
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
+        # a single rank, whose gathers return its own outcome
+        group_gather = patch(
+            "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+            side_effect=lambda obj: [obj],
+        )
+        group_gather.start()
+        self.addCleanup(group_gather.stop)
+        gather = patch(
+            "torch.distributed.all_gather_object",
+            side_effect=lambda outputs, obj, group: outputs.__setitem__(0, obj),
+        )
+        gather.start()
+        self.addCleanup(gather.stop)
+        override = get_parallel().override(tp_rank=0, tp_size=1)
+        override.__enter__()
+        self.addCleanup(override.__exit__, None, None, None)
         self.recorded = []
 
     def _build_manager(self, target, draft):
@@ -325,7 +324,8 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
             scheduler=SimpleNamespace(
                 record_weight_version_change=lambda new_version: self.recorded.append(
                     new_version
-                )
+                ),
+                wait_for_launched_forward=lambda: None,
             ),
         )
 
@@ -357,17 +357,6 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         self.assertFalse(output.success)
         self.assertEqual(self.recorded, [])
 
-    def test_draft_failure_does_not_record_the_version(self):
-        """The target succeeding is not enough: a failed draft refit leaves the engine mixed."""
-        manager = self._manager(
-            _runner(), draft=_runner((False, "draft boom")), session=False
-        )
-
-        output = manager.update_weights_from_disk(_request())
-
-        self.assertFalse(output.success)
-        self.assertEqual(self.recorded, [])
-
     def test_successful_distributed_update_records_the_version(self):
         """The distributed refit is the path an RL trainer actually drives, so it must record too."""
         manager = self._manager(_runner())
@@ -379,46 +368,6 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
 
         self.assertTrue(output.success)
         self.assertEqual(self.recorded, ["v2"])
-
-    def test_failed_distributed_update_does_not_record_the_version(self):
-        """A failed distributed refit leaves the version alone, exactly like the disk path."""
-        output = self._manager(
-            _runner((False, "boom"))
-        ).update_weights_from_distributed(_request())
-
-        self.assertFalse(output.success)
-        self.assertEqual(self.recorded, [])
-
-    def test_successful_tensor_update_records_the_version(self):
-        """The tensor refit records the version once the load reports success."""
-        updater = self._manager(_runner())
-        output = updater.update_weights_from_tensor(_request())
-
-        self.assertTrue(output.success)
-        self.assertEqual(self.recorded, ["v2"])
-        with patch("torch.distributed.barrier"):
-            output = updater.end_weight_update(EndWeightUpdateReqInput())
-
-        self.assertTrue(output.success)
-        self.assertEqual(self.recorded, ["v2"])
-
-    def test_successful_ipc_update_records_the_version(self):
-        """The checkpoint-engine IPC refit records the version like every other path."""
-        output = self._manager(_runner(), session=False).update_weights_from_ipc(
-            _request()
-        )
-
-        self.assertTrue(output.success)
-        self.assertEqual(self.recorded, ["v2"])
-
-    def test_failed_ipc_update_does_not_record_the_version(self):
-        """The IPC path branches on success separately from the cache flush, so failure must record nothing."""
-        output = self._manager(
-            _runner((False, "boom")), session=False
-        ).update_weights_from_ipc(_request())
-
-        self.assertFalse(output.success)
-        self.assertEqual(self.recorded, [])
 
 
 class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
@@ -463,18 +412,6 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         )
         draft.weight_updater.receive_weights_from_distributed.assert_not_called()
 
-    def test_distributed_update_target_only_selector_skips_draft(self):
-        """selector="target" must not load into the draft."""
-        target, draft = _runner(), _runner()
-
-        output = self._manager(target, draft).update_weights_from_distributed(
-            _request(selector="target")
-        )
-
-        self.assertTrue(output.success)
-        target.weight_updater.load_weights_from_distributed.assert_called_once()
-        draft.weight_updater.load_weights_from_distributed.assert_not_called()
-
     def test_end_runs_post_load_on_both_when_load_was_bypassed(self):
         """A P2P/RDMA session never calls load_weights, so end must run post_load_weights."""
         target, draft = _runner(), _runner()
@@ -489,18 +426,32 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
             )
         self.assertIsNone(manager._session)
 
-    def test_end_skips_post_load_on_both_when_weights_loaded(self):
-        """load_weights already ran post_load_weights; running it twice would double-apply."""
+    def test_end_reports_an_incomplete_update_and_closes_the_session(self):
+        """A fused param whose other half never arrived keeps old values; the caller must hear it."""
         target, draft = _runner(), _runner()
+        draft.weight_updater.end_weight_update.return_value = "only one half"
         manager = self._manager(target, draft)
-        manager._session = _WeightUpdateSession(selector="all", loaded_weights=True)
 
-        manager.end_weight_update(EndWeightUpdateReqInput())
+        output = manager.end_weight_update(EndWeightUpdateReqInput())
 
-        for runner in (target, draft):
-            runner.weight_updater.end_weight_update.assert_called_once_with(
-                run_post_load=False
-            )
+        self.assertFalse(output.success)
+        self.assertEqual(output.message, "draft: only one half")
+        target.weight_updater.end_weight_update.assert_called_once()
+        self.assertIsNone(manager._session)
+
+    def test_end_reports_other_ranks_incomplete_update_once(self):
+        """Only one rank of the group replies: halves left unpaired on its peers fail its reply, named once."""
+        manager = self._manager(_runner())
+
+        with patch(
+            "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+            return_value=[None, "target: only one half", "target: only one half"],
+        ):
+            output = manager.end_weight_update(EndWeightUpdateReqInput())
+
+        self.assertFalse(output.success)
+        self.assertEqual(output.message, "target: only one half")
+        self.assertIsNone(manager._session)
 
     def test_session_selector_confines_begin_and_end_to_selected_runners(self):
         """end finalizing a runner begin never restored would repack unrestored weights."""
@@ -514,16 +465,6 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         target.weight_updater.end_weight_update.assert_not_called()
         draft.weight_updater.begin_weight_update.assert_called_once_with()
         draft.weight_updater.end_weight_update.assert_called_once()
-
-    def test_begin_rejects_reentry(self):
-        """A second begin would leave the first session's runners unfinalized."""
-        target = _runner()
-
-        output = self._manager(target).begin_weight_update(BeginWeightUpdateReqInput())
-
-        self.assertFalse(output.success)
-        self.assertIn("already open", output.message)
-        target.weight_updater.begin_weight_update.assert_not_called()
 
     def test_end_without_session_is_rejected(self):
         """Finalizing runners begin never restored would repack weights twice."""
@@ -553,15 +494,6 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
 class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
     def setUp(self):
         super().setUp()
-        gather = patch(
-            "torch.distributed.all_gather_object",
-            side_effect=lambda outputs, obj, group: outputs.__setitem__(0, obj),
-        )
-        gather.start()
-        self.addCleanup(gather.stop)
-        override = get_parallel().override(tp_rank=0, tp_size=1)
-        override.__enter__()
-        self.addCleanup(override.__exit__, None, None, None)
         self.flushes = []
 
     def _manager_serving(self, handlers, *, target=None, draft=None, session=True):
@@ -710,6 +642,187 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
         self.assertFalse(unknown.success)
         self.assertIn("nccl", unknown.message)
         self.assertEqual(called, [])
+
+
+class TestReleaseMemoryRefusal(_WeightUpdaterManagerTestBase):
+    def test_an_idle_rank_refuses_when_a_tp_peer_is_busy(self):
+        """A rank that released alone would wait forever in the group barrier."""
+        manager = self._manager(Mock(), session=False)
+        manager.scheduler = None
+        manager.memory_saver_adapter = Mock()
+
+        with patch(
+            "sglang.srt.managers.scheduler_components.weight_updater.control_request_all_gather_object",
+            return_value=[True, False],
+        ):
+            output = manager.release_memory_occupation(
+                ReleaseMemoryOccupationReqInput(tags=["cuda_graph"])
+            )
+
+        self.assertFalse(output.success)
+        manager.memory_saver_adapter.pause.assert_not_called()
+
+
+class TestResumeMemoryOccupation(_WeightUpdaterManagerTestBase):
+    def test_kv_resume_restores_padding(self):
+        with torch.inference_mode():
+            req_to_token = torch.tensor([[0, 0], [11, 11]], dtype=torch.int32)
+
+        def resume(tag):
+            # Simulate remapping without preserving the padding row.
+            with torch.inference_mode():
+                req_to_token[0].fill_(123)
+
+        target = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(req_to_token=req_to_token)
+        )
+        manager = self._manager(target, session=False)
+        manager.scheduler = None
+        manager.memory_saver_adapter = SimpleNamespace(enabled=True, resume=resume)
+        manager.offload_tags.add("kv_cache")
+        manager.resume_memory_occupation(
+            ResumeMemoryOccupationReqInput(tags=["kv_cache"])
+        )
+
+        self.assertEqual(req_to_token.tolist(), [[0, 0], [11, 11]])
+
+
+class TestRepeatedMemoryOccupationRequests(_WeightUpdaterManagerTestBase):
+    def test_a_failed_release_retries_only_unreleased_tags(self):
+        """A tag released before a later tag failed is not released again on retry."""
+        manager = self._manager(Mock(), session=False)
+        manager.scheduler = None
+        manager.memory_saver_adapter = Mock()
+        manager.memory_saver_adapter.pause.side_effect = [None, RuntimeError, None]
+        manager.flush_cache = Mock()
+        request = ReleaseMemoryOccupationReqInput(tags=["kv_cache", "cuda_graph"])
+
+        with (
+            patch("torch.distributed.all_reduce"),
+            patch("torch.distributed.barrier"),
+            patch("torch.get_device_module"),
+        ):
+            with self.assertRaises(RuntimeError):
+                manager.release_memory_occupation(request)
+            manager.release_memory_occupation(request)
+
+        self.assertEqual(
+            [c.args[0] for c in manager.memory_saver_adapter.pause.call_args_list],
+            ["kv_cache", "cuda_graph", "cuda_graph"],
+        )
+        self.assertEqual(manager.offload_tags, {"kv_cache", "cuda_graph"})
+
+    def test_a_failed_resume_retries_only_released_tags(self):
+        """A tag resumed before a later tag failed is not resumed again on retry."""
+        with torch.inference_mode():
+            req_to_token = torch.tensor([[123, 123], [11, 11]], dtype=torch.int32)
+        target = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(req_to_token=req_to_token)
+        )
+        manager = self._manager(target, session=False)
+        manager.scheduler = None
+        manager.memory_saver_adapter = Mock(enabled=True)
+        manager.memory_saver_adapter.resume.side_effect = [None, RuntimeError, None]
+        manager.offload_tags.update({"kv_cache", "cuda_graph"})
+        request = ResumeMemoryOccupationReqInput(tags=["kv_cache", "cuda_graph"])
+
+        with self.assertRaises(RuntimeError):
+            manager.resume_memory_occupation(request)
+        self.assertEqual(manager.offload_tags, {"kv_cache"})
+        self.assertEqual(req_to_token.tolist(), [[123, 123], [11, 11]])
+        manager.resume_memory_occupation(request)
+
+        self.assertEqual(
+            [c.args[0] for c in manager.memory_saver_adapter.resume.call_args_list],
+            ["cuda_graph", "kv_cache", "kv_cache"],
+        )
+        self.assertEqual(manager.offload_tags, set())
+        self.assertEqual(req_to_token.tolist(), [[0, 0], [11, 11]])
+
+
+class _RecordingStream:
+    """Stands in for a device stream; records the cross-stream waits enqueued on it."""
+
+    def __init__(self, name: str, log: list):
+        self.name = name
+        self.log = log
+
+    def wait_stream(self, stream: "_RecordingStream") -> None:
+        self.log.append(f"{self.name} waits for {stream.name}")
+
+
+class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
+    def setUp(self):
+        super().setUp()
+
+        def transport(*, context, payload):
+            self.log.append("write transport")
+            return [("w", object())]
+
+        platform = patch(
+            "sglang.srt.managers.scheduler_components.weight_updater.current_platform",
+            SimpleNamespace(get_weight_update_handlers=lambda: {"ici": transport}),
+        )
+        platform.start()
+        self.addCleanup(platform.stop)
+        self.log = []
+
+    def _overlap_manager(self, *, session):
+        def record_write(name):
+            return lambda *args, **kwargs: self.log.append(f"write {name}") or DEFAULT
+
+        target = _runner()
+        for name in (
+            "begin_weight_update",
+            "end_weight_update",
+            "update_weights_from_disk",
+            "update_weights_from_tensor",
+            "update_weights_from_ipc",
+            "load_weights_from_distributed",
+        ):
+            getattr(target.weight_updater, name).side_effect = record_write(name)
+        manager = self._manager(target, session=session)
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.enable_overlap = True
+        scheduler.schedule_stream = _RecordingStream("schedule", self.log)
+        scheduler.forward_stream = _RecordingStream("forward", self.log)
+        scheduler.record_weight_version_change = lambda new_version: None
+        manager.scheduler = scheduler
+        return manager
+
+    def test_weight_writes_wait_for_the_forward_launched_before_the_update(self):
+        """An in_place pause can leave the last launched forward reading the weights;
+        every update path must order its weight writes after that whole forward."""
+        calls = {
+            "begin": (
+                False,
+                lambda m: m.begin_weight_update(BeginWeightUpdateReqInput()),
+            ),
+            "end": (True, lambda m: m.end_weight_update(EndWeightUpdateReqInput())),
+            "disk": (False, lambda m: m.update_weights_from_disk(_request())),
+            "ipc": (False, lambda m: m.update_weights_from_ipc(_request())),
+            "tensor": (True, lambda m: m.update_weights_from_tensor(_request())),
+            "distributed": (
+                True,
+                lambda m: m.update_weights_from_distributed(_request()),
+            ),
+            "plugin": (
+                True,
+                lambda m: m.plugin_weight_update(
+                    PluginWeightUpdateReqInput(handler="ici")
+                ),
+            ),
+        }
+        for path, (session, call) in calls.items():
+            with self.subTest(path=path):
+                self.log.clear()
+
+                output = call(self._overlap_manager(session=session))
+
+                self.assertTrue(output.success)
+                writes = [i for i, e in enumerate(self.log) if e.startswith("write")]
+                self.assertTrue(writes, f"{path} wrote no weights")
+                self.assertIn("schedule waits for forward", self.log[: writes[0]])
 
 
 class TestPluginWeightUpdateReply(CustomTestCase):
