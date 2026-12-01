@@ -219,7 +219,7 @@ class Spec(msgspec.Struct):
     speculative_moe_a2a_backend: A[
         Optional[str],
         Arg(
-            help="Choose the backend for MoE A2A in speculative decoding. Defaults to --moe-a2a-backend, except flashinfer_megamoe defaults the draft to none (draft layers are typically unquantized, which flashinfer_megamoe's global-expert-id dispatch doesn't support). ascend_ops is supported on NPU and uses --moe-ascend-ops-config.",
+            help="Choose the backend for MoE A2A in speculative decoding. Defaults to --moe-a2a-backend, except flashinfer_megamoe defaults the draft to none (draft layers are typically unquantized, which flashinfer_megamoe's global-expert-id dispatch doesn't support). ascend_ops is supported on NPU and inherits --moe-ascend-ops-config unless overridden by --speculative-moe-ascend-ops-config.",
             type_parser=reject_removed_choice("speculative_moe_a2a_backend"),
             choices=[
                 "none",
@@ -236,6 +236,11 @@ class Spec(msgspec.Struct):
             ],
             resolvable=True,
         ),
+    ] = None
+    speculative_moe_ascend_ops_config: A[
+        Optional[str],
+        'JSON overrides for draft ascend_ops, e.g. {"decode":"low_latency"}. '
+        "Unspecified fields inherit --moe-ascend-ops-config.",
     ] = None
     speculative_enable_w4a4_mxfp4_megamoe: A[
         Optional[bool],

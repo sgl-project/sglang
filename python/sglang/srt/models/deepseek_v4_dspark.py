@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import logging
 from contextlib import nullcontext
 from typing import Iterable, List, Optional, Tuple
@@ -71,6 +70,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.dspark_components.dspark_config import (
     builds_confidence_head,
+    deepseek_v4_draft_stage_config,
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
 )
@@ -554,22 +554,6 @@ def build_dspark_v4_confidence_head(
     )
 
 
-def _dspark_stage_config(config: DeepSeekV4Config) -> DeepSeekV4Config:
-    n_routed = int(getattr(config, "dspark_n_routed_experts", 0) or 0)
-    n_active = int(getattr(config, "dspark_num_experts_per_tok", 0) or 0)
-    has_vision = int(getattr(config, "vision_n_layers", 0) or 0) > 0
-    if not (n_routed or n_active or has_vision):
-        return config
-    stage_config = copy.copy(config)
-    if n_routed:
-        stage_config.n_routed_experts = n_routed
-    if n_active:
-        stage_config.num_experts_per_tok = n_active
-    if has_vision:
-        stage_config.vision_n_layers = 0
-    return stage_config
-
-
 class DSparkV4StageMixin:
     def __init__(
         self,
@@ -585,7 +569,7 @@ class DSparkV4StageMixin:
         moe_routed_quant_stream: Optional[torch.cuda.Stream] = None,
     ) -> None:
         super().__init__(
-            config=_dspark_stage_config(config),
+            config=deepseek_v4_draft_stage_config(config),
             layer_id=layer_id,
             quant_config=quant_config,
             prefix=prefix,
@@ -1033,7 +1017,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         loaded_params = set()
 
         weights = _dequant_fp8_wo_a_streaming(weights)
-        n_routed_experts = _dspark_stage_config(self.config).n_routed_experts
+        n_routed_experts = deepseek_v4_draft_stage_config(self.config).n_routed_experts
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE

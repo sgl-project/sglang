@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import logging
 from typing import TYPE_CHECKING, Any, List, Optional
@@ -19,6 +20,7 @@ from sglang.srt.speculative.ragged_verify import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
@@ -179,6 +181,22 @@ def read_draft_checkpoint_config(*, server_args: ServerArgs) -> DSparkDraftConfi
 
         draft_hf_config = configure_minimax_m3_dspark(draft_hf_config)
     return parse_dspark_draft_config(draft_hf_config=draft_hf_config)
+
+
+def deepseek_v4_draft_stage_config(config: DeepSeekV4Config) -> DeepSeekV4Config:
+    n_routed = int(getattr(config, "dspark_n_routed_experts", 0) or 0)
+    n_active = int(getattr(config, "dspark_num_experts_per_tok", 0) or 0)
+    has_vision = int(getattr(config, "vision_n_layers", 0) or 0) > 0
+    if not (n_routed or n_active or has_vision):
+        return config
+    stage_config = copy.copy(config)
+    if n_routed:
+        stage_config.n_routed_experts = n_routed
+    if n_active:
+        stage_config.num_experts_per_tok = n_active
+    if has_vision:
+        stage_config.vision_n_layers = 0
+    return stage_config
 
 
 def checkpoint_bundles_dspark_draft(hf_config: Any) -> bool:

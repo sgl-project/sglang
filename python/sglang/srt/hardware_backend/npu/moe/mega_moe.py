@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from functools import cache
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -21,6 +22,13 @@ if TYPE_CHECKING:
 _BUFFER_NAME = "ascend_ops_mega_moe"
 
 
+class _BufferRegistration(NamedTuple):
+    handle: Any
+    geometry: dict
+    capacity: int
+
+
+@cache
 def _mega_moe_ops():
     """Resolve (mega_moe, get_symm_buffer_for_mega_moe).
 
@@ -41,7 +49,7 @@ def _mega_moe_ops():
     return mega_moe, get_symm_buffer_for_mega_moe
 
 
-def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype):
+def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype, is_arch35):
     """Return the process group's symmetric EP buffer, creating it once.
 
     The provider registers peermem once per process group, so a group owns
@@ -55,30 +63,47 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype):
     if buffer is not None:
         return buffer
 
-    _, get_symm_buffer_for_mega_moe = _mega_moe_ops()
-
     buffers = get_buffer(_BUFFER_NAME, dict)
-    topk = state.topk_ids.shape[1]
+    geometry = dict(
+        num_experts=config.num_experts,
+        num_topk=state.topk_ids.shape[1],
+        hidden=config.hidden_size,
+        intermediate_hidden=config.intermediate_size_per_partition,
+        dispatch_quant_mode=quant_mode,
+        dispatch_quant_out_dtype=quant_dtype,
+    )
     capacity = state.buffer_capacity
-    buffer = buffers.get(state.group)
-    if buffer is None:
+    registered = buffers.get(state.group)
+    if registered is None:
         # The CANN provider looks up an initialized HCCL communicator.
         backend = state.group._get_backend(x.device)
         rank = torch.distributed.get_rank(state.group)
         if not backend.get_hccl_comm_name(rank, init_comm=True):
             raise RuntimeError("Failed to initialize the MegaMoE EP communicator")
-        buffer = get_symm_buffer_for_mega_moe(
+        _, create_buffer = _mega_moe_ops()
+        buffer = create_buffer(
             state.group,
-            num_experts=config.num_experts,
             num_max_tokens_per_rank=capacity,
-            num_topk=topk,
-            hidden=config.hidden_size,
-            intermediate_hidden=config.intermediate_size_per_partition,
             max_recv_token_num=0,
-            dispatch_quant_mode=quant_mode,
-            dispatch_quant_out_dtype=quant_dtype,
+            **geometry,
         )
-        buffers[state.group] = buffer
+        buffers[state.group] = _BufferRegistration(buffer, geometry, capacity)
+    else:
+        buffer = registered.handle
+        capacity_fits = (
+            capacity <= registered.capacity
+            if is_arch35
+            else capacity == registered.capacity
+        )
+        # Arch35 accepts live row counts. Arch22 pads inputs to the registered capacity.
+        if registered.geometry != geometry or not capacity_fits:
+            raise ValueError(
+                "Incompatible MegaMoE buffer on the same EP group: "
+                f"registered {registered.geometry} (capacity {registered.capacity}), "
+                f"requested {geometry} (capacity {capacity}). "
+                "For a speculative draft, select compatible phases with "
+                "--speculative-moe-ascend-ops-config."
+            )
     if dispatcher is not None:
         dispatcher._mega_moe_symm_buffer = buffer
     return buffer
@@ -89,7 +114,7 @@ def destroy_mega_moe_buffers() -> None:
     if buffers:
         torch.npu.synchronize()
         for key in list(buffers):
-            buffers[key].destroy()
+            buffers[key].handle.destroy()
             del buffers[key]
 
 
@@ -302,7 +327,9 @@ def run_mega_moe(
         topk_weights=weights,
         l1_weights=w13,
         l2_weights=w2,
-        sym_buffer=_get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype),
+        sym_buffer=_get_symm_buffer(
+            layer, x, config, state, quant_mode, quant_dtype, is_arch35
+        ),
         l1_weights_sf=s13,
         l2_weights_sf=s2,
         l1_bias=b13,
