@@ -3664,22 +3664,17 @@ class DFlashWorkerV2(BaseSpecWorker):
                     logits_output.next_token_logits
                 )
 
-        def accept_core(logits, info):
-            # Drop the shard here, after run's NaN probe read it: the skip
-            # requires no stage that edits the logits, no logprobs, and no
-            # sampling mask, so nothing after the accept reads it.
-            target_predict = None
-            if argmax_on_shard:
-                target_predict = target_lp.deferred_argmax(logits)
-                logits = logits_output.next_token_logits = None
+        def accept_chain(logits, info):
             return self._accept_block(
                 candidates=draft_tokens,
-                next_token_logits=logits,
+                next_token_logits=None if argmax_on_shard else logits,
                 sampling_info=info,
                 draft_input=draft_input,
                 prefix_lens=prefix_lens,
                 bs=bs,
-                target_predict=target_predict,
+                target_predict=(
+                    target_lp.deferred_argmax(logits) if argmax_on_shard else None
+                ),
                 cutoff_verify_lens=None if layout is None else layout.verify_lens,
             )
 
@@ -3688,8 +3683,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tokens=draft_tokens,
             host_tree=host_tree,
             barrier=grammar_barrier,
-            accept_core=accept_core,
+            accept_core=accept_chain,
         )
+        if argmax_on_shard:
+            # Nothing after the accept reads the shard (`_can_skip_verify_logits`).
+            logits_output.next_token_logits = None
         if self._acceptance_estimator is not None and SIMULATE_ACC_LEN <= 0:
             self._observe_acceptance(
                 correct_len=accept.correct_len,

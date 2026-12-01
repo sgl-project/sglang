@@ -27,16 +27,16 @@ from torch.utils._pytree import tree_flatten, tree_map_only
 from sglang.kernels.ops.memory.small_field_copy import SmallFieldCopyPlan
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
+    STOCK_SPECULATIVE_RUNTIME_HOOKS,
+)
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
+from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.speculative.eagle_utils import eagle_sample
-from sglang.srt.speculative.eagle_worker_common import (
-    STOCK_SPECULATIVE_RUNTIME_HOOKS,
-    PostVerifyGraphAccept,
-)
 
 if TYPE_CHECKING:
     from sglang.kernels.plugin_kernels.nvidia.spec import LocalKeysFn
@@ -51,6 +51,20 @@ _NUM_WARMUP = 2
 _MAX_POST_VERIFY_STATES = 64
 # SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD: a round's inputs and its forced length staged in one launch.
 _ONE_LAUNCH_LOAD = envs.SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD.get()
+
+
+class PostVerifyGraphAccept(TreeAccept, frozen=True, kw_only=True):
+    """A tree accept the post-verify graphs made, with the commit outputs they
+    also computed."""
+
+    new_seq_lens: torch.Tensor
+    bonus_tokens: torch.Tensor
+    prepared_draft_extend_inputs: Optional[tuple]
+
+    def restrict_to_first_row(self, indices: torch.Tensor) -> None:
+        # The graphs replay only rounds no stage edits, and their commit
+        # outputs would not follow the cut.
+        raise AssertionError("a post-verify graph accept is never cut")
 
 
 class EaglePostVerifyGraphs:

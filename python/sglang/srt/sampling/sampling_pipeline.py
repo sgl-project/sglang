@@ -44,7 +44,10 @@ from sglang.srt.sampling.custom_logit_processor import (
     apply_custom_logit_processor,
     first_row_only_indices,
 )
-from sglang.srt.sampling.grammar_mask import apply_grammar_mask
+from sglang.srt.sampling.grammar_mask import (
+    apply_grammar_mask,
+    build_grammar_vocab_mask,
+)
 from sglang.srt.sampling.logit_bias import apply_logit_bias
 from sglang.srt.sampling.verify_accept import VerifyAccept
 from sglang.srt.utils.async_probe import (
@@ -322,19 +325,19 @@ class VerifyStep(msgspec.Struct):
         self,
         logits_output: LogitsProcessorOutput,
         *,
+        draft_tokens: torch.Tensor,
         host_tree: Optional[HostVerifyTree],
         barrier: Optional[Callable[[], None]],
         accept_core: Callable[[torch.Tensor, SamplingBatchInfo], _Accept],
         tree: Optional[EagleVerifyInput] = None,
-        draft_tokens: Optional[torch.Tensor] = None,
         positions: Optional[torch.Tensor] = None,
     ) -> _Accept:
         """A verify after its target forward, in one call; call it after the
         target verify launches, so the host work on `host_tree` overlaps the
-        forward. A tree verify passes its verify input as `tree`, and its
-        `accept_core` returns a `TreeAccept`; a chain verify passes its
-        [bs, width] `draft_tokens` (and `positions` where a watermark may run,
-        which reads them), and its `accept_core` returns a `ChainAccept`.
+        forward. `draft_tokens` is [bs, width]. A tree verify also passes its
+        verify input as `tree`, and its `accept_core` returns a `TreeAccept`; a
+        chain verify passes `positions` where a watermark may run (it reads
+        them), and its `accept_core` returns a `ChainAccept`.
         `accept_core(logits, sampling_info)` is the worker's accept: over the
         stages' output when some stage edits the logits (on the full logits, a
         vocabulary shard gathered first), else over the model's logits
@@ -342,9 +345,6 @@ class VerifyStep(msgspec.Struct):
         maybe_detect_nan(logits_output.next_token_logits, "verify: model logits")
         batch = self.batch
         if host_tree is not None:
-            # Lazy: spec_utils imports the scheduler stack.
-            from sglang.srt.speculative.spec_utils import build_grammar_vocab_mask
-
             if self.facts.grammar:
                 self.grammar_mask = build_grammar_vocab_mask(
                     reqs=batch.reqs,
@@ -361,10 +361,6 @@ class VerifyStep(msgspec.Struct):
         maybe_detect_inf(logits_output.next_token_logits, "verify: target model logits")
         logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
         if self.facts.edits_logits and not batch.forward_mode.is_idle():
-            if tree is not None:
-                draft_tokens = tree.draft_token.reshape(
-                    len(batch.seq_lens), tree.draft_token_num
-                )
             logits, sampling_info = self.adjust(
                 logits_output.gather_vocab_shard(),
                 draft_tokens,

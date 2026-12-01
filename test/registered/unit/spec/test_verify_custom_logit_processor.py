@@ -221,6 +221,9 @@ class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
                 verify_input = _verify_input(layout, kind=kind, bs=2)
                 result = verify.run(
                     logits_output,
+                    draft_tokens=verify_input.draft_token.reshape(
+                        -1, verify_input.draft_token_num
+                    ),
                     tree=verify_input,
                     host_tree=_host_tree(layout, 2),
                     barrier=None,
