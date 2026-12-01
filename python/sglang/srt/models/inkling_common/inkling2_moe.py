@@ -208,10 +208,14 @@ class Inkling2Experts(nn.Module):
                 weight_reorder, scale_reorder = inkling2_moe_hip.mfma_reorders(shape)
                 loader = partial(loader, reorder=weight_reorder)
             if nvfp4 and self.tp_size != 1:
+                hint = (
+                    " (unset SGLANG_OPT_INKLING2_MOE_TP)"
+                    if envs.SGLANG_OPT_INKLING2_MOE_TP.get()
+                    else ""
+                )
                 raise ValueError(
                     "NVFP4 experts require expert parallelism so activation scales "
-                    "cover each expert's full input width (unset "
-                    "SGLANG_OPT_INKLING2_MOE_TP)"
+                    "cover each expert's full input width" + hint
                 )
             block_size = 16 if nvfp4 else 32
             if quantized and shape[-1] % block_size:
