@@ -189,7 +189,10 @@ class TestMooncakeAbortNotification(
     def test_partial_chunk_preserves_non_shutdown_room_marker(self):
         manager = _manager()
         self._prepare_worker(manager)
-        self._run_worker(manager, _chunk())
+        queue = MagicMock(get=MagicMock(side_effect=[_chunk(), None]))
+        manager.transfer_worker(queue, MagicMock())
+        manager.send_kvcache.assert_called_once()
+        self.assertEqual(manager.request_status[ROOM], KVPoll.WaitingForInput)
         self.assertIn(ROOM, manager.transfer_infos)
         self.assertIn(ROOM, manager._staging_outstanding)
         self.assertEqual(manager._staging_outstanding[ROOM], 0)
