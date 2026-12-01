@@ -201,3 +201,97 @@ def test_native_config_delegates_source_binding_to_sdk(monkeypatch, tmp_path, ro
     result = ConfigManager.get_inference_time_predictor(None, None, None)
     assert result["native_source_binding"] is resolved
     assert calls == [(binding, {"base_dir": tmp_path})]
+
+
+def native_config(monkeypatch, **fields):
+    from sglang_simulator.simulation.manager.config import ConfigManager
+
+    monkeypatch.setattr(
+        ConfigManager,
+        "_raw_config",
+        {"predictor": {"name": "simopus", "native_capture_profile": {}, **fields}},
+    )
+    return ConfigManager
+
+
+def test_native_config_hands_the_way_prompts_arrive_to_the_provider(monkeypatch):
+    from sglang_simulator.time_predictor import simopus_dspark
+
+    config = native_config(monkeypatch, prompt_kernel_source="sglang_generate")
+    monkeypatch.setattr(
+        simopus_dspark, "SimOpusDSparkTimePredictor", lambda *a, **kw: kw
+    )
+    result = config.get_inference_time_predictor(None, None, None)
+    assert result["prompt_kernel_source"] == "sglang_generate"
+
+
+def test_native_config_refuses_an_unknown_way_prompts_arrive(monkeypatch):
+    config = native_config(monkeypatch, prompt_kernel_source="sglang_text")
+    with pytest.raises(ValueError, match="prompt_kernel_source"):
+        config.get_inference_time_predictor(None, None, None)
+
+
+def prompt_predictor(monkeypatch, prompt_kernel_source, server_prompt):
+    """The provider of a run as far as its prompt time reads it."""
+    from sglang_simulator.time_predictor import simopus_sdk
+
+    monkeypatch.setattr(
+        simopus_sdk, "load_sdk", lambda: (None, NS(ServerPrompt=server_prompt))
+    )
+    predictor = SimOpusDSparkTimePredictor.__new__(SimOpusDSparkTimePredictor)
+    predictor._prompt_kernel_source = prompt_kernel_source
+    predictor._database = "the PerfDB of the run"
+    predictor._identity = {"model_id": "deepseek-ai/DeepSeek-V4.1-Flash"}
+    return predictor
+
+
+def test_prompt_time_is_the_stored_cost_of_the_way_the_run_sends_prompts(monkeypatch):
+    calls = []
+
+    class ServerPrompt:
+        def __init__(self, name, **key):
+            calls.append((name, key))
+
+        def query(self, database):
+            calls.append(database)
+            return 3.5
+
+    predictor = prompt_predictor(monkeypatch, "sglang_chat", ServerPrompt)
+    assert predictor.predict_prompt_ms(2, 4096) == 3.5
+    assert calls == [
+        (
+            "prompt",
+            dict(
+                model_path="deepseek-ai/DeepSeek-V4.1-Flash",
+                kernel_source="sglang_chat",
+                batch_size=2,
+                seq_len=4096,
+            ),
+        ),
+        "the PerfDB of the run",
+    ]
+
+
+def test_run_that_does_not_say_how_prompts_arrive_holds_no_request(monkeypatch):
+    def unexpected(*args, **kwargs):
+        raise AssertionError("a run without the key reads no prompt cost")
+
+    predictor = prompt_predictor(monkeypatch, None, unexpected)
+    assert predictor.predict_prompt_ms(2, 4096) == 0.0
+
+
+def test_missing_prompt_rows_fail_the_prediction(monkeypatch):
+    class Missing(RuntimeError):
+        code = "perf_data_not_available"
+
+    class ServerPrompt:
+        def __init__(self, name, **key):
+            pass
+
+        def query(self, database):
+            raise Missing("no prompt reached it as sglang_chat")
+
+    predictor = prompt_predictor(monkeypatch, "sglang_chat", ServerPrompt)
+    with pytest.raises(PredictorError) as error:
+        predictor.predict_prompt_ms(2, 4096)
+    assert error.value.code == "perf_data_not_available"

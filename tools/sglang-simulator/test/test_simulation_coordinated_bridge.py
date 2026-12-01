@@ -926,3 +926,121 @@ def test_invalid_batch_duration_fails_without_committing_result(harness, duratio
         )
     assert processed == []
     assert harness.bridge.clock.now_ns == 0
+
+
+MS = 1_000_000  # nanoseconds
+
+
+def hold_prompts(harness, predict_prompt_ms):
+    """Give the bridge the time a server needs for prompts before its scheduler."""
+    harness.close()
+    harness.bridge = CoordinatedScheduler(
+        scheduler=harness.scheduler,
+        endpoint=harness.endpoint,
+        predict_prompt_ms=predict_prompt_ms,
+    )
+
+
+def test_prompt_alone_is_schedulable_after_its_row(harness):
+    # The request of the harness has three prompt tokens.
+    hold_prompts(harness, lambda *shape: {(1, 3): 2.0}[shape])
+    harness.bridge.clock.accept_ready(Ready("run", 0, [Submit(rid(1))]))
+    harness.send_payload(rid(1))
+    assert harness.receive() == []
+    # The driver registered no timer: the idle scheduler goes to the release.
+    harness.bridge.on_idle()
+    assert harness.bridge.clock.now_ns == 2 * MS
+    assert [request.rid for request in harness.receive()] == [rid(1)]
+
+
+def test_prompts_arriving_together_are_schedulable_after_the_row_of_two(harness):
+    hold_prompts(harness, lambda batch_size, seq_len: {1: 2.0, 2: 6.0}[batch_size])
+    harness.bridge.clock.accept_ready(Ready("run", 0, [Submit(rid(1)), Submit(rid(2))]))
+    harness.send_payload(rid(1))
+    harness.send_payload(rid(2))
+    assert harness.receive() == []
+    harness.bridge.on_idle()
+    assert harness.bridge.clock.now_ns == 6 * MS
+    assert [request.rid for request in harness.receive()] == [rid(1), rid(2)]
+
+
+def test_prompt_arriving_during_a_handling_slows_it(harness):
+    row = {1: 2.0, 2: 6.0}  # milliseconds for one prompt, and for two side by side
+    hold_prompts(harness, lambda batch_size, seq_len: row[batch_size])
+    arrival = 1 * MS  # of the second prompt, when the first is half-way
+    # The first did arrival / row[1] of its handling alone, the rest beside the second.
+    first = arrival + (1 - arrival / (row[1] * MS)) * row[2] * MS
+    # The second did (first - arrival) / row[2] beside the first, the rest alone.
+    second = first + (1 - (first - arrival) / (row[2] * MS)) * row[1] * MS
+
+    def driver(control):
+        control.send(
+            encode_message(Ready("run", 0, [Submit(rid(1))], next_wakeup_ns=arrival))
+        )
+        harness.send_payload(rid(1))
+        assert decode_grant(control.recv()).now_ns == arrival
+        control.send(encode_message(Ready("run", 1, [Submit(rid(2))])))
+        harness.send_payload(rid(2))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(harness.run_driver, driver)
+        assert harness.receive() == []
+        harness.bridge.on_idle()  # The driver's timer comes before the release.
+        assert harness.receive() == []
+        harness.bridge.on_idle()
+        assert harness.bridge.clock.now_ns == first
+        assert [request.rid for request in harness.receive()] == [rid(1)]
+        harness.bridge.on_idle()
+        assert harness.bridge.clock.now_ns == second
+        assert [request.rid for request in harness.receive()] == [rid(2)]
+        future.result(timeout=3)
+
+
+def test_cancel_drops_a_prompt_in_handling(harness):
+    hold_prompts(harness, lambda batch_size, seq_len: 2.0)
+
+    def driver(control):
+        control.send(
+            encode_message(Ready("run", 0, [Submit(rid(1))], next_wakeup_ns=MS))
+        )
+        harness.send_payload(rid(1))
+        assert decode_grant(control.recv()).now_ns == MS
+        control.send(encode_message(Ready("run", 1, [Cancel(rid(1))], finished=True)))
+        cancelled = decode_grant(control.recv())
+        assert [(event.kind, event.at_ns) for event in cancelled.terminals] == [
+            ("CANCELLED", MS)
+        ]
+        control.send(encode_message(Ready("run", 2, [], finished=True)))
+        return decode_grant(control.recv())
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(harness.run_driver, driver)
+        assert harness.receive() == []
+        harness.bridge.on_idle()
+        assert harness.receive() == []
+        final = future.result(timeout=3)
+    assert final.status == "FINISHED"
+    assert final.now_ns == MS
+    assert harness.scheduler.payload_aborts == [(rid(1), rid(1))]
+
+
+def test_time_to_the_first_token_of_a_held_request_counts_from_its_arrival(harness):
+    hold_prompts(harness, lambda batch_size, seq_len: 2.0)
+
+    def driver(control):
+        control.send(encode_message(Ready("run", 0, [Submit(rid(1))])))
+        harness.send_payload(rid(1))
+        decode_grant(control.recv())
+        control.send(encode_message(Ready("run", 1, [], finished=True)))
+        return decode_grant(control.recv())
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(harness.run_driver, driver)
+        assert harness.receive() == []
+        harness.bridge.on_idle()
+        harness.receive()
+        harness.process([NativeRequest(rid(1))], 10, [])
+        assert harness.receive() == []
+        assert future.result(timeout=3).status == "FINISHED"
+    stats = request_stats_manager.get_req_stats(rid(1))
+    assert stats.gen_token_latencies == [(2 * MS + 10) / 1e9]

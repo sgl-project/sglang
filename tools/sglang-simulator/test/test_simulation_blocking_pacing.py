@@ -133,7 +133,7 @@ def test_coordinator_wall_budget_reaches_installed_scheduler_hook(
     monkeypatch.setattr(scheduler, "validate_required_class_hooks", lambda: None)
     for getter in ("get_model_info", "get_accelerator_info", "get_scheduler_config"):
         monkeypatch.setattr(scheduler.ConfigManager, getter, lambda: object())
-    predictor = object()
+    predictor = SimpleNamespace(predict_prompt_ms=object())
     monkeypatch.setattr(
         scheduler.ConfigManager, "get_inference_time_predictor", lambda *args: predictor
     )
@@ -154,6 +154,7 @@ def test_coordinator_wall_budget_reaches_installed_scheduler_hook(
         instance = type(native)()
         pending_work = constructed[0].pop("pending_work")
         assert callable(pending_work) and pending_work() is False
+        assert constructed[0].pop("predict_prompt_ms") is predictor.predict_prompt_ms
         assert constructed == [
             {
                 "scheduler": instance,

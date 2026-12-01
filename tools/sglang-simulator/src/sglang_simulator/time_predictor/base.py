@@ -101,6 +101,13 @@ class InferTimePredictor(ABC):
         # Return the inference time in seconds. Return a negative value if an exception occurs (e.g., out of memory).
         pass
 
+    def predict_prompt_ms(self, batch_size: int, seq_len: int) -> float:
+        """Return the milliseconds a server needs for ``batch_size`` prompts of
+        ``seq_len`` tokens, handled side by side, before its scheduler has the last
+        of their requests. A provider that does not model it holds no request.
+        """
+        return 0.0
+
     def get_metrics(self) -> dict:
         """Return predictor-specific metrics for the current profile interval."""
         return {}

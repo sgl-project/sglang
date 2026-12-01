@@ -307,11 +307,22 @@ class ConfigManager:
                     "native_cost_evidence_path",
                     "output_token_id",
                     "model_config_root",
+                    "prompt_kernel_source",
                 }
                 unknown = sorted(predictor_config.keys() - fields)
                 if unknown:
                     raise ValueError(
                         "unknown native SimOpus fields: " + ", ".join(unknown)
+                    )
+                # How the client of the run sends its prompts. A run that does
+                # not say it holds no request before the scheduler.
+                if predictor_config.get("prompt_kernel_source") not in (
+                    None,
+                    "sglang_chat",
+                    "sglang_generate",
+                ):
+                    raise ValueError(
+                        "prompt_kernel_source must be sglang_chat or sglang_generate"
                     )
                 options = {
                     key: value

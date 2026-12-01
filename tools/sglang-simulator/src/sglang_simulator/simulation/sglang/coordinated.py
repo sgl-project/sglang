@@ -132,6 +132,12 @@ class CoordinatedScheduler:
 
     One instance lives in the scheduler process. A server handles one coordinated
     run, including its warmup; restarting it gives the next run a clean cache.
+
+    A server handles a prompt before its scheduler has the request. An admitted
+    request is in handling until then. ``predict_prompt_ms(count, tokens)`` is the
+    time ``count`` equal prompts of ``tokens`` tokens need side by side, so with
+    ``count`` prompts in handling a prompt does ``1 / predict_prompt_ms(count, its
+    tokens)`` of its handling in a millisecond.
     """
 
     def __init__(
@@ -141,12 +147,17 @@ class CoordinatedScheduler:
         endpoint: str,
         timeout_s: float = 30.0,
         pending_work: Callable[[], bool] | None = None,
+        predict_prompt_ms: Callable[[int, int], float] = lambda count, tokens: 0.0,
     ):
         endpoint = validate_coordinator_endpoint(endpoint)
         # Model defaults can resolve cadence absent from the raw launch arguments.
         _validate_prefill_cadence_runtime(scheduler)
         self.scheduler = scheduler
         self._pending_work = pending_work
+        self._predict_prompt_ms = predict_prompt_ms
+        # [request, share of its handling still to do, nanoseconds of its whole
+        # handling with the prompts in handling now], counted to the clock's time.
+        self._handling = []
         self.clock = Coordinator()
         self.timeout_s = timeout_s
         self._closed = False
@@ -407,6 +418,7 @@ class CoordinatedScheduler:
         self._aborts.clear()
 
     def _match_payloads(self) -> None:
+        arrived = False
         for rid in self.clock.pending_rids:
             if rid not in self._payloads:
                 break
@@ -418,7 +430,51 @@ class CoordinatedScheduler:
             stats.created_time = stats.queue_start = stats.last_event_time = (
                 self.clock.now_ns / 1e9
             )
-            self._pending.append(req)
+            self._handling.append([req, 1.0, 0])
+            arrived = True
+        if arrived:
+            self._price_handling()
+            self._handle_to(self.clock.now_ns)
+
+    def _price_handling(self) -> None:
+        """Ask what the prompts in handling cost now that one arrived or left."""
+        count = len(self._handling)
+        for item in self._handling:
+            duration = self._predict_prompt_ms(count, len(item[0].input_ids))
+            if not math.isfinite(duration) or duration < 0:
+                raise ProtocolError(f"invalid predicted prompt time: {duration}")
+            item[2] = round(duration * 1e6)
+
+    def _next_release_ns(self) -> int | None:
+        """The time the first prompt in handling ends, if none arrives or leaves."""
+        if not self._handling:
+            return None
+        return self.clock.now_ns + math.ceil(
+            min(left * cost_ns for _, left, cost_ns in self._handling)
+        )
+
+    def _handle_to(self, now_ns: int) -> None:
+        """Count the handling from the clock's time to ``now_ns``.
+
+        A prompt whose handling ended is schedulable, in the order of arrival
+        among those that end together.
+        """
+        handled_ns = self.clock.now_ns
+        while self._handling:
+            left_ns = [left * cost_ns for _, left, cost_ns in self._handling]
+            step_ns = min(math.ceil(min(left_ns)), now_ns - handled_ns)
+            handled_ns += step_ns
+            kept = []
+            for item, left in zip(self._handling, left_ns, strict=True):
+                if left <= step_ns:
+                    self._pending.append(item[0])
+                else:
+                    item[1] -= step_ns / item[2]
+                    kept.append(item)
+            if len(kept) == len(self._handling):
+                return  # ``now_ns`` comes before the next prompt ends.
+            self._handling = kept
+            self._price_handling()
 
     def _has_native_work(self) -> bool:
         # Cancellation is logically terminal before native decode/chunked cleanup.
@@ -442,6 +498,13 @@ class CoordinatedScheduler:
             else:
                 kept.append(req)
         self._pending = kept
+        for item in self._handling:
+            if item[0].rid == rid:
+                self._abort_payload(item[0])
+                self._handling.remove(item)
+                self._price_handling()
+                self._handle_to(self.clock.now_ns)
+                break
         self._cancel_cleanup.add(rid)
         if self._batch is None:
             self._cleanup_cancelled()
@@ -469,6 +532,7 @@ class CoordinatedScheduler:
     def _advance(self, now_ns: int) -> None:
         if now_ns > self.clock.now_ns:
             self._zero_time_rounds = 0
+        self._handle_to(now_ns)
         self.clock.advance(now_ns)
         StateManager.set_global_clock(now_ns / 1e9)
 
@@ -549,8 +613,16 @@ class CoordinatedScheduler:
                 # Native countdown passes consume no modeled forward time. Let
                 # the next receive/schedule pass run before any driver timer.
                 return
-            if self.clock.next_wakeup_ns is not None:
-                self._advance(self.clock.next_wakeup_ns)
+            release_ns = self._next_release_ns()
+            wakeup_ns = self.clock.next_wakeup_ns
+            if release_ns is not None and (
+                wakeup_ns is None or release_ns <= wakeup_ns
+            ):
+                # Nothing runs: the next event is a prompt whose handling ends.
+                # The next receive pass takes its request.
+                self._advance(release_ns)
+            elif wakeup_ns is not None:
+                self._advance(wakeup_ns)
                 self._grant()
             elif self.clock.open_rids:
                 raise ProtocolError(

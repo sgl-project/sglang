@@ -45,8 +45,10 @@ class SimOpusDSparkTimePredictor(InferTimePredictor):
         native_cost_evidence_path=None,
         output_token_id=1,
         model_config_root=None,
+        prompt_kernel_source=None,
     ):
         super().__init__(model, hw, config)
+        self._prompt_kernel_source = prompt_kernel_source
         _require(
             model_id == "deepseek-ai/DeepSeek-V4.1-Flash",
             "native route requires V4.1 Flash",
@@ -248,6 +250,7 @@ class SimOpusDSparkTimePredictor(InferTimePredictor):
                 getattr(error, "code", "provider_initialization_failed"),
                 "native SimOpus initialization refused",
             ) from error
+        self._database = database
         self._identity = dict(
             model_id=model_id,
             model_revision=model_revision,
@@ -269,6 +272,33 @@ class SimOpusDSparkTimePredictor(InferTimePredictor):
             "unsupported_execution_profile",
             "native timing requires its worker stage result",
         )
+
+    def predict_prompt_ms(self, batch_size, seq_len):
+        """Read the stored cost of the prompts as the client of the run sends them.
+
+        ``prompt_kernel_source`` says how: ``sglang_chat`` or ``sglang_generate``.
+        A run that does not say it holds no request before the scheduler.
+        """
+        if self._prompt_kernel_source is None:
+            return 0.0
+        from sglang_simulator.time_predictor.simopus_sdk import load_sdk
+
+        try:
+            _, sdk = load_sdk()
+            return float(
+                sdk.ServerPrompt(
+                    "prompt",
+                    model_path=self._identity["model_id"],
+                    kernel_source=self._prompt_kernel_source,
+                    batch_size=batch_size,
+                    seq_len=seq_len,
+                ).query(self._database)
+            )
+        except Exception as error:
+            raise PredictorError(
+                getattr(error, "code", "prediction_failed"),
+                f"SimOpus prompt time failed: {error}",
+            ) from error
 
     def get_metrics(self):
         runtime = self.dspark_runtime

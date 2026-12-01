@@ -635,6 +635,9 @@ class C_SchedulerHook(BaseHook):
                         pending_work=lambda: _has_pending_dspark_work(
                             self, C_SchedulerHook.INFERENCE_PREDICTOR
                         ),
+                        predict_prompt_ms=(
+                            C_SchedulerHook.INFERENCE_PREDICTOR.predict_prompt_ms
+                        ),
                     )
             except Exception as e:
                 logger.error(
