@@ -32,6 +32,7 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 _CPU = LinearAttnPlatformFacts(
     is_cuda=False,
     is_npu=False,
+    has_flashinfer=False,
     device_capability=None,
     cuda_version=None,
     flashinfer_gdn_prefill_available=lambda: False,

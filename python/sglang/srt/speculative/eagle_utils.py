@@ -32,7 +32,7 @@ from sglang.srt.layers.sampling_renorm import (
 )
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_platform, get_spec
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
     key_splits,
@@ -666,7 +666,7 @@ def _can_use_sparse_uno_tree_target_sampling(
     max_top_k: Optional[int],
     sampling_info: SamplingBatchInfo,
 ) -> bool:
-    if max_top_k is None:
+    if max_top_k is None or not get_platform().has_flashinfer:
         return False
 
     from sglang.srt.speculative.uno_utils import _SPARSE_TOP_K_LIMIT
@@ -707,7 +707,11 @@ def compact_verify_max_top_k(batch: ScheduleBatch) -> Optional[int]:
     """The support for eagle_sample's compact top-k branch under
     SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING, or None for the dense branch: every
     request must sample with a finite top-k within the compact limit."""
-    if not _COMPACT_VERIFY_SAMPLING or batch.forward_mode.is_idle():
+    if (
+        not _COMPACT_VERIFY_SAMPLING
+        or not get_platform().has_flashinfer
+        or batch.forward_mode.is_idle()
+    ):
         return None
     from sglang.srt.speculative.uno_utils import _SPARSE_TOP_K_LIMIT
 

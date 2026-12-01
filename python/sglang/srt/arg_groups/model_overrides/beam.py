@@ -40,6 +40,7 @@ def _beam_overrides(server_args: Any, hf_config: Any) -> dict:
     if (
         is_attention_backend_not_set(cfg)
         and not deterministic
+        and get_platform().has_flashinfer
         and (
             get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_sm120
         )
@@ -63,6 +64,7 @@ def _beam_overrides(server_args: Any, hf_config: Any) -> dict:
         quantization = quant_config.get("quant_algo")
     if (
         quantization in ("modelopt_fp4", "NVFP4")
+        and get_platform().has_flashinfer
         and cfg.moe_runner_backend == "auto"
         and cfg.moe_a2a_backend == "none"
     ):

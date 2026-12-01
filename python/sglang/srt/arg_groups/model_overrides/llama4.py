@@ -21,7 +21,7 @@ def _llama4_overrides(server_args: Any, hf_config: Any) -> dict:
     overrides: Dict[str, Any] = {}
     # Auto-select attention backend for Llama4 if not specified
     if cfg.attention_backend is None:
-        if get_platform().is_sm100:
+        if get_platform().is_sm100 and get_platform().has_flashinfer:
             backend, platform = "trtllm_mha", "sm100"
         elif get_platform().is_sm90:
             backend, platform = "fa3", "sm90"
@@ -35,7 +35,11 @@ def _llama4_overrides(server_args: Any, hf_config: Any) -> dict:
             f"Use {backend} as attention backend on {platform} for Llama4 model"
         )
         overrides["attention_backend"] = backend
-    if get_platform().is_sm100 and cfg.moe_runner_backend == "auto":
+    if (
+        get_platform().is_sm100
+        and get_platform().has_flashinfer
+        and cfg.moe_runner_backend == "auto"
+    ):
         if cfg.quantization in {"fp8", "modelopt_fp8"}:
             overrides["moe_runner_backend"] = "flashinfer_trtllm"
             logger.info(

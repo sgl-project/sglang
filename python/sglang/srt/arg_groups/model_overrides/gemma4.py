@@ -48,7 +48,11 @@ def _gemma4_default_attention_backend(is_diffusion: bool) -> str:
         return "triton"
     if current_platform.is_out_of_tree():
         return current_platform.get_default_attention_backend()
-    return "trtllm_mha" if get_platform().is_sm100 else "triton"
+    return (
+        "trtllm_mha"
+        if get_platform().is_sm100 and get_platform().has_flashinfer
+        else "triton"
+    )
 
 
 @_register_for(
@@ -77,7 +81,11 @@ def _gemma4_overrides(server_args: Any, hf_config: Any) -> dict:
         cfg.prefill_attention_backend is None or cfg.decode_attention_backend is None
     ):
         overrides["attention_backend"] = _gemma4_default_attention_backend(is_diffusion)
-    if get_platform().is_sm100 and cfg.moe_runner_backend == "auto":
+    if (
+        get_platform().is_sm100
+        and get_platform().has_flashinfer
+        and cfg.moe_runner_backend == "auto"
+    ):
         if model_config_of(server_args).quantization == "modelopt_fp4":
             overrides["quantization"] = "modelopt_fp4"
             overrides["moe_runner_backend"] = "flashinfer_trtllm"

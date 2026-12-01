@@ -84,7 +84,7 @@ from sglang.srt.models.hunyuan_v4 import (
 )
 from sglang.srt.models.hunyuan_v4_vl import HYV4VisionTransformer
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_parallel, get_platform, get_spec
 from sglang.srt.utils import BumpAllocator
 
 logger = logging.getLogger(__name__)
@@ -648,6 +648,9 @@ def _topk(logits: torch.Tensor, k: int):
     if logits.shape[1] <= k:
         idx = torch.arange(logits.shape[1], device=logits.device)
         return logits, idx.expand(logits.shape[0], -1).contiguous()
+    if not get_platform().has_flashinfer:
+        return torch.topk(logits, k, sorted=False)
+
     import flashinfer
 
     return flashinfer.top_k(logits, k)

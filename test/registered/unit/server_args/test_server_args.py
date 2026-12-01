@@ -203,6 +203,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
         self,
         *,
         platform="blackwell",
+        flashinfer=True,
         checkpoint="modelopt_fp4",
         arch="MuseSparkForConditionalGeneration",
         draft_arch="DFlash2DraftModel",
@@ -233,6 +234,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
             patch.dict(os.environ),
             override_platform(
                 is_cuda=platform != "amd",
+                has_flashinfer=flashinfer and platform != "amd",
                 is_hip=platform == "amd",
                 is_sm100=platform == "blackwell",
                 is_sm90=platform == "hopper",
@@ -278,6 +280,9 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
 
     def test_megamoe_conditions_and_opt_out(self):
         self.assertTrue(self.resolve().enable_megamoe_for_layernorm_sp)
+        without_flashinfer = self.resolve(flashinfer=False)
+        self.assertFalse(without_flashinfer.enable_megamoe_for_layernorm_sp)
+        self.assertEqual(without_flashinfer.moe_runner_backend, "auto")
         self.assertTrue(
             self.resolve(disaggregation_mode="prefill").enable_megamoe_for_layernorm_sp
         )
@@ -422,6 +427,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                     with (
                         override_platform(
                             is_cuda=True,
+                            has_flashinfer=True,
                             is_hip=False,
                             is_sm100=platform == "blackwell",
                             is_sm90=platform == "hopper",
@@ -1221,7 +1227,7 @@ class TestPrepareServerArgs(CustomTestCase):
             handle_moe_kernel_config(args)
             return args
 
-        with override_platform(is_sm120=True):
+        with override_platform(is_sm120=True, has_flashinfer=True):
             for kwargs, backend, explicit in (
                 (dict(quantization="modelopt_fp4"), "flashinfer_cutlass", False),
                 (
@@ -1273,7 +1279,7 @@ class TestPrepareServerArgs(CustomTestCase):
 
         fp4 = dict(quantization="modelopt_fp4")
         explicit_cutlass = dict(fp4, moe_runner_backend="flashinfer_cutlass")
-        with override_platform(is_sm120=True):
+        with override_platform(is_sm120=True, has_flashinfer=True):
             for kwargs, draft_backend, explicit in (
                 (explicit_cutlass, "flashinfer_cutlass", True),
                 (

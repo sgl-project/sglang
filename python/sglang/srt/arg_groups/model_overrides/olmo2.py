@@ -17,7 +17,11 @@ def _olmo2_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
     overrides: Dict[str, Any] = {}
     if cfg.attention_backend is None:
-        if get_platform().is_cuda and get_platform().is_sm100:
+        if (
+            get_platform().is_cuda
+            and get_platform().is_sm100
+            and get_platform().has_flashinfer
+        ):
             overrides["attention_backend"] = "trtllm_mha"
         elif get_platform().is_cuda and 80 <= get_platform().device_sm < 100:
             overrides["attention_backend"] = "fa3"

@@ -32,6 +32,7 @@ def _mimo_v2_overrides(server_args: Any, hf_config: Any) -> dict:
     # using the routed-expert layout already resolved by ModelConfig.
     if (
         get_platform().is_sm100
+        and get_platform().has_flashinfer
         and cfg.moe_runner_backend == "auto"
         and get_quantization_config(hf_config) == "fp8"
     ):

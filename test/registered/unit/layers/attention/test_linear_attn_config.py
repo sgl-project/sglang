@@ -141,6 +141,7 @@ class TestModelExecutionConfigs(CustomTestCase):
         sm100 = LinearAttnPlatformFacts(
             is_cuda=True,
             is_npu=False,
+            has_flashinfer=True,
             device_capability=(10, 0),
             cuda_version="13.0",
             flashinfer_gdn_prefill_available=lambda: True,

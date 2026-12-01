@@ -193,6 +193,7 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             platform=LinearAttnPlatformFacts(
                 is_cuda=cuda,
                 is_npu=False,
+                has_flashinfer=True,
                 device_capability=capability if cuda else None,
                 cuda_version=cuda_version,
                 flashinfer_gdn_prefill_available=lambda: flashinfer_available,

@@ -84,6 +84,7 @@ class LinearAttnPlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
 
     is_cuda: bool
     is_npu: bool
+    has_flashinfer: bool
     device_capability: Optional[tuple[int, int]]
     cuda_version: Optional[str]
     # Probed last: it imports FlashInfer modules and sets a process
@@ -92,6 +93,7 @@ class LinearAttnPlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
 
     @classmethod
     def probe(cls) -> LinearAttnPlatformFacts:
+        from sglang.srt.runtime_context import get_platform
         from sglang.srt.utils import is_cuda, is_npu
 
         def flashinfer_gdn_prefill_available() -> bool:
@@ -105,6 +107,7 @@ class LinearAttnPlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
         return cls(
             is_cuda=cuda,
             is_npu=is_npu(),
+            has_flashinfer=get_platform().has_flashinfer,
             device_capability=(
                 tuple(torch.cuda.get_device_capability()) if cuda else None
             ),
@@ -218,7 +221,8 @@ def _kda_prefill_default(
 ) -> Optional[str]:
     """FlashInfer for safe-gate KDA prefill on SM100/SM103/SM107."""
     if (
-        model.kda_gate_lower_bound is not None
+        platform.has_flashinfer
+        and model.kda_gate_lower_bound is not None
         and launch.backend == "triton"
         and not launch.deterministic_inference
         and not launch.two_batch_overlap

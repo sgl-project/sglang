@@ -24,6 +24,7 @@ from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
     scatter_pool_states,
 )
 from sglang.srt.runtime_context import (
+    get_platform,
     mamba_cache_chunk_size,
 )
 from sglang.srt.utils import is_cuda
@@ -152,6 +153,8 @@ def _get_flashinfer_gdn_kernels():
         _flashinfer_gated_delta_rule_mtp, \
         _flashinfer_gated_delta_rule_decode, \
         _flashinfer_gated_delta_rule_mtp_bf16
+    if not get_platform().has_flashinfer:
+        return False, None, None, None, None
     if _flashinfer_gdn_available is None:
         try:
             os.environ.setdefault("FLASHINFER_DISABLE_VERSION_CHECK", "1")
