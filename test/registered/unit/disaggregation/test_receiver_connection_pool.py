@@ -312,9 +312,9 @@ class TestReceiverControlMessages(CustomTestCase):
                 receiver.kv_mgr.customized_info_enabled = enabled
                 receiver.kv_mgr.exchange_aux_item_lens = exchange
                 expected_frames = list(expected[backend])
-                # aux_item_lens is empty when disabled. It follows aux_ptrs, or is
+                # aux_item_lens is sent at every layout. It follows aux_ptrs, or is
                 # the last frame on mori, whose older prefills read frames by index.
-                aux_item_lens = struct.pack("Q", 64) if exchange else b""
+                aux_item_lens = struct.pack("Q", 64)
                 if backend == "mori":
                     expected_frames.append(aux_item_lens)
                 else:
@@ -333,7 +333,7 @@ class TestReceiverControlMessages(CustomTestCase):
                         patch(f"{mori_conn}.MemoryDesc.unpack", create=True),
                     ):
                         info = self.mori_registration_type.from_zmq(frames[1:])
-                    self.assertEqual(info.dst_aux_item_lens, [64] if exchange else None)
+                    self.assertEqual(info.dst_aux_item_lens, [64])
                     self.assertEqual(info.dst_kv_layer_ids, [7])
                     continue
                 if backend == "nixl":
@@ -342,7 +342,7 @@ class TestReceiverControlMessages(CustomTestCase):
                 else:
                     registration_type = MooncakeKVArgsRegisterInfo
                 info = registration_type.from_zmq(frames)
-                self.assertEqual(info.dst_aux_item_lens, [64] if exchange else None)
+                self.assertEqual(info.dst_aux_item_lens, [64])
                 self.assertEqual(info.dst_kv_item_lens, [16])
                 self.assertEqual(info.dst_state_item_lens, [[32]])
                 self.assertTrue(info.dst_draft_rows_dcp_collapsed)

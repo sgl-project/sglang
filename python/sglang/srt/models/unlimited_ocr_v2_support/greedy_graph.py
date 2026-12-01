@@ -81,10 +81,13 @@ class UocrGreedyGraph:
         if forward_batch is not self._replayed_batch:
             return None
         sampling_info = forward_batch.sampling_info
+        # A captured row (return_sampling_logprobs/return_sampling_mask) needs
+        # the sampler's capture output, which the recorded ids skip.
         if (
             not forward_batch.forward_mode.is_decode()
             or not sampling_info.facts.all_greedy
             or forward_batch.return_logprob
+            or sampling_info.sampling_mask_batch_indices is not None
         ):
             return None
         # The argmax ran inside the graph, before the sampling pipeline's

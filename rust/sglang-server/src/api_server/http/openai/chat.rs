@@ -137,6 +137,18 @@ async fn chat_completions(
     if request.messages.is_empty() {
         return openai_error(StatusCode::BAD_REQUEST, "messages cannot be empty", false);
     }
+    // This typed path cannot return sampling outputs, so it refuses a request
+    // for them rather than answering 200 without the requested fields.
+    if let Some(name) = ["return_sampling_logprobs", "return_sampling_mask"]
+        .into_iter()
+        .find(|name| raw[*name].as_bool() == Some(true))
+    {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            format!("{name} is not supported by this server's chat completions route"),
+            false,
+        );
+    }
     let (images, videos) = match chat_media(
         &request.messages,
         state.server_args.model_config.is_multimodal,
