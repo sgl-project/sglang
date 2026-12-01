@@ -166,7 +166,7 @@ def backend_extend(c, nocat):
     be.forward_metadata = SimpleNamespace(
         k3_fp8_prefill_plan=None,
         max_q_len=extend,
-        max_kv_len=seq,
+        batch_max_kv_len=seq,
         kv_indptr=c["kv_indptr"],
         kv_indices=c["kv_indices"],
         qo_indptr=c["qo_indptr"],

@@ -5093,7 +5093,7 @@ class AiterAttnBackend(AttentionBackend):
                         qo_indptr,
                         kv_indptr,
                         max_q_len,
-                        max_kv_len,
+                        batch_max_kv_len,
                         softmax_scale=layer.scaling,
                         causal=True,
                     )
