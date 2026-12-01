@@ -340,10 +340,9 @@ class VerifyStep(msgspec.Struct):
         its `accept_core` returns a `VerifyAccept`; a chain verify passes the
         `prefix_lens` its accept commits after, and its `accept_core` returns a
         `ChainAccept`.
-        `accept_core(logits, sampling_info)` is the worker's accept: over the
-        stages' output when some stage edits the logits (on the full logits, a
-        vocabulary shard gathered first), else over the model's logits
-        (possibly a shard) and the batch's sampling info."""
+        `accept_core(logits, sampling_info)` gets the stages' output when a stage
+        edits the logits (full logits, a vocab shard gathered first), else the
+        model's logits (possibly a shard) and the batch's sampling info."""
         self.build_row_inputs(host_tree, logits_output=logits_output, barrier=barrier)
         maybe_detect_inf(logits_output.next_token_logits, "verify: target model logits")
         batch = self.batch
