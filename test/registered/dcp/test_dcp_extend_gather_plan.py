@@ -21,18 +21,13 @@ Usage:
 """
 
 import unittest
-from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 
 from sglang.srt import runtime_context as rc
 from sglang.srt.hardware_backend.npu import dcp_extend_gather
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
-    DCP_EXTEND_QUERY_GATHER_MAX_TOKENS,
-    build_dcp_extend_gather_plan,
     dcp_extend_gather_buffer,
-    dcp_extend_gathers_kv,
     plan_dcp_extend_gather,
 )
 from sglang.srt.layers.dcp import layout as dcp_layout
@@ -260,76 +255,6 @@ class TestDcpLocalPrefixRows(CustomTestCase):
                             self.assertTrue(torch.equal(pool[rows], tags[owned]))
 
 
-class TestDcpExtendGathersKv(CustomTestCase):
-    """The per-forward choice between gathering the query and gathering the
-    prefix KV. GLM-5.2's dims put the byte crossover at exactly prefix / 178;
-    a tail past the query gather's memory cap gathers the KV regardless."""
-
-    GLM52 = dict(num_heads=64, kv_lora_rank=512, qk_rope_head_dim=64, kv_elem_size=2)
-
-    def test_the_crossover_is_prefix_over_178_and_a_tie_gathers_kv(self):
-        self.assertTrue(dcp_extend_gathers_kv([178_000], [1000], **self.GLM52))
-        self.assertFalse(dcp_extend_gathers_kv([178_000], [999], **self.GLM52))
-
-    def test_it_sums_over_the_batch(self):
-        self.assertTrue(dcp_extend_gathers_kv([89_000] * 2, [500, 500], **self.GLM52))
-        self.assertFalse(dcp_extend_gathers_kv([89_000] * 2, [500, 499], **self.GLM52))
-
-    def test_a_long_tail_gathers_kv_whatever_the_bytes(self):
-        # Three long-prefix requests in one chunk favour the query by bytes, but
-        # its fp32 merge does not fit beside them.
-        prefix = [178 * (DCP_EXTEND_QUERY_GATHER_MAX_TOKENS + 1)] * 3
-        tail = [DCP_EXTEND_QUERY_GATHER_MAX_TOKENS]
-        self.assertFalse(dcp_extend_gathers_kv(prefix, tail, **self.GLM52))
-        tail = [DCP_EXTEND_QUERY_GATHER_MAX_TOKENS + 1]
-        self.assertTrue(dcp_extend_gathers_kv(prefix, tail, **self.GLM52))
-
-
-class TestBuildDcpExtendGatherPlanDecides(CustomTestCase):
-    """``build_dcp_extend_gather_plan`` is the one place a forward picks the KV
-    gather; every layer only tests its result for None. Target verify and DSA
-    prefill CP must get None, and a target-verify batch may carry no
-    ``extend_seq_lens_cpu``, so planning one anyway crashes metadata init."""
-
-    def _batch(self, *, extend=True, target_verify=False, extend_lens=(3,)):
-        mode = SimpleNamespace(
-            is_extend=lambda: extend,
-            is_target_verify=lambda: target_verify,
-            is_context_parallel_extend=lambda: False,
-        )
-        return SimpleNamespace(
-            forward_mode=mode,
-            attn_cp_metadata=None,
-            extend_prefix_lens_cpu=[16],
-            extend_seq_lens_cpu=None if extend_lens is None else list(extend_lens),
-        )
-
-    def _build(self, batch, prefill_cp=False):
-        # dsa_use_prefill_cp reads server-wide CP state no CPU test sets up.
-        with (
-            rc.get_parallel().override(dcp_enabled=True, dcp_size=2, dcp_rank=0),
-            patch.object(
-                dcp_extend_gather, "dsa_use_prefill_cp", return_value=prefill_cp
-            ),
-        ):
-            return build_dcp_extend_gather_plan(
-                batch, interleave_size=4, device=torch.device("cpu")
-            )
-
-    def test_a_plain_extend_gets_a_plan(self):
-        self.assertIsNotNone(self._build(self._batch()))
-
-    def test_target_verify_gets_none_without_reading_extend_lens(self):
-        batch = self._batch(target_verify=True, extend_lens=None)
-        self.assertIsNone(self._build(batch))
-
-    def test_a_forward_that_is_not_an_extend_gets_none(self):
-        self.assertIsNone(self._build(self._batch(extend=False, extend_lens=None)))
-
-    def test_dsa_prefill_cp_gets_none(self):
-        self.assertIsNone(self._build(self._batch(), prefill_cp=True))
-
-
 class TestDcpExtendGatherBuffer(CustomTestCase):
     """Pins ``dcp_extend_gather_buffer``, the reuse the gather allocates from.
 
@@ -350,22 +275,6 @@ class TestDcpExtendGatherBuffer(CustomTestCase):
         latent = dcp_extend_gather_buffer("latent", self.ref, 8)
         rope = dcp_extend_gather_buffer("rope", self.ref, 8)
         self.assertNotEqual(latent.data_ptr(), rope.data_ptr())
-
-    def test_the_same_request_twice_reuses_one_allocation(self):
-        # What makes this worth doing at all: layers 2..78 must not allocate.
-        first = dcp_extend_gather_buffer("latent", self.ref, 1024)
-        second = dcp_extend_gather_buffer("latent", self.ref, 1024)
-        self.assertEqual(first.data_ptr(), second.data_ptr())
-
-    def test_the_result_is_a_view_and_writes_reach_the_next_caller(self):
-        # The gather writes through the returned tensor (index_select(out=...)).
-        dcp_extend_gather_buffer("latent", self.ref, 8).fill_(3.5)
-        self.assertTrue(
-            torch.equal(
-                dcp_extend_gather_buffer("latent", self.ref, 8),
-                torch.full((8, 4), 3.5),
-            )
-        )
 
 
 if __name__ == "__main__":

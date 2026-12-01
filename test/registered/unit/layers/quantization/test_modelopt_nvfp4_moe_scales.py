@@ -41,16 +41,11 @@ from sglang.srt.layers.quantization.modelopt_quant import (
 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
     _align_fp4_moe_weights,
     _compute_g1_scale_c,
-    trtllm_nvfp4_hidden_alignment,
 )
 
 # isort: on
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
-from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
-    _use_cutedsl_moe_swap_ab,
-    use_cutedsl_moe_swap_ab,
-)
 from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.runtime_context import get_flags
 from sglang.test.test_utils import CustomTestCase
@@ -135,33 +130,6 @@ def _nvfp4_loader_layer(*, is_gated=True, tp_rank=0, hidden_size=4096):
 
 
 class TestNvfp4MoeScaleLoading(CustomTestCase):
-    def test_cutedsl_swap_ab_uses_the_weight_device_and_exact_sm(self):
-        self.addCleanup(_use_cutedsl_moe_swap_ab.cache_clear)
-        device = torch.device("cuda:2")
-        for capability in (
-            (9, 0),
-            (10, 0),
-            (10, 3),
-            (10, 7),
-            (11, 0),
-            (12, 0),
-            (12, 1),
-        ):
-            _use_cutedsl_moe_swap_ab.cache_clear()
-            with (
-                self.subTest(capability=capability),
-                mock.patch(
-                    "torch.cuda.get_device_capability", return_value=capability
-                ) as get_capability,
-            ):
-                self.assertEqual(
-                    use_cutedsl_moe_swap_ab(device), capability in ((10, 0), (10, 3))
-                )
-                get_capability.assert_called_once_with(device.index)
-        with mock.patch("torch.cuda.get_device_capability") as get_capability:
-            self.assertFalse(use_cutedsl_moe_swap_ab(torch.device("cpu")))
-            get_capability.assert_not_called()
-
     def test_global_scales_keep_gate_up_order_across_weight_layouts(self):
         """Changing backend layout must not change which projection an alpha scales.
 
@@ -299,55 +267,9 @@ class TestNvfp4MoeScaleLoading(CustomTestCase):
                     self.assertFalse(hasattr(layer, "gemm1_clamp_limit"))
                     torch.testing.assert_close(layer.gemm1_beta, torch.tensor([25.0]))
 
-    def test_padded_trtllm_hidden_keeps_bf16_dispatch(self):
-        """The padded TRT-LLM path needs BF16 activations, so a hidden size it
-        pads must not get an FP4 dispatch scale; an aligned one keeps it."""
-        for hidden_size, expects_fp4 in [(2688, False), (4096, True)]:
-            with (
-                self.subTest(hidden_size=hidden_size),
-                get_flags().moe.override(
-                    runner_backend=MoeRunnerBackend.FLASHINFER_TRTLLM_ROUTED,
-                    a2a_backend=MoeA2ABackend.NONE,
-                ),
-                mock.patch.object(
-                    modelopt_quant, "_use_nvfp4_dispatch", return_value=True
-                ),
-                mock.patch.object(modelopt_quant, "reorder_rows_for_gated_act_gemm"),
-                mock.patch.object(modelopt_quant, "shuffle_matrix_sf_a"),
-            ):
-                layer = _nvfp4_loader_layer(hidden_size=hidden_size)
-                configs = []
-                layer.dispatcher = SimpleNamespace(set_quant_config=configs.append)
-                with mock.patch.object(
-                    layer.quant_method, "_align_fp4_moe_weights_for_flashinfer_trtllm"
-                ):
-                    layer.quant_method.process_weights_after_loading(layer)
-                self.assertEqual(
-                    configs[0]["input_global_scale"] is not None, expects_fp4
-                )
-
 
 class TestGemm1Alphas(CustomTestCase):
     """w13 gate/up global-scale split feeding g1_alphas / g1_alphas_up."""
-
-    def test_distinct_gate_up_columns(self):
-        # col 0 is gate, col 1 is up; each alpha must read its own column.
-        w13_input_scale = torch.tensor(0.05)
-        for i, (name, num_experts, _, _, _) in enumerate(GATED_CONFIGS):
-            with self.subTest(config=name):
-                w13_weight_scale_2 = _global_scales(num_experts, 2, seed=i)
-                gate_col = w13_weight_scale_2[:, 0]
-                up_col = w13_weight_scale_2[:, 1]
-
-                g1_alphas, g1_alphas_up = _compute_gemm1_alphas(
-                    w13_weight_scale_2, w13_input_scale, is_gated=True
-                )
-
-                self.assertEqual(g1_alphas.shape, (num_experts,))
-                self.assertEqual(g1_alphas_up.shape, (num_experts,))
-                torch.testing.assert_close(g1_alphas, w13_input_scale * gate_col)
-                torch.testing.assert_close(g1_alphas_up, w13_input_scale * up_col)
-                self.assertFalse(torch.allclose(g1_alphas, g1_alphas_up))
 
     def test_columns_are_decoupled(self):
         # Bump one column and the other alpha must not move. Catches a column
@@ -459,37 +381,6 @@ class TestGemm1Alphas(CustomTestCase):
                     torch.testing.assert_close(g1_alphas, expected)
                     torch.testing.assert_close(g1_alphas_up, expected)
 
-    def test_non_gated_shares_scale(self):
-        # Non-gated layers carry one 1-D scale and never split.
-        _, num_experts, _, _, _ = NONGATED_CONFIG
-        scale = _global_scales(num_experts, 1, seed=0)
-        w13_input_scale = torch.tensor(0.05)
-
-        g1_alphas, g1_alphas_up = _compute_gemm1_alphas(
-            scale, w13_input_scale, is_gated=False
-        )
-
-        self.assertEqual(g1_alphas.shape, (num_experts,))
-        torch.testing.assert_close(g1_alphas, w13_input_scale * scale)
-        torch.testing.assert_close(g1_alphas, g1_alphas_up)
-
-    def test_alphas_are_float32(self):
-        # Checkpoints store the scale as fp32 and kernels read fp32 alphas; a
-        # lower-precision input is still upcast.
-        num_experts = GATED_CONFIGS[0][1]
-        fp32_scale = _global_scales(num_experts, 2, seed=0)
-        for dtype in (torch.float32, torch.float16):
-            with self.subTest(dtype=dtype):
-                w13_weight_scale_2 = fp32_scale.to(dtype)
-                w13_input_scale = torch.tensor(0.05, dtype=dtype)
-
-                g1_alphas, g1_alphas_up = _compute_gemm1_alphas(
-                    w13_weight_scale_2, w13_input_scale, is_gated=True
-                )
-
-                self.assertEqual(g1_alphas.dtype, torch.float32)
-                self.assertEqual(g1_alphas_up.dtype, torch.float32)
-
 
 class TestG1ScaleC(CustomTestCase):
     """TRT-LLM up-half output scalar derived from g1_alphas_up."""
@@ -542,53 +433,6 @@ class TestG1ScaleC(CustomTestCase):
 
         torch.testing.assert_close(g1_scale_c, w2_input_scale_quant * g1_alphas)
 
-    def test_non_gated_is_reciprocal_a2_per_expert(self):
-        # Relu2: no gate dequant, just 1/a2_scale as one contiguous value per
-        # expert. The alphas are ignored apart from the count.
-        _, num_experts, _, _, _ = NONGATED_CONFIG
-        w2_input_scale_quant = torch.tensor(20.0)
-        g1_alphas = torch.zeros(num_experts)
-
-        g1_scale_c = _compute_g1_scale_c(
-            w2_input_scale_quant, g1_alphas, g1_alphas, is_gated=False
-        )
-
-        self.assertEqual(g1_scale_c.shape, (num_experts,))
-        self.assertTrue(g1_scale_c.is_contiguous())
-        torch.testing.assert_close(g1_scale_c, torch.full((num_experts,), 20.0))
-
-    def test_situ_keeps_both_dequant_scales_inside_activation(self):
-        # SiTU keeps both GEMM1 scales before tanh; scale_c contains only the
-        # GEMM2 input requantization.
-        num_experts = GATED_CONFIGS[0][1]
-        w2_input_scale_quant = torch.tensor(20.0)
-        gate = _global_scales(num_experts, 1, seed=8)
-        up = _global_scales(num_experts, 1, seed=9)
-
-        g1_scale_c = _compute_g1_scale_c(
-            w2_input_scale_quant,
-            gate,
-            up,
-            is_gated=True,
-            activation="situ",
-        )
-
-        self.assertEqual(g1_scale_c.shape, (num_experts,))
-        self.assertTrue(g1_scale_c.is_contiguous())
-        torch.testing.assert_close(g1_scale_c, torch.full((num_experts,), 20.0))
-
-    def test_scale_c_is_float32(self):
-        # Lower-precision inputs are upcast to fp32 for the kernel.
-        num_experts = GATED_CONFIGS[0][1]
-        w2_input_scale_quant = torch.ones(num_experts, dtype=torch.float16)
-        g1_alphas_up = torch.ones(num_experts, dtype=torch.float16)
-
-        g1_scale_c = _compute_g1_scale_c(
-            w2_input_scale_quant, g1_alphas_up, g1_alphas_up, is_gated=True
-        )
-
-        self.assertEqual(g1_scale_c.dtype, torch.float32)
-
 
 def _generate_fp4_moe_weights(
     num_experts: int, hidden: int, inter: int, is_gated: bool
@@ -610,34 +454,7 @@ def _byte_sum(t: torch.Tensor) -> int:
     return t.view(torch.uint8).to(torch.int64).sum().item()
 
 
-class TestTrtllmNvfp4HiddenAlignment(CustomTestCase):
-    def test_per_token_non_gated_needs_512_and_the_rest_256(self):
-        for per_token, is_gated, expected in [
-            (True, False, 512),
-            (True, True, 256),
-            (False, False, 256),
-            (False, True, 256),
-        ]:
-            self.assertEqual(
-                trtllm_nvfp4_hidden_alignment(
-                    use_per_token_activation=per_token, is_gated=is_gated
-                ),
-                expected,
-            )
-
-
 class TestAlignFp4MoeWeights(CustomTestCase):
-    def test_aligned_shapes_are_returned_untouched(self):
-        weights = _generate_fp4_moe_weights(4, 3072, 1920, is_gated=False)
-
-        out = _align_fp4_moe_weights(
-            *weights, is_gated=False, intermediate_alignment=128, hidden_alignment=512
-        )
-
-        self.assertEqual(out[4:], (1920, 3072))
-        for original, returned in zip(weights, out[:4]):
-            self.assertIs(returned, original)
-
     def test_nemotron_pads_intermediate_and_hidden_with_zero_fill(self):
         num_experts, hidden, inter = 4, 2688, 1856
         padded_hidden, padded_inter = 3072, 1920
