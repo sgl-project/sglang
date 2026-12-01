@@ -4136,7 +4136,7 @@ class SchedulerDisaggregationDecodeMixin:
         defer_prealloc = (
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
             and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
-        )
+        ) or envs.SGLANG_DISAGG_DECODE_NONBLOCKING_ADMIT.get()
 
         def pop_and_process():
             tmp_batch, tmp_result = self.result_queue.popleft()
@@ -4293,8 +4293,13 @@ class SchedulerDisaggregationDecodeMixin:
         # EAGLE's seed uses pinned async_h2d_stack already. Other seed paths,
         # host restores and grammar may read device results back to the host.
         return (
-            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-            and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+            (
+                (
+                    envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
+                    and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+                )
+                or envs.SGLANG_DISAGG_DECODE_NONBLOCKING_ADMIT.get()
+            )
             and self.enable_overlap
             and self.spec_algorithm.is_eagle()
             and not self.enable_hisparse
