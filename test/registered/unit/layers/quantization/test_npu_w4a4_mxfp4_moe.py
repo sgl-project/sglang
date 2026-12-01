@@ -127,16 +127,17 @@ class TestNPUW4A4MXFP4MoE(CustomTestCase):
     def test_online_quantization_passes_fp4_operator_dtype(self):
         weight = torch.zeros(2, 96, 128, dtype=torch.bfloat16)
         expected = (torch.empty(2, 96, 64), torch.empty(2, 96, 2, 2))
+        quantize = Mock(return_value=expected)
         with (
             patch.object(
                 torch.Tensor, "is_npu", new_callable=PropertyMock, create=True
             ) as is_npu,
             patch.object(
-                torch.ops.npu,
-                "npu_dynamic_mx_quant",
+                moe_methods,
+                "npu_quant_ops",
+                SimpleNamespace(dynamic_mx_quant=quantize),
                 create=True,
-                return_value=expected,
-            ) as quantize,
+            ),
         ):
             is_npu.return_value = True
             actual = NPUW4A4MXFP4MoEMethod._quantize_weight_online(weight, 296)
@@ -475,12 +476,14 @@ class TestNPUW4A4MXFP4MoE(CustomTestCase):
     def test_fp4_activation_does_not_inherit_weight_policy(self):
         kernel = NPUW4A4MXFP4MoEMethod("w2")
         x = torch.zeros(3, 128, dtype=torch.bfloat16)
-        with patch.object(
-            torch.ops.npu,
-            "npu_dynamic_mx_quant",
+        quantize = Mock(
+            return_value=(torch.zeros(3, 64, dtype=torch.uint8), torch.zeros(3, 2, 2))
+        )
+        with patch(
+            "sglang.srt.hardware_backend.npu.moe.quant.npu_quant_ops",
+            SimpleNamespace(dynamic_mx_quant=quantize),
             create=True,
-            return_value=(torch.zeros(3, 64, dtype=torch.uint8), torch.zeros(3, 2, 2)),
-        ) as quantize:
+        ):
             kernel.hidden_states_quantizer(x)
         quantize.assert_called_once_with(
             x, dst_type=kernel.hidden_states_quantizer.quant_dtype
@@ -507,11 +510,15 @@ class TestNPUW4A4MXFP4MoE(CustomTestCase):
             layer.w13_weight = torch.nn.Parameter(
                 torch.zeros(1, 64, 128, dtype=dtype), requires_grad=False
             )
+            quantize = Mock()
             with (
                 self.subTest(dtype=dtype),
                 patch.object(
-                    torch.ops.npu, "npu_dynamic_mx_quant", create=True
-                ) as quantize,
+                    moe_methods,
+                    "npu_quant_ops",
+                    SimpleNamespace(dynamic_mx_quant=quantize),
+                    create=True,
+                ),
             ):
                 with self.assertRaisesRegex(ValueError, "FP16/BF16"):
                     kernel.process_weights_after_loading(layer, "w13")
