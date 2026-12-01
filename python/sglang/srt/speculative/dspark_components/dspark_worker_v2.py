@@ -27,7 +27,7 @@ from sglang.srt.runtime_context import (
     mamba_track_grid,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.verify_accept import VerifyAccept
+from sglang.srt.sampling.verify_accept import ChainAccept
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -77,13 +77,13 @@ from sglang.srt.speculative.dspark_components.dspark_sampling_accept_graph impor
     DsparkSamplingAcceptGraph,
 )
 from sglang.srt.speculative.dspark_components.dspark_verify import (
-    AcceptOuts,
     CommitInjectCtx,
     DsparkVerifyEpilogue,
     TargetVerifyExecutor,
     draft_folds_static_commit,
     target_model_type,
 )
+from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.online_acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
@@ -97,7 +97,6 @@ from sglang.srt.speculative.spec_sampling_mask import (
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
-    GrammarTree,
     draft_pp_context,
     draft_tp_context,
 )
@@ -635,7 +634,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self,
         *,
         features: torch.Tensor,
-        accept: AcceptOuts,
+        accept: ChainAccept,
         layout: Optional[RaggedVerifyLayout],
     ) -> None:
         bs = features.shape[0]
@@ -1191,9 +1190,9 @@ class DSparkWorkerV2(BaseSpecWorker):
                 logger.info("Verify ids read from the draft graph output (first step).")
 
         # Must stay ahead of the target verify launch below.
-        grammar_tree = (
-            GrammarTree.from_linear_chain(verify_ids_2d)
-            if verify.facts.grammar
+        host_tree = (
+            HostVerifyTree.from_linear_chain(verify_ids_2d)
+            if verify.needs_host_tree
             else None
         )
 
@@ -1252,24 +1251,25 @@ class DSparkWorkerV2(BaseSpecWorker):
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
-        verify.build_grammar_mask(
-            grammar_tree, logits_output=logits_output, barrier=grammar_barrier
-        )
-        target_logits = logits_output.next_token_logits
-        # Without a stage the adjust only returns the batch's info, which would
-        # replace a simulated greedy accept's stand-in (taken only without a stage).
-        if verify.facts.edits_logits:
-            # run_compact scatters its rows back to (bs * chain_len), so the rows
-            # line up with the verify ids on both verify paths.
-            target_logits, sampling_info = verify.adjust(
-                target_logits, verify_ids_2d, positions=verify_window.positions_2d
-            )
         epilogue = self._verify_executor.verify_epilogue
         folded_accept = (
             fold_eligible
             and can_run_cuda_graph
             and (run_compact or self._verify_planner.mode_value == "static")
         )
+        # run_compact scatters its rows back to (bs * chain_len), so the rows
+        # line up with the verify ids on both verify paths.
+        target_logits, info = verify.adjust(
+            logits_output,
+            draft_tokens=verify_ids_2d,
+            positions=verify_window.positions_2d,
+            host_tree=host_tree,
+            barrier=grammar_barrier,
+        )
+        # Without a stage, adjust returns the batch's info, which would replace
+        # a simulated greedy accept's stand-in.
+        if verify.facts.edits_logits:
+            sampling_info = info
         region_accept = None
         if (
             not folded_accept
@@ -1288,9 +1288,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             region_accept = self._sampling_accept_graph.run(
                 bs=bs, target_logits=target_logits
             )
-        # The accept and its commits ran in a graph: the verify graph's fold or the
-        # sampling-accept region replayed right after it.
         graph_accept = folded_accept or region_accept is not None
+        if graph_accept:
+            # Graph accepts need no logits-editing stage, so commit never cuts them.
+            assert not verify.facts.edits_logits
         if region_accept is not None:
             accept = region_accept
         else:
@@ -1307,10 +1308,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 draft_tokens=draft_tokens,
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             )
-        verify.commit(
-            VerifyAccept(tokens=accept.out_tokens, accept_lens=accept.commit_lens),
-            logits_output=logits_output,
-        )
+        accept = verify.commit(accept, logits_output=logits_output)
         if proposal.acceptance_features is not None and self._simulate_acc_len <= 0:
             self._observe_acceptance(
                 features=proposal.acceptance_features,
@@ -1493,7 +1491,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         if in_graph is not None:
             return in_graph
-        return accept.commit_lens + accept.cap_trim_lens
+        # Both truncations added back: the cutoff's cap_trim_lens, and the
+        # first-row-only cut, which shortens commit_lens but not correct_len.
+        return accept.correct_len + 1 + accept.cap_trim_lens
 
     def _commit_target_mamba_states_after_verify(
         self,

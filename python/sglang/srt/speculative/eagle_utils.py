@@ -35,7 +35,6 @@ from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
-    gather_full_logits,
     key_splits,
     reduce_sharded_token_keys,
     sampling_allows_vocab_shards,
@@ -57,8 +56,10 @@ if TYPE_CHECKING:
     from sglang.srt.managers.tp_worker import TpModelWorker
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-    from sglang.srt.sampling.sampling_pipeline import VerifyStep
+    from sglang.srt.sampling.sampling_batch_info import (
+        SamplingBatchInfo,
+        SamplingFacts,
+    )
     from sglang.srt.speculative.eagle_info import EagleVerifyInput
 
 _is_cuda = is_cuda()
@@ -767,7 +768,8 @@ def _sharded_tokens(
 def _sharded_sampling_applies(
     *,
     verify_input: EagleVerifyInput,
-    verify: VerifyStep,
+    facts: SamplingFacts,
+    return_logprob: bool,
     has_local_keys: bool,
 ) -> bool:
     """Whether this verify can consume vocabulary-sharded logits directly.
@@ -782,8 +784,8 @@ def _sharded_sampling_applies(
         _is_cuda
         and verify_input.tree_topk == 1
         and sampling_allows_vocab_shards(
-            verify.facts,
-            return_logprob=verify.batch.return_logprob,
+            facts,
+            return_logprob=return_logprob,
             has_local_keys=has_local_keys,
         )
         and spec_allows_vocab_shards(get_spec())
@@ -792,9 +794,12 @@ def _sharded_sampling_applies(
 
 def eagle_sample(
     verify_input: EagleVerifyInput,
-    verify: VerifyStep,
+    batch: ScheduleBatch,
     logits_output: LogitsProcessorOutput,
+    logits: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
     *,
+    watermark: bool,
     uno_target_max_top_k: Optional[int] = None,
     simulated_acc_len: Optional[torch.Tensor] = None,
     simulated_acc_len_rng: Optional[torch.Generator] = None,
@@ -802,19 +807,16 @@ def eagle_sample(
     local_keys: Optional[LocalKeysFn] = None,
 ):
     """
-    Verify and find accepted tokens based on logits output and the verify step:
-    its batch (which contains spec decoding information), the facts the shard
-    gate reads, and the stages (`VerifyStep.adjust`). simulated_acc_len: the
-    injected acceptance length already drawn on the host, as a device int64 [1],
-    so a CUDA graph can replay the injection. simulated_acc_len_rng: the
-    generator to draw it from here otherwise (the global CPU RNG when None).
+    Verify and find accepted tokens: the tree accept over `logits` and
+    `sampling_info` after the stages (the model's own when no stage runs).
+    `batch` contains spec decoding information. `watermark`: a watermark binds this verify.
+    simulated_acc_len: the injected acceptance length already drawn on the
+    host, as a device int64 [1], so a CUDA graph can replay the injection.
+    simulated_acc_len_rng: the generator to draw it from here otherwise (the
+    global CPU RNG when None).
     sparse_bonus_argmax: an injected acceptance's bonus is the target argmax on
     the compact top-k branch too, as on the dense one.
     """
-    from sglang.srt.runtime_context import get_parallel
-    from sglang.srt.utils.async_probe import sanitize_nan_logits
-
-    batch = verify.batch
     device = batch.device
     if batch.forward_mode.is_idle():
         predict = torch.empty(0, dtype=torch.int32, device=device)
@@ -823,36 +825,26 @@ def eagle_sample(
         return predict, num_correct_drafts, accept_index
 
     bs = len(batch.seq_lens)
-    next_token_logits = logits_output.next_token_logits
     vocab_shard = logits_output.next_token_logits_vocab_shard
     if vocab_shard is not None and not _sharded_sampling_applies(
         verify_input=verify_input,
-        verify=verify,
+        facts=sampling_info.facts,
+        return_logprob=batch.return_logprob,
         has_local_keys=local_keys is not None,
     ):
-        next_token_logits = gather_full_logits(
-            next_token_logits, vocab_shard, get_parallel().tp_group
-        )
-        logits_output.next_token_logits = next_token_logits
-        logits_output.next_token_logits_vocab_shard = vocab_shard = None
-
-    sanitize_nan_logits(next_token_logits, "verify: target model logits")
-
-    candidates = verify_input.draft_token.reshape(bs, verify_input.draft_token_num)
-    next_token_logits, sampling_info = verify.adjust(
-        next_token_logits, candidates, tree=verify_input
-    )
+        logits = logits_output.gather_vocab_shard()
+        vocab_shard = None
 
     return _tree_accept(
         verify_input=verify_input,
         batch=batch,
         logits_output=logits_output,
-        next_token_logits=next_token_logits,
+        next_token_logits=logits,
         vocab_shard=vocab_shard,
         sampling_info=sampling_info,
-        candidates=candidates,
+        candidates=verify_input.draft_token.reshape(bs, verify_input.draft_token_num),
         uno_target_max_top_k=uno_target_max_top_k,
-        watermark=verify.watermark is not None,
+        watermark=watermark,
         simulated_acc_len=simulated_acc_len,
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
@@ -923,11 +915,8 @@ def _tree_accept(
             # A local policy declines before consuming RNG. Rebuild the exact stock
             # logits, publish that mutation, and let the stock sampler consume RNG
             # in its original order.
-            next_token_logits = gather_full_logits(
-                next_token_logits, vocab_shard, get_parallel().tp_group
-            )
-            logits_output.next_token_logits = next_token_logits
-            logits_output.next_token_logits_vocab_shard = vocab_shard = None
+            next_token_logits = logits_output.gather_vocab_shard()
+            vocab_shard = None
     # The generic fused chain acceptance writes every verify output itself.
     chain = _chain_accept_applies(
         verify_input=verify_input,
@@ -1194,13 +1183,7 @@ def _tree_accept(
                         local_keys=local_keys,
                     )
                     if bonus_predict is None:
-                        next_token_logits = gather_full_logits(
-                            next_token_logits,
-                            vocab_shard,
-                            get_parallel().tp_group,
-                        )
-                        logits_output.next_token_logits = next_token_logits
-                        logits_output.next_token_logits_vocab_shard = None
+                        next_token_logits = logits_output.gather_vocab_shard()
                         vocab_shard = None
                 if bonus_predict is None:
                     bonus_predict = sampling_argmax(next_token_logits)
