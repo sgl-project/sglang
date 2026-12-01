@@ -798,7 +798,6 @@ return {
       if (topology.tp_size > 1) flags.push(`--tp-size ${topology.tp_size}`);
       if (topology.ulysses_degree > 1) flags.push(`--ulysses-degree ${topology.ulysses_degree}`);
       if (topology.ring_degree > 1) flags.push(`--ring-degree ${topology.ring_degree}`);
-      if (recipe?.extraFlags) flags.push(...recipe.extraFlags);
       flags.push("--host {{HOST_IP}}", "--port {{PORT}}");
 
       const warnings = [...coverageWarnings];
