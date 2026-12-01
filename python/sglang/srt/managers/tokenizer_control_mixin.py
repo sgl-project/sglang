@@ -200,6 +200,13 @@ def _save_sharded_model_unsupported_reason() -> Optional[str]:
             "save_sharded_model does not support local DP-attention control "
             "broadcast or elastic EP joiners."
         )
+    # The save records no expert placement; a reload starts from --init-expert-location.
+    moe = get_exec().moe
+    if moe.enable_eplb or moe.ep_num_redundant_experts > 0:
+        return (
+            "save_sharded_model does not support EPLB or redundant experts "
+            "(--enable-eplb, --ep-num-redundant-experts)."
+        )
     return None
 
 
