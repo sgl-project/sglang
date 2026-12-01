@@ -145,8 +145,8 @@ class PrefillServerInfo:
     state_wire: Optional[List[List[Optional[str]]]] = None
     # Each pipeline stage's entries, by stage, when the stages differ.
     state_wires: Optional[List[Optional[List[List[Optional[str]]]]]] = None
-    # Non-checksum metadata buffer item sizes when prefill exchanges them;
-    # None when it does not or predates this field.
+    # Non-checksum metadata buffer item sizes; None from a prefill that
+    # predates this field.
     aux_item_lens: Optional[List[int]] = None
     decode_allocation_policy: str = "early"
     # Each prefill shard-group rank owns a subset of logical KV pages.
@@ -1984,8 +1984,9 @@ class CommonKVManager(BaseKVManager):
         wire = state_wire(self.kv_args)
         if wire:
             payload["state_wire"] = wire
-        if self.exchange_aux_item_lens:
-            payload["aux_item_lens"] = self._required_aux_item_lens()
+        # Sent even at the default layout, so a decode with longer rows can
+        # tell a same-build prefill from one that predates the field.
+        payload["aux_item_lens"] = self._required_aux_item_lens()
 
         if envs.SGLANG_RUST_SERVER.get() and self.attn_dp_size > 1:
             topology_rows = get_parallel().world_group.all_gather_object(payload)
