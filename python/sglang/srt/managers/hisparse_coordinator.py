@@ -48,7 +48,7 @@ else:
 
 from sglang.srt.configs.model_config import dsa_layer_skips_topk, is_deepseek_dsa
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -661,9 +661,9 @@ class HiSparseCoordinator:
         )
 
         max_num_req_slots = req_to_token_pool.req_to_token.shape[0]
-        max_context_len = req_to_token_pool.max_context_len
+        req_to_token_row_width = req_to_token_pool.row_width
         max_compressed_context_len = (
-            max_context_len + self.compress_ratio - 1
+            req_to_token_row_width + self.compress_ratio - 1
         ) // self.compress_ratio
 
         # to have an extra page for new tokens

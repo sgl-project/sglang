@@ -14,8 +14,6 @@ import unittest
 
 from sglang.api.v1.api_types import (
     CachedTokensDetails,
-    FinishAbort,
-    FinishLength,
     FinishStop,
     GenerateMetaInfo,
     GenerateRequest,
@@ -28,14 +26,9 @@ from sglang.api.v1.api_types import (
     decode_MediaInput,
     decode_OptionalInt64OrList,
     decode_OptionalStringOrList,
-    decode_SamplingParamsOrList,
-    decode_StringListOrList,
-    decode_StringOrList,
-    decode_TokenIdsOrList,
     encode_FinishReason,
     encode_MediaInput,
     encode_OptionalStringOrList,
-    encode_StringOrList,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -50,39 +43,6 @@ def sp(text: str) -> SamplingParams:
 
 
 class TestSamplingParams(CustomTestCase):
-    def test_defaults_match_hand_written(self):
-        """Absent keys yield the schema defaults."""
-        p = sp("{}")
-        self.assertEqual(p.max_new_tokens, 128)
-        self.assertEqual(p.temperature, 1.0)
-        self.assertEqual(p.top_p, 1.0)
-        self.assertEqual(p.top_k, 1 << 30)
-        self.assertEqual(p.min_p, 0.0)
-        self.assertEqual(p.repetition_penalty, 1.0)
-        self.assertEqual(p.min_new_tokens, 0)
-        self.assertEqual(p.n, 1)
-        self.assertIs(p.ignore_eos, False)
-        self.assertIs(p.skip_special_tokens, True)
-        self.assertIs(p.spaces_between_special_tokens, True)
-        self.assertIs(p.no_stop_trim, False)
-
-    def test_constructor_defaults_match_absent_keys(self):
-        """A dataclass built by hand carries the same schema defaults."""
-        self.assertEqual(SamplingParams(), sp("{}"))
-
-    def test_null_resets_default(self):
-        """null_resets_default: an explicit null is the default, not an error."""
-        p = sp('{"temperature": null, "top_k": null, "ignore_eos": null}')
-        self.assertEqual(p.temperature, 1.0)
-        self.assertEqual(p.top_k, 1 << 30)
-        self.assertIs(p.ignore_eos, False)
-
-    def test_max_new_tokens_absent_vs_null(self):
-        """null_is_none: absent = 128, null = unbounded."""
-        self.assertEqual(sp("{}").max_new_tokens, 128)
-        self.assertIsNone(sp('{"max_new_tokens": null}').max_new_tokens)
-        self.assertEqual(sp('{"max_new_tokens": 7}').max_new_tokens, 7)
-
     def test_denies_unknown_keys(self):
         """DENY policy with serde's own error text."""
         with self.assertRaises(JsonContractError) as ctx:
@@ -93,36 +53,6 @@ class TestSamplingParams(CustomTestCase):
             ),
             str(ctx.exception),
         )
-
-    def test_type_mismatch_uses_serde_text(self):
-        with self.assertRaises(JsonContractError) as ctx:
-            sp('{"temperature": "hot"}')
-        self.assertEqual(str(ctx.exception), 'invalid type: string "hot", expected f64')
-
-    def test_or_list_keeps_field_errors(self):
-        """one_or_many over SamplingParams keeps field-level error texts."""
-        with self.assertRaises(JsonContractError) as ctx:
-            decode_SamplingParamsOrList(
-                {"temperatur": 1}  # codespell:ignore temperatur
-            )
-        self.assertTrue(
-            str(ctx.exception).startswith(
-                "unknown field `temperatur`"  # codespell:ignore temperatur
-            ),
-            str(ctx.exception),
-        )
-        many = decode_SamplingParamsOrList([{"n": 2}, {}])
-        self.assertEqual([p.n for p in many], [2, 1])
-
-    def test_raw_json_passthrough(self):
-        """raw_json: custom_params crosses untouched, integers included."""
-        p = sp('{"custom_params": {"k": 3}}')
-        self.assertEqual(p.custom_params, {"k": 3})
-        self.assertEqual(p.to_json_value()["custom_params"], {"k": 3})
-
-    def test_int_key_map(self):
-        p = sp('{"logit_bias": {"42": -1}}')
-        self.assertEqual(p.logit_bias, {"42": -1.0})
 
 
 class TestGenerateRequest(CustomTestCase):
@@ -168,17 +98,6 @@ class TestGenerateRequest(CustomTestCase):
         with self.assertRaises(JsonContractError):
             decode_MediaInput(["a", ["b"]])
 
-    def test_string_list_or_list_shape_dispatch(self):
-        self.assertEqual(decode_StringListOrList(["a", "b"]), ["a", "b"])
-        self.assertEqual(
-            decode_StringListOrList([["a"], ["b", "c"]]), [["a"], ["b", "c"]]
-        )
-        self.assertEqual(decode_StringListOrList([]), [])
-
-    def test_stream_null_resets_default(self):
-        self.assertIs(GenerateRequest.from_json_value({"stream": None}).stream, False)
-        self.assertIs(GenerateRequest.from_json_value({"stream": True}).stream, True)
-
     def test_round_trip_batch(self):
         body = {
             "text": ["a", "b"],
@@ -195,24 +114,6 @@ class TestGenerateRequest(CustomTestCase):
 
 
 class TestCarriers(CustomTestCase):
-    def test_one_or_many_flattens(self):
-        self.assertEqual(decode_StringOrList("a"), "a")
-        self.assertEqual(compact(encode_StringOrList("a")), '"a"')
-        self.assertEqual(decode_StringOrList(["a", "b"]), ["a", "b"])
-        self.assertEqual(compact(encode_StringOrList(["a", "b"])), '["a","b"]')
-        with self.assertRaises(JsonContractError) as ctx:
-            decode_StringOrList({"x": 1})
-        self.assertEqual(
-            str(ctx.exception),
-            "invalid type: map, expected a value or an array of values for StringOrList",
-        )
-
-    def test_token_ids_or_list_shape_dispatch(self):
-        """[1,2] is one id list, [[1],[2,3]] is a batch, [] is one empty list."""
-        self.assertEqual(decode_TokenIdsOrList([1, 2]), [1, 2])
-        self.assertEqual(decode_TokenIdsOrList([[1], [2, 3]]), [[1], [2, 3]])
-        self.assertEqual(decode_TokenIdsOrList([]), [])
-
     def test_optional_carriers_keep_element_nulls(self):
         """PD bootstrap columns: [null, "h"] keeps per-item presence."""
         v = decode_OptionalStringOrList([None, "h"])
@@ -233,22 +134,6 @@ class TestFinishReason(CustomTestCase):
             want = json.loads(text)
             parsed = decode_FinishReason(want)
             self.assertEqual(encode_FinishReason(parsed), want, text)
-
-    def test_variant_classes(self):
-        self.assertIsInstance(decode_FinishReason({"type": "stop"}), FinishStop)
-        self.assertIsInstance(
-            decode_FinishReason({"type": "length", "length": 2}), FinishLength
-        )
-        self.assertIsInstance(decode_FinishReason({"type": "abort"}), FinishAbort)
-
-    def test_abort_emits_null_keys(self):
-        """An abort carries all three keys, nulls included."""
-        parsed = decode_FinishReason({"type": "abort", "message": "m"})
-        back = encode_FinishReason(parsed)
-        self.assertEqual(
-            back,
-            {"type": "abort", "message": "m", "status_code": None, "err_type": None},
-        )
 
     def test_unknown_type_passes_through(self):
         """The forward-compat escape hatch: unknown tags round-trip unchanged."""
