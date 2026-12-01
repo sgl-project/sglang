@@ -101,6 +101,7 @@ __all__ = [
     "get_mtgpu_memory_capacity",
     "get_device_memory_capacity",
     "get_device_name",
+    "is_h20",
     "is_mnnvl_fabric_device",
     "is_fi_a2a_supported",
     "is_habana_available",
@@ -1131,6 +1132,31 @@ def is_mnnvl_fabric_device() -> bool:
     from sglang.srt.utils.cuda_vmm_utils import is_gpu_fabric_ready
 
     return is_gpu_fabric_ready(torch.device("cuda", 0))
+
+
+# H20 is Hopper silicon cut down to 78 SMs; the next smallest Hopper SKU is the
+# 114-SM H100 PCIe and SXM H100/H200 are 132. Per byte of weights streamed that
+# leaves H20 with roughly a third of their compute, which is the whole reason a
+# narrow-M block-FP8 GEMM is compute-bound there and bandwidth-bound elsewhere.
+# Matched on the product name rather than the SM count: a MIG slice reports far
+# fewer SMs than its parent, and a sliced H100 is memory-bound like the whole
+# card, so an SM-count test would hand it a default that only helps H20.
+# "H20" is a substring of "H200", so the family needs an SKU boundary instead of
+# `"H20" in name` (as layers/attention/qsa/sparse_attn.py does): "NVIDIA H20" and
+# "NVIDIA H20-3e" match, "NVIDIA H200" does not.
+_H20_NAME = re.compile(r"NVIDIA H20($|[-\s])")
+
+
+@lru_cache(maxsize=1)
+def is_h20() -> bool:
+    """Whether this is an H20-family Hopper part: few SMs, compute-starved."""
+    if not get_platform().is_sm90:
+        return False
+    try:
+        name = get_device_name(torch.cuda.current_device())
+    except Exception:
+        return False
+    return bool(name and _H20_NAME.match(name))
 
 
 def is_fi_a2a_supported(
