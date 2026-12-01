@@ -7,6 +7,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use axum::Router;
+use base64::prelude::{Engine as _, BASE64_STANDARD};
 use serde_json::{json, Value};
 use sgl_router::discovery::WorkerMode;
 use sgl_router::state::kv_events::{compute_block_hashes, HashTree, KvWorkerId};
@@ -130,6 +131,75 @@ async fn pd_generate_merges_prefill_input_logprobs() {
             response["meta_info"]["input_token_logprobs"], expected,
             "return_logprob={return_logprob}"
         );
+    }
+}
+
+#[tokio::test]
+async fn pd_generate_prepends_prompt_routed_experts() {
+    // Each row contains two int32 expert IDs. Five prompt rows and three
+    // decode rows exercise base64 padding at the boundary between workers.
+    let prompt_rows: Vec<u8> = (0_i32..10).flat_map(i32::to_le_bytes).collect();
+    let decode_rows: Vec<u8> = (10_i32..16).flat_map(i32::to_le_bytes).collect();
+    let answer = |rows: &[u8]| {
+        json!({"text": "ok", "meta_info": {"routed_experts": BASE64_STANDARD.encode(rows)}})
+    };
+    let prefill = MockWorker::start_returning_error(StatusCode::OK, answer(&prompt_rows)).await;
+    let decode = MockWorker::start_returning_error(StatusCode::OK, answer(&decode_rows)).await;
+    let app = radix_router(
+        &[
+            (&prefill, WorkerMode::Prefill),
+            (&decode, WorkerMode::Decode),
+        ],
+        HashTree::new(),
+    );
+
+    for (return_routed_experts, expected) in [
+        (true, [&prompt_rows[..], &decode_rows[..]].concat()),
+        (false, decode_rows.clone()),
+    ] {
+        let body = json!({
+            "input_ids": [1, 2, 3, 4, 5],
+            "sampling_params": {"max_new_tokens": 4},
+            "return_routed_experts": return_routed_experts,
+            "routed_experts_start_len": 0,
+        });
+        let res = send(&app, "POST", &body).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
+        let encoded = response["meta_info"]["routed_experts"].as_str().unwrap();
+        assert_eq!(BASE64_STANDARD.decode(encoded).unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn pd_generate_merges_routed_experts_for_each_sample() {
+    let sample =
+        |rows: &[u8]| json!({"meta_info": {"routed_experts": BASE64_STANDARD.encode(rows)}});
+    let prefill = MockWorker::start_returning_error(
+        StatusCode::OK,
+        json!([sample(&[1, 2]), sample(&[3, 4])]),
+    )
+    .await;
+    let decode = MockWorker::start_returning_error(
+        StatusCode::OK,
+        json!([sample(&[5]), sample(&[6])]),
+    )
+    .await;
+    let app = radix_router(
+        &[
+            (&prefill, WorkerMode::Prefill),
+            (&decode, WorkerMode::Decode),
+        ],
+        HashTree::new(),
+    );
+    for request in [
+        json!({"input_ids": [[1, 2], [3, 4]], "return_routed_experts": true}),
+        json!({"input_ids": [1, 2], "sampling_params": {"n": 2}, "return_routed_experts": true}),
+    ] {
+        let res = send(&app, "POST", &request).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
+        assert_eq!(response, json!([sample(&[1, 2, 5]), sample(&[3, 4, 6])]));
     }
 }
 

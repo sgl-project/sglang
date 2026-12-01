@@ -23,11 +23,13 @@ use crate::state::kv_events::prefix_provider::RankDepths;
 use crate::state::load_monitor::router_inflight_load::RouterInflightLoadGuard;
 use crate::workers::{DecodeSlot, DpRankGuard, LoadGuard, Worker};
 use axum::body::Body;
-use axum::http::header::CONTENT_TYPE;
+use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use axum::response::IntoResponse;
+use base64::prelude::{Engine as _, BASE64_STANDARD};
 use bytes::Bytes;
 use futures::StreamExt;
+use serde_json::Value;
 use sglang_api_types::api::v1::GenerateRequest;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -344,8 +346,9 @@ async fn dispatch<T: Transport>(
         stream_abort,
         decode_slot,
     );
-    // A logprob merge needs prefill's body, so it waits for prefill too.
-    let wait_for_prefill = ctx.config.proxy.stream_after_prefill || request.merges_input_logprobs;
+    let wait_for_prefill = ctx.config.proxy.stream_after_prefill
+        || request.merges_input_logprobs
+        || request.merges_routed_experts;
     let dispatch = async {
         match prefill_task {
             Some((task, prefill)) => forward_pd(task, prefill, response, wait_for_prefill).await,
@@ -533,8 +536,16 @@ impl Transport for Http {
     ) -> Self::Response {
         if request.responder.is_some() {
             super::openai::respond(&mut request.responder, response, streaming).await
-        } else if let Some(prefill_body) = prefill_body.filter(|_| request.merges_input_logprobs) {
-            merge_input_logprobs(&prefill_body, response).await
+        } else if let Some(prefill_body) =
+            prefill_body.filter(|_| request.merges_input_logprobs || request.merges_routed_experts)
+        {
+            merge_prefill_metadata(
+                &prefill_body,
+                response,
+                request.merges_input_logprobs,
+                request.merges_routed_experts,
+            )
+            .await
         } else {
             response
         }
@@ -596,32 +607,107 @@ impl Transport for Http {
     }
 }
 
-/// Decode's response with prefill's `meta_info.input_token_logprobs` before
-/// its own. A failure status, or a body without both lists, passes through;
-/// an unreadable decode body is a 502.
-async fn merge_input_logprobs(prefill_body: &[u8], response: Response<Body>) -> Response<Body> {
+/// Prepend prompt metadata from prefill to the buffered decode response.
+async fn merge_prefill_metadata(
+    prefill_body: &[u8],
+    response: Response<Body>,
+    merge_logprobs: bool,
+    merge_routed_experts: bool,
+) -> Response<Body> {
     if !response.status().is_success() {
         return response;
     }
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
     let Ok(decode_body) = axum::body::to_bytes(body, usize::MAX).await else {
         let mut response = Response::new(Body::empty());
         *response.status_mut() = StatusCode::BAD_GATEWAY;
         return response;
     };
-    let body =
-        prepend_prefill_logprobs(prefill_body, &decode_body).map_or(decode_body, Bytes::from);
+    let (Ok(prefill), Ok(mut decode)) = (
+        serde_json::from_slice::<Value>(prefill_body),
+        serde_json::from_slice::<Value>(&decode_body),
+    ) else {
+        return Response::from_parts(parts, Body::from(decode_body));
+    };
+
+    let changed = match (&prefill, &mut decode) {
+        (Value::Object(_), sample @ Value::Object(_)) => {
+            prepend_sample_metadata(&prefill, sample, merge_logprobs, merge_routed_experts)
+        }
+        (Value::Array(prompts), Value::Array(samples)) if prompts.len() == samples.len() => {
+            // Both buffered workers return samples in request order.
+            let mut changed = false;
+            for (prompt, sample) in prompts.iter().zip(samples) {
+                changed |=
+                    prepend_sample_metadata(prompt, sample, merge_logprobs, merge_routed_experts);
+            }
+            changed
+        }
+        _ if merge_routed_experts => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                "Mismatched prefill and decode responses",
+            )
+                .into_response();
+        }
+        _ => false,
+    };
+    if !changed {
+        return Response::from_parts(parts, Body::from(decode_body));
+    }
+    let Ok(body) = serde_json::to_vec(&decode) else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    parts.headers.remove(CONTENT_LENGTH);
     Response::from_parts(parts, Body::from(body))
 }
 
-fn prepend_prefill_logprobs(prefill_body: &[u8], decode_body: &[u8]) -> Option<Vec<u8>> {
-    const LOGPROBS: &str = "/meta_info/input_token_logprobs";
-    let prefill: serde_json::Value = serde_json::from_slice(prefill_body).ok()?;
-    let mut decode: serde_json::Value = serde_json::from_slice(decode_body).ok()?;
-    let prefill_logprobs = prefill.pointer(LOGPROBS)?.as_array()?;
-    let decode_logprobs = decode.pointer_mut(LOGPROBS)?.as_array_mut()?;
-    decode_logprobs.splice(0..0, prefill_logprobs.iter().cloned());
-    serde_json::to_vec(&decode).ok()
+fn prepend_sample_metadata(
+    prefill: &Value,
+    decode: &mut Value,
+    merge_logprobs: bool,
+    merge_routed_experts: bool,
+) -> bool {
+    const LOGPROBS: &str = "input_token_logprobs";
+    const ROUTED_EXPERTS: &str = "routed_experts";
+    let (Some(prefill_meta), Some(decode_meta)) = (
+        prefill.get("meta_info").and_then(Value::as_object),
+        decode.get_mut("meta_info").and_then(Value::as_object_mut),
+    ) else {
+        return false;
+    };
+    let mut changed = false;
+    if merge_logprobs {
+        if let (Some(prompt), Some(generated)) = (
+            prefill_meta.get(LOGPROBS).and_then(Value::as_array),
+            decode_meta.get_mut(LOGPROBS).and_then(Value::as_array_mut),
+        ) {
+            generated.splice(0..0, prompt.iter().cloned());
+            changed = true;
+        }
+    }
+    let aborted = decode_meta
+        .get("finish_reason")
+        .and_then(|reason| reason.get("type"))
+        .and_then(Value::as_str)
+        == Some("abort");
+    if merge_routed_experts && !aborted {
+        if let Some(prompt) = prefill_meta.get(ROUTED_EXPERTS).and_then(Value::as_str) {
+            if let Some(merged) = concat_routed_experts(prompt, decode_meta.get(ROUTED_EXPERTS)) {
+                decode_meta.insert(ROUTED_EXPERTS.into(), merged.into());
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn concat_routed_experts(prompt: &str, generated: Option<&Value>) -> Option<String> {
+    let mut rows = BASE64_STANDARD.decode(prompt).ok()?;
+    if let Some(generated) = generated.filter(|value| !value.is_null()) {
+        rows.extend(BASE64_STANDARD.decode(generated.as_str()?).ok()?);
+    }
+    Some(BASE64_STANDARD.encode(rows))
 }
 
 /// Forwards the shared Generate request to the selected engines.

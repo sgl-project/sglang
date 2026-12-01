@@ -287,6 +287,8 @@ pub(super) struct PreparedRequest {
     /// under PD only prefill computes the prompt, so its input logprobs go into
     /// decode's response.
     pub(super) merges_input_logprobs: bool,
+    /// A non-streaming native `/generate` asking for routed experts.
+    pub(super) merges_routed_experts: bool,
 }
 
 impl Preprocessor {
@@ -388,6 +390,7 @@ impl Preprocessor {
             sampling_defaults,
             responder: None,
             merges_input_logprobs: false,
+            merges_routed_experts: false,
         })
     }
 
@@ -400,8 +403,12 @@ impl Preprocessor {
     ) -> Result<PreparedRequest, ApiError> {
         let value = Value::Object(serde_json::from_slice(&body).map_err(|_| invalid_request())?);
         let return_logprob = value["return_logprob"] == true;
+        let return_routed_experts = value["return_routed_experts"] == true;
         let mut request = self.generate_value(model, value, Some(body))?;
-        request.merges_input_logprobs = return_logprob && !request.streaming && !request.fans_out;
+        if !request.streaming {
+            request.merges_input_logprobs = return_logprob && !request.fans_out;
+            request.merges_routed_experts = return_routed_experts;
+        }
         Ok(request)
     }
 
@@ -486,6 +493,7 @@ impl Preprocessor {
             sampling_defaults: Vec::new(),
             responder: None,
             merges_input_logprobs: false,
+            merges_routed_experts: false,
         })
     }
 
@@ -613,6 +621,7 @@ impl Preprocessor {
             forwarding_booked: false,
             responder: None,
             merges_input_logprobs: false,
+            merges_routed_experts: false,
             parsed_body: None,
             cache_namespace: CacheNamespace::default(),
             sampling_defaults,
@@ -670,6 +679,7 @@ impl PreparedRequest {
             sampling_defaults: Vec::new(),
             responder: None,
             merges_input_logprobs: false,
+            merges_routed_experts: false,
         }
     }
 

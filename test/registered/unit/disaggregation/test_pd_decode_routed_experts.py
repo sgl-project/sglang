@@ -7,6 +7,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import Req
@@ -160,6 +161,7 @@ class TestPDDecodeRoutedExperts(CustomTestCase):
             queued: list[Req] = []
             sched = object.__new__(Scheduler)
             sched.disaggregation_mode = mode
+            sched.transfer_backend = TransferBackend.MOONCAKE
             sched.max_req_input_len = 1024
             sched.max_req_len = 2048
             sched.model_config = SimpleNamespace(
@@ -170,6 +172,7 @@ class TestPDDecodeRoutedExperts(CustomTestCase):
             )
             sched.tokenizer = None
             sched.is_generation = True
+            sched._embedding_preserve_last_token_id = None
             sched.is_hybrid = False
             sched.enable_metrics = False
             sched.metrics_reporter = SimpleNamespace(enable_metrics=False)
