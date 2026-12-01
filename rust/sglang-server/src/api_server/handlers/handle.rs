@@ -25,6 +25,7 @@ use crate::utils::fsm::RequestState;
 use super::control::PEER_ABORT_MAX_IN_FLIGHT;
 use super::frontend_state::FrontendState;
 use super::generate::{Cancellation, Generation, Generations};
+use super::shutdown::ShutdownOwner;
 use crate::api_server::core::fanout::{ControlTarget, RankId};
 use crate::api_server::core::{
     AbortHook, CoreError, DrainEnd, DrainState, FrontendMetrics, GenerateValidator, RequestLog,
@@ -173,7 +174,7 @@ pub(super) struct CoreInner {
     pub(super) instance_id: String,
     /// Configured SIGTERM policy, installed only by a launcher with a parent
     /// drain-notification channel. Absence means remote shutdown has no owner.
-    pub(super) shutdown_force: OnceLock<bool>,
+    pub(super) shutdown_owner: OnceLock<ShutdownOwner>,
     pub(super) generations: Generations,
     pub(super) metrics: Option<Arc<FrontendMetrics>>,
     pub(super) request_log: Option<Arc<RequestLog>>,
@@ -217,7 +218,7 @@ impl CoreHandle {
                 multimodal: config.multimodal,
                 mm_processor: SetOnce::new(),
                 instance_id: uuid::Uuid::new_v4().to_string(),
-                shutdown_force: OnceLock::new(),
+                shutdown_owner: OnceLock::new(),
                 generations: Generations::default(),
                 metrics: config.metrics,
                 request_log: config.request_log,
@@ -225,7 +226,14 @@ impl CoreHandle {
                 peer_endpoints: config.peer_endpoints,
                 generate_validator: config.generate_validator,
                 abort_hook: config.abort_hook,
-                drain: Arc::new(DrainState::new(pd_shutdown_supported)),
+                drain: Arc::new(DrainState::new(
+                    pd_shutdown_supported,
+                    metadata
+                        .deployment_info
+                        .pd_quiescence_timeout_ms
+                        .map(Duration::from_millis)
+                        .unwrap_or(crate::api_server::core::DEFAULT_PD_QUIESCENCE_TIMEOUT),
+                )),
                 graceful_close_timeout: OnceLock::new(),
                 peer_abort_permits: tokio::sync::Semaphore::new(PEER_ABORT_MAX_IN_FLIGHT),
                 frontend: FrontendState::new(&metadata),

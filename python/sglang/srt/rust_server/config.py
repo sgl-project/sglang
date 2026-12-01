@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -116,6 +117,7 @@ def _build_server_args(
         "prefill": ext.DisaggregationMode.Prefill,
         "decode": ext.DisaggregationMode.Decode,
     }[get_disagg().disaggregation_mode]
+    pd_shutdown = supports_pd_shutdown_drain()
     deployment_info = {
         "disaggregation_bootstrap_port": get_disagg().disaggregation_bootstrap_port,
         "node_rank": get_parallel().node_rank,
@@ -123,7 +125,16 @@ def _build_server_args(
         "dp_size": get_parallel().num_dp_ranks,
         "tp_size": get_parallel().tp_size,
         "pp_size": get_parallel().pp_size,
-        "pd_shutdown_supported": supports_pd_shutdown_drain(),
+        # A role must allow its deferred KV transfers their configured release window.
+        "pd_quiescence_timeout_ms": (
+            math.ceil(
+                envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT.get()
+                * 1000
+            )
+            if pd_shutdown
+            else None
+        ),
+        "pd_shutdown_supported": pd_shutdown,
         "dp_rank": select_kv_publisher_dp_rank(
             get_parallel().attn_dp_size,
             get_parallel().attn_dp_rank,

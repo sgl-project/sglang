@@ -17,7 +17,7 @@ mod validator;
 
 pub(crate) use crate::utils::inflight::InFlight;
 pub use abort_hook::AbortHook;
-pub(crate) use drain::{DrainEnd, DrainState};
+pub(crate) use drain::{DEFAULT_PD_QUIESCENCE_TIMEOUT, DrainEnd, DrainState};
 pub(crate) use error::{CoreError, CoreErrorKind, STREAM_INVALID_REQUEST_ERROR};
 #[cfg(test)]
 pub(crate) use frame::frame_metadata_case;

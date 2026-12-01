@@ -18,7 +18,7 @@
 
 **Distributed scope.** Scope is the embedded Rust runtime that serves this listener and owns the scheduler process. Multiple protocol listeners sharing one `CoreHandle` share the id. Independent DP/node owning runtimes each have their own id. This is not a cluster-wide epoch and does not prove that every TP follower restarted. Server info still uses its normal scheduler round-trip; this field alone is not a health check or request-cleanup proof. An empty field from an older peer means identity is unsupported/unknown; clients must not replace it with static model metadata.
 
-**Compatibility.** Older peers omit field 16; current decoders treat that as an empty id. Legacy readers ignore the new field and keep their `version`. `sglang-api-types` is bumped to 0.2.0 for the schema change.
+**Compatibility.** Older peers omit field 16; current decoders treat that as an empty id. Legacy readers ignore the new field and keep their `version`. `sglang-api-types` 0.2.0 includes the instance ID and administrative Shutdown schemas.
 
 **Validation.** Deterministic fake-transport coverage lives in the existing Rust unit tests (no GPU/model required):
 
@@ -31,3 +31,17 @@ cargo test -p sglang-api-types --test json_parity
 These tests are written but have not been executed. Only code generation and
 static checks have run; compilation, CPU execution, live engine restart and GPU
 validation remain pending. Tracking: https://github.com/sgl-project/sglang/issues/38075.
+
+### Administrative Shutdown
+
+With `--grpc-port`, an administrator may configure `--admin-api-key` to protect management
+methods. Shutdown additionally requires `SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC=1` and the owning
+runtime's `instance_id`. Its acknowledgement means the operation was accepted. The supervisor
+observes the launcher's exit: 0 for a confirmed clean RPC shutdown, 75 (`EX_TEMPFAIL`) if the
+listener could not confirm quiescence or a scheduler had to be killed. An ordinary SIGTERM
+keeps its existing process-exit behavior.
+
+In supported P/D configurations the local drain gives KV transfers the configured
+`SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT` after frontend work finishes.
+Allow extra termination grace for active requests, the launcher's scheduler-exit window (15 seconds)
+and process teardown.

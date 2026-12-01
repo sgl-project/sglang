@@ -23,8 +23,8 @@ use tokio::time::Instant;
 
 use crate::utils::inflight::{InFlight, InFlightCount};
 
-// Bound the wait for transfer cleanup after the frontend stops holding work.
-const PD_QUIESCENCE_TIMEOUT: Duration = Duration::from_secs(30);
+// Older launch metadata omits the deferred KV release timeout (30s by default).
+pub(crate) const DEFAULT_PD_QUIESCENCE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(crate) struct DrainState {
@@ -38,6 +38,7 @@ pub(crate) struct DrainState {
     in_flight: Arc<InFlightCount>,
     /// Supported, opt-in Prefill/Decode waits for a fresh scheduler-idle report.
     requires_scheduler_idle: bool,
+    pd_quiescence_timeout: Duration,
     /// Serialize P/D admission with the compound zero-work/idle close check.
     /// Independent atomics alone could latch between tracking and validation.
     admission: Mutex<Admission>,
@@ -77,9 +78,10 @@ enum DrainProgress {
 impl DrainState {
     /// `requires_scheduler_idle` is true when the listener advertises support
     /// for the opt-in P/D shutdown gate.
-    pub(crate) fn new(requires_scheduler_idle: bool) -> Self {
+    pub(crate) fn new(requires_scheduler_idle: bool, pd_quiescence_timeout: Duration) -> Self {
         Self {
             requires_scheduler_idle,
+            pd_quiescence_timeout,
             ..Self::default()
         }
     }
@@ -141,6 +143,14 @@ impl DrainState {
     /// admits them on connections the listener is finishing.
     pub(crate) fn is_latched(&self) -> bool {
         self.drain_end.get().is_some()
+    }
+
+    pub(crate) fn terminal_outcome(&self) -> Option<DrainEnd> {
+        if self.force_reason().is_some() {
+            Some(DrainEnd::Forced)
+        } else {
+            self.drain_end.get().copied()
+        }
     }
 
     /// Whether the drain was begun forced (`SGLANG_FORCE_SHUTDOWN`). A failed
@@ -226,7 +236,7 @@ impl DrainState {
                 .as_deref_mut()
                 .expect("P/D quiescence requires an admission guard")
                 .quiescence_deadline
-                .get_or_insert_with(|| Instant::now() + PD_QUIESCENCE_TIMEOUT);
+                .get_or_insert_with(|| Instant::now() + self.pd_quiescence_timeout);
             if Instant::now() < deadline {
                 return DrainProgress::AwaitingQuiescence(deadline);
             }
@@ -337,41 +347,41 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn pd_drain_times_out_without_claiming_quiescence() {
-        let state = Arc::new(DrainState::new(true));
+        let state = Arc::new(DrainState::new(true, DEFAULT_PD_QUIESCENCE_TIMEOUT));
         let work = state.track();
         state.begin(false);
-        tokio::time::advance(PD_QUIESCENCE_TIMEOUT * 2).await;
+        tokio::time::advance(DEFAULT_PD_QUIESCENCE_TIMEOUT * 2).await;
         assert!(matches!(state.drain_progress(), DrainProgress::Waiting));
 
         drop(work);
         let quiet_since = Instant::now();
         // No further scheduler notification: the waiting listener drives the deadline.
         assert_eq!(state.ended().await, DrainEnd::QuiescenceUnconfirmed);
-        assert_eq!(quiet_since.elapsed(), PD_QUIESCENCE_TIMEOUT);
+        assert_eq!(quiet_since.elapsed(), DEFAULT_PD_QUIESCENCE_TIMEOUT);
         state.report_scheduler_idle(true);
         assert_eq!(state.ended().await, DrainEnd::QuiescenceUnconfirmed);
     }
 
     #[tokio::test(start_paused = true)]
     async fn pd_drain_restarts_quiescence_wait_after_late_work() {
-        let state = Arc::new(DrainState::new(true));
+        let state = Arc::new(DrainState::new(true, DEFAULT_PD_QUIESCENCE_TIMEOUT));
         state.begin(false);
         assert!(matches!(
             state.drain_progress(),
             DrainProgress::AwaitingQuiescence(_)
         ));
-        tokio::time::advance(PD_QUIESCENCE_TIMEOUT / 2).await;
+        tokio::time::advance(DEFAULT_PD_QUIESCENCE_TIMEOUT / 2).await;
         drop(state.track());
         let quiet_since = Instant::now();
         assert_eq!(state.ended().await, DrainEnd::QuiescenceUnconfirmed);
-        assert_eq!(quiet_since.elapsed(), PD_QUIESCENCE_TIMEOUT);
+        assert_eq!(quiet_since.elapsed(), DEFAULT_PD_QUIESCENCE_TIMEOUT);
     }
 
     /// Prefill/Decode waits for a fresh idle report after begin; a pre-drain
     /// idle is ignored, and tracking invalidates a stale report.
     #[tokio::test]
     async fn pd_drain_waits_for_fresh_scheduler_idle() {
-        let state = Arc::new(DrainState::new(true));
+        let state = Arc::new(DrainState::new(true, DEFAULT_PD_QUIESCENCE_TIMEOUT));
         state.report_scheduler_idle(true);
         state.begin(false);
         assert_eq!(settles(state.ended()).await, None);
@@ -382,7 +392,7 @@ mod tests {
 
     #[tokio::test]
     async fn pd_tracking_invalidates_stale_idle_report() {
-        let state = Arc::new(DrainState::new(true));
+        let state = Arc::new(DrainState::new(true, DEFAULT_PD_QUIESCENCE_TIMEOUT));
         state.begin(false);
         state.report_scheduler_idle(true);
         let _work = state.track();
@@ -395,12 +405,12 @@ mod tests {
 
     #[tokio::test]
     async fn pd_force_and_unhealthy_bypass_idle_gate() {
-        let forced = Arc::new(DrainState::new(true));
+        let forced = Arc::new(DrainState::new(true, DEFAULT_PD_QUIESCENCE_TIMEOUT));
         let _keep = forced.track();
         forced.begin(true);
         assert_eq!(settles(forced.ended()).await, Some(DrainEnd::Forced));
 
-        let unhealthy = Arc::new(DrainState::new(true));
+        let unhealthy = Arc::new(DrainState::new(true, DEFAULT_PD_QUIESCENCE_TIMEOUT));
         let _keep = unhealthy.track();
         unhealthy.begin(false);
         unhealthy.set_unhealthy(true);
@@ -411,7 +421,7 @@ mod tests {
     /// the to-scheduler ring) keeps the P/D drain open until it is dropped.
     #[tokio::test]
     async fn orphan_pipeline_guard_holds_pd_drain() {
-        let state = Arc::new(DrainState::new(true));
+        let state = Arc::new(DrainState::new(true, DEFAULT_PD_QUIESCENCE_TIMEOUT));
         state.begin(false);
         state.report_scheduler_idle(true);
         let pipeline = state.track();

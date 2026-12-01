@@ -318,17 +318,12 @@ def handle_grpc_args(server_args: Any):
                 "--grpc-port is not supported with --encoder-only: "
                 "encoder disaggregation uses its own server."
             )
-        # The opt-in Rust Shutdown RPC authenticates its own admin key.
-        # Generate still bypasses HTTP auth, so inference keys remain invalid.
-        shutdown_admin_auth = (
-            envs.SGLANG_RUST_SERVER.get()
-            and envs.SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC.get()
-        )
-        if cfg.api_key or (cfg.admin_api_key and not shutdown_admin_auth):
+        # Native management methods check the admin key in the gRPC service.
+        # Generate does not authenticate an inference key.
+        if cfg.api_key:
             raise ValueError(
-                "--grpc-port is incompatible with --api-key/--admin-api-key "
-                "(or SGLANG_ADMIN_API_KEY): "
-                "the native gRPC listener bypasses HTTP auth middleware."
+                "--grpc-port is incompatible with --api-key: the native gRPC "
+                "listener does not implement inference-key authentication."
             )
         # Only the Rust server serves native gRPC (sglang.api.v1); the Python
         # server's sglang.runtime.v1 bridge was removed.

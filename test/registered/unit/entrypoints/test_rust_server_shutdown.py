@@ -5,7 +5,6 @@ schedulers once its drain completed, with attention DP once every DP
 listener closed."""
 
 import ctypes
-import multiprocessing as mp
 import os
 import signal
 import socket
@@ -269,22 +268,9 @@ def test_claimed_sigterm_survives_an_llvm_style_restore(restore_sigterm):
     assert fake.drains == [False]
 
 
-def _notify(name):
+def _notify(name, payload):
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
-        sock.sendto(b"drained", "\0" + name)
-
-
-def _wedged_child(ready):
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    ready.set()
-    time.sleep(60)
-
-
-class _FakeWatchdog:
-    stopped = False
-
-    def stop(self):
-        self.stopped = True
+        sock.sendto(payload, "\0" + name)
 
 
 def _name():
@@ -296,86 +282,85 @@ def test_sigterm_relay_accepts_only_the_drain_notification():
     drain = rust_shutdown.RustServerSigtermDrain([], [], None, name)
     try:
         drain._on_sigterm()
-        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
-            sender.sendto(b"not drained", "\0" + name)
+        _notify(name, b"not drained")
         drain._poll_notify()
         assert not drain._drain_ended
-
-        _notify(name)
-        drain._poll_notify()
+        _notify(name, b"drained")
+        drain.wait()
         assert drain._drain_ended
         assert not drain._adopted_listener_drain
     finally:
         drain._notify.close()
 
 
-def _rpc_drained_wedged_child(ready, notify_now, sent, name):
-    # Native RPC acceptance happens in the listener process, without first
-    # delivering SIGTERM to the launcher. The listener can close while its
-    # scheduler remains wedged and cannot exit on its own.
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    ready.set()
-    assert notify_now.wait(30)
-    _notify(name)
-    sent.set()
-    time.sleep(60)
-
-
-def test_owned_listener_notification_bounds_rpc_shutdown_without_parent_sigterm(
-    restore_sigterm, monkeypatch
-):
-    monkeypatch.setattr(rust_shutdown, "_SCHEDULER_EXIT_TIMEOUT_SECS", 0)
-    ctx = mp.get_context("fork")
-    name = _name()
-    ready, notify_now, sent = ctx.Event(), ctx.Event(), ctx.Event()
-    child = ctx.Process(
-        target=_rpc_drained_wedged_child, args=(ready, notify_now, sent, name)
-    )
-    child.start()
-    assert ready.wait(30)
-    watchdog = _FakeWatchdog()
-    drain = rust_shutdown.RustServerSigtermDrain([child], [child], watchdog, name)
-    drain.install()
-    try:
-        assert not drain._sigterm_received
-        notify_now.set()
-        assert sent.wait(30)
-        drain._poll_notify()
-        # These assertions fail before wait() on the old implementation,
-        # so a regression cannot leave this test hanging on the wedged child.
-        assert drain._sigterm_received and drain._drain_ended
-        assert watchdog.stopped
-        drain.wait()
-        assert child.exitcode == -signal.SIGKILL
-    finally:
-        if child.is_alive():
-            child.kill()
-        child.join(10)
-        drain._notify.close()
-
-
 def test_unowned_sender_cannot_adopt_rpc_shutdown():
-    # Same-UID and the exact correct bytes are insufficient: the sender must
-    # be one of this launcher's actual listener processes.
-    ctx = mp.get_context("fork")
-    ready = ctx.Event()
-    child = ctx.Process(target=_wedged_child, args=(ready,))
-    child.start()
-    assert ready.wait(30)
-    watchdog = _FakeWatchdog()
     name = _name()
-    drain = rust_shutdown.RustServerSigtermDrain([child], [child], watchdog, name)
+    # The datagrams contain our real SCM_CREDENTIALS, not the registered PID.
+    listener = SimpleNamespace(pid=os.getppid(), exitcode=0)
+    drain = rust_shutdown.RustServerSigtermDrain([], [listener], None, name)
     try:
-        _notify(name)  # This test parent is not the registered listener.
-        drain._poll_notify()
+        for payload in (b"rpc-started", b"rpc-drained", b"rpc-unconfirmed", b"drained"):
+            _notify(name, payload)
+        drain.wait()
         assert not drain._sigterm_received
         assert not drain._drain_ended
-        assert not watchdog.stopped
-        assert child.is_alive()
+        assert not drain._rpc_requested
     finally:
-        child.kill()
-        child.join(10)
         drain._notify.close()
+
+
+@pytest.mark.parametrize(
+    "reports,expected_status",
+    [
+        ([b"rpc-drained"], 0),
+        ([b"rpc-unconfirmed"], os.EX_TEMPFAIL),
+        ([], os.EX_TEMPFAIL),
+        ([b"rpc-unconfirmed", b"rpc-drained"], os.EX_TEMPFAIL),
+        ([b"rpc-drained", b"rpc-unconfirmed"], os.EX_TEMPFAIL),
+        ([b"drained"], os.EX_TEMPFAIL),
+    ],
+)
+def test_rpc_requires_owned_clean_terminal_even_after_scheduler_exit(
+    reports, expected_status
+):
+    name = _name()
+    # Already reaped. The last terminal may still be in the notification socket.
+    listener = SimpleNamespace(pid=os.getpid(), exitcode=0, is_alive=lambda: False)
+    drain = rust_shutdown.RustServerSigtermDrain([listener], [listener], None, name)
+    try:
+        _notify(name, b"rpc-started")
+        for payload in reports:
+            _notify(name, payload)
+        if expected_status:
+            with pytest.raises(SystemExit) as error:
+                drain.wait()
+            assert error.value.code == expected_status
+        else:
+            drain.wait()
+    finally:
+        drain._notify.close()
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_scheduler_configures_only_owning_pd_kv_manager(mode, enabled):
+    from unittest.mock import Mock
+
+    from sglang.srt.disaggregation.mode import DisaggregationMode
+    from sglang.srt.managers.scheduler import Scheduler
+
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.disaggregation_mode = DisaggregationMode(mode)
+    prefill = Mock()
+    decode = Mock()
+    scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(kv_manager=prefill)
+    scheduler.disagg_decode_prealloc_queue = SimpleNamespace(kv_manager=decode)
+
+    scheduler._configure_pd_shutdown_drain(enabled)
+    assert prefill.enable_shutdown_drain.call_count == int(
+        enabled and mode == "prefill"
+    )
+    assert decode.enable_shutdown_drain.call_count == int(enabled and mode == "decode")
 
 
 @pytest.fixture

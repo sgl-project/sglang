@@ -763,10 +763,7 @@ class Scheduler(
 
         # Init prefill-decodedisaggregation
         self.init_disaggregation()
-        if track_pd_shutdown:
-            kv_manager = self._pd_drain_kv_manager()
-            assert kv_manager is not None
-            kv_manager.enable_shutdown_drain()
+        self._configure_pd_shutdown_drain(track_pd_shutdown)
 
         # Init overlap schedule
         self.init_overlap()
@@ -2712,6 +2709,12 @@ class Scheduler(
             and get_parallel().attn_tp_rank == 0
             and get_parallel().attn_cp_rank == 0
         )
+
+    def _configure_pd_shutdown_drain(self, enabled: bool) -> None:
+        if enabled:
+            kv_manager = self._pd_drain_kv_manager()
+            assert kv_manager is not None
+            kv_manager.enable_shutdown_drain()
 
     def _pd_drain_kv_manager(self):
         queue = (

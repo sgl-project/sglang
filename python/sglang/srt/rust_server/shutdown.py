@@ -36,7 +36,9 @@ the event loop at the same step.
 An administrative native Shutdown RPC can begin the listener drain without
 a SIGTERM in the launcher. A drain-ended datagram from a registered listener
 process, authenticated with Linux SCM_CREDENTIALS, adopts that shutdown and
-starts the same scheduler-exit bound. An arbitrary local sender cannot do so.
+starts the same scheduler-exit bound. The launcher exits with EX_TEMPFAIL (75)
+if the RPC was accepted but its clean drain or clean scheduler exit was not
+confirmed. Ordinary SIGTERM retains its previous exit semantics.
 
 If the launcher receives neither SIGTERM nor a trusted listener notification,
 it treats its first scheduler exiting 0 as a gang shutdown: it
@@ -92,6 +94,9 @@ class RustServerSigtermDrain:
         self._sigterm_received = False
         self._drain_ended = False
         self._adopted_listener_drain = False
+        self._rpc_requested = False
+        self._rpc_drained = False
+        self._rpc_unconfirmed = False
         self._notify = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         self._notify.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         self._notify.bind("\0" + notify_name)
@@ -126,9 +131,17 @@ class RustServerSigtermDrain:
                 data, ancillary, flags, _ = self._notify.recvmsg(
                     64, socket.CMSG_SPACE(_UCRED.size)
                 )
-                if data != b"drained" or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+                if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
                     continue
-                if not self._sigterm_received:
+                if data not in (
+                    b"drained",
+                    b"rpc-started",
+                    b"rpc-drained",
+                    b"rpc-unconfirmed",
+                ):
+                    continue
+                # The legacy SIGTERM completion hint never proves an RPC outcome.
+                if data != b"drained" or not self._sigterm_received:
                     sender_pid = next(
                         (
                             _UCRED.unpack(value)[0]
@@ -143,9 +156,14 @@ class RustServerSigtermDrain:
                         proc.pid == sender_pid for proc in self._listener_procs
                     ):
                         continue
-                    # The native RPC already applied its admin/epoch/owner
-                    # checks. Preserve SIGTERM's watchdog and relay policy,
-                    # even if this scheduler cannot return from a GPU call.
+                if data == b"rpc-started":
+                    self._rpc_requested = True
+                    continue
+                if data == b"rpc-drained":
+                    self._rpc_drained = True
+                elif data == b"rpc-unconfirmed":
+                    self._rpc_unconfirmed = True
+                if not self._sigterm_received:
                     self._adopted_listener_drain = True
                     self._on_sigterm()
                 self._drain_ended = True
@@ -231,11 +249,20 @@ class RustServerSigtermDrain:
                     )
                     logger.error(message)
                     raise RuntimeError(message)
-                return
+                break
             multiprocessing.connection.wait(
                 [proc.sentinel for proc in alive] + [self._notify],
                 timeout=_POLL_SECS,
             )
+        # The last scheduler may exit before wait() wakes for its datagram.
+        self._poll_notify()
+        if self._rpc_requested and (
+            not self._rpc_drained
+            or self._rpc_unconfirmed
+            or any(proc.exitcode != 0 for proc in procs)
+        ):
+            logger.error("Native Shutdown exited without a confirmed clean drain")
+            raise SystemExit(os.EX_TEMPFAIL)
         log = logger.info if self._sigterm_received else logger.error
         for proc in procs:
             log(f"Scheduler {proc.pid} terminated with {proc.exitcode}")

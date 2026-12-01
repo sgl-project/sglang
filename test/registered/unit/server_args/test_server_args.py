@@ -5124,7 +5124,7 @@ class TestGrpcServerArgs(CustomTestCase):
                     with self.assertRaises(ValueError):
                         handle_grpc_args(sa)
 
-    def test_native_grpc_admin_key_requires_opt_in_rust_shutdown(self):
+    def test_native_grpc_admin_key_is_independent_of_shutdown(self):
         for key_source in ("cli", "env"):
             for rust_server, shutdown_rpc in (
                 (False, False),
@@ -5156,14 +5156,16 @@ class TestGrpcServerArgs(CustomTestCase):
                         argv.extend(["--admin-api-key", "test-admin-key"])
                     sa = prepare_server_args(argv)
                     handle_admin_api_key_env(sa)
-                    if rust_server and shutdown_rpc:
+                    if rust_server:
                         handle_grpc_args(sa)
                         self.assertEqual(
                             resolution_result(sa, "admin_api_key"), "test-admin-key"
                         )
                         self.assertEqual(resolution_result(sa, "grpc_port"), 40000)
                     else:
-                        with self.assertRaisesRegex(ValueError, "SGLANG_ADMIN_API_KEY"):
+                        with self.assertRaisesRegex(
+                            ValueError, "requires the Rust server"
+                        ):
                             handle_grpc_args(sa)
 
     def test_admin_key_env_resolves_before_the_grpc_check(self):

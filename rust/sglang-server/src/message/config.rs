@@ -650,6 +650,9 @@ pub struct DeploymentInfo {
     pub pp_size: u32,
     /// Private Python launch capability; absent/unknown stays false.
     pub pd_shutdown_supported: bool,
+    /// Local drain budget from the launcher's deferred KV release timeout.
+    #[serde(skip_serializing)]
+    pub pd_quiescence_timeout_ms: Option<u64>,
     pub dp_rank: Option<u32>,
     pub dist_init_addr: Option<String>,
     pub base_gpu_id: u32,

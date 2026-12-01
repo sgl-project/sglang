@@ -282,6 +282,12 @@ impl SglangService for GrpcService {
                 ShutdownError::DifferentInstance => {
                     Status::failed_precondition("engine instance changed")
                 }
+                ShutdownError::AlreadyDraining => Status::failed_precondition(
+                    "engine is already draining independently of this RPC",
+                ),
+                ShutdownError::SupervisorUnavailable => {
+                    Status::unavailable("native shutdown supervisor could not be notified")
+                }
                 ShutdownError::NoOwner => {
                     Status::failed_precondition("native shutdown supervisor is not installed")
                 }
@@ -1448,7 +1454,7 @@ impl SglangService for GrpcService {
 
 /// Without the Shutdown opt-in, `--grpc-port` still refuses an admin key.
 /// Attach and detach remain unavailable when no admin key is configured.
-const HICACHE_GRPC_UNAVAILABLE: &str = "HiCache attach/detach requires --admin-api-key; native gRPC also requires SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC=1.";
+const HICACHE_GRPC_UNAVAILABLE: &str = "HiCache attach/detach requires --admin-api-key.";
 
 fn hicache_status(error: HiCacheError) -> Status {
     match error {
@@ -1581,17 +1587,20 @@ mod tests {
                 disaggregation_mode: DisaggregationMode::Prefill,
                 deployment_info: DeploymentInfo {
                     pd_shutdown_supported: true,
+                    pd_quiescence_timeout_ms: Some(12_000),
                     ..Default::default()
                 },
                 ..test_server_args()
             },
         );
         let core = h.service.core.clone();
-        core.begin_drain(false);
-        let timer = tokio::spawn(async move { core.drain_ended().await });
+        core.install_shutdown_owner(false, || Ok(()));
+        assert!(core.request_shutdown(core.owning_instance_id()).unwrap());
+        let waiter = core.clone();
+        let timer = tokio::spawn(async move { waiter.drain_ended().await });
         tokio::task::yield_now().await;
 
-        for i in 0..7 {
+        for i in 0..3 {
             let info = h
                 .service
                 .get_server_info(Request::new(api::GetServerInfoRequest {}));
@@ -1617,12 +1626,13 @@ mod tests {
             };
             let (reply, ()) = tokio::join!(info, scheduler);
             reply.unwrap();
-            if i < 5 {
+            if i < 2 {
                 assert!(!timer.is_finished());
             }
         }
         assert!(timer.is_finished(), "polls must not postpone quiescence");
         assert_eq!(timer.await.unwrap(), DrainEnd::QuiescenceUnconfirmed);
+        assert_eq!(core.shutdown_notification(), b"rpc-unconfirmed");
     }
 
     fn shutdown_request(instance: &str, bearer: Option<&str>) -> Request<api::ShutdownRequest> {
@@ -1672,7 +1682,7 @@ mod tests {
             Code::FailedPrecondition
         );
         assert!(!h.service.core.is_draining());
-        h.service.core.install_shutdown_owner(false);
+        h.service.core.install_shutdown_owner(false, || Ok(()));
         let response = h
             .service
             .shutdown(shutdown_request(&id, Some("Bearer sk-admin")))
@@ -1704,7 +1714,7 @@ mod tests {
                 .code(),
             Code::FailedPrecondition
         );
-        h.service.core.install_shutdown_owner(false);
+        h.service.core.install_shutdown_owner(false, || Ok(()));
         h.service.shutdown_topology_supported = false;
         assert_eq!(
             h.service
