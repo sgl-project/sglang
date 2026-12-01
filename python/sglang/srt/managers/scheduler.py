@@ -7155,6 +7155,7 @@ class Scheduler(
         entry.req = req
         if is_decode:
             entry.requires_decode_drain = True
+            req.decode_retirement_requested = True
             if req in lists[ListKind.PD_RECEIVING]:
                 self.disagg_decode_transfer_queue.abort_receiving(req)
         else:

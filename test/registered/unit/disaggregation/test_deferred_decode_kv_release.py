@@ -682,6 +682,30 @@ class TestResolveDeferredReleases(CustomTestCase):
             outcome="drained",
         )
 
+    def test_only_bound_receipt_holds_pages_past_deadline(self):
+        mgr = _make_manager()
+        q = _make_queue(timeout=-1)
+        strict = _make_decode_req(501, 1, mgr)
+        ordinary = _make_decode_req(502, 2, mgr)
+        strict.req.decode_retirement_requested = True
+        for entry in (strict, ordinary):
+            entry.kv_receiver.abort_generation = mgr.register_deferred_abort_room(
+                entry.req.bootstrap_room
+            )
+            move([entry], q.queue)
+            q._defer_release(entry)
+        with decode_mod.envs.SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS.override(True):
+            q.resolve_deferred_releases()
+            self.assertEqual(q.req_to_metadata_buffer_idx_allocator.freed, [2])
+            generation = strict.kv_receiver.abort_generation
+            mgr.note_abort_ack(501, 0, generation - 1)
+            q.resolve_deferred_releases()
+            self.assertEqual(q.req_to_metadata_buffer_idx_allocator.freed, [2])
+            mgr.note_abort_ack(501, 0, generation)
+            q.resolve_deferred_releases()
+            self.assertEqual(q.req_to_metadata_buffer_idx_allocator.freed, [2, 1])
+            self.assertTrue(strict.req.decode_retirement_drained)
+
     def test_releases_on_timeout_without_ack(self):
         mgr = _make_manager()
         room, idx = 300, 3

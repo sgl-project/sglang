@@ -3990,14 +3990,31 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             if decode_req.receive_failed_at is None:
                 decode_req.receive_failed_at = time.monotonic()
             deadline = decode_req.receive_failed_at + self.deferred_kv_release_timeout
-        # Once the deadline passes the answer stays true, so ranks that saw
-        # the failure at different times still agree in the waiter's reduction.
         return (
-            receiver.kv_mgr.is_abort_release_safe(
-                decode_req.req.bootstrap_room, required_acks
+            self._device_release_state(
+                decode_req, required_acks, deadline, time.monotonic()
             )
-            or time.monotonic() >= deadline
+            != _DeferredReleaseState.PENDING
         )
+
+    def _device_release_state(self, decode_req, required_acks, deadline, now):
+        receiver = decode_req.kv_receiver
+        strict = getattr(decode_req.req, "decode_retirement_requested", False)
+        generation = None
+        if strict:
+            if decode_req.awaiting_publish or decode_req.pending_metadata is not None:
+                # This rank never published its destination pages.
+                return _DeferredReleaseState.DRAINED
+            generation = receiver.abort_generation
+            if generation is None or not required_acks:
+                return _DeferredReleaseState.PENDING
+        if receiver.kv_mgr.is_abort_release_safe(
+            decode_req.req.bootstrap_room, required_acks, generation=generation
+        ):
+            return _DeferredReleaseState.DRAINED
+        if not strict and now >= deadline:
+            return _DeferredReleaseState.TIMED_OUT
+        return _DeferredReleaseState.PENDING
 
     def _unregister_staging_room(self, room: int) -> None:
         if self.enable_staging and self.staging_handler.is_staging_room(room):
@@ -4032,9 +4049,6 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
 
     def resolve_deferred_releases(self) -> None:
         """Release drained transfers; device destinations may also time out."""
-        # FIXME: a device destination released at its deadline has no proof
-        # that the remote writer stopped. Its pages can then be handed out
-        # again while a late write still lands in them.
         if not self._deferred_releases:
             return
         now = time.monotonic()
@@ -4042,20 +4056,16 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         releases = list(self._deferred_releases.items())
         for decode_req, _, deadline, _, required_acks in releases:
             if self._is_host_destination(decode_req):
-                # A timeout cannot prove that a remote write has stopped.
-                is_drained = decode_req.kv_receiver.is_abort_release_safe()
-                timed_out = False
-            else:
-                is_drained = decode_req.kv_receiver.kv_mgr.is_abort_release_safe(
-                    decode_req.req.bootstrap_room, required_acks
+                state = (
+                    _DeferredReleaseState.DRAINED
+                    if decode_req.kv_receiver.is_abort_release_safe()
+                    else _DeferredReleaseState.PENDING
                 )
-                timed_out = now >= deadline
-            if is_drained:
-                states.append(_DeferredReleaseState.DRAINED)
-            elif timed_out:
-                states.append(_DeferredReleaseState.TIMED_OUT)
             else:
-                states.append(_DeferredReleaseState.PENDING)
+                state = self._device_release_state(
+                    decode_req, required_acks, deadline, now
+                )
+            states.append(state)
         # Entries are appended from agreed holds, so every rank reduces the
         # same list in the same order. A timed-out peer can allow local release
         # without supplying proof that all remote writers drained.
@@ -4090,12 +4100,17 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             # Require the original receiver's generation and a nonempty ACK set.
             receiver = decode_req.kv_receiver
             generation = getattr(receiver, "abort_generation", None)
-            drain_confirmed = (
-                drained
-                and required_acks > 0
-                and generation is not None
-                and receiver.kv_mgr.is_abort_release_safe(
-                    room, required_acks, generation=generation
+            unpublished = (
+                decode_req.awaiting_publish or decode_req.pending_metadata is not None
+            )
+            drain_confirmed = drained and (
+                unpublished
+                or (
+                    required_acks > 0
+                    and generation is not None
+                    and receiver.kv_mgr.is_abort_release_safe(
+                        room, required_acks, generation=generation
+                    )
                 )
             )
             try:
