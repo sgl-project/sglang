@@ -243,7 +243,13 @@ class Model(msgspec.Struct):
                 "selects the MX-style block-size-16 FP4 E2M1 KV cache "
                 "recipe. Both require CUDA 12.8+ and PyTorch 2.8.0+. "
                 '"int8" stores the DSA MLA KV as a packed INT8 record and is '
-                "supported for DSA models on Ascend A2 NPUs only. Out-of-tree "
+                "supported for DSA models on Ascend A2 NPUs only. "
+                '"nvfp4_ds_mla" stores the DSA MLA cache as 352 B/token NVFP4 '
+                "records (E2M1 NoPE with E4M3 block-16 scales, E4M3 RoPE) with "
+                "E4M3 queries; it requires a DSA "
+                "model with the D576 latent, --dsa-prefill-backend and "
+                "--dsa-decode-backend prims_ts, and SM100/SM103. PD prefill and "
+                "decode servers must use the same value. Out-of-tree "
                 "platform plugins can register further values for KV cache formats "
                 "that only their KV pool implements; in-tree platforms reject them."
             ),
