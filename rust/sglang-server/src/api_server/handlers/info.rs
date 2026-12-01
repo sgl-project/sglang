@@ -14,6 +14,10 @@ use super::handle::CoreHandle;
 use crate::api_server::core::CoreError;
 
 impl CoreHandle {
+    pub(crate) fn listener_dp_rank(&self) -> u32 {
+        self.inner.dp_rank
+    }
+
     pub(crate) fn instance_id(&self) -> &str {
         &self.inner.instance_id
     }

@@ -302,6 +302,7 @@ impl SglangService for GrpcService {
     ) -> Result<Response<api::GetLoadResponse>, Status> {
         let response = loads::get_load(
             &self.server_args,
+            self.core.listener_dp_rank(),
             self.core.instance_id(),
             request.into_inner(),
         )
