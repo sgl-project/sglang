@@ -129,6 +129,10 @@ class GraphMetadataPhaseAdapter:
     def reset(self) -> None:
         pass
 
+    def release(self, key: GraphKey) -> None:
+        """Retire a graph permanently, after its runner has stopped executing."""
+        pass
+
 
 class GraphOwner(msgspec.Struct, frozen=True):
     name: str
@@ -271,6 +275,16 @@ class GraphOwnerRegistry:
     def begin_round(self) -> None:
         self.active_owner = "stock"
         self._replayed.clear()
+
+    def release_runner(self, runner: int) -> None:
+        """Drop only this runner's graphs; cache reset keeps live graphs."""
+        keys = [key for key in self._owners if key.runner == runner]
+        for key in keys:
+            owner = self._owners.pop(key)
+            self._selected.discard(key)
+            self._hidden.pop(key, None)
+            self._replayed.discard(key)
+            owner.metadata.release(key)
 
     def reset(self) -> None:
         adapters = {

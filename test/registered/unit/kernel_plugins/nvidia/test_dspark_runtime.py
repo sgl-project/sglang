@@ -1,8 +1,10 @@
 """CPU contracts for the DSpark round, capture owners, and stock fallback."""
 
+import gc
 import itertools
 import sys
 import unittest
+import weakref
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -147,6 +149,44 @@ class TestDSparkRuntime(CustomTestCase):
         bound = mod.DSparkBinding(worker, names)
         self.assertIs(bound.pull("simulated_correct_len"), scalar)
         self.assertIs(bound.pull("simulated_acc_len_rng"), rng)
+
+    def test_retiring_a_runner_releases_only_its_graphs(self):
+        class Adapter(mod.GraphMetadataPhaseAdapter):
+            def __init__(self, value):
+                self.buffer = torch.full((2,), value)
+
+            def release(self, key):
+                self.buffer = None
+
+        registry = mod.GraphOwnerRegistry()
+        retired = []
+        for size in (2, 4):
+            key = mod.GraphKey(1, "target", size)
+            adapter = Adapter(size)
+            retired.append(weakref.ref(adapter.buffer))
+            registry.register(key, mod.GraphOwner("plugin", None, adapter))
+            registry.select(key)
+            registry.captured(key, adapter.buffer)
+            registry.replay(key, adapter.buffer, owner="plugin")
+        live_key = mod.GraphKey(2, "draft", 2)
+        live = Adapter(17)
+        registry.register(live_key, mod.GraphOwner("plugin", None, live))
+        registry.select(live_key)
+        registry.captured(live_key, live.buffer)
+
+        registry.release_runner(1)
+        gc.collect()
+        self.assertTrue(all(ref() is None for ref in retired))
+        self.assertEqual(live.buffer.tolist(), [17, 17])
+        registry.reset()
+        self.assertTrue(registry.can_replay(live_key, owner="plugin"))
+        for size in (2, 4):
+            key = mod.GraphKey(1, "target", size)
+            self.assertFalse(registry.can_replay(key, owner="plugin"))
+            # Reusing a retired key must not inherit its selection or identity.
+            registry.register(key, mod.GraphOwner("plugin", None, Adapter(31)))
+            registry.select(key)
+            registry.captured(key, torch.full((2,), 31))
 
     def test_declined_round_flushes_only_live_pending_kv_before_eager_forward(self):
         from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
