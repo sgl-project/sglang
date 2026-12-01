@@ -12,6 +12,7 @@ import sglang.srt.layers.quantization  # noqa: F401
 from sglang.multimodal_gen.runtime.layers.quantization.modelslim_mxfp8_scheme import (
     ModelSlimMXFP8Scheme,
 )
+from sglang.srt.hardware_backend.npu.quantization import linear_method_npu
 from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
     NPUMXFP8LinearMethod,
 )
@@ -42,7 +43,12 @@ class TestDiffusionModelSlimMXFP8(unittest.TestCase):
                 layer.weight.data.copy_(weight_bytes.view(torch.float8_e4m3fn))
                 layer.weight_scale.data.copy_(scales)
                 npu_ops = MagicMock()
-                with patch.object(torch.ops, "npu", npu_ops, create=True):
+                with patch.multiple(
+                    linear_method_npu,
+                    npu_quant_ops=npu_ops,
+                    npu_matmul_ops=npu_ops,
+                    create=True,
+                ):
                     scheme.process_weights_after_loading(layer)
                 self.assertEqual(npu_ops.mock_calls, [])
                 torch.testing.assert_close(
@@ -82,20 +88,25 @@ class TestDiffusionModelSlimMXFP8(unittest.TestCase):
                             scheme.apply_weights,
                         ):
                             ops = MagicMock()
-                            ops.npu_dynamic_mx_quant.return_value = (qx, x_scale)
-                            ops.npu_quant_matmul.return_value = expected
-                            with patch.object(torch.ops, "npu", ops, create=True):
+                            ops.dynamic_mx_quant.return_value = (qx, x_scale)
+                            ops.quant_matmul.return_value = expected
+                            with patch.multiple(
+                                linear_method_npu,
+                                npu_quant_ops=ops,
+                                npu_matmul_ops=ops,
+                                create=True,
+                            ):
                                 output = execute(layer, x, bias)
-                            ops.npu_dynamic_mx_quant.assert_called_once()
-                            call = ops.npu_dynamic_mx_quant.call_args
+                            ops.dynamic_mx_quant.assert_called_once()
+                            call = ops.dynamic_mx_quant.call_args
                             torch.testing.assert_close(
                                 call.args[0], x.to(out_dtype).reshape(6, 96)
                             )
                             self.assertEqual(
                                 call.kwargs, {"dst_type": torch.float8_e4m3fn}
                             )
-                            ops.npu_quant_matmul.assert_called_once()
-                            call = ops.npu_quant_matmul.call_args
+                            ops.quant_matmul.assert_called_once()
+                            call = ops.quant_matmul.call_args
                             self.assertIs(call.args[0], qx)
                             self.assertIs(call.args[1], weight)
                             self.assertIs(call.args[2], weight_scale)
@@ -141,18 +152,20 @@ class TestDiffusionModelSlimMXFP8(unittest.TestCase):
         x = torch.arange(384, dtype=torch.bfloat16).reshape(2, 3, 64).transpose(0, 1)
         self.assertFalse(x.is_contiguous())
         ops = MagicMock()
-        ops.npu_dynamic_mx_quant.return_value = (
+        ops.dynamic_mx_quant.return_value = (
             torch.empty(6, 64, dtype=torch.float8_e4m3fn),
             torch.empty(6, 1, 2, dtype=torch.uint8),
         )
-        ops.npu_quant_matmul.return_value = torch.zeros(6, 8, dtype=x.dtype)
-        with patch.object(torch.ops, "npu", ops, create=True):
+        ops.quant_matmul.return_value = torch.zeros(6, 8, dtype=x.dtype)
+        with patch.multiple(
+            linear_method_npu, npu_quant_ops=ops, npu_matmul_ops=ops, create=True
+        ):
             output = scheme.apply_weights(layer, x, layer.bias)
         torch.testing.assert_close(
-            ops.npu_dynamic_mx_quant.call_args.args[0], x.reshape(6, 64)
+            ops.dynamic_mx_quant.call_args.args[0], x.reshape(6, 64)
         )
         torch.testing.assert_close(
-            ops.npu_quant_matmul.call_args.kwargs["bias"], layer.bias.float()
+            ops.quant_matmul.call_args.kwargs["bias"], layer.bias.float()
         )
         self.assertEqual(output.shape, (3, 2, 8))
 
