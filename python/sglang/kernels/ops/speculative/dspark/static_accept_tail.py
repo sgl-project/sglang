@@ -4,7 +4,7 @@
 Per row, from the target's argmax ids: the leading draft matches and the bonus
 (AcceptGreedy; ``bonus_parts`` replaces the bonus with the in-graph simulated
 bonus's per-split maxima reduced here),
-the simulated correct length override (build_block_accept), commit / new seq lens and
+the simulated correct length override (build_block_accept), accept / new seq lens and
 a zero cap trim (FinalizeAcceptLens), the output tokens (BuildOutTokens), and the
 gated commit lengths the static epilogue's draft-KV commit reads. Every output equals
 the separate ops' bit for bit. With a simulated length and ``bonus_parts`` the argmax
@@ -214,12 +214,12 @@ def static_accept_tail_torch(
         )
     else:
         bonus = target[rows, correct.long()].to(torch.int64)
-    commit = correct + 1
-    new_seq = seq_lens[:bs] + commit.to(seq_lens.dtype)
+    accept = correct + 1
+    new_seq = seq_lens[:bs] + accept.to(seq_lens.dtype)
     num_correct_drafts_out[:bs].copy_(correct)
     bonus_out[:bs].copy_(bonus)
     cap_trim_lens_out[:bs].zero_()
-    accept_lens_out[:bs].copy_(commit)
+    accept_lens_out[:bs].copy_(accept)
     new_seq_lens_out[:bs].copy_(new_seq)
     tokens = torch.zeros((bs, T), dtype=torch.int64, device=candidates.device)
     keep = torch.arange(gamma, device=candidates.device)[None, :] < correct[:, None]
@@ -227,5 +227,5 @@ def static_accept_tail_torch(
     tokens.scatter_(1, correct.long()[:, None], bonus[:, None])
     out_tokens_out[:bs].copy_(tokens)
     if gated_commit_lens_out is not None:
-        gated = torch.minimum(commit, verify_lens[:bs].to(torch.int32)) * gate
+        gated = torch.minimum(accept, verify_lens[:bs].to(torch.int32)) * gate
         gated_commit_lens_out[:bs].copy_(gated)

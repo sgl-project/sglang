@@ -442,7 +442,7 @@ class DsparkInfoDumper:
         bonus = host["bonus_tokens"].tolist()
         correct = host["num_correct_drafts"].tolist()
         cap_trim = host["cap_trim_lens"].tolist()
-        commit = host["accept_lens"].tolist()
+        accept = host["accept_lens"].tolist()
         verify_lens = host["verify_lens"].tolist() if "verify_lens" in host else None
         if "confidence" in host:
             conf_host = host["confidence"].float()
@@ -465,7 +465,7 @@ class DsparkInfoDumper:
                     req_pool_index=int(req_ids[row]),
                     prefix_len=int(prefixes[row]),
                     verify_len=verify_len,
-                    acc_len=int(commit[row]),
+                    acc_len=int(accept[row]),
                     correct_drafts=int(correct[row]),
                     cap_trim=int(cap_trim[row]),
                     bonus_token=int(bonus[row]),

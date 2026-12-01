@@ -1119,6 +1119,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         verify = self.target_worker.model_runner.sampling_pipeline.plan_verify(
             batch, watermark_full_mask=False
         )
+        facts = batch.sampling_info.facts
         # Simulated acceptance overrides num_correct_drafts; the bonus is drawn at that
         # row with the request's sampling params. SGLANG_SIMULATE_ACC_GREEDY also runs
         # the draft and accept greedy, on a greedy stand-in for the batch's info.
@@ -1130,8 +1131,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             simulate_bonus_sampling_info = sampling_info
             if (
                 self._simulate_acc_greedy
-                and not batch.sampling_info.facts.edits_logits
-                and not batch.sampling_info.facts.truncates
+                and not facts.edits_logits
+                and not facts.truncates
             ):
                 sampling_info = SamplingBatchInfo.greedy(
                     bs, vocab_size=sampling_info.vocab_size, device=device
@@ -1207,7 +1208,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             and sampling_info.facts.all_greedy
             # A live grammar forces the eager path: the folded epilogue accepts inside
             # the cuda graph off its own buffers, where the mask below never lands.
-            and not batch.sampling_info.facts.edits_logits
+            and not facts.edits_logits
             # The graph accept is greedy: a sampled simulated bonus stays in the graph
             # only when the epilogue draws it there (SGLANG_DSPARK_SIMULATE_FOLD).
             and (
@@ -1270,7 +1271,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         # Without a stage, adjust returns the batch's info, which would replace
         # a simulated greedy accept's stand-in.
-        if batch.sampling_info.facts.edits_logits:
+        if facts.edits_logits:
             sampling_info = info
         region_accept = None
         if (
@@ -1293,7 +1294,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         graph_accept = folded_accept or region_accept is not None
         if graph_accept:
             # Graph accepts need no logits-editing stage, so commit never cuts them.
-            assert not batch.sampling_info.facts.edits_logits
+            assert not facts.edits_logits
         if region_accept is not None:
             accept = region_accept
         else:
@@ -1395,7 +1396,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             draft_tokens=draft_tokens,
             draft_block=draft_block,
             sampling_info=sampling_info,
-            facts=batch.sampling_info.facts,
+            facts=facts,
             num_correct_drafts=accept.num_correct_drafts,
             cap_trim_lens=accept.cap_trim_lens,
             bonus_tokens=accept.bonus_tokens,

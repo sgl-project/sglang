@@ -385,6 +385,8 @@ def _adjust_after_watermark(
     rows_per_request: int = 1,
     row_prefixes: Optional[List[List[int]]] = None,
 ) -> torch.Tensor:
+    """Custom logit processor, then sanitize, in place. A verify passes its
+    width as ``rows_per_request`` and each row's draft prefix."""
     _custom_logit_processor_stage(
         logits,
         sampling_info,
