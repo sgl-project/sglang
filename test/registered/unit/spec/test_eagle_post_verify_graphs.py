@@ -179,14 +179,15 @@ def _eager(batch, verify_input, logits, sim_rng, graphs=None):
             max_tree_depth=verify_input.max_tree_depth, device=logits.device
         )
     )
+    logits = logits.clone()
     predict, accept_lens, accept_index = eagle_sample(
         verify_input,
         SamplingPipeline(sampler=None, watermark=None).plan_verify(
             batch, watermark_full_mask=True
         ),
-        SimpleNamespace(
-            next_token_logits=logits.clone(), next_token_logits_vocab_shard=None
-        ),
+        SimpleNamespace(next_token_logits=logits, next_token_logits_vocab_shard=None),
+        logits,
+        batch.sampling_info,
         simulated_acc_len=sim_len,
         simulated_acc_len_rng=sim_rng,
     )
@@ -472,6 +473,13 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                     graphs.join()
                     if graphed:
                         self.assertIsNotNone(got)
+                        got = (
+                            got.tokens,
+                            got.accept_lens,
+                            got.accept_index,
+                            got.new_seq_lens,
+                            got.bonus_tokens,
+                        )
                     else:
                         self.assertIsNone(got)
                         got = _eager(batch, verify_input, logits, worker_rng, graphs)
@@ -968,7 +976,8 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
             last = None
             for i in range(self.ROUNDS):
                 # run_batch(N+1): its replay, then the hand-off of its result
-                predict, accept_lens = verify_round()[:2]
+                accept = verify_round()
+                predict, accept_lens = accept.tokens, accept.accept_lens
                 want = predict.clone(), accept_lens.clone()
                 result = GenerationBatchResult(
                     next_token_ids=predict,

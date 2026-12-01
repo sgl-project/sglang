@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.sampling.custom_logit_processor import (
     ROW_PREFIX_KEY,
     CustomLogitProcessor,
@@ -17,8 +18,8 @@ from sglang.srt.sampling.sampling_batch_info import (
     SamplingFacts,
 )
 from sglang.srt.sampling.sampling_pipeline import VerifyStep
+from sglang.srt.sampling.verify_accept import ChainAccept
 from sglang.srt.speculative import eagle_utils
-from sglang.srt.speculative.dspark_components.dspark_verify import AcceptOuts
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
 from sglang.srt.speculative.host_verify_tree import HostVerifyTree
@@ -113,19 +114,13 @@ def _batch(processor, *, greedy, device):
     )
 
 
-def _bound_verify(batch, layout):
-    verify = VerifyStep(
+def _verify(batch):
+    return VerifyStep(
         batch=batch,
         facts=batch.sampling_info.facts,
         watermark=None,
         watermark_full_mask=True,
     )
-    verify.build_row_inputs(
-        _host_tree(layout, 2),
-        logits_output=SimpleNamespace(next_token_logits=None),
-        barrier=None,
-    )
-    return verify
 
 
 class TestFirstRowOnlyAccept(CustomTestCase):
@@ -142,7 +137,7 @@ class TestFirstRowOnlyAccept(CustomTestCase):
     def test_first_row_only_chain_commits_one_token_and_counts_the_uncut_accept(self):
         """Request 0 accepted 2 drafts and was cut to one token, request 1 accepted
         none, request 2 is not first-row-only."""
-        accept = AcceptOuts(
+        accept = ChainAccept(
             correct_len=torch.tensor([2, 0, 2]),
             bonus=torch.tensor([23, 31, 43]),
             cap_trim_lens=torch.tensor([1, 0, 0], dtype=torch.int32),
@@ -150,14 +145,8 @@ class TestFirstRowOnlyAccept(CustomTestCase):
             new_seq_lens=torch.tensor([13, 21, 33]),
             out_tokens=torch.tensor([[21, 22, 23], [31, 0, 0], [41, 42, 43]]),
         )
-        accept.commit_lens, accept.bonus, accept.new_seq_lens = self._verify(
-            [0, 1]
-        ).restrict_chain_accept_to_first_row(
-            out_tokens=accept.out_tokens,
-            commit_lens=accept.commit_lens,
-            bonus=accept.bonus,
-            prefix_lens=torch.tensor([10, 20, 30]),
-            new_seq_lens=accept.new_seq_lens,
+        self._verify([0, 1]).restrict_chain_accept_to_first_row(
+            accept, prefix_lens=torch.tensor([10, 20, 30])
         )
         self.assertEqual(accept.commit_lens.tolist(), [1, 1, 3])
         self.assertEqual(accept.commit_lens.dtype, torch.int32)
@@ -236,16 +225,28 @@ class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
                 patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
             ):
                 batch = _batch(processor, greedy=greedy, device="cuda")
-                logits_output = SimpleNamespace(
-                    # peaked so that temperature sampling is deterministic
-                    next_token_logits=_logits(layout, 2, peak=50.0),
-                    next_token_logits_vocab_shard=None,
+                # peaked so that temperature sampling is deterministic
+                logits_output = LogitsProcessorOutput(
+                    next_token_logits=_logits(layout, 2, peak=50.0)
                 )
-                result = accept_draft_tree(
-                    _bound_verify(batch, layout),
-                    verify_input=_verify_input(layout, kind=kind, bs=2),
-                    logits_output=logits_output,
-                    speculative_runtime_hooks=None,
+                verify = _verify(batch)
+                verify_input = _verify_input(layout, kind=kind, bs=2)
+                result = verify.run(
+                    logits_output,
+                    draft_tokens=verify_input.draft_token.reshape(
+                        -1, verify_input.draft_token_num
+                    ),
+                    tree=verify_input,
+                    host_tree=_host_tree(layout, 2),
+                    barrier=None,
+                    accept_core=lambda logits, info: accept_draft_tree(
+                        verify,
+                        logits,
+                        info,
+                        verify_input=verify_input,
+                        logits_output=logits_output,
+                        speculative_runtime_hooks=None,
+                    ),
                 )
                 tokens = result.accept_tokens()
                 self.assertEqual(
