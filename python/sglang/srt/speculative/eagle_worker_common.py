@@ -800,6 +800,7 @@ def run_eagle_verify(
 
     accept = verify.run(
         logits_output,
+        draft_tokens=verify_input.draft_token.reshape(bs, verify_input.draft_token_num),
         tree=verify_input,
         host_tree=host_tree,
         barrier=grammar_barrier,

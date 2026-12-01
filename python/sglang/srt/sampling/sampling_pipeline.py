@@ -327,18 +327,18 @@ class VerifyStep(msgspec.Struct):
         self,
         logits_output: LogitsProcessorOutput,
         *,
+        draft_tokens: torch.Tensor,
         host_tree: Optional[HostVerifyTree],
         barrier: Optional[Callable[[], None]],
         accept_core: Callable[[torch.Tensor, SamplingBatchInfo], _Accept],
         tree: Optional[EagleVerifyInput] = None,
-        draft_tokens: Optional[torch.Tensor] = None,
         prefix_lens: Optional[torch.Tensor] = None,
     ) -> _Accept:
-        """A verify after its target forward, in one call. A tree verify passes
-        its verify input as `tree`, and its `accept_core` returns a
-        `VerifyAccept`; a chain verify passes its [bs, width] `draft_tokens` and
-        the `prefix_lens` its accept commits after, and its `accept_core`
-        returns a `ChainAccept`.
+        """A verify after its target forward, in one call. `draft_tokens` is
+        [bs, width]. A tree verify also passes its verify input as `tree`, and
+        its `accept_core` returns a `VerifyAccept`; a chain verify passes the
+        `prefix_lens` its accept commits after, and its `accept_core` returns a
+        `ChainAccept`.
         `accept_core(logits, sampling_info)` is the worker's accept: over the
         stages' output when some stage edits the logits (on the full logits, a
         vocabulary shard gathered first), else over the model's logits
@@ -348,10 +348,6 @@ class VerifyStep(msgspec.Struct):
         batch = self.batch
         logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
         if self.facts.edits_logits and not batch.forward_mode.is_idle():
-            if tree is not None:
-                draft_tokens = tree.draft_token.reshape(
-                    len(batch.seq_lens), tree.draft_token_num
-                )
             logits, sampling_info = self.adjust(
                 logits_output.gather_vocab_shard(), draft_tokens, tree=tree
             )
