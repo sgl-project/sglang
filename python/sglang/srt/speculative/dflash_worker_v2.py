@@ -630,6 +630,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             resolve_sampling_enabled(device_supported=self._selector_sampling_enabled)
         )
         self._lilicorr_anchor: Optional[torch.Tensor] = None
+        self._validate_watermark_sampling_support()
         draft_config = parse_dflash_draft_config(
             draft_hf_config=self.draft_model_runner.model_config.hf_config
         )
@@ -1141,6 +1142,85 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs = min(bs, int(max_running_requests))
         return max(1, bs)
 
+    def _validate_watermark_sampling_support(self) -> None:
+        if not get_exec().features.enable_watermark:
+            return
+        has_sampled_verify = (
+            (self.selector is not None and self._selector_sampling_enabled)
+            or self._lilicorr_sampling_enabled
+            or (self.selector is None and is_dflash_sampling_verify_available())
+        )
+        if not has_sampled_verify:
+            raise ValueError(
+                "--enable-watermark with DFLASH requires sampled target verification, "
+                "which is unavailable on this device/build."
+            )
+
+    def _rehearse_watermark_verify(
+        self,
+        *,
+        wm_logits: torch.Tensor,
+    ) -> None:
+        from sglang.kernels.ops.sampling.textseal_selector import (
+            force_watermark_tokens_triton,
+        )
+        from sglang.srt.sampling.watermarking.gumbel.adapter import GumbelEngine
+
+        num_rows, vocab_size = wm_logits.shape
+        device = wm_logits.device
+        block_size = int(self.block_size)
+        num_reqs = num_rows // block_size
+        context_hashes = torch.zeros(num_rows, dtype=torch.int64, device=device)
+        eligible = torch.ones(num_rows, dtype=torch.bool, device=device)
+        keys = torch.ones(num_rows, dtype=torch.int64, device=device)
+        top_ks = torch.full((num_rows,), vocab_size, dtype=torch.int32, device=device)
+        temperatures = torch.ones((num_rows, 1), dtype=torch.float32, device=device)
+        top_ps = torch.full((num_rows,), 0.95, dtype=torch.float32, device=device)
+        min_ps = torch.zeros(num_rows, dtype=torch.float32, device=device)
+        req_pool_indices = torch.zeros(num_reqs, dtype=torch.int32, device=device)
+        num_watermarked_contexts = torch.zeros(1, dtype=torch.int32, device=device)
+        watermark = self.model_runner.watermark
+        max_probability = (
+            watermark.state.max_probability
+            if isinstance(watermark, GumbelEngine)
+            else 1.0
+        )
+        force_watermark_tokens_triton(
+            wm_logits,
+            context_hashes,
+            eligible,
+            temperatures,
+            top_ks,
+            top_ps,
+            min_ps,
+            keys,
+            max_top_k=None,
+            max_probability=max_probability,
+            draft_token_num=block_size,
+            req_pool_indices=req_pool_indices,
+            num_watermarked_contexts=num_watermarked_contexts,
+            max_contexts_per_req=1,
+        )
+
+    def _measure_watermark_peak(
+        self,
+        *,
+        num_rows: int,
+        vocab_size: int,
+        device: torch.device,
+    ) -> int:
+        wm_logits = torch.zeros(
+            (num_rows, vocab_size), dtype=torch.float32, device=device
+        )
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        base_bytes = torch.cuda.memory_stats()["allocated_bytes.all.current"]
+        self._rehearse_watermark_verify(wm_logits=wm_logits)
+        torch.cuda.synchronize()
+        peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"] - base_bytes
+        del wm_logits
+        return peak
+
     def _measure_sampling_peak(
         self,
         *,
@@ -1188,14 +1268,44 @@ class DFlashWorkerV2(BaseSpecWorker):
             vocab_size=vocab_size,
         )
         candidates = torch.zeros((bs, block_size), dtype=torch.int64, device=device)
-        target_logits = torch.zeros(
-            (bs * block_size, vocab_size), dtype=torch.float32, device=device
-        )
-
+        resolved_device = candidates.device
         # Size the process-lifetime chain buffers before anything borrows. The
         # cache is keyed on device index, so pass the resolved device, not "cuda".
         _get_or_create_chain_verify_buffers(
-            bs=bs, draft_token_num=block_size, device=target_logits.device
+            bs=bs, draft_token_num=block_size, device=resolved_device
+        )
+        has_watermark = self.model_runner.watermark is not None
+        max_running_requests = self.model_runner.max_running_requests
+        live_bs = (
+            max(bs, int(max_running_requests))
+            if max_running_requests is not None
+            else bs
+        )
+        if has_watermark:
+            from sglang.kernels.ops.sampling.textseal_selector import (
+                watermark_full_sort_chunk_rows,
+            )
+
+            watermark_rehearsal_rows = min(
+                live_bs * block_size, watermark_full_sort_chunk_rows(block_size)
+            )
+            # Rehearse watermark before allocating target_logits to keep startup peak down.
+            with envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(False):
+                self._measure_watermark_peak(
+                    num_rows=watermark_rehearsal_rows,
+                    vocab_size=vocab_size,
+                    device=resolved_device,
+                )
+            watermark_peak_bytes = self._measure_watermark_peak(
+                num_rows=watermark_rehearsal_rows,
+                vocab_size=vocab_size,
+                device=resolved_device,
+            )
+        else:
+            watermark_peak_bytes = 0
+
+        target_logits = torch.zeros(
+            (bs * block_size, vocab_size), dtype=torch.float32, device=resolved_device
         )
         # One unborrowed pass, so any workspace a kernel caches for the process
         # lifetime lands outside graph storage and off the measured peak.
@@ -1233,17 +1343,35 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         sampling_input_bytes = target_logits.numel() * target_logits.element_size()
+        live_logits_bytes = live_bs * block_size * vocab_size * 4
+        # Full-vocab sort is chunked;
+        # peak is one chunk, target_logits, and the return_logprob clone at live_bs.
+        unborrowed_headroom_bytes = (
+            watermark_peak_bytes + 2 * live_logits_bytes if has_watermark else 0
+        )
+        # return_logprob=True keeps the watermarked clone live during verify.
+        verify_headroom_bytes = (
+            peak_bytes
+            + sampling_input_bytes
+            + (live_logits_bytes if has_watermark else 0)
+        )
         result = SamplingPrewarmResult(
             sampling_input_bytes=sampling_input_bytes,
-            sampling_headroom_bytes=peak_bytes + sampling_input_bytes,
+            sampling_headroom_bytes=max(
+                unborrowed_headroom_bytes, verify_headroom_bytes
+            ),
+            unborrowed_sampling_headroom_bytes=unborrowed_headroom_bytes,
         )
         self.model_runner.sampling_prewarm_result = result
         logger.info(
-            "DFLASH sampling pre-warm: borrowing=%s bs=%d peak=%d B headroom=%d B",
+            "DFLASH sampling pre-warm: borrowing=%s bs=%d peak=%d B "
+            "watermark_peak=%d B headroom=%d B unborrowed_headroom=%d B",
             graph_pool_borrow_enabled(),
             bs,
             peak_bytes,
+            watermark_peak_bytes,
             result.sampling_headroom_bytes,
+            result.unborrowed_sampling_headroom_bytes,
         )
         return result
 
@@ -3200,7 +3328,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 new_seq_lens=next_draft_input.new_seq_lens,
             )
 
-        if self._runtime is not None:
+        if self._runtime is not None and not batch.sampling_info.facts.watermark:
             # The bound runtime runs the whole round, or returns None for the stock one.
             result = self._runtime.decode_round(
                 batch, on_publish=on_publish, grammar_barrier=grammar_barrier
@@ -3663,10 +3791,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                     logits_output.next_token_logits
                 )
 
+        sampling_mask_capture = None
+
         def accept_chain(logits, info):
-            return self._accept_block(
+            nonlocal sampling_mask_capture
+            accept_logits = None if argmax_on_shard else logits
+            result = self._accept_block(
                 candidates=draft_tokens,
-                next_token_logits=None if argmax_on_shard else logits,
+                next_token_logits=accept_logits,
                 sampling_info=info,
                 draft_input=draft_input,
                 prefix_lens=prefix_lens,
@@ -3676,10 +3808,20 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
                 cutoff_verify_lens=None if layout is None else layout.verify_lens,
             )
+            # Capture before VerifyStep.run drops any watermarked logits clone.
+            sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
+                info,
+                next_token_logits=accept_logits,
+                draft_input=draft_input,
+                draft_token_num=int(self.block_size),
+                bs=bs,
+            )
+            return result
 
         accept = verify.run(
             logits_output,
             draft_tokens=draft_tokens,
+            positions=positions_2d,
             prefix_lens=prefix_lens,
             host_tree=host_tree,
             barrier=grammar_barrier,
@@ -3702,13 +3844,6 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
             )
 
-        sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
-            sampling_info,
-            next_token_logits=logits_output.next_token_logits,
-            draft_input=draft_input,
-            draft_token_num=int(self.block_size),
-            bs=bs,
-        )
         if sampling_mask_capture is not None:
             logits_output.sampling_mask_output = sampling_mask_capture.build_output(
                 out_tokens=accept.out_tokens,

@@ -24,8 +24,9 @@ from sglang.srt.layers.sampling_renorm import (
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_exec, get_spec
 from sglang.srt.sampling.penalties import uses_penalty
+from sglang.srt.sampling.watermarking.runtime import watermark_request_enabled
 from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
 from sglang.srt.utils import is_cuda, is_npu
 
@@ -1275,10 +1276,19 @@ def validate_dflash_request(
         return "This speculative algorithm does not support constrained decoding."
 
     if bound_runtime and uses_penalty(req.sampling_params):
-        return (
-            "DFLASH speculative decoding with the megakernel decode runtime does "
-            "not support sampling penalties (frequency_penalty, presence_penalty, "
-            "repetition_penalty, min_new_tokens)."
-        )
+        # Non-greedy watermarked requests bypass the bound megakernel;
+        # the stock verify path supports sampling penalties.
+        bypasses_bound_runtime = False
+        if req.sampling_params.top_k > 1 and get_exec().features.enable_watermark:
+            try:
+                bypasses_bound_runtime = watermark_request_enabled(req.sampling_params)
+            except ValueError as exc:
+                return str(exc)
+        if not bypasses_bound_runtime:
+            return (
+                "DFLASH speculative decoding with the megakernel decode runtime does "
+                "not support sampling penalties (frequency_penalty, presence_penalty, "
+                "repetition_penalty, min_new_tokens)."
+            )
 
     return None

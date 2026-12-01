@@ -843,6 +843,7 @@ class TestGraphPoolBorrow(CustomTestCase):
                 max_running_requests=2,
                 max_decode_logits_rows=lambda: 8,
                 sampling_prewarm_result=None,
+                watermark=None,
             ),
             model_config=SimpleNamespace(vocab_size=32),
         )

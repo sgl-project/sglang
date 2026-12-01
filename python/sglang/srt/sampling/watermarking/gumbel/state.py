@@ -227,7 +227,7 @@ class WatermarkState:
             self.mixing_threshold_buffer[pool_indices],
         )
 
-    def _new_context_mask(
+    def _new_context_mask_chunk(
         self,
         req_pool_indices: torch.Tensor,
         context_hashes: torch.Tensor,
@@ -247,6 +247,29 @@ class WatermarkState:
             & repeated.logical_not()
             & (counts < self.watermarked_context_hashes.shape[1])
         )
+
+    _CONTEXT_MASK_CHUNK_ROWS = 256
+
+    def _new_context_mask(
+        self,
+        req_pool_indices: torch.Tensor,
+        context_hashes: torch.Tensor,
+        eligible: torch.Tensor,
+    ) -> torch.Tensor:
+        num_rows = req_pool_indices.shape[0]
+        if num_rows <= self._CONTEXT_MASK_CHUNK_ROWS:
+            return self._new_context_mask_chunk(
+                req_pool_indices, context_hashes, eligible
+            )
+        out = torch.empty(num_rows, dtype=torch.bool, device=eligible.device)
+        for start in range(0, num_rows, self._CONTEXT_MASK_CHUNK_ROWS):
+            end = min(start + self._CONTEXT_MASK_CHUNK_ROWS, num_rows)
+            out[start:end] = self._new_context_mask_chunk(
+                req_pool_indices[start:end],
+                context_hashes[start:end],
+                eligible[start:end],
+            )
+        return out
 
     def _record_contexts(
         self,
@@ -270,6 +293,38 @@ class WatermarkState:
         )
         self.num_watermarked_contexts[pool_indices] = counts + 1
 
+    def extract_tree_mask(
+        self,
+        custom_mask: torch.Tensor,
+        positions: torch.Tensor,
+        batch_size: int,
+        draft_token_num: int,
+        full_mask: bool,
+    ) -> torch.Tensor:
+        if full_mask:
+            positions_2d = positions[: batch_size * draft_token_num].view(
+                batch_size, draft_token_num
+            )
+            prefix_lengths = positions_2d[:, 0].to(torch.int64)
+            request_spans = draft_token_num * (prefix_lengths + draft_token_num)
+            request_offsets = torch.cumsum(request_spans, dim=0) - request_spans
+            rows = torch.arange(
+                draft_token_num, dtype=torch.int64, device=positions.device
+            ).view(1, -1, 1)
+            columns = torch.arange(
+                draft_token_num, dtype=torch.int64, device=positions.device
+            ).view(1, 1, -1)
+            tree_indices = (
+                request_offsets.view(-1, 1, 1)
+                + rows * (prefix_lengths.view(-1, 1, 1) + draft_token_num)
+                + prefix_lengths.view(-1, 1, 1)
+                + columns
+            )
+            return custom_mask[tree_indices]
+        return custom_mask[: batch_size * draft_token_num**2].view(
+            batch_size, draft_token_num, draft_token_num
+        )
+
     def speculative_contexts(
         self,
         req_pool_indices: torch.Tensor,
@@ -286,31 +341,9 @@ class WatermarkState:
             .view(batch_size, draft_token_num)
             .to(torch.int32)
         )
-        positions = positions[: batch_size * draft_token_num].view(
-            batch_size, draft_token_num
+        tree_mask = self.extract_tree_mask(
+            custom_mask, positions, batch_size, draft_token_num, full_mask
         )
-
-        if full_mask:
-            prefix_lengths = positions[:, 0].to(torch.int64)
-            request_spans = draft_token_num * (prefix_lengths + draft_token_num)
-            request_offsets = torch.cumsum(request_spans, dim=0) - request_spans
-            rows = torch.arange(
-                draft_token_num, dtype=torch.int64, device=positions.device
-            ).view(1, -1, 1)
-            columns = torch.arange(
-                draft_token_num, dtype=torch.int64, device=positions.device
-            ).view(1, 1, -1)
-            tree_indices = (
-                request_offsets.view(-1, 1, 1)
-                + rows * (prefix_lengths.view(-1, 1, 1) + draft_token_num)
-                + prefix_lengths.view(-1, 1, 1)
-                + columns
-            )
-            tree_mask = custom_mask[tree_indices]
-        else:
-            tree_mask = custom_mask[: batch_size * draft_token_num**2].view(
-                batch_size, draft_token_num, draft_token_num
-            )
 
         base_contexts, base_lengths = self.contexts_tail(
             req_pool_indices, context_windows
@@ -359,6 +392,8 @@ class WatermarkState:
         draft_token_num: int,
         keys: torch.Tensor,
         watermark_enabled: torch.Tensor,
+        *,
+        tree_mask: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         context_hashes = hash_contexts(contexts, context_lengths)
         expanded_req_pool_indices = req_pool_indices.repeat_interleave(draft_token_num)
@@ -372,20 +407,6 @@ class WatermarkState:
         selected = self._new_context_mask(
             expanded_req_pool_indices, context_hashes, eligible
         )
-        context_hash_matrix = context_hashes.view(-1, draft_token_num)
-        prior_rows = torch.tril(
-            torch.ones(
-                (draft_token_num, draft_token_num),
-                dtype=torch.bool,
-                device=logits.device,
-            ),
-            diagonal=-1,
-        )
-        repeated_in_tree = (
-            (context_hash_matrix.unsqueeze(2) == context_hash_matrix.unsqueeze(1))
-            & prior_rows.view(1, draft_token_num, draft_token_num)
-        ).any(dim=2)
-        selected &= repeated_in_tree.flatten().logical_not()
         partial_scores, partial_token_ids, output_token_ids = (
             self._ensure_selection_buffers(logits.shape[0], logits.shape[1])
         )
@@ -407,6 +428,11 @@ class WatermarkState:
             partial_token_ids=partial_token_ids,
             output_token_ids=output_token_ids,
             max_probability=self.max_probability,
+            draft_token_num=draft_token_num,
+            req_pool_indices=req_pool_indices,
+            num_watermarked_contexts=self.num_watermarked_contexts,
+            max_contexts_per_req=self.watermarked_context_hashes.shape[1],
+            tree_mask=tree_mask,
         )
         return context_hashes, selected
 
@@ -423,6 +449,8 @@ class WatermarkState:
         keys: torch.Tensor,
         context_windows: torch.Tensor,
         watermark_enabled: torch.Tensor,
+        *,
+        is_chain: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         from sglang.kernels.ops.sampling.textseal_selector import (
             can_use_finite_topk_watermark,
@@ -430,6 +458,7 @@ class WatermarkState:
             prepare_speculative_watermark_contexts_triton,
         )
 
+        full_mask = False if is_chain else full_mask
         if not can_use_finite_topk_watermark(
             sampling_info.facts.max_top_k, logits.shape[1]
         ):
@@ -442,6 +471,17 @@ class WatermarkState:
                 full_mask=full_mask,
                 context_windows=context_windows,
             )
+            tree_mask = (
+                None
+                if is_chain
+                else self.extract_tree_mask(
+                    custom_mask,
+                    positions,
+                    req_pool_indices.shape[0],
+                    draft_token_num,
+                    full_mask,
+                )
+            )
             return self.force_speculative(
                 logits=logits,
                 req_pool_indices=req_pool_indices,
@@ -451,6 +491,7 @@ class WatermarkState:
                 draft_token_num=draft_token_num,
                 keys=keys,
                 watermark_enabled=watermark_enabled,
+                tree_mask=tree_mask,
             )
 
         num_rows = req_pool_indices.shape[0] * draft_token_num
@@ -495,8 +536,14 @@ class WatermarkState:
             max_top_k=sampling_info.facts.max_top_k,
             output_token_ids=output_token_ids,
             max_probability=self.max_probability,
+            req_pool_indices=req_pool_indices,
+            num_watermarked_contexts=self.num_watermarked_contexts,
+            max_contexts_per_req=self.watermarked_context_hashes.shape[1],
+            custom_mask=None if is_chain else custom_mask,
+            positions=None if is_chain else positions,
+            full_mask=False if is_chain else full_mask,
         )
-        return context_hashes, eligible & (selected_tokens >= 0)
+        return context_hashes, selected_tokens >= 0
 
     def record_speculative(
         self,

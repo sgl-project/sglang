@@ -307,6 +307,9 @@ class SamplingPrewarmResult:
 
     sampling_input_bytes: int = 0
     sampling_headroom_bytes: int = 0
+    # Unborrowed sampling peak (e.g. full-vocab watermark selection),
+    # reserved even with graph-pool borrowing.
+    unborrowed_sampling_headroom_bytes: int = 0
 
 
 def _prefill_cuda_graph_allows_context_parallel(
