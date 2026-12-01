@@ -762,6 +762,91 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
   }
 }
 
+// Page-table entries a CTA stages in dynamic smem (16 KB); longer rows read the table in the epilogue.
+constexpr uint32_t kPtCap = 4096;
+
+SGL_DEVICE void cp_async_b32(int32_t* dst, const int32_t* src) {
+  const auto dst_smem = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(dst_smem), "l"(src) : "memory");
+}
+
+SGL_DEVICE void cp_async_wait_all() {
+  asm volatile("cp.async.wait_all;" ::: "memory");
+}
+
+// Issued before the PDL wait: the page table, like seq_lens, is not the indexer's output.
+SGL_DEVICE bool stage_pages(const PageTransform& t, uint32_t seq_len, int32_t* s_pages) {
+  const uint32_t num_pages = (seq_len + (1u << t.page_bits) - 1) >> t.page_bits;
+  if (num_pages > kPtCap) return false;
+  for (uint32_t j = threadIdx.x; j < num_pages; j += kBlockSize) {
+    cp_async_b32(s_pages + j, t.page_table + j);
+  }
+  return true;
+}
+
+template <TopKMode kMode, bool kOwned>
+SGL_DEVICE void paged_transform_staged(
+    const TopKProblem& problem, int32_t* out, const PageTransform& t, const int32_t* s_pages, bool staged) {
+  constexpr uint32_t kNumElems = kMaxTopK / kBlockSize;
+  const uint32_t mask = (1u << t.page_bits) - 1u;
+  int32_t indices[kNumElems];
+  for_each_item(problem.topk, [&](uint32_t tx, uint32_t i) { indices[i] = problem.out[tx]; });
+  for_each_item(problem.topk, [&](uint32_t tx, uint32_t i) {
+    const auto idx = indices[i];
+    if (kOwned && idx < 0) return;
+    int32_t v = -1;
+    if (idx >= 0) {
+      const auto u = static_cast<uint32_t>(idx);
+      v = staged ? (s_pages[u >> t.page_bits] << t.page_bits) | static_cast<int32_t>(u & mask) : t.page_to_indices(u);
+    }
+    out[tx] = v;
+    if constexpr (kMode == TopKMode::DUAL_OUTPUT) t.raw_out[tx] = idx;
+  });
+}
+
+template <bool kPDL, TopKMode kMode, uint32_t kClusterSize, uint32_t kOccupancy>
+CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_pf_kernel(const __grid_constant__ TopKPagedParams params) {
+  static_assert(kMode == TopKMode::PAGE_TABLE || kMode == TopKMode::DUAL_OUTPUT);
+  const auto bx = blockIdx.x;
+  const auto by = blockIdx.y;
+  auto problem = params.problem(bx);
+  extern __shared__ __align__(16) int32_t s_topk_dyn[];
+  int32_t* const s_topk_indices = s_topk_dyn;
+  int32_t* const s_pages = s_topk_dyn + kMaxTopK;
+  using Cluster = impl::TopKCluster<kClusterSize>;
+  __shared__ impl::MaxSmem<Register4::Smem, Streaming::Smem, typename Cluster::Smem> smem;
+
+  const auto worker_rank = bx % kClusterSize;
+  const auto transform = params.get_transform<kMode>(bx);
+  if (problem.seq_len <= problem.topk) {
+    if (by != worker_rank) return;
+    return trivial_transform<kPDL, kMode>(problem, transform);
+  }
+  problem.out = s_topk_indices;
+  const auto out = params.get_output_ptr(bx);
+  if (problem.seq_len <= params.static_cluster_floor) {
+    if (by != worker_rank) return;
+    const bool staged = stage_pages(transform, problem.seq_len, s_pages);
+    if (problem.seq_len <= kReg4MaxSeqLen) {
+      Register4::forward<kPDL>(problem, &smem);
+    } else {
+      Streaming::forward<kPDL>(problem, &smem);
+    }
+    device::PDLTriggerSecondary<kPDL>();
+    cp_async_wait_all();
+    __syncthreads();
+    return paged_transform_staged<kMode, false>(problem, out, transform, s_pages, staged);
+  }
+  const bool staged = stage_pages(transform, problem.seq_len, s_pages);
+  for_each_item(problem.topk, [&](uint32_t tx, uint32_t) { s_topk_indices[tx] = -1; });
+  Cluster::init(&smem);
+  Cluster::forward<kPDL>(problem, &smem);
+  device::PDLTriggerSecondary<kPDL>();
+  cp_async_wait_all();
+  __syncthreads();
+  paged_transform_staged<kMode, true>(problem, out, transform, s_pages, staged);
+}
+
 // NOTE(nvpohanh): DCP-only. Splits a long local row of the per-rank candidate top-k (input of dcp_topk_merge) over
 // a cluster: a DCP decode batch has too few rows to fill the GPU.
 template <bool kPDL, uint32_t kClusterSize>
@@ -1370,6 +1455,36 @@ struct TopKKernel {
     }
   }
 
+#if SUPPORT_CLUSTER
+  template <TopKMode kMode, uint32_t kClusterSize, uint32_t kOccupancy>
+  static void launch_small_batch_cluster(const TopKPagedParams& params, const DLDevice device) {
+    using namespace host;
+    // Page-table modes stage the row's page table in smem while the selection runs.
+    constexpr bool kStage = kMode == TopKMode::PAGE_TABLE || kMode == TopKMode::DUAL_OUTPUT;
+    constexpr uint32_t kDynSmem = (kMaxTopK + (kStage ? kPtCap : 0)) * sizeof(int32_t);
+    const auto kernel = [] {
+      if constexpr (kStage)
+        return topk_small_batch_cluster_pf_kernel<kUsePDL, kMode, kClusterSize, kOccupancy>;
+      else
+        return topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, kOccupancy>;
+    }();
+    const auto kernel_ptr = reinterpret_cast<const void*>(kernel);
+    runtime::init_per_device(device, [kernel_ptr] {
+      // Widths above 8 are non-portable; the launch is rejected without this.
+      if constexpr (kClusterSize > 8) {
+        CHECK_CUDA(::cudaFuncSetAttribute(kernel_ptr, ::cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+      }
+      CHECK_CUDA(
+          ::cudaFuncSetAttribute(
+              kernel_ptr, ::cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kDynSmem)));
+    });
+    LaunchKernel({params.batch_size, kClusterSize}, kBlockSize, device, kDynSmem)
+        .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
+        .launch(kernel, params);
+  }
+
+#endif
+
   template <TopKMode kMode>
   static void launch(const TopKPagedParams& params, const uint32_t max_seq_len, const DLDevice device) {
     using namespace host;
@@ -1378,40 +1493,12 @@ struct TopKKernel {
     const bool use_cluster = (max_seq_len > params.static_cluster_floor) && (batch_size <= kClusterMaxBatch);
     if (use_cluster) {
       if constexpr (kMaxCluster16BatchSize > 0) {
-        if (batch_size <= kMaxCluster16BatchSize) {
-          constexpr uint32_t kClusterSize = 16;
-          // Widths above 8 are non-portable; the launch is rejected without this.
-          const auto kernel = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 1>;
-          const auto kernel_ptr = reinterpret_cast<const void*>(kernel);
-          runtime::init_per_device(device, [kernel_ptr] {
-            CHECK_CUDA(::cudaFuncSetAttribute(kernel_ptr, ::cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-            CHECK_CUDA(
-                ::cudaFuncSetAttribute(
-                    kernel_ptr,
-                    ::cudaFuncAttributeMaxDynamicSharedMemorySize,
-                    static_cast<int>(kMaxTopK * sizeof(int32_t))));
-          });
-          return LaunchKernel({batch_size, kClusterSize}, kBlockSize, device, kMaxTopK * sizeof(int32_t))
-              .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
-              .launch(kernel, params);
-        }
+        if (batch_size <= kMaxCluster16BatchSize) return launch_small_batch_cluster<kMode, 16, 1>(params, device);
       }
 
       if constexpr (kNumPersistentClusters > 0) {
         if (batch_size <= kNumPersistentClusters) {
-          constexpr uint32_t kClusterSize = 8;
-          const auto kernel8 = topk_small_batch_cluster_kernel<kUsePDL, kMode, kClusterSize, 2>;
-          const auto kernel8_ptr = reinterpret_cast<const void*>(kernel8);
-          runtime::init_per_device(device, [kernel8_ptr] {
-            CHECK_CUDA(
-                ::cudaFuncSetAttribute(
-                    kernel8_ptr,
-                    ::cudaFuncAttributeMaxDynamicSharedMemorySize,
-                    static_cast<int>(kMaxTopK * sizeof(int32_t))));
-          });
-          return LaunchKernel({batch_size, kClusterSize}, kBlockSize, device, kMaxTopK * sizeof(int32_t))
-              .config({.use_pdl = kUsePDL, .cluster_dim = dim3{1, kClusterSize}})
-              .launch(kernel8, params);
+          return launch_small_batch_cluster<kMode, 8, 2>(params, device);
         } else {
           // TODO(perf): one C8 launch could also run two TopKCluster<4> halves per cluster when the
           // pool has many items (a per-call width bit from the plan). Measured (B300): C4 is
