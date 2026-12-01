@@ -1101,6 +1101,54 @@ class SGLangNotificationTest(unittest.TestCase):
                 md = notify.make_payload(report, "", "Mon")["markdown"]["text"]
                 self.assertIn("90.98% (—)", md)
 
+    def test_hardware_label_renders_in_title_and_is_wired_in_workflow(self):
+        workflow_path = (
+            Path(__file__).resolve().parents[3]
+            / ".github/workflows/nightly-test-ppu.yml"
+        )
+        workflow_doc = yaml.safe_load(workflow_path.read_text())
+        send = next(
+            step
+            for step in workflow_doc["jobs"]["notify-summary"]["steps"]
+            if step.get("name") == "Send one Markdown notification"
+        )
+        self.assertEqual(
+            "${{ needs.plan.outputs.hardware || inputs.hardware_filter || 'zhenwu_m890' }}",
+            send["env"]["NOTIFY_HARDWARE"],
+        )
+        self.assertEqual(
+            "${{ needs.recipe-sanity-finish.result }}",
+            send["env"]["NOTIFY_MATRIX_RESULT"],
+        )
+        self.assertEqual(
+            "${{ needs.plan.outputs.all-models }}", send["env"]["NOTIFY_MATRIX"]
+        )
+        report = {"results": [{"model": "atlas", "status": "pass"}]}
+        for hw, expected_label in (
+            ("zhenwu_m890", "[sglang | v0.5.23 | M890P] PPU Nightly 晨报"),
+            ("zhenwu_810e", "[sglang | v0.5.23 | 810E] PPU Nightly 晨报"),
+            ("all", "[sglang | v0.5.23] PPU Nightly 晨报"),
+            ("", "[sglang | v0.5.23] PPU Nightly 晨报"),
+            ("unknown-hw", "[sglang | v0.5.23] PPU Nightly 晨报"),
+        ):
+            with (
+                self.subTest(hw=hw),
+                patch.dict(
+                    "os.environ",
+                    {
+                        "GITHUB_REPOSITORY": "t-head/sglang-for-sail",
+                        "GITHUB_RUN_ID": "99",
+                        "NOTIFY_VERSION": "v0.5.23",
+                        "NOTIFY_HARDWARE": hw,
+                    },
+                ),
+            ):
+                payload = notify.make_payload(report, "", "mon")
+                self.assertEqual(expected_label, payload["markdown"]["title"])
+                self.assertTrue(
+                    payload["markdown"]["text"].startswith(f"### {expected_label}\n\n")
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -110,6 +110,10 @@ def select(
     changed_files: Sequence[str] | None = None,
     include_all_810e: bool = False,
 ) -> dict[str, list[dict[str, int | str]]]:
+    if hardware in {"", "all"}:
+        hardware = None
+    if hardware is not None and hardware not in BOARD_BY_HARDWARE:
+        raise ValueError(f"unsupported hardware filter: {hardware!r}")
     policy_root = REPO_ROOT / "test" / "ppu" / "policy"
     validate_paths(sorted(policy_root.rglob("*.yaml")), sglang_parser_mode="skip")
     models: dict[str, Path] = {}
@@ -237,6 +241,11 @@ def main() -> None:
     parser.add_argument("--model-filter", default="")
     parser.add_argument("--changed-files-file", type=Path, default=None)
     parser.add_argument("--include-all-810e", action="store_true")
+    parser.add_argument(
+        "--hardware",
+        choices=("all", *sorted(BOARD_BY_HARDWARE)),
+        default="all",
+    )
     args = parser.parse_args()
     changed_files = (
         args.changed_files_file.read_text(encoding="utf-8").splitlines()
@@ -248,6 +257,7 @@ def main() -> None:
             select(
                 args.tier,
                 args.model_filter,
+                hardware=None if args.hardware == "all" else args.hardware,
                 changed_files=changed_files,
                 include_all_810e=args.include_all_810e,
             ),
