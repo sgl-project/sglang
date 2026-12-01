@@ -98,6 +98,29 @@ class TestAttentionBCGOutputs(unittest.TestCase):
         self.assertTrue(torch.all(output == 2))
         self.assertTrue(torch.all(replicated_output == 2))
 
+    def test_usp_attention_output_buffer_uses_matching_caller_output(self):
+        attention = _attention(layer.USPAttention)
+        attention.skip_sequence_parallel = False
+        q = torch.zeros(1, 4, 2, 3)
+        gemm_input = torch.zeros(1, 4, 2 * 3 + 5)
+        caller_output = gemm_input[..., : 2 * 3].unflatten(-1, (2, 3))
+
+        buffer = attention._new_bcg_output(q, q, q, output=caller_output)
+        self.assertIs(buffer, caller_output)
+
+    def test_usp_attention_output_buffer_ignores_mismatched_caller_output(self):
+        attention = _attention(layer.USPAttention)
+        attention.skip_sequence_parallel = False
+        q = torch.zeros(1, 4, 2, 3)
+        for caller_output in (
+            torch.zeros(1, 4, 2, 4),
+            torch.zeros(1, 4, 2, 3, dtype=torch.float16),
+        ):
+            buffer = attention._new_bcg_output(q, q, q, output=caller_output)
+            self.assertIsNot(buffer, caller_output)
+            self.assertEqual(buffer.shape, q.shape)
+            self.assertEqual(buffer.dtype, q.dtype)
+
 
 if __name__ == "__main__":
     unittest.main()

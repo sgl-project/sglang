@@ -1650,6 +1650,7 @@ class USPAttention(nn.Module):
         q_prefix: torch.Tensor | None = None,
         k_prefix: torch.Tensor | None = None,
         v_prefix: torch.Tensor | None = None,
+        output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch, rows, heads = q.shape[:3]
         skip_sp = self.skip_sequence_parallel or skip_sequence_parallel_override
@@ -1660,7 +1661,17 @@ class USPAttention(nn.Module):
         if q_prefix is not None and attn_mask is not None:
             # The masked local path attends over the segmented prefix rows too.
             rows += q_prefix.shape[1]
-        return q.new_empty((batch, rows, heads, v.shape[-1]))
+        shape = (batch, rows, heads, v.shape[-1])
+        # A caller buffer with the same layout receives the replayed output
+        # directly, so the caller can use it without an extra copy.
+        if (
+            output is not None
+            and tuple(output.shape) == shape
+            and output.dtype == q.dtype
+            and output.device == q.device
+        ):
+            return output
+        return q.new_empty(shape)
 
     def _pipelined_ulysses(
         self,

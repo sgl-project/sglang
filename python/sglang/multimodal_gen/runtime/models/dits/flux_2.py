@@ -865,9 +865,10 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
                 allow_inplace=True,
             )
 
-        # A caller-owned output buffer selects ROCm's Triton head merge; the
-        # joint output is split into text and image afterwards, so any
-        # [B, S_local, H, D] buffer serves. CUDA's merge needs no buffer.
+        # On ROCm, pass a caller-owned output buffer to opt in to the Triton
+        # head merge, which writes only into a given buffer; without one, the
+        # merge stays on the default path. The joint output is split into
+        # text and image afterwards, so any [B, S_local, H, D] buffer serves.
         attn_output = None
         if _is_rocm:
             attn_output = query.new_empty(
