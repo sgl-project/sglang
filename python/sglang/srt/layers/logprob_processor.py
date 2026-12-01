@@ -475,12 +475,12 @@ def compute_spec_logprobs(
     batch: ScheduleBatch,
     logits_output: LogitsProcessorOutput,
     gathered_logits: torch.Tensor,
-    accepted_token_ids: torch.Tensor,
+    accept_tokens: torch.Tensor,
     max_accept: int,
 ):
     """The logprobs of a verify's accepted tokens, into ``logits_output``:
     ``gathered_logits`` [bs * max_accept, vocab] holds the logits row of each
-    token in ``accepted_token_ids`` [bs * max_accept]."""
+    token in ``accept_tokens`` [bs * max_accept]."""
     bs = len(batch.seq_lens)
 
     if (
@@ -500,7 +500,7 @@ def compute_spec_logprobs(
     gathered_logprobs.clamp_(min=torch.finfo(gathered_logprobs.dtype).min)
 
     logits_output.next_token_logprobs = gathered_logprobs.gather(
-        1, accepted_token_ids.long().view(-1, 1)
+        1, accept_tokens.long().view(-1, 1)
     ).view(bs, max_accept)
 
     top_k = batch.top_logprobs_nums[0] if batch.top_logprobs_nums else 0

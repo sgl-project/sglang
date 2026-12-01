@@ -2840,7 +2840,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         # A resolved argmax (vocab-sharded verify) means the accept is greedy.
         if target_predict is None and self._selector_sample is not None:
             selector_candidate_ids, selector_q_rows = self._selector_sample
-            accept_len, bonus, cap_trim_lens = self._selector_sampling_accept(
+            num_correct_drafts, bonus, cap_trim_lens = self._selector_sampling_accept(
                 candidates=candidates,
                 next_token_logits=next_token_logits,
                 candidate_ids=selector_candidate_ids,
@@ -2849,7 +2849,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 draft_input=draft_input,
                 cutoff_verify_lens=cutoff_verify_lens,
             )
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, accept_len)
+            self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, num_correct_drafts)
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, bonus)
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_SELECTOR, cap_trim_lens)
         elif target_predict is None and (
@@ -2858,14 +2858,16 @@ class DFlashWorkerV2(BaseSpecWorker):
             # Ragged modes require a selector draft (_init_verify_planner); this
             # kernel cannot stop at a planned verify length.
             assert cutoff_verify_lens is None
-            accept_len, bonus = compute_dflash_sampling_correct_drafts_and_bonus(
-                candidates=candidates,
-                next_token_logits=next_token_logits,
-                sampling_info=sampling_info,
-                max_top_k=draft_input.max_top_k,
-                uniform_top_k_value=draft_input.uniform_top_k_value,
+            num_correct_drafts, bonus = (
+                compute_dflash_sampling_correct_drafts_and_bonus(
+                    candidates=candidates,
+                    next_token_logits=next_token_logits,
+                    sampling_info=sampling_info,
+                    max_top_k=draft_input.max_top_k,
+                    uniform_top_k_value=draft_input.uniform_top_k_value,
+                )
             )
-            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, accept_len)
+            self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, num_correct_drafts)
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, bonus)
         else:
             if target_predict is None:
@@ -2873,7 +2875,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_predict = target_predict.view(bs, int(self.block_size))
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
             if cutoff_verify_lens is not None:
-                accept_len, bonus, cap_trim_lens = AcceptGreedy.execute(
+                num_correct_drafts, bonus, cap_trim_lens = AcceptGreedy.execute(
                     candidates=candidates,
                     target_logits=None,
                     target_predict=target_predict,
@@ -2883,7 +2885,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             elif self._use_triton_accept_bonus:
                 try:
                     (
-                        accept_len,
+                        num_correct_drafts,
                         commit_lens,
                         bonus,
                         out_tokens,
@@ -2892,7 +2894,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     _compute_dflash_accept_bonus_triton_unchecked(
                         candidates=candidates,
                         target_top1=target_predict,
-                        accept_lens_out=accept_len,
+                        accept_lens_out=num_correct_drafts,
                         commit_lens_out=commit_lens,
                         bonus_ids_out=bonus,
                         out_tokens_out=out_tokens,
@@ -2905,14 +2907,14 @@ class DFlashWorkerV2(BaseSpecWorker):
                         "DFLASH Triton accept/bonus failed; falling back to eager path: %s",
                         e,
                     )
-                    accept_len, bonus = compute_dflash_correct_drafts_and_bonus(
+                    num_correct_drafts, bonus = compute_dflash_correct_drafts_and_bonus(
                         candidates=candidates,
                         target_predict=target_predict,
                     )
                     # The buffers may be unwritten; the eager commit below rebuilds.
                     out_tokens = new_seq_lens = None
             else:
-                accept_len, bonus = compute_dflash_correct_drafts_and_bonus(
+                num_correct_drafts, bonus = compute_dflash_correct_drafts_and_bonus(
                     candidates=candidates,
                     target_predict=target_predict,
                 )
@@ -2923,7 +2925,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
                 dflash_commit_block(
                     candidates=candidates,
-                    num_correct_drafts=accept_len,
+                    num_correct_drafts=num_correct_drafts,
                     bonus_tokens=bonus,
                     prefix_lens=prefix_lens,
                     out_tokens=out_tokens,
@@ -2931,14 +2933,16 @@ class DFlashWorkerV2(BaseSpecWorker):
                     new_seq_lens_out=new_seq_lens,
                 )
             else:
-                out_tokens, commit_lens = commit_accept(candidates, accept_len, bonus)
+                out_tokens, commit_lens = commit_accept(
+                    candidates, num_correct_drafts, bonus
+                )
         if SIMULATE_ACC_LEN > 0:
             # new_seq_lens, if a Triton kernel wrote it, holds the real
             # accept; it comes back rewritten from the forced lengths, or None.
             new_seq_lens = apply_dflash_simulated_acceptance(
                 candidates=candidates,
                 target_predict=target_predict,
-                accept_len=accept_len,
+                accept_len=num_correct_drafts,
                 commit_lens=commit_lens,
                 bonus=bonus,
                 out_tokens=out_tokens,
@@ -2955,7 +2959,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
 
         return BlockAccept(
-            num_correct_drafts=accept_len,
+            num_correct_drafts=num_correct_drafts,
             bonus_tokens=bonus,
             accept_lens=commit_lens,
             tokens=out_tokens,
