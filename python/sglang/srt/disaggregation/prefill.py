@@ -1065,6 +1065,7 @@ class SchedulerDisaggregationPrefillMixin:
         After a failed preparation, only new input or bootstrap arrivals retry
         during the wait; other readiness is checked after a result finishes.
         """
+        self._enter_overlap_loop()
         self.enable_continuous_input_polling = (
             self._is_continuous_input_polling_enabled()
         )
@@ -1465,7 +1466,10 @@ class SchedulerDisaggregationPrefillMixin:
 
                 # In non-overlap-mode, KV is sent in process_prefill_chunk
                 # Only send when req's sender is initialized
-                if self.enable_overlap and not req.pending_bootstrap:
+                if (
+                    get_schedule().next_step_launches_before_result
+                    and not req.pending_bootstrap
+                ):
                     assert req.metadata_buffer_index >= 0, (
                         f"Req {req.rid} does not have metadata buffer allocated"
                     )
@@ -1860,7 +1864,7 @@ class SchedulerDisaggregationPrefillMixin:
                     if req.inflight_steps == 0:
                         self.optimistic_release_and_requeue(req)
                 # else: still bootstrapping, keep computing without sending
-            elif computed and self.enable_overlap:
+            elif computed and get_schedule().next_step_launches_before_result:
                 # Delay KV transfer to process_batch_result_disagg_prefill when overlap is enabled to ensure results are resolved
                 req.tmp_end_idx = min(
                     req.extend_end,
@@ -1870,7 +1874,7 @@ class SchedulerDisaggregationPrefillMixin:
                 # Under PP this chunk's own microbatch forward may still be
                 # writing it: the loop processes that result later, and this
                 # send reads its indices on schedule_stream.
-                if get_parallel().pp_size > 1:
+                if get_schedule().max_forwards_in_flight > 0:
                     self.fence_next_send_on_launched_forwards(req)
                 self.send_kv_chunk(req)
 
@@ -1923,7 +1927,7 @@ class SchedulerDisaggregationPrefillMixin:
         # be writing these prefix pages on forward_stream. (Under PP this runs
         # inside forward_stream_ctx, so the send's own index copy already
         # follows every earlier forward.)
-        if self.enable_overlap:
+        if get_schedule().next_step_launches_before_result:
             self.fence_next_send_on_launched_forwards(req)
         self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
 

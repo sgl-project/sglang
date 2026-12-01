@@ -33,6 +33,14 @@ def _use_real_launch_hook(scheduler):
     scheduler._on_step_launch.side_effect = Scheduler._on_step_launch.__get__(scheduler)
 
 
+def _use_real_loop_steps(scheduler):
+    from sglang.srt.managers.scheduler import Scheduler
+
+    scheduler._normal_loop_steps.side_effect = Scheduler._normal_loop_steps.__get__(
+        scheduler
+    )
+
+
 @unittest.skipUnless(_IS_APPLE_SILICON and _HAS_MLX, _SKIP_REASON)
 class TestMlxLaunchBookkeeping(unittest.TestCase):
     """run_batch-style bookkeeping for the MLX overlap loop."""
@@ -126,6 +134,7 @@ class TestOverlapLoopStampsLaunchTs(unittest.TestCase):
             SchedulerMlxOverlapMixin._prepare_mlx_launch(scheduler, batch)
         )
         _use_real_launch_hook(scheduler)
+        _use_real_loop_steps(scheduler)
         scheduler.gracefully_exit = False
         scheduler.pause_state = PauseState()
         scheduler.waiting_queue = []
@@ -288,6 +297,7 @@ class TestOverlapLoopGracefulExit(unittest.TestCase):
 
         scheduler = MagicMock()
         scheduler.forward_ct = 0
+        _use_real_loop_steps(scheduler)
         scheduler.gracefully_exit = False
         scheduler.pause_state = PauseState()
         scheduler.waiting_queue = []
@@ -374,7 +384,7 @@ class TestRetractPauseDrainsInflightJob(unittest.TestCase):
         scheduler._sched_idled = False
         scheduler.gracefully_exit = False
         scheduler.pause_state = PauseState()
-        scheduler.enable_overlap = False
+        _use_real_loop_steps(scheduler)
         scheduler.enable_overlap_mlx = True
         scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.chunked_req = None

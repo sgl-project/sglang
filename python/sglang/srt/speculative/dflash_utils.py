@@ -24,7 +24,7 @@ from sglang.srt.layers.sampling_renorm import (
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_schedule, get_spec
 from sglang.srt.sampling.penalties import uses_penalty
 from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
 from sglang.srt.utils import is_cuda, is_npu
@@ -1262,10 +1262,11 @@ def commit_accept(candidates, accept_len, bonus_tokens):
 
 
 def validate_dflash_request(
-    req: Req, enable_overlap: bool, bound_runtime: bool, supports_grammar: bool = True
+    req: Req, bound_runtime: bool, supports_grammar: bool = True
 ) -> Optional[str]:
     """bound_runtime is the same on every rank, so every rank rejects alike."""
-    if enable_overlap and req.return_hidden_states:
+    # The overlap launch path does not carry hidden states for DFLASH yet.
+    if get_schedule().next_step_launches_before_result and req.return_hidden_states:
         return "DFLASH speculative decoding does not support return_hidden_states yet."
     params = req.sampling_params
     if not supports_grammar and any(

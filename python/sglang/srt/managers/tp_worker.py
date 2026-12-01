@@ -402,7 +402,6 @@ class TpModelWorker(BaseTpWorker):
             )[0]
         set_random_seed(self.random_seed)
 
-        self.enable_overlap = not get_schedule().disable_overlap_schedule
         self.enable_spec = get_spec().speculative_algorithm is not None
         self.hicache_layer_transfer_counter = None
 
@@ -647,7 +646,7 @@ class TpModelWorker(BaseTpWorker):
 
     def _delays_sample(self, forward_batch: ForwardBatch) -> bool:
         """Whether sampling waits until the last batch's result is processed."""
-        if not self.enable_overlap or self.enable_spec:
+        if not get_schedule().next_step_launches_before_result or self.enable_spec:
             return False
         facts = forward_batch.sampling_info.facts
         if facts.grammar:

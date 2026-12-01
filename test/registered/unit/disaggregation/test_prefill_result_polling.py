@@ -141,6 +141,10 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
     launch_batch_sample_if_needed = Scheduler.launch_batch_sample_if_needed
     _copy_result_to_cpu = Scheduler._copy_result_to_cpu
     pause_generation = Scheduler.pause_generation
+    _drain_overlap_result_before_retract = (
+        Scheduler._drain_overlap_result_before_retract
+    )
+    _pending_results = Scheduler._pending_results
     _start_pause_window = Scheduler._start_pause_window
     _retract_batches = Scheduler._retract_batches
     _publish_paused_state = Scheduler._publish_paused_state
@@ -210,7 +214,6 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.enable_staging = False
         self.enable_hierarchical_cache = False
         self.enable_hicache_storage = False
-        self.enable_overlap = True
         self.enable_async_d2h_copy = False
         self.enable_overlap_mlx = False
         self.disagg_prefill_bootstrap_queue = SimpleNamespace(
@@ -358,6 +361,18 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
 
             result.delay_sample_func = sample
         return result
+
+    def _normal_loop_steps(self):
+        return SimpleNamespace(
+            drain_before_retract=lambda: None,
+            count_unprocessed_results=lambda ignore_idle_batches: 0,
+        )
+
+    def _enter_overlap_loop(self):
+        self.loop_steps = SimpleNamespace(
+            drain_before_retract=self._drain_overlap_result_before_retract,
+            count_unprocessed_results=self._pending_results,
+        )
 
     war_barrier_is_coarse = True
 
@@ -1041,7 +1056,6 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
         self.disaggregation_mode = DisaggregationMode.PREFILL
         self.transfer_backend = TransferBackend.MOONCAKE
         self.enable_staging = False
-        self.enable_overlap = False
         self.device_module = SimpleNamespace(Event=Mock)
         self.forward_stream = object()
         self.token_to_kv_pool_allocator = SimpleNamespace(page_size=64)
@@ -1091,7 +1105,10 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                 chunked_req=None,
             )
             with self.subTest(consumer_index=consumer_index):
-                with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
+                with (
+                    published_topology(disable_overlap_schedule=True),
+                    envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+                ):
                     with self.assertRaises(_ForwardLaunched):
                         Scheduler.run_batch(scheduler, batch)
                 if expect_send:
@@ -1115,7 +1132,10 @@ class TestIntermediateChunkSend(CustomTestCase):
             scheduler.chunked_req = req
             scheduler.checkpoint_disagg_prefill = Mock()
             scheduler.check_bootstrap = lambda req: True
-            with self.subTest(pp_size=pp_size), published_topology(pp_size=pp_size):
+            with (
+                self.subTest(pp_size=pp_size),
+                published_topology(pp_size=pp_size, disable_overlap_schedule=True),
+            ):
                 scheduler.process_prefill_chunk(
                     last_batch=None,
                     running_batch=SimpleNamespace(batch_is_full=True),

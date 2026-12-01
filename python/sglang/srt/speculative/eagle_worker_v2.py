@@ -1940,7 +1940,6 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch.token_to_kv_pool_allocator,
                 batch.tree_cache,
                 batch.model_config,
-                batch.enable_overlap,
                 batch.spec_algorithm,
             )
             draft_batch.prepare_for_idle()

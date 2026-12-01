@@ -274,6 +274,25 @@ def startup_weight_load_overlap_of(cfg: Any) -> bool:
     return cfg.startup_weight_load_mode == "overlap"
 
 
+def next_step_launches_before_result_of(cfg: Any) -> bool:
+    """`next_step_launches_before_result`: the overlap loop only, which the
+    scheduler selects after the PP loop. MLX runs its own overlap loop on
+    mx.async_eval, which none of the readers cover."""
+    from sglang.srt.hardware_backend.mlx.runtime import use_mlx
+
+    return cfg.pp_size == 1 and not cfg.disable_overlap_schedule and not use_mlx()
+
+
+def max_forwards_in_flight_of(cfg: Any) -> int:
+    """`max_forwards_in_flight`: 0 for the normal loop (and MLX, as above), 1
+    for the overlap loop. A PP stage cycles through pp_size +
+    pp_async_batch_depth microbatches and processes each one's result only
+    right before it relaunches it."""
+    if cfg.pp_size > 1:
+        return cfg.pp_size + cfg.pp_async_batch_depth - 1
+    return int(next_step_launches_before_result_of(cfg))
+
+
 def decode_state_free_radix_of(cfg: Any) -> bool:
     """Whether a PD decode radix tree keeps FULL KV only; hybrid-SSM models only."""
     from sglang.srt.environ import envs

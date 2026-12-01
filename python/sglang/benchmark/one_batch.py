@@ -506,7 +506,6 @@ def extend(reqs, model_runner):
         token_to_kv_pool_allocator=model_runner.token_to_kv_pool_allocator,
         tree_cache=dummy_tree_cache,
         model_config=model_runner.model_config,
-        enable_overlap=False,
         spec_algorithm=SpeculativeAlgorithm.NONE,
     )
     batch.prepare_for_extend()
@@ -564,7 +563,6 @@ def _maybe_prepare_mlp_sync_batch(batch: ScheduleBatch, model_runner):
             get_idle_batch=None,
             disable_cuda_graph=cuda_graph_fully_disabled(),
             require_mlp_tp_gather=require_mlp_tp_gather(),
-            disable_overlap_schedule=get_schedule().disable_overlap_schedule,
             offload_tags=set(),
         )
 

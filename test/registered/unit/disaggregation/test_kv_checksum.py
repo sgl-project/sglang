@@ -330,7 +330,6 @@ def _plain_kv_pool():
 class _FakeScheduler(SchedulerDisaggregationDecodeMixin):
     def __init__(self, computer, req_to_token):
         self.kv_checksum_computer = computer
-        self.enable_overlap = False
         self.waiting_queue = []
         self.running_reqs = KeyedReqList(ListKind.DECODING)
         # A static pool: no unified storage.

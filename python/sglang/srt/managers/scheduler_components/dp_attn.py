@@ -625,7 +625,6 @@ def prepare_mlp_sync_batch_raw(
     get_idle_batch: Callable[[], ScheduleBatch],
     disable_cuda_graph: bool,
     require_mlp_tp_gather: bool,
-    disable_overlap_schedule: bool,
     offload_tags: set[str],
     draft_require_mlp_tp_gather: Optional[bool] = None,
     dwdp: bool = False,
@@ -711,7 +710,13 @@ def prepare_mlp_sync_batch_raw(
         group = torch.distributed.group.WORLD
         device = world.device
     elif len(offload_tags) == 0 and (
-        disable_overlap_schedule
+        # Gathering on the device then reading it back would make the host
+        # wait for the forwards still in flight. MLX's overlap loop runs ahead
+        # too but publishes none in flight, so it is told apart by the switch.
+        (
+            get_schedule().max_forwards_in_flight == 0
+            and get_schedule().disable_overlap_schedule
+        )
         or envs.SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH.get()
     ):
         group = tp_group.device_group
@@ -839,7 +844,6 @@ class SchedulerDPAttnAdapter:
     tree_cache: BasePrefixCache
     offload_tags: set[str]
     model_config: ModelConfig
-    enable_overlap: bool
     spec_algorithm: SpeculativeAlgorithm
     get_require_mlp_sync: Callable[[], bool]
     sync_wait_carry: DPSyncWaitCarry = field(default_factory=DPSyncWaitCarry)
@@ -895,7 +899,6 @@ class SchedulerDPAttnAdapter:
             disable_cuda_graph=cuda_graph_fully_disabled(),
             require_mlp_tp_gather=require_mlp_tp_gather(),
             draft_require_mlp_tp_gather=draft_require_mlp_tp_gather,
-            disable_overlap_schedule=get_schedule().disable_overlap_schedule,
             offload_tags=self.offload_tags,
             dwdp=get_parallel().dwdp_size > 1,
             sync_wait_carry=self.sync_wait_carry,
@@ -971,7 +974,6 @@ class SchedulerDPAttnAdapter:
             self.token_to_kv_pool_allocator,
             self.tree_cache,
             self.model_config,
-            self.enable_overlap,
             self.spec_algorithm,
         )
         idle_batch.prepare_for_idle()

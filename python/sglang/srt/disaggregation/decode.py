@@ -170,6 +170,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_memory,
     get_parallel,
+    get_schedule,
     get_spec,
 )
 from sglang.srt.utils import ceil_align, is_npu, rank_consensus_checker
@@ -489,7 +490,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     Store the requests that are preallocating.
     """
 
+    # The overlap loop sets these at entry (`enter_overlap_loop`).
     _defer_publish: bool = False
+    _publish_stream: Optional[torch.cuda.Stream] = None
 
     def __init__(
         self,
@@ -528,25 +531,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.gloo_group = parallel.attn_tp_group.cpu_group
         # Destinations published or deferred, but not yet on the transfer queue.
         self._num_published_destinations = 0
-        # A page-index readback on the WAR-fenced schedule stream would wait on the
-        # in-flight forward, so publish on the next call, off that stream.
-        self._defer_publish = (
-            envs.SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH.get()
-            and scheduler.enable_overlap
-            and parallel.pp_size == 1
-            and not scheduler.enable_hisparse
-            # Staging registers a room only at publish but polls every queued request.
-            and not transfer_queue.enable_staging
-            and torch.cuda.is_available()
-            and is_war_barrier_enabled()
-        )
         self._pending_publish: List[_PendingPublish] = []
-        # Assumes nothing else in-process draws priority -1 (true for srt on CUDA),
-        # so this cannot alias a stream that waits on the forward; on ROCm,
-        # high-priority NCCL streams share the pool, a slot repeating every 32 draws.
-        self._publish_stream = (
-            torch.cuda.Stream(priority=-1) if self._defer_publish else None
-        )
         self.tp_rank = parallel.tp_rank
         self.gpu_id = gpu_id
         self.bootstrap_port = bootstrap_port
@@ -617,6 +602,25 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
         else:
             self.scheduler.kv_checksum_computer = None
+
+    def enter_overlap_loop(self) -> None:
+        """Called by the overlap loop at entry. A page-index readback on the
+        WAR-fenced schedule stream would wait on the in-flight forward, so
+        publish on the next call, off that stream."""
+        self._defer_publish = (
+            envs.SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH.get()
+            and not self.scheduler.enable_hisparse
+            # Staging registers a room only at publish but polls every queued request.
+            and not self.transfer_queue.enable_staging
+            and torch.cuda.is_available()
+            and is_war_barrier_enabled()
+        )
+        if self._defer_publish:
+            # Assumes nothing else in-process draws priority -1 (true for srt on
+            # CUDA), so this cannot alias a stream that waits on the forward; on
+            # ROCm, high-priority NCCL streams share the pool, a slot repeating
+            # every 32 draws.
+            self._publish_stream = torch.cuda.Stream(priority=-1)
 
     def _uses_swa_tail_prealloc(self) -> bool:
         return (
@@ -1426,7 +1430,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     extra_reserved_reqs=len(resumed_reqs),
                 )
 
-            if self.scheduler.enable_overlap:
+            if get_schedule().next_step_launches_before_result:
                 # A request that finished last step can still have its forward in
                 # flight, writing slots this request was just given.
                 self.scheduler.schedule_stream.wait_stream(
@@ -2418,7 +2422,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 [to_host(indices) for indices in payload] for payload in state_indices
             ]
             # Fence both the D2H and the prior forward before exposing reused pages.
-            if self.scheduler.enable_overlap:
+            if get_schedule().next_step_launches_before_result:
                 forward_done = self.scheduler.device_module.Event()
                 forward_done.record(stream=self.scheduler.forward_stream)
                 torch.cuda.current_stream().wait_event(forward_done)
@@ -2432,7 +2436,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         to_device = metadata_kwargs.get("destination") != KVTransferDestination.HOST
         held = (
             readback_ready is None
-            and self.scheduler.enable_overlap
+            and get_schedule().next_step_launches_before_result
             and not self._defer_publish
             and to_device
         )
@@ -4127,6 +4131,8 @@ class SchedulerDisaggregationDecodeMixin:
 
     @torch.no_grad()
     def event_loop_overlap_disagg_decode(self: Scheduler):
+        self._enter_overlap_loop()
+        self.disagg_decode_prealloc_queue.enter_overlap_loop()
         self.result_queue = deque()
         self.last_batch: Optional[ScheduleBatch] = None
         defer_prealloc = (
@@ -4259,7 +4265,7 @@ class SchedulerDisaggregationDecodeMixin:
         if batch is None:
             return None
         nonblocking = self._nonblocking_admit_in_scope(batch)
-        if self.enable_overlap and not nonblocking:
+        if get_schedule().next_step_launches_before_result and not nonblocking:
             # A finished request can still have a redundant forward writing a
             # row the admitted request will seed.
             self.schedule_stream.wait_stream(self.forward_stream)
@@ -4291,7 +4297,9 @@ class SchedulerDisaggregationDecodeMixin:
         return (
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
             and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
-            and self.enable_overlap
+            # The fence it avoids exists only when a finished request may
+            # still have its next forward in flight.
+            and get_schedule().next_step_launches_before_result
             and self.spec_algorithm.is_eagle()
             and not self.enable_hisparse
             # Cache checkpointing may free/rebind allocator pages on this stream;
@@ -4469,7 +4477,6 @@ class SchedulerDisaggregationDecodeMixin:
             self.token_to_kv_pool_allocator,
             self.tree_cache,
             self.model_config,
-            self.enable_overlap,
             self.spec_algorithm,
         )
 
@@ -4499,7 +4506,7 @@ class SchedulerDisaggregationDecodeMixin:
         # copy is recorded by are built on the schedule stream, where page moves
         # read them: on the forward stream they would not exist yet.
         on_forward = get_memory().hicache_io_backend == "kernel"
-        if not on_forward and self.enable_overlap:
+        if not on_forward and get_schedule().next_step_launches_before_result:
             # A finished request can still have one redundant forward in flight,
             # and a copy may write a reused row: order the copies after it. Fence
             # only the copy stream, as HiCache loads do: index preparation must

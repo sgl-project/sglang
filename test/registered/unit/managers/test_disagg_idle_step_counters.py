@@ -150,6 +150,11 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
                         idle_iterations > 0,
                         poll_pending_copy,
                     )
+                # Only the decode overlap loop enters the decode queue's overlap mode.
+                queue = scheduler.disagg_decode_prealloc_queue
+                self.assertEqual(
+                    queue.enter_overlap_loop.call_count, int(name == "decode_overlap")
+                )
 
     def test_polling_admission_miss_during_copy_wait_preserves_busy_interval(self):
         batches = self.make_batches(ForwardMode.EXTEND)
@@ -722,7 +727,10 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler.forward_ct = 0
         scheduler.processed_tokens_counter = 0
         scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
-        scheduler.enable_overlap = True
+        # The overlap loop's launch resources; the launch stops before using them.
+        scheduler.batch_record_buf = [None, None]
+        scheduler.enable_hierarchical_cache = False
+        scheduler.loop_steps = scheduler._normal_loop_steps()
         scheduler.enable_continuous_input_polling = False
         scheduler.is_generation = True
         scheduler.dllm_config = None
@@ -758,7 +766,9 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
             move_bootstrapped=Mock(return_value=[])
         )
         scheduler.disagg_decode_prealloc_queue = SimpleNamespace(
-            prefetch_prefill_dp_rank_queries=Mock(), queue=[]
+            prefetch_prefill_dp_rank_queries=Mock(),
+            queue=[],
+            enter_overlap_loop=Mock(),
         )
         scheduler.process_decode_queue = Mock(return_value=False)
         scheduler.ngram_embedding_manager = SimpleNamespace(

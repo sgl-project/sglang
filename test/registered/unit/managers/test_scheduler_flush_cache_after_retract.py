@@ -50,7 +50,7 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         object.__setattr__(scheduler.request_receiver, "input_blocker", None)
         scheduler.pause_state = PauseState()
         scheduler.pause_state.pause()
-        scheduler.enable_overlap = False
+        scheduler.loop_steps = scheduler._normal_loop_steps()
         scheduler.last_batch = None
         scheduler.cur_batch = None
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)

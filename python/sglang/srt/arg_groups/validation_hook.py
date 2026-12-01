@@ -336,6 +336,12 @@ def check_server_args(server_args: Any):
     if cfg.pp_size > 1:
         check_pipeline_parallel_compat(cfg)
 
+    # The decode engine ignores the flag: it has no prefill scheduling path.
+    if cfg.enable_prefill_delayer and cfg.disaggregation_mode != "decode":
+        assert not cfg.disable_overlap_schedule, (
+            "To use PrefillDelayer, disable_overlap_schedule must be False."
+        )
+
     assert not (cfg.dp_size > 1 and cfg.nnodes != 1), (
         "multi-node data-parallel replicas are not supported; use attention DP "
         "(--attn-dp-size) across nodes"

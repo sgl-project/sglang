@@ -81,11 +81,11 @@ class UocrSchedulerRuntime:
         tp_size: int,
         decode_graph_io: Callable[[], Optional[UOCRDecodeGraphIO]],
         crop_transfer,
-        enable_overlap: bool,
         abort_windows: Callable[..., None],
     ):
         self._crop_transfer = crop_transfer
-        self.overlap_release = DeferredOverlapRelease() if enable_overlap else None
+        # Built when the overlap launch retires its first batch snapshot.
+        self._overlap_release: Optional[DeferredOverlapRelease] = None
         self._prefetch = DocPrefetch(
             early=early_embeddings,
             device=device,
@@ -206,6 +206,13 @@ class UocrSchedulerRuntime:
     ) -> None:
         """Splice the overlap pages' text into windows whose prefill just ran."""
         self._reuse.after_prefill_forward(batch, chunked_req=chunked_req)
+
+    def release_retired_snapshot(self, retired) -> None:
+        """Drop a batch snapshot the overlap launch no longer pins, off-thread:
+        its last refs can free large multimodal tensors."""
+        if self._overlap_release is None:
+            self._overlap_release = DeferredOverlapRelease()
+        self._overlap_release.defer(retired)
 
     # -- Results and accounting --
 

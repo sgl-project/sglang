@@ -157,7 +157,7 @@ class TestSchedulerInputBlockerPending(CustomTestCase):
         scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
         scheduler.dllm_manager = SimpleNamespace(any_staging_reqs=lambda: False)
         scheduler.last_batch = None
-        scheduler.enable_overlap = False
+        scheduler.loop_steps = scheduler._normal_loop_steps()
         scheduler._pp_microbatches_drained = lambda: True
         scheduler.request_lists = lambda: {}
         scheduler.request_receiver = receiver

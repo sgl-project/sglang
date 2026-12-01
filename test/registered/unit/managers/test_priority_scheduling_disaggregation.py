@@ -479,7 +479,7 @@ class TestOptimisticPrefillCacheOwnership(unittest.TestCase):
         )
         scheduler.running_batch = ScheduleBatch(reqs=[])
         scheduler.last_batch = None
-        scheduler.enable_overlap = False
+        scheduler.loop_steps = scheduler._normal_loop_steps()
         scheduler._pp_microbatches_drained = MagicMock(return_value=True)
         scheduler.pause_state = PauseState()
         scheduler.request_receiver = MagicMock()
@@ -891,7 +891,7 @@ class TestDecodePrebuilt(unittest.TestCase):
         self.addCleanup(reset_context)
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
 
-    def _new_scheduler(self, *, enable_overlap: bool) -> Scheduler:
+    def _new_scheduler(self) -> Scheduler:
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.grammar_manager = MagicMock()
         scheduler.grammar_manager.has_waiting_grammars.return_value = False
@@ -904,7 +904,6 @@ class TestDecodePrebuilt(unittest.TestCase):
         scheduler.token_to_kv_pool_allocator = MagicMock()
         scheduler.tree_cache = MagicMock()
         scheduler.model_config = MagicMock()
-        scheduler.enable_overlap = enable_overlap
         scheduler.spec_algorithm = MagicMock()
         scheduler.draft_worker = None
         scheduler.max_running_requests = 1
@@ -919,7 +918,7 @@ class TestDecodePrebuilt(unittest.TestCase):
 
     def test_prebuilt_requests_run_from_their_admission(self):
         """Admission moves the requests from waiting into running."""
-        scheduler = self._new_scheduler(enable_overlap=False)
+        scheduler = self._new_scheduler()
         scheduler.req_to_token_pool = MagicMock(size=2)
         scheduler.max_running_requests = 2
         scheduler.kv_checksum_computer = None

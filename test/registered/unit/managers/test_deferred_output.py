@@ -189,7 +189,7 @@ def test_held_responses_do_not_change_idle_state():
     scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
     object.__setattr__(scheduler.request_receiver, "input_blocker", None)
     scheduler.pause_state = PauseState()
-    scheduler.enable_overlap = False
+    scheduler.loop_steps = scheduler._normal_loop_steps()
     scheduler.last_batch = None
     scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
     scheduler.result_queue = deque()

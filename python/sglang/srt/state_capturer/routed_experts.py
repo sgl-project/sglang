@@ -122,6 +122,8 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             allocate_host_cache=is_scheduler_io_rank(),
             allocate_device_cache=is_scheduler_io_rank() or self.is_pipelined,
         )
+        # Under PP the rows ride to the next stage instead of the host cache.
+        self.no_copy_to_cpu = self.is_pipelined
 
         # Rebuild the full token batch before routed-expert readback.
         if _is_scattered_a2a_backend():
@@ -172,21 +174,6 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             target = context.tbo_parent_dp_offset
         self.device_cache.buffer[target + start : target + end, layer_id] = (
             topk_indices[source : source + end - start]
-        )
-
-    def on_forward_end(
-        self,
-        forward_batch: ForwardBatch,
-        can_run_graph: bool,
-        cuda_graph_batch: Optional[int],
-        no_copy_to_cpu: bool = False,
-    ) -> Optional[TopkCaptureOutput]:
-        # Under PP the rows ride to the next stage instead of the host cache.
-        return super().on_forward_end(
-            forward_batch=forward_batch,
-            can_run_graph=can_run_graph,
-            cuda_graph_batch=cuda_graph_batch,
-            no_copy_to_cpu=no_copy_to_cpu or self.is_pipelined,
         )
 
     def _get_local_slice(

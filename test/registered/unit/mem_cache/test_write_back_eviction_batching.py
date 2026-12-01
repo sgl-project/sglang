@@ -234,7 +234,7 @@ class _WriteBackBatchingSuite:
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.running_batch = SimpleNamespace(is_empty=lambda: False)
         scheduler.last_batch = None
-        scheduler.enable_overlap = False
+        scheduler.loop_steps = scheduler._normal_loop_steps()
         scheduler._pp_microbatches_drained = lambda: True
         scheduler.pause_state = SimpleNamespace(paused=False)
         scheduler.request_receiver = SimpleNamespace(has_pending=lambda: False)

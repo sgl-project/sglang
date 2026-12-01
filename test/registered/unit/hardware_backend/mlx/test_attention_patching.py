@@ -439,7 +439,6 @@ class TestMlxAuxiliaryStateRunnerCache(unittest.TestCase):
             device="cpu",
             enable_memory_saver=False,
         )
-        scheduler.enable_overlap = False
 
         original_use_mlx = scheduler_module.use_mlx
         scheduler_module.use_mlx = lambda: True
@@ -1157,6 +1156,9 @@ class TestMlxOverlapScheduler(unittest.TestCase):
         # (deferred input materialization) before launching the forward.
         # Without resolve_forward_inputs in _launch_fresh, input_ids stays
         # None and async_forward_batch_generation_mlx dereferences a None.
+        from sglang.srt.managers.scheduler_components.event_loop_steps import (
+            EventLoopSteps,
+        )
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
         class _StopLoop(Exception):
@@ -1169,6 +1171,14 @@ class TestMlxOverlapScheduler(unittest.TestCase):
             raise _StopLoop
 
         scheduler = SchedulerMlxOverlapMixin.__new__(SchedulerMlxOverlapMixin)
+        # The loop only swaps in its retract drain; nothing here launches through
+        # the steps or retracts.
+        scheduler._normal_loop_steps = lambda: EventLoopSteps(
+            run_generation=None,
+            run_embedding=None,
+            drain_before_retract=None,
+            count_unprocessed_results=None,
+        )
         scheduler.ingest_requests = lambda: []
         scheduler.increment_scheduler_iterations = lambda: None
         scheduler.gracefully_exit = False
@@ -1192,7 +1202,6 @@ class TestMlxOverlapScheduler(unittest.TestCase):
             prefill_input_ids_cpu=torch.tensor([1, 2, 3], dtype=torch.int64),
             input_ids=None,
             mix_running_indices=None,
-            enable_overlap=True,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             device="cpu",
             reqs=[],

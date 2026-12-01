@@ -119,6 +119,12 @@ class TopkCaptureOutput:
 
 
 class BaseTopkCapturer:
+    # Whether on_forward_end leaves the capture on the device for its caller to
+    # move: the overlap loop sets it at entry (its launch copies the capture with
+    # the rest of the result), and RoutedExpertsCapturer under PP (the rows go to
+    # the next stage).
+    no_copy_to_cpu: bool = False
+
     def __init__(
         self,
         num_tokens: int,
@@ -221,7 +227,6 @@ class BaseTopkCapturer:
         forward_batch: ForwardBatch,
         can_run_graph: bool,
         cuda_graph_batch: Optional[int],
-        no_copy_to_cpu: bool = False,
     ) -> Optional[TopkCaptureOutput]:
         """If no_copy_to_cpu is True, return a TopkCaptureOutput holding GPU tensors so
         the overlap thread can do non-blocking D2H + finalize itself. Otherwise sync
@@ -240,7 +245,7 @@ class BaseTopkCapturer:
         else:
             # Kernel batches may be padded; only real request tokens are stored.
             slice_gpu = slice_gpu[: out_cache_loc.shape[0]]
-        if no_copy_to_cpu:
+        if self.no_copy_to_cpu:
             # Clone before the next overlapping forward reuses these buffers.
             return TopkCaptureOutput(
                 out_cache_loc=out_cache_loc.clone(),

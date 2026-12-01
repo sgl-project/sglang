@@ -61,7 +61,6 @@ def _make_batch() -> tuple[Req, ScheduleBatch]:
     )
     batch.device = "cpu"
     batch.model_config = SimpleNamespace(is_encoder_decoder=False)
-    batch.enable_overlap = True
     batch.spec_algorithm = SimpleNamespace(is_none=lambda: True)
     batch.hisparse_coordinator = None
     batch.seq_lens = torch.tensor([2], dtype=torch.int64)

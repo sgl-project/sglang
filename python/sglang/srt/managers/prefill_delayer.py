@@ -107,13 +107,10 @@ class PrefillDelayer:
         self.attn_dp_enabled = parallel.attn_dp_enabled
         dp_size_dim = self.num_dp_ranks if self.attn_dp_enabled else 1
 
-        # Mirror scheduler_dp_attn_mixin's NCCL all-gather path: when the
-        # env flag is on (or overlap scheduling is disabled), ride the NCCL
-        # device group on `device` instead of gloo on CPU.
-        use_nccl = (
-            get_schedule().disable_overlap_schedule
-            or envs.SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH.get()
-        )
+        # Mirror dp_attn's NCCL all-gather path when the env flag
+        # is on; otherwise gloo on CPU. The delayer runs only beside an overlap
+        # loop (check_server_args), where the host must not wait on the forward.
+        use_nccl = envs.SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH.get()
         tp_group = parallel.tp_group
         if use_nccl:
             self._gather_group = tp_group.device_group
@@ -136,10 +133,6 @@ class PrefillDelayer:
 
         self._curr_state: Optional[_State] = None
         self.skip_first_delayer = True
-
-        assert not get_schedule().disable_overlap_schedule, (
-            "To use PrefillDelayer, disable_overlap_schedule must be False."
-        )
 
     def _negotiate_should_allow_prefill(
         self,

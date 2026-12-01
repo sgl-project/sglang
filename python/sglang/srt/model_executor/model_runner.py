@@ -2060,7 +2060,6 @@ class ModelRunner:
         ):
             placement.on_forward_end(forward_batch)
 
-        no_copy_to_cpu = not get_schedule().disable_overlap_schedule
         if (
             not self.is_draft_worker
             and (experts_capturer := get_global_experts_capturer()) is not None
@@ -2069,7 +2068,6 @@ class ModelRunner:
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,
                 cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
-                no_copy_to_cpu=no_copy_to_cpu,
             )
 
         if (indexer_capturer := get_global_indexer_capturer()) is not None:
@@ -2077,7 +2075,6 @@ class ModelRunner:
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,
                 cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
-                no_copy_to_cpu=no_copy_to_cpu,
             )
 
         output.kv_weight_version_record = KvWeightVersionRecord.maybe_capture(

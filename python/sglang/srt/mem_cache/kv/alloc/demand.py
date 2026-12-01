@@ -277,6 +277,7 @@ def window_retirement(*, shares_prefixes: bool) -> WindowRetirement:
 
     schedule = get_schedule()
     chunk = schedule.chunked_prefill_size or 0
+    # The overlap loop's one-chunk eviction lag; PP's chunk lag is not modeled yet.
     overlap = not schedule.disable_overlap_schedule
     prefill_lag = chunk if overlap and not shares_prefixes and chunk > 0 else 0
     decode_lag = get_decode_ahead()

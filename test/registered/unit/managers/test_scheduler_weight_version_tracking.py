@@ -751,7 +751,6 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
             getattr(target.weight_updater, name).side_effect = record_write(name)
         manager = self._manager(target, session=session)
         scheduler = Scheduler.__new__(Scheduler)
-        scheduler.enable_overlap = True
         scheduler.schedule_stream = _RecordingStream("schedule", self.log)
         scheduler.forward_stream = _RecordingStream("forward", self.log)
         scheduler.record_weight_version_change = lambda new_version: None
