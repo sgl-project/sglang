@@ -12,6 +12,10 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.quantization.fp8_bytes import (
+    e4m3_from_byte,
+    fp8_loads_from_bytes,
+)
 
 # e8m0 has no zero: the exponent byte 0 encodes 2**-127.
 _E8M0_ZERO = 2.0**-127
@@ -28,6 +32,7 @@ def _dequant_rows(
     BLK: tl.constexpr,
     E8M0_ZERO: tl.constexpr,
     MXFP4: tl.constexpr,
+    FP8_FROM_BYTES: tl.constexpr,
 ):
     # Dequantized fp32 values at columns `offs` of table rows `row`, whose payload
     # and e8m0 scales start at byte addresses `w_base` and `s_base`. MXFP4 rows
@@ -45,6 +50,14 @@ def _dequant_rows(
         bits = tl.where(m >= 2, (m + 252) << 22, m * (252 << 22))
         # Set the sign bit: before Triton 3.8, -x is 0 - x, which turns -0 into +0.
         vals = (bits | ((nib & 0x8) << 28)).to(tl.float32, bitcast=True)
+    elif FP8_FROM_BYTES:
+        vals = e4m3_from_byte(
+            tl.load(
+                w_base.to(tl.pointer_type(tl.uint8)) + row * DIM + offs,
+                mask=mask,
+                other=0,
+            )
+        )
     else:
         vals = tl.load(
             w_base.to(tl.pointer_type(tl.float8e4nv)) + row * DIM + offs,
@@ -88,6 +101,7 @@ def _engram_gather_kernel(
     E8M0_ZERO: tl.constexpr,
     HAS_DST: tl.constexpr,
     MXFP4: tl.constexpr,
+    FP8_FROM_BYTES: tl.constexpr,
 ):
     # ROWS rows per program, so the dependent loads of a row (id, payload,
     # scales) overlap with those of the program's other rows.
@@ -110,6 +124,7 @@ def _engram_gather_kernel(
         BLK,
         E8M0_ZERO,
         MXFP4,
+        FP8_FROM_BYTES,
     )
     out = tl.where(owned[:, None], vals, 0.0)
     tl.store(
@@ -178,6 +193,7 @@ def engram_gather(
             E8M0_ZERO=_E8M0_ZERO,
             HAS_DST=dst is not None,
             MXFP4=mxfp4,
+            FP8_FROM_BYTES=fp8_loads_from_bytes(),
         )
     return out
 
