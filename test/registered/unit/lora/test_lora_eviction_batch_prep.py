@@ -66,6 +66,31 @@ class TestLoRAEvictionBatchPrep(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "No available buffer slots found"):
             pool.prepare_lora_batch({"lora7"}, {}, [], all_pinned, None, None)
 
+    def test_prepare_lora_batch_all_resident_and_fifo_order(self):
+        """prepare_lora_batch fast-returns when all requested adapters are resident and preserves FIFO order."""
+        pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
+        pool.max_loras_per_batch = 2
+        pool.buffer_id_to_uid = [EMPTY_SLOT] * 2
+        pool.uid_to_buffer_id = {}
+        pool.eviction_policy = get_eviction_policy("fifo")
+        loaded = []
+        pool.load_lora_weight_to_buffer = lambda uid, buf_id, *args: loaded.append(
+            (uid, buf_id)
+        )
+
+        pool.prepare_lora_batch({"lora1", "lora2"}, {}, [], {}, None, None)
+        self.assertEqual(loaded, [("lora1", 0), ("lora2", 1)])
+
+        # Repeat access to lora1 must not reload or reorder FIFO eviction priority
+        loaded.clear()
+        pool.prepare_lora_batch({"lora1"}, {}, [], {}, None, None)
+        self.assertEqual(loaded, [])
+
+        # Evicting for lora3 under FIFO must evict earliest-inserted lora1 (slot 0)
+        pool.prepare_lora_batch({"lora3"}, {}, [], {}, None, None)
+        self.assertEqual(loaded, [("lora3", 0)])
+        self.assertEqual(pool.buffer_id_to_uid, ["lora3", "lora2"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
