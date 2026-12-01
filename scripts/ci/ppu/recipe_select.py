@@ -153,6 +153,10 @@ def select(
 ) -> dict[str, list[dict[str, int | str]]]:
     if topology not in {"all", "single_node", "multi_node"}:
         raise ValueError(f"unsupported topology filter: {topology!r}")
+    if hardware in {"", "all"}:
+        hardware = None
+    if hardware is not None and hardware not in BOARD_BY_HARDWARE:
+        raise ValueError(f"unsupported hardware filter: {hardware!r}")
     policy_root = (
         DEFAULT_POLICY_ROOT
         if DEFAULT_POLICY_ROOT != _BASE_DEFAULT_POLICY_ROOT
@@ -197,7 +201,11 @@ def select(
                     f"recipe policy {key!r} requires topology {topo['kind']!r} "
                     f"(nodes={topo['nodes']}), which is not runnable on single-node CI"
                 )
-            if hardware is not None and topo["nodes"] > 1:
+            if (
+                hardware is not None
+                and topo["nodes"] > 1
+                and topo["kind"] != "multi_node"
+            ):
                 raise ValueError(
                     f"recipe policy {key!r} requires topology {topo['kind']!r} "
                     f"(nodes={topo['nodes']}), which is not runnable on single-node CI"
@@ -334,6 +342,11 @@ def main() -> None:
         choices=("all", "single_node", "multi_node"),
         default="all",
     )
+    parser.add_argument(
+        "--hardware",
+        choices=("all", *sorted(BOARD_BY_HARDWARE)),
+        default="all",
+    )
     args = parser.parse_args()
     changed_files = (
         args.changed_files_file.read_text(encoding="utf-8").splitlines()
@@ -345,6 +358,7 @@ def main() -> None:
             select(
                 args.tier,
                 args.model_filter,
+                hardware=None if args.hardware == "all" else args.hardware,
                 changed_files=changed_files,
                 include_all_810e=args.include_all_810e,
                 topology=args.topology,

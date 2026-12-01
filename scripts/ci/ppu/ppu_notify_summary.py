@@ -32,6 +32,7 @@ SECRET = "PPU_CI_NOTIFY_SIGNING_SECRET"
 ROSTER = "PPU_CI_NOTIFY_ROSTER_JSON"
 TARGETS = "PPU_CI_NOTIFY_TARGETS_JSON"
 TARGETS_LIMIT = 64 * 1024
+HARDWARE_LABELS = {"zhenwu_m890": "M890P", "zhenwu_810e": "810E"}
 MODEL = re.compile(r"[a-z0-9][a-z0-9_.-]{0,79}")
 REPOSITORY = re.compile(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+")
 REF = re.compile(r"[a-zA-Z0-9_./-]{1,128}")
@@ -456,7 +457,7 @@ def passing_rows(passes):
     return "\n".join([*table, "```"])
 
 
-def make_payload(report, roster, weekday, *, version=None):
+def make_payload(report, roster, weekday, *, version=None, hardware=None):
     repo, _, _, run_id = public_context()
     raw_version = os.environ.get("NOTIFY_VERSION", "") if version is None else version
     resolved_version = (
@@ -466,7 +467,18 @@ def make_payload(report, roster, weekday, *, version=None):
         and VERSION.fullmatch(raw_version)
         else ""
     )
-    label = f"[sglang | {resolved_version}]" if resolved_version else f"[{repo}]"
+    raw_hw = os.environ.get("NOTIFY_HARDWARE", "") if hardware is None else hardware
+    hw_label = (
+        HARDWARE_LABELS.get(raw_hw.strip(), "") if isinstance(raw_hw, str) else ""
+    )
+    if resolved_version and hw_label:
+        label = f"[sglang | {resolved_version} | {hw_label}]"
+    elif resolved_version:
+        label = f"[sglang | {resolved_version}]"
+    elif hw_label:
+        label = f"[{repo} | {hw_label}]"
+    else:
+        label = f"[{repo}]"
     rows = report["results"]
     if not isinstance(rows, list) or not rows:
         raise ValueError("Expected one or more result rows")
