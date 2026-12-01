@@ -126,7 +126,6 @@ class LIMDecodeAdapter:
             block_table=self.block_table[:batch],
             query_ends=self.query_ends[width - 1, :batch],
             seq_lens=self._pre_lengths[:batch],
-            prefix_lens=self._pre_lengths[:batch],
             cache_sizes=self._pre_cache_sizes[:batch],
             request_state=self._pre_states[:batch],
             request_slots=self.resident_safe_slots[:batch],
@@ -138,7 +137,6 @@ class LIMDecodeAdapter:
             miss_slots=self.miss_slots[:batch],
             miss_counts=self.miss_counts[:batch],
             operator=self.operator,
-            full_visible=True,
         )
         return LIMSelection(
             sources,

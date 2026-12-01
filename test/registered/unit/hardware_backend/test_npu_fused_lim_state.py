@@ -476,7 +476,8 @@ class TestLIMState(CustomTestCase):
         source_values = torch.arange(rows * 2048, dtype=torch.int32).view(rows, 2048)
         slot_values = source_values.remainder(plan.cache_tokens)
 
-        def native_lim(*tensors, full_visible=False):
+        def native_lim(*tensors):
+            self.assertEqual(len(tensors), 17)
             self.assertEqual(tensors[5].data_ptr(), tensors[6].data_ptr())
             torch.testing.assert_close(
                 tensors[9], torch.tensor([1, 2], dtype=torch.int32)

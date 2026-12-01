@@ -1,9 +1,7 @@
 """Adapter for the optional Ascend FusedLightningIndexerManage native extension.
 
-The in-place ABI is implemented by sgl-kernel-npu. Its optional full-visible
-mode extends the default 17-tensor call with a scalar flag. Native source and
-direct AscendC launch live in that repository; importing this
-module neither imports torch_npu nor loads/compiles a native library.
+sgl-kernel-npu provides the 17-tensor in-place operator for causal TopK
+selection and resident-cache management.
 """
 
 from __future__ import annotations
@@ -19,14 +17,19 @@ def load_fused_lim_operator():
         )
 
         # Resolve eagerly before graph capture, including the native registration.
-        torch.ops.npu.fused_lightning_indexer_manage.default
-        return operator
+        schema = torch.ops.npu.fused_lightning_indexer_manage.default._schema
     except (ImportError, AttributeError) as error:
         raise RuntimeError(
             "LIM requires an sgl-kernel-npu A2/A3 build containing "
             "npu::fused_lightning_indexer_manage. Build/install the matching "
             "kernel wheel; no external LIM library or custom vendor is loaded."
         ) from error
+    # An older wheel accepts 17 tensors but defaults to stable-prefix selection.
+    if len(schema.arguments) != 17:
+        raise RuntimeError(
+            "LIM requires the 17-tensor causal TopK schema. Install the matching kernel wheel."
+        )
+    return operator
 
 
 def fused_lightning_indexer_manage(
@@ -37,7 +40,6 @@ def fused_lightning_indexer_manage(
     block_table: torch.Tensor,
     query_ends: torch.Tensor,
     seq_lens: torch.Tensor,
-    prefix_lens: torch.Tensor,
     cache_sizes: torch.Tensor,
     request_state: torch.Tensor,
     request_slots: torch.Tensor,
@@ -49,23 +51,22 @@ def fused_lightning_indexer_manage(
     miss_slots: torch.Tensor,
     miss_counts: torch.Tensor,
     operator=None,
-    full_visible=False,
 ) -> None:
     """Launch BF16/FP16, page-128, TopK-2048 native LIM.
 
     ``source_ids`` and ``device_slots`` are preallocated ``[T, 2048]`` tables.
-    The experimental full-visible mode requires a matching kernel wheel.
-    Native host code validates tensor inputs; an injected operator must honor
-    the same contract.
+    Each query selects from its causal range within the full key sequence.
     """
-    inputs = (
+    if operator is None:
+        operator = load_fused_lim_operator()
+    operator(
         weights,
         query,
         key,
         block_table,
         query_ends,
         seq_lens,
-        prefix_lens,
+        seq_lens,  # Offloaded requests use the same key length.
         cache_sizes,
         request_state,
         request_slots,
@@ -77,6 +78,3 @@ def fused_lightning_indexer_manage(
         miss_slots,
         miss_counts,
     )
-    if operator is None:
-        operator = load_fused_lim_operator()
-    operator(*inputs, full_visible=full_visible)

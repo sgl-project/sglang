@@ -53,7 +53,9 @@ class TestLIMKernelLoad(CustomTestCase):
         package.__path__ = []
         api = ModuleType("sgl_kernel_npu.operators.indexer")
 
-        def native(*tensors, full_visible=False):
+        def native(*tensors):
+            self.assertEqual(len(tensors), 17)
+            self.assertIs(tensors[5], tensors[6])
             # Emulate the native boundary, not the framework's tensor ordering.
             tensors[11].copy_(torch.arange(2048, dtype=torch.int32).view(1, -1))
             tensors[16].copy_(tensors[7])
@@ -61,7 +63,9 @@ class TestLIMKernelLoad(CustomTestCase):
         api.fused_lightning_indexer_manage = native
         modules = {"sgl_kernel_npu": package, api.__name__: api}
         registration = SimpleNamespace(
-            fused_lightning_indexer_manage=SimpleNamespace(default=native)
+            fused_lightning_indexer_manage=SimpleNamespace(
+                default=SimpleNamespace(_schema=SimpleNamespace(arguments=range(17)))
+            )
         )
         with (
             patch.dict("sys.modules", modules),
@@ -80,7 +84,6 @@ class TestLIMKernelLoad(CustomTestCase):
             block_table=ints(1, 33),
             query_ends=ints(1),
             seq_lens=ints(1),
-            prefix_lens=ints(1),
             cache_sizes=torch.tensor([4096], dtype=torch.int32),
             request_state=ints(1),
             request_slots=ints(1),
@@ -96,17 +99,24 @@ class TestLIMKernelLoad(CustomTestCase):
         self.assertEqual(counts.item(), 4096)
         torch.testing.assert_close(ids.view(-1), torch.arange(2048, dtype=torch.int32))
 
-    def test_missing_native_registration_fails_before_graph(self):
+    def test_missing_or_outdated_native_registration_fails_before_graph(self):
         package = ModuleType("sgl_kernel_npu")
         package.__path__ = []
         api = ModuleType("sgl_kernel_npu.operators.indexer")
         api.fused_lightning_indexer_manage = lambda *args: None
-        with (
-            patch.dict("sys.modules", {"sgl_kernel_npu": package, api.__name__: api}),
-            patch.object(torch.ops, "npu", SimpleNamespace()),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "matching kernel wheel"):
-                load_fused_lim_operator()
+        old_registration = SimpleNamespace(
+            fused_lightning_indexer_manage=SimpleNamespace(
+                default=SimpleNamespace(_schema=SimpleNamespace(arguments=range(18)))
+            )
+        )
+        with patch.dict("sys.modules", {"sgl_kernel_npu": package, api.__name__: api}):
+            for registration in (SimpleNamespace(), old_registration):
+                with (
+                    self.subTest(registration=registration),
+                    patch.object(torch.ops, "npu", registration),
+                    self.assertRaisesRegex(RuntimeError, "matching kernel wheel"),
+                ):
+                    load_fused_lim_operator()
 
 
 if __name__ == "__main__":
