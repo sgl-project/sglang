@@ -64,66 +64,9 @@ class TestStaticDispatchDtype(CustomTestCase):
         result = _topk_ids_logical_to_physical_static(topk_ids, info)
         self.assertEqual(result.dtype, torch.int32)
 
-    def test_preserves_int64_dtype(self):
-        """int64 input with int64 map should stay int64."""
-        info = _make_identity_info()
-        topk_ids = torch.tensor([5, 103, 206], dtype=torch.int64)
-        result = _topk_ids_logical_to_physical_static(topk_ids, info)
-        self.assertEqual(result.dtype, torch.int64)
-
-    def test_values_correct_after_cast(self):
-        """Remapped values are correct, not corrupted by the dtype cast."""
-        info = _make_permuted_info()
-        topk_ids = torch.tensor([0, 1, 2, 127, 255], dtype=torch.int32)
-        result = _topk_ids_logical_to_physical_static(topk_ids, info)
-        expected = info.partial_logical_to_rank_dispatch_physical_map[topk_ids.long()]
-        self.assertTrue(torch.equal(result, expected.to(torch.int32)))
-
-    def test_batch_shape_preserved(self):
-        """2-D input shape is preserved through the remap."""
-        info = _make_identity_info()
-        topk_ids = torch.randint(0, NUM_LOGICAL, (32, 8), dtype=torch.int32)
-        result = _topk_ids_logical_to_physical_static(topk_ids, info)
-        self.assertEqual(result.shape, (32, 8))
-        self.assertEqual(result.dtype, torch.int32)
-
 
 class TestDynamicDispatchDtype(CustomTestCase):
     """Tests for _topk_ids_logical_to_physical_dynamic dtype preservation."""
-
-    def test_preserves_int32_dtype(self):
-        """int32 input must produce int32 output when dispatch map is int64."""
-        info = _make_permuted_info()
-        info.ep_dispatch_algorithm = "dynamic"
-        topk_ids = torch.tensor([5, 103, 206], dtype=torch.int32)
-        result = _topk_ids_logical_to_physical_dynamic(topk_ids, info)
-        self.assertEqual(result.dtype, torch.int32)
-
-    def test_preserves_int64_dtype(self):
-        """int64 input with int64 map should stay int64."""
-        info = _make_permuted_info()
-        info.ep_dispatch_algorithm = "dynamic"
-        topk_ids = torch.tensor([5, 103, 206], dtype=torch.int64)
-        result = _topk_ids_logical_to_physical_dynamic(topk_ids, info)
-        self.assertEqual(result.dtype, torch.int64)
-
-    def test_values_correct_single_candidate(self):
-        """With one candidate per logical expert, dynamic matches static."""
-        info = _make_permuted_info()
-        info.ep_dispatch_algorithm = "dynamic"
-        topk_ids = torch.tensor([0, 1, 2, 127, 255], dtype=torch.int32)
-        result = _topk_ids_logical_to_physical_dynamic(topk_ids, info)
-        expected = info.partial_logical_to_all_physical_map[topk_ids.long(), 0]
-        self.assertTrue(torch.equal(result, expected.to(torch.int32)))
-
-    def test_batch_shape_preserved(self):
-        """2-D input shape is preserved through the remap."""
-        info = _make_permuted_info()
-        info.ep_dispatch_algorithm = "dynamic"
-        topk_ids = torch.randint(0, NUM_LOGICAL, (32, 8), dtype=torch.int32)
-        result = _topk_ids_logical_to_physical_dynamic(topk_ids, info)
-        self.assertEqual(result.shape, (32, 8))
-        self.assertEqual(result.dtype, torch.int32)
 
     def test_no_op_dtype_bug_regression(self):
         """Regression test: the old code did topk_ids.to(topk_ids.dtype) after

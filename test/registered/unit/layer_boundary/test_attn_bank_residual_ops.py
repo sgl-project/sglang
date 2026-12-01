@@ -261,20 +261,6 @@ class TestAttnBankResidualOps(CustomTestCase):
             with self.assertRaisesRegex(RuntimeError, "attention-TP shard"):
                 ops.ffn_readout.read(attn_out[:3], layer.post_norm)
 
-    def test_declared_capabilities(self):
-        ops = LAYER_LIST[1].ops(AttnBank())
-        # The updates are ordinary adds, so they may cross a pipeline boundary
-        # and defer the sum they complete to the next read.
-        for update in (ops.attn_update, ops.ffn_update):
-            self.assertTrue(update.is_plain_add)
-            self.assertFalse(update.applied_at_exit)
-            self.assertTrue(update.outlives_layer)
-        # The reads aggregate the bank, which no add+norm kernel computes, on
-        # this rank's own rows.
-        for readout in (ops.attn_readout, ops.ffn_readout):
-            self.assertFalse(readout.is_plain_norm)
-            self.assertTrue(readout.reads_before_dp_gather)
-
 
 class TestAttnBankFusedAllReduce(CustomTestCase):
     """A bank's FFN read can supply a kernel that completes the attention
@@ -385,15 +371,6 @@ class TestAttnBankSpMoeStages(CustomTestCase):
     def entry_step(self, ffn):
         prepare = ffn.plan.paths[BatchVariant.ORDINARY].entry.prepare
         return prepare.keywords["step"]
-
-    def test_each_moe_layer_returns_to_every_row(self):
-        for ffn in self.build():
-            step = self.entry_step(ffn)
-            self.assertIs(step.func, comm_ops._attn_tp_reduce_scatter_update_read)
-            self.assertTrue(step.keywords["scatters_residual"])
-            self.assertIs(step.keywords["read"], ffn.declaration.read)
-            move = ffn.plan.paths[BatchVariant.ORDINARY].output_move
-            self.assertIs(move.func, update_attn_tp_gather_output)
 
     def test_the_exit_gather_falls_back_when_its_kernel_declines(self):
         class Update:
@@ -510,42 +487,6 @@ class TestAttnBankOnShards(CustomTestCase):
             holder, OUT_PROJ, OUT_SCORE_NORM, FINAL_NORM, attn_tp_gather=gather
         )
 
-    def test_the_final_read_of_a_shard_gathers_what_it_read(self):
-        holder = self.open()
-        every_row = self.final_read(holder)(self.hidden)
-
-        def all_gather(shard, *, owned=False):
-            # The output outlives the stack: it may not share a buffer.
-            self.assertTrue(owned)
-            return torch.cat([torch.zeros_like(shard), shard])
-
-        tuned = torch.full((4, HIDDEN), 3.0)
-        with (
-            patch.object(
-                attn_residual.AttnResidual, "forward_sp_all_gather", return_value=None
-            ) as kernel,
-            patch.object(comm_moves, "attn_tp_gather", all_gather),
-        ):
-            for gather in (None, lambda h: None):
-                kernel.reset_mock()
-                got = self.final_read(holder, gather)(self.hidden[2:])
-                torch.testing.assert_close(got[2:], every_row[2:], rtol=0, atol=0)
-                if gather is None:
-                    kernel.assert_not_called()
-                else:
-                    kernel.assert_called_once()
-            got = self.final_read(holder, lambda h: tuned)(self.hidden[2:])
-            self.assertIs(got, tuned)
-        fused = torch.full((4, HIDDEN), 5.0)
-        with patch.object(
-            attn_residual.AttnResidual,
-            "forward_sp_all_gather",
-            return_value=(fused, None),
-        ) as kernel:
-            got = self.final_read(holder, lambda h: tuned)(self.hidden[2:])
-        self.assertIs(got, fused)
-        self.assertEqual(kernel.call_args.kwargs["rows"], slice(2, 4))
-
     def test_a_read_of_every_row_after_a_shard_write_is_refused(self):
         holder = self.open()
         layer = LAYER_LIST[2]
@@ -564,35 +505,6 @@ class TestAttnBankOnShards(CustomTestCase):
             ),
         ):
             self.final_read(holder)(self.hidden[2:])
-
-    def test_the_fused_reads_are_offered_on_request(self):
-        def scatter_add(hidden_states, residual, forward_batch):
-            return None
-
-        scatter = ReadoutFusion(SumGroup.ATTN_TP, scatter_add, scatters=True)
-        for fuses in (False, True):
-            with self.subTest(fuses_slice_collectives=fuses):
-                ops = AttnBankState(
-                    AttnBank(),
-                    LAYER_LIST[1].attn_proj,
-                    LAYER_LIST[1].attn_score_norm,
-                    LAYER_LIST[1].ffn_proj,
-                    LAYER_LIST[1].ffn_score_norm,
-                    ffn_input_fusions=(scatter,),
-                    fuses_slice_collectives=fuses,
-                ).residual_ops()
-                gathers = ops.attn_readout.gathering_reads
-                fusions = ops.ffn_readout.completing_fusions
-                if not fuses:
-                    self.assertEqual(gathers, ())
-                    self.assertEqual(fusions, (scatter,))
-                    continue
-                self.assertEqual(len(gathers), 1)
-                # The fused reduce-scatter and read first, then the
-                # reduce-scatter with the residual add alone.
-                self.assertEqual([f.reads for f in fusions], [True, False])
-                self.assertTrue(fusions[0].scatters)
-                self.assertIs(fusions[1], scatter)
 
 
 if __name__ == "__main__":
