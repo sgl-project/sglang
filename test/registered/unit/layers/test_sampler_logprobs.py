@@ -10,6 +10,7 @@ from sglang.srt.layers import sampler as sampler_module
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.logprob_processor import OutputLogprobProcessor
 from sglang.srt.layers.sampler import Sampler
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -40,6 +41,7 @@ def _make_sampling_info(
     sampling_seed=None,
 ):
     return SimpleNamespace(
+        facts=SamplingFacts(all_greedy=is_all_greedy, any_greedy=is_all_greedy),
         is_all_greedy=is_all_greedy,
         temperatures=torch.full((batch_size, 1), temperature, dtype=torch.float32),
         need_top_p_sampling=False,
