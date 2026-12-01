@@ -205,71 +205,85 @@ class Gemma3ForConditionalGeneration(PreTrainedModel):
         input_ids: torch.Tensor,
         mask_dtype: torch.dtype,
     ):
-        """Prepare attention masks for multimodal inputs."""
-        backend = get_attn_backend()
-        if isinstance(backend, TritonAttnBackend):
-            assert forward_batch.forward_mode == ForwardMode.EXTEND
-            bidirectional_attn_masks_list = []
-            bidirectional_attn_mask_indptr = torch.zeros(
-                forward_batch.batch_size + 1, dtype=torch.int32, device=input_ids.device
-            )
+        """Prepare bidirectional attention masks for image tokens.
 
-            for i in range(forward_batch.batch_size):
-                bidirectional_attn_mask = torch.empty(
-                    forward_batch.extend_seq_lens[i],
-                    forward_batch.extend_seq_lens[i]
-                    + forward_batch.extend_prefix_lens[i],
-                    dtype=mask_dtype,
-                    device=input_ids.device,
-                )
-                bidirectional_attn_mask.fill_(1)
-                bidirectional_attn_mask = bidirectional_attn_mask.tril(
-                    diagonal=forward_batch.extend_prefix_lens[i]
-                )
-
-                # Consider bidirectional attention between image tokens
-                mm_inputs = forward_batch.mm_inputs[i]
-                for mm_item in mm_inputs.mm_items:
-                    if mm_item.is_image():
-                        for im_begin, im_end in mm_item.offsets:
-                            if (
-                                im_begin >= forward_batch.extend_prefix_lens[i]
-                            ):  # compatible with radix cache
-                                bidirectional_attn_mask[
-                                    im_begin
-                                    - forward_batch.extend_prefix_lens[i] : im_end
-                                    + 1
-                                    - forward_batch.extend_prefix_lens[i],
-                                    im_begin : im_end + 1,
-                                ] = 1
-                bidirectional_attn_masks_list.append(bidirectional_attn_mask.flatten())
-                bidirectional_attn_mask_indptr[i + 1] = (
-                    bidirectional_attn_mask_indptr[i]
-                    + bidirectional_attn_mask.nelement()
-                )
-
-            if bidirectional_attn_masks_list:
-                bidirectional_attn_masks = torch.cat(
-                    bidirectional_attn_masks_list, dim=0
-                )
-                get_attn_backend().forward_metadata.mask_indptr = (
-                    bidirectional_attn_mask_indptr
-                )
-                get_attn_backend().forward_metadata.custom_mask = (
-                    bidirectional_attn_masks
-                )
-        elif is_xpu():
+        Following HF, the tokens of one image attend to each other in both
+        directions during prefill, while text stays causal. Only images that lie
+        fully inside this extend get the bidirectional block; an image split by a
+        chunk or by a cached prefix keeps causal attention, as in Gemma 4.
+        """
+        attn_backend = get_attn_backend()
+        # With split prefill/decode backends, the prefill backend runs this extend.
+        prefill_backend = getattr(attn_backend, "prefill_backend", attn_backend)
+        if is_xpu():
             # XPU takes a per extend-token image-block id (image index, -1 for
             # text); the sgl-kernel-xpu FMHA prefill turns it into bidirectional
             # image attention (see xpu_backend.forward_extend). Import lazily so
             # non-XPU builds are unaffected.
             from sglang.srt.layers.attention.xpu_backend import XPUAttentionBackend
 
-            if isinstance(backend, XPUAttentionBackend):
+            if isinstance(prefill_backend, XPUAttentionBackend):
                 assert forward_batch.forward_mode == ForwardMode.EXTEND
-                backend.bidirectional_block_ids = self._build_xpu_image_block_ids(
-                    forward_batch=forward_batch, device=input_ids.device
+                prefill_backend.bidirectional_block_ids = (
+                    self._build_xpu_image_block_ids(
+                        forward_batch=forward_batch, device=input_ids.device
+                    )
                 )
+                return
+        if not isinstance(prefill_backend, TritonAttnBackend):
+            logger.warning_once(
+                "Bidirectional attention for image tokens requires TritonAttnBackend. "
+                "Falling back to causal attention, which may degrade image quality."
+            )
+            return
+        assert forward_batch.forward_mode == ForwardMode.EXTEND
+
+        masks = []
+        mask_indptr = torch.zeros(
+            forward_batch.batch_size + 1, dtype=torch.int64, device=input_ids.device
+        )
+        has_split_image = False
+        has_image_block = False
+        for i in range(forward_batch.batch_size):
+            extend_len = forward_batch.extend_seq_lens_cpu[i]
+            prefix_len = forward_batch.extend_prefix_lens_cpu[i]
+            mask = torch.ones(
+                extend_len,
+                prefix_len + extend_len,
+                dtype=mask_dtype,
+                device=input_ids.device,
+            ).tril(diagonal=prefix_len)
+            mm_inputs = forward_batch.mm_inputs[i]
+            if mm_inputs is not None:
+                for mm_item in mm_inputs.mm_items:
+                    if not mm_item.is_image():
+                        continue
+                    for im_begin, im_end in mm_item.offsets:
+                        if prefix_len <= im_begin and im_end < prefix_len + extend_len:
+                            mask[
+                                im_begin - prefix_len : im_end + 1 - prefix_len,
+                                im_begin : im_end + 1,
+                            ] = 1
+                            has_image_block = True
+                        elif (
+                            im_end >= prefix_len and im_begin < prefix_len + extend_len
+                        ):
+                            has_split_image = True
+            masks.append(mask.flatten())
+            mask_indptr[i + 1] = mask_indptr[i] + mask.numel()
+        if has_split_image:
+            logger.warning_once(
+                "Some images are split across a cached prefix or a chunk boundary "
+                "and receive causal attention. Disable chunked prefill "
+                "(--chunked-prefill-size=-1) and the radix cache for full "
+                "bidirectional attention."
+            )
+        if not has_image_block:
+            return
+        metadata = prefill_backend.forward_metadata
+        metadata.custom_mask = torch.cat(masks)
+        metadata.mask_indptr = mask_indptr
+        metadata.custom_mask_allows_future_keys = True
 
     @staticmethod
     def _build_xpu_image_block_ids(forward_batch: ForwardBatch, device):
