@@ -118,12 +118,32 @@ def _fused_layer_shard_paths(
     return [parent + shard for shard in shards]
 
 
+def _strip_language_model_wrapper(name: str) -> str:
+    """Normalize the ``model.language_model.`` checkpoint prefix to ``model.``.
+
+    The weight loader remaps ``model.language_model.`` -> ``model.`` (see the
+    model's ``orig_to_new_prefix``), but the quantization exclusion list from
+    the checkpoint still carries the wrapped names. Normalize both sides so
+    per-layer entries such as ``model.language_model.layers.0.mlp.gate_proj``
+    still match SGLang's module prefix ``model.layers.0.mlp.gate_up_proj``.
+    """
+    for wrapper in ("model.language_model.", "language_model."):
+        if name.startswith(wrapper):
+            return "model." + name[len(wrapper) :]
+    return name
+
+
 def is_layer_skipped_awq(
     prefix: str,
     *,
     modules_to_not_convert: List[str],
     quant_config: QuantizationConfig,
 ) -> bool:
+    prefix = _strip_language_model_wrapper(prefix)
+    modules_to_not_convert = [
+        _strip_language_model_wrapper(module_name)
+        for module_name in modules_to_not_convert
+    ]
     shard_paths = _fused_layer_shard_paths(quant_config, prefix)
     # A mapping back to the layer itself (ChatGLM's dense_h_to_4h) is one
     # tensor: keep AutoAWQ's plain substring match, so "mlp.dense_" covers it.
