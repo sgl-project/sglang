@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
 from abc import ABC, abstractmethod
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Optional, Tuple
@@ -73,6 +74,50 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_flashinfer_allreduce_prefill_token_budget(
+    base_max_token_num: int,
+) -> int:
+    """Compute a rank-invariant token budget for FlashInfer allreduce workspaces.
+
+    Reads only published runtime-context config (never per-runner mutable state
+    such as ``ModelRunner.max_running_requests``) so every rank in a fusion
+    group agrees on the same budget before workspace preflight and allocation.
+    """
+    schedule = get_schedule()
+    disagg_mode = get_disagg().disaggregation_mode
+    draft_tokens = max(max_speculative_num_draft_tokens() or 1, 1)
+    decode_headroom = max(schedule.max_running_requests or 0, 0) * draft_tokens
+
+    if disagg_mode == "decode":
+        return max(base_max_token_num, decode_headroom)
+
+    chunk = (
+        schedule.chunked_prefill_size
+        if schedule.chunked_prefill_size and schedule.chunked_prefill_size > 0
+        else 0
+    )
+    if chunk > 0:
+        if schedule.enable_dynamic_chunking and get_parallel().pp_size > 1:
+            chunk = max(
+                chunk,
+                schedule.max_prefill_tokens or 0,
+                math.ceil(chunk * 1.25),
+            )
+    else:
+        chunk = (
+            schedule.max_prefill_tokens
+            if schedule.max_prefill_tokens and schedule.max_prefill_tokens > 0
+            else 0
+        )
+
+    if chunk <= 0:
+        return base_max_token_num
+
+    if disagg_mode != "prefill" and schedule.enable_mixed_chunk:
+        return max(base_max_token_num, chunk + decode_headroom)
+    return max(base_max_token_num, chunk)
 
 
 def _allocate_decode_buffers(
@@ -326,7 +371,6 @@ class BaseRunner(ABC):
         from sglang.srt.layers.flashinfer_comm_fusion import (
             pre_initialize_workspaces,
             resolve_flashinfer_allreduce_fusion_backend,
-            resolve_flashinfer_allreduce_max_token_num,
             uses_cutedsl_ar_fusion,
         )
         from sglang.srt.layers.layer_boundary import FUSE_ALLREDUCE_MAX_BATCH_SIZE
@@ -348,32 +392,21 @@ class BaseRunner(ABC):
                 )
             return
 
-        backend = resolve_flashinfer_allreduce_fusion_backend()
-        if get_disagg().disaggregation_mode == "decode":
-            prefill_token_budget = FUSE_ALLREDUCE_MAX_BATCH_SIZE
-        else:
-            schedule = get_schedule()
-            chunk = (
-                schedule.chunked_prefill_size
-                if schedule.chunked_prefill_size and schedule.chunked_prefill_size > 0
-                else (schedule.max_prefill_tokens or 0)
-            )
-            decode_headroom = (
-                mr.max_running_requests or schedule.max_running_requests or 0
-            ) * max(max_speculative_num_draft_tokens() or 1, 1)
-            prefill_token_budget = (chunk + decode_headroom) if chunk > 0 else None
+        if mr.is_draft_worker:
+            # Target already pre-initialized workspaces and captured CUDA graphs;
+            # re-initializing from a draft worker (possibly under a narrowed
+            # draft_tp_context or different hidden_size) would clobber or destroy
+            # live target workspaces.
+            return
 
-        max_token_num = resolve_flashinfer_allreduce_max_token_num(
-            base_max_token_num=FUSE_ALLREDUCE_MAX_BATCH_SIZE,
-            hidden_dim=mr.model_config.hidden_size,
-            dtype=mr.dtype,
-            backend=backend,
-            prefill_token_budget=prefill_token_budget,
+        prefill_token_budget = _resolve_flashinfer_allreduce_prefill_token_budget(
+            FUSE_ALLREDUCE_MAX_BATCH_SIZE
         )
         pre_initialize_workspaces(
-            max_token_num=max_token_num,
+            max_token_num=FUSE_ALLREDUCE_MAX_BATCH_SIZE,
             hidden_dim=mr.model_config.hidden_size,
             dtype=mr.dtype,
+            prefill_token_budget=prefill_token_budget,
         )
 
     def _pre_initialize_fi_a2a_workspace(self):

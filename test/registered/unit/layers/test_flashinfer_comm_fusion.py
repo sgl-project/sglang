@@ -1,4 +1,6 @@
 import contextlib
+import os
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -6,7 +8,12 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers import flashinfer_comm_fusion as fusion
-from sglang.srt.runtime_context import get_parallel, override_platform
+from sglang.srt.runtime_context import (
+    get_context,
+    get_parallel,
+    get_resources,
+    override_platform,
+)
 from sglang.srt.utils.device import is_confidential_compute
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -32,9 +39,13 @@ class _FakeWorkspace:
         self.backend = backend
         self.world_size = world_size
         self.metadata = {"use_fp32_lamport": dtype == torch.float32}
+        self.destroyed = False
 
     def is_buffer_size_sufficient(self, **_kwargs):
         return True
+
+    def destroy(self):
+        self.destroyed = True
 
 
 class _FakeFlashInferComm:
@@ -696,19 +707,35 @@ class TestMnnvlCliqueGate(CustomTestCase):
 
 
 class TestMnnvlPrefillSizingAndHardening(CustomTestCase):
-    """MNNVL workspace sizing for prefill, preflight math, AF_UNIX tempdir, and dedup."""
+    """MNNVL workspace sizing, preflight math, fallback, tempdir, and shared-group."""
 
-    def test_resolve_mnnvl_max_token_num_covers_prefill(self):
-        with override_platform(device_capability=(10, 3)):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(_confidential_compute(False))
+        self._saved_unavailable = fusion._flashinfer_allreduce_unavailable
+        fusion._flashinfer_allreduce_unavailable = False
+        fusion.cleanup_flashinfer_workspace()
+
+    def tearDown(self):
+        fusion.cleanup_flashinfer_workspace()
+        fusion._flashinfer_allreduce_unavailable = self._saved_unavailable
+        super().tearDown()
+
+    def test_resolve_mnnvl_max_token_num_covers_prefill_via_runtime_context(self):
+        with (
+            get_context().override_server_args(
+                flashinfer_allreduce_fusion_backend="auto",
+                tp_size=4,
+                nnodes=1,
+            ),
+            override_platform(is_sm100=True, device_sm=103),
+        ):
             # 84 MiB / (2560 * 2 B) = 17,203 tokens -> covers 16,640 mixed prefill.
             self.assertEqual(
                 fusion.resolve_flashinfer_allreduce_max_token_num(
                     base_max_token_num=2048,
                     hidden_dim=2560,
                     dtype=torch.bfloat16,
-                    backend="mnnvl",
-                    world_size=4,
-                    nnodes=1,
                     prefill_token_budget=16640,
                 ),
                 16640,
@@ -719,44 +746,71 @@ class TestMnnvlPrefillSizingAndHardening(CustomTestCase):
                     base_max_token_num=2048,
                     hidden_dim=2560,
                     dtype=torch.bfloat16,
-                    backend="mnnvl",
-                    world_size=4,
-                    nnodes=1,
                     prefill_token_budget=4352,
                 ),
                 4352,
             )
-            # Non-MNNVL backends keep the base cap.
+            # Respects dtype.itemsize: fp32 -> 84 MiB / (2560 * 4) = 8,601 tokens.
+            self.assertEqual(
+                fusion.resolve_flashinfer_allreduce_max_token_num(
+                    base_max_token_num=2048,
+                    hidden_dim=2560,
+                    dtype=torch.float32,
+                    prefill_token_budget=16640,
+                ),
+                8601,
+            )
+            # FP8 (itemsize=1): 84 MiB / (2560 * 1) = 34,406 tokens.
+            self.assertEqual(
+                fusion.resolve_flashinfer_allreduce_max_token_num(
+                    base_max_token_num=2048,
+                    hidden_dim=2560,
+                    dtype=torch.float8_e4m3fn,
+                    prefill_token_budget=20000,
+                ),
+                20000,
+            )
+
+        # Non-MNNVL backends keep the base cap.
+        with (
+            get_context().override_server_args(
+                flashinfer_allreduce_fusion_backend="trtllm",
+                tp_size=4,
+                nnodes=1,
+            ),
+            override_platform(is_sm100=True, device_sm=103),
+        ):
             self.assertEqual(
                 fusion.resolve_flashinfer_allreduce_max_token_num(
                     base_max_token_num=2048,
                     hidden_dim=2560,
                     dtype=torch.bfloat16,
-                    backend="trtllm",
-                    world_size=4,
-                    nnodes=1,
                     prefill_token_budget=16640,
                 ),
                 2048,
             )
 
-        # SM90 keeps the base cap.
-        with override_platform(device_capability=(9, 0)):
-            self.assertEqual(
-                fusion.resolve_flashinfer_allreduce_max_token_num(
-                    base_max_token_num=2048,
-                    hidden_dim=2560,
-                    dtype=torch.bfloat16,
-                    backend="mnnvl",
-                    world_size=4,
-                    nnodes=1,
-                    prefill_token_budget=16640,
-                ),
-                2048,
-            )
+        # SM90 and unavailable SM keep the base cap.
+        for sm in (90, 0):
+            with (
+                self.subTest(device_sm=sm),
+                override_platform(is_sm100=False, is_sm90=(sm == 90), device_sm=sm),
+            ):
+                self.assertEqual(
+                    fusion.resolve_flashinfer_allreduce_max_token_num(
+                        base_max_token_num=2048,
+                        hidden_dim=2560,
+                        dtype=torch.bfloat16,
+                        backend="mnnvl",
+                        world_size=4,
+                        nnodes=1,
+                        prefill_token_budget=16640,
+                    ),
+                    2048,
+                )
 
-    def test_mnnvl_preflight_allocation_size_matches_twoshot(self):
-        # 16,640 tokens * 2560 * 2 B = 81.25 MiB -> 2-shot = 162.5 MiB -> 3 lamport = 487.5 MiB.
+    def test_mnnvl_preflight_allocation_size_twoshot_oneshot_and_threshold(self):
+        # 16,640 * 2560 * 2 B = 81.25 MiB -> 2-shot = 162.5 MiB -> 3x = 487.5 MiB.
         sizes_tp4 = fusion._flashinfer_mnnvl_workspace_allocation_sizes(
             cuda_driver=None,
             prop=None,
@@ -779,66 +833,549 @@ class TestMnnvlPrefillSizingAndHardening(CustomTestCase):
         self.assertEqual(sizes_tp4, [expected])
         self.assertEqual(sizes_tp8, [expected])
 
-    def test_short_af_unix_tempdir_switches_only_for_long_paths(self):
-        import tempfile
+        # use_oneshot=True sizes strictly by ceil_align(oneshot_bytes, 32), not
+        # max(oneshot_bytes, twoshot_bytes). For ws=2, T=3, H=8, bf16:
+        # oneshot_bytes=96 (< twoshot_bytes=128).
+        oneshot_sizes = fusion._flashinfer_mnnvl_workspace_allocation_sizes(
+            cuda_driver=None,
+            prop=None,
+            world_size=2,
+            max_token_num=3,
+            hidden_dim=8,
+            dtype=torch.bfloat16,
+            use_symm_device_memory=False,
+            use_oneshot=True,
+        )
+        self.assertEqual(oneshot_sizes, [3 * 96 + (1 << 21)])
 
+        # Auto-oneshot threshold is 1 MiB (matching FlashInfer 0.7.5.post1):
+        # ws=8, H=1024, bf16 -> denom=16384 -> oneshot_tokens=min(64, 100)=64
+        # -> oneshot_bytes=1 MiB (> twoshot_bytes=425,984).
+        threshold_sizes = fusion._flashinfer_mnnvl_workspace_allocation_sizes(
+            cuda_driver=None,
+            prop=None,
+            world_size=8,
+            max_token_num=100,
+            hidden_dim=1024,
+            dtype=torch.bfloat16,
+            use_symm_device_memory=False,
+            use_oneshot=None,
+        )
+        self.assertEqual(threshold_sizes, [3 * (1 << 20) + (1 << 21)])
+
+    def test_mnnvl_preflight_symm_device_memory_rounds_480mib_with_signal_pad(self):
+        # 16,384 tokens * 2560 * 2 B = 80 MiB -> 2-shot = 160 MiB -> 3x = 480 MiB.
+        # 480 MiB is an exact multiple of 2 MiB and 32 MiB; SymmDeviceMemory adds
+        # SIGNAL_PAD_SIZE=2048 so VMM/multicast alignment rounds up to 512 MiB.
+        alloc_gran = 2 * (1 << 20)
+        mc_gran = 32 * (1 << 20)
+        cuda_driver = MagicMock()
+        cuda_driver.CUresult.CUDA_SUCCESS = 0
+        cuda_driver.cuMemGetAllocationGranularity.return_value = (0, alloc_gran)
+        cuda_driver.cuMulticastGetGranularity.return_value = (0, mc_gran)
+        prop = MagicMock()
+        prop.requestedHandleTypes = 1
+
+        sizes = fusion._flashinfer_mnnvl_workspace_allocation_sizes(
+            cuda_driver=cuda_driver,
+            prop=prop,
+            world_size=4,
+            max_token_num=16384,
+            hidden_dim=2560,
+            dtype=torch.bfloat16,
+            use_symm_device_memory=True,
+        )
+        self.assertEqual(sizes, [512 * (1 << 20)])
+
+    def test_enlarged_preflight_oom_falls_back_to_base_max_token_num(self):
+        fake_comm = _FakeFlashInferComm()
+        create = MagicMock(side_effect=fake_comm.create_allreduce_fusion_workspace)
+        probed_tokens = []
+
+        def fake_preflight(**kwargs):
+            probed_tokens.append((kwargs["max_token_num"], kwargs["hidden_dim"]))
+            return kwargs["max_token_num"] <= 2048
+
+        manager = fusion.FlashInferWorkspaceManager()
+        with (
+            patch.object(fusion, "_flashinfer_comm", fake_comm),
+            patch.object(fusion, "_create_allreduce_fusion_workspace", create),
+            patch.object(
+                fusion, "_preflight_check_workspace_memory", side_effect=fake_preflight
+            ),
+            patch.object(fusion, "in_the_same_node_as", return_value=[True] * 4),
+        ):
+            manager.initialize(
+                world_size=4,
+                rank=0,
+                max_token_num=16640,
+                hidden_dim=2560,
+                backend="mnnvl",
+                dtype=torch.bfloat16,
+                cpu_group=MagicMock(),
+                fallback_max_token_num=2048,
+            )
+
+        self.assertEqual(probed_tokens, [(16640, 2560), (2048, 2560)])
+        create.assert_called_once()
+        self.assertEqual(create.call_args.kwargs["max_token_num"], 2048)
+        self.assertTrue(manager.initialized)
+        self.assertEqual(manager.max_token_num, 2048)
+        self.assertEqual(manager._max_token_num_seen, 2048)
+        self.assertFalse(fusion.is_flashinfer_allreduce_unavailable())
+
+        # If fallback also fails preflight, fusion is permanently marked unavailable.
+        manager2 = fusion.FlashInferWorkspaceManager()
+        create2 = MagicMock(side_effect=fake_comm.create_allreduce_fusion_workspace)
+        with (
+            patch.object(fusion, "_flashinfer_comm", fake_comm),
+            patch.object(fusion, "_create_allreduce_fusion_workspace", create2),
+            patch.object(
+                fusion, "_preflight_check_workspace_memory", return_value=False
+            ),
+            patch.object(fusion, "in_the_same_node_as", return_value=[True] * 4),
+        ):
+            manager2.initialize(
+                world_size=4,
+                rank=0,
+                max_token_num=16640,
+                hidden_dim=2560,
+                backend="mnnvl",
+                dtype=torch.bfloat16,
+                cpu_group=MagicMock(),
+                fallback_max_token_num=2048,
+            )
+        create2.assert_not_called()
+        self.assertFalse(manager2.initialized)
+        self.assertTrue(fusion.is_flashinfer_allreduce_unavailable())
+
+    def test_preflight_receives_high_water_dims_and_auto_trtllm_tempdir(self):
+        fake_comm = _FakeFlashInferComm()
+        preflight_calls = []
+        observed_tempdir = []
+
+        def fake_preflight(**kwargs):
+            preflight_calls.append(kwargs)
+            return True
+
+        def fake_create(**kwargs):
+            observed_tempdir.append((kwargs["backend"], tempfile.tempdir))
+            return fake_comm.create_allreduce_fusion_workspace(**kwargs)
+
+        manager = fusion.FlashInferWorkspaceManager()
+        manager._max_token_num_seen = 4096
+        manager._max_hidden_dim_seen = 2560
+        saved_tempdir = tempfile.tempdir
+        try:
+            tempfile.tempdir = "/a" * 45
+            with (
+                get_context().override_server_args(
+                    flashinfer_allreduce_fusion_backend="auto",
+                    nnodes=1,
+                ),
+                override_platform(is_sm100=False, is_sm90=True),
+                patch.object(fusion, "_flashinfer_comm", fake_comm),
+                patch.object(
+                    fusion,
+                    "_create_allreduce_fusion_workspace",
+                    side_effect=fake_create,
+                ),
+                patch.object(
+                    fusion,
+                    "_preflight_check_workspace_memory",
+                    side_effect=fake_preflight,
+                ),
+                patch.object(fusion, "in_the_same_node_as", return_value=[True] * 4),
+            ):
+                manager.initialize(
+                    world_size=4,
+                    rank=0,
+                    max_token_num=2048,
+                    hidden_dim=4096,
+                    backend="auto",
+                    dtype=torch.bfloat16,
+                    cpu_group=MagicMock(),
+                )
+        finally:
+            tempfile.tempdir = saved_tempdir
+
+        self.assertEqual(len(preflight_calls), 1)
+        self.assertEqual(preflight_calls[0]["max_token_num"], 4096)
+        self.assertEqual(preflight_calls[0]["hidden_dim"], 4096)
+        self.assertEqual(preflight_calls[0]["backend"], "trtllm")
+        self.assertEqual(observed_tempdir, [("trtllm", "/tmp")])
+
+    def test_short_af_unix_tempdir_handles_none_exceptions_and_unwritable_tmp(self):
         saved = tempfile.tempdir
         try:
-            long_dir = "/a" * 45
-            tempfile.tempdir = long_dir
+            # Restores None cleanly when TMPDIR resolves to a long real directory.
+            with tempfile.TemporaryDirectory() as base_tmp:
+                long_real_dir = os.path.join(base_tmp, "a" * 40, "b" * 40)
+                os.makedirs(long_real_dir)
+                tempfile.tempdir = None
+                with patch.dict(os.environ, {"TMPDIR": long_real_dir}):
+                    with fusion._short_af_unix_tempdir(world_size=4):
+                        self.assertEqual(tempfile.tempdir, "/tmp")
+                    self.assertIsNone(tempfile.tempdir)
+
+                    # Restores tempfile.tempdir and releases lock on exception.
+                    with self.assertRaises(RuntimeError):
+                        with fusion._short_af_unix_tempdir(world_size=4):
+                            self.assertEqual(tempfile.tempdir, "/tmp")
+                            raise RuntimeError("boom")
+                    self.assertIsNone(tempfile.tempdir)
+                    self.assertTrue(fusion._TEMPDIR_LOCK.acquire(blocking=False))
+                    fusion._TEMPDIR_LOCK.release()
+
+            # Short path stays untouched.
+            tempfile.tempdir = "/tmp"
             with fusion._short_af_unix_tempdir(world_size=4):
                 self.assertEqual(tempfile.tempdir, "/tmp")
-            self.assertEqual(tempfile.tempdir, long_dir)
+            self.assertEqual(tempfile.tempdir, "/tmp")
 
-            short_dir = "/tmp"
-            tempfile.tempdir = short_dir
-            with fusion._short_af_unix_tempdir(world_size=4):
-                self.assertEqual(tempfile.tempdir, short_dir)
-            self.assertEqual(tempfile.tempdir, short_dir)
+            # Unwritable /tmp logs a warning and preserves the original tempdir.
+            long_dir = "/a" * 45
+            tempfile.tempdir = long_dir
+            with (
+                patch.object(os, "access", return_value=False),
+                self.assertLogs(fusion.logger, level="WARNING") as logs,
+            ):
+                with fusion._short_af_unix_tempdir(world_size=4):
+                    self.assertEqual(tempfile.tempdir, long_dir)
+            self.assertEqual(tempfile.tempdir, long_dir)
+            self.assertIn("AF_UNIX", "\n".join(logs.output))
         finally:
             tempfile.tempdir = saved
 
-    def test_pre_initialize_workspaces_deduplicates_shared_group(self):
-        from sglang.srt.runtime_context import get_resources
-
+    def test_shared_group_dedup_transition_and_failed_init_non_aliasing(self):
         shared_coord = MagicMock()
         shared_coord.device_group = object()
         shared_coord.cpu_group = object()
+        moe_coord = MagicMock()
+        moe_coord.device_group = object()
+        moe_coord.cpu_group = object()
+
+        fake_comm = _FakeFlashInferComm()
+        create = MagicMock(side_effect=fake_comm.create_allreduce_fusion_workspace)
         buffers = get_resources().buffers
-        saved_attn = buffers.get("flashinfer_fusion_attn_tp_workspace")
-        saved_moe = buffers.get("flashinfer_fusion_moe_tp_workspace")
-        fake_mgr = fusion.FlashInferWorkspaceManager()
-        try:
-            buffers["flashinfer_fusion_attn_tp_workspace"] = fake_mgr
-            buffers.pop("flashinfer_fusion_moe_tp_workspace", None)
-            ensure_mock = MagicMock(return_value=True)
-            with (
-                patch.object(fusion, "_flashinfer_allreduce_unavailable", False),
-                patch.object(fusion, "_flashinfer_comm", object()),
-                patch.object(
-                    fusion,
-                    "resolve_fusion_group",
-                    return_value=(4, 0, shared_coord),
-                ),
-                patch.object(fusion, "ensure_workspace_initialized", ensure_mock),
-            ):
-                fusion.pre_initialize_workspaces(
-                    max_token_num=16640, hidden_dim=2560, dtype=torch.bfloat16
-                )
-            ensure_mock.assert_called_once()
-            self.assertIs(
-                buffers["flashinfer_fusion_moe_tp_workspace"],
-                buffers["flashinfer_fusion_attn_tp_workspace"],
+
+        with (
+            get_context().override_server_args(
+                flashinfer_allreduce_fusion_backend="mnnvl",
+                tp_size=4,
+                nnodes=1,
+            ),
+            override_platform(is_sm100=True, device_sm=103),
+            patch.object(fusion, "is_flashinfer_available", return_value=True),
+            patch.object(fusion, "_flashinfer_comm", fake_comm),
+            patch.object(fusion, "_TorchDistBackend", return_value=MagicMock()),
+            patch.object(fusion, "_create_allreduce_fusion_workspace", create),
+            patch.object(
+                fusion, "_preflight_check_workspace_memory", return_value=True
+            ),
+            patch.object(fusion, "in_the_same_node_as", return_value=[True] * 4),
+            patch.object(fusion, "_sync_allreduce_unavailable_across_tp"),
+            patch.object(
+                fusion, "resolve_fusion_group", return_value=(4, 0, shared_coord)
+            ),
+        ):
+            fusion.pre_initialize_workspaces(
+                max_token_num=2048,
+                hidden_dim=2560,
+                dtype=torch.bfloat16,
+                prefill_token_budget=16640,
             )
-        finally:
-            if saved_attn is None:
-                buffers.pop("flashinfer_fusion_attn_tp_workspace", None)
-            else:
-                buffers["flashinfer_fusion_attn_tp_workspace"] = saved_attn
-            if saved_moe is None:
-                buffers.pop("flashinfer_fusion_moe_tp_workspace", None)
-            else:
-                buffers["flashinfer_fusion_moe_tp_workspace"] = saved_moe
+
+        # Shared group allocates once and exposes distinct non-owning views.
+        create.assert_called_once()
+        self.assertEqual(create.call_args.kwargs["max_token_num"], 16640)
+        attn_slot = buffers["flashinfer_fusion_attn_tp_workspace"]
+        moe_slot = buffers["flashinfer_fusion_moe_tp_workspace"]
+        self.assertIsNot(attn_slot, moe_slot)
+        self.assertIs(attn_slot.workspace, moe_slot.workspace)
+        shared_ws = attn_slot.workspace
+
+        # Subsequent same_group=False transition allocates an independent MoE
+        # workspace without destroying or clobbering the live attn workspace.
+        def split_groups(*, use_attn_tp_group):
+            if use_attn_tp_group:
+                return (4, 0, shared_coord)
+            return (2, 0, moe_coord)
+
+        with (
+            get_context().override_server_args(
+                flashinfer_allreduce_fusion_backend="mnnvl",
+                tp_size=4,
+                nnodes=1,
+            ),
+            override_platform(is_sm100=True, device_sm=103),
+            patch.object(fusion, "is_flashinfer_available", return_value=True),
+            patch.object(fusion, "_flashinfer_comm", fake_comm),
+            patch.object(fusion, "_TorchDistBackend", return_value=MagicMock()),
+            patch.object(fusion, "_create_allreduce_fusion_workspace", create),
+            patch.object(
+                fusion, "_preflight_check_workspace_memory", return_value=True
+            ),
+            patch.object(fusion, "in_the_same_node_as", return_value=[True] * 2),
+            patch.object(fusion, "_sync_allreduce_unavailable_across_tp"),
+            patch.object(fusion, "resolve_fusion_group", side_effect=split_groups),
+        ):
+            fusion.pre_initialize_workspaces(
+                max_token_num=2048,
+                hidden_dim=2560,
+                dtype=torch.bfloat16,
+                prefill_token_budget=16640,
+            )
+
+        self.assertEqual(create.call_count, 2)
+        self.assertFalse(shared_ws.destroyed)
+        self.assertIs(
+            buffers["flashinfer_fusion_attn_tp_workspace"].workspace, shared_ws
+        )
+        moe_ws = buffers["flashinfer_fusion_moe_tp_workspace"].workspace
+        self.assertIsNot(moe_ws, shared_ws)
+        self.assertEqual(
+            buffers["flashinfer_fusion_moe_tp_workspace"].group,
+            (moe_coord.device_group, moe_coord.cpu_group),
+        )
+
+        # Cleanup destroys both owners and pops all slots cleanly.
+        fusion.cleanup_flashinfer_workspace()
+        self.assertTrue(shared_ws.destroyed)
+        self.assertTrue(moe_ws.destroyed)
+        self.assertNotIn("flashinfer_fusion_attn_tp_workspace", buffers)
+        self.assertNotIn("flashinfer_fusion_moe_tp_workspace", buffers)
+        self.assertNotIn("flashinfer_fusion_workspaces_by_group", buffers)
+
+        # Failed shared-group init must not alias or bind either role slot.
+        with (
+            get_context().override_server_args(
+                flashinfer_allreduce_fusion_backend="mnnvl",
+                tp_size=4,
+                nnodes=1,
+            ),
+            override_platform(is_sm100=True, device_sm=103),
+            patch.object(fusion, "is_flashinfer_available", return_value=True),
+            patch.object(fusion, "_flashinfer_comm", fake_comm),
+            patch.object(fusion, "_TorchDistBackend", return_value=MagicMock()),
+            patch.object(fusion, "_create_allreduce_fusion_workspace", create),
+            patch.object(
+                fusion, "_preflight_check_workspace_memory", return_value=False
+            ),
+            patch.object(fusion, "in_the_same_node_as", return_value=[True] * 4),
+            patch.object(fusion, "_sync_allreduce_unavailable_across_tp"),
+            patch.object(
+                fusion, "resolve_fusion_group", return_value=(4, 0, shared_coord)
+            ),
+        ):
+            fusion.pre_initialize_workspaces(
+                max_token_num=2048,
+                hidden_dim=2560,
+                dtype=torch.bfloat16,
+                prefill_token_budget=16640,
+            )
+
+        self.assertNotIn("flashinfer_fusion_attn_tp_workspace", buffers)
+        self.assertNotIn("flashinfer_fusion_moe_tp_workspace", buffers)
+
+    def test_per_group_nnodes_sizing_and_cross_rank_min_sync(self):
+        attn_coord = MagicMock()
+        attn_coord.device_group = object()
+        attn_coord.cpu_group = object()
+        moe_coord = MagicMock()
+        moe_coord.device_group = object()
+        moe_coord.cpu_group = object()
+
+        fake_comm = _FakeFlashInferComm()
+        create = MagicMock(side_effect=fake_comm.create_allreduce_fusion_workspace)
+
+        def groups(*, use_attn_tp_group):
+            # 4 nodes x 4 GPUs: intra-node attn TP=4 (1 node), MoE EP=16 (4 nodes).
+            if use_attn_tp_group:
+                return (4, 0, attn_coord)
+            return (16, 0, moe_coord)
+
+        def same_node(pg, source_rank=0):
+            if pg is attn_coord.cpu_group:
+                return [True] * 4
+            return [True] * 4 + [False] * 12
+
+        with (
+            get_context().override_server_args(
+                flashinfer_allreduce_fusion_backend="mnnvl",
+                tp_size=16,
+                nnodes=4,
+            ),
+            override_platform(is_sm100=True, device_sm=103),
+            patch.object(fusion, "is_flashinfer_available", return_value=True),
+            patch.object(fusion, "_flashinfer_comm", fake_comm),
+            patch.object(fusion, "_TorchDistBackend", return_value=MagicMock()),
+            patch.object(fusion, "_create_allreduce_fusion_workspace", create),
+            patch.object(
+                fusion, "_preflight_check_workspace_memory", return_value=True
+            ),
+            patch.object(fusion, "in_the_same_node_as", side_effect=same_node),
+            patch.object(fusion, "is_one_nvlink_clique", return_value=True),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(fusion, "_sync_allreduce_unavailable_across_tp"),
+            patch.object(fusion, "resolve_fusion_group", side_effect=groups),
+        ):
+            fusion.pre_initialize_workspaces(
+                max_token_num=2048,
+                hidden_dim=2560,
+                dtype=torch.bfloat16,
+                prefill_token_budget=16640,
+            )
+
+        # MoE (ws=16, nnodes=4 -> 8 MiB -> 2048); attn (ws=4, nnodes=1 -> 16640).
+        self.assertEqual(
+            [c.kwargs["max_token_num"] for c in create.call_args_list],
+            [2048, 16640],
+        )
+
+        # Cross-rank MIN synchronization keeps every rank on the same token count.
+        def reduce_min(tensor, op=None, group=None):
+            self.assertEqual(op, torch.distributed.ReduceOp.MIN)
+            tensor.fill_(min(int(tensor.item()), 4096))
+
+        with (
+            patch.object(torch.distributed, "is_initialized", return_value=True),
+            patch.object(
+                torch.distributed, "all_reduce", side_effect=reduce_min
+            ) as ar_mock,
+        ):
+            synced = fusion._sync_max_token_num_across_group(16640, MagicMock())
+        self.assertEqual(synced, 4096)
+        ar_mock.assert_called_once()
+
+    def test_base_runner_prefill_token_budget_and_draft_worker_guard(self):
+        from sglang.srt.model_executor.runner.base_runner import (
+            BaseRunner,
+            _resolve_flashinfer_allreduce_prefill_token_budget,
+        )
+
+        # Mixed chunk enabled adds published decode headroom.
+        with get_context().override_server_args(
+            disaggregation_mode="null",
+            chunked_prefill_size=16384,
+            enable_mixed_chunk=True,
+            max_running_requests=256,
+        ):
+            self.assertEqual(
+                _resolve_flashinfer_allreduce_prefill_token_budget(2048), 16640
+            )
+
+        # Mixed chunk disabled omits decode headroom.
+        with get_context().override_server_args(
+            disaggregation_mode="null",
+            chunked_prefill_size=16384,
+            enable_mixed_chunk=False,
+            max_running_requests=256,
+        ):
+            self.assertEqual(
+                _resolve_flashinfer_allreduce_prefill_token_budget(2048), 16384
+            )
+
+        # Prefill-only disagg omits decode headroom even if mixed chunk flag is set.
+        with get_context().override_server_args(
+            disaggregation_mode="prefill",
+            chunked_prefill_size=16384,
+            enable_mixed_chunk=True,
+            max_running_requests=256,
+        ):
+            self.assertEqual(
+                _resolve_flashinfer_allreduce_prefill_token_budget(2048), 16384
+            )
+
+        # Decode-only disagg uses max(base, decode_headroom).
+        with get_context().override_server_args(
+            disaggregation_mode="decode",
+            max_running_requests=256,
+            speculative_num_draft_tokens=None,
+        ):
+            self.assertEqual(
+                _resolve_flashinfer_allreduce_prefill_token_budget(2048), 2048
+            )
+        with get_context().override_server_args(
+            disaggregation_mode="decode",
+            max_running_requests=1024,
+            speculative_num_draft_tokens=4,
+        ):
+            self.assertEqual(
+                _resolve_flashinfer_allreduce_prefill_token_budget(2048), 4096
+            )
+
+        # Disabled chunked prefill and non-positive max_prefill_tokens stay at base.
+        with get_context().override_server_args(
+            disaggregation_mode="null",
+            chunked_prefill_size=-1,
+            max_prefill_tokens=0,
+        ):
+            self.assertEqual(
+                _resolve_flashinfer_allreduce_prefill_token_budget(2048), 2048
+            )
+
+        # PP dynamic chunking scales chunk by ceil(1.25x) only when pp_size > 1.
+        with get_context().override_server_args(
+            disaggregation_mode="null",
+            chunked_prefill_size=8192,
+            max_prefill_tokens=8192,
+            enable_dynamic_chunking=True,
+            enable_mixed_chunk=False,
+            pp_size=2,
+        ):
+            self.assertEqual(
+                _resolve_flashinfer_allreduce_prefill_token_budget(2048), 10240
+            )
+        with get_context().override_server_args(
+            disaggregation_mode="null",
+            chunked_prefill_size=8192,
+            max_prefill_tokens=8192,
+            enable_dynamic_chunking=True,
+            enable_mixed_chunk=False,
+            pp_size=1,
+        ):
+            self.assertEqual(
+                _resolve_flashinfer_allreduce_prefill_token_budget(2048), 8192
+            )
+
+        # Draft worker skips pre-initialization so target CUDA graphs stay intact.
+        class _StubRunner(BaseRunner):
+            def can_run_graph(self, *args, **kwargs):
+                return False
+
+            def execute(self, *args, **kwargs):
+                return None
+
+            def load_batch(self, *args, **kwargs):
+                return None
+
+        runner = object.__new__(_StubRunner)
+        runner.model_runner = MagicMock(
+            is_draft_worker=True,
+            dtype=torch.bfloat16,
+            model_config=MagicMock(hidden_size=2560),
+        )
+        with (
+            get_context().override_server_args(
+                flashinfer_allreduce_fusion_backend="mnnvl",
+                chunked_prefill_size=16384,
+                enable_mixed_chunk=True,
+                max_running_requests=256,
+            ),
+            patch.object(fusion, "pre_initialize_workspaces") as pre_init_mock,
+        ):
+            runner._pre_initialize_flashinfer_allreduce_workspace()
+            pre_init_mock.assert_not_called()
+
+            runner.model_runner.is_draft_worker = False
+            runner._pre_initialize_flashinfer_allreduce_workspace()
+            pre_init_mock.assert_called_once_with(
+                max_token_num=2048,
+                hidden_dim=2560,
+                dtype=torch.bfloat16,
+                prefill_token_budget=16640,
+            )
 
 
 if __name__ == "__main__":
