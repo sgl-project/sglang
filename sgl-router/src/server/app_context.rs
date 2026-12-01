@@ -53,6 +53,7 @@ impl ChatRouting {
 
 pub struct AppContext {
     pub weighted_queue: Option<Arc<crate::server::weighted_queue::WeightedQueue>>,
+    pub backend_capacity: Option<Arc<crate::server::backend_capacity::BackendCapacity>>,
     pub config: Config,
     pub preprocessor: Preprocessor,
     pub proxy: Arc<Proxy>,
@@ -135,12 +136,19 @@ impl AppContext {
         policies.attach_metrics(Arc::clone(&metrics));
         let bucket_selector = Arc::new(BucketSelector::new(config.model.bucket_config.clone()));
         let decode_gate = DecodeGate::new(config.proxy.decode_dispatch_limit);
-        let weighted_queue = config.server.weighted_queue.clone().map(|config| {
+        let queue_config = config
+            .server
+            .weighted_queue
+            .clone()
+            .filter(|config| config.mode != crate::server::weighted_queue::QueueMode::Off);
+        let engine_reported_load = EngineReportedLoadTable::new();
+        let weighted_queue = queue_config.map(|config| {
             crate::server::weighted_queue::WeightedQueue::new(config)
                 .expect("validated weighted queue configuration")
         });
-        Self {
+        let mut context = Self {
             weighted_queue,
+            backend_capacity: None,
             preprocessor: Preprocessor::new(&config.model, tokenizers, Arc::clone(&metrics)),
             config,
             proxy,
@@ -158,10 +166,28 @@ impl AppContext {
             block_size_oracle: BlockSizeOracle::new(),
             kv_metrics: None,
             kv_index: None,
-            engine_reported_load: EngineReportedLoadTable::new(),
+            engine_reported_load: Arc::clone(&engine_reported_load),
             inflight_http: InflightHttp::new(),
             readiness: AtomicU8::new(READINESS_NOT_READY),
-        }
+        };
+        context.set_engine_reported_load(engine_reported_load);
+        context
+    }
+
+    /// Attach the load feed used by worker selection and queued dispatch.
+    pub fn set_engine_reported_load(&mut self, load: Arc<EngineReportedLoadTable>) {
+        self.engine_reported_load = load;
+        self.backend_capacity = self
+            .weighted_queue
+            .as_ref()
+            .and_then(|_| self.config.server.weighted_queue.as_ref()?.backend.clone())
+            .map(|config| {
+                crate::server::backend_capacity::BackendCapacity::new(
+                    config,
+                    Arc::clone(&self.registry),
+                    Arc::clone(&self.engine_reported_load),
+                )
+            });
     }
 
     /// Include ingress queueing in every admission, retry, and dispatch wait.
@@ -269,6 +295,7 @@ impl AppContext {
         let metrics = MetricsRegistry::new();
         Self {
             weighted_queue: None,
+            backend_capacity: None,
             preprocessor: Preprocessor::new(
                 &config.model,
                 Arc::new(TokenizerRegistry::default()),

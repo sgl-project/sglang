@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod app_context;
+pub mod backend_capacity;
 pub mod error;
 pub mod grpc;
 pub mod header_utils;

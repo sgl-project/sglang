@@ -148,6 +148,7 @@ fn limits(queued: usize, timeout: u64) -> WeightedQueueConfig {
         max_queued_requests: queued,
         max_queued_body_bytes: 1_000_000,
         queue_timeout_ms: timeout,
+        ..Default::default()
     }
 }
 fn context(engine: &Engine, queue: Option<WeightedQueueConfig>) -> Arc<AppContext> {

@@ -225,7 +225,10 @@ impl ApiError {
                 crate::server::weighted_queue::QueueError::Full => ErrorClass::Overloaded,
                 crate::server::weighted_queue::QueueError::Timeout => ErrorClass::Timeout,
                 crate::server::weighted_queue::QueueError::Closed => ErrorClass::NoTarget,
-                crate::server::weighted_queue::QueueError::InvalidWeight => ErrorClass::BadRequest,
+                crate::server::weighted_queue::QueueError::InvalidWeight
+                | crate::server::weighted_queue::QueueError::InvalidTenant => {
+                    ErrorClass::BadRequest
+                }
             },
             ApiError::BadRequest(_) => ErrorClass::BadRequest,
             ApiError::SamplingContract { .. } => ErrorClass::BadRequest,
@@ -276,6 +279,7 @@ impl ApiError {
                 crate::server::weighted_queue::QueueError::InvalidWeight => {
                     "invalid_request_weight"
                 }
+                crate::server::weighted_queue::QueueError::InvalidTenant => "invalid_tenant_id",
             },
             ApiError::BadRequest(_) => "bad_request",
             // Shares `ErrorClass::BadRequest` (and thus the 400) with

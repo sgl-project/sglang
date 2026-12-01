@@ -790,6 +790,7 @@ async fn weighted_queue_native_metadata_and_stream_share_http_capacity() {
             max_queued_requests: 1,
             max_queued_body_bytes: 1_000_000,
             queue_timeout_ms: 10_000,
+            ..Default::default()
         })
         .unwrap();
         Arc::get_mut(&mut ctx).unwrap().weighted_queue = Some(queue);
