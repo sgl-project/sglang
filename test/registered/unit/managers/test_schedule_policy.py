@@ -6,6 +6,7 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_policy import (
     CacheAgnosticPolicy,
+    CacheAwarePolicy,
     SchedulePolicy,
 )
 from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
