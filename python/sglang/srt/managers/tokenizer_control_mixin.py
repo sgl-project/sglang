@@ -538,13 +538,14 @@ class TokenizerControlMixin:
         self: TokenizerManager, communicator, obj, staged: bool = False
     ) -> list:
         """Run one weight-update RPC with pause-aware locking (a paused engine
-        already holds the writer lock). A staged session takes the reader lock
+        admits no new requests). A staged session takes the reader lock
         and runs alongside generation: deferred names are not servable and base
         tensors are rejected; other sessions keep the writer lock."""
         self.auto_create_handle_loop()
         async with self.is_pause_cond:
             is_paused = self.is_pause
-            # whoever paused the engine holds the writer lock; taking it again deadlocks
+            # Paused requests hold reader locks until continue, so the writer lock
+            # would deadlock; holding is_pause_cond keeps continue and new requests out.
             if is_paused:
                 results = await communicator(obj)
         if not is_paused:
