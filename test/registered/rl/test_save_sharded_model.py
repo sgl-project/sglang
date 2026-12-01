@@ -1,5 +1,6 @@
 """End-to-end test for the /save_sharded_model HTTP endpoint: save the served
-weights, reload them with --load-format sharded_state, and get the same greedy output."""
+weights after an update, reload them with --load-format sharded_state, and get the same
+greedy output."""
 
 import glob
 import os
@@ -7,9 +8,11 @@ import tempfile
 import unittest
 
 import requests
+import torch
 from huggingface_hub import snapshot_download
+from safetensors import safe_open
 
-from sglang.srt.utils import kill_process_tree
+from sglang.srt.utils import MultiprocessingSerializer, kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
@@ -21,6 +24,10 @@ from sglang.test.test_utils import (
 register_cuda_ci(est_time=120, stage="extra-a", runner_config="1-gpu-small")
 
 _MODEL_NAME = "Qwen/Qwen3-0.6B"
+_TP_SIZE = 1
+_UPDATED_LAYER = "model.layers.5.mlp"
+_UP_PROJ_SHAPE = (3072, 1024)  # intermediate_size, hidden_size
+_UPDATED_VALUE = 0.001
 
 
 class TestSaveShardedModel(CustomTestCase):
@@ -60,22 +67,62 @@ class TestSaveShardedModel(CustomTestCase):
         self.assertEqual(res.status_code, 200, res.text)
         return res.json()["text"]
 
+    def _update_up_proj(self, value: float):
+        # sglang's loader writes the unfused HF name onto the up half of gate_up_proj.
+        tensor = torch.full(_UP_PROJ_SHAPE, value, dtype=torch.bfloat16, device="cuda")
+        res = self._post(
+            "/update_weights_from_tensor",
+            {
+                "serialized_named_tensors": [
+                    MultiprocessingSerializer.serialize(
+                        [(f"{_UPDATED_LAYER}.up_proj.weight", tensor)], output_str=True
+                    )
+                ]
+                * _TP_SIZE,
+                "flush_cache": True,
+            },
+        )
+        self.assertEqual(res.status_code, 200, res.text)
+
+    def _assert_saved_up_proj(self, save_dir: str, value: float):
+        for rank in range(_TP_SIZE):
+            file = f"{save_dir}/model-rank-{rank}-part-0.safetensors"
+            with safe_open(file, framework="pt") as f:
+                gate_up = f.get_tensor(f"{_UPDATED_LAYER}.gate_up_proj.weight")
+            up = gate_up[gate_up.shape[0] // 2 :]
+            self.assertTrue(torch.all(up == value), f"rank {rank}")
+
     def test_save_and_reload(self):
         save_dir = os.path.join(self.tmp.name, "sharded")
         self._launch(
-            _MODEL_NAME, ["--enable-memory-saver", "--enable-weights-cpu-backup"]
+            _MODEL_NAME,
+            [
+                "--tp-size",
+                str(_TP_SIZE),
+                "--enable-memory-saver",
+                "--enable-weights-cpu-backup",
+            ],
         )
-        expected = self._greedy()
 
         # Released weights must be refused, not saved.
         res = self._post("/release_memory_occupation", {"tags": ["weights"]})
         self.assertEqual(res.status_code, 200, res.text)
         res = self._post("/save_sharded_model", {"path": save_dir})
         self.assertEqual(res.status_code, 400, res.text)
-        self.assertFalse(res.json()["success"])
         self.assertIn("released", res.json()["message"])
         res = self._post("/resume_memory_occupation", {"tags": ["weights"]})
         self.assertEqual(res.status_code, 200, res.text)
+
+        # A save inside a weight-update session would capture half-streamed weights.
+        res = self._post("/begin_weight_update", {})
+        self.assertEqual(res.status_code, 200, res.text)
+        res = self._post("/save_sharded_model", {"path": save_dir})
+        self.assertEqual(res.status_code, 400, res.text)
+        self.assertIn("weight-update session", res.json()["message"])
+        self._update_up_proj(_UPDATED_VALUE)
+        res = self._post("/end_weight_update", {})
+        self.assertEqual(res.status_code, 200, res.text)
+        expected = self._greedy()
 
         # A failed save reports success=False and leaves the server serving.
         blocker = os.path.join(self.tmp.name, "a_file")
@@ -84,6 +131,9 @@ class TestSaveShardedModel(CustomTestCase):
         self.assertEqual(res.status_code, 400, res.text)
         self.assertFalse(res.json()["success"])
 
+        # A stale part from an earlier, larger save must not survive.
+        os.makedirs(save_dir)
+        open(f"{save_dir}/model-rank-0-part-9.safetensors", "w").close()
         res = self._post(
             "/save_sharded_model",
             {"path": save_dir, "pattern": None, "max_size": None},
@@ -91,9 +141,10 @@ class TestSaveShardedModel(CustomTestCase):
         self.assertEqual(res.status_code, 200, res.text)
         self.assertEqual(res.json(), {"success": True, "message": "Success."})
         self.assertEqual(
-            [os.path.basename(f) for f in glob.glob(f"{save_dir}/*.safetensors")],
-            ["model-rank-0-part-0.safetensors"],
+            sorted(os.path.basename(f) for f in glob.glob(f"{save_dir}/*.safetensors")),
+            [f"model-rank-{rank}-part-0.safetensors" for rank in range(_TP_SIZE)],
         )
+        self._assert_saved_up_proj(save_dir, _UPDATED_VALUE)
         self.assertEqual(self._greedy(), expected)
         self._stop()
 
@@ -102,7 +153,9 @@ class TestSaveShardedModel(CustomTestCase):
             local_dir=save_dir,
             ignore_patterns=["*.safetensors", "*.bin", "*.pt", "*.pth"],
         )
-        self._launch(save_dir, ["--load-format", "sharded_state"])
+        self._launch(
+            save_dir, ["--tp-size", str(_TP_SIZE), "--load-format", "sharded_state"]
+        )
         self.assertEqual(self._greedy(), expected)
 
 

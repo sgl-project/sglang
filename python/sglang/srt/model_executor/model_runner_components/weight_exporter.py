@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import glob
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -32,8 +34,8 @@ class WeightExporter:
         return None
 
     def _check_weight_export_supported(self):
-        # Save paths run under handle_rpc_request, which reports the raise as a
-        # failed RpcReqOutput; direct control requests return their failure.
+        # Callers turn the raise into a failed reply: handle_rpc_request for
+        # save_remote_model, the weight updater for save_sharded_model.
         reason = self._weight_export_unsupported_reason()
         if reason is not None:
             raise RuntimeError(reason)
@@ -164,7 +166,17 @@ class WeightExporter:
         logger.info(
             f"Save sharded model to {path} with pattern {pattern} and max_size {max_size}"
         )
-        ShardedStateLoader.save_model(self.get_model(), path, pattern, max_size)
+        pattern = pattern or ShardedStateLoader.DEFAULT_PATTERN
+        own_files = os.path.join(
+            glob.escape(path), pattern.format(rank=self.tp_rank, part="*")
+        )
+        # Stale parts from an earlier save into this dir would load as extra shards.
+        _remove_files(own_files)
+        try:
+            ShardedStateLoader.save_model(self.get_model(), path, pattern, max_size)
+        except BaseException:
+            _remove_files(own_files)
+            raise
 
     def get_weights_by_name(
         self: WeightExporter, name: str, truncate_size: int = 100
@@ -186,3 +198,8 @@ class WeightExporter:
         except Exception as e:
             logger.error(f"Error when getting parameter {name}: {e}")
             return None
+
+
+def _remove_files(pattern: str):
+    for file in glob.glob(pattern):
+        os.remove(file)

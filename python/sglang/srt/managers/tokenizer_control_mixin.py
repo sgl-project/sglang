@@ -98,6 +98,7 @@ from sglang.srt.managers.load_snapshot import LoadSnapshot
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_exec,
     get_lora,
     get_parallel,
     get_serving,
@@ -178,6 +179,28 @@ def _merge_lora_update_results(results: List[LoRAUpdateOutput]) -> LoRAUpdateOut
         error_message=" | ".join(error_messages),
         loaded_adapters=failed[0].loaded_adapters,
     )
+
+
+def _save_sharded_model_unsupported_reason() -> Optional[str]:
+    parallel = get_parallel()
+    # ShardedStateLoader names files by tp_rank only, so these ranks would collide.
+    if parallel.pp_size > 1:
+        return "save_sharded_model does not support pipeline parallelism (pp_size > 1)."
+    if parallel.dp_size > 1:
+        return (
+            "save_sharded_model does not support data-parallel replicas (dp_size > 1)."
+        )
+    # Each attention-DP leader gets the request on its own here, so the gather
+    # over the full TP group would mismatch other ranks' collectives.
+    if parallel.attn_dp_enabled and (
+        parallel.enable_dp_attention_local_control_broadcast
+        or get_exec().moe.is_ep_scale_joiner
+    ):
+        return (
+            "save_sharded_model does not support local DP-attention control "
+            "broadcast or elastic EP joiners."
+        )
+    return None
 
 
 def _lora_load_needs_cleanup(results: List[LoRAUpdateOutput], lora_name: str) -> bool:
@@ -1093,8 +1116,19 @@ class TokenizerControlMixin:
         request: Optional[fastapi.Request] = None,
     ) -> Tuple[bool, str]:
         self.auto_create_handle_loop()
-        results = await self.save_sharded_model_communicator(obj)
-        return FanOutCommunicator.merge_results(results)
+        if error := _save_sharded_model_unsupported_reason():
+            return False, error
+        if self._weight_update_session_open:
+            return False, (
+                "Cannot save the model inside an open weight-update session; "
+                "call end_weight_update first."
+            )
+
+        async def first_reply(req: SaveShardedModelReqInput):
+            # Every replying rank holds the same TP-group-wide gathered result.
+            return (await self.save_sharded_model_communicator(req))[:1]
+
+        return await self._weight_update_session_call(first_reply, obj)
 
     async def check_weights(
         self: TokenizerManager,
