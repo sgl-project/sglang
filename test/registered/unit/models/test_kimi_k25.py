@@ -126,7 +126,9 @@ def test_kimi_gpu_preprocess_batches_only_source_compatible_images(
         (3, torch.randint(0, 256, (3, 32, 24), dtype=torch.uint8)),
     ]
     expected = [
-        _resize_bicubic_if_needed(image.unsqueeze(0), *target)
+        _resize_bicubic_if_needed(
+            image.unsqueeze(0), *target, max_gpu_resize_pixels=None
+        )
         for _, image in indexed_images
     ]
     real_interpolate = F.interpolate
@@ -140,7 +142,9 @@ def test_kimi_gpu_preprocess_batches_only_source_compatible_images(
         "sglang.srt.multimodal.processors.kimi_k25.F.interpolate",
         side_effect=record_interpolate,
     ):
-        actual = _resize_images_by_source_shape(indexed_images, *target)
+        actual = _resize_images_by_source_shape(
+            indexed_images, *target, max_gpu_resize_pixels=None
+        )
 
     assert [shape[0] for shape in input_shapes] == expected_batches
     assert all(shape[1:] == (3, 32, 24) for shape in input_shapes[:-1])
@@ -173,7 +177,7 @@ def test_kimi_resize_tracks_the_checkpoint_processors_pil_bicubic():
     ).permute(2, 0, 1)
     source = torch.from_numpy(array).permute(2, 0, 1).unsqueeze(0)
 
-    resized = _resize_bicubic_if_needed(source, 252, 252)
+    resized = _resize_bicubic_if_needed(source, 252, 252, max_gpu_resize_pixels=None)
 
     assert resized.shape == (1, 3, 252, 252)
     torch.testing.assert_close(resized, resized.round())

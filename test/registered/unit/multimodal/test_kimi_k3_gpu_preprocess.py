@@ -1,7 +1,7 @@
 """K3 GPU preprocess: shared batched pipeline hook contract (CPU parts)."""
 
 import sys
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -48,7 +48,7 @@ def test_resize_matches_pil_bicubic_golden():
 
         x = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
         ours = (
-            _resize_bicubic_if_needed(x, target_h, target_w)
+            _resize_bicubic_if_needed(x, target_h, target_w, max_gpu_resize_pixels=None)
             .squeeze(0)
             .permute(1, 2, 0)
             .numpy()
@@ -70,13 +70,14 @@ def _spy_cpu_moves(monkeypatch):
 
 
 def test_large_resize_runs_on_cpu_and_matches(monkeypatch):
-    """Sources above the GPU pixel cap resize on the CPU with the same kernel
-    and come back on the caller's device."""
+    """Sources above the GPU pixel cap are routed through .cpu() and come back
+    on the caller's device. On a CPU runner this checks the routing only; the
+    GPU parity test checks the real device transfer."""
     x = torch.from_numpy(_natural_image(600, 800)).permute(2, 0, 1).unsqueeze(0)
-    expected = _resize_bicubic_if_needed(x, 300, 400)
+    expected = _resize_bicubic_if_needed(x, 300, 400, max_gpu_resize_pixels=None)
 
     moved = _spy_cpu_moves(monkeypatch)
-    ours = _resize_bicubic_if_needed(x, 300, 400, max_gpu_pixels=0)
+    ours = _resize_bicubic_if_needed(x, 300, 400, max_gpu_resize_pixels=0)
 
     assert moved == [x.shape]
     assert ours.device == x.device
@@ -84,14 +85,14 @@ def test_large_resize_runs_on_cpu_and_matches(monkeypatch):
 
 
 def test_resize_cap_is_per_image_and_opt_in(monkeypatch):
-    """The cap compares one source image, not the batch, and callers that do
-    not pass it (model-side deferred preprocessing) never move to the CPU."""
+    """The cap compares one source image, not the batch, and ``None``
+    (model-side deferred preprocessing) never moves to the CPU."""
     x = torch.from_numpy(_natural_image(600, 800)).permute(2, 0, 1).unsqueeze(0)
     batch = torch.cat([x, x])
     moved = _spy_cpu_moves(monkeypatch)
 
-    _resize_bicubic_if_needed(batch, 300, 400, max_gpu_pixels=600 * 800)
-    _resize_bicubic_if_needed(batch, 300, 400)
+    _resize_bicubic_if_needed(batch, 300, 400, max_gpu_resize_pixels=600 * 800)
+    _resize_bicubic_if_needed(batch, 300, 400, max_gpu_resize_pixels=None)
 
     assert moved == []
 
@@ -275,17 +276,29 @@ def test_k3_tokenizer_entry_points_resize_on_cpu_above_cap(monkeypatch):
     assert len(moved) > from_gpu_call
 
 
-||||||| db88d15323
-def test_fill_transparent_bg_rgb_passthrough_batch():
-    batch = torch.rand(2, 3, 4, 4) * 255.0
-    assert _fill_transparent_bg(batch, {"pattern": "white"}) is batch
+@pytest.mark.parametrize(
+    "module, wrapper",
+    [
+        (kimi_k25, kimi_k25.KimiGPUProcessorWrapper),
+        (kimi_k3, kimi_k3.KimiK3GPUProcessorWrapper),
+    ],
+)
+def test_tokenizer_call_falls_back_to_cpu_on_gpu_oom(monkeypatch, module, wrapper):
+    """A GPU OOM in the K2.5 or K3 processor call is served by its CPU path."""
+    scale, bias = _norm_tensors()
+    cpu_output = {"pixel_values": torch.zeros(1)}
+    fake = _fake_k3_processor(scale, bias, _cpu_call=lambda *args, **kwargs: cpu_output)
+    fake._gpu_call = MethodType(wrapper._gpu_call, fake)
 
+    def gpu_oom(*args, **kwargs):
+        raise torch.OutOfMemoryError("CUDA out of memory")
 
-def test_fill_transparent_bg_no_config_drops_alpha():
-    batch = torch.rand(2, 4, 4, 4) * 255.0
-    out = _fill_transparent_bg(batch, None)
-    assert out.shape == (2, 3, 4, 4)
-    assert torch.equal(out, batch[:, :3])
+    monkeypatch.setattr(module, "_gpu_preprocess_images", gpu_oom)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    images = [Image.fromarray(_natural_image(56, 84))]
+    assert wrapper.__call__(fake, "<image>", images) is cpu_output
 
 
 if __name__ == "__main__":

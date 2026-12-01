@@ -1,3 +1,4 @@
+import logging
 import math
 import re
 from collections import defaultdict
@@ -23,6 +24,8 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
 from sglang.srt.runtime_context import get_mm
+
+logger = logging.getLogger(__name__)
 
 _FORCE_CPU_IMAGE_PREPROCESSING = envs.SGLANG_FORCE_CPU_IMAGE_PREPROCESSING.get()
 _RESIZE_SOURCE_BATCH_BYTES = 2 * 1024**3
@@ -149,14 +152,19 @@ def _ensure_chw_rgb(image: torch.Tensor) -> torch.Tensor:
     return image[:3]
 
 
-_MAX_GPU_RESIZE_PIXELS = 4096 * 4096
+# Transient GPU working set of one tokenizer-side preprocessing sub-batch.
+_GPU_PREPROCESS_CHUNK_BYTES = 512 * 1024 * 1024
+# One source cannot be split across sub-batches, so resize on the CPU any
+# source whose RGBA uint8 copy and fp32 resize input alone exceed the budget.
+_MAX_GPU_RESIZE_PIXELS = _GPU_PREPROCESS_CHUNK_BYTES // (4 * (1 + 4))
 
 
 def _resize_bicubic_if_needed(
     image: torch.Tensor,
     target_height: int,
     target_width: int,
-    max_gpu_pixels: Optional[int] = None,
+    *,
+    max_gpu_resize_pixels: Optional[int],
 ) -> torch.Tensor:
     """Track the checkpoint processor's ``PIL.Image.resize(..., BICUBIC)``.
 
@@ -171,13 +179,13 @@ def _resize_bicubic_if_needed(
     """
     if image.shape[-2:] == (target_height, target_width):
         return image.float()
-    # ``max_gpu_pixels`` (per source image): the fp32 copy of a very large
-    # source can exhaust a GPU that also holds the weights and KV cache, so
-    # callers sharing that GPU resize those on the CPU.
+    # ``max_gpu_resize_pixels`` (per source image, ``None`` for no cap): the
+    # fp32 copy of a very large source can exhaust a GPU that also holds the
+    # weights and KV cache, so callers sharing that GPU resize those on the CPU.
     device = image.device
     if (
-        max_gpu_pixels is not None
-        and image.shape[-2] * image.shape[-1] > max_gpu_pixels
+        max_gpu_resize_pixels is not None
+        and image.shape[-2] * image.shape[-1] > max_gpu_resize_pixels
     ):
         image = image.cpu()
     return (
@@ -214,7 +222,8 @@ def _process_single_image(
     patch_size: int,
     to_chw: Callable[[Union[torch.Tensor, Image.Image]], torch.Tensor] = _to_cuda_chw,
     post_resize: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
-    max_gpu_resize_pixels: Optional[int] = None,
+    *,
+    max_gpu_resize_pixels: Optional[int],
 ) -> torch.Tensor:
     """Process a single image on GPU: resize -> pad -> normalize -> patchify.
 
@@ -229,7 +238,7 @@ def _process_single_image(
     padded_w = new_w + config["pad_width"]
 
     x = _resize_bicubic_if_needed(
-        image.unsqueeze(0), new_h, new_w, max_gpu_resize_pixels
+        image.unsqueeze(0), new_h, new_w, max_gpu_resize_pixels=max_gpu_resize_pixels
     )
     if post_resize is not None:
         x = post_resize(x)
@@ -243,7 +252,8 @@ def _resize_images_by_source_shape(
     indexed_images: list[tuple[int, torch.Tensor]],
     target_height: int,
     target_width: int,
-    max_gpu_resize_pixels: Optional[int] = None,
+    *,
+    max_gpu_resize_pixels: Optional[int],
 ) -> list[torch.Tensor]:
     """Resize images while batching only inputs with an identical source layout.
 
@@ -261,7 +271,10 @@ def _resize_images_by_source_shape(
         if len(images) == 1:
             index, image = images[0]
             resized_by_index[index] = _resize_bicubic_if_needed(
-                image.unsqueeze(0), target_height, target_width, max_gpu_resize_pixels
+                image.unsqueeze(0),
+                target_height,
+                target_width,
+                max_gpu_resize_pixels=max_gpu_resize_pixels,
             )
             continue
 
@@ -289,7 +302,10 @@ def _resize_images_by_source_shape(
             else:
                 source = torch.cat([image.unsqueeze(0) for _, image in chunk], dim=0)
             resized_batch = _resize_bicubic_if_needed(
-                source, target_height, target_width, max_gpu_resize_pixels
+                source,
+                target_height,
+                target_width,
+                max_gpu_resize_pixels=max_gpu_resize_pixels,
             )
             del source
             for local_index, (index, _) in enumerate(chunk):
@@ -298,14 +314,15 @@ def _resize_images_by_source_shape(
     return [resized_by_index[index] for index, _ in indexed_images]
 
 
-_GPU_PREPROCESS_CHUNK_BYTES = 512 * 1024 * 1024
-# Tokenizer-side preprocessing shares GPU 0 with TP rank 0; above this much
-# reserved memory, return the cached peak of a large request to the device.
+# Tokenizer-side preprocessing shares GPU 0 with TP rank 0. When the caching
+# allocator holds more than this much cached but unused memory after a
+# request, return it to the device.
 _GPU_PREPROCESS_RELEASE_BYTES = 2 * _GPU_PREPROCESS_CHUNK_BYTES
 
 
 def _release_preprocess_cache() -> None:
-    # empty_cache() can only return blocks with no live tensor in them.
+    # empty_cache() only returns blocks with no live tensor in them, so a
+    # concurrent request keeps its tensors and at most re-allocates later ones.
     cached = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
     if cached > _GPU_PREPROCESS_RELEASE_BYTES:
         torch.cuda.empty_cache()
@@ -314,9 +331,15 @@ def _release_preprocess_cache() -> None:
 def _gpu_preprocess_bytes(
     image: Union[torch.Tensor, Image.Image], padded_pixels: int
 ) -> int:
-    """Estimated transient GPU bytes for one image in a batched chunk, exact for
-    RGB inputs: the uint8 source, its copy in the joined source batch and its
-    fp32 resize input, plus the fp32 RGBA output."""
+    """Upper bound on the GPU bytes one image holds while its sub-batch runs.
+
+    Per source byte: the uint8 source, its copy in the joined source batch and
+    that batch's fp32 copy. Per padded pixel: at most three fp32 RGB copies
+    (12 B/px each) are live at once, the batch being normalized plus the
+    padded/scaled and patchified copies inside ``normalize_and_patchify``.
+    Earlier stages hold less: the fp32 RGBA resize output with its RGB
+    composite, or the composited parts with their concatenated batch.
+    """
     if isinstance(image, Image.Image):
         has_alpha = image.mode != "RGB" and (
             "A" in image.getbands() or "transparency" in image.info
@@ -325,7 +348,7 @@ def _gpu_preprocess_bytes(
         source = channels * image.width * image.height
     else:
         source = image.numel()
-    return source * (1 + 1 + 4) + 4 * 4 * padded_pixels
+    return source * (1 + 1 + 4) + 3 * 12 * padded_pixels
 
 
 def _byte_bounded_chunks(group: list, padded_pixels: int) -> list[list]:
@@ -368,6 +391,18 @@ def _gpu_preprocess_images(
             torch.empty(0, 3, dtype=torch.int64),
         )
 
+    grids = [
+        _grid_thw_from_resize_config(config, patch_size) for config in resize_configs
+    ]
+    patch_offsets = np.cumsum([0] + [math.prod(grid) for grid in grids]).tolist()
+    # Each sub-batch writes its patches here as it finishes, so the peak is the
+    # output plus one sub-batch's working set, with no final concatenation.
+    pixel_values = torch.empty(
+        (patch_offsets[-1], 3, patch_size, patch_size),
+        dtype=torch.float32,
+        device=image_scale.device,
+    )
+
     groups = defaultdict(list)
     for idx, (image, config) in enumerate(zip(images, resize_configs)):
         padded_h = config["new_height"] + config["pad_height"]
@@ -376,63 +411,81 @@ def _gpu_preprocess_images(
         target_w = config["new_width"]
         groups[(target_h, target_w, padded_h, padded_w)].append((idx, image, config))
 
-    all_patches = [None] * n
-    all_grids = [None] * n
-
     for (target_h, target_w, padded_h, padded_w), group in groups.items():
         if len(group) == 1:
             idx, image, config = group[0]
-            patches = _process_single_image(
-                image,
-                config,
-                image_scale,
-                image_bias,
-                patch_size,
-                to_chw=to_chw,
-                post_resize=post_resize,
-                max_gpu_resize_pixels=max_gpu_resize_pixels,
-            )
-            all_patches[idx] = patches
-            all_grids[idx] = _grid_thw_from_resize_config(config, patch_size)
-        else:
-            # Bound the transient fp32 working set so a many-image request
-            # cannot exhaust the GPU that also holds weights and KV cache.
-            for sub_group in _byte_bounded_chunks(group, padded_h * padded_w):
-                indexed_images = [(idx, to_chw(image)) for idx, image, _ in sub_group]
-
-                # One NaViT target group can include several original resolutions.
-                # Batch only source-compatible images, which removes redundant
-                # bicubic launches for common multi-image requests without padding
-                # random-size inputs to a larger source resolution.
-                resized = _resize_images_by_source_shape(
-                    indexed_images, target_h, target_w, max_gpu_resize_pixels
-                )
-                if post_resize is not None:
-                    # Before the concat: a hook may change the channel count (K3
-                    # composites RGBA onto a background and returns RGB), and mixed
-                    # 3/4-channel sources cannot be concatenated first.
-                    resized = [post_resize(part) for part in resized]
-                batch = torch.cat(resized, dim=0)
-
-                T = 1
-                gh, gw = padded_h // patch_size, padded_w // patch_size
-                batch = normalize_and_patchify(
-                    batch,
+            pixel_values[patch_offsets[idx] : patch_offsets[idx + 1]] = (
+                _process_single_image(
+                    image,
+                    config,
                     image_scale,
                     image_bias,
                     patch_size,
-                    padded_h,
-                    padded_w,
+                    to_chw=to_chw,
+                    post_resize=post_resize,
+                    max_gpu_resize_pixels=max_gpu_resize_pixels,
                 )
+            )
+            continue
 
-                grid = (T, gh, gw)
-                for i, (idx, _, _) in enumerate(sub_group):
-                    all_patches[idx] = batch[i]
-                    all_grids[idx] = grid
+        # Bound the transient fp32 working set so a many-image request
+        # cannot exhaust the GPU that also holds weights and KV cache.
+        for sub_group in _byte_bounded_chunks(group, padded_h * padded_w):
+            indexed_images = [(idx, to_chw(image)) for idx, image, _ in sub_group]
 
-    pixel_values = torch.cat(all_patches, dim=0)
-    grid_thws = torch.tensor(all_grids, dtype=torch.int64)
-    return pixel_values, grid_thws
+            # One NaViT target group can include several original resolutions.
+            # Batch only source-compatible images, which removes redundant
+            # bicubic launches for common multi-image requests without padding
+            # random-size inputs to a larger source resolution.
+            resized = _resize_images_by_source_shape(
+                indexed_images,
+                target_h,
+                target_w,
+                max_gpu_resize_pixels=max_gpu_resize_pixels,
+            )
+            if post_resize is not None:
+                # Before the concat: a hook may change the channel count (K3
+                # composites RGBA onto a background and returns RGB), and mixed
+                # 3/4-channel sources cannot be concatenated first.
+                resized = [post_resize(part) for part in resized]
+            batch = torch.cat(resized, dim=0)
+            # _gpu_preprocess_bytes assumes the parts are freed before normalize,
+            # and that this sub-batch's patches are freed before the next one.
+            del resized
+            batch = normalize_and_patchify(
+                batch,
+                image_scale,
+                image_bias,
+                patch_size,
+                padded_h,
+                padded_w,
+            )
+            for i, (idx, _, _) in enumerate(sub_group):
+                pixel_values[patch_offsets[idx] : patch_offsets[idx + 1]] = batch[i]
+            del batch
+
+    return pixel_values, torch.tensor(grids, dtype=torch.int64)
+
+
+def _run_with_cpu_fallback(gpu_fn: Callable, cpu_fn: Callable, num_images: int):
+    """Run tokenizer-side GPU preprocessing, serving a GPU OOM from the CPU.
+
+    The tokenizer shares GPU 0 with the scheduler's static pools, so a large
+    request is retried once on the CPU path instead of failing.
+    """
+    try:
+        return gpu_fn()
+    except torch.OutOfMemoryError:
+        pass
+    # Outside the except block, so the traceback no longer holds the failed
+    # attempt's tensors and empty_cache() can return them.
+    logger.warning(
+        "GPU image preprocessing ran out of memory for %d images; "
+        "falling back to CPU preprocessing.",
+        num_images,
+    )
+    torch.cuda.empty_cache()
+    return cpu_fn()
 
 
 # ---------------------------------------------------------------------------
@@ -503,7 +556,11 @@ class KimiGPUProcessorWrapper:
         original_input_ids = kwargs.pop("sglang_original_input_ids", None)
 
         if images and not _FORCE_CPU_IMAGE_PREPROCESSING and torch.cuda.is_available():
-            return self._gpu_call(text, images, original_input_ids)
+            return _run_with_cpu_fallback(
+                lambda: self._gpu_call(text, images, original_input_ids),
+                lambda: self._cpu_call(text, images, original_input_ids, **kwargs),
+                len(images),
+            )
         return self._cpu_call(text, images, original_input_ids, **kwargs)
 
     def _prepare_input_ids(self, input_text, resize_configs, original_input_ids):

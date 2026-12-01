@@ -10,7 +10,6 @@ at load time.
 
 import asyncio
 import functools
-import logging
 import math
 import re
 from typing import Dict, List, Optional, Union
@@ -67,6 +66,7 @@ from sglang.srt.multimodal.processors.kimi_k25 import (
     _gpu_preprocess_images,
     _grid_thw_from_resize_config,
     _release_preprocess_cache,
+    _run_with_cpu_fallback,
     navit_resize_config,
 )
 from sglang.srt.multimodal.transport.cuda_ipc import (
@@ -74,8 +74,6 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
 )
 from sglang.srt.utils import is_cuda
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
-
-logger = logging.getLogger(__name__)
 
 
 def _encode_k3_special_tokens(tokenizer, text: str) -> list[int]:
@@ -246,7 +244,8 @@ def _preprocess_k3_video(
             image_bias,
             config.patch_size,
             to_chw=lambda frame: frame,
-            max_gpu_resize_pixels=_MAX_GPU_RESIZE_PIXELS,
+            # Decoded frames and the norm tensors stay on the CPU.
+            max_gpu_resize_pixels=None,
         )
         _, grid_h, grid_w = grids[0].tolist()
         timestamps.append(_format_k3_timestamp(chunk[0], video.avg_fps))
@@ -337,7 +336,11 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
         images = images or kwargs.pop("images", None)
         original_input_ids = kwargs.pop("sglang_original_input_ids", None)
         if images and torch.cuda.is_available():
-            return self._gpu_call(text, images, original_input_ids)
+            return _run_with_cpu_fallback(
+                lambda: self._gpu_call(text, images, original_input_ids),
+                lambda: self._cpu_call(text, images, original_input_ids, **kwargs),
+                len(images),
+            )
         return self._cpu_call(text, images, original_input_ids, **kwargs)
 
     def _gpu_call(self, text, images, original_input_ids=None):
@@ -464,44 +467,36 @@ class KimiK3GPUProcessorWrapper(KimiGPUProcessorWrapper):
             for width, height in image_sizes
         ]
 
-        pixel_values = None
-        if images and torch.cuda.is_available():
+        def gpu_features():
             image_scale, image_bias = self._get_gpu_norm_tensors()
-            gpu_oom = False
-            try:
-                pixel_values, grid_thws = _gpu_preprocess_images(
-                    images,
-                    resize_configs,
-                    image_scale,
-                    image_bias,
-                    self._patch_size,
-                    to_chw=_k3_to_cuda_chw,
-                    post_resize=lambda x: _fill_transparent_bg(
-                        x, self._transparent_bg_config
-                    ),
-                    max_gpu_resize_pixels=_MAX_GPU_RESIZE_PIXELS,
-                )
-                _release_preprocess_cache()
-            except torch.OutOfMemoryError:
-                gpu_oom = True
-            if gpu_oom:
-                # Outside the except block, so the failed attempt's tensors
-                # are no longer held by the traceback. The tokenizer shares
-                # GPU 0 with the scheduler's static pools; serve the request on
-                # the CPU path once instead of failing it.
-                logger.warning(
-                    "Kimi-K3 GPU image preprocessing ran out of memory for "
-                    "%d images; falling back to CPU preprocessing.",
-                    len(images),
-                )
-                torch.cuda.empty_cache()
-        if pixel_values is None:
+            features = _gpu_preprocess_images(
+                images,
+                resize_configs,
+                image_scale,
+                image_bias,
+                self._patch_size,
+                to_chw=_k3_to_cuda_chw,
+                post_resize=lambda x: _fill_transparent_bg(
+                    x, self._transparent_bg_config
+                ),
+                max_gpu_resize_pixels=_MAX_GPU_RESIZE_PIXELS,
+            )
+            _release_preprocess_cache()
+            return features
+
+        def cpu_features():
             # The checkpoint CPU processor couples prompt composition with media
             # preprocessing. A synthetic prompt keeps that API but is discarded;
             # image features and grids are independent of its text.
             output = self._cpu_call(self._image_token * len(images), images)
-            pixel_values = output["pixel_values"]
-            grid_thws = output["image_grid_thw"]
+            return output["pixel_values"], output["image_grid_thw"]
+
+        if images and torch.cuda.is_available():
+            pixel_values, grid_thws = _run_with_cpu_fallback(
+                gpu_features, cpu_features, len(images)
+            )
+        else:
+            pixel_values, grid_thws = cpu_features()
 
         grids = [tuple(int(value) for value in grid) for grid in grid_thws.tolist()]
         patch_counts = [math.prod(grid) for grid in grids]
