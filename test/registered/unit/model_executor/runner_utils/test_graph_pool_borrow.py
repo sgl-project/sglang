@@ -20,7 +20,6 @@ from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
 from sglang.srt.model_executor.runner_utils import pool
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.speculative import dflash_utils, dflash_worker_v2, eagle_utils
 from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -188,12 +187,6 @@ class TestGraphPoolBorrow(CustomTestCase):
             sampling_info=sampling_info,
             forward_mode=SimpleNamespace(is_idle=lambda: False),
         )
-        verify = VerifyStep(
-            batch=batch,
-            facts=sampling_info.facts,
-            watermark=None,
-            watermark_full_mask=True,
-        )
         logits_output = SimpleNamespace(
             next_token_logits=torch.randn((2, 8)),
             next_token_logits_vocab_shard=None,
@@ -221,10 +214,11 @@ class TestGraphPoolBorrow(CustomTestCase):
         ):
             predict, accept_lens, accept_index = eagle_utils.eagle_sample(
                 verify_input,
-                verify,
+                batch,
                 logits_output,
                 logits_output.next_token_logits,
                 sampling_info,
+                watermark=False,
             )
 
         borrow_graph_pool.assert_not_called()

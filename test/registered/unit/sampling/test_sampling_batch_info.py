@@ -169,10 +169,9 @@ class TestSamplingPipelineOrder(CustomTestCase):
         )
 
     def test_verify_runs_the_watermark_before_the_custom_processor(self):
-        """Verify probes the target's logits, also without a host tree, then runs
-        sampling's order; the custom processor, with the rows' draft prefixes,
-        and sanitize also process the unwatermarked logits the watermark keeps
-        for the logprobs."""
+        """Verify probes the target's logits, then runs sampling's order; the
+        custom processor, with the rows' draft prefixes, and sanitize also
+        process the unwatermarked logits the watermark keeps for the logprobs."""
         events = []
         logits = torch.zeros(2, 4)
         watermarked = torch.zeros(2, 4)
@@ -189,13 +188,13 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 ),
                 req_pool_indices=None,
                 return_logprob=False,
+                forward_mode=SimpleNamespace(is_idle=lambda: False),
             ),
             facts=SamplingFacts(custom_logit_processor=True),
             watermark=SimpleNamespace(
                 apply=apply_watermark, request_filtered_rows=None
             ),
             watermark_full_mask=True,
-            row_prefixes=row_prefixes,
         )
 
         module = "sglang.srt.sampling.sampling_pipeline"
@@ -225,12 +224,14 @@ class TestSamplingPipelineOrder(CustomTestCase):
                 ),
             ),
         ):
-            step.build_row_inputs(
-                None,
-                logits_output=SimpleNamespace(next_token_logits=logits),
+            verify_logits, _ = step.adjust(
+                SimpleNamespace(
+                    next_token_logits=logits, gather_vocab_shard=lambda: logits
+                ),
+                host_tree=SimpleNamespace(row_prefixes=lambda: row_prefixes),
                 barrier=None,
+                draft_tokens=torch.zeros(1, 2, dtype=torch.long),
             )
-            verify_logits, _ = step.adjust(logits, torch.zeros(1, 2, dtype=torch.long))
 
         self.assertIs(verify_logits, watermarked)
         self.assertEqual(
