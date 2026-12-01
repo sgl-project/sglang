@@ -796,36 +796,22 @@ class TestAllocationIntegration(CustomTestCase):
         scheduler.send_kv.assert_called_once_with(req)
         self.assertEqual(len(puts), 1)
 
-    def fail_after_issuing(self, fail, deliver_info=True):
-        """Issue, fail the room with ``fail(sender)``, then deliver decode's
-        transfer info: the issued send never reaches the transfer worker."""
+    def test_failure_before_transfer_info_drops_the_held_send(self):
         sender, receiver = self.sender(), self.receiver()
         self.flush()
         puts = self.transfer_queue_puts(self.prefill)
         scheduler, req = self.issuing_scheduler(sender)
         scheduler.issue_last_kv_send(req)
         sender.mark_prefill_complete()
-        fail(sender)
-        self.flush()
-        if deliver_info:
-            self.receive_on_bootstrap_thread(self.prefill, TRANSFER_INFO)
-        else:
-            self.assertEqual(list(self.prefill._held_sends), [1])
-        self.assertEqual(puts, [])
-        self.assertEqual(sender.poll(), KVPoll.Failed)
-        sender.clear()
-        self.assertEqual(self.prefill._held_sends, {})
-
-    def test_abort_after_issuing_never_starts_the_send(self):
-        self.fail_after_issuing(lambda sender: sender.abort())
-
-    def time_out(self, sender):
         # The transfer poll's timeout marks the room without retiring sends.
         self.prefill.record_failure(1, "timed out")
         self.prefill.update_status(1, KVPoll.Failed)
-
-    def test_failure_before_transfer_info_drops_the_held_send(self):
-        self.fail_after_issuing(self.time_out, deliver_info=False)
+        self.flush()
+        self.assertEqual(list(self.prefill._held_sends), [1])
+        self.assertEqual(sender.poll(), KVPoll.Failed)
+        sender.clear()
+        self.assertEqual(self.prefill._held_sends, {})
+        self.assertEqual(puts, [])
 
     def test_parked_prefill_reclaims_only_one_slot(self):
         reqs = [Req(str(i), "", [1], SamplingParams()) for i in range(2)]

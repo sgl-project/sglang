@@ -4053,8 +4053,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 
     def hold_sends_until_transfer_info(self, room: int) -> None:
         """Hold the room's next sends until decode's transfer info is complete
-        (scheduler thread). Only a parked request's last send, issued at its
-        prefill result, is held: the event queues it, not the transfer poll."""
+        (scheduler thread). Only a parked request's last send is held."""
         with self._status_lock:
             if self.request_status.get(room, KVPoll.Failed) == KVPoll.Failed:
                 return

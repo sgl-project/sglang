@@ -200,8 +200,7 @@ class BaseKVManager(ABC):
 
 
 class BaseKVSender(ABC):
-    # Whether sends issued before decode's transfer info is complete can be
-    # held until it is (hold_sends_until_transfer_info).
+    # Implements hold_sends_until_transfer_info.
     supports_held_sends = False
 
     @abstractmethod

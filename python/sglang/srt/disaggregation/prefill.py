@@ -1779,11 +1779,10 @@ class SchedulerDisaggregationPrefillMixin:
 
     def issue_last_kv_send(self: Scheduler, req: Req) -> None:
         """Issue a parked request's last send before decode's transfer info
-        arrives: the KV manager holds it and queues it on that event, and the
-        transfer poll only finishes the bootstrap. Decode keeps no radix cache
-        under prefill_complete, so it holds no prefix. Finalize's second
-        checkpoint is not needed: no prefill cache here is write-through, so the
-        result's checkpoint already published this KV."""
+        arrives; the KV manager holds it and queues it on that event. Decode
+        keeps no radix cache under prefill_complete, so it holds no prefix.
+        Finalize's second checkpoint is not needed: no prefill cache here is
+        write-through, so the result's checkpoint already published this KV."""
         req.disagg_kv_sender.hold_sends_until_transfer_info()
         self.disagg_prefill_bootstrap_queue.init_sender(req, decode_prefix_len=0)
         self.send_kv(req)

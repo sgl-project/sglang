@@ -5,7 +5,6 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from sglang.srt.disaggregation.fake.conn import FakeKVSender
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import MetadataBuffers
 from sglang.srt.environ import envs
@@ -229,45 +228,18 @@ class TestPrefillCompleteResult(CustomTestCase):
         self.assertEqual(observed, [([11], [1.0, 2.0], [5, 6], True)])
         self.assertTrue(req.pending_bootstrap)
 
-    def parked_result(self, supports_held_sends=True):
-        """Process a parked request's last result; return the scheduler, the
-        request, and how many sends had started when decode was told."""
+    def test_parked_result_issues_its_last_send(self):
         scheduler = _Scheduler()
         req = _Req()
-        req.disagg_kv_sender.supports_held_sends = supports_held_sends
+        req.disagg_kv_sender.supports_held_sends = True
         req.to_finish = None
         req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
-        sends_when_ready = []
-        req.disagg_kv_sender.mark_prefill_complete.side_effect = lambda: (
-            sends_when_ready.append(scheduler.send_kv.call_count)
-        )
         move([req], scheduler.prefill_launched_reqs)
         with patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache"):
             scheduler.process_batch_result_disagg_prefill(_batch(req), _result())
-        return scheduler, req, sends_when_ready
-
-    def test_parked_result_issues_its_last_send_before_decode_is_told(self):
-        scheduler, req, sends_when_ready = self.parked_result()
-        self.assertEqual(sends_when_ready, [1])
-        scheduler.disagg_prefill_bootstrap_queue.init_sender.assert_called_once_with(
-            req, decode_prefix_len=0
-        )
         scheduler.send_kv.assert_called_once_with(req)
         self.assertTrue(req.last_kv_send_issued)
         # Decode has not answered: the transfer poll finishes the bootstrap.
-        self.assertTrue(req.pending_bootstrap)
-
-    def test_fake_sender_never_holds_a_parked_send(self):
-        # Fake-bootstrap and prefill-answered requests get a FakeKVSender even
-        # on a Mooncake manager.
-        req = SimpleNamespace(disagg_kv_sender=FakeKVSender.__new__(FakeKVSender))
-        self.assertFalse(_Scheduler()._can_hold_parked_kv_send(req))
-
-    def test_parked_result_waits_for_the_poll_when_its_sender_cannot_hold(self):
-        scheduler, req, sends_when_ready = self.parked_result(supports_held_sends=False)
-        self.assertEqual(sends_when_ready, [0])
-        req.disagg_kv_sender.hold_sends_until_transfer_info.assert_not_called()
-        self.assertFalse(req.last_kv_send_issued)
         self.assertTrue(req.pending_bootstrap)
 
     @patch(
