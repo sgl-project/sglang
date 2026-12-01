@@ -465,6 +465,27 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
             scheduler._cancellation_retirements["operation-a"].status, None
         )
 
+    def test_retirement_waits_for_sampling_penalty_slot(self):
+        scheduler = self._scheduler()
+        req = self._req(scheduler)
+        req.sampling_params.frequency_penalty = 1.0
+        penalties = scheduler.sampling_params_pool.penalty_status_pool
+        penalties.alloc([req])
+        self.assertIsNotNone(req.penalty_index)
+        move([req], scheduler.waiting_queue)
+
+        # Delay just this owner's release while the normal abort releases KV.
+        with patch.object(penalties, "free") as held:
+            self._cancel(scheduler, req)
+        held.assert_called_once_with(req)
+        self.assertTrue(req.kv.is_kv_released)
+        self.assertIsNone(scheduler._cancellation_retirements["operation-a"].status)
+        penalties.free(req)
+        scheduler._check_cancellation_retirements()
+        self.assertEqual(
+            scheduler._cancellation_retirements["operation-a"].status, "retired"
+        )
+
     def test_completed_receipt_poll_does_not_scan_operation_table(self):
         scheduler = self._scheduler()
         req = self._req(scheduler)
@@ -739,7 +760,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
 
         replacement = self._req(scheduler, rid=target.rid, instance="replacement")
         move([replacement], scheduler.waiting_queue)
-        entry.next_retry_at = 0.0
+        scheduler._schedule_cancellation_retirement_retry(entry, 0)
         scheduler._check_cancellation_retirements()
 
         self.assertEqual(len(self.outputs), 1)

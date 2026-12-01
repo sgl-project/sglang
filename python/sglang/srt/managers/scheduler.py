@@ -7235,7 +7235,9 @@ class Scheduler(
             return
 
         req = self._find_cancellation_retirement_target(
-            target_rid, recv_req.request_instance_id, native=recv_req.target_rid is not None
+            target_rid,
+            recv_req.request_instance_id,
+            native=recv_req.target_rid is not None,
         )
         if req is None:
             self._complete_cancellation_retirement(
