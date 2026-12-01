@@ -301,7 +301,6 @@ class VerifyStep(msgspec.Struct):
     from the draft tree, built after the target forward launches."""
 
     batch: ScheduleBatch
-    # The batch's facts; the provider's stock verifier builds them from its view.
     facts: SamplingFacts
     watermark: Optional[VerifyWatermark]
     watermark_full_mask: bool
