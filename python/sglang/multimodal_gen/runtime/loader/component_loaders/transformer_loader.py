@@ -523,8 +523,11 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
             and not use_fsdp
             and local_torch_device.type == "cuda"
             and runtime_quant_config is not None
-            and runtime_quant_config.get_name() in ("fp8", "mxfp8")
-            and not runtime_quant_config.is_checkpoint_fp8_serialized
+            and all(
+                config.get_name() in ("fp8", "mxfp8")
+                and not config.is_checkpoint_fp8_serialized
+                for config in quant_sub_configs(runtime_quant_config)
+            )
         ):
             layerwise_postprocess_device = local_torch_device
         checkpoint_load_device = (

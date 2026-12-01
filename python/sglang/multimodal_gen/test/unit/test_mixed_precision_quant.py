@@ -138,6 +138,40 @@ class TestMixedPrecisionRouting(unittest.TestCase):
         self.assertIsNone(config.get_quant_method(layer, "blocks.5.to_q"))
 
 
+class TestResolvedPlanCounts(unittest.TestCase):
+    def test_rule_counts_layers_its_format_keeps_unquantized(self):
+        """A rule whose layers stay in BF16 still matched them."""
+        from sglang.multimodal_gen.runtime.layers.linear import (
+            UnquantizedLinearMethod,
+        )
+
+        config = _build_config(
+            "mxfp4",
+            [
+                PrecisionRule(pattern="proj_out", format="fp8"),
+                PrecisionRule(pattern="blocks.9", format="fp8"),
+            ],
+        )
+        sub_config = config._configs["fp8"]
+        sub_config.get_quant_method = lambda layer, prefix: UnquantizedLinearMethod()
+        layer = torch.nn.Linear(8, 8)
+
+        with patch(
+            "sglang.multimodal_gen.runtime.layers.linear.LinearBase", torch.nn.Linear
+        ):
+            config.get_quant_method(layer, "proj_out")
+        with self.assertLogs(
+            "sglang.multimodal_gen.runtime.layers.quantization.mixed_precision"
+        ) as logs:
+            config.log_resolved_plan()
+
+        output = "\n".join(logs.output)
+        self.assertIn("proj_out -> fp8 (1 layers, 1 kept unquantized)", output)
+        self.assertIn(
+            "No layer matched these --quantization-overrides patterns: blocks.9", output
+        )
+
+
 class TestFusedLayerRouting(unittest.TestCase):
     _FUSED = {"to_qkv": ["to_q", "to_k", "to_v"]}
 
@@ -162,6 +196,26 @@ class TestFusedLayerRouting(unittest.TestCase):
 
         self.assertEqual("fp8", config.format_for("blocks.3.attn.to_qkv"))
         self.assertEqual("mxfp4", config.format_for("blocks.3.attn.to_out"))
+
+    def test_plain_pattern_naming_the_fused_layer_claims_it(self):
+        for pattern in ("attn.to_qkv", "blocks.3.attn.to_qkv"):
+            with self.subTest(pattern=pattern):
+                config = self._fused_config(pattern)
+
+                self.assertEqual("fp8", config.format_for("blocks.3.attn.to_qkv"))
+                self.assertEqual("mxfp4", config.format_for("blocks.3.attn.to_out"))
+
+    def test_plain_pattern_naming_the_fused_shards_claims_it(self):
+        config = self._fused_config("blocks.3.attn")
+
+        self.assertEqual("fp8", config.format_for("blocks.3.attn.to_qkv"))
+        self.assertEqual("mxfp4", config.format_for("blocks.4.attn.to_qkv"))
+
+    def test_plain_pattern_claiming_some_shards_is_refused(self):
+        config = self._fused_config("attn.to_q")
+
+        with self.assertRaisesRegex(ValueError, "--quantization-overrides pattern"):
+            config.format_for("blocks.3.attn.to_qkv")
 
     def test_glob_uses_the_fallback_shards_without_a_model_mapping(self):
         """A model with no mapping still fuses qkv_proj; globs resolve it
@@ -211,6 +265,17 @@ class TestServerArgsValidation(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "must name an online"):
             server_args._normalize_quantization_overrides()
+
+    def test_malformed_overrides_are_rejected(self):
+        for entry in ("blocks.0", "=fp8", "blocks.0=fp4"):
+            server_args = self._server_args(
+                quantization="mxfp4", quantization_overrides=[entry]
+            )
+            with (
+                self.subTest(entry=entry),
+                self.assertRaisesRegex(ValueError, "--quantization-overrides"),
+            ):
+                server_args._normalize_quantization_overrides()
 
     def test_absent_overrides_normalize_to_none(self):
         server_args = self._server_args(quantization=None, quantization_overrides=[])

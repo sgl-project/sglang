@@ -3752,6 +3752,9 @@ class ServerArgs(DisaggServerArgsMixin):
         from sglang.multimodal_gen.runtime.layers.quantization import (
             ONLINE_QUANTIZATION_METHODS,
         )
+        from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
+            parse_precision_rules,
+        )
 
         if not self.quantization_overrides:
             self.quantization_overrides = None
@@ -3772,6 +3775,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 "--quantization-overrides; online formats are "
                 + ", ".join(sorted(ONLINE_QUANTIZATION_METHODS))
             )
+        # Reject malformed rules here, before any component starts to load.
+        parse_precision_rules(entries, supported_formats=ONLINE_QUANTIZATION_METHODS)
         self.quantization_overrides = entries
 
     @staticmethod

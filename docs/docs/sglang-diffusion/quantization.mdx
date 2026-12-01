@@ -554,9 +554,10 @@ prefix, which is how a rule names a leaf across every block
 
 Some models fuse projections that the checkpoint stores separately, such as
 `to_q`, `to_k` and `to_v` into one `to_qkv` layer on Qwen-Image and FLUX.2. A
-glob claims the fused layer when it matches its own name (`'*.attn.to_qkv'`) or
-every one of its shards (`'*.attn.to_[qkv]'`). A fused layer takes one format,
-so a glob that matches only some of its shards (`'*.attn.to_q'`) is rejected.
+pattern claims the fused layer when it matches its own name (`attn.to_qkv` or
+`'*.attn.to_qkv'`) or every one of its shards (`'*.attn.to_[qkv]'`). A fused
+layer takes one format, so a pattern that matches only some of its shards
+(`attn.to_q` or `'*.attn.to_q'`) is rejected.
 
 Entries are tried in order and the first match wins, so a specific rule placed
 ahead of a broader one overrides it. A layer no rule claims takes the
@@ -566,7 +567,10 @@ rule.
 Both sides must be formats quantized after load (`fp8`, `mxfp4`,
 `convrot_int8`), because a pre-quantized checkpoint fixes each tensor's format
 on disk. The resolved plan is logged once per component after the model is
-built, including a warning for any pattern no layer matched.
+built. It counts the layers each rule claimed, including those the routed
+format keeps in BF16 (ignored layers, or layers too small for the format), and
+warns about any pattern no layer matched. Malformed entries are rejected when
+the arguments are parsed.
 
 ## Transformers-managed Quantized Components
 

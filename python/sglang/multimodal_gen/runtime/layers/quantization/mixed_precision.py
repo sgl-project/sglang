@@ -10,8 +10,8 @@ A rule is ``<pattern>=<format>``. Patterns match against the layer prefix
 (``blocks.12.ffn.fc_out``): a pattern without a glob character matches on
 dotted path boundaries, the match ``--quantization-ignored-layers`` uses, and
 a pattern holding ``*``, ``?`` or ``[`` is matched as a glob against the whole
-prefix. A glob claims a fused layer (``to_qkv``) when it claims every shard of
-it (``to_q``, ``to_k``, ``to_v``). Rules are tried in order and the first match
+prefix. A pattern claims a fused layer (``to_qkv``) when it names the fused
+layer itself or claims every shard of it (``to_q``, ``to_k``, ``to_v``). Rules are tried in order and the first match
 wins, so an explicit rule placed ahead of a broader one overrides it. A layer
 no rule claims takes the base format, and an ignored layer stays unquantized
 whichever rule claims it.
@@ -35,6 +35,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
 )
 from sglang.srt.layers.quantization.utils import (
     _FALLBACK_FUSED_SHARDS,
+    _module_path_match,
     is_layer_skipped,
 )
 
@@ -88,10 +89,31 @@ def _glob_matches(
     return shard_hits.pop()
 
 
+def _path_matches(
+    pattern: str, prefix: str, fused_mapping: dict[str, list[str]]
+) -> bool:
+    """Match a plain pattern on dotted path boundaries.
+
+    The pattern can name the layer itself, which for a fused layer is the name
+    only the built model has (``attn.to_qkv``), or the checkpoint shards of a
+    fused layer (``attn.to_q``, ``attn.to_k``, ``attn.to_v``).
+    """
+    if _module_path_match(pattern, prefix):
+        return True
+    try:
+        return is_layer_skipped(prefix, [pattern], fused_mapping=fused_mapping)
+    except ValueError as error:
+        raise ValueError(
+            f"--quantization-overrides pattern {pattern!r} matches some but not "
+            f"all shards of the fused layer {prefix}; all shards of a fused "
+            "layer must take the same format"
+        ) from error
+
+
 def _matches(pattern: str, prefix: str, fused_mapping: dict[str, list[str]]) -> bool:
     if _is_glob(pattern):
         return _glob_matches(pattern, prefix, fused_mapping)
-    return is_layer_skipped(prefix, [pattern], fused_mapping=fused_mapping)
+    return _path_matches(pattern, prefix, fused_mapping)
 
 
 def parse_precision_rules(
@@ -150,7 +172,10 @@ class MixedPrecisionConfig(QuantizationConfig):
         }
         self.packed_modules_mapping = packed_modules_mapping or {}
         self._layer_formats: Counter[str] = Counter()
+        # Linear layers each rule claimed, and how many of them the routed
+        # sub-config kept unquantized (ignored layers, format size limits).
         self._rule_hits: Counter[int] = Counter()
+        self._rule_unquantized: Counter[int] = Counter()
 
     @property
     def packed_modules_mapping(self) -> dict[str, list[str]]:
@@ -225,12 +250,12 @@ class MixedPrecisionConfig(QuantizationConfig):
         format_name, rule_index = self._resolve(prefix)
         method = self._configs[format_name].get_quant_method(layer, prefix)
         if isinstance(layer, LinearBase):
-            if isinstance(method, UnquantizedLinearMethod):
-                self._layer_formats["unquantized"] += 1
-            else:
-                self._layer_formats[format_name] += 1
-                if rule_index is not None:
-                    self._rule_hits[rule_index] += 1
+            unquantized = isinstance(method, UnquantizedLinearMethod)
+            self._layer_formats["unquantized" if unquantized else format_name] += 1
+            if rule_index is not None:
+                self._rule_hits[rule_index] += 1
+                if unquantized:
+                    self._rule_unquantized[rule_index] += 1
         return method
 
     def supports_input_partition(
@@ -261,11 +286,13 @@ class MixedPrecisionConfig(QuantizationConfig):
             breakdown or "none",
         )
         for index, rule in enumerate(self.rules):
+            kept = self._rule_unquantized[index]
             logger.info(
-                "  %s -> %s (%d layers)",
+                "  %s -> %s (%d layers%s)",
                 rule.pattern,
                 rule.format,
                 self._rule_hits[index],
+                f", {kept} kept unquantized" if kept else "",
             )
         unmatched = sorted(
             {
