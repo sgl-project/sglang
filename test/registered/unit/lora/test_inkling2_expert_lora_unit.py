@@ -14,11 +14,16 @@ import torch
 from torch import nn
 
 import sglang.srt.models.inkling_common.inkling2_lora as inkling2_lora
+import sglang.srt.models.inkling_common.inkling2_moe as inkling2_moe
 from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
 from sglang.srt.models.inkling_common.inkling2_lora import Inkling2ExpertsWithLoRA
-from sglang.srt.models.inkling_common.inkling2_moe import Inkling2Experts, RoutedOutput
+from sglang.srt.models.inkling_common.inkling2_moe import (
+    Inkling2Experts,
+    Inkling2MoE,
+    RoutedOutput,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kernels import inkling2_lora_reference as ref
 
@@ -315,6 +320,23 @@ def test_routed_rows_are_combined_before_the_per_token_delta():
     assert out.top_k == 0 and out.src2dst is None
     want = ref.unweighted_post_reorder(rows, src2dst, top_k).float() + 1
     torch.testing.assert_close(out.rows.float(), want)
+
+
+def test_moe_forward_runs_the_lora_wrapper():
+    """Inkling2MoE.forward with the wrapper installed: the dispatch before the experts
+    call must not read Inkling2Experts-only attributes (uses_hip_path) from it."""
+    tensors = _miles_tensors()
+    x, ids, weights = _batch()
+    wrapper = _wrapper(torch.zeros(x.shape[0], dtype=torch.int32))
+    _install(wrapper, _pool(_adapter(tensors), module=wrapper))
+    moe = Inkling2MoE.__new__(Inkling2MoE)
+    nn.Module.__init__(moe)
+    moe.experts, moe.gate = wrapper, lambda _: (weights, ids)
+    parallel = SimpleNamespace(moe_tp_size=1)
+    with mock.patch.object(inkling2_moe, "get_parallel", return_value=parallel):
+        out = moe.forward(x)
+    torch.testing.assert_close(out, wrapper(x, weights, ids))
+    assert out.float().abs().sum() > 0
 
 
 def test_unhooked_expert_kernels_reject_lora():

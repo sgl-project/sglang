@@ -1479,7 +1479,8 @@ class Inkling2MoE(nn.Module):
         With total_tokens, x holds only local_input_rows(total_tokens, combine)."""
         if x.shape[0] == 0:
             return x
-        if self.experts.uses_hip_path():
+        # The LoRA wrapper is not an Inkling2Experts and has no ROCm path.
+        if not self._has_lora() and self.experts.uses_hip_path():
             from sglang.srt.models.inkling_common.inkling2_moe_hip import moe_forward
 
             return moe_forward(self, x, combine)
