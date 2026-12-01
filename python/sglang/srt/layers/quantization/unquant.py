@@ -274,6 +274,13 @@ def _ppu_gemm_nt_bf16(A: torch.Tensor, B: torch.Tensor, C: torch.Tensor) -> None
     deep_gemm_wrapper.gemm_nt_bf16bf16bf16(A, B, C)
 
 
+@register_custom_op(mutates_args=["C"], fake_impl=_ppu_gemm_nt_bf16_fake)
+def _ppu_decode_router_gemm_nt_bf16(
+    A: torch.Tensor, B: torch.Tensor, C: torch.Tensor
+) -> None:
+    deep_gemm_wrapper.gemm_nt_bf16bf16bf16(A, B, C, warmup_m_list=tuple(range(2, 33)))
+
+
 # Counters used as evidence for the DeepGEMM bf16 dense route:
 #   hit      - the DeepGEMM kernel was called successfully
 #   fallback - the switch is on but the shape/dtype gate did not match; every
@@ -287,7 +294,9 @@ def _ppu_bf16_dense_stats():
     )
 
 
-def _ppu_bf16_dense_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def _ppu_bf16_dense_linear(
+    x: torch.Tensor, weight: torch.Tensor, *, decode_only: bool = False
+) -> torch.Tensor:
     # `bias` is deliberately not accepted: the gate only routes bias-free
     # layers so the GEMM result is the final result.
     x_shapes = x.shape
@@ -300,7 +309,10 @@ def _ppu_bf16_dense_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
         )
     out = torch.empty((m, weight.shape[0]), dtype=torch.bfloat16, device=x.device)
     try:
-        _ppu_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
+        if decode_only:
+            _ppu_decode_router_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
+        else:
+            _ppu_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
     except Exception as exc:  # noqa: BLE001
         # Never take the server down on an opt-in path: count it, log once with
         # the failing shape, and serve this layer from acblas instead.
@@ -1238,9 +1250,20 @@ class UnquantizedLinearMethod(LinearMethodBase):
 
         # PPU: route K-major BF16 dense GEMM to DeepGEMM only when the switch
         # is explicitly enabled; everything else keeps the acblas path below.
-        if _ppu_bf16_dense_enabled():
+        layer_opt_in = (
+            not torch.compiler.is_compiling()
+            and get_bf16_gemm_backend().is_auto()
+            and _PPU_BF16_DENSE_DEVICE_SM == 89
+            and getattr(layer, "_ppu_decode_small_bf16", False)
+            and x.ndim == 2
+            and 1 < x.shape[0] <= 32
+            and tuple(layer.weight.shape) == (512, 2560)
+            and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+            and not is_batch_invariant_mode_enabled()
+        )
+        if _ppu_bf16_dense_enabled() or layer_opt_in:
             if _is_k_major_bf16_dense(x, layer.weight, bias):
-                return _ppu_bf16_dense_linear(x, layer.weight)
+                return _ppu_bf16_dense_linear(x, layer.weight, decode_only=layer_opt_in)
             _ppu_bf16_dense_stats()["fallback"] += 1
 
         if bias is not None:

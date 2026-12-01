@@ -22,6 +22,15 @@ _HIP = frozenset({CapabilityRequirement.HIP})
 
 register_kernel(
     KernelSpec(
+        op="moe.sigmoid_gate_mul_add_bf16",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.shared_gate_finalize:sigmoid_gate_mul_add_bf16",
+        capabilities=CUDA_ONLY | _HIP,
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="moe.mask_topk_ids_to_int64",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.moe.dsv4:mask_topk_ids_to_int64",

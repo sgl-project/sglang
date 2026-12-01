@@ -411,6 +411,8 @@ def gemm_nt_bf16bf16bf16(
     rhs: torch.Tensor,
     out: torch.Tensor,
     configs: Tuple = None,
+    *,
+    warmup_m_list: Optional[Tuple[int, ...]] = None,
 ):
     # Dense BF16 GEMM with K-major (nt) operands only: both lhs [m, k] and
     # rhs [n, k] must be contiguous bf16, and `out` must be bf16. The FP32-out
@@ -424,7 +426,10 @@ def gemm_nt_bf16bf16bf16(
         return
 
     kernel_type = compile_utils.DeepGemmKernelType.GEMM_NT_BF16BF16BF16
-    with compile_utils.deep_gemm_execution_hook(m, n, k, 1, kernel_type):
+    warmup_kwargs = {} if warmup_m_list is None else {"m_list": warmup_m_list}
+    with compile_utils.deep_gemm_execution_hook(
+        m, n, k, 1, kernel_type, **warmup_kwargs
+    ):
         if configs is None:
             deep_gemm.bf16_gemm_nt(lhs, rhs, out)
         else:

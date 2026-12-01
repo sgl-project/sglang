@@ -207,12 +207,18 @@ def _maybe_compile_deep_gemm_one_type_all(
     n: int,
     k: int,
     num_groups: int,
+    *,
+    m_list: Tuple[int, ...] | None = None,
     **executor_kwargs,
 ) -> None:
     global _INITIALIZATION_DICT
     global _BUILTIN_M_LIST
 
     query_key = (kernel_type, n, k, num_groups)
+    if m_list is not None:
+        assert m_list and all(m > 0 for m in m_list), "warmup rows must be positive"
+        # A bounded router warmup must not mark the generic dense sweep complete.
+        query_key += (("m_list", m_list),)
     if executor_kwargs:
         # W4A8 dispatch layouts affect compilation independently of N/K/E.
         query_key += (tuple(sorted(executor_kwargs.items())),)
@@ -238,7 +244,8 @@ def _maybe_compile_deep_gemm_one_type_all(
 
         logger.info(
             f"Try DeepGEMM JIT Compiling for "
-            f"<{kernel_type.name}> N={n}, K={k}, num_groups={num_groups} with all Ms."
+            f"<{kernel_type.name}> N={n}, K={k}, num_groups={num_groups} "
+            f"with {len(_BUILTIN_M_LIST) if m_list is None else len(m_list)} M values."
             f"{' It only takes a little time (typically 1 sec) if you have run `python3 -m sglang.compile_deep_gemm`. ' if not _IN_PRECOMPILE_STAGE else ''}"
         )
 
@@ -248,7 +255,7 @@ def _maybe_compile_deep_gemm_one_type_all(
                 n=n,
                 k=k,
                 num_groups=num_groups,
-                m_list=_BUILTIN_M_LIST,
+                m_list=_BUILTIN_M_LIST if m_list is None else list(m_list),
                 **executor_kwargs,
             )
 
