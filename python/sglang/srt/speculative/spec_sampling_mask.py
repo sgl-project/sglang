@@ -14,7 +14,7 @@ from sglang.srt.speculative.dflash_utils import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 

@@ -13,7 +13,7 @@ from torch import Tensor
 if TYPE_CHECKING:
     from sglang.srt.arg_groups.fields.exec_ import ExecFeatures
     from sglang.srt.arg_groups.model_override_base import ResolvingConfig
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.sampling.sampling_params import SamplingParams
@@ -21,8 +21,10 @@ if TYPE_CHECKING:
 
 
 class WatermarkRows(Protocol):
-    """One step's per-row watermark policy, built by the scheduler at each
-    launch from the step's rows of ``SamplingParamsPool``.
+    """One step's per-row watermark policy, built by the scheduler from the
+    step's rows of ``SamplingParamsPool``. A running batch's decode launches
+    share one (``DecodeRows``), so it holds no per-launch state and its tensors
+    are never edited in place.
 
     Exists only if at least one row is a candidate (enabled and top_k > 1); the
     batch carries None otherwise. Only the algorithm's own engine reads its
