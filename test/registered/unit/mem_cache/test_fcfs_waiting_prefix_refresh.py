@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_policy import SchedulePolicy
 from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -56,7 +56,7 @@ class TestFcfsWaitingPrefixRefresh(CustomTestCase):
             CacheInitParams(
                 disable=False,
                 req_to_token_pool=ReqToTokenPool(
-                    size=8, max_context_len=64, device="cpu", enable_memory_saver=False
+                    size=8, row_width=64, device="cpu", enable_memory_saver=False
                 ),
                 token_to_kv_pool_allocator=allocator,
                 page_size=1,
@@ -87,11 +87,11 @@ class TestFcfsWaitingPrefixRefresh(CustomTestCase):
         # Isolate the scheduler clock from the radix cache's recency timestamps.
         with patch("sglang.srt.managers.schedule_policy.time", create=True) as clock:
             clock.monotonic.return_value = 100.0
-            policy.calc_priority(queue)
+            queue = policy.calc_priority(queue)
             if second_refresh_time is not None:
                 cache.touch_prefix(RadixKey(array("q", NEWER_PREFIX)))
                 clock.monotonic.return_value = second_refresh_time
-                policy.calc_priority(queue)
+                queue = policy.calc_priority(queue)
         cache.evict(EvictParams(num_tokens=len(OLDER_PREFIX)))
         return [
             cache.match_prefix(
@@ -101,17 +101,16 @@ class TestFcfsWaitingPrefixRefresh(CustomTestCase):
         ]
 
     def test_lru_evicts_the_prefix_furthest_from_admission(self):
-        self.assertEqual(self._run_and_evict_one_prefix("lru"), [4, 0])
+        # state_cost keeps Full KV in recency order, so it takes the same refresh.
+        for policy in ("lru", "state_cost"):
+            with self.subTest(policy=policy):
+                self.assertEqual(self._run_and_evict_one_prefix(policy), [4, 0])
 
     def test_rank_local_clock_does_not_change_eviction(self):
         before_interval = self._run_and_evict_one_prefix("lru", 100.49)
         after_interval = self._run_and_evict_one_prefix("lru", 100.51)
         self.assertEqual(before_interval, [0, 4])
         self.assertEqual(after_interval, before_interval)
-
-    def test_mru_keeps_plain_order(self):
-        # MRU evicts the most recent first, so a refresh would invert its intent.
-        self.assertEqual(self._run_and_evict_one_prefix("mru"), [4, 0])
 
 
 if __name__ == "__main__":

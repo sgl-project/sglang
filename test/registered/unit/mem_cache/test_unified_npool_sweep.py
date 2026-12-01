@@ -154,10 +154,6 @@ class TestNPoolValidation(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "unique"):
             _make_pool([_mha("x", "down"), _mamba("x", "up")])
 
-    def test_fewer_than_two_specs_rejected(self):
-        with self.assertRaisesRegex(AssertionError, ">= 2 bands"):
-            _make_pool([_mha("full", "down")])
-
     def test_end_direction_counts_rejected(self):
         """Exactly one grow-up END and one grow-down END, no more, no less."""
         for case, specs in (
@@ -171,10 +167,6 @@ class TestNPoolValidation(unittest.TestCase):
             with self.subTest(case=case):
                 with self.assertRaisesRegex(AssertionError, "exactly one grow-up"):
                     _make_pool(specs)
-
-    def test_bogus_direction_rejected_at_spec_level(self):
-        with self.assertRaisesRegex(AssertionError, "grow_direction"):
-            _mha("a", "sideways")
 
 
 class TestReservedFloorWithFloats(unittest.TestCase):

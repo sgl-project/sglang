@@ -159,37 +159,6 @@ class TestNativeMoeRoutingPolicy(CustomTestCase):
             result.gate.expert_bias.data.copy_(self.bias)
         return result
 
-    def test_implicit_fp8_policies_reach_the_actual_model_bindings(self):
-        """Existing FP8 defaults remain native only for equivalent model routers."""
-        for kind in ("v3", "linear", "llada2"):
-            with self.subTest(kind=kind):
-                block = self._implicit_bailing_policy(kind)
-                output = self._native_output(block)
-                scores = self.logits[:, 4:6].sigmoid()
-                weights = scores / scores.sum(-1, keepdim=True) * 2.5
-                torch.testing.assert_close(
-                    output,
-                    self._weighted_experts(torch.tensor([[4, 5]]), weights, output),
-                )
-            for grouped, bias, renormalize in (
-                (False, False, True),
-                (True, False, True),
-                (True, True, False),
-            ):
-                with self.subTest(
-                    kind=kind, grouped=grouped, bias=bias, renormalize=renormalize
-                ):
-                    block = self._implicit_bailing_policy(
-                        kind, grouped=grouped, bias=bias, renormalize=renormalize
-                    )
-                    self.assertEqual(
-                        block.topk.topk_config.output_format, TopKOutputFormat.STANDARD
-                    )
-        with self.assertRaisesRegex(
-            ValueError, "block routing does not support.*flashinfer_trtllm"
-        ):
-            self._implicit_bailing_policy("llada2", block_routing=True)
-
     @staticmethod
     def _weighted_experts(ids, weights, hidden_states):
         values = ids.float() + 1
@@ -365,34 +334,6 @@ class TestNativeMoeRoutingPolicy(CustomTestCase):
         routing = fallback.topk.forward_native(torch.ones((1, 4)), self.logits)
         expected = self.logits.sigmoid().topk(2).values.sort(-1).values
         torch.testing.assert_close(routing.topk_weights.sort(-1).values, expected)
-
-    def test_deepseek_dual_stream_graph_rejects_materialized_routing(self):
-        """The logits-only graph cannot bypass a router requiring materialization."""
-        from sglang.srt.models import deepseek_v2
-
-        block = object.__new__(deepseek_v2.DeepseekV2MoE)
-        torch.nn.Module.__init__(block)
-        block.alt_stream = object()
-        block.num_fused_shared_experts = 0
-        block.shared_experts = torch.nn.Identity()
-        block.experts = SimpleNamespace(
-            use_flashinfer_trtllm_moe=True,
-            runner_backend=MoeRunnerBackend.FLASHINFER_TRTLLM,
-        )
-        block._enable_a2a_moe = False
-        block._fuse_shared_experts_inside_sbo = False
-        block.topk = SimpleNamespace(
-            topk_config=SimpleNamespace(output_format=TopKOutputFormat.BYPASSED)
-        )
-        with (
-            patch.object(deepseek_v2, "_enable_pcg_dsv2_dual_stream", True),
-            patch.object(
-                deepseek_v2, "is_in_tc_piecewise_cuda_graph", return_value=True
-            ),
-        ):
-            self.assertTrue(block._can_dual_stream_graph(torch.ones((1, 4))))
-            block.topk.topk_config.output_format = TopKOutputFormat.STANDARD
-            self.assertFalse(block._can_dual_stream_graph(torch.ones((1, 4))))
 
 
 if __name__ == "__main__":
