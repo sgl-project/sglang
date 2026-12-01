@@ -93,7 +93,7 @@ def _eager_reference(io, sampler, bs, rejection_noise=None):
         verify_num_draft_tokens=STRIDE,
         rejection_noise=rejection_noise,
     )
-    return dspark_verify.build_accept_outs(
+    return dspark_verify.build_chain_accept(
         correct_len=correct_len,
         bonus=bonus,
         cap_trim_lens=trim,

@@ -210,6 +210,7 @@ class DFlyWorkerV2(BaseSpecWorker):
             batch=None, forward_batch=verify_forward_batch, is_verify=True
         )
         logits_output = target_out.logits_output
+        verify.build_row_inputs(None, logits_output=logits_output, barrier=None)
         candidates = self.dfly.candidates_out[: bs * width].view(bs, width)
         num_correct_drafts, bonus, target_predict = self._accept(
             verify, draft_input, candidates, logits_output.next_token_logits
@@ -305,7 +306,7 @@ class DFlyWorkerV2(BaseSpecWorker):
             verify.adjust(next_token_logits, candidates)
         if (
             sampling_info is not None
-            and not sampling_info.is_all_greedy
+            and not sampling_info.facts.all_greedy
             and is_dflash_sampling_verify_available()
         ):
             num_correct_drafts, bonus = (
