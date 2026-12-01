@@ -223,16 +223,24 @@ def test_observe_grades_verified_drafts_and_counts_uncapped_correct_drafts():
     worker = types.SimpleNamespace(
         _acceptance_estimator=estimator, _draft_feature=feature, block_size=5
     )
-    correct_len = torch.tensor([2, 4, 0], dtype=torch.int32)
+    num_correct_drafts = torch.tensor([2, 4, 0], dtype=torch.int32)
     cap_trim_lens = torch.tensor([1, 0, 0], dtype=torch.int32)
     worker_mod.DFlashWorkerV2._observe_acceptance(
-        worker, correct_len=correct_len, cap_trim_lens=cap_trim_lens, layout=None
+        worker,
+        accept=types.SimpleNamespace(
+            num_correct_drafts=num_correct_drafts, cap_trim_lens=cap_trim_lens
+        ),
+        layout=None,
     )
     layout = types.SimpleNamespace(
         verify_lens=torch.tensor([3, 5, 1], dtype=torch.int32)
     )
     worker_mod.DFlashWorkerV2._observe_acceptance(
-        worker, correct_len=correct_len, cap_trim_lens=None, layout=layout
+        worker,
+        accept=types.SimpleNamespace(
+            num_correct_drafts=num_correct_drafts, cap_trim_lens=None
+        ),
+        layout=layout,
     )
     # cap-accept verifies the whole block, so the drafts the cutoff trimmed are
     # still correct; compact grades only the verify_lens - 1 drafts it ran.

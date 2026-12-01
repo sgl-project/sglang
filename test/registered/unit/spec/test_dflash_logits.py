@@ -13,7 +13,7 @@ from sglang.srt.models.dflash import (
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.speculative.dflash_utils import (
-    commit_accept,
+    block_accept_tokens,
     parse_dflash_draft_config,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -501,7 +501,7 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
 
     def commit_block(**kwargs):
         launches.append(kwargs)
-        tokens, num_accept = commit_accept(
+        tokens, num_accept = block_accept_tokens(
             kwargs["candidates"], kwargs["num_correct_drafts"], kwargs["bonus_tokens"]
         )
         kwargs["out_tokens"].copy_(tokens)

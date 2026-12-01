@@ -941,10 +941,10 @@ def apply_dflash_simulated_acceptance(
     *,
     candidates: torch.Tensor,
     target_predict: Optional[torch.Tensor],
-    accept_len: torch.Tensor,
-    commit_lens: torch.Tensor,
-    bonus: torch.Tensor,
-    out_tokens: torch.Tensor,
+    num_correct_drafts: torch.Tensor,
+    accept_lens: torch.Tensor,
+    bonus_tokens: torch.Tensor,
+    accept_tokens: torch.Tensor,
     simulate_acc_len: float,
     simulate_acc_method: str,
     simulate_acc_token_mode: str,
@@ -982,29 +982,31 @@ def apply_dflash_simulated_acceptance(
             candidates=candidates,
             target_bonus_tokens=target_bonus_tokens,
             forced_num_accept_tokens=forced_commit_len,
-            num_correct_drafts_out=accept_len,
-            num_accept_tokens_out=commit_lens,
-            bonus_tokens_out=bonus,
-            out_tokens=out_tokens,
+            num_correct_drafts_out=num_correct_drafts,
+            num_accept_tokens_out=accept_lens,
+            bonus_tokens_out=bonus_tokens,
+            out_tokens=accept_tokens,
             fixed_token=fixed_token_id,
             prefix_lens=prefix_lens,
             new_seq_lens_out=new_seq_lens,
         )
         return new_seq_lens
 
-    accept_len.fill_(forced_accept_len)
-    commit_lens.fill_(forced_commit_len)
+    num_correct_drafts.fill_(forced_accept_len)
+    accept_lens.fill_(forced_commit_len)
 
     if not real_draft_tokens:
-        bonus.fill_(fixed_token_id)
-        out_tokens.fill_(fixed_token_id)
+        bonus_tokens.fill_(fixed_token_id)
+        accept_tokens.fill_(fixed_token_id)
         return None
 
-    out_tokens.zero_()
+    accept_tokens.zero_()
     if forced_accept_len > 0:
-        out_tokens[:, :forced_accept_len].copy_(candidates[:, 1:forced_commit_len])
-    bonus.copy_(target_bonus_tokens.to(dtype=bonus.dtype))
-    out_tokens[:, forced_accept_len].copy_(bonus.to(dtype=out_tokens.dtype))
+        accept_tokens[:, :forced_accept_len].copy_(candidates[:, 1:forced_commit_len])
+    bonus_tokens.copy_(target_bonus_tokens.to(dtype=bonus_tokens.dtype))
+    accept_tokens[:, forced_accept_len].copy_(
+        bonus_tokens.to(dtype=accept_tokens.dtype)
+    )
     return None
 
 
@@ -1263,12 +1265,14 @@ def build_speculative_verify_target_probs(
     return target_probs.view(bs, draft_token_num, -1).contiguous()
 
 
-def commit_accept(candidates, accept_len, bonus_tokens):
-    out_tokens = torch.empty_like(candidates, dtype=torch.int64)
-    out_tokens[:, :-1].copy_(candidates[:, 1:])
-    out_tokens[:, -1].fill_(0)
-    out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus_tokens[:, None])
-    return out_tokens, accept_len.to(torch.int32) + 1
+def block_accept_tokens(candidates, num_correct_drafts, bonus_tokens):
+    accept_tokens = torch.empty_like(candidates, dtype=torch.int64)
+    accept_tokens[:, :-1].copy_(candidates[:, 1:])
+    accept_tokens[:, -1].fill_(0)
+    accept_tokens.scatter_(
+        1, num_correct_drafts.to(torch.int64)[:, None], bonus_tokens[:, None]
+    )
+    return accept_tokens, num_correct_drafts.to(torch.int32) + 1
 
 
 def validate_dflash_request(
