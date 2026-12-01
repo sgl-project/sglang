@@ -85,6 +85,43 @@ class TestSmallMFp8BlockscaleGfx950(CustomTestCase):
         with mock.patch.dict(os.environ, {"SGLANG_ROCM_SMALLM_FP8_BS": "0"}):
             self.assertIsNone(B.try_smallm_fp8_bs_linear(x, wq, ws))
 
+    def test_split_k_shapes_match_aiter(self):
+        # GLM-5.3 TP4 attention linears: split-K bands, a partial last N scale block
+        # (N = 2624) and the bands sent to the fallback GEMM (None)
+        from aiter import gemm_a8w8_blockscale_bpreshuffle as gemm
+
+        materialize = fp8_utils.materialize_bpreshuffle_fp8_scale
+        q = fp8_utils.aiter_per1x128_quant
+        for n, k, ms in (
+            (128, 6144, (1, 16, 17, 64, 96)),
+            (2624, 6144, (1, 8, 9, 32, 33, 48, 65, 96)),
+            (6144, 4096, (1, 16, 17, 32, 33, 48)),
+        ):
+            wq = _w(torch.randn(n, k, device="cuda") * 0.5)
+            ws = torch.rand((n + 127) // 128, k // 128, device="cuda") * 1e-2 + 1e-3
+            for m in ms:
+                x = _x(m, k)
+                xq, xs = q(x, quant_dtype=torch.float8_e4m3fn, transpose_scale=False)
+                ref = gemm(xq, wq, materialize(xs), ws, dtype=torch.bfloat16)
+                out = B.try_smallm_fp8_bs_linear(x, wq, ws)
+                torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+                # the split-K reduce runs in a fixed order: run to run bitwise equal
+                self.assertTrue(torch.equal(out, B.try_smallm_fp8_bs_linear(x, wq, ws)))
+            for m in (49, 64) if n == 2624 else (97,) if n == 128 else (49,):
+                self.assertIsNone(B.try_smallm_fp8_bs_linear(_x(m, k), wq, ws))
+
+    def test_split_k_graph_replay(self):
+        wq = _w(torch.randn(2624, 6144, device="cuda") * 0.5)
+        ws = torch.rand(21, 48, device="cuda") * 1e-2
+        x = _x(32, 6144)
+        eager = B.try_smallm_fp8_bs_linear(x, wq, ws)  # allocates the workspace
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            out = B.try_smallm_fp8_bs_linear(x, wq, ws)
+        g.replay()
+        torch.cuda.synchronize()
+        self.assertTrue(torch.equal(out, eager))
+
     def test_graph_replay(self):
         wq = _w(torch.randn(5120, 4096, device="cuda") * 0.5)
         ws = torch.rand(40, 32, device="cuda") * 1e-2
