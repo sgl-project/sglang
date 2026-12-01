@@ -77,7 +77,6 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils.device import (
     async_d2h,
     is_cpu,
-    is_gfx95_supported,
     is_gfx1250_supported,
     is_hip,
     is_npu,
@@ -93,16 +92,8 @@ logger = logging.getLogger(__name__)
 _is_npu = is_npu()
 _is_hip = is_hip()
 _is_cpu = is_cpu()
-_is_gfx95 = _is_hip and is_gfx95_supported()
-# On gfx1250, torch.mm for a bf16 lm_head is slower than aiter's GEMM. On gfx950
-# hipBLASLt's pick at decode widths runs at 3.7-4.4 TB/s (GLM-5.3-Flash TP4,
-# 38720 x 4096) where a tuned FlyDSL hgemm runs at 6.3-6.9; untuned shapes fall
-# back to torch inside tgemm.
-_use_aiter_lm_head = (
-    is_hip()
-    and envs.SGLANG_USE_AITER.get()
-    and (is_gfx1250_supported() or is_gfx95_supported())
-)
+# On gfx1250, torch.mm for a bf16 lm_head is slower than aiter's GEMM.
+_use_aiter_lm_head = is_hip() and envs.SGLANG_USE_AITER.get() and is_gfx1250_supported()
 if _use_aiter_lm_head:
     from aiter.tuned_gemm import tgemm
 
@@ -118,37 +109,27 @@ def _aiter_lm_head_ok(hidden_states: torch.Tensor, weight: torch.Tensor) -> bool
 _FP8_LM_HEAD_MAX_ROWS = 48
 
 
-def _fp8_lm_head_weight(weight: torch.Tensor):
-    """Per-row FP8 copy of a bf16 lm_head weight, preshuffled for aiter's a8w8
-    GEMM; built once per weight, outside graph capture."""
-    cached = _FP8_LM_HEAD_WEIGHTS.get(weight.data_ptr())
-    if cached is not None or torch.cuda.is_current_stream_capturing():
-        return cached
+def _quantize_fp8_lm_head(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Per-row FP8 copy of a bf16 lm_head weight, preshuffled for aiter's a8w8 GEMM."""
     from aiter import dtypes
     from aiter.ops.shuffle import shuffle_weight
 
     fp8_max = torch.finfo(dtypes.fp8).max
     scale = weight.abs().amax(dim=-1, keepdim=True).float().clamp_(min=1e-12) / fp8_max
     q = torch.empty(weight.shape, dtype=dtypes.fp8, device=weight.device)
-    # Row chunks keep the fp32 temporary small next to a full KV pool.
+    # Row chunks keep the fp32 temporary small.
     for i in range(0, weight.shape[0], 4096):
         q[i : i + 4096] = (
             (weight[i : i + 4096].float() / scale[i : i + 4096])
             .clamp_(-fp8_max, fp8_max)
             .to(dtypes.fp8)
         )
-    cached = (shuffle_weight(q, layout=(16, 16)), scale)
-    _FP8_LM_HEAD_WEIGHTS[weight.data_ptr()] = cached
-    return cached
+    return shuffle_weight(q, layout=(16, 16)), scale
 
 
-_FP8_LM_HEAD_WEIGHTS: dict = {}
-
-
-def _fp8_lm_head(hidden_states: torch.Tensor, weight: torch.Tensor):
-    cached = _fp8_lm_head_weight(weight)
-    if cached is None:
-        return None
+def _fp8_lm_head(
+    hidden_states: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+) -> torch.Tensor:
     import aiter
     from aiter import dtypes
 
@@ -157,7 +138,7 @@ def _fp8_lm_head(hidden_states: torch.Tensor, weight: torch.Tensor):
     x_scale = torch.empty((rows, 1), dtype=torch.float32, device=weight.device)
     aiter.dynamic_per_token_scaled_quant(x_q, hidden_states, x_scale)
     return aiter.gemm_a8w8_bpreshuffle(
-        x_q, cached[0], x_scale, cached[1], dtype=torch.bfloat16
+        x_q, weight, x_scale, weight_scale, dtype=torch.bfloat16
     )
 
 
@@ -583,9 +564,13 @@ class LogitsProcessor(nn.Module):
         skip_all_gather: bool = False,
         logit_scale: Optional[float] = None,
         return_full_logits: bool = False,
+        is_draft: bool = False,
     ):
         super().__init__()
         self.config = config
+        # An EAGLE draft head: its logits only propose tokens, and the target's head
+        # decides what is accepted.
+        self.is_draft = is_draft
         self.vocab_size = config.vocab_size
         self.logit_scale = logit_scale
         self.use_attn_tp_group = get_parallel().enable_dp_lm_head
@@ -613,9 +598,9 @@ class LogitsProcessor(nn.Module):
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
         self.defer_plain_gather = envs.SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER.get()
-        # Set by an EAGLE draft model (GLM-5.3-Flash NextN). Draft logits only
-        # propose tokens; the target's bf16 head still decides what is accepted.
-        self.draft_fp8_lm_head = False
+        # A draft's FP8 copy of its bf16 lm_head (set_fp8_lm_head).
+        self.register_buffer("fp8_lm_head_weight", None, persistent=False)
+        self.register_buffer("fp8_lm_head_scale", None, persistent=False)
         self._sharded_verify_eligible = (
             _runtime_optimized_vocab_shards_enabled()
             and self.do_tensor_parallel_all_gather
@@ -638,6 +623,11 @@ class LogitsProcessor(nn.Module):
             and self.final_logit_softcapping < 0
         ):
             self.final_logit_softcapping = None
+        # A draft's plain TP gather on HIP is all-gather + movedim copy + fp32 cast;
+        # _gather_softcap_fused does the last two in one pass.
+        self.fuse_plain_gather_cast = (
+            self.is_draft and _is_hip and not self.final_logit_softcapping
+        )
 
         self.return_full_logits = return_full_logits
         self.enable_mis = get_exec().features.enable_mis
@@ -741,6 +731,33 @@ class LogitsProcessor(nn.Module):
         elif self.rl_on_policy_target is not None:
             dtype = torch.bfloat16
         return self._logits_gatherer.prebuild(hidden_size=shard_width, dtype=dtype)
+
+    def set_fp8_lm_head(self, weight: torch.Tensor) -> None:
+        """Build the draft's FP8 copy of ``weight``, or refresh it in place so that
+        captured graphs read the new values."""
+        assert self.is_draft, "only a draft head proposes with an FP8 lm_head"
+        q, scale = _quantize_fp8_lm_head(weight)
+        if (
+            self.fp8_lm_head_weight is not None
+            and self.fp8_lm_head_weight.shape == q.shape
+        ):
+            self.fp8_lm_head_weight.copy_(q)
+            self.fp8_lm_head_scale.copy_(scale)
+        else:
+            self.fp8_lm_head_weight = q
+            self.fp8_lm_head_scale = scale
+
+    def _fp8_lm_head_applies(
+        self, hidden_states: torch.Tensor, weight: torch.Tensor
+    ) -> bool:
+        return (
+            self.fp8_lm_head_weight is not None
+            and self.fp8_lm_head_weight.shape == weight.shape
+            and hidden_states.dim() == 2
+            and hidden_states.dtype == torch.bfloat16
+            and 0 < hidden_states.shape[0] <= _FP8_LM_HEAD_MAX_ROWS
+            and hidden_states.is_contiguous()
+        )
 
     def forward(
         self,
@@ -1387,13 +1404,9 @@ class LogitsProcessor(nn.Module):
         logits_metadata: LogitsMetadata,
     ) -> bool:
         softcap = bool(self.final_logit_softcapping)
-        # Without multimem the plain gather is all-gather + movedim copy + fp32
-        # cast; the fused kernel does the last two in one pass.
         plain_fused = (
-            not softcap
-            and _is_hip
+            self.fuse_plain_gather_cast
             and not self.defer_verify_gather
-            and self._logits_gatherer._state is None
             and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
         )
         return (
@@ -1560,17 +1573,12 @@ class LogitsProcessor(nn.Module):
                 logits = torch.matmul(
                     hidden_states.bfloat16(), lm_head.weight.T.bfloat16()
                 )
+            elif self._fp8_lm_head_applies(hidden_states, lm_head.weight):
+                logits = _fp8_lm_head(
+                    hidden_states, self.fp8_lm_head_weight, self.fp8_lm_head_scale
+                )
             elif _aiter_lm_head_ok(hidden_states, lm_head.weight):
-                logits = None
-                if (
-                    self.draft_fp8_lm_head
-                    and _is_gfx95
-                    and 0 < hidden_states.shape[0] <= _FP8_LM_HEAD_MAX_ROWS
-                    and hidden_states.is_contiguous()
-                ):
-                    logits = _fp8_lm_head(hidden_states, lm_head.weight)
-                if logits is None:
-                    logits = tgemm.mm(hidden_states, lm_head.weight)
+                logits = tgemm.mm(hidden_states, lm_head.weight)
             else:
                 lhs = hidden_states.to(lm_head.weight.dtype)
                 if out is not None and out.dtype == lm_head.weight.dtype:

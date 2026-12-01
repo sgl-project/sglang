@@ -357,7 +357,7 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
             prefix=add_prefix("model.shared_head.head", prefix),
             use_attn_tp_group=get_parallel().enable_dp_lm_head,
         )
-        self.logits_processor = LogitsProcessor(config)
+        self.logits_processor = LogitsProcessor(config, is_draft=True)
 
     @torch.no_grad()
     def forward(

@@ -200,6 +200,7 @@ if TYPE_CHECKING:
         CombineInput,
         StandardDispatchOutput,
     )
+    from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
 
 _is_cpu = is_cpu()
 _is_hip = is_hip()
@@ -1942,3 +1943,52 @@ class Mxfp4DynamicQuantMoEMethod(FusedMoEMethodBase):
             expert_mask=layer.dispatcher.expert_mask_gpu,
         )
         return self.runner.run(dispatch_output, quant_info)
+
+
+class Mxfp4FromBlockFp8MoEMethod(Mxfp4DynamicQuantMoEMethod):
+    """Block-FP8 checkpoint experts run as MXFP4 on AITER.
+
+    The weights load in the FP8 layout ``fp8_method`` declares; after loading they
+    are dequantized to BF16 and quantized as Mxfp4DynamicQuantMoEMethod does.
+    """
+
+    def __init__(self, fp8_method: Fp8MoEMethod):
+        super().__init__()
+        self.fp8_method = fp8_method
+
+    def create_weights(self, layer: torch.nn.Module, *args, **kwargs):
+        self.fp8_method.create_weights(layer, *args, **kwargs)
+        layer.weight_load_method = self.fp8_method
+        layer._derived_weight_cache_error = (
+            "Online weight updates are not supported for block-FP8 experts run as "
+            "MXFP4: the FP8 weights are requantized and dropped after loading."
+        )
+
+    def create_moe_runner(
+        self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
+    ):
+        super().create_moe_runner(layer, moe_runner_config)
+        if self.runner is None:
+            raise ValueError(
+                f"{type(self).__name__} runs on the AITER MoE runner only, but "
+                f"the MoE runner backend is {get_moe_runner_backend()}."
+            )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
+
+        w13_block = self.fp8_method.weight_block_size
+        w2_block = self.fp8_method.w2_weight_block_size or w13_block
+        for name, block in (("w13", w13_block), ("w2", w2_block)):
+            weight = getattr(layer, f"{name}_weight")
+            scale = getattr(layer, f"{name}_weight_scale_inv")
+            dequant = torch.empty(
+                weight.shape, dtype=torch.bfloat16, device=weight.device
+            )
+            for e in range(weight.shape[0]):
+                dequant[e] = block_quant_dequant(
+                    weight[e], scale[e], block, torch.bfloat16
+                )
+            setattr(layer, f"{name}_weight", Parameter(dequant, requires_grad=False))
+            delattr(layer, f"{name}_weight_scale_inv")
+        super().process_weights_after_loading(layer)

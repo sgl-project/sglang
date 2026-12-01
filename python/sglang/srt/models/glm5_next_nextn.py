@@ -16,6 +16,8 @@ import logging
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
 from sglang.srt.models.utils import WeightsMapper
@@ -24,6 +26,13 @@ from sglang.srt.utils import is_gfx95_supported, is_hip
 logger = logging.getLogger(__name__)
 
 _is_gfx95 = is_hip() and is_gfx95_supported()
+
+
+def _moe_runs_on_aiter() -> bool:
+    backend = get_moe_runner_backend()
+    return backend.is_aiter() or (
+        backend.is_auto() and get_moe_a2a_backend().supports_aiter()
+    )
 
 
 class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
@@ -90,7 +99,26 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
                 nextn_layer_pattern,
             )
             return None
-        return super()._resolve_nextn_quant_config(config, quant_config)
+        quant_config = super()._resolve_nextn_quant_config(config, quant_config)
+        if self._experts_as_mxfp4(config, quant_config):
+            logger.info("GLM5 NextN: block-FP8 experts run as MXFP4, as the target's")
+            quant_config = quant_config.with_block_fp8_moe_as_mxfp4()
+        return quant_config
+
+    @staticmethod
+    def _experts_as_mxfp4(config, quant_config) -> bool:
+        """Run the draft's block-FP8 experts as MXFP4 when the target's routed experts
+        are MXFP4 on AITER (gfx950)."""
+        return (
+            _is_gfx95
+            and envs.SGLANG_USE_AITER.get()
+            and quant_config is not None
+            and quant_config.get_name() == "quark"
+            and _moe_runs_on_aiter()
+            and quant_config.moe_layer_is_mx_fp4(
+                f"model.layers.{config.first_k_dense_replace}.mlp.experts"
+            )
+        )
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         Glm5NextForConditionalGeneration.register_modelslim_projection_aliases(
@@ -101,7 +129,6 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             quant_config=quant_config,
             prefix=prefix,
         )
-        self.logits_processor.draft_fp8_lm_head = True
 
     def load_weights(self, weights):
         if not hasattr(self, "fuse_qkv_a_proj"):
@@ -119,63 +146,26 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
         result = Glm5NextForConditionalGeneration.load_weights(
             self, nextn_weights, is_nextn=True
         )
-        if _is_gfx95:
-            self._experts_to_mxfp4()
+        self._refresh_fp8_lm_head()
         return result
 
-    def _experts_to_mxfp4(self):
-        """Swap FP8 block-128 experts for MXFP4 before the loader's post-load pass.
+    def post_load_weights(self, is_nextn=True, weight_names=None):
+        super().post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
+        self._refresh_fp8_lm_head()
 
-        The weights are dequantized to bf16 here; Mxfp4DynamicQuantMoEMethod's
-        process_weights_after_loading then quantizes and shuffles them.
-        """
-        from sglang.srt.layers.moe.fused_moe_triton.layer import (
-            FusedMoE,
-            _fuses_routed_scaling_factor_in_topk,
-        )
-        from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
-        from sglang.srt.layers.quantization.mxfp4 import Mxfp4DynamicQuantMoEMethod
+    def set_embed_and_head(self, embed, head):
+        super().set_embed_and_head(embed, head)
+        self._refresh_fp8_lm_head()
 
-        for module in self.modules():
-            method = getattr(module, "quant_method", None)
-            if not (
-                isinstance(module, FusedMoE)
-                and type(method) is Fp8MoEMethod
-                and list(method.weight_block_size or []) == [128, 128]
-                and method.w2_weight_block_size in (None, [128, 128])
-            ):
-                continue
-            for name in ("w13", "w2"):
-                weight = getattr(module, f"{name}_weight")
-                scale = getattr(module, f"{name}_weight_scale_inv")
-                rows, cols = weight.shape[1:]
-                out = torch.empty(
-                    weight.shape, dtype=torch.bfloat16, device=weight.device
-                )
-                for e in range(weight.shape[0]):
-                    s = scale[e].repeat_interleave(128, 0)[:rows]
-                    s = s.repeat_interleave(128, 1)[:, :cols]
-                    out[e] = (weight[e].float() * s).to(torch.bfloat16)
-                setattr(
-                    module,
-                    f"{name}_weight",
-                    torch.nn.Parameter(out, requires_grad=False),
-                )
-                delattr(module, f"{name}_weight_scale_inv")
-            mxfp4 = Mxfp4DynamicQuantMoEMethod()
-            module.quant_method = mxfp4
-            mxfp4.create_moe_runner(module, module.moe_runner_config)
-            module.runner_backend = mxfp4.get_moe_runner_backend(module)
-            module.moe_runner_config.runner_backend = module.runner_backend
-            module._set_runner_flags()
-            module.should_fuse_routed_scaling_factor_in_topk = (
-                _fuses_routed_scaling_factor_in_topk(mxfp4, module.runner_backend)
-            )
-            module.runner = mxfp4.runner
-            logger.info(
-                "NextN experts %s: FP8 block-128 -> MXFP4", type(module).__name__
-            )
-            torch.cuda.empty_cache()
+    def _refresh_fp8_lm_head(self):
+        weight = self.lm_head.weight
+        if (
+            _is_gfx95
+            and envs.SGLANG_USE_AITER.get()
+            and weight.dim() == 2
+            and weight.dtype == torch.bfloat16
+        ):
+            self.logits_processor.set_fp8_lm_head(weight)
 
 
 EntryClass = [Glm5NextForConditionalGenerationNextN]

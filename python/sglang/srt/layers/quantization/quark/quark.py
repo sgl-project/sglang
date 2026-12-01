@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import copy
 import fnmatch
 import logging
 import re
@@ -326,6 +327,9 @@ _ONLINE_SHARED_EXPERT_MXFP4_MODEL_TYPES: tuple[str, ...] = (
 
 
 class QuarkConfig(QuantizationConfig):
+    # Set on the copy with_block_fp8_moe_as_mxfp4() returns.
+    block_fp8_moe_as_mxfp4 = False
+
     def __init__(
         self,
         quant_config: dict[str, Any] | None = None,
@@ -480,6 +484,17 @@ class QuarkConfig(QuantizationConfig):
             fused_mapping=self.packed_modules_mapping,
         )
 
+    def with_block_fp8_moe_as_mxfp4(self) -> "QuarkConfig":
+        """A copy whose block-FP8 MoE layers run as MXFP4 (Mxfp4FromBlockFp8MoEMethod)."""
+        config = copy.copy(self)
+        config.block_fp8_moe_as_mxfp4 = True
+        return config
+
+    def moe_layer_is_mx_fp4(self, prefix: str) -> bool:
+        """Whether the MoE experts at ``prefix`` (``...mlp.experts``) are W4A4 MXFP4."""
+        spec = self._find_matched_config(prefix, torch.nn.Module())
+        return self._is_mx_fp4(spec.get("weight"), spec.get("input_tensors"))
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> Optional["QuantizeMethodBase"]:
@@ -527,6 +542,12 @@ class QuarkConfig(QuantizationConfig):
             if isinstance(layer, LinearBase):
                 return Fp8LinearMethod(block_fp8_config)
             if isinstance(layer, FusedMoE):
+                if self.block_fp8_moe_as_mxfp4 and not block_fp8_config.use_mxfp8:
+                    from sglang.srt.layers.quantization.mxfp4 import (
+                        Mxfp4FromBlockFp8MoEMethod,
+                    )
+
+                    return Mxfp4FromBlockFp8MoEMethod(Fp8MoEMethod(block_fp8_config))
                 return Fp8MoEMethod(block_fp8_config)
 
         if isinstance(layer, LinearBase):
