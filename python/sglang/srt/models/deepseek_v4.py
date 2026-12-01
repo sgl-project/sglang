@@ -616,6 +616,26 @@ def _apply_wo_a_bf16_matmul(
                 "falling back to einsum for the rest of this process: %s",
                 err,
             )
+    if (
+        fast_path
+        and _is_cuda
+        and is_prefill
+        and get_platform().is_sm90
+        and o.shape[1:] == (2, 4096)
+        and wo_a.shape == (2, 1024, 4096)
+        and o.dtype == wo_a.dtype == torch.bfloat16
+    ):
+        # Match TP8's single-group contraction: a two-group cuBLAS GEMM
+        # can use a different accumulation path on Hopper.
+        return torch.cat(
+            [
+                torch.einsum(
+                    "tgd,grd->tgr", o[:, g : g + 1].contiguous(), wo_a[g : g + 1]
+                )
+                for g in range(2)
+            ],
+            dim=1,
+        )
     return torch.einsum("tgd,grd->tgr", o, wo_a)
 
 
