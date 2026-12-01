@@ -3024,7 +3024,7 @@ class TestEpdDecisionReachesCachedSubRequests(CustomTestCase):
     )
     REMOTE_IDS = [101]
     LOCAL_IDS = [202]
-    TEXT_IDS = [7]
+    TEXT_IDS = [10, 11]
 
     def setUp(self):
         self.tm = _make_tm_for_generate(self)
@@ -3170,22 +3170,6 @@ class TestEpdDecisionReachesCachedSubRequests(CustomTestCase):
         self.assertEqual(len(samples), 2)
         self.assertFalse(self.tm.rid_to_state)
 
-    def test_mixed_batch_prompts_keep_their_own_paths(self):
-        obj = GenerateReqInput(
-            text=["describe", "text only"],
-            image_data=[[self.IMAGE, self.IMAGE], []],
-            sampling_params={"max_new_tokens": 4},
-        )
-        _, seen = self._drive(obj)
-
-        self.assertEqual(len(seen["encode"]), 1)
-        self.assertEqual(seen["local"], [])
-        wire_by_text = {w.input_text: w for w in seen["wire"]}
-        self.assertEqual(set(wire_by_text), {"describe", "text only"})
-        self.assertEqual(list(wire_by_text["describe"].input_ids), self.REMOTE_IDS)
-        self.assertEqual(list(wire_by_text["text only"].input_ids), self.TEXT_IDS)
-        self.assertFalse(self.tm.rid_to_state)
-
     @staticmethod
     def _small_context(tm):
         tm.allow_auto_truncate = True
@@ -3235,6 +3219,8 @@ class TestEpdDecisionReachesCachedSubRequests(CustomTestCase):
                 for wire in samples:
                     if mixed and wire.input_text == "describe":
                         expected = self.LOCAL_IDS if adaptive else self.REMOTE_IDS
+                    elif wire.input_text == "hello world":
+                        expected = self.TEXT_IDS
                     else:
                         expected = list(
                             range(10, 10 + min(4, len(wire.input_text.split())))
