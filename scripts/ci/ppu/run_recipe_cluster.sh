@@ -280,6 +280,9 @@ case "$mode" in
             INPUT_TIMEOUT_MINUTES=330
             [[ "$mode" != fast_sanity ]] || INPUT_TIMEOUT_MINUTES=30
         fi
+        if [[ "$PPU_CI_BOARD" == OAM-810E && "$RECIPE_PPU_COUNT" == 16 ]]; then
+            export CONTAINER_OPTIONS="${CONTAINER_OPTIONS}"$'\nmemory: "1600Gi"'
+        fi
         INPUT_NPROC_PER_NODE=$RECIPE_PPU_COUNT
         resolved_image_json=$(python3 -I -B "$SCRIPT_DIR/recipe_image.py" resolve \
             --image-tag "${PPU_CI_RUNTIME_IMAGE_TAG:-}" \
