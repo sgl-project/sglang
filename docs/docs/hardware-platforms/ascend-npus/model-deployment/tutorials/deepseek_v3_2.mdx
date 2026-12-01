@@ -144,9 +144,8 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
 
 export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
-export DEEPEP_HCCL_BUFFSIZE=1200
+export DEEPEP_HCCL_BUFFSIZE=600
 export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=8
-export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 
 python3 -m sglang.launch_server \
     --model-path $MODEL_PATH \
@@ -158,6 +157,8 @@ python3 -m sglang.launch_server \
     --ep-size 16 \
     --quantization modelslim \
     --chunked-prefill-size 16384 \
+    --context-length 32768 \
+    --max-running-requests 16 \
     --moe-a2a-backend deepep \
     --deepep-mode auto \
     --moe-dense-tp-size 1 \
@@ -165,7 +166,7 @@ python3 -m sglang.launch_server \
     --enable-dp-lm-head \
     --reasoning-parser deepseek-v3 \
     --tool-call-parser deepseekv32 \
-    --mem-fraction-static 0.8
+    --mem-fraction-static 0.91
 ```
 
 The command above runs without speculative decoding. To enable NEXTN speculative decoding with the built-in MTP head,

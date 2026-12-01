@@ -141,11 +141,6 @@ MODEL_PATH=/path/to/MiniMax-M2.5-w8a8-QuaRot
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
 
-export ASCEND_USE_FIA=1
-export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
-export HCCL_BUFFSIZE=128
-export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=640
-
 python3 -m sglang.launch_server \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
@@ -153,9 +148,6 @@ python3 -m sglang.launch_server \
     --attention-backend ascend \
     --device npu \
     --tp-size 8 \
-    --mem-fraction-static 0.74 \
-    --moe-a2a-backend deepep \
-    --deepep-mode auto \
     --quantization modelslim \
     --dtype bfloat16 \
     --reasoning-parser minimax-append-think \
