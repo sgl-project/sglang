@@ -25,6 +25,136 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
+class TestMamba2ConvLayout(unittest.TestCase):
+    def test_tracking_uses_window_length_on_each_platform(self):
+        """NPU channels must not become the checkpoint's convolution window."""
+        settings = SimpleNamespace(
+            mamba=SimpleNamespace(
+                enable_mamba_extra_buffer=True, mamba_track_interval=128
+            )
+        )
+        module = "sglang.srt.layers.attention.hybrid_linear_attn_backend"
+        for npu_layout in (False, True):
+            with self.subTest(npu_layout=npu_layout):
+                shape = (1, 2, 3, 768) if npu_layout else (1, 2, 768, 3)
+
+                def init_base(backend, model_runner):
+                    backend.device = "cpu"
+                    backend._mamba_chunk_size = 128
+                    backend.state_pool = SimpleNamespace(
+                        mamba_cache=SimpleNamespace(conv=[torch.empty(shape)])
+                    )
+
+                with (
+                    patch.object(MambaAttnBackendBase, "__init__", init_base),
+                    patch(f"{module}.is_npu", return_value=npu_layout),
+                    patch(f"{module}.get_exec", return_value=settings),
+                ):
+                    backend = Mamba2AttnBackend(None)
+                batch = SimpleNamespace(
+                    mamba_track_aligned_lens=lambda: torch.tensor([128]),
+                    mamba_track_mask=torch.tensor([True]),
+                )
+                indices = backend._init_track_conv_indices(
+                    torch.tensor([0, 128]), batch
+                )
+                torch.testing.assert_close(indices, torch.tensor([[125, 126, 127]]))
+
+    def test_npu_autotune_prunes_oversized_2d_tiles(self):
+        """NPU autotune pruning caps 2D M*N tile area to fit Ascend UB."""
+        try:
+            import triton
+        except ImportError:
+            self.skipTest("triton is not installed")
+
+        import sglang.kernels.ops.mamba.triton_ops.autotune as mamba_autotune
+
+        configs = [
+            triton.Config({"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 32}),
+            triton.Config(
+                {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 32}
+            ),
+        ]
+        pruner = mamba_autotune.prune_oversized_tiles(
+            {
+                "BLOCK_SIZE_M": ("hdim",),
+                "BLOCK_SIZE_N": ("dstate",),
+                "BLOCK_SIZE_K": ("chunk_size",),
+            }
+        )
+        named = {"hdim": 80, "dstate": 128, "chunk_size": 128}
+        with patch.object(mamba_autotune, "_is_npu", True):
+            kept_npu = pruner(configs, named)
+        self.assertEqual(len(kept_npu), 1)
+        self.assertEqual(kept_npu[0].kwargs["BLOCK_SIZE_M"], 64)
+
+        with patch.object(mamba_autotune, "_is_npu", False):
+            kept_gpu = pruner(configs, named)
+        self.assertEqual(len(kept_gpu), 2)
+
+    def test_native_causal_conv_only_routing_and_guards(self):
+        """Backends with _native_causal_conv_only force native conv and reject unsupported modes."""
+        module = "sglang.srt.layers.attention.hybrid_linear_attn_backend"
+
+        class NativeOnlyMamba2(Mamba2AttnBackend):
+            _native_causal_conv_only = True
+
+        backend = object.__new__(NativeOnlyMamba2)
+        captured = {}
+
+        class FakeMixer:
+            def forward(self, **kwargs):
+                captured.update(kwargs)
+                return kwargs["hidden_states"], None, None
+
+        backend.state_layer_cache = lambda layer_id: "cache"
+        mem = SimpleNamespace(enable_page_major_kv_layout=False)
+        batch = SimpleNamespace(mamba_track_mask=None)
+        backend.forward_metadata = Mamba2Metadata(
+            query_start_loc=torch.tensor([0, 1]),
+            mamba_cache_indices=torch.tensor([0]),
+            num_prefills=0,
+            num_prefill_tokens=0,
+            num_decodes=1,
+            is_target_verify=False,
+        )
+        with patch(f"{module}.get_memory", return_value=mem):
+            backend.forward(
+                mixer=FakeMixer(),
+                hidden_states=torch.zeros(1, 4),
+                output=None,
+                layer_id=0,
+                forward_batch=batch,
+                use_triton_causal_conv=True,
+            )
+        self.assertFalse(captured["use_triton_causal_conv"])
+
+        backend.forward_metadata.is_target_verify = True
+        with patch(f"{module}.get_memory", return_value=mem):
+            with self.assertRaises(NotImplementedError):
+                backend.forward(
+                    mixer=FakeMixer(),
+                    hidden_states=torch.zeros(1, 4),
+                    output=None,
+                    layer_id=0,
+                    forward_batch=batch,
+                    use_triton_causal_conv=True,
+                )
+
+        backend.forward_metadata.is_target_verify = False
+        mem.enable_page_major_kv_layout = True
+        with patch(f"{module}.get_memory", return_value=mem):
+            with self.assertRaises(NotImplementedError):
+                backend.forward(
+                    mixer=FakeMixer(),
+                    hidden_states=torch.zeros(1, 4),
+                    output=None,
+                    layer_id=0,
+                    forward_batch=batch,
+                    use_triton_causal_conv=True,
+                )
+
+
 class NoHostRead(torch.Tensor):
     def cpu(self, *args, **kwargs):
         raise AssertionError("CPU tracking must not copy device metadata to the host")

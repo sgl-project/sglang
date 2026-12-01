@@ -164,6 +164,9 @@ MINICPM3_4B_WEIGHTS_PATH = os.path.join(MODEL_WEIGHTS_DIR, "OpenBMB/MiniCPM3-4B"
 MISTRAL_7B_INSTRUCT_V0_2_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "mistralai/Mistral-7B-Instruct-v0.2"
 )
+NEMOTRON_NANO_9B_V2_WEIGHTS_PATH = os.path.join(
+    MODEL_WEIGHTS_DIR, "nvidia/NVIDIA-Nemotron-Nano-9B-v2"
+)
 OLMO_2_1124_7B_INSTRUCT_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "allenai/OLMo-2-1124-7B-Instruct"
 )
