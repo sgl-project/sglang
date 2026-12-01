@@ -143,9 +143,13 @@ class PyNcclCommunicator:
         # when we are using CUDA graph.
         self.disabled = True
 
-    def _resolve_stream(self) -> torch.cuda.Stream:
-        """Return the current device stream used for NCCL calls."""
-        return get_current_device_stream_fast()
+    def _current_stream_handle(self) -> cudaStream_t:
+        stream = get_current_device_stream_fast()
+        # Dynamo can restore a generic torch.Stream. Its stream_id is a
+        # PyTorch identifier; native_handle resolves the actual driver pointer.
+        if isinstance(stream, torch.cuda.Stream):
+            return cudaStream_t(stream.cuda_stream)
+        return cudaStream_t(stream.native_handle)
 
     def all_reduce(self, tensor: torch.Tensor, op: ReduceOp = ReduceOp.SUM):
         if self.disabled:
@@ -157,7 +161,7 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {tensor.device}"
         )
-        stream = self._resolve_stream()
+        stream = self._current_stream_handle()
         self.nccl.ncclAllReduce(
             buffer_type(tensor.data_ptr()),
             buffer_type(tensor.data_ptr()),
@@ -165,7 +169,7 @@ class PyNcclCommunicator:
             ncclDataTypeEnum.from_torch(tensor.dtype),
             ncclRedOpTypeEnum.from_torch(op),
             self.comm,
-            cudaStream_t(stream.cuda_stream),
+            stream,
         )
 
     def outplace_all_reduce(
@@ -184,7 +188,7 @@ class PyNcclCommunicator:
         if out_tensor is None:
             out_tensor = torch.empty_like(in_tensor)
 
-        stream = self._resolve_stream()
+        stream = self._current_stream_handle()
         self.nccl.ncclAllReduce(
             buffer_type(in_tensor.data_ptr()),  # sendbuff
             buffer_type(out_tensor.data_ptr()),  # recvbuff - DIFFERENT pointer
@@ -192,7 +196,7 @@ class PyNcclCommunicator:
             ncclDataTypeEnum.from_torch(in_tensor.dtype),
             ncclRedOpTypeEnum.from_torch(op),
             self.comm,
-            cudaStream_t(stream.cuda_stream),
+            stream,
         )
         return out_tensor
 
@@ -211,7 +215,7 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {input_tensor.device}"
         )
-        stream = self._resolve_stream()
+        stream = self._current_stream_handle()
 
         if sizes is not None:
             split_offset = 0
@@ -226,7 +230,7 @@ class PyNcclCommunicator:
                     ncclDataTypeEnum.from_torch(input_tensor.dtype),
                     root,
                     self.comm,
-                    cudaStream_t(stream.cuda_stream),
+                    stream,
                 )
                 split_offset += split_size
             self.nccl.ncclGroupEnd()
@@ -237,7 +241,7 @@ class PyNcclCommunicator:
                 input_tensor.numel(),
                 ncclDataTypeEnum.from_torch(input_tensor.dtype),
                 self.comm,
-                cudaStream_t(stream.cuda_stream),
+                stream,
             )
 
     def reduce_scatter(
@@ -256,7 +260,7 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {input_tensor.device}"
         )
-        stream = self._resolve_stream()
+        stream = self._current_stream_handle()
 
         if sizes is not None:
             split_offset = 0
@@ -272,7 +276,7 @@ class PyNcclCommunicator:
                     ncclRedOpTypeEnum.from_torch(op),
                     root,
                     self.comm,
-                    cudaStream_t(stream.cuda_stream),
+                    stream,
                 )
                 split_offset += split_size
             self.nccl.ncclGroupEnd()
@@ -284,7 +288,7 @@ class PyNcclCommunicator:
                 ncclDataTypeEnum.from_torch(input_tensor.dtype),
                 ncclRedOpTypeEnum.from_torch(op),
                 self.comm,
-                cudaStream_t(stream.cuda_stream),
+                stream,
             )
 
     def send(self, tensor: torch.Tensor, dst: int):
@@ -294,14 +298,14 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {tensor.device}"
         )
-        stream = self._resolve_stream()
+        stream = self._current_stream_handle()
         self.nccl.ncclSend(
             buffer_type(tensor.data_ptr()),
             tensor.numel(),
             ncclDataTypeEnum.from_torch(tensor.dtype),
             dst,
             self.comm,
-            cudaStream_t(stream.cuda_stream),
+            stream,
         )
 
     def recv(self, tensor: torch.Tensor, src: int):
@@ -311,14 +315,14 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {tensor.device}"
         )
-        stream = self._resolve_stream()
+        stream = self._current_stream_handle()
         self.nccl.ncclRecv(
             buffer_type(tensor.data_ptr()),
             tensor.numel(),
             ncclDataTypeEnum.from_torch(tensor.dtype),
             src,
             self.comm,
-            cudaStream_t(stream.cuda_stream),
+            stream,
         )
 
     def all_to_all_single(
@@ -341,7 +345,7 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the output tensor is on {output_tensor.device}"
         )
-        stream = self._resolve_stream()
+        stream = self._current_stream_handle()
         # Equal-split all-to-all: fail loudly instead of silently truncating the tail.
         assert input_tensor.numel() == output_tensor.numel(), (
             f"all_to_all_single: input numel ({input_tensor.numel()}) != output "
@@ -362,7 +366,7 @@ class PyNcclCommunicator:
                 dtype,
                 i,
                 self.comm,
-                cudaStream_t(stream.cuda_stream),
+                stream,
             )
             recv_buf = output_tensor.narrow(0, i * chunk_size, chunk_size)
             self.nccl.ncclRecv(
@@ -371,7 +375,7 @@ class PyNcclCommunicator:
                 dtype,
                 i,
                 self.comm,
-                cudaStream_t(stream.cuda_stream),
+                stream,
             )
         self.nccl.ncclGroupEnd()
 
@@ -382,7 +386,7 @@ class PyNcclCommunicator:
             f"this nccl communicator is created to work on {self.device}, "
             f"but the input tensor is on {tensor.device}"
         )
-        stream = self._resolve_stream()
+        stream = self._current_stream_handle()
 
         if src == self.rank:
             sendbuff = buffer_type(tensor.data_ptr())
@@ -398,7 +402,7 @@ class PyNcclCommunicator:
             ncclDataTypeEnum.from_torch(tensor.dtype),
             src,
             self.comm,
-            cudaStream_t(stream.cuda_stream),
+            stream,
         )
 
     def register_comm_window_raw(self, ptr: int, size: int):
