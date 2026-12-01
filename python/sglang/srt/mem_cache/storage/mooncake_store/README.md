@@ -51,6 +51,8 @@ stage's objects for a batch of arriving requests with one query and forwards the
 restorable prefix with each request, so every stage admits the same prefix. A
 stage whose read fails reports the request through the pipeline, and every stage
 aborts it. An offload is committed only after every stage has stored its part.
+Every PP stage must expose the same physical pool names and logical pool sources.
+Layer partitions with different pool layouts are rejected at startup.
 
 Set `prefetch_policy` in the same JSON:
 

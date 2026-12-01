@@ -320,9 +320,19 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             return None
         gathered: list = [None] * params.pp_size
         torch.distributed.all_gather_object(
-            gathered, local_suffixes, group=params.pp_cache_group
+            gathered,
+            (local_suffixes, self.pool_group.sources),
+            group=params.pp_cache_group,
         )
-        return gathered
+        # PP0 expands every stage's lookup with its own logical-to-physical map.
+        sources = gathered[0][1]
+        if any(stage_sources != sources for _, stage_sources in gathered):
+            raise ValueError(
+                "The Mooncake external linker with pipeline parallelism requires "
+                "identical physical pool names and logical pool sources on every "
+                "stage. Use a layer partition with matching pool layouts or PP=1."
+            )
+        return [suffixes for suffixes, _ in gathered]
 
     def _attn_group_keys_are_uniform(
         self, params: CacheInitParams, local_suffixes: dict

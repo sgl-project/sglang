@@ -82,6 +82,58 @@ register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=30, stage="base-b", runner_config="1-gpu-small-amd")
 
 
+class TestPPLinkerPoolLayout(CustomTestCase):
+    def _gather(self, stage_sources, rank):
+        linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+        linker.pool_group = SimpleNamespace(sources=stage_sources[rank])
+        suffixes = [
+            {name: f"pp{stage}" for name in sources}
+            for stage, sources in enumerate(stage_sources)
+        ]
+        params = SimpleNamespace(pp_size=len(stage_sources), pp_cache_group=object())
+
+        def gather(output, local, group):
+            output[:] = (
+                list(zip(suffixes, stage_sources))
+                if isinstance(local, tuple)
+                else suffixes
+            )
+
+        with patch.object(torch.distributed, "all_gather_object", side_effect=gather):
+            return linker._gather_pp_stage_suffixes(params, suffixes[rank])
+
+    def test_mismatched_pool_layout_rejected_on_every_stage(self):
+        """Reject layouts that would crash or omit required pools in PP0 lookup."""
+        layouts = (
+            [{"c4": PoolName.KV}, {"c128": PoolName.KV}],
+            [{"c4": PoolName.KV}, {"c4": PoolName.KV, "c128": PoolName.KV}],
+            [{"state": PoolName.KV}, {"state": PoolName.MAMBA}],
+        )
+        for sources in layouts:
+            for rank in range(len(sources)):
+                with self.subTest(sources=sources, rank=rank):
+                    with self.assertRaisesRegex(ValueError, "identical physical pool"):
+                        self._gather(sources, rank)
+
+    def test_stage_suffixes_may_differ_for_matching_layouts(self):
+        sources = {PoolName.KV: PoolName.KV, PoolName.INDEXER: PoolName.KV}
+        expected = [{name: f"pp{rank}" for name in sources} for rank in range(2)]
+        for rank in range(2):
+            with self.subTest(rank=rank):
+                self.assertEqual(self._gather([sources, dict(sources)], rank), expected)
+
+    def test_single_stage_does_not_gather(self):
+        linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
+        with patch.object(
+            torch.distributed,
+            "all_gather_object",
+            side_effect=AssertionError("PP=1 must not enter a collective"),
+        ):
+            self.assertIsNone(
+                linker._gather_pp_stage_suffixes(SimpleNamespace(pp_size=1), {})
+            )
+
+
 class _RecordedSeries:
     """In-memory stand-in for a prometheus Counter/Gauge/Histogram."""
 
