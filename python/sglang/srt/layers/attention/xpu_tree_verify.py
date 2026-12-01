@@ -21,6 +21,30 @@ def tree_expand_scratch_page(num_draft_tokens: int) -> int:
     return 64 if num_draft_tokens <= 64 else 128
 
 
+def tree_expand_scratch_buffers(
+    *,
+    rows: int,
+    width: int,
+    k_shape: tuple[int, int],
+    v_shape: tuple[int, int],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Scratch for ``tree_expand_attention``: one page per expand row, holding
+    branches of up to ``width`` slots, plus the page table ``arange(rows)``.
+
+    Zero-filled: page entries past a row's branch are only ever written with
+    another branch's KV, and a masked entry must hold a finite value, since
+    the kernel multiplies it by a zero probability.
+    """
+    page = tree_expand_scratch_page(width)
+    return (
+        torch.zeros(rows, page, *k_shape, dtype=dtype, device=device),
+        torch.zeros(rows, page, *v_shape, dtype=dtype, device=device),
+        torch.arange(rows, dtype=torch.int32, device=device)[:, None],
+    )
+
+
 def tree_verify_expand_metadata(
     *,
     req_to_token: torch.Tensor,
