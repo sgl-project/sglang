@@ -1183,11 +1183,15 @@ class DeepseekSparseAttnBackend(
                 allow_sm89=self._is_hy4_flash_ada,
             )
             if self.dsa_decode_impl == "triton_sparse_mla":
-                if self.dsa_prefill_impl == "trtllm":
+                if (
+                    uses_raw_fp8_dsa_kv_layout(self.dsa_prefill_impl)
+                    and self.kv_cache_dtype == torch.float8_e4m3fn
+                ):
                     raise ValueError(
                         "dsa_decode_backend='triton_sparse_mla' cannot be paired "
-                        "with dsa_prefill_backend='trtllm' because trtllm fuses "
-                        "RoPE and skips eager RoPE during decode."
+                        f"with FP8 dsa_prefill_backend={self.dsa_prefill_impl!r} "
+                        "because it uses the raw FP8 KV layout and skips eager "
+                        "RoPE during decode."
                     )
                 if get_parallel().attn_dcp_size > 1:
                     raise ValueError(
