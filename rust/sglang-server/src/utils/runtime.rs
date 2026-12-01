@@ -645,12 +645,16 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                         tokenizer.clone(),
                     );
                     if let Some((listener, service)) = grpc_server {
-                        let kv_event_relay = cfg
-                            .server_args
-                            .deployment_info
+                        let deployment_info = &cfg.server_args.deployment_info;
+                        let kv_event_relay = deployment_info
                             .kv_event_relay_endpoint
                             .as_deref()
-                            .map(api_server::grpc::kv_events::KvEventRelay::start);
+                            .map(|endpoint| {
+                                api_server::grpc::kv_events::KvEventRelay::start(
+                                    endpoint,
+                                    deployment_info.kv_event_grpc_snapshot,
+                                )
+                            });
                         tokio::join!(
                             http,
                             api_server::grpc::app::serve(

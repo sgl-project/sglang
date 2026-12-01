@@ -47,10 +47,18 @@ impl Drop for Publisher {
     }
 }
 
-/// The service over a relay of `publisher`, and the sender that stops its streams.
+/// The service over a relay of `publisher`, with snapshots, and the sender
+/// that stops its streams.
 fn service(publisher: &Publisher) -> (KvEventsService, watch::Sender<bool>) {
+    service_with(publisher, true)
+}
+
+fn service_with(
+    publisher: &Publisher,
+    grpc_snapshot: bool,
+) -> (KvEventsService, watch::Sender<bool>) {
     let (stop, stopped) = watch::channel(false);
-    let relay = KvEventRelay::start(&publisher.endpoint);
+    let relay = KvEventRelay::start(&publisher.endpoint, grpc_snapshot);
     (KvEventsService::new(Some(relay), stopped), stop)
 }
 
@@ -71,7 +79,49 @@ async fn next_batch(stream: &mut Batches) -> Result<pb::KvEventBatch, Status> {
 
 /// `[ts, events, attn_dp_rank]` with no events.
 fn empty_batch() -> Bytes {
-    rmp_serde::to_vec(&(0.5, [(); 0], 0)).unwrap().into()
+    batch(&[])
+}
+
+/// `[ts, events, attn_dp_rank]`, the events as msgspec encodes them.
+fn batch(events: &[serde_json::Value]) -> Bytes {
+    rmp_serde::to_vec(&(0.5, events, 0)).unwrap().into()
+}
+
+/// A device-tier store of two-token blocks: block `hash` holds `[hash, hash + 100]`.
+fn stored(block_hashes: &[i64], parent_block_hash: Option<i64>) -> serde_json::Value {
+    let token_ids: Vec<i64> = (block_hashes.iter())
+        .flat_map(|hash| [*hash, hash + 100])
+        .collect();
+    serde_json::json!({
+        "type": "BlockStored",
+        "block_hashes": block_hashes,
+        "parent_block_hash": parent_block_hash,
+        "token_ids": token_ids,
+        "block_size": 2,
+        "lora_id": null,
+        "medium": "GPU",
+        "session_id": "session",
+    })
+}
+
+/// A snapshot's stores and its end.
+async fn snapshot(
+    service: &KvEventsService,
+) -> Result<(Vec<pb::BlockStored>, pb::KvSnapshotEnd), Status> {
+    use pb::get_kv_snapshot_response::Item;
+    let request = Request::new(pb::GetKvSnapshotRequest {});
+    let mut responses = service.get_kv_snapshot(request).await?.into_inner();
+    let mut stored = Vec::new();
+    loop {
+        match responses.next().await.expect("an end")?.item {
+            Some(Item::Blocks(blocks)) => stored.extend(blocks.stored),
+            Some(Item::End(end)) => {
+                assert!(responses.next().await.is_none(), "`end` is last");
+                return Ok((stored, end));
+            }
+            None => panic!("a response without an item"),
+        }
+    }
 }
 
 /// Publish an empty batch until `stream` yields it. A PUB socket drops what
@@ -197,4 +247,110 @@ async fn kv_events_off_is_a_failed_precondition() {
     let service = KvEventsService::new(None, stopped);
     let status = subscribe(&service).await.err().expect("a status");
     assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status}");
+}
+
+#[tokio::test]
+async fn snapshot_holds_every_batch_a_subscriber_received() {
+    let mut publisher = Publisher::bind().await;
+    let (service, stop) = service(&publisher);
+    let mut live = subscribe(&service).await.unwrap();
+    publish_until_received(&mut publisher, 0, &mut live).await;
+
+    // Two prompts share blocks 1 and 2, which the second stores again; then
+    // the second prompt's last block is evicted.
+    let prompts = [stored(&[1, 2, 3], None), stored(&[1, 2, 4, 5], None)];
+    publisher.publish(1, batch(&prompts)).await;
+    let evicted = serde_json::json!({"type": "BlockRemoved", "block_hashes": [5], "medium": "GPU"});
+    publisher.publish(2, batch(&[evicted])).await;
+    for sequence_number in [1, 2] {
+        assert_eq!(
+            next_batch(&mut live).await.unwrap().sequence_number,
+            sequence_number
+        );
+    }
+
+    let (snapshot, end) = snapshot(&service).await.unwrap();
+    assert_eq!((end.next_sequence_number, end.complete), (3, true));
+    // The stores that recreate the held blocks, each after its parent, without the session.
+    let expected = [
+        stored(&[1, 2], None),
+        stored(&[3], Some(2)),
+        stored(&[4], Some(2)),
+    ];
+    let expected = wire::decode_batch(0, &batch(&expected)).unwrap().events;
+    let expected = expected.into_iter().map(|event| match event.event {
+        Some(pb::kv_cache_event::Event::BlockStored(store)) => pb::BlockStored {
+            session_id: None,
+            ..store
+        },
+        _ => unreachable!(),
+    });
+    assert_eq!(snapshot, expected.collect::<Vec<_>>());
+
+    // A shutdown ends a snapshot that its client has not read.
+    let request = Request::new(pb::GetKvSnapshotRequest {});
+    let mut unread = service.get_kv_snapshot(request).await.unwrap().into_inner();
+    stop.send(true).unwrap();
+    let status = unread.next().await.expect("a status").unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+}
+
+#[tokio::test]
+async fn snapshot_waits_for_the_batches_a_subscriber_has_received() {
+    let mut publisher = Publisher::bind().await;
+    let (service, _stop) = service(&publisher);
+    let mut live = subscribe(&service).await.unwrap();
+    // Stall the fold. Sent once the blocks are locked, and again to unlock them.
+    let snapshots = service.relay.as_ref().unwrap().snapshots.as_ref().unwrap();
+    let blocks = snapshots.blocks.clone();
+    let (hold, held) = std::sync::mpsc::sync_channel(0);
+    std::thread::spawn(move || {
+        let _blocks = blocks.lock().unwrap();
+        hold.send(()).and_then(|()| hold.send(()))
+    });
+    held.recv().unwrap();
+    publish_until_received(&mut publisher, 0, &mut live).await;
+
+    // A client that subscribed first drops the batches below the snapshot's
+    // end, so the snapshot is not cut before the blocks hold batch 0.
+    let request = Request::new(pb::GetKvSnapshotRequest {});
+    let early = tokio::time::timeout(Duration::from_millis(100), service.get_kv_snapshot(request));
+    assert!(
+        early.await.is_err(),
+        "the snapshot did not wait for batch 0"
+    );
+    held.recv().unwrap();
+    let (_, end) = snapshot(&service).await.unwrap();
+    assert_eq!(end.next_sequence_number, 1);
+}
+
+#[tokio::test]
+async fn snapshot_is_incomplete_after_a_gap_until_the_cache_is_cleared() {
+    let mut publisher = Publisher::bind().await;
+    let (service, _stop) = service(&publisher);
+    let mut live = subscribe(&service).await.unwrap();
+    publish_until_received(&mut publisher, 0, &mut live).await;
+    assert!(snapshot(&service).await.unwrap().1.complete);
+
+    // The PUB socket dropped batch 1.
+    publisher.publish(2, empty_batch()).await;
+    next_batch(&mut live).await.unwrap();
+    assert!(!snapshot(&service).await.unwrap().1.complete);
+
+    let cleared = serde_json::json!({"type": "AllBlocksCleared"});
+    publisher.publish(3, batch(&[cleared])).await;
+    next_batch(&mut live).await.unwrap();
+    let (snapshot, end) = snapshot(&service).await.unwrap();
+    assert!(snapshot.is_empty() && end.complete);
+}
+
+#[tokio::test]
+async fn snapshot_can_be_turned_off_and_the_stream_kept() {
+    let mut publisher = Publisher::bind().await;
+    let (service, _stop) = service_with(&publisher, false);
+    let status = snapshot(&service).await.expect_err("a status");
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition, "{status}");
+
+    let mut stream = subscribe(&service).await.unwrap();
+    publish_until_received(&mut publisher, 0, &mut stream).await;
 }

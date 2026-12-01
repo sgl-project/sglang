@@ -176,7 +176,7 @@ service SglangService {
 }
 
 // The scheduler's KV cache events (kv_events.proto), with the sequence
-// numbers of its ZMQ publisher.
+// numbers of its ZMQ publisher, and a snapshot of its device cache's blocks.
 service KvEvents {
   // Each Rust listener serves its own data-parallel rank's events.
   //
@@ -191,6 +191,24 @@ service KvEvents {
   // FAILED_PRECONDITION: the scheduler publishes no KV cache events over ZMQ.
   // UNAVAILABLE: the relay stopped, or the server is shutting down.
   rpc SubscribeKvEvents(SubscribeKvEventsRequest) returns (stream KvEventBatch);
+
+  // Streams the blocks that this listener's rank holds in its device cache
+  // (medium `GPU`), as the stores that recreate them: applied in order to an
+  // empty state, they give the state after every batch before
+  // `end.next_sequence_number`. A block follows its parent. A block whose
+  // parent is not held is left out, so a client that loaded the snapshot lacks
+  // it, also once the parent is stored again. The last response is `end`; a
+  // stream that ends without it is not a snapshot.
+  //
+  // To follow the cache from the snapshot, subscribe before the call and drop
+  // the batches below `end.next_sequence_number`: the snapshot holds every
+  // batch forwarded before the call.
+  //
+  // FAILED_PRECONDITION: the scheduler publishes no KV cache events over ZMQ,
+  //   or `grpc_snapshot` is false in its KV events config.
+  // UNAVAILABLE: the snapshot is behind the stream (retry), or the server is
+  //   shutting down.
+  rpc GetKvSnapshot(GetKvSnapshotRequest) returns (stream GetKvSnapshotResponse);
 }
 
 message ListModelsRequest {}

@@ -8,38 +8,63 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use sglang_api_types::api::v1 as pb;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use zeromq::{Socket, SocketRecv, SubSocket};
 
+use super::snapshot::Snapshots;
 use super::wire::decode_batch;
 
 /// Live batches a reader may fall behind by before it skips some. Arbitrary.
 const LIVE_CAPACITY: usize = 1024;
 /// Pause after a failed read from the publisher. Arbitrary.
-const RETRY_DELAY: Duration = Duration::from_secs(1);
+pub(super) const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 pub(crate) struct KvEventRelay {
     live: broadcast::Sender<Arc<pb::KvEventBatch>>,
+    /// The number after the last batch forwarded; 0 before the first.
+    forwarded: watch::Receiver<u64>,
+    /// `None` when `grpc_snapshot` is false in the KV events config.
+    pub(super) snapshots: Option<Snapshots>,
 }
 
 impl KvEventRelay {
-    /// Follow the publisher until the runtime stops.
-    pub(crate) fn start(endpoint: &str) -> Self {
+    /// Follow the publisher until the runtime stops, keeping the blocks for
+    /// snapshots when `grpc_snapshot`.
+    pub(crate) fn start(endpoint: &str, grpc_snapshot: bool) -> Self {
         let (live, _) = broadcast::channel(LIVE_CAPACITY);
-        tokio::spawn(follow(endpoint.to_owned(), live.clone()));
-        Self { live }
+        let (forward, forwarded) = watch::channel(0);
+        let snapshots = grpc_snapshot.then(|| Snapshots::follow(reader(&live)));
+        tokio::spawn(follow(endpoint.to_owned(), live.clone(), forward));
+        Self {
+            live,
+            forwarded,
+            snapshots,
+        }
+    }
+
+    /// The number after the last batch forwarded; 0 before the first.
+    pub(super) fn forwarded(&self) -> u64 {
+        *self.forwarded.borrow()
     }
 
     /// A reader of the batches forwarded from now on.
     pub(super) fn reader(&self) -> KvEventReader {
-        KvEventReader {
-            live: self.live.subscribe(),
-            next: None,
-        }
+        reader(&self.live)
     }
 }
 
-async fn follow(endpoint: String, live: broadcast::Sender<Arc<pb::KvEventBatch>>) {
+fn reader(live: &broadcast::Sender<Arc<pb::KvEventBatch>>) -> KvEventReader {
+    KvEventReader {
+        live: live.subscribe(),
+        next: None,
+    }
+}
+
+async fn follow(
+    endpoint: String,
+    live: broadcast::Sender<Arc<pb::KvEventBatch>>,
+    forwarded: watch::Sender<u64>,
+) {
     // The publisher binds before this server starts, so no failure is expected;
     // this task has no caller to return one to, so it logs and retries.
     let mut socket = loop {
@@ -77,6 +102,9 @@ async fn follow(endpoint: String, live: broadcast::Sender<Arc<pb::KvEventBatch>>
                 continue;
             }
         };
+        // Before the send: a snapshot taken once a reader has the batch must
+        // wait for it.
+        forwarded.send_modify(|next| *next = (*next).max(sequence_number + 1));
         // No receiver is not an error: readers come and go.
         let _ = live.send(Arc::new(batch));
     }

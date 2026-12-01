@@ -15,6 +15,7 @@ import zmq
 
 from sglang.srt.disaggregation.kv_events import (
     EventPublisherFactory,
+    KVEventsConfig,
     KVEventBatch,
     is_kv_publisher_rank,
     select_kv_publisher_dp_rank,
@@ -114,6 +115,11 @@ class SchedulerKvEventsPublisher:
         if self.kv_event_publisher is None:
             return None
         return self.kv_event_publisher.local_relay_endpoint()
+
+    def kv_event_grpc_snapshot(self) -> bool:
+        if not self.kv_events_config:
+            return False
+        return KVEventsConfig.from_cli(self.kv_events_config).grpc_snapshot
 
     def publish_kv_events(self):
         if not self.enable_kv_cache_events:

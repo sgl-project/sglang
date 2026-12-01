@@ -1,7 +1,9 @@
 """The Rust server's `sglang.api.v1.KvEvents` stream on a real engine carries the
-scheduler's batches with the sequence numbers of its ZMQ endpoint."""
+scheduler's batches with the sequence numbers of its ZMQ endpoint, and its
+snapshot holds the blocks that the stream stored."""
 
 import json
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor, wait
 
@@ -33,10 +35,24 @@ _FIELD = descriptor_pb2.FieldDescriptorProto
 _MESSAGES = {
     "SubscribeKvEventsRequest": [],
     "AllBlocksCleared": [],
-    "KvCacheEvent": [("all_blocks_cleared", 3, "AllBlocksCleared", False)],
+    "BlockStored": [("block_hashes", 1, _FIELD.TYPE_INT64, True)],
+    "KvCacheEvent": [
+        ("block_stored", 1, "BlockStored", False),
+        ("all_blocks_cleared", 3, "AllBlocksCleared", False),
+    ],
     "KvEventBatch": [
         ("sequence_number", 1, _FIELD.TYPE_UINT64, False),
         ("events", 4, "KvCacheEvent", True),
+    ],
+    "GetKvSnapshotRequest": [],
+    "KvSnapshotBlocks": [("stored", 1, "BlockStored", True)],
+    "KvSnapshotEnd": [
+        ("next_sequence_number", 1, _FIELD.TYPE_UINT64, False),
+        ("complete", 2, _FIELD.TYPE_BOOL, False),
+    ],
+    "GetKvSnapshotResponse": [
+        ("blocks", 1, "KvSnapshotBlocks", False),
+        ("end", 2, "KvSnapshotEnd", False),
     ],
 }
 
@@ -83,10 +99,27 @@ class KvEventStream:
             request_serializer=lambda request: request.SerializeToString(),
             response_deserializer=self.messages["KvEventBatch"].FromString,
         )
+        self._snapshot = self.channel.unary_stream(
+            "/sglang.api.v1.KvEvents/GetKvSnapshot",
+            request_serializer=lambda request: request.SerializeToString(),
+            response_deserializer=self.messages["GetKvSnapshotResponse"].FromString,
+        )
 
     def subscribe(self):
         """This listener's batches."""
         return self._subscribe(self.messages["SubscribeKvEventsRequest"](), timeout=60)
+
+    def snapshot(self):
+        """The hashes of the snapshot's blocks, and its end."""
+        request = self.messages["GetKvSnapshotRequest"]()
+        *blocks, last = self._snapshot(request, timeout=60)
+        hashes = [
+            block_hash
+            for response in blocks
+            for stored in response.blocks.stored
+            for block_hash in stored.block_hashes
+        ]
+        return hashes, last.end
 
     def close(self) -> None:
         self.channel.close()
@@ -175,6 +208,25 @@ class TestRustServerKvEvents(CustomTestCase):
 
         numbers = self._numbers_to_the_clear(live, cleared)
         self.assertEqual(numbers, list(range(numbers[0], cleared + 1)))
+
+        # The snapshot holds the blocks the stream stored since the clear, up
+        # to its end; the batches reach the server after the request returns.
+        self._generate("The capital of Spain is Madrid. The capital of Peru is")
+        for _ in range(300):
+            snapshot, end = stream.snapshot()
+            if snapshot:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("the snapshot holds no block of the request")
+        self.assertTrue(end.complete)
+        stored = [
+            block_hash
+            for _ in range(cleared + 1, end.next_sequence_number)
+            for event in next(live).events
+            for block_hash in event.block_stored.block_hashes
+        ]
+        self.assertEqual(sorted(snapshot), sorted(stored))
 
 
 if __name__ == "__main__":

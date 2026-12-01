@@ -8,6 +8,29 @@ package sglang.api.v1;
 
 message SubscribeKvEventsRequest {}
 
+message GetKvSnapshotRequest {}
+
+message GetKvSnapshotResponse {
+  oneof item {
+    KvSnapshotBlocks blocks = 1;
+    KvSnapshotEnd end = 2;                 // always last
+  }
+}
+
+// `session_id` is never set on these stores: it describes a store event, not
+// a block.
+message KvSnapshotBlocks {
+  repeated BlockStored stored = 1;
+}
+
+// `complete` is false when the server missed batches, so the snapshot may lack
+// blocks the cache holds or hold blocks the cache dropped; it is true again
+// once the engine clears its cache.
+message KvSnapshotEnd {
+  uint64 next_sequence_number = 1;         // the first batch the snapshot does not include
+  bool complete = 2;
+}
+
 // Mirrors the engine's EventBatch: [ts, events, attn_dp_rank], plus the ZMQ sequence frame.
 message KvEventBatch {
   uint64 sequence_number = 1;              // the engine publisher's own number, same as on ZMQ
