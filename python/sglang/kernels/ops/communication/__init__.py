@@ -65,6 +65,7 @@ for _mod, _fn in [
     ("attn_res_collective", "attn_res_fused_pull_rs"),
     ("attn_res_collective", "attn_res_fused_direct_ag"),
     ("gemm_ag", "gather_add3"),
+    ("dwdp_fabric_gather", "dwdp_fabric_gather"),
 ]:
     register_kernel(
         KernelSpec(

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import bisect
 import logging
+import os
 from typing import Dict, List, Optional, Tuple
 
 import torch
@@ -13,6 +14,29 @@ from sglang.srt.layers.moe.dwdp.layout import PeerRanges
 from sglang.srt.layers.moe.dwdp.weight_buffer import WeightBuffer
 
 logger = logging.getLogger(__name__)
+
+_MAX_GATHER_OPS = 64
+
+
+def _resolve_gather_config(num_ops: int, all_16b_aligned: bool):
+    """Pick DWDP transfer backend: SM TMA gather (default on SM90+), vector, or CE."""
+    req = os.environ.get("SGLANG_DWDP_COPY_MODE", "tma").strip().lower()
+    ctas = int(os.environ.get("SGLANG_DWDP_GATHER_CTAS", "32"))
+    if req == "ce" or num_ops == 0 or num_ops > _MAX_GATHER_OPS or not all_16b_aligned:
+        return None, ctas
+    try:
+        from sglang.kernels.arch import current_arch
+        from sglang.kernels.ops.communication.dwdp_fabric_gather import DwdpGatherMode
+
+        if req == "tma" and current_arch().is_sm_at_least(9):
+            return DwdpGatherMode.TMA, ctas
+        if req in ("vector", "tma"):
+            return DwdpGatherMode.VECTOR, ctas
+    except Exception as exc:
+        logger.warning(
+            "DWDP SM fabric gather unavailable (%s); falling back to CE", exc
+        )
+    return None, ctas
 
 
 class DWDPWeightManager:
@@ -57,13 +81,20 @@ class DWDPWeightManager:
             ev.record(current)
 
         # Precompute rotated per-peer direct CUDA driver copy descriptors per layer
-        # so all ranks pull from disjoint peers concurrently without PyTorch dispatch overhead.
+        # AND flat CPU int64 descriptor tensors for the SM fabric gather kernel.
         self._rotated_peers = [
             (dwdp_rank + step) % dwdp_size for step in range(1, dwdp_size)
         ]
         self._copy_ops: Dict[int, List[List[Tuple[int, int, int]]]] = {}
+        self._gather_tensors: Dict[
+            int, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = {}
+        all_16b = True
         for li in self._moe_layer_indices:
             per_peer: List[List[Tuple[int, int, int]]] = []
+            dst_list: List[int] = []
+            src_list: List[int] = []
+            len_list: List[int] = []
             for peer_rank in self._rotated_peers:
                 ps, pe = peer_ranges[peer_rank]
                 ops: List[Tuple[int, int, int]] = []
@@ -72,14 +103,40 @@ class DWDPWeightManager:
                     src_t = peer_views[(peer_rank, li, name)]
                     dst_slice = full_t[ps:pe]
                     nbytes = dst_slice.numel() * dst_slice.element_size()
-                    ops.append((dst_slice.data_ptr(), src_t.data_ptr(), nbytes))
+                    dp = dst_slice.data_ptr()
+                    sp = src_t.data_ptr()
+                    ops.append((dp, sp, nbytes))
+                    if (dp | sp | nbytes) & 15:
+                        all_16b = False
                 per_peer.append(ops)
+            # Order gather ops by (weight, rotated_peer) so adjacent CTAs pull the
+            # same weight from disjoint peers simultaneously.
+            for w_idx in range(len(self._weight_names)):
+                for peer_ops in per_peer:
+                    dp, sp, nb = peer_ops[w_idx]
+                    dst_list.append(dp)
+                    src_list.append(sp)
+                    len_list.append(nb)
             self._copy_ops[li] = per_peer
+            self._gather_tensors[li] = (
+                torch.tensor(dst_list, dtype=torch.int64),
+                torch.tensor(src_list, dtype=torch.int64),
+                torch.tensor(len_list, dtype=torch.int64),
+            )
 
-        logger.debug(
-            f"WeightManager rank={dwdp_rank}/{dwdp_size}, "
+        num_ops = len(self._rotated_peers) * len(self._weight_names)
+        self._gather_mode, self._gather_ctas = _resolve_gather_config(num_ops, all_16b)
+        if self._gather_mode is not None:
+            # SM fabric gather runs as one kernel launch on a single stream.
+            self._copy_streams = self._copy_streams[:1]
+            self._prefetch_events = [[ev[0]] for ev in self._prefetch_events]
+
+        logger.info(
+            f"DWDP WeightManager rank={dwdp_rank}/{dwdp_size}, "
             f"{len(moe_layer_indices)} MoE layers, weights={weight_names}, "
-            f"copy_streams={num_streams}"
+            f"mode={self._gather_mode.name if self._gather_mode is not None else 'CE'}, "
+            f"ctas={self._gather_ctas if self._gather_mode is not None else 0}, "
+            f"copy_streams={len(self._copy_streams)}"
         )
 
     @property
@@ -99,12 +156,33 @@ class DWDPWeightManager:
         return self._moe_layer_indices[0]
 
     def prefetch_layer(self, layer_idx: int) -> None:
-        from cuda.bindings import driver as drv
-        from sglang.srt.utils.cuda_vmm_utils import check_drv
-
         buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
         consume_ev = self._consume_events[buf_idx]
         streams = self._copy_streams
+
+        if self._gather_mode is not None:
+            from sglang.kernels.ops.communication.dwdp_fabric_gather import (
+                dwdp_fabric_gather,
+            )
+
+            s = streams[0]
+            s.wait_event(consume_ev)
+            dst_ptrs, src_ptrs, nbytes = self._gather_tensors[layer_idx]
+            with torch.cuda.stream(s):
+                dwdp_fabric_gather(
+                    dst_ptrs,
+                    src_ptrs,
+                    nbytes,
+                    num_ctas=self._gather_ctas,
+                    device_id=self._weight_buffer.device_id,
+                    mode=self._gather_mode,
+                )
+            self._prefetch_events[buf_idx][0].record(s)
+            return
+
+        from cuda.bindings import driver as drv
+        from sglang.srt.utils.cuda_vmm_utils import check_drv
+
         n_streams = len(streams)
         for s in streams:
             s.wait_event(consume_ev)
