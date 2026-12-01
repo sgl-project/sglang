@@ -7,10 +7,6 @@ import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base.conn import StateType
-from sglang.srt.disaggregation.common.dcp_pack import (
-    dcp_pack_buffer_bytes,
-    init_dcp_pack_buffers,
-)
 from sglang.srt.disaggregation.common.utils import build_dcp_token_transfer_plan
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager, NixlKVSender
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
@@ -133,9 +129,7 @@ class TestDcpCachedPrefixSend(CustomTestCase):
                     disagg_metadata_buffers=Mock(),
                     disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=mgr),
                 )
-                SchedulerDisaggregationPrefillMixin._send_kv_chunk(
-                    scheduler, req, last_chunk=True
-                )
+                SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
                 calls = mgr.add_transfer_request.call_args_list
                 token_counts = [c.kwargs["num_kv_tokens"] for c in calls]
                 if peer == "dcp":
@@ -164,68 +158,6 @@ class TestDcpCachedPrefixSend(CustomTestCase):
 
 
 class TestHostTensorIndicesEvent(CustomTestCase):
-    def test_indices_event_comes_from_the_scheduler_device_module(self):
-        """The D2H indices event is created and recorded on the scheduler's device.
-
-        A sender that takes host-tensor indices gets a pinned host copy plus an
-        event the transfer worker waits on. Building that event with torch.cuda
-        crashes every non-CUDA prefill scheduler on its first KV send.
-        """
-        page_size, total = 64, 128
-        stream = object()
-
-        class _Event:
-            def record(self, recorded_on):
-                self.recorded_on = recorded_on
-
-        sender = SimpleNamespace(
-            supports_host_tensor_indices=True,
-            kv_mgr=SimpleNamespace(
-                enable_all_cp_ranks_for_transfer=False, kv_shard_size=1
-            ),
-            get_max_transfer_tokens=lambda: None,
-            should_send_kv_chunk=lambda num_pages, is_last: True,
-            send=Mock(),
-        )
-        req = SimpleNamespace(
-            rid="host-indices",
-            kv=SimpleNamespace(req_pool_idx=0, cache_protected_len=total),
-            skip_radix_cache_insert=False,
-            origin_input_ids=[0] * total,
-            extend_end=total,
-            start_send_idx=0,
-            disagg_decode_prefix_len=0,
-            disagg_kv_sender=sender,
-        )
-        scheduler = SimpleNamespace(
-            enable_staging=False,
-            tree_cache=SimpleNamespace(supports_prefix_sharing=lambda: True),
-            device_module=SimpleNamespace(Event=_Event, current_stream=lambda: stream),
-            token_to_kv_pool_allocator=SimpleNamespace(
-                page_size=page_size,
-                translate_kv_indices_for_transfer=lambda x: x,
-                storage=None,
-            ),
-            req_to_token_pool=SimpleNamespace(
-                req_to_token=torch.arange(total).reshape(1, -1)
-            ),
-        )
-        real_empty = torch.empty
-
-        def empty_unpinned(*args, pin_memory=False, **kwargs):
-            # Pinned host memory needs an accelerator, which the CPU runner lacks.
-            return real_empty(*args, **kwargs)
-
-        with patch("torch.empty", side_effect=empty_unpinned):
-            SchedulerDisaggregationPrefillMixin._send_kv_chunk(
-                scheduler, req, last_chunk=False
-            )
-
-        event = sender.send.call_args.kwargs["indices_event"]
-        self.assertIsInstance(event, _Event)
-        self.assertIs(event.recorded_on, stream)
-        np.testing.assert_array_equal(sender.send.call_args.args[0], [0, 1])
-
     def test_sharded_sender_gets_completed_indices_before_filtering(self):
         # CP-TP sharing does not set enable_all_cp_ranks_for_transfer. Shard
         # filtering still runs in send(), before a worker could wait for D2H.
@@ -239,7 +171,6 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             supports_host_tensor_indices=True,
             kv_mgr=manager,
             get_max_transfer_tokens=lambda: None,
-            should_send_kv_chunk=lambda num_pages, is_last: True,
             send=Mock(),
         )
         req = SimpleNamespace(
@@ -270,75 +201,10 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             "sglang.srt.disaggregation.prefill.async_d2h",
             side_effect=AssertionError("shard filtering cannot read an async copy"),
         ):
-            SchedulerDisaggregationPrefillMixin._send_kv_chunk(
-                scheduler, req, last_chunk=True
-            )
+            SchedulerDisaggregationPrefillMixin._send_kv(scheduler, req, total)
         self.assertIsInstance(sender.send.call_args.args[0], np.ndarray)
         np.testing.assert_array_equal(sender.send.call_args.args[0], [5])
         self.assertNotIn("indices_event", sender.send.call_args.kwargs)
-
-
-class TestDcpPackBufferBytes(CustomTestCase):
-    def test_sizes_fixed_regions_for_each_dcp_rank(self):
-        self.assertEqual(
-            dcp_pack_buffer_bytes(
-                [64 * 16, 64 * 16],
-                page_size=64,
-                max_tokens=10,
-                dcp_size=4,
-            ),
-            4 * 3 * (16 + 16),
-        )
-
-    def test_rejects_invalid_item_lens(self):
-        with self.assertRaisesRegex(ValueError, "at least one page"):
-            dcp_pack_buffer_bytes([0], page_size=64, max_tokens=8)
-        with self.assertRaisesRegex(ValueError, "page-aligned"):
-            dcp_pack_buffer_bytes([100], page_size=64, max_tokens=8)
-
-
-class TestInitDcpPackBuffers(CustomTestCase):
-    """The pack kernel is Triton-only: a non-CUDA device must get no buffers
-    (per-token fallback) rather than crash, and an indexed "cuda:N" device must
-    still get them, not silently fall back."""
-
-    _KV_ARGS = SimpleNamespace(
-        kv_item_lens=[64 * 16],
-        page_size=64,
-        num_draft_entries=0,
-        gpu_id=3,
-        dsa_index_k_token_bytes=None,
-    )
-
-    def test_non_triton_device_gets_no_buffers(self):
-        register_fn = Mock()
-        with patch(
-            "sglang.srt.disaggregation.common.dcp_pack.StagingBuffer"
-        ) as staging_buffer:
-            buffers = init_dcp_pack_buffers(
-                register_fn, self._KV_ARGS, 2, 4, 64, device_type="xpu"
-            )
-
-        self.assertEqual(buffers, [])
-        staging_buffer.assert_not_called()
-        register_fn.assert_not_called()
-
-    def test_cuda_buffers_use_the_bare_device_type_and_gpu_id(self):
-        with (
-            patch(
-                "sglang.srt.disaggregation.common.dcp_pack.StagingBuffer"
-            ) as staging_buffer,
-            patch(
-                "sglang.srt.disaggregation.common.staging_handler._get_custom_mem_pool",
-                return_value=(None, None),
-            ),
-        ):
-            buffers = init_dcp_pack_buffers(
-                Mock(), self._KV_ARGS, 2, 4, 64, device_type="cuda:0"
-            )
-
-        self.assertEqual(len(buffers), 2)
-        self.assertEqual(staging_buffer.call_args.args[1], "cuda:3")
 
 
 class TestTryDcpPack(CustomTestCase):
