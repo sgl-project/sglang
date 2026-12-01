@@ -93,11 +93,11 @@ class TestBoundaryOutputPolicy(unittest.TestCase):
                     calls.append("AR")
                     return value * 2
 
-                # A batch gathered with the variable-length all-gather returns
-                # through its inverse, whatever the configuration allows.
+                # The generic boundary retains its configured return even
+                # when gathering variable-length rows.
                 selected = (
                     "dp_reduce_scatterv"
-                    if (varlen or gatherv) and policy in ("rsv", "rs+rsv")
+                    if varlen and policy in ("rsv", "rs+rsv")
                     else "dp_reduce_scatter"
                     if max_len and can_rs and policy in ("rs", "rs+rsv")
                     else "_dp_scatter_step"
@@ -121,6 +121,23 @@ class TestBoundaryOutputPolicy(unittest.TestCase):
                     ["AR", selected] if selected == "_dp_scatter_step" else [selected],
                 )
                 self.assertEqual(result.shape, (1, 4))
+
+    def test_variable_gather_return_requires_the_callers_policy(self):
+        from sglang.srt.layers.layer_boundary import exit as boundary_exit
+        from sglang.srt.layers.layer_boundary.ops import dp_reduce_scatterv
+
+        for may_reduce_scatterv in (False, True):
+            with (
+                self.subTest(may_reduce_scatterv=may_reduce_scatterv),
+                patch_communicator("dp_gather_is_variable", lambda batch: True),
+            ):
+                selected = boundary_exit.select_dp_return(
+                    self.batch(max_len=False),
+                    may_reduce_scatter=False,
+                    may_reduce_scatterv=may_reduce_scatterv,
+                    reduce_scatterv=False,
+                )
+            self.assertIs(selected, dp_reduce_scatterv if may_reduce_scatterv else None)
 
     def test_complete_now_sums_then_only_scatters(self):
         # The operation-scheduled path (two-batch overlap) never defers: it

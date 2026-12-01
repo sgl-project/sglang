@@ -275,7 +275,8 @@ class ExitPolicy:
         return select_dp_return(
             forward_batch,
             may_reduce_scatter=steps.output.may_reduce_scatter,
-            may_reduce_scatterv=steps.output.may_reduce_scatterv,
+            # A variable gather does not change this path's return policy.
+            may_reduce_scatterv=False,
             reduce_scatterv=steps.exit.reduce_scatterv,
         )
 
