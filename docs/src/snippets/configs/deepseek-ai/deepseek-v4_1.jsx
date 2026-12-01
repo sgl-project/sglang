@@ -56,7 +56,7 @@ export const config = {
     NODE0_IP: { target: "command", label: "A5 node IP", default: "127.0.0.1", showWhen: (s) => s.hw === "a5" },
     NODE_RANK: { target: "command", label: "A5 node rank", default: "0", showWhen: (s) => s.hw === "a5" },
     HCCL_INTERFACE: { target: "command", label: "A5 HCCL interface", default: "lo", showWhen: (s) => s.hw === "a5" },
-    GLOO_INTERFACE: { target: "command", label: "A5 GLOO interface", default: "data0.3001", showWhen: (s) => s.hw === "a5" },
+    GLOO_INTERFACE: { target: "command", label: "A5 GLOO interface", default: "lo", showWhen: (s) => s.hw === "a5" },
     CURL_HOST: { target: "curl",    label: "Server host",       default: "localhost"       },
     CURL_PORT: { target: "curl",    label: "Server port",       default: "30000"           },
   },
@@ -713,7 +713,7 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         "--port {{PORT}}",
       ],
     },
-    // ---------- Ascend A5: single node, 8 NPUs, TP8 + DP8. ----------
+    // ---------- Ascend A3: single node, 16 NPUs, TP16 + attention DP8. ----------
     {
       match: { hw: "a3", variant: "flash-1017", quant: "w8a8", strategy: "balanced", nodes: "single" },
       nnodes: 1,
@@ -774,6 +774,7 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
         "--speculative-dspark-block-size 5",
       ],
     },
+    // ---------- Ascend A5: single node, 8 NPUs, TP8 + attention DP8. ----------
     {
       match: { hw: "a5", variant: "flash-1017", quant: "fp4", strategy: "balanced", nodes: "single" },
       nnodes: 1,

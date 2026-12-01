@@ -18,6 +18,16 @@ const playgroundSource = readFileSync(
   new URL("src/snippets/_playground.jsx", root),
   "utf8",
 );
+const speculativeHelperStart = playgroundSource.indexOf("  const applySpeculativeOption =");
+const speculativeHelperEnd = playgroundSource.indexOf("\n  // Strategy a cell's flags", speculativeHelperStart);
+assert.ok(
+  speculativeHelperStart >= 0 && speculativeHelperEnd > speculativeHelperStart,
+  "Could not locate applySpeculativeOption",
+);
+const applySpeculativeOption = new Function(
+  "cpEnabledIn",
+  `${playgroundSource.slice(speculativeHelperStart, speculativeHelperEnd)}\nreturn applySpeculativeOption;`,
+)((flags) => flags.some((flag) => flag.startsWith("--attn-cp-size")));
 const rendererStart = playgroundSource.indexOf("  const renderCommandLines =");
 const rendererEnd = playgroundSource.indexOf("\n  // ===", rendererStart);
 assert.ok(rendererStart >= 0 && rendererEnd > rendererStart, "Could not locate renderCommandLines");
@@ -92,7 +102,51 @@ test("A5 Playground uses a shell-safe rendezvous address with default inputs", (
   const command = renderCommandLines(cell, cell.flags, cell.env, selection, defaultValues, null, "python");
 
   assert.ok(command.includes("--dist-init-addr 127.0.0.1:5567"));
+  assert.ok(command.includes("GLOO_SOCKET_IFNAME=lo"));
   assert.doesNotMatch(command, /--dist-init-addr <node-ip>:5567/);
+});
+
+test("A5 Playground DSpark selection emits its flags and environment", () => {
+  const h = {
+    evaluateChip: () => ({ disabled: false }),
+    dpAttnOnIn: () => true,
+    insertBeforeTail: (flags, additions) => [...flags, ...additions],
+    stripEnvByPrefix: (env, prefixes) => {
+      const keys = new Set(prefixes);
+      return env.filter((entry) => !keys.has(entry.split("=")[0]));
+    },
+  };
+  const fc = config.playgroundFeatures.speculative;
+  const selected = applySpeculativeOption({
+    flags: cell.flags,
+    env: cell.env,
+    value: "dspark-a5",
+    fc,
+    sel: selection,
+    h,
+    derived: undefined,
+  });
+  const command = renderCommandLines(cell, selected.flags, selected.env, selection, envValues, null, "python");
+
+  assert.ok(command.includes("--speculative-algorithm DSPARK"));
+  assert.ok(command.includes("--speculative-draft-attention-backend ascend"));
+  assert.ok(command.includes("--speculative-num-draft-tokens 6"));
+  assert.ok(command.includes("--speculative-dspark-block-size 5"));
+  assert.ok(command.includes("SGLANG_ENABLE_SPEC_V2=1"));
+  assert.ok(command.includes("SGLANG_RAGGED_VERIFY_MODE=static"));
+  assert.ok(command.includes("SGLANG_DSPARK_FAST_KERNEL=0"));
+
+  const withoutDspark = applySpeculativeOption({
+    flags: selected.flags,
+    env: selected.env,
+    value: "off",
+    fc,
+    sel: selection,
+    h,
+    derived: undefined,
+  });
+  assert.doesNotMatch(withoutDspark.flags.join("\n"), /--speculative-/);
+  assert.doesNotMatch(withoutDspark.env.join("\n"), /SGLANG_(ENABLE_SPEC_V2|RAGGED_VERIFY_MODE|DSPARK_FAST_KERNEL)=/);
 });
 
 test("A5 Cookbook exposes only Python mode and has no A5 Docker recipe", () => {

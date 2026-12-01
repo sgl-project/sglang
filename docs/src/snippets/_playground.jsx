@@ -482,6 +482,35 @@ export const Playground = ({ config }) => {
   };
   const cpEnabledIn = (flags) =>
     CP_ENABLE_HEADS.some((head) => hasFlag(flags, head));
+  // Apply a speculative preset's CLI flags and environment as one selection.
+  const applySpeculativeOption = ({ flags, env, value, fc, sel, h, derived }) => {
+    if (value === "current") return { flags, env };
+    if (derived && value === derived) return { flags, env };
+    const picked = (fc.options || []).find((p) => p.id === value);
+    if (picked && h.evaluateChip(picked, {
+      ...sel,
+      dpAttnOn: h.dpAttnOnIn(flags),
+      cpOn: cpEnabledIn(flags),
+    }).disabled) return { flags, env };
+
+    flags = flags.filter((flag) => {
+      const head = flag.split(/[\s=]/)[0];
+      return !head.startsWith("--speculative-") &&
+        !["--enable-linear-replayssm-spec", "--linear-replayssm-cache-len"].includes(head);
+    });
+    const preset = (fc.options || []).find((p) => p.id === value);
+    if (preset?.flags?.length) flags = h.insertBeforeTail(flags, preset.flags);
+
+    // Preset environment variables are owned by this axis: remove a previous
+    // preset's values before adding the selected preset's environment.
+    const envKeys = [...(fc.stripEnv || [])];
+    for (const option of (fc.options || [])) {
+      for (const entry of (option.env || [])) envKeys.push(entry.split("=")[0]);
+    }
+    if (envKeys.length) env = h.stripEnvByPrefix(env, envKeys);
+    if (preset?.env?.length) env = [...env, ...preset.env];
+    return { flags, env };
+  };
   // Strategy a cell's flags carry: --cp-strategy first, else a mapped legacy
   // mode flag, else null (no strategy baked).
   const bakedCpStrategy = (flags) =>
@@ -1054,29 +1083,7 @@ export const Playground = ({ config }) => {
         return algorithmOnly ? algorithmOnly.id : "current";
       },
 
-      apply: ({ flags, env, value, fc, sel, h, derived }) => {
-        if (value === "current") return { flags, env };
-        // No-op when the pick already matches base (preserves flag position).
-        if (derived && value === derived) return { flags, env };
-        const picked = (fc.options || []).find((p) => p.id === value);
-        if (picked && h.evaluateChip(picked, {
-          ...sel,
-          dpAttnOn: h.dpAttnOnIn(flags),
-          cpOn: cpEnabledIn(flags),
-        }).disabled) {
-          return { flags, env };
-        }
-        // Model-specific draft precision and acceptance settings belong to the
-        // old algorithm too; Off/DFlash must not inherit them from EAGLE.
-        flags = flags.filter((flag) => {
-          const head = flag.split(/[\s=]/)[0];
-          return !head.startsWith("--speculative-") &&
-            !["--enable-linear-replayssm-spec", "--linear-replayssm-cache-len"].includes(head);
-        });
-        const preset = (fc.options || []).find((p) => p.id === value);
-        if (preset?.flags?.length) flags = h.insertBeforeTail(flags, preset.flags);
-        return { flags, env };
-      },
+      apply: (args) => applySpeculativeOption(args),
 
       render: ({ axisId, value, setValue, fc, base, s, h, renderChip, derived }) => {
         const opts = fc.options || [];
@@ -1992,7 +1999,7 @@ export const Playground = ({ config }) => {
         || di[`${sel.hw}|${sel.quant}|${sel.strategy}`]
         || di[`${sel.hw}|${sel.quant}`] || di[sel.hw] || "lmsysorg/sglang:dev";
       const dockerRunCommand = typeof config.dockerRunCommand === "function"
-        ? config.dockerRunCommand(sel, cellEnv)
+        ? config.dockerRunCommand(sel)
         : (config.dockerRunCommand || "sglang serve");
       const portFlag = f.find((x) => x.split(/[\s=]/)[0] === "--port");
       const servePort = portFlag ? portFlag.slice("--port".length).trim() : "{{PORT}}";

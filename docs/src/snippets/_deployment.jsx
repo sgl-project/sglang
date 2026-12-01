@@ -98,7 +98,7 @@
 //                      `(selection) => array`
 //   dockerRunCommand   optional — command placed after the image and before
 //                      generated server flags; string or
-//                      `(selection, env) => string`
+//                      `(selection) => string`
 //   pythonCommand      optional — command used in Python mode; string or
 //                      `(selection) => string`; defaults to `sglang serve`
 //   runModes           optional — command output tabs to show (`python` and/or
@@ -901,7 +901,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         || di[`${sel.hw}|${sel.quant}|${sel.strategy}`]
         || di[`${sel.hw}|${sel.quant}`] || di[sel.hw] || "lmsysorg/sglang:dev";
       const dockerRunCommand = typeof config.dockerRunCommand === "function"
-        ? config.dockerRunCommand(sel, cellEnv)
+        ? config.dockerRunCommand(sel)
         : (config.dockerRunCommand || "sglang serve");
       const portFlag = flags.find((x) => x.split(/[\s=]/)[0] === "--port");
       const servePort = portFlag ? portFlag.slice("--port".length).trim() : "{{PORT}}";
