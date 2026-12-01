@@ -10,6 +10,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.models.dflash import CandidateSelector
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative import dflash_worker_v2 as worker_mod
 from sglang.srt.speculative.dspark_components import dspark_planner
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -28,7 +29,9 @@ def _greedy_accept(candidates, target_predict, cutoff_verify_lens):
         worker,
         candidates=candidates,
         next_token_logits=None,
-        sampling_info=None,
+        sampling_info=SamplingBatchInfo.greedy(
+            candidates.shape[0], vocab_size=8, device="cpu"
+        ),
         draft_input=None,
         prefix_lens=torch.tensor([10, 20]),
         bs=candidates.shape[0],
@@ -43,19 +46,19 @@ def test_greedy_accept_stops_at_planned_verify_len():
     target_predict = torch.tensor([[1, 2, 3, 4, 11], [7, 8, 12, 13, 14]])
 
     full = _greedy_accept(candidates, target_predict, None)
-    assert full[0].tolist() == [4, 2]
-    assert full[5] is None
+    assert full.correct_len.tolist() == [4, 2]
+    assert full.cap_trim_lens is None
 
-    accept_len, commit_lens, bonus, out_tokens, _, cap_trim_lens = _greedy_accept(
+    accept = _greedy_accept(
         candidates, target_predict, torch.tensor([3, 5], dtype=torch.int32)
     )
     # Row 0 verified 2 drafts: it keeps them and takes the target token after
     # the last verified row as its bonus. Row 1 rejected inside its window.
-    assert accept_len.tolist() == [2, 2]
-    assert cap_trim_lens.tolist() == [2, 0]
-    assert bonus.tolist() == [3, 12]
-    assert commit_lens.tolist() == [3, 3]
-    assert out_tokens[:, :3].tolist() == [[1, 2, 3], [7, 8, 12]]
+    assert accept.correct_len.tolist() == [2, 2]
+    assert accept.cap_trim_lens.tolist() == [2, 0]
+    assert accept.bonus.tolist() == [3, 12]
+    assert accept.commit_lens.tolist() == [3, 3]
+    assert accept.out_tokens[:, :3].tolist() == [[1, 2, 3], [7, 8, 12]]
 
 
 class _RecordingEstimator:
