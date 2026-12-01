@@ -384,6 +384,18 @@ class AscendFAImpl(AttentionImpl):
             )
         return self._rot_device
 
+    def supports_graph_capture(
+        self, attn_metadata: AttentionMetadata | None = None
+    ) -> bool:
+        """Whether dense native Ascend FA can run directly inside an NPUGraph.
+
+        Native BF16 (BNSD) and MXFP8 (TND) paths avoid host synchronization on
+        fixed shapes; external MindIE-SD quantized attention delegates keep the
+        eager graph break.
+        """
+        metadata = self._resolve_metadata(attn_metadata)
+        return self._get_sd_executor(metadata) is None
+
     def forward(
         self,
         query: torch.Tensor,

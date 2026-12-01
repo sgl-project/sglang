@@ -945,7 +945,7 @@ class ServerArgs(DisaggServerArgsMixin):
             return False
         enabled = (
             self.performance_mode in ("auto", "speed")
-            and current_platform.is_cuda()
+            and (current_platform.is_cuda() or current_platform.is_npu())
             and not current_platform.device_shares_host_memory()
             # offline runs have no startup warmup; capturing would add a generation
             and self.warmup_mode == "server"

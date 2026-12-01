@@ -74,7 +74,10 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     ForwardContext,
     get_forward_context,
 )
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
 from sglang.multimodal_gen.runtime.utils.precision import get_compute_dtype
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -2457,6 +2460,68 @@ def _new_attention_output(q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     return q.new_empty((*q.shape[:-1], v.shape[-1]))
 
 
+def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
+    """Whether an attention call can execute directly inside the captured graph."""
+    if (
+        getattr(attn_layer, "capture_dense_attention", False)
+        and get_sequence_parallel_world_size() == 1
+        and kwargs.get("seq_lens") is None
+        and kwargs.get("attn_mask_meta") is None
+        and attn_layer.backend
+        in (
+            AttentionBackendEnum.TORCH_SDPA,
+            AttentionBackendEnum.TORCH_CUDNN_SDPA,
+            AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+        )
+    ):
+        return True
+
+    if (
+        current_platform.is_npu()
+        and attn_layer.backend == AttentionBackendEnum.FA
+        and not isinstance(attn_layer, UlyssesAttention_VSA)
+    ):
+        effective_skip_sp = bool(
+            getattr(attn_layer, "skip_sequence_parallel", False)
+            or kwargs.get("skip_sequence_parallel_override", False)
+        )
+        has_extra_pos_args = len(args) > 3 and any(a is not None for a in args[3:])
+        has_dynamic_or_masked_kwargs = any(
+            kwargs.get(key) is not None
+            for key in (
+                "attn_mask",
+                "attn_mask_meta",
+                "seq_lens",
+                "replicated_q",
+                "replicated_k",
+                "replicated_v",
+                "q_prefix",
+                "k_prefix",
+                "v_prefix",
+            )
+        ) or any(
+            bool(kwargs.get(key))
+            for key in (
+                "num_replicated_prefix",
+                "num_replicated_suffix",
+                "num_replicated_kv_prefix",
+                "qkv_pre_all_to_all",
+            )
+        )
+        supports_capture = getattr(
+            getattr(attn_layer, "attn_impl", None), "supports_graph_capture", None
+        )
+        if (
+            (get_sequence_parallel_world_size() == 1 or effective_skip_sp)
+            and not has_extra_pos_args
+            and not has_dynamic_or_masked_kwargs
+            and callable(supports_capture)
+            and supports_capture()
+        ):
+            return True
+    return False
+
+
 def _make_breakable_attention_forward(forward_method):
     """Wrap a DiT attention module's ``forward`` so it becomes a breakable
     CUDA graph (BCG) break point.
@@ -2480,21 +2545,7 @@ def _make_breakable_attention_forward(forward_method):
     @functools.wraps(forward_method)
     def forward(self, *args, **kwargs):
         if is_in_breakable_cuda_graph():
-            # Opt-in for model paths with fixed-shape dense attention. SP,
-            # varlen and other backends retain the normal eager break points.
-            capture_dense = (
-                getattr(self, "capture_dense_attention", False)
-                and get_sequence_parallel_world_size() == 1
-                and kwargs.get("seq_lens") is None
-                and kwargs.get("attn_mask_meta") is None
-                and self.backend
-                in (
-                    AttentionBackendEnum.TORCH_SDPA,
-                    AttentionBackendEnum.TORCH_CUDNN_SDPA,
-                    AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
-                )
-            )
-            if not capture_dense:
+            if not _can_capture_dense_attention(self, args, kwargs):
                 return bcg_forward(self, *args, **kwargs)
         return forward_method(self, *args, **kwargs)
 

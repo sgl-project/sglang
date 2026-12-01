@@ -314,6 +314,10 @@ class BaseBreakableCudaGraphRunner:
                 e,
             )
             self._blocked.add(key)
+            if not self.entries:
+                # Reusing a pool handle whose owning graphs were all dropped
+                # trips NPU allocator use_count > 0 assertions on next capture.
+                self._pool = None
             return False
         self.entries[key] = entry
         self._evict_entries_if_needed()
@@ -530,6 +534,8 @@ class BaseBreakableCudaGraphRunner:
                 _signature_summary(evicted_key),
                 self.max_entries,
             )
+        if not self.entries:
+            self._pool = None
         self._empty_cache()
 
     def _capture(self, kwargs: dict[str, Any], key: tuple) -> _CaptureEntry:

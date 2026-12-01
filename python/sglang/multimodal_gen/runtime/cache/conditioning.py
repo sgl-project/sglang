@@ -26,7 +26,9 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_world_size,
     model_parallel_is_initialized,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.utils import is_device_stream_capturing
 
 logger = init_logger(__name__)
 _active_cache: ContextVar["ConditioningCache | None"] = ContextVar(
@@ -728,8 +730,12 @@ def _inference_cache(model, *, share_in_group=False, cross_request=True):
         not share_in_group or cache._group_entries.get() is None
     ):
         return None
-    # graph capture cannot hash or copy CUDA values through host memory
+    # graph capture cannot hash or copy device values through host memory
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return None
+    if current_platform.is_npu() and is_device_stream_capturing(
+        current_platform.get_local_torch_device()
+    ):
         return None
     return cache
 

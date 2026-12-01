@@ -342,16 +342,19 @@ class GroupCoordinator:
 
     @contextmanager
     def graph_capture(self, graph_capture_context: GraphCaptureContext | None = None):
-        if current_platform.is_cuda_alike():
+        if current_platform.is_cuda_alike() or current_platform.is_npu():
+            device_module = (
+                torch.cuda if current_platform.is_cuda_alike() else torch.npu
+            )
             if graph_capture_context is None:
-                stream = torch.cuda.Stream()
+                stream = device_module.Stream()
                 graph_capture_context = GraphCaptureContext(stream)
             else:
                 stream = graph_capture_context.stream
 
             # ensure all initialization operations complete before attempting to
             # capture the graph on another stream
-            curr_stream = torch.cuda.current_stream()
+            curr_stream = device_module.current_stream()
             if curr_stream != stream:
                 stream.wait_stream(curr_stream)
 
@@ -364,7 +367,7 @@ class GroupCoordinator:
                 nullcontext() if custom_ar is None else custom_ar.capture()
             )
 
-            with torch.cuda.stream(stream), maybe_ca_context:
+            with device_module.stream(stream), maybe_ca_context:
                 yield graph_capture_context
         else:
             # For non-CUDA platforms (MPS, CPU), just yield the context without stream management

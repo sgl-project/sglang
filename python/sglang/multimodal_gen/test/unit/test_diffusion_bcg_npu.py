@@ -1,0 +1,417 @@
+"""CPU/mock unit tests for Ascend NPU diffusion BreakableNPUGraph support."""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import torch
+import torch.nn as nn
+from sglang.multimodal_gen.runtime.breakable_cuda_graph import (
+    prompt_padding as bcg_padding,
+)
+from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
+    BaseBreakableCudaGraphRunner,
+)
+from sglang.multimodal_gen.runtime.cache import conditioning
+from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
+    GraphCaptureContext,
+    GroupCoordinator,
+)
+from sglang.multimodal_gen.runtime.layers.attention import layer as attn_layer
+from sglang.multimodal_gen.runtime.layers.attention.backends.ascend_fa import (
+    AscendFAImpl,
+    AscendFAMetadata,
+)
+from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
+    utils as rope_utils,
+)
+from sglang.multimodal_gen.runtime.models.dits import qwen_image as qwen_dit
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
+from sglang.multimodal_gen.runtime.server_args.server_args import (
+    LTX2_RESIDENT_AUTO_ENABLE_MEM_GB,
+    ServerArgs,
+)
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    breakable_cuda_graph as bcg,
+)
+
+
+class _DummyAscendImpl:
+    def __init__(self, *, graph_capture: bool = True) -> None:
+        self.calls = 0
+        self._graph_capture = graph_capture
+
+    def supports_graph_capture(self, attn_metadata=None) -> bool:
+        return self._graph_capture
+
+    def preprocess_qkv(self, qkv, _attn_metadata):
+        return qkv
+
+    def postprocess_output(self, output, _attn_metadata):
+        return output
+
+    def forward(self, q, k, v, attn_metadata=None):
+        self.calls += 1
+        return torch.full_like(q, float(self.calls))
+
+
+def _make_attention(
+    cls,
+    *,
+    graph_capture: bool = True,
+    skip_sp: bool = False,
+    backend: AttentionBackendEnum = AttentionBackendEnum.FA,
+):
+    attention = cls.__new__(cls)
+    nn.Module.__init__(attention)
+    attention.attn_impl = _DummyAscendImpl(graph_capture=graph_capture)
+    attention.backend = backend
+    attention.is_cross_attention = skip_sp
+    attention.skip_sequence_parallel = skip_sp
+    attention.sp_attention_mode = "ulysses"
+    attention.sp_attention_mode_is_auto = False
+    attention.capture_dense_attention = False
+    attention.causal = False
+    attention.dropout_p = 0.0
+    attention.softmax_scale = 1.0
+    attention.enable_packed_qkv_input_a2a = False
+    return attention
+
+
+class WanTransformer3DModel(nn.Module):
+    pass
+
+
+class TestAscendFAImplGraphCapture(unittest.TestCase):
+    def test_supports_graph_capture_native_vs_mindiesd(self):
+        impl = AscendFAImpl(
+            num_heads=4,
+            head_size=64,
+            causal=False,
+            softmax_scale=0.125,
+        )
+        self.assertTrue(impl.supports_graph_capture(None))
+        self.assertTrue(impl.supports_graph_capture(AscendFAMetadata(precision="bf16")))
+
+        with patch.object(impl, "_get_sd_executor", return_value=object()):
+            self.assertFalse(
+                impl.supports_graph_capture(AscendFAMetadata(precision="fp8"))
+            )
+
+
+class TestNPUDenseAttentionCapture(unittest.TestCase):
+    def _run_in_bcg(self, attention, *args, sp_size: int = 1, **kwargs):
+        graph = bcg.BreakableCUDAGraph()
+        capture = SimpleNamespace(
+            end_current_segment=lambda: None,
+            begin_next_segment=lambda: None,
+            register_eager_call=graph._break_fns.append,
+            retain_for_replay=lambda value: value,
+        )
+        with (
+            patch.object(attn_layer, "is_in_breakable_cuda_graph", return_value=True),
+            patch.object(attn_layer.current_platform, "is_npu", return_value=True),
+            patch.object(
+                attn_layer,
+                "get_sequence_parallel_world_size",
+                return_value=sp_size,
+            ),
+            patch.object(
+                attn_layer,
+                "get_ulysses_parallel_world_size",
+                return_value=sp_size,
+            ),
+            patch.object(attn_layer, "get_ring_parallel_world_size", return_value=1),
+            patch.object(attn_layer, "get_sp_world_size", return_value=sp_size),
+            patch.object(attn_layer, "get_sp_parallel_rank", return_value=0),
+            patch.object(
+                attn_layer,
+                "get_forward_context",
+                return_value=SimpleNamespace(attn_metadata=None),
+            ),
+            patch.object(
+                attn_layer, "get_request_skip_softmax_params", return_value=None
+            ),
+            patch.object(
+                attn_layer, "_usp_input_all_to_all_qkv", lambda q, k, v: (q, k, v)
+            ),
+            patch.object(attn_layer, "_usp_output_all_to_all", lambda out, **_: out),
+        ):
+            with bcg.use_breakable_capture_recorder(capture):
+                out = attention(*args, **kwargs)
+        return out, len(graph._break_fns)
+
+    def test_dense_native_fa_sp1_captures_in_graph(self):
+        q = torch.ones(1, 8, 2, 16)
+        for cls in (attn_layer.USPAttention, attn_layer.LocalAttention):
+            with self.subTest(cls=cls.__name__):
+                attention = _make_attention(cls, graph_capture=True)
+                out, num_breaks = self._run_in_bcg(attention, q, q, q, sp_size=1)
+                self.assertEqual(num_breaks, 0)
+                self.assertTrue(torch.all(out == 1))
+
+    def test_sp2_self_attn_breaks_but_cross_attn_captures(self):
+        q = torch.ones(1, 8, 2, 16)
+        self_attn = _make_attention(
+            attn_layer.USPAttention, graph_capture=True, skip_sp=False
+        )
+        _, self_breaks = self._run_in_bcg(self_attn, q, q, q, sp_size=2)
+        self.assertEqual(self_breaks, 1)
+
+        cross_attn = _make_attention(
+            attn_layer.USPAttention, graph_capture=True, skip_sp=True
+        )
+        out, cross_breaks = self._run_in_bcg(cross_attn, q, q, q, sp_size=2)
+        self.assertEqual(cross_breaks, 0)
+        self.assertTrue(torch.all(out == 1))
+
+    def test_masked_varlen_vsa_and_external_fa_keep_break(self):
+        q = torch.ones(1, 8, 2, 16)
+        mask = torch.ones(1, 8, dtype=torch.bool)
+
+        cases = [
+            (
+                "attn_mask_kwarg",
+                _make_attention(attn_layer.USPAttention),
+                {"attn_mask": mask},
+            ),
+            (
+                "attn_mask_meta",
+                _make_attention(attn_layer.USPAttention),
+                {"attn_mask_meta": {}},
+            ),
+            ("seq_lens", _make_attention(attn_layer.USPAttention), {"seq_lens": [8]}),
+            (
+                "replicated_prefix",
+                _make_attention(attn_layer.USPAttention),
+                {"num_replicated_prefix": 2},
+            ),
+            (
+                "external_fa",
+                _make_attention(attn_layer.USPAttention, graph_capture=False),
+                {},
+            ),
+            ("vsa", _make_attention(attn_layer.UlyssesAttention_VSA), {}),
+        ]
+        for name, attention, kwargs in cases:
+            with self.subTest(name):
+                _, num_breaks = self._run_in_bcg(
+                    attention, q, q, q, sp_size=1, **kwargs
+                )
+                self.assertEqual(num_breaks, 1)
+
+        # Positional attn_mask on LocalAttention must also break.
+        local = _make_attention(attn_layer.LocalAttention)
+        _, local_breaks = self._run_in_bcg(local, q, q, q, mask, sp_size=1)
+        self.assertEqual(local_breaks, 1)
+
+
+class TestNPUBCGGatingAndDistributed(unittest.TestCase):
+    def _make_server_args(self, **overrides) -> ServerArgs:
+        args = object.__new__(ServerArgs)
+        defaults = dict(
+            performance_mode="auto",
+            warmup_mode="server",
+            disagg_role=ServerArgs.__dataclass_fields__["disagg_role"].default,
+            comfyui_mode=False,
+            model_id="Lightricks/LTX-2",
+            model_path="Lightricks/LTX-2",
+            pipeline_class_name="LTX2TwoStagePipeline",
+            pipeline_config=SimpleNamespace(
+                get_model_deployment_config=lambda: SimpleNamespace(
+                    bcg_default_pipeline_class_names=("LTX2TwoStagePipeline",)
+                )
+            ),
+            enable_torch_compile=False,
+            batching_max_size=1,
+            lora_path=None,
+            ltx2_two_stage_device_mode="resident",
+            dit_layerwise_offload=False,
+            use_fsdp_inference=False,
+        )
+        defaults.update(overrides)
+        for key, value in defaults.items():
+            setattr(args, key, value)
+        args._is_ltx23_two_stage_pipeline = lambda: False
+        args.residency_mode = lambda _name: "resident"
+        return args
+
+    def test_breakable_cuda_graph_default_allows_npu_when_resident(self):
+        args = self._make_server_args()
+        with (
+            patch.object(current_platform, "is_cuda", return_value=False),
+            patch.object(current_platform, "is_npu", return_value=True),
+            patch.object(
+                current_platform, "device_shares_host_memory", return_value=False
+            ),
+            patch.object(
+                current_platform,
+                "get_device_total_memory",
+                return_value=(LTX2_RESIDENT_AUTO_ENABLE_MEM_GB + 1) * 1024**3,
+            ),
+        ):
+            self.assertTrue(args._breakable_cuda_graph_default())
+
+            args.dit_layerwise_offload = True
+            self.assertFalse(args._breakable_cuda_graph_default())
+
+            args.dit_layerwise_offload = False
+            args.enable_torch_compile = True
+            self.assertFalse(args._breakable_cuda_graph_default())
+
+    def test_group_coordinator_graph_capture_uses_npu_stream(self):
+        events: list[str] = []
+        created_stream = MagicMock()
+        curr_stream = MagicMock()
+
+        @contextlib.contextmanager
+        def _npu_stream_ctx(stream):
+            events.append(f"enter:npu_stream:{stream is created_stream}")
+            try:
+                yield
+            finally:
+                events.append("exit:npu_stream")
+
+        @contextlib.contextmanager
+        def _ca_capture():
+            events.append("enter:ca")
+            try:
+                yield
+            finally:
+                events.append("exit:ca")
+
+        fake_npu = SimpleNamespace(
+            Stream=MagicMock(return_value=created_stream),
+            current_stream=MagicMock(return_value=curr_stream),
+            stream=_npu_stream_ctx,
+        )
+        group = SimpleNamespace(
+            srt_custom_allreduce=SimpleNamespace(capture=_ca_capture)
+        )
+
+        with (
+            patch.object(current_platform, "is_cuda_alike", return_value=False),
+            patch.object(current_platform, "is_npu", return_value=True),
+            patch.object(torch, "npu", fake_npu, create=True),
+        ):
+            with GroupCoordinator.graph_capture(group) as ctx:
+                events.append("body")
+
+        self.assertIsInstance(ctx, GraphCaptureContext)
+        self.assertIs(ctx.stream, created_stream)
+        created_stream.wait_stream.assert_called_once_with(curr_stream)
+        self.assertEqual(
+            events,
+            ["enter:npu_stream:True", "enter:ca", "body", "exit:ca", "exit:npu_stream"],
+        )
+
+
+class TestRunnerDeadMempoolGuard(unittest.TestCase):
+    def _make_bare_runner(self) -> BaseBreakableCudaGraphRunner:
+        runner = object.__new__(BaseBreakableCudaGraphRunner)
+        runner.transformer = lambda **kwargs: torch.zeros(1)
+        runner.device = torch.device("cpu")
+        runner.device_module = MagicMock()
+        runner._pool = (0, 7)
+        runner._capture_stream = MagicMock()
+        runner.entries = {}
+        runner._blocked = set()
+        runner._disabled_reason = None
+        runner.max_entries = 1
+        runner.max_segments = 16
+        return runner
+
+    def test_capture_failure_resets_pool_only_when_entries_empty(self):
+        runner = self._make_bare_runner()
+        with patch.object(runner, "_capture", side_effect=RuntimeError("boom")):
+            self.assertFalse(runner.capture(x=torch.zeros(2)))
+        self.assertIsNone(runner._pool)
+
+        runner._pool = (0, 8)
+        runner.entries[("existing",)] = MagicMock()
+        with patch.object(runner, "_capture", side_effect=RuntimeError("boom2")):
+            self.assertFalse(runner.capture(x=torch.zeros(3)))
+        self.assertEqual(runner._pool, (0, 8))
+
+    def test_evict_resets_pool_when_entries_empty(self):
+        runner = self._make_bare_runner()
+        runner._evict_entries_if_needed()
+        self.assertIsNone(runner._pool)
+
+
+class TestWanPromptPadderAndCaptureChecks(unittest.TestCase):
+    def test_wan_fixed_512_prompt_stays_unchanged_without_warnings(self):
+        model = WanTransformer3DModel()
+        ehs = torch.randn(1, 512, 16)
+        mask = torch.ones(1, 512, dtype=torch.bool)
+        kwargs = {
+            "encoder_hidden_states": ehs,
+            "encoder_hidden_states_mask": mask,
+        }
+        padder = bcg_padding.select_prompt_padder(model, kwargs)
+        self.assertIsNotNone(padder)
+
+        with self.assertNoLogs(bcg_padding.logger, level=logging.WARNING):
+            for bucket in (64, 512, 1024):
+                out = padder(kwargs, model, (bucket,))
+                self.assertIs(out, kwargs)
+                self.assertEqual(out["encoder_hidden_states"].shape[1], 512)
+
+    def test_wan_non_512_falls_back_to_generic_padder(self):
+        model = WanTransformer3DModel()
+        kwargs = {
+            "encoder_hidden_states": torch.randn(1, 77, 16),
+            "encoder_hidden_states_mask": torch.ones(1, 77, dtype=torch.bool),
+        }
+        self.assertIsNone(bcg_padding.select_prompt_padder(model, kwargs))
+        padded = bcg_padding.pad_masked_prompt_kwargs(kwargs, (128, 256))
+        self.assertEqual(padded["encoder_hidden_states"].shape[1], 128)
+
+    def test_rope_positions_respects_npu_capture(self):
+        rope_utils._shared_rope_positions.cache_clear()
+        with patch.object(
+            rope_utils, "is_device_stream_capturing", return_value=True
+        ) as cap_mock:
+            pos1 = rope_utils.rope_positions(0, 4, 1, torch.device("cpu"))
+            pos2 = rope_utils.rope_positions(0, 4, 1, torch.device("cpu"))
+        cap_mock.assert_called()
+        self.assertIsNot(pos1, pos2)
+
+    def test_conditioning_cache_and_qwen_mod_cache_return_none_on_npu_capture(self):
+        dummy_cache = SimpleNamespace(_group_entries=SimpleNamespace(get=lambda: None))
+        token = conditioning._active_cache.set(dummy_cache)
+        try:
+            with (
+                patch.object(
+                    conditioning.current_platform, "is_npu", return_value=True
+                ),
+                patch.object(
+                    conditioning.current_platform,
+                    "get_local_torch_device",
+                    return_value=torch.device("cpu"),
+                ),
+                patch.object(
+                    conditioning, "is_device_stream_capturing", return_value=True
+                ),
+            ):
+                self.assertIsNone(conditioning._inference_cache(nn.Linear(2, 2).eval()))
+        finally:
+            conditioning._active_cache.reset(token)
+
+        timestep = torch.tensor([1])
+        hidden = torch.zeros(1, 4)
+        with patch.object(qwen_dit, "is_device_stream_capturing", return_value=True):
+            self.assertIsNone(
+                qwen_dit._qwen_modulation_cache_key(timestep, None, hidden)
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

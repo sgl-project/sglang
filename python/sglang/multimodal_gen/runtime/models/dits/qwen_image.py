@@ -111,7 +111,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.utils import use_intel_amx_backend
+from sglang.srt.utils import is_device_stream_capturing, use_intel_amx_backend
 
 logger = init_logger(__name__)  # pylint: disable=invalid-name
 _QWEN_NORM_OUT = BitExactFusionGate("Qwen-Image fused norm_out", per_signature=True)
@@ -155,7 +155,10 @@ def _qwen_norm_out(
         norm_out.norm.eps,
     )
     verified = sig in _QWEN_NORM_OUT_SIGS
-    if not verified and torch.cuda.is_current_stream_capturing():
+    if not verified and (
+        (hidden_states.device.type == "cuda" and torch.cuda.is_current_stream_capturing())
+        or is_device_stream_capturing(hidden_states.device)
+    ):
         return (
             norm_out.norm(hidden_states) * (1 + scale)[:, None, :] + shift[:, None, :]
         )
@@ -316,6 +319,7 @@ def _qwen_modulation_cache_key(
         or torch.compiler.is_compiling()
         or is_in_breakable_cuda_graph()
         or (timestep.device.type == "cuda" and torch.cuda.is_current_stream_capturing())
+        or is_device_stream_capturing(timestep.device)
     ):
         return None
 
