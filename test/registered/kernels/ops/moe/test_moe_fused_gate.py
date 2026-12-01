@@ -12,8 +12,8 @@ from sglang.kernels.jit.utils import get_ci_test_range
 from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
-register_cuda_ci(est_time=8, stage="base-b-kernel-unit", runner_config="1-gpu-small")
-register_amd_ci(est_time=45, stage="base-a-jit-kernel-unit", runner_config="amd")
+register_cuda_ci(est_time=13, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=73, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 DEVICE = "cuda"
 
@@ -33,6 +33,13 @@ def _scatter_by_expert(
     return dense
 
 
+def _softmax_probs(scores: torch.Tensor, softcap: float = 0.0) -> torch.Tensor:
+    logits = scores.float()
+    if softcap != 0.0:
+        logits = softcap * torch.tanh(logits / softcap)
+    return logits.softmax(dim=-1)
+
+
 def _reference_gate(
     scores: torch.Tensor,
     bias: torch.Tensor,
@@ -42,10 +49,14 @@ def _reference_gate(
     renormalize: bool,
     routed_scaling_factor: float,
     apply_routed_scaling_factor_on_output: bool,
+    moe_softcapping: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Definition-based eager reference for the fused-gate semantics."""
     if scoring_func == "sigmoid":
         activated = scores.sigmoid()
+    elif scoring_func == "softmax":
+        # The softmax_bias_on_probs rule: the bias ranks the probabilities only.
+        activated = _softmax_probs(scores, moe_softcapping)
     else:
         activated = torch.nn.functional.softplus(scores).sqrt()
 
@@ -598,6 +609,154 @@ def test_moe_fused_gate_accepts_non_fp32_bias(
         rtol=0,
         atol=0,
     )
+
+
+def _ernie_like_inputs(M: int, num_experts: int, dtype: torch.dtype, seed: int):
+    torch.manual_seed(seed)
+    scores = torch.randn(M, num_experts, device=DEVICE).to(dtype)
+    # ERNIE-4.5-21B-A3B layer 1: a large common offset with a ~1e-3 per-expert spread.
+    bias = 62.85 + 1e-3 * torch.randn(num_experts, device=DEVICE)
+    return scores, bias
+
+
+def _decided_rows(
+    scores: torch.Tensor, bias: torch.Tensor, k: int, softcap: float = 0.0
+) -> torch.Tensor:
+    # Rows decided by more than ~2.6 fp32 ulps at the bias offset; the kernel's exp may
+    # order closer rows differently from torch.
+    top = (_softmax_probs(scores, softcap) + bias).topk(k + 1, dim=-1).values
+    return top[:, k - 1] - top[:, k] > 1e-5
+
+
+_BIAS_ON_PROBS_CASES = get_ci_test_range(
+    [
+        (1, 64, 6, 0, True, False, torch.bfloat16),  # ERNIE-4.5-21B-A3B decode
+        (300, 64, 6, 0, True, False, torch.bfloat16),
+        (300, 64, 6, 0, True, False, torch.float16),
+        (300, 64, 6, 0, True, False, torch.float32),
+        (300, 64, 6, 0, False, False, torch.float32),
+        (512, 64, 8, 1, True, True, torch.float32),
+        # moe_route_warp covers this shape for plain softmax; this mode must skip it.
+        (512, 256, 8, 0, False, False, torch.float32),
+    ],
+    [
+        (1, 64, 6, 0, True, False, torch.bfloat16),
+        (300, 64, 6, 0, True, False, torch.float16),
+        (512, 64, 8, 1, True, True, torch.float32),
+        (512, 256, 8, 0, False, False, torch.float32),
+    ],
+)
+
+
+@pytest.mark.parametrize(
+    "M,num_experts,topk,num_shared,renormalize,apply_scale,dtype",
+    _BIAS_ON_PROBS_CASES,
+)
+def test_moe_fused_gate_softmax_bias_on_probs_matches_reference(
+    M: int,
+    num_experts: int,
+    topk: int,
+    num_shared: int,
+    renormalize: bool,
+    apply_scale: bool,
+    dtype: torch.dtype,
+) -> None:
+    scores, bias = _ernie_like_inputs(M, num_experts, dtype, seed=num_experts + topk)
+    kwargs = dict(
+        topk=topk,
+        scoring_func="softmax",
+        num_fused_shared_experts=num_shared,
+        renormalize=renormalize,
+        routed_scaling_factor=2.5,
+        apply_routed_scaling_factor_on_output=apply_scale,
+    )
+    tri_w, tri_i = moe_fused_gate(scores, bias, softmax_bias_on_probs=True, **kwargs)
+    ref_w, ref_i = _reference_gate(scores, bias, **kwargs)
+    torch.cuda.synchronize()
+
+    rows = _decided_rows(scores, bias, topk - num_shared)
+    assert rows.float().mean() > 0.97
+    num_columns = num_experts + num_shared
+    torch.testing.assert_close(
+        _scatter_by_expert(tri_w, tri_i, num_columns)[rows],
+        _scatter_by_expert(ref_w, ref_i, num_columns)[rows],
+        rtol=1e-4,
+        atol=1e-5,
+    )
+
+
+def test_moe_fused_gate_softmax_bias_on_probs_with_softcap() -> None:
+    """The softcap shapes the probabilities that are ranked and weighed."""
+    softcap = 2.0
+    M, num_experts, topk = 512, 64, 6
+    scores, bias = _ernie_like_inputs(M, num_experts, torch.bfloat16, seed=7)
+    kwargs = dict(
+        topk=topk,
+        scoring_func="softmax",
+        num_fused_shared_experts=0,
+        renormalize=True,
+        routed_scaling_factor=1.0,
+        apply_routed_scaling_factor_on_output=False,
+    )
+    tri_w, tri_i = moe_fused_gate(
+        scores, bias, softmax_bias_on_probs=True, moe_softcapping=softcap, **kwargs
+    )
+    ref_w, ref_i = _reference_gate(scores, bias, moe_softcapping=softcap, **kwargs)
+    torch.cuda.synchronize()
+
+    rows = _decided_rows(scores, bias, topk, softcap)
+    assert rows.float().mean() > 0.97
+    torch.testing.assert_close(
+        _scatter_by_expert(tri_w, tri_i, num_experts)[rows],
+        _scatter_by_expert(ref_w, ref_i, num_experts)[rows],
+        rtol=1e-4,
+        atol=1e-5,
+    )
+
+    # Guard: the cap changes the weights, so ignoring it would show.
+    uncapped_w, _ = _reference_gate(scores, bias, **kwargs)
+    assert (ref_w - uncapped_w).abs().max() > 1e-3
+
+
+def test_moe_fused_gate_softmax_bias_on_probs_needs_softmax_and_a_bias() -> None:
+    scores, bias = _ernie_like_inputs(4, 64, torch.float32, seed=0)
+    with pytest.raises(AssertionError, match="needs softmax scoring and a bias"):
+        moe_fused_gate(
+            scores, bias, topk=6, scoring_func="sigmoid", softmax_bias_on_probs=True
+        )
+    with pytest.raises(AssertionError, match="needs softmax scoring and a bias"):
+        moe_fused_gate(
+            scores, None, topk=6, scoring_func="softmax", softmax_bias_on_probs=True
+        )
+
+
+def test_moe_fused_gate_softmax_bias_on_probs_differs_from_logit_space() -> None:
+    scores, bias = _ernie_like_inputs(512, 64, torch.float32, seed=0)
+    _, probs_i = moe_fused_gate(
+        scores, bias, topk=6, scoring_func="softmax", softmax_bias_on_probs=True
+    )
+    _, logit_i = moe_fused_gate(scores, bias, topk=6, scoring_func="softmax")
+    changed = (probs_i.sort(dim=-1).values != logit_i.sort(dim=-1).values).any(dim=-1)
+    assert changed.float().mean() > 0.05
+
+
+def test_moe_fused_gate_softmax_bias_on_probs_padding_and_packed() -> None:
+    M, num_experts, topk, live = 16, 64, 6, 11
+    scores, bias = _ernie_like_inputs(M, num_experts, torch.bfloat16, seed=1)
+    kwargs = dict(topk=topk, scoring_func="softmax", softmax_bias_on_probs=True)
+    full_w, full_i = moe_fused_gate(scores, bias, **kwargs)
+    packed = torch.empty(M, topk, dtype=torch.int32, device=DEVICE)
+    num_live = torch.tensor([live], dtype=torch.int32, device=DEVICE)
+    w, i = moe_fused_gate(
+        scores, bias, num_token_non_padded=num_live, packed_out=packed, **kwargs
+    )
+    torch.cuda.synchronize()
+
+    torch.testing.assert_close(w[:live], full_w[:live], rtol=0, atol=0)
+    torch.testing.assert_close(i[:live], full_i[:live], rtol=0, atol=0)
+    assert (i[live:] == -1).all() and (w[live:] == 0).all()
+    w_bits = w.to(torch.bfloat16).view(torch.int16).to(torch.int32) & 0xFFFF
+    torch.testing.assert_close(packed, (i << 16) | w_bits, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
