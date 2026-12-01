@@ -7,12 +7,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from llguidance import LLTokenizer
 from xgrammar import TokenizerInfo
 
 from sglang.srt.constrained.base_grammar_backend import (
     BaseGrammarBackend,
     BaseGrammarObject,
 )
+from sglang.srt.constrained.llguidance_backend import GuidanceBackend
 from sglang.srt.constrained.reasoner_grammar_backend import (
     ReasonerGrammarBackend,
     ReasonerGrammarObject,
@@ -293,6 +295,29 @@ class TestReasonerGrammarBackend(CustomTestCase):
         )
         self.assertIs(bare, inner_grammar)
 
+    def test_wraps_a_backend_that_masks_only_through_its_grammars(self):
+        """llguidance and outlines define the mask operations on the grammar
+        object, not on the backend. With a reasoning parser, a regex / JSON /
+        EBNF request on such a backend must still compile and mask through
+        the compiled grammar."""
+        backend = object.__new__(GuidanceBackend)
+        BaseGrammarBackend.__init__(backend)
+        backend.llguidance_tokenizer = LLTokenizer("byte")
+        reasoner = ReasonerGrammarBackend(
+            backend, self._make_parser(), self._make_tokenizer()
+        )
+
+        wrapped = reasoner._init_value_dispatch(("regex", "[0-9]{1,8}"), False)
+
+        self.assertIsInstance(wrapped, ReasonerGrammarObject)
+        vocab_size = backend.llguidance_tokenizer.vocab_size
+        mask = wrapped.allocate_vocab_mask(vocab_size, 1, "cpu")
+        wrapped.fill_vocab_mask(mask, 0)
+        logits = torch.zeros(1, vocab_size)
+        wrapped.apply_vocab_mask(logits, wrapped.move_vocab_mask(mask, "cpu"))
+        allowed = (logits[0] == 0).nonzero().flatten().tolist()
+        self.assertEqual(allowed, [ord(digit) for digit in "0123456789"])
+
     def _make_xgrammar_backend(self):
         # ASCII plus native framing IDs keeps these checks independent of model files.
         vocab = [""] * (max(INKLING_SPECIAL_TOKEN_IDS.values()) + 1)
@@ -312,6 +337,25 @@ class TestReasonerGrammarBackend(CustomTestCase):
             init_xgrammar=lambda: (info, None),
         )
         return XGrammarGrammarBackend(tokenizer, len(vocab)), tokenizer
+
+    def test_strict_thinking_without_a_grammar_masks_cpu_logits(self):
+        """A strict-thinking request with no grammar masks through the backend.
+        That path must apply its mask to CPU logits like a grammar object
+        does: the MLX runner builds its mask rows on the CPU."""
+        backend, tokenizer = self._make_xgrammar_backend()
+        reasoner = ReasonerGrammarBackend(
+            backend, self._make_parser(), tokenizer, enable_strict_thinking=True
+        )
+        strict = reasoner.init_strict_reasoning_grammar(reasoning=True)
+        mask = strict.allocate_vocab_mask(backend.vocab_size, 1, "cpu")
+        strict.fill_vocab_mask(mask, 0)
+        logits = torch.zeros(1, backend.vocab_size)
+
+        strict.apply_vocab_mask(logits, mask)
+
+        # "<tool_call>" is excluded while thinking; the tokenizer is byte-level.
+        self.assertEqual(logits[0, ord("<")].item(), float("-inf"))
+        self.assertEqual(logits[0, ord("x")].item(), 0.0)
 
     def _vocab_mask(self, grammar, vocab_size):
         mask = torch.full((1, (vocab_size + 31) // 32), -1, dtype=torch.int32)
@@ -760,10 +804,9 @@ class TestReasonerGrammarBackend(CustomTestCase):
                 )
                 self.assertIs(grammar, backend._dispatch_result)
 
-    def test_inkling_scheduler_uses_native_reasoning_end(self):
+    def _init_scheduler_tokenizer(self, tokenizer, reasoning_parser):
         from sglang.srt.managers.scheduler import Scheduler
 
-        tokenizer = _DummyTokenizer({END_MESSAGE: [27, 91, 406, 62, 65752, 91, 29]})
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.server_args = SimpleNamespace(skip_tokenizer_init=False)
         scheduler.skip_tokenizer_init = False
@@ -774,7 +817,7 @@ class TestReasonerGrammarBackend(CustomTestCase):
             tokenizer_path="unused",
             tokenizer_mode="auto",
             tokenizer_backend="default",
-            reasoning_parser="inkling",
+            reasoning_parser=reasoning_parser,
         )
         with (
             patch(
@@ -787,11 +830,33 @@ class TestReasonerGrammarBackend(CustomTestCase):
             ),
         ):
             scheduler.init_tokenizer()
+        return scheduler.model_config
 
+    def test_inkling_scheduler_uses_native_reasoning_end(self):
+        tokenizer = _DummyTokenizer({END_MESSAGE: [27, 91, 406, 62, 65752, 91, 29]})
+        config = self._init_scheduler_tokenizer(tokenizer, "inkling")
         self.assertEqual(
-            scheduler.model_config.think_end_ids,
+            config.think_end_ids,
             [INKLING_SPECIAL_TOKEN_IDS[END_MESSAGE]],
         )
+
+    def test_scheduler_records_response_template_lookahead(self):
+        """The scheduler counts reasoning up to the tool opener the closer looks ahead to."""
+        vocab = {"</think>": 248069, "<tool_call>": 248058}
+        tokenizer = _DummyTokenizer({text: [token] for text, token in vocab.items()})
+        tokenizer.get_added_vocab = lambda: vocab
+        tokenizer.response_template = {
+            "start_anchor": "<assistant>",
+            "fields": {
+                "thinking": {
+                    "open": "<think>",
+                    "close_pattern": "</think>|(?=<tool_call>)",
+                }
+            },
+        }
+        config = self._init_scheduler_tokenizer(tokenizer, "response_template")
+        self.assertEqual(config.think_end_ids, [248069])
+        self.assertEqual(config.think_end_lookahead_id, 248058)
 
     def test_response_template_reasoning_gives_the_thinking_opener(self):
         """Output that skips the reasoning must not escape the grammar for want of a
