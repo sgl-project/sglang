@@ -159,24 +159,6 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
             sampling_info.penalties.commit(next_token_ids)
         return next_token_ids
 
-    def plan_verify(
-        self, batch: ScheduleBatch, *, watermark_full_mask: bool
-    ) -> VerifyStep:
-        """Plan a target verify's sampling: take the batch's facts and bind its
-        watermark. Call it before the target forward launches, so the facts can
-        pick the forward's own fast paths.
-
-        `watermark_full_mask`: the verify's custom mask has the FULL_MASK layout,
-        prefix columns included.
-        """
-        info = batch.sampling_info
-        watermark = None
-        if self.watermark is not None:
-            watermark = self.watermark.bind_verify(
-                info.watermark, full_mask=watermark_full_mask
-            )
-        return VerifyStep(batch=batch, facts=info.facts, watermark=watermark)
-
     def compute_logprobs_only(
         self, logits_output: LogitsProcessorOutput, forward_batch: ForwardBatch
     ) -> None:
@@ -194,106 +176,23 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
             preprocess_fn=partial(_adjust_after_watermark, sampling_info=sampling_info),
         )
 
+    def plan_verify(
+        self, batch: ScheduleBatch, *, watermark_full_mask: bool
+    ) -> VerifyStep:
+        """Plan a target verify's sampling: take the batch's facts and bind its
+        watermark. Call it before the target forward launches, so the facts can
+        pick the forward's own fast paths.
 
-def _adjust_before_watermark(
-    logits: torch.Tensor,
-    sampling_info: SamplingBatchInfo,
-    *,
-    observer: Optional[SamplingObserver] = None,
-    draft_tokens: Optional[torch.Tensor] = None,
-    next_child: Optional[torch.Tensor] = None,
-    next_sibling: Optional[torch.Tensor] = None,
-    grammar_mask: Optional[GrammarMask] = None,
-) -> Any:
-    """Penalty, grammar mask, then logit_bias, in place; returns the observer's
-    state.
-
-    Without ``draft_tokens``, one row per request, and the grammar mask is built
-    here from the step's grammars. A verify passes ``draft_tokens`` [bs, width]
-    (row ``i * width + j`` is request i's draft token j) and the mask it built
-    over the draft tree: the penalty follows the draft block, or the tree
-    ``next_child`` / ``next_sibling`` give, and logit_bias gets ``width`` rows
-    per request.
-    """
-    penalties = sampling_info.penalties
-    if penalties is not None:
-        if draft_tokens is None:
-            penalties.apply(logits)
-        else:
-            penalties.apply_verify(
-                logits, draft_tokens, next_child=next_child, next_sibling=next_sibling
+        `watermark_full_mask`: the verify's custom mask has the FULL_MASK layout,
+        prefix columns included.
+        """
+        info = batch.sampling_info
+        watermark = None
+        if self.watermark is not None:
+            watermark = self.watermark.bind_verify(
+                info.watermark, full_mask=watermark_full_mask
             )
-    observer_state = (
-        observer.before_grammar(logits, sampling_info) if observer is not None else None
-    )
-    if draft_tokens is None:
-        apply_grammar_mask(logits, sampling_info)
-    elif grammar_mask is not None:
-        grammar_mask.apply(logits)
-    rows_per_request = 1 if draft_tokens is None else draft_tokens.shape[1]
-    apply_logit_bias(logits, sampling_info, rows_per_request=rows_per_request)
-    return observer_state
-
-
-def _adjust_after_watermark(
-    logits: torch.Tensor,
-    sampling_info: SamplingBatchInfo,
-    *,
-    logprob_logits: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    _custom_logit_processor_stage(logits, sampling_info, logprob_logits=logprob_logits)
-    _sanitize_stage(logits, logprob_logits=logprob_logits)
-    return logits
-
-
-def _without_request_filters(
-    sampling_info: SamplingBatchInfo, rows: Optional[torch.Tensor]
-) -> SamplingBatchInfo:
-    """The sampling info the sampler or the accept draws with when the watermark
-    already ran the request top-p and min-p of `rows` (None: no such rows). The
-    facts stay, so the other rows keep their sampling path."""
-    if rows is None:
-        return sampling_info
-    return dataclasses.replace(
-        sampling_info,
-        top_ps=sampling_info.top_ps.index_fill(0, rows, 1.0),
-        min_ps=sampling_info.min_ps.index_fill(0, rows, 0.0),
-    )
-
-
-def _custom_logit_processor_stage(
-    logits: torch.Tensor,
-    sampling_info: SamplingBatchInfo,
-    *,
-    logprob_logits: Optional[torch.Tensor],
-    rows_per_request: int = 1,
-    row_prefixes: Optional[List[List[int]]] = None,
-) -> None:
-    """The custom logit processor stage, in place, on the logits the sampler or
-    accept reads and on `logprob_logits`, the unwatermarked copy the
-    watermark keeps for the logprobs."""
-    apply_custom_logit_processor(
-        logits,
-        sampling_info,
-        rows_per_request=rows_per_request,
-        row_prefixes=row_prefixes,
-    )
-    if logprob_logits is not None:
-        apply_custom_logit_processor(
-            logprob_logits,
-            sampling_info,
-            rows_per_request=rows_per_request,
-            row_prefixes=row_prefixes,
-        )
-
-
-def _sanitize_stage(
-    logits: torch.Tensor, *, logprob_logits: Optional[torch.Tensor]
-) -> None:
-    """The last stage, in place, on the logits the sampler or accept reads."""
-    sanitize_nan_logits(logits, "sampling: logits after the stages")
-    if logprob_logits is not None:
-        sanitize_nan_logits(logprob_logits, "sampling: logprob logits after the stages")
+        return VerifyStep(batch=batch, facts=info.facts, watermark=watermark)
 
 
 class VerifyStep(msgspec.Struct, frozen=True):
@@ -440,3 +339,104 @@ class VerifyStep(msgspec.Struct, frozen=True):
             verify_logits, logprob_logits=None if verify_logits is logits else logits
         )
         return verify_logits, sampling_info
+
+
+def _adjust_before_watermark(
+    logits: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
+    *,
+    observer: Optional[SamplingObserver] = None,
+    draft_tokens: Optional[torch.Tensor] = None,
+    next_child: Optional[torch.Tensor] = None,
+    next_sibling: Optional[torch.Tensor] = None,
+    grammar_mask: Optional[GrammarMask] = None,
+) -> Any:
+    """Penalty, grammar mask, then logit_bias, in place; returns the observer's
+    state.
+
+    Without ``draft_tokens``, one row per request, and the grammar mask is built
+    here from the step's grammars. A verify passes ``draft_tokens`` [bs, width]
+    (row ``i * width + j`` is request i's draft token j) and the mask it built
+    over the draft tree: the penalty follows the draft block, or the tree
+    ``next_child`` / ``next_sibling`` give, and logit_bias gets ``width`` rows
+    per request.
+    """
+    penalties = sampling_info.penalties
+    if penalties is not None:
+        if draft_tokens is None:
+            penalties.apply(logits)
+        else:
+            penalties.apply_verify(
+                logits, draft_tokens, next_child=next_child, next_sibling=next_sibling
+            )
+    observer_state = (
+        observer.before_grammar(logits, sampling_info) if observer is not None else None
+    )
+    if draft_tokens is None:
+        apply_grammar_mask(logits, sampling_info)
+    elif grammar_mask is not None:
+        grammar_mask.apply(logits)
+    rows_per_request = 1 if draft_tokens is None else draft_tokens.shape[1]
+    apply_logit_bias(logits, sampling_info, rows_per_request=rows_per_request)
+    return observer_state
+
+
+def _adjust_after_watermark(
+    logits: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
+    *,
+    logprob_logits: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    _custom_logit_processor_stage(logits, sampling_info, logprob_logits=logprob_logits)
+    _sanitize_stage(logits, logprob_logits=logprob_logits)
+    return logits
+
+
+def _without_request_filters(
+    sampling_info: SamplingBatchInfo, rows: Optional[torch.Tensor]
+) -> SamplingBatchInfo:
+    """The sampling info the sampler or the accept draws with when the watermark
+    already ran the request top-p and min-p of `rows` (None: no such rows). The
+    facts stay, so the other rows keep their sampling path."""
+    if rows is None:
+        return sampling_info
+    return dataclasses.replace(
+        sampling_info,
+        top_ps=sampling_info.top_ps.index_fill(0, rows, 1.0),
+        min_ps=sampling_info.min_ps.index_fill(0, rows, 0.0),
+    )
+
+
+def _custom_logit_processor_stage(
+    logits: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
+    *,
+    logprob_logits: Optional[torch.Tensor],
+    rows_per_request: int = 1,
+    row_prefixes: Optional[List[List[int]]] = None,
+) -> None:
+    """The custom logit processor stage, in place, on the logits the sampler or
+    accept reads and on `logprob_logits`, the unwatermarked copy the
+    watermark keeps for the logprobs."""
+    apply_custom_logit_processor(
+        logits,
+        sampling_info,
+        rows_per_request=rows_per_request,
+        row_prefixes=row_prefixes,
+    )
+    if logprob_logits is not None:
+        apply_custom_logit_processor(
+            logprob_logits,
+            sampling_info,
+            rows_per_request=rows_per_request,
+            row_prefixes=row_prefixes,
+        )
+
+
+def _sanitize_stage(
+    logits: torch.Tensor, *, logprob_logits: Optional[torch.Tensor]
+) -> None:
+    """The last stage, in place, on the logits the sampler or accept reads."""
+    sanitize_nan_logits(logits, "sampling: logits after the stages")
+    if logprob_logits is not None:
+        sanitize_nan_logits(logprob_logits, "sampling: logprob logits after the stages")
