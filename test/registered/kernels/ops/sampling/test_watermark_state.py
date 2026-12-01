@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.sampling.verify_accept import ChainAccept, TreeAccept
+from sglang.srt.sampling.verify_accept import BlockAccept, TreeAccept
 from sglang.srt.sampling.watermarking.config import (
     normalize_watermark_request,
     parse_watermark_key,
@@ -541,11 +541,11 @@ def test_dspark_chain_commits_non_speculative_contexts(block_verification):
 
     accept_lens = torch.tensor([2], dtype=torch.int32, device="cuda")
     verify.commit(
-        ChainAccept(
-            correct_len=correct_len,
-            bonus=bonus,
-            commit_lens=accept_lens,
-            out_tokens=torch.tensor(
+        BlockAccept(
+            num_correct_drafts=correct_len,
+            bonus_tokens=bonus,
+            accept_lens=accept_lens,
+            tokens=torch.tensor(
                 [[forced[0], forced[1], 0, 0]], dtype=torch.int64, device="cuda"
             ),
             new_seq_lens=2 + accept_lens,
@@ -605,11 +605,11 @@ def test_chain_commit_matches_explicit_accept_index():
         )
         accept_lens = torch.tensor([3, 2], dtype=torch.int32, device="cuda")
         if accept_index is None:
-            accept = ChainAccept(
-                correct_len=accept_lens - 1,
-                bonus=torch.tensor([32, 41], device="cuda"),
-                commit_lens=accept_lens,
-                out_tokens=draft_tokens,
+            accept = BlockAccept(
+                num_correct_drafts=accept_lens - 1,
+                bonus_tokens=torch.tensor([32, 41], device="cuda"),
+                accept_lens=accept_lens,
+                tokens=draft_tokens,
                 new_seq_lens=2 + accept_lens,
             )
         else:
