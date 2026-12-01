@@ -259,6 +259,32 @@ def test_index_q_rope_pack_prefill_matches_decode_kernel(kind, pos_dtype) -> Non
         assert torch.equal(whole[j], torch.cat([p[j] for p in parts])), name
 
 
+@pytest.mark.skipif(
+    _is_xpu or not torch.cuda.is_available(), reason="the index-q kernels are CUDA"
+)
+@pytest.mark.parametrize("tokens", [1, 6, 4100])
+@pytest.mark.parametrize("kind", ["normal", "nonfinite"])
+def test_index_q_early_trigger_writes_the_same_bytes(tokens, kind) -> None:
+    """early_trigger moves only the launch's PDL trigger to its entry: the
+    warp kernel and (SM100-family GPUs, 4100 x 32 rows) the block kernel write the same
+    bytes with it."""
+    from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import (
+        index_q_rope_pack_weights,
+    )
+
+    heads = 32
+    gen = torch.Generator(device=get_device()).manual_seed(tokens)
+    freqs = torch.randn(200000, 32, 2, device=get_device(), generator=gen)
+    freqs = (freqs / freqs.norm(dim=-1, keepdim=True)).flatten(1).contiguous()
+    x, positions, head_weights = _index_q_inputs(tokens, heads, kind, gen)
+    base = index_q_rope_pack_weights(x, freqs, positions, head_weights, 0.0625)
+    early = index_q_rope_pack_weights(
+        x, freqs, positions, head_weights, 0.0625, early_trigger=True
+    )
+    for j, name in enumerate(("payload", "scale", "weights")):
+        assert torch.equal(base[j].view(torch.uint8), early[j].view(torch.uint8)), name
+
+
 def _make_logits_case(rows: int, heads: int, width: int, seed: int = 719):
     """Use exact dyadic inputs to isolate logits/masking from FP32 dot order."""
     torch.manual_seed(seed)

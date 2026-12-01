@@ -247,9 +247,12 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void ind
 ///
 /// Input is contiguous [num_tokens, heads, kHeadDim]; row r uses token r / heads
 /// and head r % heads.
-template <bool kUsePDL, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kWeights>
+template <bool kUsePDL, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kWeights, bool kEarlyTrigger>
 __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void index_q_kernel(const IndexQParams params) {
   using namespace device;
+  // kEarlyTrigger: the dependents launch at entry; the caller guarantees that
+  // each one reads the payload, scales and weights after its own PDL wait.
+  if constexpr (kEarlyTrigger) PDLTriggerSecondary<kUsePDL>();
 
   constexpr uint32_t kPayloadBytes = kHeadDim / 2;
 
@@ -333,10 +336,11 @@ SGL_DEVICE uint32_t index_pack_exponent_grid(float amax) {
 /// computes the same bytes with no shuffles. Warps 0-3 of a CTA take the head
 /// blocks of its 64 rows and warps 4-7 the RoPE blocks, so the RoPE branch is
 /// warp-uniform; each thread issues all of its loads before any math.
-template <bool kUsePDL, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kWeights>
+template <bool kUsePDL, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kWeights, bool kEarlyTrigger>
 __global__ __launch_bounds__(kIndexQBlockThreads) void index_q_block_kernel(const IndexQParams params) {
   using namespace device;
   namespace fp4 = deepseek_v4::fp4;
+  if constexpr (kEarlyTrigger) PDLTriggerSecondary<kUsePDL>();  // as in index_q_kernel
 
   static_assert(kHeadDim == 128 && kRopeDim == 64, "the block split assumes a 64 + 64 (RoPE tail) row");
   constexpr uint32_t kBlock = fp4::kBlockSize;
@@ -497,15 +501,18 @@ struct IndexKKernel {
 };
 
 /// \brief Host side of `index_q_kernel`.
-template <int64_t kHeadDim, int64_t kRopeDim, bool kUsePDL>
+/// \tparam kEarlyTrigger Release the dependents at the kernel's
+///         entry instead of its exit. Only for a caller whose every reader of the
+///         payload, scales and weights reads them after its own PDL wait.
+template <int64_t kHeadDim, int64_t kRopeDim, bool kUsePDL, bool kEarlyTrigger = false>
 struct IndexQKernel {
   static constexpr uint32_t kBlockSize = kFp4RopeWarpsPerCTA * device::kWarpThreads;
 
   template <typename PosT, bool kWeights>
-  static constexpr auto kernel = index_q_kernel<kUsePDL, kHeadDim, kRopeDim, PosT, kWeights>;
+  static constexpr auto kernel = index_q_kernel<kUsePDL, kHeadDim, kRopeDim, PosT, kWeights, kEarlyTrigger>;
 #ifndef USE_ROCM
   template <typename PosT, bool kWeights>
-  static constexpr auto block_kernel = index_q_block_kernel<kUsePDL, kHeadDim, kRopeDim, PosT, kWeights>;
+  static constexpr auto block_kernel = index_q_block_kernel<kUsePDL, kHeadDim, kRopeDim, PosT, kWeights, kEarlyTrigger>;
   /// (token, head) rows from which SM100-family GPUs take `index_q_block_kernel`:
   /// prefill chunks, and decode / verify batches that reach it (e.g. 64 requests x
   /// 4-token verify x 32 heads). Smaller batches keep the warp-per-row kernel.

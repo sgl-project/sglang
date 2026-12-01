@@ -38,8 +38,8 @@ def _jit_index_k_module(
 
 
 @cache_once
-def _jit_index_q_module(head_dim: int, rope_dim: int) -> Module:
-    args = make_cpp_args(head_dim, rope_dim, is_arch_support_pdl())
+def _jit_index_q_module(head_dim: int, rope_dim: int, early_trigger: bool) -> Module:
+    args = make_cpp_args(head_dim, rope_dim, is_arch_support_pdl(), early_trigger)
     return load_jit(
         make_name("index_q_rope_pack"),
         *args,
@@ -94,6 +94,8 @@ def index_q_rope_pack_weights(
     positions: torch.Tensor,
     head_weights: torch.Tensor,
     weight_scale: float,
+    *,
+    early_trigger: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Rotate, quantize twice and pack one indexer query per (token, head), plus
     the indexer's head weights, one launch.
@@ -106,6 +108,10 @@ def index_q_rope_pack_weights(
     :param weight_scale: ``softmax_scale * heads**-0.5``; rounded to fp32 in the
                          kernel exactly as torch rounds a Python scalar for a
                          bf16 tensor multiply.
+    :param early_trigger: the launch releases its PDL
+                          dependents at entry rather than at exit. Only for a
+                          caller whose every reader of the three outputs reads
+                          them after its own PDL wait; the outputs are the same.
     :return: ``(payload, scale, weights)`` -- ``[num_tokens * heads, index_head_dim // 2]``
              int8, ``[num_tokens * heads]`` int32 (the four ue8m0 block exponents
              packed little-endian) and ``[num_tokens, heads]`` fp32.
@@ -116,7 +122,7 @@ def index_q_rope_pack_weights(
     scale = input.new_empty((rows,), dtype=torch.int32)
     weights = input.new_empty((num_tokens, heads), dtype=torch.float32)
 
-    _jit_index_q_module(head_dim, freqs_cis.shape[-1]).index_q_weights(
+    _jit_index_q_module(head_dim, freqs_cis.shape[-1], early_trigger).index_q_weights(
         input,
         freqs_cis,
         positions,
