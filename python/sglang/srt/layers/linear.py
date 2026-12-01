@@ -1846,7 +1846,12 @@ class RowParallelLinear(LinearBase):
             if SGLANG_PROFILE_NVTX:
                 tmp_weight = getattr(self, "weight", None)
                 nvtx_push_range_for_gemm(
-                    "RowParallelLinear", input_parallel, tmp_weight, None, None, bias_
+                    "RowParallelLinear",
+                    _nvtx_gemm_input(input_parallel),
+                    tmp_weight,
+                    None,
+                    None,
+                    bias_,
                 )
             if output_tensor is None:
                 output_parallel = self.quant_method.apply(
@@ -1969,7 +1974,7 @@ class MergedColumnParallelRepeatedLinear(LinearBase):
             tmp_weight = getattr(self, "weight", None)
             nvtx_push_range_for_gemm(
                 "MergedColumnParallelRepeatedLinear",
-                input_,
+                _nvtx_gemm_input(input_),
                 tmp_weight,
                 None,
                 None,
