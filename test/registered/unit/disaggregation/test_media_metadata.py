@@ -238,3 +238,31 @@ def test_external_image_artifact_compatibility(change):
             validate_encoded_image_layout(part, **kwargs)
     else:
         validate_encoded_image_layout(part, **kwargs)
+
+
+def test_ordered_handoff_rejects_old_weights_at_the_same_processor():
+    from sglang.srt.disaggregation.media_metadata import (
+        validate_encoded_image_layout,
+        versioned_encoder_namespace,
+    )
+
+    old = versioned_encoder_namespace("same-processor", "weights-A")
+    current = versioned_encoder_namespace("same-processor", "weights-B")
+    assert old and current and old != current
+    part = SimpleNamespace(
+        encoder_namespace=old,
+        shape=(4, 32),
+        dtype="bfloat16",
+        get_grid=lambda: [(1, 4, 4)],
+    )
+    expected = dict(
+        items=1, merge_size=2, width=32, dtype="bfloat16", namespace=current
+    )
+    with pytest.raises(ValueError, match="namespace"):
+        validate_encoded_image_layout(part, **expected)
+    part.encoder_namespace = versioned_encoder_namespace("same-processor", "default")
+    assert part.encoder_namespace is None
+    with pytest.raises(ValueError, match="namespace"):
+        validate_encoded_image_layout(part, **expected)
+    part.encoder_namespace = current
+    validate_encoded_image_layout(part, **expected)

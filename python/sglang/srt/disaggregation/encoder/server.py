@@ -73,6 +73,7 @@ from sglang.srt.runtime_context import (
     get_mm,
     get_model,
     get_parallel,
+    get_serving,
     publish,
 )
 from sglang.srt.server_args import ServerArgs
@@ -638,7 +639,15 @@ class MMEncoder:
             self.model_config.hf_config,
             extra={"encoder_model_path": self.model_config.model_path},
         )
-        logger.info("Encoder embedding cache namespace: %s", self.cache_namespace)
+        from sglang.srt.disaggregation.media_metadata import versioned_encoder_namespace
+
+        self.handoff_namespace = versioned_encoder_namespace(
+            self.cache_namespace, get_serving().weight_version
+        )
+        if self.handoff_namespace is not None:
+            # Fence locally cached vision features and external artifacts together.
+            self.cache_namespace = self.handoff_namespace
+            logger.info("Encoder embedding cache namespace: %s", self.handoff_namespace)
 
         self.context = zmq.asyncio.Context(2)
         self.sync_context = zmq.Context()  # Reuse sync context for thread pool
@@ -1922,7 +1931,7 @@ class MMEncoder:
                 ctx.modality,
                 embedding_shape=[token_count, embedding_dim],
                 dtype=self._embedding_dtype,
-                encoder_namespace=self.cache_namespace,
+                encoder_namespace=self.handoff_namespace,
             )
             await meta_registry.publish(
                 req_id,
@@ -2195,7 +2204,7 @@ class MMEncoder:
                     ctx.preprocess_result.grid_thw[item_offset:item_end],
                     ctx.modality,
                     embedding,
-                    encoder_namespace=self.cache_namespace,
+                    encoder_namespace=self.handoff_namespace,
                     **req_aux_data,
                 )
                 # Global-cache embeddings keep registering per /send instead.

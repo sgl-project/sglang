@@ -275,3 +275,13 @@ sgl-router \
   --worker-urls http://$PREFILL_HOST:30002 http://$DECODE_HOST:30003 \
   --port 8000
 ```
+
+
+### Reusing cached image embeddings in native Prefill
+
+For ordered `encoder_handoff.image_sources`, launch E with an explicit
+`--weight-version` identifying the immutable vision weights. Pin the logged
+encoder embedding cache namespace on P with `SGLANG_EPD_IMAGE_EMBEDDING_NAMESPACE`.
+A cache publisher must retain the namespace from the original encode. Change
+the version and restart E when replacing weights, even at the same model path,
+then update P's pin. The default weight version only supports ordinary encoding.

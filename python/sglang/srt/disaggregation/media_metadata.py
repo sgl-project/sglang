@@ -59,9 +59,17 @@ def grid_row(value, *, merge_size: int) -> tuple[int, int, int]:
     return t, h, w
 
 
+def versioned_encoder_namespace(processor_namespace: str, weight_version: str):
+    """The publisher must assign a new weight version to every distinct checkpoint."""
+    if not weight_version or weight_version == "default":
+        return None
+    fields = ("epd-image-embedding-v1", processor_namespace, weight_version)
+    return hashlib.sha256(msgspec.msgpack.encode(fields)).hexdigest()
+
+
 def validate_encoded_image_layout(part, *, items, merge_size, width, dtype, namespace):
     """Check the native E artifact before allocating or reading its feature rows."""
-    if getattr(part, "encoder_namespace", None) != namespace:
+    if not namespace or getattr(part, "encoder_namespace", None) != namespace:
         raise ValueError("incompatible encoder model or processor namespace")
     grids = part.get_grid()
     if grids is None or len(grids) != items:
