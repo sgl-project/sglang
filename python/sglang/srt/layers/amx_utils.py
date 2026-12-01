@@ -15,7 +15,7 @@ class CPUQuantMethod(IntEnum):
     INT8_W8A8 = 1
     FP8_W8A16 = 2
     INT4_W4A8 = 3
-    MXFP4 = 4
+    MXFP4_W4A16 = 4
 
 
 class CPUQuantAlgo(IntEnum):
