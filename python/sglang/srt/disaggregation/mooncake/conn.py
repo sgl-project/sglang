@@ -103,6 +103,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
@@ -369,7 +370,7 @@ def _uses_flat_entry_layout(
 
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
-    _dsa_index_k_relayout = True
+    _dsa_index_k_relayout = not is_npu()
 
     sender_trace_module = "mooncake"
 

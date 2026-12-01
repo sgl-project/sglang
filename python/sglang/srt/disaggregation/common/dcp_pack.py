@@ -126,6 +126,18 @@ def init_dcp_pack_buffers(
     )
 
     device_type = _bare_device_type(device_type)
+    if device_type == "npu":
+        from sglang.srt.hardware_backend.npu.dcp_pack import init_npu_dcp_pack_buffers
+
+        return init_npu_dcp_pack_buffers(
+            register_fn,
+            kv_args,
+            count,
+            dcp_size,
+            max_tokens,
+            device_type=device_type,
+            include_draft=include_draft,
+        )
     # copy_mla_rows_into_pack packs kv_data_ptrs as int64, which rejects XPU
     # pointers with bit 63 set; no buffers routes callers to per-token RDMA.
     if device_type != "cuda":

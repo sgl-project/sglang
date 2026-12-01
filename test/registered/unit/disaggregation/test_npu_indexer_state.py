@@ -11,7 +11,6 @@ import numpy as np
 from sglang.srt.disaggregation.ascend.conn import AscendKVManager
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
-from sglang.srt.hardware_backend.npu.disaggregation import NPUMooncakeKVManager
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
@@ -22,7 +21,7 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 class TestNpuIndependentIndexerState(CustomTestCase):
     def test_npu_managers_register_and_reuse_pack_buffers(self):
-        for manager_class in (NPUMooncakeKVManager, AscendKVManager):
+        for manager_class in (MooncakeKVManager, AscendKVManager):
             with self.subTest(manager=manager_class.__name__):
                 mgr = object.__new__(manager_class)
                 mgr.kv_args = SimpleNamespace(
@@ -42,6 +41,10 @@ class TestNpuIndependentIndexerState(CustomTestCase):
 
                 with (
                     get_context().override_server_args(chunked_prefill_size=250),
+                    patch(
+                        "sglang.srt.disaggregation.common.staging_handler._bare_device_type",
+                        return_value="npu",
+                    ),
                     patch(
                         "sglang.srt.hardware_backend.npu.dcp_pack.NPUDCPPackBuffer",
                         side_effect=buffer,
@@ -114,11 +117,12 @@ class TestNpuIndependentIndexerState(CustomTestCase):
         )
         return mgr, info, writes
 
+    @patch.object(MooncakeKVManager, "_dsa_index_k_relayout", False)
     def test_every_decode_rank_receives_all_indexer_pages_and_scales(self):
         # 529 valid tokens in five physical pages, with a 17-token tail.
         source_pages = np.array([2, 3, 6, 7, 8], dtype=np.int32)
         destination_pages = np.array([5, 9, 10, 14, 17], dtype=np.int32)
-        for manager_class in (NPUMooncakeKVManager, AscendKVManager):
+        for manager_class in (MooncakeKVManager, AscendKVManager):
             for rank in (0, 1):
                 with self.subTest(manager=manager_class.__name__, rank=rank):
                     mgr, info, writes = self._manager(
@@ -203,7 +207,6 @@ class TestNpuIndependentIndexerState(CustomTestCase):
     def test_registration_aligns_real_target_and_draft_widths(self):
         for manager_class in (
             MooncakeKVManager,
-            NPUMooncakeKVManager,
             AscendKVManager,
         ):
             with self.subTest(manager=manager_class.__name__):

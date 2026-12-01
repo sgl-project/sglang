@@ -16,7 +16,6 @@ from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVSender,
 )
 from sglang.srt.disaggregation.transport.base import Copy
-from sglang.srt.hardware_backend.npu.disaggregation import NPUPDLayoutMixin
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.network import get_local_ip_auto
 
@@ -26,7 +25,7 @@ logger = logging.getLogger(__name__)
 _DSV4_KVCACHE_STATE_TYPES = (StateType.DSV4_C128,)
 
 
-class AscendKVManager(NPUPDLayoutMixin, MooncakeKVManager):
+class AscendKVManager(MooncakeKVManager):
     def _requires_exact_state_index_match(self, st: StateType) -> bool:
         return (
             super()._requires_exact_state_index_match(st)

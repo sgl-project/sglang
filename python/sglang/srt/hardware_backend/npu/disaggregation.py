@@ -1,7 +1,6 @@
 """PD adapters for NPU token KV and replicated indexer state."""
 
 from sglang.srt.disaggregation.base.conn import StateType
-from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.utils import remap_draft_layer_ids
 
 
@@ -36,18 +35,3 @@ def register_npu_indexer_state(add, pool, draft_pool, total_kv_layers):
     add(StateType.DSA, ptrs, lens, item_lens, layer_ids=layer_ids)
     if tail_ptrs:
         add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_items)
-
-
-class NPUPDLayoutMixin:
-    _dsa_index_k_relayout = False
-
-    def _init_dcp_pack_buffers_once(self, dcp_size, *, include_draft=False):
-        from sglang.srt.hardware_backend.npu.dcp_pack import init_npu_dcp_pack_buffers
-
-        super()._init_dcp_pack_buffers_once(
-            dcp_size, include_draft=include_draft, allocator=init_npu_dcp_pack_buffers
-        )
-
-
-class NPUMooncakeKVManager(NPUPDLayoutMixin, MooncakeKVManager):
-    pass

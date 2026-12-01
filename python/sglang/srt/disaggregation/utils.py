@@ -1151,12 +1151,6 @@ def get_kv_class(
         return KVArgs
 
     if transfer_backend == TransferBackend.MOONCAKE:
-        if class_type == KVClassType.MANAGER and is_npu():
-            from sglang.srt.hardware_backend.npu.disaggregation import (
-                NPUMooncakeKVManager,
-            )
-
-            return NPUMooncakeKVManager
         from sglang.srt.disaggregation.mooncake import (
             MooncakeKVBootstrapServer,
             MooncakeKVManager,
