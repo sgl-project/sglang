@@ -8,6 +8,10 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.runtime_context import get_buffer, get_resources
+from sglang.srt.utils.device import is_npu
+
+if is_npu():
+    from sgl_kernel_npu.operators.data_move import format_cast
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
@@ -37,7 +41,7 @@ def _mega_moe_ops():
     return mega_moe, get_symm_buffer_for_mega_moe
 
 
-def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype):
+def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype, is_arch35):
     """Return the process group's symmetric EP buffer, creating it once.
 
     The provider registers peermem once per process group, so a group owns
@@ -54,10 +58,17 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype):
     _, get_symm_buffer_for_mega_moe = _mega_moe_ops()
 
     buffers = get_buffer(_BUFFER_NAME, dict)
-    topk = state.topk_ids.shape[1]
+    geometry = dict(
+        num_experts=config.num_experts,
+        num_topk=state.topk_ids.shape[1],
+        hidden=config.hidden_size,
+        intermediate_hidden=config.intermediate_size_per_partition,
+        dispatch_quant_mode=quant_mode,
+        dispatch_quant_out_dtype=quant_dtype,
+    )
     capacity = state.buffer_capacity
-    buffer = buffers.get(state.group)
-    if buffer is None:
+    registered = buffers.get(state.group)
+    if registered is None:
         # The CANN provider looks up an initialized HCCL communicator.
         backend = state.group._get_backend(x.device)
         rank = torch.distributed.get_rank(state.group)
@@ -65,16 +76,25 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype):
             raise RuntimeError("Failed to initialize the MegaMoE EP communicator")
         buffer = get_symm_buffer_for_mega_moe(
             state.group,
-            num_experts=config.num_experts,
             num_max_tokens_per_rank=capacity,
-            num_topk=topk,
-            hidden=config.hidden_size,
-            intermediate_hidden=config.intermediate_size_per_partition,
             max_recv_token_num=0,
-            dispatch_quant_mode=quant_mode,
-            dispatch_quant_out_dtype=quant_dtype,
+            **geometry,
         )
-        buffers[state.group] = buffer
+        buffers[state.group] = buffer, geometry, capacity
+    else:
+        buffer, registered_geometry, registered_capacity = registered
+        # Arch35 accepts live row counts. Arch22 pads inputs to the registered capacity.
+        if registered_geometry != geometry or (
+            capacity != registered_capacity
+            and (capacity > registered_capacity or not is_arch35)
+        ):
+            raise ValueError(
+                "Incompatible MegaMoE buffer on the same EP group: "
+                f"registered {registered_geometry} (capacity {registered_capacity}), "
+                f"requested {geometry} (capacity {capacity}). "
+                "For a speculative draft, select compatible phases with "
+                "--speculative-moe-ascend-ops-config."
+            )
     if dispatcher is not None:
         dispatcher._mega_moe_symm_buffer = buffer
     return buffer
@@ -85,7 +105,8 @@ def destroy_mega_moe_buffers() -> None:
     if buffers:
         torch.npu.synchronize()
         for key in list(buffers):
-            buffers[key].destroy()
+            buffer, _, _ = buffers[key]
+            buffer.destroy()
             del buffers[key]
 
 
@@ -102,8 +123,6 @@ def prepare_mega_moe_arch22_weights(
     if config is None or not config.uses_fused_op:
         return False
 
-    import torch_npu
-
     from sglang.srt.hardware_backend.npu.utils import NPUACLFormat, is_npu_arch35
 
     if is_npu_arch35():
@@ -115,7 +134,7 @@ def prepare_mega_moe_arch22_weights(
     previous = getattr(layer, name, None)
     experts = []
     for expert in weight.unbind(0):
-        expert = torch_npu.npu_format_cast(
+        expert = format_cast(
             expert.contiguous(), int(NPUACLFormat.ACL_FORMAT_FRACTAL_NZ)
         )
         if packed_int4:
@@ -300,7 +319,9 @@ def run_mega_moe(
         topk_weights=weights,
         l1_weights=w13,
         l2_weights=w2,
-        sym_buffer=_get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype),
+        sym_buffer=_get_symm_buffer(
+            layer, x, config, state, quant_mode, quant_dtype, is_arch35
+        ),
         l1_weights_sf=s13,
         l2_weights_sf=s2,
         l1_bias=b13,

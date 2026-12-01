@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, IntEnum
 from typing import NamedTuple, Optional
 
@@ -145,19 +145,28 @@ class AscendOpsConfig:
                 f"expected one of {self.DECODE_CHOICES}"
             )
 
+        if not isinstance(self.ll_dispatch_alg, str) or not isinstance(
+            self.ll_combine_alg, str
+        ):
+            raise ValueError("ll_dispatch_alg and ll_combine_alg must be strings")
+
     @property
     def uses_fused_op(self) -> bool:
         return "fused_op" in (self.prefill, self.decode)
 
     @classmethod
-    def from_json_str(cls, s: Optional[str]) -> AscendOpsConfig:
+    def from_json_str(
+        cls, s: Optional[str], *, base: Optional[AscendOpsConfig] = None
+    ) -> AscendOpsConfig:
         """Parse ``--moe-ascend-ops-config`` JSON into a validated config.
 
-        ``None`` or an empty string returns the defaults. Unknown keys or an
+        ``None`` or an empty string inherits the base configuration. Unknown keys or an
         invalid mode raise ``ValueError``.
         """
+        if base is None:
+            base = cls()
         if s is None or not s.strip():
-            return cls()
+            return base
         try:
             data = json.loads(s)
         except json.JSONDecodeError as exc:
@@ -178,12 +187,7 @@ class AscendOpsConfig:
                 "only 'prefill', 'decode', 'll_dispatch_alg' and "
                 "'ll_combine_alg' are supported"
             )
-        return cls(
-            prefill=data.get("prefill", cls.prefill),
-            decode=data.get("decode", cls.decode),
-            ll_dispatch_alg=data.get("ll_dispatch_alg", cls.ll_dispatch_alg),
-            ll_combine_alg=data.get("ll_combine_alg", cls.ll_combine_alg),
-        )
+        return replace(base, **data)
 
 
 class _MoeRunnerBackendPredicates:
@@ -572,6 +576,10 @@ def initialize_moe_config():
         if spec.speculative_moe_runner_backend is not None
         else _default_speculative_moe_runner_backend(moe.runner_backend)
     )
+    moe.runner_backend_explicit = bool(exec_moe._moe_runner_backend_explicitly_set)
+    moe.speculative_runner_backend_explicit = bool(
+        spec._speculative_moe_runner_backend_explicitly_set
+    )
     moe.speculative_a2a_backend = (
         MoeA2ABackend(spec.speculative_moe_a2a_backend)
         if spec.speculative_moe_a2a_backend is not None
@@ -581,6 +589,9 @@ def initialize_moe_config():
     moe.deepep_config = exec_moe.deepep_config or ""
     moe.moe_ascend_ops_config = AscendOpsConfig.from_json_str(
         exec_moe.moe_ascend_ops_config
+    )
+    moe.speculative_ascend_ops_config = AscendOpsConfig.from_json_str(
+        spec.speculative_moe_ascend_ops_config, base=moe.moe_ascend_ops_config
     )
     moe.tbo_enabled = overlap.enable_two_batch_overlap
     moe.sbo_enabled = overlap.enable_single_batch_overlap
@@ -606,6 +617,20 @@ def get_moe_runner_backend() -> MoeRunnerBackendLike:
     if moe.runner_backend is None:
         moe.runner_backend = MoeRunnerBackend.AUTO
     return moe.runner_backend
+
+
+def is_moe_runner_backend_explicit(backend: MoeRunnerBackendLike) -> bool:
+    """Whether the user passed ``backend`` for the model whose layers are being
+    built. A draft's layers count only if the draft's own runner (passed, or the
+    target's it inherits) is ``backend``: a STANDALONE or DFlash draft is built
+    with the target's runner, which the user may not have picked for the draft."""
+    moe = get_flags().moe
+    if moe.in_speculative_scope:
+        return (
+            moe.speculative_runner_backend_explicit
+            and moe.speculative_runner_backend == backend
+        )
+    return moe.runner_backend_explicit
 
 
 def get_speculative_moe_runner_backend() -> MoeRunnerBackendLike:
@@ -719,9 +744,13 @@ def get_deepep_config() -> str:
     return moe.deepep_config
 
 
-def get_moe_ascend_ops_config() -> AscendOpsConfig:
+def get_moe_ascend_ops_config(*, is_draft: Optional[bool] = None) -> AscendOpsConfig:
     """Return the validated ``ascend_ops`` configuration for the active scope."""
     moe = get_flags().moe
+    if is_draft is None:
+        is_draft = moe.in_speculative_scope or moe.speculative_context
+    if is_draft and moe.speculative_ascend_ops_config is not None:
+        return moe.speculative_ascend_ops_config
     if moe.moe_ascend_ops_config is None:
         moe.moe_ascend_ops_config = AscendOpsConfig()
     return moe.moe_ascend_ops_config
@@ -761,14 +790,6 @@ def uses_per_rank_fused_shared_slots() -> bool:
 def has_per_rank_fused_shared_slots(num_shared: int) -> bool:
     """Whether the backend gives each rank its own fused shared-expert slots."""
     return num_shared > 0 and uses_per_rank_fused_shared_slots()
-
-
-def is_flashinfer_cutedsl_v1_path() -> bool:
-    """CuteDSL v1 + DeepEP low-latency path (no MoeRunner, no autotune)."""
-    return (
-        get_moe_runner_backend().is_flashinfer_cutedsl()
-        and get_moe_a2a_backend().is_deepep()
-    )
 
 
 def get_tbo_token_distribution_threshold() -> float:
@@ -1035,11 +1056,14 @@ def speculative_moe_backend_context():
     """
     moe = get_flags().moe
     original_backend = moe.runner_backend
+    original_explicit = moe.runner_backend_explicit
     try:
         moe.runner_backend = get_speculative_moe_runner_backend()
+        moe.runner_backend_explicit = moe.speculative_runner_backend_explicit
         yield
     finally:
         moe.runner_backend = original_backend
+        moe.runner_backend_explicit = original_explicit
 
 
 @contextmanager

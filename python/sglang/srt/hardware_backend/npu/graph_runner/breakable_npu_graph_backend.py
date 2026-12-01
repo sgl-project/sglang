@@ -65,7 +65,12 @@ class BreakableNPUGraphBackend(BreakableCudaGraphBackend):
         # the failure lands at startup, before any capture.
         if (
             get_moe_a2a_backend().is_ascend_ops()
-            and get_moe_ascend_ops_config().prefill != "allgather"
+            and get_moe_ascend_ops_config(
+                is_draft=getattr(
+                    cuda_graph_runner.model_runner, "is_draft_worker", False
+                )
+            ).prefill
+            != "allgather"
         ):
             raise ValueError(
                 "breakable NPU prefill graph requires ascend_ops prefill=allgather; "

@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import copy
 import logging
-from contextlib import contextmanager, nullcontext
-from dataclasses import replace
+from contextlib import nullcontext
 from typing import Iterable, List, Optional, Tuple
 
 import msgspec
@@ -28,11 +26,7 @@ from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.layers.moe.utils import (
-    get_moe_a2a_backend,
-    get_moe_ascend_ops_config,
-    get_num_fused_shared_experts,
-)
+from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import (
     remap_dspark_weight_name_npu,
@@ -71,12 +65,12 @@ from sglang.srt.models.dspark import (
     project_through_lm_head,
 )
 from sglang.srt.runtime_context import (
-    get_flags,
     get_parallel,
     get_platform,
 )
 from sglang.srt.speculative.dspark_components.dspark_config import (
     builds_confidence_head,
+    deepseek_v4_draft_stage_config,
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
 )
@@ -88,6 +82,9 @@ _PAD_NUM_HEADS = 64
 
 _is_npu = is_npu()
 _is_gfx1250_supported = is_gfx1250_supported()
+
+if _is_npu:
+    from sgl_kernel_npu.operators import norm as npu_norm_ops
 
 
 def apply_rotary_emb(
@@ -226,12 +223,10 @@ class DSparkAttention(MqaAttentionBase):
                 q_out = torch.empty_like(q)
             fused_q_norm_rope(q, q_out, self.eps, self.freqs_cis, positions)
             return q_out
-        import torch_npu
-
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 
         if self.q_head_norm:
-            q = torch_npu.npu_rms_norm(q, self._q_post_norm_weight, self.eps)[0]
+            q = npu_norm_ops.rms_norm(q, self._q_post_norm_weight, self.eps)[0]
         cos4, sin4 = Dsv4NpuRoPE.for_freqs(self.freqs_cis).get_cos_sin(
             positions,
             q.dtype,
@@ -559,62 +554,6 @@ def build_dspark_v4_confidence_head(
     )
 
 
-def _dspark_stage_config(config: DeepSeekV4Config) -> DeepSeekV4Config:
-    n_routed = int(getattr(config, "dspark_n_routed_experts", 0) or 0)
-    n_active = int(getattr(config, "dspark_num_experts_per_tok", 0) or 0)
-    has_vision = int(getattr(config, "vision_n_layers", 0) or 0) > 0
-    if not (n_routed or n_active or has_vision):
-        return config
-    stage_config = copy.copy(config)
-    if n_routed:
-        stage_config.n_routed_experts = n_routed
-    if n_active:
-        stage_config.num_experts_per_tok = n_active
-    if has_vision:
-        stage_config.vision_n_layers = 0
-    return stage_config
-
-
-@contextmanager
-def _dspark_stage_moe_scope(config: DeepSeekV4Config):
-    if not (_is_npu and is_npu_arch35() and get_moe_a2a_backend().is_ascend_ops()):
-        yield
-        return
-
-    modes = get_moe_ascend_ops_config()
-    draft = _dspark_stage_config(config)
-    if not modes.uses_fused_op or (
-        draft.n_routed_experts == config.n_routed_experts
-        and draft.num_experts_per_tok == config.num_experts_per_tok
-    ):
-        yield
-        return
-
-    # MegaMoE shares its symmetric buffer by EP group. Construct the draft's
-    # dispatchers with their own phase modes before they initialize fused_op.
-    draft_modes = replace(
-        modes,
-        prefill="alltoallv" if modes.prefill == "fused_op" else modes.prefill,
-        decode="low_latency" if modes.decode == "fused_op" else modes.decode,
-    )
-    logger.info(
-        "DSpark draft uses AscendOps prefill=%s and decode=%s "
-        "(draft experts/top-k %d/%d, target %d/%d)",
-        draft_modes.prefill,
-        draft_modes.decode,
-        draft.n_routed_experts,
-        draft.num_experts_per_tok,
-        config.n_routed_experts,
-        config.num_experts_per_tok,
-    )
-    moe = get_flags().moe
-    moe.moe_ascend_ops_config = draft_modes
-    try:
-        yield
-    finally:
-        moe.moe_ascend_ops_config = modes
-
-
 class DSparkV4StageMixin:
     def __init__(
         self,
@@ -630,7 +569,7 @@ class DSparkV4StageMixin:
         moe_routed_quant_stream: Optional[torch.cuda.Stream] = None,
     ) -> None:
         super().__init__(
-            config=_dspark_stage_config(config),
+            config=deepseek_v4_draft_stage_config(config),
             layer_id=layer_id,
             quant_config=quant_config,
             prefix=prefix,
@@ -817,12 +756,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             else None
         )
         with (
-            _dspark_stage_moe_scope(config),
-            (
-                layer_stack(final_read=hc_boundary.FinalRead())
-                if _is_cuda
-                else nullcontext()
-            ),
+            layer_stack(final_read=hc_boundary.FinalRead())
+            if _is_cuda
+            else nullcontext()
         ):
             self.stages = nn.ModuleList(
                 [
@@ -1081,7 +1017,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         loaded_params = set()
 
         weights = _dequant_fp8_wo_a_streaming(weights)
-        n_routed_experts = _dspark_stage_config(self.config).n_routed_experts
+        n_routed_experts = deepseek_v4_draft_stage_config(self.config).n_routed_experts
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE

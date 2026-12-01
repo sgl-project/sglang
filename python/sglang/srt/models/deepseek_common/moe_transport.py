@@ -31,7 +31,6 @@ from sglang.srt.layers.layer_boundary.output import DeferredFinalize
 from sglang.srt.layers.layer_boundary.row_transport import ComputeTransport
 from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
-    get_moe_ascend_ops_config,
     should_use_dp_reduce_scatterv,
 )
 from sglang.srt.runtime_context import get_forward, get_parallel
@@ -209,6 +208,7 @@ class MoeRowTransport(ComputeTransport):
             if _use_cp and get_moe_a2a_backend().is_none()
             else nullcontext()
         )
+        self.moe = moe
         self.input = hidden_states
         self.input_ids, self.input_ids_global = input_ids, input_ids_global
         self.batch = forward_batch
@@ -298,7 +298,7 @@ class MoeRowTransport(ComputeTransport):
         if (
             get_is_extend_in_batch()
             and get_moe_a2a_backend().is_ascend_ops()
-            and get_moe_ascend_ops_config().prefill == "allgather"
+            and self.moe.experts.dispatcher.moe_ascend_ops_config.prefill == "allgather"
         ):
             row_layout = get_forward().scoped(
                 ascend_allgather_row_sizes=self._ascend_allgather_row_sizes()

@@ -37,6 +37,10 @@ _CUDA_SM90_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))})
 _CUDA_SM100_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))})
 _HIP = frozenset({CapabilityRequirement.HIP})
 _CUDA_SM10X = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))})
+# Hopper (Gluon) and Blackwell datacenter kernels, nothing else.
+_CUDA_SM9X_SM10X = frozenset(
+    {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 9))}
+)
 
 # ---------------------------------------------------------------------------
 # Registry inventory.  Metadata only -- registering imports neither torch nor a
@@ -604,6 +608,18 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         _CUDA,
     ),
     (
+        "diffusion.magi2_route_tokens",
+        KernelBackend.TRITON,
+        "routing.magi2_route_triton:magi2_route_tokens",
+        _CUDA,
+    ),
+    (
+        "diffusion.magi2_moe_bf16_ranked",
+        KernelBackend.TRITON,
+        "gemm.magi2_moe_triton:magi2_moe_bf16_ranked",
+        _CUDA_SM9X_SM10X,
+    ),
+    (
         "diffusion.usp_merge_heads",
         KernelBackend.JIT,
         "layout.usp_relayout_jit:usp_merge_heads",
@@ -620,6 +636,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         KernelBackend.JIT,
         "layout.minimax_h3_vae_output_jit:minimax_h3_vae_denorm_clamp",
         _CUDA_SM100_PLUS,
+    ),
+    (
+        "diffusion.h3_vae_assemble_tiles",
+        KernelBackend.TRITON,
+        "layout.h3_vae_tile_assemble_triton:h3_vae_assemble_tiles",
+        frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
     ),
     (
         "diffusion.pack_qkv_destination_major",
@@ -896,6 +918,8 @@ _EXPORTS: dict[str, str] = {
     # MoE routing
     "can_use_group_limited_topk": "routing.group_limited_topk_triton",
     "group_limited_topk": "routing.group_limited_topk_triton",
+    "magi2_route_tokens": "routing.magi2_route_triton",
+    "magi2_split_bf16x3": "routing.magi2_route_triton",
     # GEMMs with fused epilogues
     "flux3_clustered_fp8_linear": "gemm.flux3_fp8_prims_ts",
     "flux3_clustered_fp8_qkv_qknorm_rope": "gemm.flux3_fp8_prims_ts",
@@ -908,6 +932,8 @@ _EXPORTS: dict[str, str] = {
     "flux3_nvfp4_linear_swiglu_fp4": "gemm.flux3_nvfp4_prims_ts",
     "flux3_nvfp4_qkv_qknorm_rope": "gemm.flux3_nvfp4_prims_ts",
     "quantize_flux3_nvfp4_activation": "gemm.flux3_nvfp4_prims_ts",
+    "magi2_moe_bf16_ranked": "gemm.magi2_moe_triton",
+    "magi2_moe_ranked_supported": "gemm.magi2_moe_triton",
     # Data movement: bitwise identical to the aten chains they replace
     "can_use_fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
     "fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
@@ -935,6 +961,7 @@ _EXPORTS: dict[str, str] = {
     "can_use_minimax_h3_vae_temporal_blend_write": "layout.minimax_h3_vae_output_jit",
     "minimax_h3_vae_denorm_clamp": "layout.minimax_h3_vae_output_jit",
     "minimax_h3_vae_temporal_blend_write": "layout.minimax_h3_vae_output_jit",
+    "h3_vae_assemble_tiles": "layout.h3_vae_tile_assemble_triton",
     "build_inv_indices": "layout.varlen_pack_pad_triton",
     "fused_pack_qkv": "layout.varlen_pack_pad_triton",
     "fused_pack_segmented_qkv": "layout.varlen_pack_pad_triton",

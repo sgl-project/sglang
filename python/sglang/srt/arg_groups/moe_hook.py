@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from typing import Any
@@ -326,15 +327,74 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
         )
 
 
+def _validate_dspark_mega_moe_geometry(
+    view: Any, target_modes: AscendOpsConfig, draft_modes: AscendOpsConfig
+) -> None:
+    """Bundled DeepSeek V4 MoE stages share the target's EP group."""
+    from sglang.srt.speculative.dspark_components.dspark_config import (
+        checkpoint_bundles_dspark_draft,
+        deepseek_v4_draft_stage_config,
+    )
+
+    if view.speculative_draft_model_path is not None and (
+        view.speculative_draft_model_path != view.model_path
+        or (view.speculative_draft_model_revision or "main")
+        != (view.revision or "main")
+    ):
+        return
+    model = model_config_of(view)
+    if model.hf_config.architectures[
+        0
+    ] != "DeepseekV4ForCausalLM" or not checkpoint_bundles_dspark_draft(
+        model.hf_config
+    ):
+        return
+    target = model.hf_text_config
+    draft = deepseek_v4_draft_stage_config(target)
+    target_geometry = (target.n_routed_experts, target.num_experts_per_tok)
+    draft_geometry = (draft.n_routed_experts, draft.num_experts_per_tok)
+    logger.info(
+        "DSpark routed experts/top-k: target=%s, draft=%s",
+        target_geometry,
+        draft_geometry,
+    )
+    if (
+        target_modes.uses_fused_op
+        and draft_modes.uses_fused_op
+        and target_geometry != draft_geometry
+    ):
+        overrides = {}
+        if draft_modes.prefill == "fused_op":
+            overrides["prefill"] = "alltoallv"
+        if draft_modes.decode == "fused_op":
+            overrides["decode"] = "low_latency"
+        raise ValueError(
+            "AscendOps MegaMoE uses one symmetric buffer per EP group. "
+            f"Target experts/top-k={target_geometry} ({target_modes.prefill}/{target_modes.decode}) "
+            f"and draft experts/top-k={draft_geometry} ({draft_modes.prefill}/{draft_modes.decode}) "
+            "cannot share it. To keep target MegaMoE, select non-fused draft phases, e.g. "
+            f"--speculative-moe-ascend-ops-config '{json.dumps(overrides)}'"
+        )
+
+
 def validate_ascend_ops_config(view: Any) -> dict:
     """Validate and report the configuration for the Ascend Ops backend."""
     a2a_backend = view.moe_a2a_backend
     draft_a2a_backend = view.speculative_moe_a2a_backend
     main_uses_ascend_ops = a2a_backend == "ascend_ops"
-    draft_uses_ascend_ops = draft_a2a_backend == "ascend_ops"
+    draft_uses_ascend_ops = (draft_a2a_backend or a2a_backend) == "ascend_ops"
     ascend_ops_selected = main_uses_ascend_ops or draft_uses_ascend_ops
     moe_ascend_ops_config = view.moe_ascend_ops_config
 
+    draft_override = view.speculative_moe_ascend_ops_config
+    if draft_override is not None and (
+        not draft_uses_ascend_ops
+        or (view.speculative_algorithm or "").upper() in ("", "NGRAM")
+    ):
+        raise ValueError(
+            "--speculative-moe-ascend-ops-config requires a speculative draft "
+            "using the ascend_ops backend."
+        )
     if moe_ascend_ops_config is not None and not ascend_ops_selected:
         raise ValueError(
             "--moe-ascend-ops-config requires the main or speculative MoE backend "
@@ -350,23 +410,27 @@ def validate_ascend_ops_config(view: Any) -> dict:
             "for both the main and speculative draft model."
         )
     try:
-        parsed_moe_ascend_ops_config = AscendOpsConfig.from_json_str(
-            moe_ascend_ops_config
-        )
+        target = AscendOpsConfig.from_json_str(moe_ascend_ops_config)
     except ValueError as exc:
         raise ValueError(
             f"Invalid --moe-ascend-ops-config for ascend_ops MoE backend: {exc}"
         ) from exc
+    try:
+        draft = AscendOpsConfig.from_json_str(draft_override, base=target)
+    except ValueError as exc:
+        raise ValueError(f"Invalid --speculative-moe-ascend-ops-config: {exc}") from exc
     logger.info(
-        "ascend_ops MoE backend enabled for main=%s, draft=%s with "
-        "prefill=%s, decode=%s, low_latency comm_alg dispatch=%r combine=%r.",
-        main_uses_ascend_ops,
-        draft_uses_ascend_ops,
-        parsed_moe_ascend_ops_config.prefill,
-        parsed_moe_ascend_ops_config.decode,
-        parsed_moe_ascend_ops_config.ll_dispatch_alg,
-        parsed_moe_ascend_ops_config.ll_combine_alg,
+        "AscendOps MoE config: target=%s, draft=%s",
+        target if main_uses_ascend_ops else None,
+        draft if draft_uses_ascend_ops and view.speculative_algorithm else None,
     )
+    if (
+        main_uses_ascend_ops
+        and draft_uses_ascend_ops
+        and (target.uses_fused_op or draft.uses_fused_op)
+        and (view.speculative_algorithm or "").upper() == "DSPARK"
+    ):
+        _validate_dspark_mega_moe_geometry(view, target, draft)
     return {}
 
 

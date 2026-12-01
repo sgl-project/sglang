@@ -593,11 +593,15 @@ class MoeFlags(_FlagGroupBase):
 
     a2a_backend: Any = None
     runner_backend: Any = None
+    # Whether the user passed runner_backend; swapped with it for the draft.
+    runner_backend_explicit: bool = False
     speculative_runner_backend: Any = None
+    speculative_runner_backend_explicit: bool = False
     speculative_a2a_backend: Any = None
     deepep_mode: Any = None
     deepep_config: str | None = None
     moe_ascend_ops_config: Any = None
+    speculative_ascend_ops_config: Any = None
     tbo_enabled: bool | None = None
     sbo_enabled: bool | None = None
     tbo_token_distribution_threshold: float | None = None
@@ -1875,6 +1879,7 @@ _PLATFORM_PROBES: Dict[str, str] = {
     "is_sm110": "is_sm110_supported",
     "is_sm120": "is_sm120_supported",
     "is_blackwell": "is_blackwell_supported",
+    "is_integrated_gpu": "is_integrated_gpu",
     "is_gfx95": "is_gfx95_supported",
     "is_hopper_with_cuda_12_3": "is_hopper_with_cuda_12_3",
     "has_amx": "cpu_has_amx_support",
