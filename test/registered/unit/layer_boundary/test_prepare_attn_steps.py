@@ -7,6 +7,7 @@ from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import msgspec
 import torch
 
 from sglang.srt.layers import layer_boundary as comm
