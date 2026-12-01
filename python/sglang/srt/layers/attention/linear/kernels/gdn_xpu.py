@@ -1,9 +1,33 @@
 import torch
 from sgl_kernel import gated_delta_rule, gated_delta_rule_verify
-from sgl_kernel.mamba import causal_conv1d_update_verify_xpu, causal_conv1d_update_xpu
+from sgl_kernel.mamba import (
+    causal_conv1d_fn_xpu,
+    causal_conv1d_update_verify_xpu,
+    causal_conv1d_update_xpu,
+)
 
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
+from sglang.kernels.ops.mamba.causal_conv1d_triton import (
+    causal_conv1d_fn as causal_conv1d_fn_triton,
+)
+from sglang.kernels.ops.mamba.causal_conv1d_triton import (
+    causal_conv1d_update as causal_conv1d_update_triton,
+)
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
+
+
+def causal_conv1d_fn_xpu_dispatch(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    conv_states: torch.Tensor | None = None,
+    **kwargs,
+) -> torch.Tensor:
+    if conv_states is not None and conv_states.dtype != x.dtype:
+        return causal_conv1d_fn_triton(
+            x, weight, bias, conv_states=conv_states, **kwargs
+        )
+    return causal_conv1d_fn_xpu(x, weight, bias, conv_states=conv_states, **kwargs)
 
 
 def causal_conv1d_verify_xpu(
@@ -43,6 +67,10 @@ def causal_conv1d_update_xpu_dispatch(
     activation: str | None = None,
     **kwargs,
 ) -> torch.Tensor:
+    if conv_state.dtype != x.dtype:
+        return causal_conv1d_update_triton(
+            x, conv_state, weight, bias, activation, **kwargs
+        )
     if "intermediate_conv_window" in kwargs:
         return causal_conv1d_verify_xpu(
             x, conv_state, weight, bias, activation, **kwargs

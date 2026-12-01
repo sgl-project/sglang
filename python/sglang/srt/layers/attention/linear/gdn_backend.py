@@ -282,13 +282,12 @@ elif is_cpu():
     causal_conv1d_update = causal_conv1d_update_cpu
     fused_gdn_gating = torch.ops.sgl_kernel.fused_gdn_gating_cpu
 elif is_xpu():
-    from sgl_kernel.mamba import causal_conv1d_fn_xpu
-
     from sglang.srt.layers.attention.linear.kernels.gdn_xpu import (
+        causal_conv1d_fn_xpu_dispatch,
         causal_conv1d_update_xpu_dispatch,
     )
 
-    causal_conv1d_fn = causal_conv1d_fn_xpu
+    causal_conv1d_fn = causal_conv1d_fn_xpu_dispatch
     causal_conv1d_update = causal_conv1d_update_xpu_dispatch
 
 

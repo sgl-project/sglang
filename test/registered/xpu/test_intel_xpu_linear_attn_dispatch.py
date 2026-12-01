@@ -69,14 +69,14 @@ class TestIntelXpuGDNDispatch(CustomTestCase):
 
     @unittest.skipUnless(gdn_backend.is_xpu(), "Requires XPU platform")
     def test_triton_gdn_backend_still_uses_xpu_conv(self):
-        from sgl_kernel.mamba import causal_conv1d_fn_xpu
-
         GDNKernelDispatcher(
             LinearAttnKernelBackend.TRITON,
             LinearAttnKernelBackend.TRITON,
             LinearAttnKernelBackend.TRITON,
         )
-        self.assertIs(gdn_backend.causal_conv1d_fn, causal_conv1d_fn_xpu)
+        self.assertIs(
+            gdn_backend.causal_conv1d_fn, gdn_xpu.causal_conv1d_fn_xpu_dispatch
+        )
         self.assertIs(
             gdn_backend.causal_conv1d_update,
             gdn_xpu.causal_conv1d_update_xpu_dispatch,
@@ -122,8 +122,8 @@ class TestIntelXpuGDNDispatch(CustomTestCase):
             patch.object(gdn_xpu, "causal_conv1d_verify_xpu") as verify,
         ):
             args = (
-                sentinel.x,
-                sentinel.conv_state,
+                Mock(dtype=torch.bfloat16),
+                Mock(dtype=torch.bfloat16),
                 sentinel.weight,
                 sentinel.bias,
                 "silu",
@@ -163,6 +163,99 @@ class TestIntelXpuGDNDispatch(CustomTestCase):
                         retrieve_parent_token=links[2],
                     )
             decode.assert_called_once()
+
+    def test_conv_state_dtype_mismatch_uses_triton_conv(self):
+        x = Mock(dtype=torch.float16)
+        state = Mock(dtype=torch.bfloat16)
+        verify_kwargs = dict(
+            conv_state_indices=sentinel.cache_indices,
+            intermediate_conv_window=sentinel.window,
+            intermediate_state_indices=sentinel.intermediate_indices,
+            retrieve_next_token=None,
+            retrieve_next_sibling=None,
+            retrieve_parent_token=None,
+        )
+        with (
+            patch.object(gdn_xpu, "causal_conv1d_fn_xpu") as sycl_fn,
+            patch.object(gdn_xpu, "causal_conv1d_fn_triton") as triton_fn,
+            patch.object(gdn_xpu, "causal_conv1d_update_xpu") as sycl_update,
+            patch.object(gdn_xpu, "causal_conv1d_verify_xpu") as sycl_verify,
+            patch.object(gdn_xpu, "causal_conv1d_update_triton") as triton_update,
+        ):
+            result = gdn_xpu.causal_conv1d_fn_xpu_dispatch(
+                x,
+                sentinel.weight,
+                sentinel.bias,
+                conv_states=state,
+                seq_lens_cpu=[3],
+            )
+            self.assertIs(result, triton_fn.return_value)
+            triton_fn.assert_called_once_with(
+                x, sentinel.weight, sentinel.bias, conv_states=state, seq_lens_cpu=[3]
+            )
+            sycl_fn.assert_not_called()
+
+            for kwargs in (
+                {"conv_state_indices": sentinel.cache_indices},
+                verify_kwargs,
+            ):
+                with self.subTest(verify="intermediate_conv_window" in kwargs):
+                    triton_update.reset_mock()
+                    result = gdn_xpu.causal_conv1d_update_xpu_dispatch(
+                        x, state, sentinel.weight, sentinel.bias, "silu", **kwargs
+                    )
+                    self.assertIs(result, triton_update.return_value)
+                    triton_update.assert_called_once_with(
+                        x, state, sentinel.weight, sentinel.bias, "silu", **kwargs
+                    )
+            sycl_update.assert_not_called()
+            sycl_verify.assert_not_called()
+
+            same = Mock(dtype=torch.float16)
+            gdn_xpu.causal_conv1d_fn_xpu_dispatch(x, sentinel.weight, conv_states=same)
+            sycl_fn.assert_called_once()
+            triton_fn.assert_called_once()
+
+    @unittest.skipUnless(torch.xpu.is_available(), "requires XPU")
+    def test_fp16_activations_with_bf16_conv_state(self):
+        dim, width, lens = 256, 4, [5, 70]
+        tokens = sum(lens)
+        weight = torch.randn(dim, width, device="xpu", dtype=torch.float16)
+        bias = torch.randn(dim, device="xpu", dtype=torch.float16)
+        state = torch.randn(3, dim, width - 1, device="xpu", dtype=torch.bfloat16)
+        indices = torch.tensor([1, 2], device="xpu", dtype=torch.int32)
+        starts = torch.tensor([0, lens[0], tokens], device="xpu", dtype=torch.int32)
+        has_initial_state = torch.tensor([True, False], device="xpu")
+        x = torch.randn(tokens, dim, device="xpu", dtype=torch.float16)
+        step = torch.randn(2, dim, device="xpu", dtype=torch.float16)
+
+        results = []
+        for conv_state in (state.clone(), state.to(torch.float16)):
+            out = gdn_xpu.causal_conv1d_fn_xpu_dispatch(
+                x.clone().t(),
+                weight,
+                bias,
+                conv_states=conv_state,
+                query_start_loc=starts,
+                seq_lens_cpu=lens,
+                cache_indices=indices,
+                has_initial_state=has_initial_state,
+                activation="silu",
+            ).t()
+            decoded = gdn_xpu.causal_conv1d_update_xpu_dispatch(
+                step.clone(),
+                conv_state,
+                weight,
+                bias,
+                "silu",
+                conv_state_indices=indices,
+            )
+            results.append((out, decoded, conv_state[indices.long()]))
+        self.assertEqual(state.dtype, torch.bfloat16)
+        for mixed, matched in zip(*results):
+            torch.testing.assert_close(
+                mixed.float(), matched.float(), atol=1e-2, rtol=1e-2
+            )
 
     def test_unaligned_tracked_prefill_uses_triton_intermediate_state(self):
         kernel = XpuGDNKernel()
