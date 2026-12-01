@@ -513,6 +513,10 @@ class Req(ReqDllmMixin):
         self.num_matched_prefix_tokens = 0
         # gamma-Ada step clock when a sort pass first saw it (tp or pp > 1); kept on retraction.
         self.uniboost_first_seen_step: Optional[int] = None
+        # UniBoost decode time-slicing (decode_preemption.py): releases so far,
+        # and len(output_ids) at the latest admission (the quantum counts from it).
+        self.num_preemptions = 0
+        self.preempt_resume_output_len = 0
         # Tokens loaded from storage backend (L3) during prefetch for this request
         self.storage_hit_length = 0
         self.storage_hit_start: Optional[int] = None
