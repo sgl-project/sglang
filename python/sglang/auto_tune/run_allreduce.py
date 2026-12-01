@@ -235,6 +235,17 @@ examples:
         ),
     )
     parser.add_argument(
+        "--device-time",
+        type=_bool01,
+        default=True,
+        help=(
+            "Eager mode only. 1 (default): also time each backend with a spin "
+            "kernel keeping the launch queue ahead of the GPU, and report that "
+            "device time next to the dispatch time. It takes about as long "
+            "again as the eager timing. 0: skip it."
+        ),
+    )
+    parser.add_argument(
         "--timeout",
         dest="stack_period_s",
         type=float,
@@ -353,10 +364,11 @@ def main(argv: list[str] | None = None) -> None:
             num_warmups=args.num_warmups,
             use_median=args.median,
             sync_every=args.sync_every,
+            device_time=args.device_time,
             aiter_dir=args.aiter_dir,
             sglang_dir=args.sglang_dir,
-            skip=tuple(name for group in args.skip for name in group),
-            scandirs=tuple(path for group in args.scandir for path in group),
+            skip=tuple(name for names in args.skip for name in names),
+            scandirs=tuple(path for paths in args.scandir for path in paths),
         )
         if rank == 0:
             print_allreduce_summary(results)
