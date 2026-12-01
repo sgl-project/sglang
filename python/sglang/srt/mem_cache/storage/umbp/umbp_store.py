@@ -1463,6 +1463,46 @@ class UMBPStore(HiCacheStorage):
 
         return PoolTransferResult(final_pages, hit_count)
 
+    def touch_hit(
+        self,
+        keys: List[str],
+        pool_transfers: Optional[List[PoolTransfer]] = None,
+    ) -> bool:
+        """Count the objects a prefetch of ``keys`` will read as just used;
+        True when every one of them is still stored.
+
+        ``batch_exists*`` probe far more than a prefetch reads and change
+        nothing in the store, so the settled hit is touched here: the KV
+        anchors of every page, each ALL_PAGES pool's objects of every page and
+        each TRAILING_PAGES pool's objects of its window ending at the last
+        page (the ones ``batch_get_v2`` reads). The store answers per key
+        whether it holds it anywhere; an empty answer (an older server, a
+        failed call) or a client without ``batch_touch_and_check`` leaves it to
+        ``batch_exists``.
+        """
+        if not keys:
+            return True
+        object_keys: List[str] = []
+        if not self._kv_anchor_is_logical:
+            object_keys.extend(self._anchor_keys(keys)[0])
+        for transfer in pool_transfers or []:
+            if transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+                trailing = max(1, len(transfer.keys) if transfer.keys else 1)
+                span = keys[max(0, len(keys) - trailing) :]
+            else:
+                span = keys
+            object_keys.extend(self._get_hybrid_page_component_keys(span, transfer)[0])
+        if not object_keys:
+            return True
+        touch_and_check = getattr(self.client, "batch_touch_and_check", None)
+        # Tail first: the store moves the last key to the recent end, so an
+        # eviction racing the read takes the hit's tail before its head.
+        object_keys.reverse()
+        stored = list(touch_and_check(object_keys)) if callable(touch_and_check) else []
+        if len(stored) != len(object_keys):
+            stored = list(self.client.batch_exists(object_keys))
+        return len(stored) == len(object_keys) and all(stored)
+
     def _batch_io_v2(self, transfers: List[PoolTransfer], is_set: bool) -> dict:
         """Unified per-pool zero-copy I/O. Returns {pool_name: per-page bools}."""
         results: dict = {}

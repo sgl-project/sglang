@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from queue import Empty, Queue
@@ -322,6 +323,12 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             self.storage.kv_rank_suffix = rank_suffix
             self.storage.mha_suffix = rank_suffix
             self._register_buffers()
+            self.touches_loads = True
+            if not callable(getattr(client, "batch_touch_and_check", None)):
+                logger.warning(
+                    "UMBP client has no batch_touch_and_check: a load is checked "
+                    "by lookup but not kept ahead of eviction (upgrade mori)."
+                )
             # Report the mode rather than asserting it in the text: the line is
             # what every acceptance check greps to prove the linker attached at
             # all, and it used to say "standalone_process" unconditionally, so
@@ -348,6 +355,12 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         self._offload_results: Queue[bool] = Queue()
         self._stats = {
             "lookup": 0,
+            "touch": 0,
+            # Chunks a lookup checked: an older server, or no touch and check.
+            "touch_lookup": 0,
+            "touch_lost": 0,
+            "touch_keys": 0,
+            "touch_seconds": 0.0,
             "load": 0,
             "offload": 0,
             # offload / offload_batches is the coalescing actually achieved.
@@ -473,6 +486,57 @@ class UMBPDirectLinker(UnifiedCacheLinker):
                 len(valid_pages),
             )
         return valid_pages
+
+    def touch_and_check(self, rid: str, transfers: list[PoolTransfer]) -> bool:
+        """Count exactly the objects the load of ``transfers`` will read as just
+        used; True when every one of them is still stored.
+
+        ``lookup`` probes every position of every pool and changes nothing in
+        the store, so this is what keeps a load's objects ahead of eviction
+        until it reads them. The store answers per key whether it holds it
+        anywhere; an empty answer (an older server, a failed call) or a client
+        without ``batch_touch_and_check`` leaves it to a lookup.
+        """
+        expanded = self.pool_group.resolve_transfers(
+            transfers, allow_partial=True, allow_missing_kv=True
+        )
+        object_keys: list[str] = []
+        for transfer in expanded:
+            keys, _ = self._object_keys_for_pages(list(transfer.keys or ()), transfer)
+            object_keys.extend(keys)
+        # Tail first: the store moves the last key to the recent end, so an
+        # eviction racing the load takes the hit's tail before its head.
+        object_keys.reverse()
+        client = self.storage.client
+        touch_and_check = getattr(client, "batch_touch_and_check", None)
+        started = time.perf_counter()
+        chunk_size = CHUNK_PAGES * self.num_layers
+        held = True
+        for start in range(0, len(object_keys), chunk_size):
+            chunk = object_keys[start : start + chunk_size]
+            stored = list(touch_and_check(chunk)) if callable(touch_and_check) else []
+            if len(stored) != len(chunk):
+                self._stats["touch_lookup"] += 1
+                stored = list(client.batch_exists(chunk))
+                if len(stored) != len(chunk):
+                    raise RuntimeError(
+                        f"UMBP exists result-size mismatch: expected={len(chunk)} "
+                        f"actual={len(stored)}."
+                    )
+            if not all(stored):
+                held = False
+                break
+        self._stats["touch"] += 1
+        self._stats["touch_keys"] += len(object_keys)
+        self._stats["touch_seconds"] += time.perf_counter() - started
+        if not held:
+            self._stats["touch_lost"] += 1
+            logger.debug(
+                "UMBP touch: an object of the load for rid=%s was evicted since "
+                "the lookup; the request is matched again",
+                rid,
+            )
+        return held
 
     def prefetch(self, transfers: list[PoolTransfer]) -> None:
         return None
