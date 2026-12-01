@@ -1983,7 +1983,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # padding
         self._pad_inputs_to_size(model_runner, num_tokens, bs)
         self.global_num_tokens_cpu = global_num_tokens
-        self.use_pin_memory = not _is_cpu
+        self.use_pin_memory = is_pin_memory_available(self.global_num_tokens_gpu.device)
         if _kernel_writes_metadata(self.global_num_tokens_gpu.device):
             # One kernel writes the padded counts in place: a pinned host-to-device
             # copy would queue on the copy engine behind bulk transfers and hold up
