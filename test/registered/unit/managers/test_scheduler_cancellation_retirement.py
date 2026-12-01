@@ -1,8 +1,11 @@
 """Cancellation receipts wait for real request resource and host-step retirement."""
 
+import base64
+import json
 import unittest
 from array import array
 from collections import deque
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -305,6 +308,27 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         self.assertEqual(self.outputs[-1][0].status, "unknown")
         self.assertFalse(req.finished())
         self.assertTrue(req.kv.holds_kv)
+
+    def test_retirement_wire_matches_rust_frontend_fixture(self):
+        from sglang.srt.rust_server.server import RustServer
+
+        fixture_path = (
+            Path(__file__).resolve().parents[4]
+            / "rust/sglang-server/testdata/cancellation_retirement_wire.json"
+        )
+        fixture = json.loads(fixture_path.read_text())
+        scheduler = self._scheduler()
+        scheduler.rust_server = RustServer(Mock(), http_port=0)
+        scheduler.rust_server.push_abort = Mock()
+        target = self._req(scheduler, "internal-rid", instance=None)
+        move([target], scheduler.waiting_queue)
+        request = msgpack_decode(base64.b64decode(fixture["rust_request"]))
+        scheduler.handle_cancellation_retirement(request)
+
+        self.assertTrue(target.kv.is_kv_released)
+        scheduler.rust_server.server.push_control_result.assert_called_once_with(
+            "corr", base64.b64decode(fixture["python_reply"])
+        )
 
     def test_retirement_ipc_separates_control_rid_from_target_rid(self):
         """Native control callers route receipts on a new RID, not the generation RID."""
@@ -610,7 +634,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         control = CancellationRetirementReq(
             rid="rust-control-corr",
             cancellation_id="rust-op-a",
-            request_instance_id=target.request_instance_id,
+            request_instance_id=target.rid,
             target_rid=target.rid,
         )
         scheduler.handle_cancellation_retirement(control)

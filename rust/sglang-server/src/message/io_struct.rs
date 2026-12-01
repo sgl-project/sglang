@@ -1196,6 +1196,37 @@ mod tests {
         assert!(CancellationRetirementOutput::decode(&bad_status).is_err());
     }
 
+    #[test]
+    fn retirement_wire_matches_python_scheduler_fixture() {
+        use base64::Engine as _;
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../testdata/cancellation_retirement_wire.json"
+        ))
+        .unwrap();
+        let decode = |key: &str| {
+            base64::engine::general_purpose::STANDARD
+                .decode(fixture[key].as_str().unwrap())
+                .unwrap()
+        };
+        let request = CancellationRetirementReq::new(
+            "corr".into(),
+            "rust-op".into(),
+            "internal-rid".into(),
+            Some("internal-rid".into()),
+        )
+        .encode()
+        .unwrap();
+        assert_eq!(request.as_ref(), decode("rust_request"));
+
+        let output = CancellationRetirementOutput::decode(&decode("python_reply")).unwrap();
+        assert_eq!(output.rid, "corr");
+        assert_eq!(output.cancellation_id, "rust-op");
+        assert_eq!(output.request_instance_id, "internal-rid");
+        assert_eq!(output.status, CancellationRetirementStatus::Retired);
+        assert!(output.reason.is_empty());
+    }
+
     /// `decode` reads an `AbortReq` back from its own wire bytes, tells
     /// another message apart by its tag, and refuses bytes of neither shape.
     #[test]
