@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 
 class VerifyAccept(msgspec.Struct):
-    """A verify's accept as `VerifyStep.commit` reads it, in one of two shapes:
+    """A verify's accept as `VerifyStep` reads it, in one of two shapes:
     `TreeAccept` and `ChainAccept`."""
 
     @property
@@ -38,9 +38,7 @@ class VerifyAccept(msgspec.Struct):
 
     def restrict_to_first_row(self, indices: torch.Tensor) -> None:
         """Cut the accept of each request in ``indices`` to its first token: the
-        first row's own distribution, so sampling stays exact. The verify ran the
-        full width and the cut follows the accept, unlike the cutoff
-        (``ChainAccept.cap_trim_lens``), which verifies fewer rows."""
+        first row's own distribution, so sampling stays exact."""
         raise NotImplementedError
 
     def compute_logprobs(
@@ -86,7 +84,7 @@ class ChainAccept(VerifyAccept):
     ``correct_len`` drafts match the target, ``bonus`` follows them, and the
     first ``commit_lens`` tokens of ``out_tokens`` [bs, width] commit:
     ``correct_len + 1``, or one for a request that ``restrict_to_first_row``
-    cuts. Out token (b, j) comes from verify row ``b * width + j``."""
+    cuts."""
 
     correct_len: torch.Tensor
     bonus: torch.Tensor
@@ -112,13 +110,16 @@ class ChainAccept(VerifyAccept):
         return positions < self.commit_lens[:, None]
 
     def accept_rows(self) -> torch.Tensor:
+        """Out token (b, j) comes from verify row ``b * width + j``."""
         return torch.arange(
             self.out_tokens.numel(), dtype=torch.int32, device=self.out_tokens.device
         ).view_as(self.out_tokens)
 
     def restrict_to_first_row(self, indices: torch.Tensor) -> None:
-        """Commits ``out_tokens[:, 0]``; ``correct_len`` stays whole: the
-        acceptance estimators read it. Replaces ``commit_lens``, ``bonus``, and
+        """Commits ``out_tokens[:, 0]``. The verify ran the full width and the
+        cut follows the accept, unlike the cutoff (``cap_trim_lens``), which
+        verifies fewer rows; ``correct_len`` stays whole: the acceptance
+        estimators read it. Replaces ``commit_lens``, ``bonus``, and
         ``new_seq_lens`` with new tensors: the accept's may be views of static
         graph or ring buffers."""
         cut = torch.zeros_like(self.commit_lens, dtype=torch.bool)

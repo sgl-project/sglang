@@ -1262,9 +1262,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         def accept_core(target_logits, info):
             nonlocal sampling_info, region_accept
             # After the stages, the accept and the reads after it take the info
-            # the watermark may have replaced. Without a stage run passes the
-            # batch's, which would replace a simulated greedy accept's stand-in
-            # (taken only without a stage).
+            # the watermark may have replaced. Without a stage, run passes the
+            # batch's info, which would replace a simulated greedy accept's
+            # stand-in (taken only without a stage).
             if verify.facts.edits_logits:
                 sampling_info = info
             if (
