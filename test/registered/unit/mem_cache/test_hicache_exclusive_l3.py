@@ -1397,6 +1397,35 @@ class _ExclusiveL3Suite:
             chain = self.cache.tree_core.get_hash_values(node)
             self.assertEqual(self._stored_pages(chain), 0)
 
+    def test_a_write_takes_its_whole_node_past_the_in_flight_threshold(self):
+        """The in-flight threshold admits writes, it does not cap them: a write starts
+        below it and pins its whole node; the next write waits for that write's ack."""
+        self._build(max_inflight_tokens=_SEQ // 2)
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        nodes = self._insert_seqs(_DEVICE_SEQS + 3)
+        chain0 = self.cache.tree_core.get_hash_values(nodes[0])
+        self.cc.storage_backend = _KeyedBackend(
+            self.cc.storage_backend, chain0, gate=gate
+        )
+        self.cache.check_hicache_events()
+        self.assertEqual(self._written_nodes(nodes), nodes[:1])
+        self.assertEqual(self.tracker.inflight_tokens, _SEQ)
+        # Only the written node is pinned: eviction takes the next one.
+        self.cache.evict_host(_SEQ)
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, _SEQ)
+        self.assertEqual(_match(self.cache, _seq(1)).host_hit_length, 0)
+        for _ in range(3):
+            self.cache.check_hicache_events()
+        self.assertEqual(self.writes.call_count, 1)
+        gate.set()
+        _tick_until(self.cache, lambda: self.writes.call_count == 2)
+        self._settle_writes()
+        # nodes[1] left the tree at the eviction; the writes are the other two.
+        live = [nodes[0], nodes[2]]
+        self.assertEqual(self._written_nodes(live), live)
+        self.assertEqual(self.tracker.inflight_tokens, 0)
+
     def test_writes_stop_at_the_reserve_of_stored_host_tokens(self):
         host_tokens = self._build(watermark=0.9).cache_controller.mem_pool_host.size
         # Fill host past the watermark; its 10% reserve holds two sequences.
