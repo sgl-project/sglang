@@ -282,8 +282,15 @@ def test_non_speculative_decode_keeps_default_operators(backend, graph, use_fia)
         patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
         patch.object(mod, "is_fia_nz", return_value=False),
         patch.object(mod, "torch_npu", npu_ops),
-        patch.object(
-            torch.ops.npu, "npu_fused_infer_attention_score", eager_fia, create=True
+        patch.multiple(
+            mod,
+            fused_infer_attention_score=eager_fia,
+            fused_infer_attention_score_v2=Mock(),
+            fused_infer_attention_score_get_max_workspace=Mock(return_value=0),
+            fused_infer_attention_score_out=graph_fia,
+            paged_attention=Mock(),
+            paged_attention_mla=paged_mla,
+            create=True,
         ),
     ):
         output = backend.forward_decode(
@@ -552,15 +559,10 @@ def test_merged_cache_preserves_split_views_and_page_boundary_writes(
     key = torch.arange(3 * 512, dtype=torch.float32).view(3, 1, 512).to(torch.bfloat16)
     rope = torch.arange(3 * 64, dtype=torch.float32).view(3, 1, 64).to(torch.bfloat16)
 
-    def scatter(destination, indices, updates):
+    def scatter(destination, indices, updates, *, impl):
         destination.index_copy_(0, indices.flatten().long(), updates)
 
-    with patch.object(
-        pool_mod,
-        "torch_npu",
-        SimpleNamespace(npu_scatter_nd_update_=scatter),
-        create=True,
-    ):
+    with patch.object(pool_mod, "scatter_nd_update_", scatter, create=True):
         pool.set_kv_buffer(SimpleNamespace(layer_id=0), locations, key, rope)
     combined = pool.get_combined_kv_buffer(0).view(-1, 1, 576)
     torch.testing.assert_close(combined[locations], torch.cat((key, rope), dim=-1))
