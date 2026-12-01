@@ -575,6 +575,8 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         )
         queue.kv_manager = SimpleNamespace(
             kv_args=SimpleNamespace(state_types=[], state_sub_pools=[]),
+            enable_deferred_decode_kv_release=True,
+            clear_deferred_abort_state=MagicMock(),
         )
         queue.tree_cache = MagicMock()
 
@@ -712,6 +714,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
 
     def test_failed_request_indices_stay_valid_after_priority_sort(self):
         failed_low = self._new_decode_req("failed-low", 1, failed=True)
+        failed_low.req.bootstrap_room = 7
         healthy_high = self._new_decode_req("healthy-high", 10)
         queue = self._new_queue([failed_low, healthy_high])
 
@@ -726,6 +729,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         queue.scheduler.output_streamer.stream_output.assert_called_once_with(
             [failed_low.req], failed_low.req.return_logprob
         )
+        queue.kv_manager.clear_deferred_abort_state.assert_called_once_with(7)
 
     def test_admission_without_radix_cache_charges_the_alloc_hook(self):
         """Bug regression: with the decode radix cache disabled, admission

@@ -79,7 +79,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.tree_cache = Mock()
         self.request_retirer = release_only_retirer(self.tree_cache)
         self.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
-        self.send_kv_chunk = Mock()
+        self.send_kv = Mock()
         self.disagg_prefill_bootstrap_queue = Mock()
         self.output_streamer = Mock()
         self.metrics_reporter = SimpleNamespace(report_prefill_stats=Mock())
@@ -154,7 +154,7 @@ def test_customized_info_failure_is_request_local(capacity, customized_info, err
         req.disagg_kv_sender.supports_host_tensor_indices = False
         req.disagg_kv_sender.get_max_transfer_tokens.return_value = None
 
-        scheduler._send_kv_chunk(req, last_chunk=True)
+        scheduler._send_kv(req, 1)
 
         if index == 0:
             assert isinstance(req.finished_reason, FINISH_ABORT)
@@ -180,7 +180,7 @@ def test_customized_info_failure_is_request_local(capacity, customized_info, err
         ),
         pytest.raises(RuntimeError, match="device failure"),
     ):
-        scheduler._send_kv_chunk(req, last_chunk=True)
+        scheduler._send_kv(req, 1)
 
 
 class TestPrefillCompleteResult(CustomTestCase):
