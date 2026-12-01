@@ -949,11 +949,22 @@ def test_pd_shutdown_capability_fails_closed(
                 enable_pd_role_switch=False,
             ),
         ),
+        patch.object(
+            config,
+            "get_serving",
+            return_value=SimpleNamespace(grpc_port=30001, admin_api_key="admin"),
+        ),
+        envs.SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC.override(True),
         envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.override(deferred),
     ):
-        assert config._supports_pd_shutdown_drain() is supported
+        assert config.supports_pd_shutdown_drain() is supported
+        with envs.SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC.override(False):
+            assert not config.supports_pd_shutdown_drain()
+        config.get_serving.return_value.admin_api_key = None
+        assert not config.supports_pd_shutdown_drain()
+        config.get_serving.return_value.admin_api_key = "admin"
         config.get_disagg.return_value.enable_pd_role_switch = True
-        assert not config._supports_pd_shutdown_drain()
+        assert not config.supports_pd_shutdown_drain()
 
 
 def test_pd_shutdown_waits_for_worker_cleanup_and_remembers_unproven_writes():

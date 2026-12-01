@@ -74,7 +74,7 @@ impl GrpcService {
     ) -> Self {
         Self {
             admin_key: server_args.api_keys.admin_api_key.clone(),
-            shutdown_enabled: environ::env_bool("SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC", false),
+            shutdown_enabled: server_args.native_shutdown_enabled,
             // P/D adds a local scheduler quiescence proof, not consensus
             // across PP stages. Unknown PP metadata also fails closed.
             shutdown_topology_supported: server_args.deployment_info.nnodes == 1

@@ -156,6 +156,8 @@ pub struct ServerArgs {
     /// next response event before ending with DEADLINE_EXCEEDED. `0` keeps
     /// the default, as the legacy gRPC bridge does.
     pub grpc_response_timeout_secs: u64,
+    /// Shutdown opt-in resolved by the Python launcher.
+    pub native_shutdown_enabled: bool,
     /// `--api-key` / `--admin-api-key`, enforced on the HTTP routes as
     /// Python's `add_api_key_middleware` enforces them.
     pub api_keys: ApiKeys,
@@ -348,6 +350,7 @@ impl ServerArgs {
         request_log,
         crash_dump,
         server_added_custom_params,
+        native_shutdown_enabled=false,
     ))]
     // The parameter list IS the schema; one keyword per field, all required.
     #[allow(clippy::too_many_arguments)]
@@ -415,6 +418,7 @@ impl ServerArgs {
         request_log: Option<RequestLogConfig>,
         crash_dump: bool,
         server_added_custom_params: Vec<String>,
+        native_shutdown_enabled: bool,
     ) -> Self {
         Self {
             model_path,
@@ -433,6 +437,7 @@ impl ServerArgs {
             http2,
             grpc_port,
             grpc_response_timeout_secs,
+            native_shutdown_enabled,
             api_keys: ApiKeys::new(api_key, admin_api_key),
             log_level,
             log_level_http,
@@ -506,6 +511,7 @@ impl Default for ServerArgs {
             http2: None,
             grpc_port: None,
             grpc_response_timeout_secs: DEFAULT_GRPC_RESPONSE_TIMEOUT_SECS,
+            native_shutdown_enabled: false,
             api_keys: ApiKeys::default(),
             log_level: "info".into(),
             log_level_http: None,

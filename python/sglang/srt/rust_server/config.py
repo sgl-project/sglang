@@ -63,14 +63,17 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _supports_pd_shutdown_drain() -> bool:
+def supports_pd_shutdown_drain() -> bool:
     """Only backends/configurations with a local transfer-quiescence proof.
     Unknown configurations keep their existing SIGTERM behavior and cannot
     opt into the native P/D Shutdown RPC through missing launch metadata.
     """
     parallel = get_parallel()
     return (
-        get_disagg().disaggregation_mode in ("prefill", "decode")
+        envs.SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC.get()
+        and get_serving().grpc_port is not None
+        and bool(get_serving().admin_api_key)
+        and get_disagg().disaggregation_mode in ("prefill", "decode")
         and parallel.nnodes == 1
         and parallel.tp_size == 1
         and parallel.pp_size == 1
@@ -117,7 +120,7 @@ def _build_server_args(
         "dp_size": get_parallel().num_dp_ranks,
         "tp_size": get_parallel().tp_size,
         "pp_size": get_parallel().pp_size,
-        "pd_shutdown_supported": _supports_pd_shutdown_drain(),
+        "pd_shutdown_supported": supports_pd_shutdown_drain(),
         "pd_role_switch_enabled": get_disagg().enable_pd_role_switch,
         "dp_rank": select_kv_publisher_dp_rank(
             get_parallel().attn_dp_size,
@@ -187,6 +190,7 @@ def _build_server_args(
         ),
         grpc_port=get_serving().grpc_port,
         grpc_response_timeout_secs=get_serving().grpc_response_timeout_secs,
+        native_shutdown_enabled=envs.SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC.get(),
         api_key=get_serving().api_key,
         admin_api_key=get_serving().admin_api_key,
         log_level=get_observability().log_level,

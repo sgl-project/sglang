@@ -394,7 +394,7 @@ from sglang.srt.observability.trace import process_tracing_init, trace_set_threa
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import load_plugins
-from sglang.srt.rust_server.config import _supports_pd_shutdown_drain
+from sglang.srt.rust_server.config import supports_pd_shutdown_drain
 from sglang.srt.rust_server.server import (
     RustServer,
     claim_sigterm_before_compiles,
@@ -2730,7 +2730,7 @@ class Scheduler(
         )
         # Prefill/Decode only: the native drain waits for a fresh idle report
         # that includes PD_HELD / DEFERRED (is_fully_idle skips those lists).
-        pd_serving = _supports_pd_shutdown_drain()
+        pd_serving = supports_pd_shutdown_drain()
         rust_server.install_sigterm_drain(
             notify=drain_notify_name(port_args.instance_id),
             hold_drain_end=self._holds_rust_drain_end(),

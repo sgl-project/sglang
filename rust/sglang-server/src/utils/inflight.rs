@@ -3,7 +3,7 @@
 //! both use it so `message` does not depend on `api_server`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tokio::sync::Notify;
 
@@ -11,6 +11,7 @@ use tokio::sync::Notify;
 #[derive(Default)]
 pub struct InFlightCount {
     count: AtomicUsize,
+    notify_on_empty: AtomicBool,
     /// Wakes drain waiters when the count or a related flag may have changed.
     pub changed: Notify,
 }
@@ -20,6 +21,10 @@ impl InFlightCount {
     pub fn track(self: &Arc<Self>) -> InFlight {
         self.count.fetch_add(1, Ordering::SeqCst);
         InFlight(self.clone())
+    }
+
+    pub fn notify_on_empty(&self) {
+        self.notify_on_empty.store(true, Ordering::SeqCst);
     }
 
     pub fn get(&self) -> usize {
@@ -40,7 +45,9 @@ impl std::fmt::Debug for InFlight {
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        if self.0.count.fetch_sub(1, Ordering::SeqCst) == 1 {
+        if self.0.count.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.0.notify_on_empty.load(Ordering::SeqCst)
+        {
             self.0.changed.notify_waiters();
         }
     }
