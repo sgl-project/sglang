@@ -1,4 +1,6 @@
 name: Nightly Test (NPU)
+# TEMP (validation only): validate the PR #1529 Ascend backport (same product
+# diff as #53732) on B060, with lower DSV4 accuracy memory and 128/512 buckets.
 on:
   schedule:
     - cron: '0 16 * * *'  # Execute at 0:00 a.m. Beijing Time every day
