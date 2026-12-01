@@ -86,7 +86,7 @@ class NPUDecodeContextParallelMetadata(DecodeContextParallelMetadata):
     packed_write_planned: bool = False
     # DcpPackedReadPlan for this forward, owned by dcp_packed_read_plan below.
     # None = packed read not applicable.
-    packed_read_plan: Optional[object] = None
+    packed_read_plan: Optional[DcpPackedReadPlan] = None
     # True once packed_read_plan has been computed for this forward.
     packed_read_plan_done: bool = False
     # Cached rank-major kv lens for the packed read; see dcp_packed_kv_lens.
@@ -355,16 +355,15 @@ def _dsa_kv_store_is_fp8() -> bool:
     """Whether the active DSA KV pool stores FP8 (``dsa_kv_cache_store_fp8`` /
     MXFP8). The packed single-record read does not support it: under the FP8
     store ``get_mla_kv_buffer`` returns the packed uint8 view with ``rope=None``,
-    which the packed path's ``_pad_dcp_packed_send`` cannot consume. Defensive:
-    the forward context is not always up (a plan probe can run before a forward),
-    so a missing context means "not FP8" and the other refusals still apply.
+    which the packed path's ``_pad_dcp_packed_send`` cannot consume. A plan probe
+    can run outside a forward; that means "not FP8" and the other refusals apply.
     """
-    try:
-        from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+    from sglang.srt.model_executor.forward_context import (
+        get_token_to_kv_pool,
+        has_forward_context,
+    )
 
-        return bool(getattr(get_token_to_kv_pool(), "dsa_kv_cache_store_fp8", False))
-    except Exception:
-        return False
+    return has_forward_context() and get_token_to_kv_pool().dsa_kv_cache_store_fp8
 
 
 def dcp_packed_read_plan(
