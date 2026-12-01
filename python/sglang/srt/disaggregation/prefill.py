@@ -1782,6 +1782,7 @@ class SchedulerDisaggregationPrefillMixin:
         cache under prefill_complete, so it holds no prefix. Finalize's second
         checkpoint is not needed: no prefill cache here is write-through, so the
         result's checkpoint already published this KV."""
+        req.disagg_kv_sender.hold_sends()
         self.disagg_prefill_bootstrap_queue.init_sender(req, decode_prefix_len=0)
         self.send_kv_chunk(req, last_chunk=True)
         req.last_kv_chunk_armed = True

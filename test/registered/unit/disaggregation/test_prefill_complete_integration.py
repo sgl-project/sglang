@@ -721,7 +721,7 @@ class TestAllocationIntegration(CustomTestCase):
         [(chunk, thread)] = puts
         self.assertTrue(chunk.is_last_chunk)
         self.assertIs(thread, threading.current_thread())
-        self.prefill._queue_held_chunks(1)
+        self.prefill.start_held_sends(1)
         self.assertEqual(len(puts), 1)
 
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
