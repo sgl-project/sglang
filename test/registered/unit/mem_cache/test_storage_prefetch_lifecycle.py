@@ -12,7 +12,8 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.managers.schedule_batch import ReqKvInfo, split_cached_prefix_by_tier
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.schedule_batch import split_cached_prefix_by_tier
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     InitLoadBackParams,
@@ -34,13 +35,14 @@ from sglang.srt.mem_cache.unified_radix_cache import (
 )
 from sglang.srt.mem_cache.utils import get_hash_str
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import fork_ranks
 from sglang.test.tree_slots import index_slots
 
 
 def _window_hit(req):
     """The one window's ``Req.window_host_hit_lengths`` entry, read off a
     stand-in request."""
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
     return max(Req.window_host_hit_lengths.fget(req).values(), default=0)
 
@@ -435,10 +437,8 @@ class TestStoragePrefetchTimeout(unittest.TestCase):
         prefetch sets; the next tick's ready-count sync fails loud on both
         ranks before the vote could be issued with mismatched lengths."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            torch.multiprocessing.spawn(
-                _two_rank_divergent_live_sets,
-                args=(f"{tmpdir}/gloo",),
-                nprocs=2,
+            fork_ranks(
+                _two_rank_divergent_live_sets, args=(f"{tmpdir}/gloo",), nprocs=2
             )
 
 
