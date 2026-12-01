@@ -120,8 +120,6 @@ When `--attention-backend` is not set, SGLang picks a deterministic backend for 
 - **AMD ROCm**: `triton`
 - **Intel XPU**: `intel_xpu`
 
-On AMD gfx950, `--prefill-attention-backend aiter` and `--decode-attention-backend aiter` are also accepted with deterministic inference, for non-MLA models without speculative decoding; AITER prefill additionally requires a bf16 KV cache.
-
 ### Example Configurations
 
 #### Qwen3-8B
