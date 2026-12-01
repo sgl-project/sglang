@@ -1390,6 +1390,26 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     def register_mapping(self, full_to_swa_index_mapping: torch.Tensor):
         self.full_to_swa_index_mapping = full_to_swa_index_mapping
 
+    def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
+        """Speculative accept-move (generic drafters: NGRAM / EAGLE / ...).
+
+        Not implemented for this layout: rows span the SWA pool plus the
+        c4/c128 compressed state sub-pools and the DSA indexer, whose
+        index spaces a token-id pair does not describe. The DSpark path
+        does its own accept handling, so nothing on main reaches here
+        today except a generic drafter allowed past the arch gates —
+        which then dies with a bare AttributeError deep in
+        move_accept_tokens_to_target_kvcache on its first verify step
+        (issue #54347). Fail here with that context instead.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement move_kv_cache: the "
+            "compressed c4/c128 sub-pools, the SWA ring and the DSA indexer "
+            "have no generic speculative accept-move yet. Only DSpark-style "
+            "paths with their own accept handling are supported on this KV "
+            "layout; see https://github.com/sgl-project/sglang/issues/54347"
+        )
+
     def get_ring_size(self, compress_ratio: int) -> int:
         return resolve_compress_state_ring_size(compress_ratio)
 

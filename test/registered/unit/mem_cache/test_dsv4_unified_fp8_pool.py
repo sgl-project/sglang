@@ -312,5 +312,25 @@ class TestUnifiedKvPoolFollowsCtorFp8(CustomTestCase):
         self.assertEqual(rope.shape[1], ROPE_DIM)
 
 
+class TestDsv4GenericAcceptMoveIsExplicit(CustomTestCase):
+    """A generic drafter (NGRAM / EAGLE) allowed past the arch gates reaches
+    move_accept_tokens_to_target_kvcache on its first verify step, which calls
+    get_kvcache().move_kv_cache(tgt, src) unconditionally. Before the explicit
+    declaration this pool answered with a bare AttributeError deep in
+    spec_utils (issue #54347); it must instead refuse with a
+    NotImplementedError that names the pool and the unsupported layout."""
+
+    def test_move_kv_cache_names_pool_and_layout(self):
+        pool = DeepSeekV4TokenToKVPool.__new__(DeepSeekV4TokenToKVPool)
+        with self.assertRaises(NotImplementedError) as ctx:
+            pool.move_kv_cache(
+                torch.arange(4, dtype=torch.int64), torch.arange(4, dtype=torch.int64)
+            )
+        message = str(ctx.exception)
+        self.assertIn("DeepSeekV4TokenToKVPool", message)
+        self.assertIn("move_kv_cache", message)
+        self.assertIn("54347", message)
+
+
 if __name__ == "__main__":
     unittest.main()
