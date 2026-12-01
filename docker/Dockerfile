@@ -66,6 +66,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && /opt/sglang/bin/python -VV
 ENV PATH="/opt/sglang/bin:${PATH}"
 
+# Every later uv pip install resolves within the package versions the GLM-5.3
+# release runs were validated on (docker/release-constraints.txt).
+COPY docker/release-constraints.txt /opt/release-constraints.txt
+ENV UV_CONSTRAINT=/opt/release-constraints.txt
+
 # Install system dependencies (organized by category for better caching)
 RUN --mount=type=cache,target=/var/cache/apt,id=base-apt \
     apt-get update && apt-get install -y --no-install-recommends \
@@ -324,6 +329,53 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     fi
 
 ########################################################
+# PARALLEL STAGE 3b: AI Dynamo wheels (ai-dynamo, ai-dynamo-runtime) from a pinned commit
+########################################################
+FROM torch_deps AS dynamo_wheels
+
+ARG TARGETARCH
+ARG DYNAMO_REPO="https://github.com/nvjullin/dynamo.git"
+ARG DYNAMO_REF=65f27249241b84c61072486129683efbf40ed9e7
+# The ai-dynamo-runtime features of Dynamo's own wheel build, without media-ffmpeg.
+ARG DYNAMO_RUNTIME_FEATURES="kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,nvtx"
+ARG PROTOC_VERSION=25.3
+
+RUN --mount=type=cache,target=/var/cache/apt,id=dynamo-apt \
+    apt-get update && apt-get install -y --no-install-recommends \
+        clang libclang-dev pkg-config libssl-dev zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+           amd64) PROTOC_ARCH=x86_64 ;; \
+           arm64) PROTOC_ARCH=aarch_64 ;; \
+           *) echo "Unsupported architecture for protoc" && exit 1 ;; \
+       esac \
+    && curl -fsSL -o /tmp/protoc.zip \
+        "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-${PROTOC_ARCH}.zip" \
+    && unzip -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*' \
+    && rm /tmp/protoc.zip \
+    && protoc --version
+
+RUN git init -q /dynamo \
+    && cd /dynamo \
+    && git remote add origin "${DYNAMO_REPO}" \
+    && git fetch -q --depth=1 origin "${DYNAMO_REF}" \
+    && git checkout -q FETCH_HEAD
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/root/.cargo/git \
+    export PROTOC=/usr/local/bin/protoc \
+    && cd /dynamo \
+    && rustup toolchain install --profile minimal \
+        "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" \
+    && uv build --wheel --out-dir /wheels \
+    && uv pip install "maturin[patchelf]>=1.0,<2.0" \
+    && cd /dynamo/lib/bindings/python \
+    && maturin build --release --features "${DYNAMO_RUNTIME_FEATURES}" \
+        --interpreter /opt/sglang/bin/python --out /wheels \
+    && ls -la /wheels
+
+########################################################
 # PARALLEL STAGE 4: Dev Tools Builder (starts from base)
 ########################################################
 FROM base AS devtools_builder
@@ -508,9 +560,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
        esac \
     && rm -rf /tmp/mscclpp
 
-# Install essential Python packages (use constraints to prevent conflicts)
+# Install essential Python packages (use constraints to prevent conflicts).
+# An explicit -c replaces UV_CONSTRAINT instead of adding to it, so pass both. typeguard is left out here: the
+# validated set pairs inflect 7.6.0 (needs typeguard>=4.0.1) with typeguard 2.13.3, which no single solve accepts.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install -c /sgl-workspace/constraints.txt \
+    grep -v -i '^typeguard==' "${UV_CONSTRAINT}" > /tmp/release-constraints-tools.txt \
+    && uv pip install -c /sgl-workspace/constraints.txt -c /tmp/release-constraints-tools.txt \
     datamodel_code_generator \
     pre-commit \
     pytest \
@@ -526,7 +581,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     matplotlib \
     tabulate \
     termplotlib \
-    "runai-model-streamer[s3,gcs,azure]>=0.15.7"
+    "runai-model-streamer[s3,gcs,azure]>=0.15.7" \
+    && rm /tmp/release-constraints-tools.txt
 
 # DeepEP needs SGL_NCCL_VERSION at runtime even if torch pins another version;
 # install it after the constrained dependency solve so the solve cannot revert it.
@@ -541,10 +597,13 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install nixl nixl-cu13 --no-deps \
     && uv pip install "cuda-python>=13,<14"
 
-# Install the latest available AI Dynamo prerelease from NVIDIA's package index.
+# AI Dynamo from the wheels of the pinned commit (dynamo_wheels stage).
+COPY --from=dynamo_wheels /wheels /tmp/dynamo-wheels
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --prerelease=allow --index-strategy unsafe-best-match \
-        --extra-index-url https://pypi.nvidia.com/ ai-dynamo
+    uv pip install --index-strategy unsafe-best-match \
+        --extra-index-url https://pypi.nvidia.com/ \
+        /tmp/dynamo-wheels/ai_dynamo_runtime-*.whl /tmp/dynamo-wheels/ai_dynamo-*.whl \
+    && rm -rf /tmp/dynamo-wheels
 
 # Install the AWS EFA userspace for NIXL's LIBFABRIC backend, Mooncake's EFA
 # transport and NCCL over aws-ofi-nccl.
@@ -556,6 +615,25 @@ RUN --mount=type=bind,source=scripts/install_efa.sh,target=/tmp/install_efa.sh \
 # ldconfig, which puts the distro libfabric first in the cache.
 ENV LD_LIBRARY_PATH="/opt/amazon/efa/lib:${LD_LIBRARY_PATH}" \
     PATH="/opt/amazon/efa/bin:${PATH}"
+
+# CUDA 13.5 forward-compatible user-mode driver (validated: 620.70.06), first on the
+# library path, so processes run the 13.5 driver API on hosts with a 580.x kernel driver.
+# It is NVIDIA driver software under the NVIDIA driver license; set
+# ENABLE_CUDA_COMPAT=0 to build without it.
+ARG ENABLE_CUDA_COMPAT=1
+ARG CUDA_COMPAT_PACKAGE=cuda-compat-13-5
+ARG CUDA_COMPAT_VERSION=620.70.06-1ubuntu1
+RUN --mount=type=cache,target=/var/cache/apt,id=framework-apt \
+    if [ "${ENABLE_CUDA_COMPAT}" = "1" ]; then \
+        apt-get update \
+        && apt-get install -y --no-install-recommends \
+            "${CUDA_COMPAT_PACKAGE}=${CUDA_COMPAT_VERSION}" \
+        && rm -rf /var/lib/apt/lists/* \
+        && ls /usr/local/cuda-13.5/compat/libcuda.so.1; \
+    else \
+        mkdir -p /usr/local/cuda-13.5/compat; \
+    fi
+ENV LD_LIBRARY_PATH="/usr/local/cuda-13.5/compat:${LD_LIBRARY_PATH}"
 
 # Add yank script
 COPY --chown=root:root --chmod=755 docker/configs/yank /usr/local/bin/yank
@@ -576,8 +654,10 @@ COPY docker/configs/.zshrc /root/.zshrc
 # libsqlite3-0:    CVE-2025-{6965,7709}
 # libtasn1-6:      CVE-2025-13151
 # dpkg:            CVE-2025-6297
+# pillow is pinned here to the validated 13.0.0 rather than in docker/release-constraints.txt,
+# since the dependency solve above requires pillow<13.
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --upgrade "urllib3>=2.6.3" "pillow>=12.1.1"
+    uv pip install --upgrade "urllib3>=2.6.3" "pillow==13.0.0"
 RUN --mount=type=cache,target=/var/cache/apt,id=framework-apt \
     apt-get update && apt-get install -y --only-upgrade \
     binutils binutils-common binutils-x86-64-linux-gnu libbinutils \
@@ -596,18 +676,24 @@ RUN --mount=type=cache,target=/var/cache/apt,id=framework-apt \
 FROM scratch AS local_src
 COPY . /src
 
-# A Git ADD resolves main before cache lookup, unlike RUN git clone. Select the
-# empty stage when disabled so those builds do not need access to the Mega repo.
+# Select the empty stage when disabled so those builds do not need access to the Mega repo.
 FROM scratch AS mega_source_0
 WORKDIR /src
 
-FROM scratch AS mega_source_1
-ARG SGL_NVIDIA_MEGA_REPO="https://github.com/sgl-project/sgl-nvidia-mega.git"
-# Keep the legacy commit argument as a fallback for existing build scripts.
-ARG SGL_NVIDIA_MEGA_COMMIT
-# Explicit REF takes precedence; otherwise use the legacy commit or main.
-ARG SGL_NVIDIA_MEGA_REF=${SGL_NVIDIA_MEGA_COMMIT:-main}
-ADD --keep-git-dir=true ${SGL_NVIDIA_MEGA_REPO}#${SGL_NVIDIA_MEGA_REF} /src/
+# The GLM-5.3 release builds Mega from the commit pinned in docker/mega-release-ref.txt,
+# fetched from GLM53_MEGA_REPO. The SGL_NVIDIA_MEGA_* arguments CI passes are not used,
+# so every build of this branch gets the pinned Mega.
+FROM base AS mega_source_1
+ARG GLM53_MEGA_REPO="https://github.com/nvjullin/sgl-nvidia-mega.git"
+COPY docker/mega-release-ref.txt /tmp/mega-release-ref.txt
+RUN ref="$(tr -d '[:space:]' < /tmp/mega-release-ref.txt)" \
+    && { echo "${ref}" | grep -Eq '^[0-9a-f]{40}$' \
+         || { echo "docker/mega-release-ref.txt must hold a 40-character SHA" && exit 1; }; } \
+    && git init -q /src \
+    && cd /src \
+    && git remote add origin "${GLM53_MEGA_REPO}" \
+    && git fetch -q --depth=1 origin "${ref}" \
+    && git checkout -q FETCH_HEAD
 
 FROM mega_source_${ENABLE_SGL_NVIDIA_MEGA} AS mega_source
 
@@ -691,6 +777,10 @@ RUN --mount=type=bind,from=mega_source,source=/src,target=/tmp/mega-src \
         && cd / \
         && python3 -c "from importlib.metadata import entry_points; assert any(e.name == 'nvidia_megakernel' for e in entry_points(group='sglang.srt.plugins')), 'sgl-nvidia-mega plugin not registered'"; \
     fi
+
+# The release pins constrain this build only. uv reads an empty UV_CONSTRAINT as no constraint file, so uv calls
+# at runtime (e.g. a benchmark client creating its own venv) resolve freely.
+ENV UV_CONSTRAINT=
 
 # Set workspace directory
 WORKDIR /sgl-workspace/sglang
