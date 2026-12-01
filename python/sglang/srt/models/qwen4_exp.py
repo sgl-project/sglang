@@ -110,6 +110,7 @@ from sglang.srt.utils import get_bool_env_var, is_hip, logger
 
 from sglang.kernels.ops.pdl_small import ENABLED as _PDL_SMALL
 from sglang.srt.models import qwen4_exp_ple_gather as _ple_gather
+from sglang.srt.models import qwen4_exp_ple_codec as _ple_codec
 
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
 
@@ -121,12 +122,65 @@ _Q38_ATTN_GATE_V2 = get_bool_env_var("Q38_ATTN_GATE_V2", "False")
 _Q38_QSA_PDL_INDEX = get_bool_env_var("Q38_QSA_PDL_INDEX", "False")
 _Q38_QSA_KV_PRESTORE = get_bool_env_var("SGLANG_QSA_QPF_KV_PRESTORE", "False")
 _Q38_MK_MTP = get_bool_env_var("SGLANG_Q38C_MK_MTP", "False")
+# K14: in the MTP draft extend, only each request's last accepted row (select_index) feeds the
+# lm_head and the next draft step; the rows after attention run on those rows only.
+_K14_EXTEND_PRUNE = get_bool_env_var("SGLANG_K14_DRAFT_EXTEND_PRUNE", "False")
+_K14_LOGGED: set = set()
 # SGLANG_QSA_PREFILL_TOPK_BRIDGE_DIRECT: see qsa_indexer.prefill_topk_output (read there too).
 _QSA_TOPK_BRIDGE_DIRECT = get_bool_env_var("SGLANG_QSA_PREFILL_TOPK_BRIDGE_DIRECT", "False")
 _QSA_TOPK_BRIDGE_LOGGED = [False]
 # SGLANG_PLE_PREFILL_FUSED_GATE: the prefill PLE gate after its reduction (scale, signed sqrt,
 # sigmoid, broadcast multiply by value) as one kernel (kernels/ops/elementwise/qwen4_gate.py).
 _PLE_PREFILL_FUSED_GATE = get_bool_env_var("SGLANG_PLE_PREFILL_FUSED_GATE", "False")
+# K46 (SGLANG_K46_PLE_TAIL): the breakable prefill PLE tail -- `gated_value + conv_output`, torch.where(valid),
+# _pad_token_rows and the caller's torch.add(hidden, ., out=) -- as one pass with every BF16 rounding kept (bitwise).
+_K46_PLE_TAIL = get_bool_env_var("SGLANG_K46_PLE_TAIL", "False")
+_K46_PLE_TAIL_LOGGED = [False]
+
+
+@triton.jit
+def _k46_ple_tail_kernel(h_ptr, gv_ptr, conv_ptr, valid_ptr, out_ptr, live_rows,
+                         N: tl.constexpr, BLOCK: tl.constexpr, HAS_VALID: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    m = cols < N
+    h = tl.load(h_ptr + row * N + cols, mask=m, other=0.0).to(tl.float32)
+    live = row < live_rows
+    if HAS_VALID:
+        live = live & (tl.load(valid_ptr + row, mask=row < live_rows, other=0) != 0)
+    lm = m & live
+    g = tl.load(gv_ptr + row * N + cols, mask=lm, other=0.0).to(tl.float32)
+    c = tl.load(conv_ptr + row * N + cols, mask=lm, other=0.0).to(tl.float32)
+    s = (g + c).to(tl.bfloat16).to(tl.float32)
+    s = tl.where(lm, s, 0.0)
+    tl.store(out_ptr + row * N + cols, (h + s).to(tl.bfloat16), mask=m)
+
+
+def _k46_ple_tail(full_hidden, gated_value, conv_output, valid, out, batch) -> bool:
+    """out = full_hidden + pad(where(valid, gated_value + conv_output, 0)); False (nothing launched) off-contract."""
+    total = full_hidden.shape[0]
+    live = gated_value.shape[0]
+    if not (
+        full_hidden.dim() == 2 and out.shape == full_hidden.shape
+        and gated_value.dim() == 2 and conv_output.shape == gated_value.shape
+        and gated_value.shape[1] == full_hidden.shape[1] and live <= total
+        and batch.physical_tokens == total
+        and all(t.dtype == torch.bfloat16 and t.is_cuda and t.is_contiguous()
+                for t in (full_hidden, gated_value, conv_output, out))
+        and (valid is None or (valid.dtype == torch.bool and valid.shape == (live,) and valid.is_contiguous()))
+    ):
+        return False
+    if total:
+        n = full_hidden.shape[1]
+        _k46_ple_tail_kernel[(total, triton.cdiv(n, 4096))](
+            full_hidden, gated_value, conv_output,
+            valid.view(torch.uint8) if valid is not None else full_hidden, out, live,
+            N=n, BLOCK=4096, HAS_VALID=valid is not None, num_warps=8,
+        )
+    if not _K46_PLE_TAIL_LOGGED[0]:
+        _K46_PLE_TAIL_LOGGED[0] = True
+        logger.info("K46 PLE tail fused: first call live=%d total=%d valid=%s", live, total, valid is not None)
+    return True
 # Opt-in, read once: target-verify PLE layout in one launch at any batch.
 _Q38_PLE_VERIFY_PREPARE_BATCHED = get_bool_env_var(
     "SGLANG_ENABLE_Q38_PLE_VERIFY_PREPARE_BATCHED", "False"
@@ -290,6 +344,16 @@ def _breakable_ple_forward(ple, hidden_states, batch, output):
         output.copy_(hidden_states)
         return
     # PLE pads its output to the token bucket after applying the live layout.
+    if _K46_PLE_TAIL:
+        embedding = ple(
+            hidden_states=hidden_states,
+            forward_batch=forward_batch,
+            batch=batch.batch,
+            k46_residual_out=output,
+        )
+        if embedding is not None:
+            torch.add(hidden_states, embedding, out=output)
+        return
     torch.add(
         hidden_states,
         ple(
@@ -1169,6 +1233,8 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
         del embedding.weight
         self._block_d = triton.next_power_of_2(self.embedding_dim)
+        # SGLANG_PLE_COMPRESS: set after loading (qwen4_exp_ple_codec); the table is then a stub.
+        self._ple_codec = None
 
     def allocate_output(
         self, shape: Tuple[int, ...], device: torch.device
@@ -1202,6 +1268,15 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
 
         flat_ids = input_ids.reshape(-1).long()
         if flat_ids.numel():
+            if self._ple_codec is not None:
+                self._ple_codec.gather(
+                    flat_ids,
+                    output,
+                    self.shard_indices.org_vocab_start_index,
+                    self.shard_indices.org_vocab_end_index,
+                    pdl=_PDL_SMALL,
+                )
+                return output
             if self._file_prefetcher is not None:
                 self._file_prefetcher.enqueue(
                     flat_ids,
@@ -1616,7 +1691,9 @@ class Qwen4ExpPLELayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         batch: _PLEBatch,
-    ) -> torch.Tensor:
+        k46_residual_out: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        full_hidden = hidden_states
         hidden_states = hidden_states[: batch.processed_tokens]
         if self._prefetch_state is not None:
             embeddings = self._consume_prefetched_embeddings(forward_batch)
@@ -1712,6 +1789,15 @@ class Qwen4ExpPLELayer(nn.Module):
             forward_batch,
             batch,
         )
+        if k46_residual_out is not None and _k46_ple_tail(
+            full_hidden,
+            gated_value,
+            conv_output,
+            None if batch.use_decode_fast_path else batch.valid_tokens,
+            k46_residual_out,
+            batch,
+        ):
+            return None
         output = gated_value + conv_output
         if not batch.use_decode_fast_path:
             output = torch.where(
@@ -1884,19 +1970,20 @@ class Qwen4ExpLayerExtensionMixin:
             use_mix=True,
             use_combine=True,
         )
+        self._hc_state = GatedResidualState(
+            expand=self._widen_streams,
+            attn_mix=self._attn_mix,
+            ffn_mix=self._ffn_mix,
+            attn_combine=self._attn_combine,
+            ffn_combine=self._ffn_combine,
+            # The PLE embedding is computed for every row.
+            attn_reads_every_row=_has_ple(layer_id, config),
+            **self._combines_owing_sum(),
+        )
         self.attn_boundary, self.ffn_boundary = _build_qwen4_exp_stages(
             config,
             layer_id,
-            GatedResidualState(
-                expand=self._widen_streams,
-                attn_mix=self._attn_mix,
-                ffn_mix=self._ffn_mix,
-                attn_combine=self._attn_combine,
-                ffn_combine=self._ffn_combine,
-                # The PLE embedding is computed for every row.
-                attn_reads_every_row=_has_ple(layer_id, config),
-                **self._combines_owing_sum(),
-            ).residual_ops(),
+            self._hc_state.residual_ops(),
             linear_attention=linear_attention,
         )
 
@@ -2577,6 +2664,13 @@ class Qwen4ExpAttentionDecoderLayer(
         gate_applied = False
         if isinstance(attn_output, tuple):
             attn_output, gate_applied = attn_output
+        if (
+            gate is not None
+            and getattr(forward_batch, "_k14_attn_selected", False)
+            and attn_output.shape[0] != gate.shape[0]
+        ):
+            # K14: the backend attended only the select_index rows (SGLANG_K14_DRAFT_EXTEND_SELECT_ATTN).
+            gate = gate.index_select(0, forward_batch.spec_info.select_index.to(torch.int64))
         if gate is not None and not gate_applied:
             if attn_output.is_cuda:
                 # The strided 3D gate view feeds the kernel directly, so the
@@ -2605,9 +2699,52 @@ class Qwen4ExpAttentionDecoderLayer(
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
             )
+            if _K14_EXTEND_PRUNE and self._q38_mtp_is_nextn:
+                hidden_states = self._k14_keep_selected_rows(hidden_states, forward_batch)
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         return self._run_ffn_stage(hidden_states, forward_batch)
+
+    def _k14_keep_selected_rows(self, hidden_states, forward_batch):
+        """MTP draft extend: keep the attention output and the streams of the rows
+        select_index names (K/V of every row are already written); the model's
+        caller then skips its own select_index gather (forward_batch._k14_pruned)."""
+        spec_info = forward_batch.spec_info
+        select = getattr(spec_info, "select_index", None)
+        stream = forward_batch.residual_stream
+        state = self._hc_state
+        rows = stream.residual.shape[0] if stream is not None and stream.residual is not None else -1
+        selected = getattr(forward_batch, "_k14_attn_selected", False)
+        if (
+            not forward_batch.forward_mode.is_draft_extend_v2()
+            or select is None
+            or getattr(forward_batch, "_q38_full_tail", False)
+            or not isinstance(hidden_states, torch.Tensor)
+            or select.numel() >= rows
+            or hidden_states.shape[0] != (select.numel() if selected else rows)
+            or stream is None
+            or stream.pending is not None
+            or stream.transport is not None
+            or stream.residual is None
+            or stream.residual.shape[0] != rows
+            or state.normed is None
+            or state.normed.shape[0] != rows
+            # Gate partials exist only at <= 128 rows (macro / side-stream gate); keep those batches stock.
+            or state.gate_partials is not None
+            or self._hc_norms is None
+            or self._hc_norms.attn_input is not None
+        ):
+            if selected:
+                raise RuntimeError("K14: select_index-row attention without the matching stream gather")
+            return hidden_states
+        select = select.to(torch.int64)
+        stream.residual = stream.residual.index_select(0, select)
+        state.normed = state.normed.index_select(0, select)
+        forward_batch._k14_pruned = True
+        if rows not in _K14_LOGGED:  # once per row count, at graph capture
+            _K14_LOGGED.add(rows)
+            logger.info("K14 draft-extend prune engaged rows=%d kept=%d attn_selected=%s", rows, select.numel(), selected)
+        return hidden_states if selected else hidden_states.index_select(0, select)
 
 
 ALL_DECODER_LAYER_TYPES = {
@@ -3317,6 +3454,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
     def precompile_kernels_after_loading(self) -> None:
         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics
+
+        _ple_codec.compress_offloaded_tables(self, Qwen4ExpPinnedHostEmbedding)
 
         if precompile_splitk_tactics():
             logger.info("Precompiled BF16 split-K GEMM tactics for Qwen4-Exp")
