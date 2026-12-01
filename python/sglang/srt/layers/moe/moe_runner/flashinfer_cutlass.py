@@ -153,9 +153,9 @@ class FlashInferCutlassMxfp4MoeQuantInfo(MoeQuantInfo):
     # GPT-OSS pads its input hidden dim up to the (pre-padded) loaded weight
     # width and trims the output back. DSv4 leaves this as ``None`` (no pad).
     padded_hidden: Optional[int] = None
-    # SM90 W4A16 shares this dtype across both GEMM outputs and the expert
-    # sum; the activation between GEMMs still writes BF16.
-    output_dtype: Optional[torch.dtype] = None
+    # A TP8-shaped logical shard of the DSv4.1 expert's intermediate dimension.
+    # Its weights are already split/repacked; the physical EP placement is unchanged.
+    tp_alignment_rank: Optional[int] = None
 
 
 def _flashinfer_cutlass_fused_moe():
@@ -494,9 +494,7 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
 
     x = dispatch_output.hidden_states
     if x.shape[0] == 0:
-        return StandardCombineInput(
-            hidden_states=x.to(quant_info.output_dtype or x.dtype)
-        )
+        return StandardCombineInput(hidden_states=x)
 
     flashinfer_cutlass_fused_moe, ActivationType = _flashinfer_cutlass_fused_moe()
 
@@ -578,7 +576,7 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
         ]
 
     out_hidden = padded_hidden if do_pad else origin_hidden
-    output_dtype = quant_info.output_dtype or torch.bfloat16
+    output_dtype = torch.bfloat16
     # FlashInfer 0.6.17 intentionally reverted the Humming API. Do not pass the
     # new keyword at all on the existing W4A16/MXFP8 paths, so those paths keep
     # working with SGLang's currently pinned release.
@@ -602,8 +600,14 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
         swiglu_alpha=quant_info.swiglu_alpha,
         swiglu_beta=quant_info.swiglu_beta,
         swiglu_limit=quant_info.swiglu_limit,
-        tp_size=runner_config.moe_tp_size,
-        tp_rank=runner_config.moe_tp_rank,
+        tp_size=(
+            2 if quant_info.tp_alignment_rank is not None else runner_config.moe_tp_size
+        ),
+        tp_rank=(
+            quant_info.tp_alignment_rank
+            if quant_info.tp_alignment_rank is not None
+            else runner_config.moe_tp_rank
+        ),
         ep_size=runner_config.moe_ep_size,
         ep_rank=runner_config.moe_ep_rank,
         use_w4_group_scaling=not use_mxfp8_act_scaling,
@@ -615,7 +619,11 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
         ),
         tune_max_num_tokens=_cutlass_moe_tune_max_num_tokens(x.shape[0]),
         output=out,
-        use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
+        use_fused_finalize=(
+            False
+            if quant_info.tp_alignment_rank is not None
+            else envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get()
+        ),
         **humming_kwargs,
     )
 

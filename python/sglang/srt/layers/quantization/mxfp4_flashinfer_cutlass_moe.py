@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -16,7 +17,7 @@ from torch.nn.parameter import Parameter
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
-from sglang.srt.runtime_context import get_exec, get_platform
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.utils import is_flashinfer_available, log_info_on_rank0
 
 # Suppress TRT-LLM CUTLASS trace logs without overriding user configuration.
@@ -48,13 +49,12 @@ class Mxfp4FlashinferCutlassMoEMethod:
         self._use_sm90_humming = not self._use_mxfp8_act_scaling and precision == "fp8"
         self._fp8 = fp8_method
         self.prefix = prefix
-        self.fp32_output = envs.SGLANG_ENABLE_DSV4_MOE_FP32_OUTPUT.get()
-        if self.fp32_output and (not get_platform().is_sm90 or self._use_sm90_humming):
-            raise ValueError("FP32 MXFP4 MoE output requires SM90 CUTLASS W4A16.")
-        if self.fp32_output and is_dp_attention_enabled():
+        self.tp_alignment = envs.SGLANG_ENABLE_DSV41_MOE_TP_ALIGNMENT.get()
+        if self.tp_alignment and (not get_platform().is_sm90 or self._use_sm90_humming):
+            raise ValueError("MoE TP alignment requires SM90 CUTLASS W4A16.")
+        if self.tp_alignment and is_dp_attention_enabled():
             raise ValueError(
-                "SGLANG_ENABLE_DSV4_MOE_FP32_OUTPUT does not support DP attention: "
-                "MoE reduce-scatter buffers use the model dtype."
+                "SGLANG_ENABLE_DSV41_MOE_TP_ALIGNMENT does not support DP attention."
             )
         self._swiglu_limit_tensor: torch.Tensor | None = None
         self._use_swiglu_step = False
@@ -98,6 +98,28 @@ class Mxfp4FlashinferCutlassMoEMethod:
         from sglang.srt.layers.moe.utils import MoeRunnerBackend
 
         self.moe_runner_config = moe_runner_config
+        if self.tp_alignment:
+            parallel = get_parallel()
+            if not (
+                parallel.tp_size in (4, 8)
+                and parallel.moe_dp_size == 1
+                and parallel.dwdp_size == 1
+                and layer.moe_ep_size == 4
+                and layer.moe_tp_size == parallel.tp_size // 4
+                and layer.moe_ep_rank == parallel.tp_rank // (parallel.tp_size // 4)
+                and layer.moe_tp_rank == parallel.tp_rank % (parallel.tp_size // 4)
+                and (layer.intermediate_size_per_partition * layer.moe_tp_size) % 256
+                == 0
+                and layer.num_experts % layer.moe_ep_size == 0
+                and layer.num_local_experts == layer.num_experts // layer.moe_ep_size
+                and layer.num_fused_shared_experts == 0
+                and not layer.reduce_results
+            ):
+                raise ValueError(
+                    "MoE TP alignment requires TP4/TP8 with EP4, two logical "
+                    "expert TP shards aligned to 128, and no fused shared experts, "
+                    "MoE DP, DWDP, or expert-internal reduction."
+                )
         # The fused func reads the layer's MoE placement off the config.
         if moe_runner_config.layer is None:
             moe_runner_config.layer = layer
@@ -215,18 +237,53 @@ class Mxfp4FlashinferCutlassMoEMethod:
                     interleave_moe_weights_for_sm90_mixed_gemm,
                 )
 
-                w13_il = interleave_moe_weights_for_sm90_mixed_gemm(
-                    layer.w13_weight.data.view(torch.uint8).contiguous(), "fp4"
-                )
-                w2_il = interleave_moe_weights_for_sm90_mixed_gemm(
-                    layer.w2_weight.data.view(torch.uint8).contiguous(), "fp4"
-                )
-                w13_s_il = interleave_moe_scales_for_sm90_mixed_gemm(
-                    w13_scale_u8, group_size=_GROUP_SIZE
-                )
-                w2_s_il = interleave_moe_scales_for_sm90_mixed_gemm(
-                    w2_scale_u8, group_size=_GROUP_SIZE
-                )
+                if self.tp_alignment and layer.moe_tp_size == 1:
+                    from sglang.srt.models.deepseek_v4_moe import split_expert_weights
+
+                    halves = split_expert_weights(
+                        layer.w13_weight.data.view(torch.uint8),
+                        layer.w2_weight.data.view(torch.uint8),
+                        w13_scale_u8,
+                        w2_scale_u8,
+                    )
+                    packed = [
+                        (
+                            interleave_moe_weights_for_sm90_mixed_gemm(w13, "fp4"),
+                            interleave_moe_weights_for_sm90_mixed_gemm(w2, "fp4"),
+                            interleave_moe_scales_for_sm90_mixed_gemm(
+                                s13, group_size=_GROUP_SIZE
+                            ),
+                            interleave_moe_scales_for_sm90_mixed_gemm(
+                                s2, group_size=_GROUP_SIZE
+                            ),
+                        )
+                        for w13, w2, s13, s2 in halves
+                    ]
+                    names = (
+                        "w13_weight",
+                        "w2_weight",
+                        "w13_weight_scale_inv",
+                        "w2_weight_scale_inv",
+                    )
+                    for name, value in zip(names, packed[1]):
+                        layer.register_parameter(
+                            f"{name}_tp_alignment",
+                            Parameter(value, requires_grad=False),
+                        )
+                    w13_il, w2_il, w13_s_il, w2_s_il = packed[0]
+                else:
+                    w13_il = interleave_moe_weights_for_sm90_mixed_gemm(
+                        layer.w13_weight.data.view(torch.uint8).contiguous(), "fp4"
+                    )
+                    w2_il = interleave_moe_weights_for_sm90_mixed_gemm(
+                        layer.w2_weight.data.view(torch.uint8).contiguous(), "fp4"
+                    )
+                    w13_s_il = interleave_moe_scales_for_sm90_mixed_gemm(
+                        w13_scale_u8, group_size=_GROUP_SIZE
+                    )
+                    w2_s_il = interleave_moe_scales_for_sm90_mixed_gemm(
+                        w2_scale_u8, group_size=_GROUP_SIZE
+                    )
             layer.w13_weight = Parameter(w13_il, requires_grad=False)
             layer.w2_weight = Parameter(w2_il, requires_grad=False)
             layer.w13_weight_scale_inv = Parameter(w13_s_il, requires_grad=False)
@@ -271,7 +328,26 @@ class Mxfp4FlashinferCutlassMoEMethod:
             swiglu_beta=None,
             swiglu_limit=self._swiglu_limit_tensor,
             use_swiglu_step=self._use_swiglu_step,
-            output_dtype=torch.float32 if self.fp32_output else None,
             padded_hidden=None,
         )
+        if self.tp_alignment:
+            partials = []
+            for chunk in range(8 // get_parallel().tp_size):
+                suffix = "_tp_alignment" if chunk else ""
+                shard = replace(
+                    quant_info,
+                    w13_weight=getattr(layer, f"w13_weight{suffix}"),
+                    w2_weight=getattr(layer, f"w2_weight{suffix}"),
+                    w13_weight_scale=getattr(layer, f"w13_weight_scale_inv{suffix}"),
+                    w2_weight_scale=getattr(layer, f"w2_weight_scale_inv{suffix}"),
+                    tp_alignment_rank=(
+                        chunk if layer.moe_tp_size == 1 else layer.moe_tp_rank
+                    ),
+                )
+                partials.append(self.runner.run(dispatch_output, shard).hidden_states)
+            from sglang.srt.layers.moe.token_dispatcher.standard import (
+                StandardCombineInput,
+            )
+
+            return StandardCombineInput(hidden_states=torch.stack(partials))
         return self.runner.run(dispatch_output, quant_info)

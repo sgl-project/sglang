@@ -12,7 +12,7 @@ from sglang.srt.layers.layer_boundary.row_transport import TransportRows
 from sglang.srt.models import deepseek_v4_boundary as boundary
 from sglang.srt.models import deepseek_v4_mhc as mhc
 from sglang.srt.models.deepseek_common import moe_transport
-from sglang.srt.models.deepseek_v2 import MoEOutput
+from sglang.srt.models.deepseek_v2 import TpAlignedMoEOutput
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -260,8 +260,8 @@ class TestMoeSourceRows(unittest.TestCase):
                 call.release()
 
 
-class TestMoeFp32Post(CustomTestCase):
-    """Early BF16 rounding loses partial sums; late rounding changes mHC math."""
+class TestMoeTpAlignedPost(CustomTestCase):
+    """Complete independent BF16 shards exactly once before mHC."""
 
     def setUp(self):
         super().setUp()
@@ -288,68 +288,59 @@ class TestMoeFp32Post(CustomTestCase):
             context.__enter__()
             self.addCleanup(context.__exit__, None, None, None)
 
-    def test_fp32_partials_survive_sum_and_shared_merge(self):
-        for replicated in (False, True):
-            with self.subTest(replicated_shared=replicated):
-                routed_value = 2 + 1 / 256 if replicated else 1 + 1 / 256
-                routed = torch.full((1, 2), routed_value, dtype=torch.float32)
-                other = torch.full((1, 2), -1.0, dtype=torch.float32)
-                shared_value = 1 / 256 if replicated else 1 / 512
-                shared = torch.full((1, 2), shared_value, dtype=torch.float32)
-                pieces = MoEOutput(
-                    routed, shared, SimpleNamespace(quant_method=None), 1.0, replicated
-                )
-
-                def reduce(value):
-                    self.assertEqual(value.dtype, torch.float32)
-                    return value + other
-
-                with (
-                    patch(
-                        "sglang.srt.layers.moe.post_experts_all_reduce",
-                        side_effect=reduce,
-                    ),
-                    patch(
-                        "sglang.srt.layers.moe.utils.should_add_replicated_moe_output",
-                        return_value=True,
-                    ),
-                ):
-                    result = mhc.run_moe_post(
-                        self.hc,
-                        pieces,
-                        self.residual,
-                        stats_stream=None,
-                        next=None,
-                        world_size=2,
-                        precomputed=self.coefficients,
-                    )
-                # Sum all FP32 pieces, then round once at the mHC boundary.
-                expected = torch.full_like(
-                    self.residual, routed_value - 1 + shared_value
-                )
-                self.assertEqual(result.residual.dtype, torch.bfloat16)
-                torch.testing.assert_close(result.residual, expected, atol=0, rtol=0)
-
-    def test_completed_tensor_is_rounded_before_post_mix(self):
-        out = torch.full((1, 2), 1 + 1 / 256, dtype=torch.float32)
-        pre, _, comb = self.coefficients
-        coefficients = (pre, torch.full((1, 2), 3.0), comb)
-        result = mhc.run_moe_post(
-            self.hc,
-            out,
-            self.residual,
-            stats_stream=None,
-            next=None,
-            world_size=1,
-            precomputed=coefficients,
+    def test_shared_merge_rounds_per_shard_and_boundaries_sum_once(self):
+        from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import (
+            Mxfp4FlashinferCutlassMoEMethod,
         )
-        self.assertEqual(result.residual.dtype, torch.bfloat16)
-        torch.testing.assert_close(
-            result.residual, torch.full_like(self.residual, 3.0), atol=0, rtol=0
+        from sglang.srt.models import deepseek_v2
+
+        routed = torch.tensor([[[1.0, 1.0]], [[-1.0, -1.0]]], dtype=torch.bfloat16)
+        shared = torch.tensor(
+            [[[1 / 256, 1 / 256]], [[0.0, 0.0]]], dtype=torch.bfloat16
         )
-        ordinary = mhc.post(self.cfg, out, self.residual, coefficients[1], comb)
-        self.assertEqual(ordinary.dtype, torch.bfloat16)
-        torch.testing.assert_close(ordinary, result.residual, atol=0, rtol=0)
+        experts = SimpleNamespace(
+            quant_method=object.__new__(Mxfp4FlashinferCutlassMoEMethod),
+            should_fuse_routed_scaling_factor_in_topk=True,
+        )
+        pieces = TpAlignedMoEOutput(routed, shared, experts, 1.0, False)
+        source_shared = shared.clone()
+
+        def gather(output, local):
+            self.assertEqual(local.dtype, torch.bfloat16)
+            torch.testing.assert_close(local, routed, atol=0, rtol=0)
+            output.zero_()
+            output[:2].copy_(local)
+
+        group = SimpleNamespace(
+            world_size=4, all_gather_into_tensor=Mock(side_effect=gather)
+        )
+        with (
+            patch.object(
+                deepseek_v2,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_group=group),
+            ),
+            patch("sglang.srt.layers.moe.post_experts_all_reduce") as ordinary_reduce,
+        ):
+            result = mhc.run_moe_post(
+                self.hc,
+                pieces,
+                self.residual,
+                stats_stream=None,
+                next=None,
+                world_size=4,
+                precomputed=self.coefficients,
+            )
+            torch.testing.assert_close(result.residual, self.residual, atol=0, rtol=0)
+            group.all_gather_into_tensor.assert_called_once()
+            group.all_gather_into_tensor.reset_mock()
+            output = boundary.MoeFinalize(pieces).complete()
+            torch.testing.assert_close(output, torch.zeros_like(output), atol=0, rtol=0)
+            group.all_gather_into_tensor.assert_called_once()
+            ordinary_reduce.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "reduce-scatter"):
+                boundary.MoeFinalize(pieces).complete(reduce=False)
+        torch.testing.assert_close(shared, source_shared, atol=0, rtol=0)
 
 
 if __name__ == "__main__":

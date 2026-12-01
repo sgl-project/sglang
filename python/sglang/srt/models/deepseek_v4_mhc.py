@@ -657,8 +657,6 @@ def post(
     comb: torch.Tensor,
 ) -> torch.Tensor:
     """``R'[i] = post[i] * x + sum_j comb[j][i] * R[j]``, by whichever kernel fits."""
-    # The sublayer sum is complete here, including the ordinary MoE path.
-    x = x.to(residual.dtype)
     if x.shape[0] == 0:
         return torch.empty((0, cfg.mult, x.shape[-1]), dtype=x.dtype, device=x.device)
 
@@ -1013,6 +1011,11 @@ def run_moe_post(
     from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
         can_fuse_all_reduce,
     )
+    from sglang.srt.models.deepseek_v2 import TpAlignedMoEOutput
+
+    if isinstance(out, TpAlignedMoEOutput):
+        # The fixed shard sum is complete and BF16 before any mHC arithmetic.
+        out = out.complete()
 
     if (
         isinstance(out, MoEOutput)
@@ -1075,8 +1078,5 @@ def run_moe_post(
             and should_add_replicated_moe_output()
         ):
             out += pieces.shared
-    # FP32 expert partials must survive the collective and shared merge.
-    # The following mHC boundary consumes the complete BF16 MoE result.
-    out = out.to(residual.dtype)
     coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
     return _post_fusion(hc, out, residual, coefficients, next)
