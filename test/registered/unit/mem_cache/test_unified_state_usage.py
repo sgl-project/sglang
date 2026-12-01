@@ -43,6 +43,7 @@ def _build():
             max_total_tokens=4096,
             max_running_requests=2,
             context_len=4096,
+            req_to_token_row_width=4096,
             alignment=1,
         ),
     )
@@ -57,7 +58,6 @@ def _build():
             need_sort=False,
             lazy_compaction=True,
             max_num_reqs=2,
-            model_context_len=4096,
             state_cache_params=SimpleNamespace(layers=(1,)),
         ),
     )
@@ -105,9 +105,14 @@ class TestStateUsage(unittest.TestCase):
         storage = _build()
         allocator = storage.allocator
         state_name = allocator.sub_pool_roles()[2]
+        # Halve the take on each refusal: it stops where page-by-page takes would,
+        # with no state left or no page left, in far fewer takes.
+        take = 1024 * allocator.page_size
         while allocator.estimated_units_available(state_name):
-            if allocator.alloc(allocator.page_size) is None:
-                break
+            if allocator.alloc(take) is None:
+                if take == allocator.page_size:
+                    break
+                take //= 2
         usage = self._state_usage(storage)
         self.assertEqual((usage.capacity, usage.available), (0, 0))
 
