@@ -611,9 +611,7 @@ class DenseBlocksBackend:
         buffers = shard_row_buffers(shard, rows, outputs)
         page_out, raw_out = buffers[0], buffers[1]
         block_out = buffers[2] if published is None else None
-        for request, start, end in request_row_segments(
-            inputs.rows_per_request, local_rows
-        ):
+        for _, start, end in request_row_segments(inputs.rows_per_request, local_rows):
             local = slice(start - local_rows.start, end - local_rows.start)
             result = self._xpu_paged_rows(
                 q[start:end].unsqueeze(1),
@@ -621,7 +619,8 @@ class DenseBlocksBackend:
                 weights[start:end],
                 lengths[start:end],
                 cache,
-                pages[request : request + 1].expand(end - start, -1),
+                # The extend page table has one row per query row, not per request.
+                pages[start : start + 1].expand(end - start, -1),
                 max_len,
                 page_size,
                 page_out[local] if page_out is not None else None,

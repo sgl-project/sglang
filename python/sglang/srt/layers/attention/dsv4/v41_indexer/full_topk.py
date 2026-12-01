@@ -195,9 +195,7 @@ class FullTopKIndexer:
         rows = slice(0, num_rows) if shard is None else shard.local_rows(num_rows)
         outputs = [inputs.out_page_indices, inputs.out_raw_indices]
         page_out, raw_out = shard_row_buffers(shard, num_rows, outputs)
-        for request_idx, start, end in request_row_segments(
-            inputs.rows_per_request, rows
-        ):
+        for _, start, end in request_row_segments(inputs.rows_per_request, rows):
             local = slice(start - rows.start, end - rows.start)
             self._xpu_logits_and_topk(
                 q_fp4[start:end].unsqueeze(1),
@@ -205,7 +203,8 @@ class FullTopKIndexer:
                 weights[start:end],
                 seq_lens[start:end],
                 k_cache,
-                page_tables[request_idx : request_idx + 1].expand(end - start, -1),
+                # The extend page table has one row per query row, not per request.
+                page_tables[start : start + 1].expand(end - start, -1),
                 max_seq_len,
                 page_size,
                 page_out[local] if page_out is not None else None,
