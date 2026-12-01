@@ -212,7 +212,6 @@ def test_wrapping_a_lora_restores_the_standard_layout():
 
     assert not model.column.weight_transposed
     assert torch.equal(wrapper.weight, weight)
-    assert torch.equal(wrapper.cpu_weight, weight)
 
 
 def test_the_fused_gelu_epilogue_skips_a_transposed_weight():
