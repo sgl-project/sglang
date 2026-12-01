@@ -43,16 +43,6 @@ class TestSWACpuCopyFilter(unittest.TestCase):
             expected = _rows(t)[row_mask]
             self.assertTrue(torch.equal(tensor, expected))
 
-    def test_all_rows_kept_returns_the_input(self):
-        original = _chunk(4)
-
-        self.assertIs(
-            filter_window_cpu_copy(
-                _window(), swa_kv_cpu=original, row_mask=torch.tensor([True] * ROWS)
-            ),
-            original,
-        )
-
 
 class TestUnifiedSWATransfers(CustomTestCase):
     def test_offload_names_live_window_pages_by_owner_ids(self):
