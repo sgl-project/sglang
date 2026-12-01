@@ -1728,11 +1728,8 @@ class UnifiedRadixCache(BasePrefixCache):
         for comp in self._components_tuple:
             effective_cache_len = comp.floor_cache_len(effective_cache_len)
 
-        radix_key = RadixKey(
-            token_ids[:effective_cache_len],
-            req.extra_key,
-            is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
+        radix_key = RadixKey.from_request(
+            req, token_ids[:effective_cache_len], is_bigram=self.tree_core.is_eagle
         )
 
         if (
@@ -1798,11 +1795,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
         # from being freed as duplicates.
-        prompt_key = RadixKey(
-            req.origin_input_ids,
-            req.extra_key,
-            is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
+        prompt_key = RadixKey.from_request(
+            req, req.origin_input_ids, is_bigram=self.tree_core.is_eagle
         ).page_aligned(self.page_size)
         if (
             len(self._components_tuple) == 1

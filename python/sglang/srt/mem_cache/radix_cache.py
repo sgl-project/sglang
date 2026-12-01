@@ -34,6 +34,7 @@ import torch
 logger = logging.getLogger(__name__)
 
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
+from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     DecLockRefParams,
@@ -81,6 +82,25 @@ class RadixKey:
         # Optional cap on raw tokens: behave as if token_ids were sliced to
         # token_ids[:limit], without the O(n) copy. None = use all tokens.
         self.limit = limit
+
+    @classmethod
+    def from_request(
+        cls,
+        req: Req,
+        token_ids: array[int],
+        *,
+        is_bigram: bool = False,
+        limit: Optional[int] = None,
+    ) -> RadixKey:
+        if is_mm_page_proof_namespace(req.cache_salt):
+            token_ids = req.cache_key_token_ids(token_ids)
+        return cls(
+            token_ids,
+            req.extra_key,
+            is_bigram=is_bigram,
+            limit=limit,
+            cache_salt=req.cache_salt,
+        )
 
     def _raw_len(self) -> int:
         n = len(self.token_ids)

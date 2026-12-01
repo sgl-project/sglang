@@ -368,6 +368,7 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
@@ -694,6 +695,7 @@ class Scheduler(
         )
         self.disable_radix_cache = result.disable_radix_cache
         self.tree_cache = result.tree_cache
+        self.mm_prefix_page_size = self._mm_cache_proof_page_size()
         if self.enable_hierarchical_cache:
             cache_controller = self.tree_cache.cache_controller
             if cache_controller is not None:
@@ -3332,6 +3334,36 @@ class Scheduler(
             raise _MultimodalInputProcessingError(result.error)
         return result.inputs
 
+    def _mm_cache_proof_page_size(self) -> int:
+        """Only opt in where both reads and writes use the same local whole-page key."""
+        if (
+            self.model_config.hf_config.architectures
+            != ["Qwen2_5_VLForConditionalGeneration"]
+            or get_resolved_model_impl(self.model_config) != ModelImpl.SGLANG
+        ):
+            return 0
+        tree = self.tree_cache
+        if (
+            type(tree) is not UnifiedRadixCache  # storage adapters may subclass it
+            or tree.disable
+            or tree.cache_controller is not None
+            or tree.linker is not None
+            or tree.is_swa_enabled
+            or tree.is_mamba_enabled
+            or tree.enable_session_radix_cache
+        ):
+            return 0
+        if (
+            get_observability().kv_events_config
+            or not self.spec_algorithm.is_none()
+            or get_disagg().disaggregation_mode != DisaggregationMode.NULL.value
+            or get_disagg().enable_pd_role_switch
+            or get_disagg().language_only
+            or get_parallel().attn_cp_size != 1
+        ):
+            return 0
+        return tree.page_size
+
     def _get_multimodal_inputs(self, mm_inputs):
         if isinstance(mm_inputs, MMInputsProcessError):
             raise _MultimodalInputProcessingError(mm_inputs.message)
@@ -3775,7 +3807,14 @@ class Scheduler(
                 req.origin_input_ids = duplicate_pad_mm_input_ids(
                     req.origin_input_ids, image_inputs, self.pad_input_ids_func
                 )
-            req.extend_image_inputs(image_inputs)
+            req.extend_image_inputs(
+                image_inputs,
+                cache_page_size=(
+                    self.mm_prefix_page_size
+                    if image_inputs.has_causal_image_positions
+                    else 0
+                ),
+            )
             # the request now owns cleanup, including rejection after padding
             mm_cleanup.pop_all()
             self._maybe_compute_mrope_positions(req)

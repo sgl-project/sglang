@@ -143,12 +143,7 @@ def _req_radix_key(
         key_limit = (
             max_prefix_len if key_limit is None else min(key_limit, max_prefix_len)
         )
-    return RadixKey(
-        token_ids=token_ids,
-        extra_key=req.extra_key,
-        limit=key_limit,
-        cache_salt=req.cache_salt,
-    )
+    return RadixKey.from_request(req, token_ids, limit=key_limit)
 
 
 def storage_prefetch_end(
