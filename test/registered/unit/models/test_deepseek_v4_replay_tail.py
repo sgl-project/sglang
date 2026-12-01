@@ -112,11 +112,19 @@ class TestMaybeCreate(CustomTestCase):
         borrow=False,
         max_rows=2048,
         model=None,
+        attn_dp_size=1,
     ):
         with ExitStack() as stack:
             stack.enter_context(patch.object(replay_tail, "is_cuda", return_value=cuda))
             stack.enter_context(
                 patch.object(replay_tail, "is_hip", return_value=not cuda)
+            )
+            stack.enter_context(
+                patch.object(
+                    replay_tail,
+                    "get_parallel",
+                    return_value=SimpleNamespace(attn_dp_size=attn_dp_size),
+                )
             )
             graph_backend = stack.enter_context(
                 patch.object(
@@ -163,6 +171,14 @@ class TestMaybeCreate(CustomTestCase):
                 )
                 self.assertIsInstance(tail, DecoderReplayTail)
                 graph_backend.assert_not_called()
+
+    def test_hip_attention_dp_keeps_the_tail_off(self):
+        # Under DP, eager prefill would replay HIP tail graphs through plan()'s
+        # DP branch, which has not run on HIP; CUDA keeps its tail.
+        tail, _ = self._create(cuda=False, hip_opt_in=True, attn_dp_size=2)
+        self.assertIsNone(tail)
+        tail, _ = self._create(cuda=True, attn_dp_size=2)
+        self.assertIsInstance(tail, DecoderReplayTail)
 
     def test_graph_pool_borrow_refuses_the_tail_on_every_platform(self):
         for cuda in (True, False):

@@ -179,6 +179,9 @@ class DecoderReplayTail:
             is_hip()
             and envs.SGLANG_OPT_HIP_PREFILL_GRAPH_EXACT_TAIL.get()
             and check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+            # Not validated on HIP: eager prefill under attention DP would replay
+            # the tail graphs through plan()'s DP branch.
+            and get_parallel().attn_dp_size == 1
         )
         if not (
             model.tail_writes_source_kv
