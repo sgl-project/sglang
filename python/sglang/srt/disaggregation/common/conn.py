@@ -864,6 +864,10 @@ class CommonKVManager(BaseKVManager):
     ) -> None:
         if not self.exchange_aux_item_lens and dst_aux_item_lens is None:
             return
+        # Backends call this per chunk; a peer with our exact layout passes.
+        same_layout = dst_aux_item_lens == self.kv_args.aux_item_lens
+        if same_layout and len(dst_aux_ptrs) == len(dst_aux_item_lens):
+            return
 
         src_ptrs = self.kv_args.aux_data_ptrs
         src_item_lens = self.kv_args.aux_item_lens

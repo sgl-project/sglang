@@ -458,8 +458,8 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
             if actual_room == 0:
                 polls[i] = int(KVPoll.Transferring)
             elif decode_req.kv_receiver.dropped_aux_row():
-                # The room marker landed after a row the receiver had cached
-                # Success for was dropped, so the row holds stale data.
+                # The receiver cached Success, but a row was dropped and the
+                # slot holds stale data.
                 polls[i] = int(KVPoll.Failed)
 
 
