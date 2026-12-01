@@ -1529,7 +1529,7 @@ class Scheduler(
             self.chunked_prefill_size = None
         self.chunked_reqs = IndexedReqList(ListKind.CHUNKED, abort=self._abort_chunked)
         self._pending_chunked_abort_req = None
-        self._pending_chunked_abort_target: Optional[Req] = None
+        self._pending_chunked_abort_target = None
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
