@@ -35,8 +35,9 @@ class TestPrefillOnlyNoopKVPoolCapability(CustomTestCase):
         cfg.kv_cache_dtype = torch.bfloat16
         schedule = SimpleNamespace(prefill_only_disable_kv_cache=True)
         exec_cfg = SimpleNamespace(kernel=SimpleNamespace(attention_backend="fa3"))
-        with patch.object(kcc, "get_schedule", return_value=schedule), patch.object(
-            kcc, "get_exec", return_value=exec_cfg
+        with (
+            patch.object(kcc, "get_schedule", return_value=schedule),
+            patch.object(kcc, "get_exec", return_value=exec_cfg),
         ):
             cfg._validate_prefill_only_disable_kv_cache_pool_family(
                 is_dsa_model=False,
