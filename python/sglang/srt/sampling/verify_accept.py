@@ -24,7 +24,6 @@ class VerifyAccept(msgspec.Struct, frozen=True):
 
     @property
     def width(self) -> int:
-        """Positions per request in ``accept_tokens`` and ``accept_rows``."""
         raise NotImplementedError
 
     def accept_tokens(self) -> torch.Tensor:
@@ -32,7 +31,6 @@ class VerifyAccept(msgspec.Struct, frozen=True):
         raise NotImplementedError
 
     def accept_mask(self) -> torch.Tensor:
-        """[bs, width] bool: row i's first ``accept_lens[i]`` positions."""
         positions = torch.arange(self.width, device=self.accept_lens.device)
         return positions < self.accept_lens[:, None]
 
@@ -117,7 +115,6 @@ class BlockAccept(VerifyAccept):
         return self.tokens
 
     def accept_rows(self) -> torch.Tensor:
-        """Token (b, j) comes from verify row ``b * width + j``."""
         return torch.arange(
             self.tokens.numel(), dtype=torch.int32, device=self.tokens.device
         ).view_as(self.tokens)
