@@ -74,7 +74,9 @@ def test_backend_attention_variant_keeps_model_and_logits_variants_independent()
     runner = object.__new__(DecodeCudaGraphRunner)
     variant = ("split", 2)
     original_key = runner._make_graph_key
-    runner._make_graph_key = lambda size, lora, attention: original_key(size, lora, attention)
+    runner._make_graph_key = lambda size, lora, attention: original_key(
+        size, lora, attention
+    )
     key = runner._with_logits_variant(
         runner._make_backend_graph_key(32, "lora", "dense", variant), "sharded"
     )

@@ -7,13 +7,13 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention import trtllm_mha_backend
 from sglang.srt.layers.attention.trtllm_mha_backend import (
     TRTLLMHAAttnBackend,
     TRTLLMMHACudaGraphVariant,
     select_trtllm_mha_decode_seq_len_splits,
     should_reorder_trtllm_mha_decode_requests,
 )
-from sglang.srt.layers.attention import trtllm_mha_backend
 from sglang.srt.layers.attention.trtllm_mha_decode_groups import DecodeGroupPlans
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_flashinfer_available
@@ -68,13 +68,9 @@ class TestTRTLLMMHADecodeAdaptiveScheduler(CustomTestCase):
         ragged = self.ragged(192)
         self.assertTrue(should_reorder_trtllm_mha_decode_requests(ragged, 152))
         self.assertFalse(
-            should_reorder_trtllm_mha_decode_requests(
-                sorted(ragged, reverse=True), 152
-            )
+            should_reorder_trtllm_mha_decode_requests(sorted(ragged, reverse=True), 152)
         )
-        self.assertFalse(
-            should_reorder_trtllm_mha_decode_requests([16] * 192, 152)
-        )
+        self.assertFalse(should_reorder_trtllm_mha_decode_requests([16] * 192, 152))
 
     def test_backend_owns_graph_variant_selection(self):
         backend = object.__new__(TRTLLMHAAttnBackend)
@@ -288,9 +284,10 @@ class TestTRTLLMMHADenseAttentionBackendCorrectness(CustomTestCase):
     def test_runner_mode_cuda_graph_decode_cases(self):
         for case_index, case in enumerate(self.CUDA_GRAPH_DECODE_CASES):
             splits = 2 if case_index == 0 else 1
-            with self.subTest(
-                case=case.name, backend=case.backend
-            ), envs.SGLANG_TRTLLM_MHA_DECODE_SEQ_LEN_SPLITS.override(splits):
+            with (
+                self.subTest(case=case.name, backend=case.backend),
+                envs.SGLANG_TRTLLM_MHA_DECODE_SEQ_LEN_SPLITS.override(splits),
+            ):
                 run_dense_cuda_graph_decode_case(
                     self,
                     case,
@@ -585,7 +582,9 @@ class TestTRTLLMMHADecodeGroupHoist(CustomTestCase):
             max_kv_len=4096,
             _multi_ctas_kv_counter_buffer=None,
             decode_seq_len_splits=4,
-            forward_metadata=trtllm_mha_backend.TRTLLMMHAMetadata(decode_seq_len_splits=4),
+            forward_metadata=trtllm_mha_backend.TRTLLMMHAMetadata(
+                decode_seq_len_splits=4
+            ),
             decode_split_hoist=hoist,
             _split_kv_enabled=False,
             _full_attn_kv_split_scope=lambda **kwargs: contextlib.nullcontext(),

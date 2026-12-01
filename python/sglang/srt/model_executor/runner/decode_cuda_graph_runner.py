@@ -831,12 +831,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
     def _make_backend_graph_key(
-        self, size, variant_label=None, attention_variant=None, backend_attention_variant=None
+        self,
+        size,
+        variant_label=None,
+        attention_variant=None,
+        backend_attention_variant=None,
     ):
         key = self._make_graph_key(size, variant_label, attention_variant)
         if backend_attention_variant is None:
             return key
-        return dataclasses.replace(key, backend_attention_variant=backend_attention_variant)
+        return dataclasses.replace(
+            key, backend_attention_variant=backend_attention_variant
+        )
 
     def _with_logits_variant(self, key, logits_variant: Optional[str]):
         if logits_variant is None:
@@ -1081,7 +1087,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     else None
                 ),
                 backend_attention_variant=(
-                    self._resolve_backend_attention_variant(forward_batch, cuda_graph_bs)
+                    self._resolve_backend_attention_variant(
+                        forward_batch, cuda_graph_bs
+                    )
                     if self.disable_padding
                     else None
                 ),
@@ -1552,7 +1560,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                                 ) as forward,
                             ):
                                 extra_variants = (
-                                    () if backend_attention_variant is None
+                                    ()
+                                    if backend_attention_variant is None
                                     else (backend_attention_variant,)
                                 )
                                 self.capture_one_shape(
@@ -1819,7 +1828,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
             self._replay_graph_key = self._with_logits_variant(
                 self._make_backend_graph_key(
-                    graph_size_key, variant_label, attention_variant, backend_attention_variant
+                    graph_size_key,
+                    variant_label,
+                    attention_variant,
+                    backend_attention_variant,
                 ),
                 self._resolve_logits_variant(
                     forward_batch,
@@ -1863,9 +1875,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
 
         attention_variant = self._resolve_attention_variant(forward_batch, bs)
-        backend_attention_variant = self._resolve_backend_attention_variant(forward_batch, bs)
+        backend_attention_variant = self._resolve_backend_attention_variant(
+            forward_batch, bs
+        )
         glue_key = self._glue_key(
-            bs, str(forward_batch.forward_mode), attention_variant, backend_attention_variant
+            bs,
+            str(forward_batch.forward_mode),
+            attention_variant,
+            backend_attention_variant,
         )
         early_staged = self._take_early_verify_metadata(
             forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, key=glue_key
@@ -1943,8 +1960,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
         self._replay_graph_key = self._with_logits_variant(
             self._make_backend_graph_key(
-                    graph_size_key, variant_label, attention_variant, backend_attention_variant
-                ),
+                graph_size_key,
+                variant_label,
+                attention_variant,
+                backend_attention_variant,
+            ),
             self._resolve_logits_variant(
                 forward_batch,
                 padded=self._replay_pads_rows(
@@ -2117,7 +2137,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
     def _glue_key(
-        self, bs: int, actual_mode: str, attention_variant, backend_attention_variant=None
+        self,
+        bs: int,
+        actual_mode: str,
+        attention_variant,
+        backend_attention_variant=None,
     ) -> tuple:
         # actual_forward_mode belongs in the key even though the captured graph always
         # targets capture_forward_mode: DSV4's replay prep substitutes seq_lens /

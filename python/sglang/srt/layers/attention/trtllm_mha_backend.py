@@ -106,9 +106,7 @@ class TRTLLMMHACudaGraphVariant:
     reorder_requests: bool = False
 
 
-def _cta_cost(
-    ordered_seq_lens: Sequence[int], num_splits: int, num_sms: int
-) -> float:
+def _cta_cost(ordered_seq_lens: Sequence[int], num_splits: int, num_sms: int) -> float:
     cost = 0.0
     group_size, remainder = divmod(len(ordered_seq_lens), num_splits)
     group_end = 0
@@ -129,9 +127,7 @@ def get_trtllm_mha_decode_split_candidate(num_requests: int, num_sms: int) -> in
         return 1
 
     unit_work = (1,) * num_requests
-    candidates = range(
-        1, min(num_requests, TRTLLM_MHA_DECODE_MAX_SPLITS) + 1
-    )
+    candidates = range(1, min(num_requests, TRTLLM_MHA_DECODE_MAX_SPLITS) + 1)
     costs = [_cta_cost(unit_work, num_splits, num_sms) for num_splits in candidates]
     cost_limit = min(costs) * TRTLLM_MHA_DECODE_SHAPE_COST_SLACK
     return next(
@@ -202,13 +198,13 @@ def should_reorder_trtllm_mha_decode_requests(
 
     def cyclic_makespan(ordered: Sequence[int]) -> int:
         return max(
-            sum(ordered[index::num_sms])
-            for index in range(min(num_sms, len(ordered)))
+            sum(ordered[index::num_sms]) for index in range(min(num_sms, len(ordered)))
         )
 
     current_cost = cyclic_makespan(values)
     reordered_cost = cyclic_makespan(sorted(values, reverse=True))
     return current_cost >= reordered_cost * TRTLLM_MHA_DECODE_MIN_REORDER_SPEEDUP
+
 
 # Reuse this workspace buffer across all TRTLLM MHA wrappers
 
@@ -599,9 +595,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 "SGLANG_TRTLLM_MHA_DECODE_SEQ_LEN_SPLITS must be at least 1, "
                 f"got {self.decode_seq_len_splits}"
             )
-        adaptive_scheduler_env = (
-            envs.SGLANG_TRTLLM_MHA_DECODE_ADAPTIVE_SCHEDULER
-        )
+        adaptive_scheduler_env = envs.SGLANG_TRTLLM_MHA_DECODE_ADAPTIVE_SCHEDULER
         if adaptive_scheduler_env.is_set():
             adaptive_scheduler_enabled = adaptive_scheduler_env.get()
         else:
@@ -1789,9 +1783,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
 
         if self.get_cuda_graph_variant_manager(forward_batch.forward_mode) is not None:
             self.set_cuda_graph_variant(
-                self.select_cuda_graph_variant(
-                    forward_batch, forward_batch.batch_size
-                )
+                self.select_cuda_graph_variant(forward_batch, forward_batch.batch_size)
             )
         variant = self._decode_graph_variant
         metadata = TRTLLMMHAMetadata(
@@ -2154,9 +2146,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             output_by_request.index_copy_(
                 0,
                 order,
-                group_output.view(
-                    -1, q_len_per_req, query.shape[-2], query.shape[-1]
-                ),
+                group_output.view(-1, q_len_per_req, query.shape[-2], query.shape[-1]),
             )
             return output_by_request.view(-1, query.shape[-2], query.shape[-1])
         base_size, remainder = divmod(num_requests, num_splits)
