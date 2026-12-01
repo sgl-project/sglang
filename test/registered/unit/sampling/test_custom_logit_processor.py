@@ -240,6 +240,26 @@ class TestThinkingBudgetLogitProcessor(CustomTestCase):
         result = self.processor(logits, params)
         self.assertTrue(torch.equal(result, original))
 
+    def test_thinking_start_in_output_overrides_closed_prompt_block(self):
+        """Test that a new thinking start in output_ids counts only tokens after that start."""
+        req = _make_req(
+            origin_input_ids=[self.START, 100, 101, self.END],
+            output_ids=[200, self.START, 201, 202],
+        )
+        # 2 tokens after output self.START < budget=3 -> unchanged
+        params = [{"thinking_budget": 3, "__req__": req}]
+        logits = self._logits()
+        original = logits.clone()
+        result = self.processor(logits, params)
+        self.assertTrue(torch.equal(result, original))
+
+        # 2 tokens after output self.START >= budget=2 -> forces newline
+        params = [{"thinking_budget": 2, "__req__": req}]
+        logits = self._logits()
+        result = self.processor(logits, params)
+        self.assertEqual(result[0, self.NL].item(), 0.0)
+        self.assertTrue(torch.isinf(result[0, 0]) and result[0, 0] < 0)
+
     def test_none_params_returns_unchanged(self):
         """Test that passing None as param list returns logits unchanged."""
         logits = self._logits()
