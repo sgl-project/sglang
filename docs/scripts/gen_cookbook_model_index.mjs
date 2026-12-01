@@ -61,7 +61,26 @@ const scalar = (raw) => {
 };
 
 const flowList = (raw) => {
-  const inner = raw.trim().slice(1, -1).trim();
+  const trimmed = raw.trim();
+  let quote = null;
+  let close = -1;
+  for (let i = 1; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (quote) {
+      if (quote === '"' && ch === "\\") i += 1;
+      else if (quote === "'" && ch === "'" && trimmed[i + 1] === "'") i += 1;
+      else if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "#" && /\s/.test(trimmed[i - 1])) {
+      break;
+    } else if (ch === "]") {
+      close = i;
+      break;
+    }
+  }
+  if (close === -1 || !/^(?:\s+#.*)?$/.test(trimmed.slice(close + 1))) return scalar(trimmed);
+  const inner = trimmed.slice(1, close).trim();
   return inner ? inner.split(",").map(scalar) : [];
 };
 

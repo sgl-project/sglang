@@ -19,7 +19,7 @@ test("frontmatter lists parse in flow and block form", () => {
     "title: \"Model: X\"",
     "metatags:",
     "    description: 'It''s nested'",
-    "modalities: [video, \"audio\"]",
+    "modalities: [video, \"audio\"]   # required: what the model outputs",
     "use_cases:",
     "  - robotics",
     "---",
@@ -29,6 +29,7 @@ test("frontmatter lists parse in flow and block form", () => {
   assert.equal(data.metatags.description, "It's nested");
   assert.deepEqual(data.modalities, ["video", "audio"]);
   assert.deepEqual(data.use_cases, ["robotics"]);
+  assert.equal(Array.isArray(parseFrontmatter("---\nmodalities: [video\n---\n").modalities), false);
 });
 
 // A two-page Cookbook with one browse page, laid out like the real one.

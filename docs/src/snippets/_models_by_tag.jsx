@@ -31,26 +31,28 @@ export const ModelsByTag = ({ index, modality, useCase, compact = false }) => {
     >
       {matches.map((m) => {
         return (
-          <a key={m.href} className="sgc-model-card" href={m.href} role="listitem">
-            <span className="sgc-model-card-vendor">{m.vendor}</span>
-            <span className="sgc-model-card-title">{m.title}</span>
-            {m.description && !compact ? (
-              <span className="sgc-model-card-description" title={m.description}>
-                {m.description}
-              </span>
-            ) : null}
-            <span className="sgc-model-card-tags">
-              {m.modalities.map((tag) => (
-                <span
-                  key={tag}
-                  className="sgc-model-tag"
-                  data-current={tag === current ? "true" : undefined}
-                >
-                  {labels[tag] || tag}
+          <div key={m.href} className="sgc-model-item" role="listitem">
+            <a className="sgc-model-card" href={m.href}>
+              <span className="sgc-model-card-vendor">{m.vendor}</span>
+              <span className="sgc-model-card-title">{m.title}</span>
+              {m.description && !compact ? (
+                <span className="sgc-model-card-description" title={m.description}>
+                  {m.description}
                 </span>
-              ))}
-            </span>
-          </a>
+              ) : null}
+              <span className="sgc-model-card-tags">
+                {m.modalities.map((tag) => (
+                  <span
+                    key={tag}
+                    className="sgc-model-tag"
+                    data-current={tag === current ? "true" : undefined}
+                  >
+                    {labels[tag] || tag}
+                  </span>
+                ))}
+              </span>
+            </a>
+          </div>
         );
       })}
     </div>

@@ -24,6 +24,8 @@ import { readFileSync, readdirSync } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { parseFrontmatter } from "./gen_cookbook_model_index.mjs";
+
 const SNIPPETS = join(dirname(fileURLToPath(import.meta.url)), "..", "src", "snippets");
 const CONFIGS = join(SNIPPETS, "configs");
 const DIFFUSION_COOKBOOK = join(SNIPPETS, "..", "..", "cookbook", "diffusion");
@@ -518,8 +520,8 @@ for (const path of walkMdx(DIFFUSION_COOKBOOK)) {
   const where = relative(join(SNIPPETS, "..", ".."), path);
   const src = readFileSync(path, "utf8");
   // Robot action policies (`modalities: [action]`) follow their own page layout.
-  const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(src)?.[1] || "";
-  if (/^modalities:\s*\[\s*action\s*\]\s*$/m.test(frontmatter)) continue;
+  const modalities = parseFrontmatter(src)?.modalities;
+  if (Array.isArray(modalities) && modalities.length === 1 && modalities[0] === "action") continue;
   const quickStart = /^## 1\. Quick start\s*$/m.exec(src);
   const legacyIntroduction = /^## 1\. Model Introduction\s*$/m.exec(src);
   const sectionOne = quickStart || legacyIntroduction;

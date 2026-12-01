@@ -196,8 +196,14 @@ html.dark table tbody tr:nth-child(even) td,
   padding: 10px 12px;
 }
 
+.sgc-model-item {
+  display: flex;
+  min-width: 0;
+}
+
 .sgc-model-card {
   display: flex;
+  flex: 1;
   min-width: 0;
   flex-direction: column;
   gap: 4px;
