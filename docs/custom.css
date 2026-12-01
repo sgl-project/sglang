@@ -241,13 +241,28 @@ html.dark table tbody tr:nth-child(even) td,
 
 .sgc-model-card-tags {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  gap: 4px;
+  min-width: 0;
   margin-top: auto;
-  padding-top: 6px;
+  padding-top: 8px;
+  overflow: hidden;
 }
 
-.sgc-model-card-tags .sgd-chip {
-  font-size: 0.68rem;
+.sgc-model-tag {
+  flex: none;
+  padding: 0 6px;
+  border: 1px solid rgb(226, 232, 240);
+  border-radius: 999px;
+  color: rgb(100, 116, 139);
+  font-size: 0.66rem;
+  font-weight: 600;
+  line-height: 1.55;
+}
+
+.sgc-model-tag[data-current="true"] {
+  border-color: rgba(213, 88, 22, 0.45);
+  color: rgb(194, 65, 12);
 }
 
 .sgd-chip {
@@ -1007,6 +1022,18 @@ html.dark .sgc-model-card-title,
 html.dark .sgc-model-card-description,
 [data-theme="dark"] .sgc-model-card-description {
   color: rgb(203, 213, 225);
+}
+
+html.dark .sgc-model-tag,
+[data-theme="dark"] .sgc-model-tag {
+  border-color: rgba(148, 163, 184, 0.28);
+  color: rgb(148, 163, 184);
+}
+
+html.dark .sgc-model-tag[data-current="true"],
+[data-theme="dark"] .sgc-model-tag[data-current="true"] {
+  border-color: rgba(251, 146, 60, 0.5);
+  color: rgb(251, 146, 60);
 }
 
 html.dark .sgd-chip,

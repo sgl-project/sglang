@@ -24,16 +24,16 @@ const DOCS = join(dirname(fileURLToPath(import.meta.url)), "..");
 const OUTPUT = "src/snippets/cookbook/model-index.jsx";
 const COOKBOOK_TAB = "Cookbook";
 
-// Order is display order: the browse pages list sections in this order, and cards show
-// a model's other modalities in this order.
+// The index stores each page's tags in this order, so cards list them in it; the browse
+// pages order their sections themselves.
 export const VOCABULARY = {
   modalities: {
     text: "Text",
     image: "Image",
     video: "Video",
-    action: "Action",
     audio: "Audio",
     "3d": "3D",
+    action: "Action",
   },
   use_cases: {
     robotics: "Robotics & Physical AI",

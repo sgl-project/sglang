@@ -8,7 +8,8 @@
 // Both filters are optional and combine with AND. `compact` drops the description
 // and packs more cards per row, for long lists. The index is a prop, not an import,
 // because Mintlify snippets cannot import each other. Cards keep the sidebar order and
-// name the model's other modalities; the filtered one is implied by the section.
+// end with all of the model's modalities, in vocabulary order. A list filtered by
+// modality alone emphasizes that tag; a use-case list emphasizes none.
 // gen_cookbook_model_index.mjs fails on a filter that names an unknown tag or matches
 // no page.
 
@@ -21,6 +22,7 @@ export const ModelsByTag = ({ index, modality, useCase, compact = false }) => {
       (!useCase || m.use_cases.includes(useCase))
   );
   if (!matches.length) return null;
+  const current = useCase ? null : modality;
 
   return (
     <div
@@ -28,7 +30,6 @@ export const ModelsByTag = ({ index, modality, useCase, compact = false }) => {
       role="list"
     >
       {matches.map((m) => {
-        const others = m.modalities.filter((tag) => tag !== modality);
         return (
           <a key={m.href} className="sgc-model-card" href={m.href} role="listitem">
             <span className="sgc-model-card-vendor">{m.vendor}</span>
@@ -38,15 +39,17 @@ export const ModelsByTag = ({ index, modality, useCase, compact = false }) => {
                 {m.description}
               </span>
             ) : null}
-            {others.length ? (
-              <span className="sgc-model-card-tags">
-                {others.map((tag) => (
-                  <span key={tag} className="sgd-chip">
-                    {labels[tag] || tag}
-                  </span>
-                ))}
-              </span>
-            ) : null}
+            <span className="sgc-model-card-tags">
+              {m.modalities.map((tag) => (
+                <span
+                  key={tag}
+                  className="sgc-model-tag"
+                  data-current={tag === current ? "true" : undefined}
+                >
+                  {labels[tag] || tag}
+                </span>
+              ))}
+            </span>
           </a>
         );
       })}
