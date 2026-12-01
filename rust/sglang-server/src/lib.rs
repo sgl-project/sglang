@@ -9,7 +9,8 @@
 //! [`IngressRequest`] and [`ShmBuffer`]. Everything behind that boundary --
 //! receiving requests, encoding multimodal inputs, tokenizing, detokenizing,
 //! SSE streaming, and so on — is implemented purely in Rust and never touches
-//! a `PyObject`, except `PythonMmProcessor`, the multimodal fallback here.
+//! a `PyObject`, except the Python multimodal fallback and the encoder-only
+//! gRPC listener that dispatches work to the existing encoder runtime.
 
 mod api_server;
 mod message;
@@ -591,6 +592,7 @@ pub fn register_boundary_types(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[pymodule]
 fn _server(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Server>()?;
+    m.add_class::<api_server::grpc::encoder::EncoderGrpcListener>()?;
     register_boundary_types(m)?;
     Ok(())
 }

@@ -238,3 +238,18 @@ sgl-router \
   --worker-urls http://$PREFILL_HOST:30002 http://$DECODE_HOST:30003 \
   --port 8000
 ```
+
+### Dispatch images directly to a selected encoder over native gRPC
+
+Start the encoder with `SGLANG_RUST_SERVER=1`, `--encoder-only`,
+`--encoder-transfer-backend zmq_to_scheduler`, and distinct `--port` (HTTP)
+and `--grpc-port` (native gRPC). On the selected replica, call
+`sglang.api.v1.EncoderService/Encode` with the same logical `rid` used for
+Prefill and the ordered `image_data` sources. A single part defaults to index
+zero. For a split request, specify `num_parts` and the zero-based `part_idx`.
+The encoder derives the same part request ID used by the scheduler receiver.
+
+Start the matching Prefill receive operation concurrently with this call.
+The RPC follows the existing encoder's transfer completion and error semantics.
+Prefill registers its receive address on the encoder's HTTP port; the
+embedding follows the existing ZMQ path. The gRPC reply contains no tensor.

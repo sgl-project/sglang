@@ -82,14 +82,22 @@ dp_dispatcher: Optional["DPDispatcher"] = None
 async def _lifespan(app: FastAPI):
     if dp_dispatcher is not None:
         dp_dispatcher.start()
-        yield
-        return
-    if local_runtime is not None:
+    elif local_runtime is not None:
         local_runtime.start()
     try:
-        yield
+        async with contextlib.AsyncExitStack() as stack:
+            if get_serving().grpc_port is not None:
+                from sglang.srt.disaggregation.encoder.native_grpc import (
+                    serve_encoder_grpc,
+                )
+
+                address = NetworkAddress(get_serving().host, get_serving().grpc_port)
+                await stack.enter_async_context(
+                    serve_encoder_grpc(address.to_host_port_str(), handle_encode_request)
+                )
+            yield
     finally:
-        if local_runtime is not None:
+        if local_runtime is not None and dp_dispatcher is None:
             await local_runtime.stop()
 
 

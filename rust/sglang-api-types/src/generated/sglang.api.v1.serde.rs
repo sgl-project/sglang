@@ -23813,6 +23813,116 @@ impl<'de> ::serde::Deserialize<'de> for LoraUpdateResponse {
     }
 }
 
+impl ::serde::Serialize for EncodeRequest {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "rid", &self.rid)?;
+        if !self.image_data.is_empty() {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "image_data", &self.image_data)?;
+        }
+        if let Some(v) = &self.num_parts {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "num_parts", v)?;
+        }
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "part_idx", &self.part_idx)?;
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for EncodeRequest {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = EncodeRequest;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct EncodeRequest")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut f_rid = None;
+                let mut f_image_data = None;
+                let mut f_num_parts = None;
+                let mut f_part_idx = None;
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "rid" => {
+                            if f_rid.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("rid"));
+                            }
+                            f_rid = Some(map.next_value::<::prost::alloc::string::String>()?);
+                        }
+                        "image_data" => {
+                            if f_image_data.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("image_data"));
+                            }
+                            f_image_data = Some(
+                                map.next_value::<Option<Vec<::prost::alloc::string::String>>>()?
+                                    .unwrap_or_default(),
+                            );
+                        }
+                        "num_parts" => {
+                            if f_num_parts.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("num_parts"));
+                            }
+                            f_num_parts = Some(map.next_value::<Option<u32>>()?);
+                        }
+                        "part_idx" => {
+                            if f_part_idx.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("part_idx"));
+                            }
+                            f_part_idx = Some(map.next_value::<u32>()?);
+                        }
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(EncodeRequest {
+                    rid: f_rid.unwrap_or_default(),
+                    image_data: f_image_data.unwrap_or_default(),
+                    num_parts: f_num_parts.flatten(),
+                    part_idx: f_part_idx.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+impl ::serde::Serialize for EncodeResponse {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let map = serializer.serialize_map(None)?;
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for EncodeResponse {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = EncodeResponse;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct EncodeResponse")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(EncodeResponse {})
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
 impl ::serde::Serialize for ListModelsRequest {
     fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let map = serializer.serialize_map(None)?;

@@ -314,10 +314,16 @@ def handle_grpc_args(server_args: Any):
                 "serve launch path does not start the native gRPC server."
             )
         if cfg.encoder_only:
-            raise ValueError(
-                "--grpc-port is not supported with --encoder-only: "
-                "encoder disaggregation uses its own server."
-            )
+            if cfg.grpc_mode or cfg.sidecar is not None:
+                raise ValueError(
+                    "--encoder-only with --grpc-port serves native gRPC alongside HTTP; "
+                    "--grpc-mode and managed --sidecar are unsupported in this mode."
+                )
+            if cfg.encoder_transfer_backend != "zmq_to_scheduler":
+                raise ValueError(
+                    "--encoder-only with --grpc-port requires "
+                    "--encoder-transfer-backend zmq_to_scheduler."
+                )
         if cfg.api_key or cfg.admin_api_key:
             raise ValueError(
                 "--grpc-port is incompatible with --api-key/--admin-api-key "

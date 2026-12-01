@@ -4895,6 +4895,22 @@ class TestGrpcServerArgs(CustomTestCase):
             handle_grpc_args(sa)
         self.assertEqual(resolution_result(sa, "grpc_port"), 50051)
 
+    def test_encoder_native_grpc_requires_scheduler_transfer(self):
+        config = dict(
+            encoder_only=True,
+            grpc_port=50051,
+            encoder_transfer_backend="zmq_to_scheduler",
+        )
+        with envs.SGLANG_RUST_SERVER.override(True):
+            handle_grpc_args(self._args(**config))
+            for invalid in [
+                dict(grpc_mode=True),
+                dict(sidecar="example.sidecar"),
+                dict(encoder_transfer_backend="mooncake"),
+            ]:
+                with self.assertRaises(ValueError):
+                    handle_grpc_args(self._args(**(config | invalid)))
+
     def test_env_grpc_port_enables_native(self):
         sa = self._args(port=30000)
         with (

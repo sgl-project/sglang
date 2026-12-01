@@ -4069,6 +4069,37 @@ class LoraUpdateResponse(msgspec.Struct, kw_only=True, frozen=True):
         return encode_LoraUpdateResponse(self)
 
 
+class EncodeRequest(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.EncodeRequest: JSON object (unknown keys ignored)."""
+
+    rid: str = ""
+    image_data: List[str] = []
+    num_parts: Optional[int] = None
+    part_idx: int = 0
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "EncodeRequest":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_EncodeRequest(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_EncodeRequest(self)
+
+
+class EncodeResponse(msgspec.Struct, kw_only=True, frozen=True):
+    """sglang.api.v1.EncodeResponse: JSON object (unknown keys ignored)."""
+
+    @classmethod
+    def from_json_value(cls, value: Any) -> "EncodeResponse":
+        """Decode a parsed JSON value; raises JsonContractError on a contract violation."""
+        return decode_EncodeResponse(value)
+
+    def to_json_value(self) -> Dict[str, Any]:
+        """Encode to a JSON-ready value (json.dumps-compatible)."""
+        return encode_EncodeResponse(self)
+
+
 class ListModelsRequest(msgspec.Struct, kw_only=True, frozen=True):
     """sglang.api.v1.ListModelsRequest: JSON object (unknown keys ignored)."""
 
@@ -11920,6 +11951,42 @@ def encode_LoraUpdateResponse(v: LoraUpdateResponse) -> Dict[str, Any]:
         d["error_message"] = v.error_message
     if v.loaded_adapters:
         d["loaded_adapters"] = dict(v.loaded_adapters)
+    return d
+
+
+def decode_EncodeRequest(value: Any) -> EncodeRequest:
+    m = _expect_map(value, expected="struct EncodeRequest")
+    kw: Dict[str, Any] = {}
+    for key, x in m.items():
+        if key == "rid":
+            kw["rid"] = _expect_str(x, expected="a string")
+        elif key == "image_data":
+            kw["image_data"] = [] if x is None else [_expect_str(e, expected="a string") for e in _expect_seq(x, expected="a sequence")]
+        elif key == "num_parts":
+            kw["num_parts"] = None if x is None else _expect_uint(x, expected="u32")
+        elif key == "part_idx":
+            kw["part_idx"] = _expect_uint(x, expected="u32")
+    return EncodeRequest(**kw)
+
+
+def encode_EncodeRequest(v: EncodeRequest) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
+    d["rid"] = v.rid
+    if v.image_data:
+        d["image_data"] = list(v.image_data)
+    if v.num_parts is not None:
+        d["num_parts"] = v.num_parts
+    d["part_idx"] = v.part_idx
+    return d
+
+
+def decode_EncodeResponse(value: Any) -> EncodeResponse:
+    m = _expect_map(value, expected="struct EncodeResponse")
+    return EncodeResponse()
+
+
+def encode_EncodeResponse(v: EncodeResponse) -> Dict[str, Any]:
+    d: Dict[str, Any] = {}
     return d
 
 

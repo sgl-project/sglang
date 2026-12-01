@@ -3805,6 +3805,22 @@ pub struct LoraUpdateResponse {
     pub loaded_adapters:
         ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct EncodeRequest {
+    /// Logical request ID shared with Prefill. Do not append a part suffix.
+    #[prost(string, tag = "1")]
+    pub rid: ::prost::alloc::string::String,
+    /// Image sources accepted by the encoder, in prompt order within this part.
+    #[prost(string, repeated, tag = "2")]
+    pub image_data: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Defaults to one part. The index is zero-based.
+    #[prost(uint32, optional, tag = "3")]
+    pub num_parts: ::core::option::Option<u32>,
+    #[prost(uint32, tag = "4")]
+    pub part_idx: u32,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct EncodeResponse {}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ListModelsRequest {}
 #[derive(Clone, PartialEq, ::prost::Message)]

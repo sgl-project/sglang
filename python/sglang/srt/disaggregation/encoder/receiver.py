@@ -25,6 +25,7 @@ from fastapi import FastAPI
 from fastapi.responses import ORJSONResponse, Response
 from transformers import PretrainedConfig
 
+from sglang.srt.disaggregation.encoder import create_part_req_id
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_processor
@@ -802,11 +803,6 @@ def _select_mm_processor_prompt(recv_req, mm_processor):
     if mm_processor.prefer_tokenized_input and input_ids is not None:
         return input_ids
     return recv_req.input_text or input_ids
-
-
-def create_part_req_id(original_req_id: str, part_idx: int) -> str:
-    """Create a unique part request ID by appending part index suffix."""
-    return f"{original_req_id}_local_part_{part_idx}"
 
 
 def extract_original_req_id(part_req_id: str) -> str:
