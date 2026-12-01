@@ -13,8 +13,8 @@ class HostVerifyTree:
     """The verify tree on the host, for the grammar bitmask and the custom logit
     processors' row prefixes (``VerifyStep.adjust``).
 
-    ``from_device`` starts an async copy, so build it before the target verify
-    launch; ``from_host`` is for algorithms that build the tree there (NGRAM).
+    ``from_device`` starts an async copy, so build it as soon as the ids exist;
+    ``from_host`` is for algorithms that build the tree there (NGRAM).
     """
 
     def __init__(self, host: Tuple[torch.Tensor, ...], done_event):
