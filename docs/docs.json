@@ -884,6 +884,326 @@
     {
       "source": "/diffusion.html",
       "destination": "/docs/sglang-diffusion/index"
+    },
+    {
+      "source": "/backend/server_arguments.html",
+      "destination": "/docs/advanced_features/server_arguments"
+    },
+    {
+      "source": "/start/install.html",
+      "destination": "/docs/get-started/install"
+    },
+    {
+      "source": "/hardware-platforms/ascend-npus/ascend_npu_quick_start",
+      "destination": "/docs/hardware-platforms/ascend-npus/getting-started/quick_start"
+    },
+    {
+      "source": "/get_started/install",
+      "destination": "/docs/get-started/install"
+    },
+    {
+      "source": "/advanced_features/router.html",
+      "destination": "/docs/advanced_features/dp_dpa_router_guide"
+    },
+    {
+      "source": "/references/contribution_guide.html",
+      "destination": "/docs/developer_guide/contribution_guide"
+    },
+    {
+      "source": "/supported_models/generative_models.html",
+      "destination": "/docs/supported-models/generative_models"
+    },
+    {
+      "source": "/backend/openai_api_completions.html",
+      "destination": "/docs/basic_usage/openai_api_completions"
+    },
+    {
+      "source": "/platforms/ascend_npu.html",
+      "destination": "/docs/hardware-platforms/ascend-npus/getting-started/installation"
+    },
+    {
+      "source": "/supported_models/support_new_models.html",
+      "destination": "/docs/supported-models/support_new_models"
+    },
+    {
+      "source": "/backend/send_request.html",
+      "destination": "/docs/basic_usage/send_request"
+    },
+    {
+      "source": "/supported_models/transformers_fallback.html",
+      "destination": "/docs/supported-models/transformers_fallback"
+    },
+    {
+      "source": "/backend/sampling_params.html",
+      "destination": "/docs/basic_usage/sampling_params"
+    },
+    {
+      "source": "/backend/structured_outputs.html",
+      "destination": "/docs/advanced_features/structured_outputs"
+    },
+    {
+      "source": "/router/router.html",
+      "destination": "/docs/advanced_features/dp_dpa_router_guide"
+    },
+    {
+      "source": "/backend/server_args.html",
+      "destination": "/docs/advanced_features/server_arguments"
+    },
+    {
+      "source": "/backend/openai_api_vision.html",
+      "destination": "/docs/basic_usage/openai_api_vision"
+    },
+    {
+      "source": "/references/benchmark_and_profiling.html",
+      "destination": "/docs/developer_guide/benchmark_and_profiling"
+    },
+    {
+      "source": "/developer/contribution_guide.html",
+      "destination": "/docs/developer_guide/contribution_guide"
+    },
+    {
+      "source": "/backend/speculative_decoding.html",
+      "destination": "/docs/advanced_features/speculative_decoding"
+    },
+    {
+      "source": "/platforms/ascend_npu_support_models.html",
+      "destination": "/docs/hardware-platforms/ascend-npus/reference/support_models"
+    },
+    {
+      "source": "/supported_models/multimodal_language_models.html",
+      "destination": "/docs/supported-models/multimodal_language_models"
+    },
+    {
+      "source": "/advanced_features/function_calling.html",
+      "destination": "/docs/advanced_features/tool_parser"
+    },
+    {
+      "source": "/supported_models/embedding_models.html",
+      "destination": "/docs/supported-models/embedding_models"
+    },
+    {
+      "source": "/docs/get_started/install",
+      "destination": "/docs/get-started/install"
+    },
+    {
+      "source": "/backend/openai_api_completions",
+      "destination": "/docs/basic_usage/openai_api_completions"
+    },
+    {
+      "source": "/getting_started/install.html",
+      "destination": "/docs/get-started/install"
+    },
+    {
+      "source": "/backend/function_calling.html",
+      "destination": "/docs/advanced_features/tool_parser"
+    },
+    {
+      "source": "/references/sampling_params.html",
+      "destination": "/docs/basic_usage/sampling_params"
+    },
+    {
+      "source": "/docs/get-started/installation",
+      "destination": "/docs/get-started/install"
+    },
+    {
+      "source": "/supported_models/modelscope.html",
+      "destination": "/docs/supported-models/modelscope"
+    },
+    {
+      "source": "/backend/quantization.html",
+      "destination": "/docs/advanced_features/quantization"
+    },
+    {
+      "source": "/docs/backend/server_arguments",
+      "destination": "/docs/advanced_features/server_arguments"
+    },
+    {
+      "source": "/docs/backend/speculative_decoding",
+      "destination": "/docs/advanced_features/speculative_decoding"
+    },
+    {
+      "source": "/backend/native_api.html",
+      "destination": "/docs/basic_usage/native_api"
+    },
+    {
+      "source": "/platforms/ascend_npu_qwen3_5_examples.html",
+      "destination": "/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_397b"
+    },
+    {
+      "source": "/advanced_features/paged_experts.html",
+      "destination": "/docs/advanced_features/paged_experts"
+    },
+    {
+      "source": "/references/supported_models.html",
+      "destination": "/docs/supported-models"
+    },
+    {
+      "source": "/references/server_arguments.html",
+      "destination": "/docs/advanced_features/server_arguments"
+    },
+    {
+      "source": "/backend/pd_disaggregation.html",
+      "destination": "/docs/advanced_features/pd_disaggregation"
+    },
+    {
+      "source": "/backend/hyperparameter_tuning.html",
+      "destination": "/docs/advanced_features/hyperparameter_tuning"
+    },
+    {
+      "source": "/docs/advanced_features/router",
+      "destination": "/docs/advanced_features/dp_dpa_router_guide"
+    },
+    {
+      "source": "/get-started/install.html",
+      "destination": "/docs/get-started/install"
+    },
+    {
+      "source": "/start/send_request.html",
+      "destination": "/docs/basic_usage/send_request"
+    },
+    {
+      "source": "/docs/hardware-platforms/ascend-npus/ascend_npu_deepseek_example",
+      "destination": "/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v3_2"
+    },
+    {
+      "source": "/platforms/ascend_npu_support.html",
+      "destination": "/docs/hardware-platforms/ascend-npus/getting-started/quick_start"
+    },
+    {
+      "source": "/backend/server_arguments",
+      "destination": "/docs/advanced_features/server_arguments"
+    },
+    {
+      "source": "/docs/hardware-platforms/ascend-npus/ascend_npu_glm5_examples",
+      "destination": "/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_1"
+    },
+    {
+      "source": "/docs/hardware-platforms/ascend-npus/getting-started/quickstart",
+      "destination": "/docs/hardware-platforms/ascend-npus/getting-started/quick_start"
+    },
+    {
+      "source": "/docs/hardware-platforms/ascend-npus/ascend_npu_qwen3_5_examples",
+      "destination": "/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_397b"
+    },
+    {
+      "source": "/get_started/installation.html",
+      "destination": "/docs/get-started/install"
+    },
+    {
+      "source": "/backend/structured_outputs_for_reasoning_models.html",
+      "destination": "/docs/advanced_features/structured_outputs_for_reasoning_models"
+    },
+    {
+      "source": "/docs/developer_guide/contribution_guide.html",
+      "destination": "/docs/developer_guide/contribution_guide"
+    },
+    {
+      "source": "/supported_models",
+      "destination": "/docs/supported-models"
+    },
+    {
+      "source": "/get_started/install_sglang.html",
+      "destination": "/docs/get-started/install"
+    },
+    {
+      "source": "/docs/references/server_arguments",
+      "destination": "/docs/advanced_features/server_arguments"
+    },
+    {
+      "source": "/diffusion",
+      "destination": "/docs/sglang-diffusion/index"
+    },
+    {
+      "source": "/docs/hardware-platforms/ascend-npus/ascend_npu_qwen3_examples",
+      "destination": "/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_235b_a22b"
+    },
+    {
+      "source": "/developer_guide/bench_serving",
+      "destination": "/docs/developer_guide/bench_serving"
+    },
+    {
+      "source": "/platforms/ascend_npu_qwen3_examples.html",
+      "destination": "/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_235b_a22b"
+    },
+    {
+      "source": "/references/modelscope.html",
+      "destination": "/docs/supported-models/modelscope"
+    },
+    {
+      "source": "/docs/hardware-platforms/ascend-npus/ascend_npu_best_practice",
+      "destination": "/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_235b_a22b"
+    },
+    {
+      "source": "/backend/openai_api_embeddings.html",
+      "destination": "/docs/basic_usage/openai_api_embeddings"
+    },
+    {
+      "source": "/docs/advanced_features/server_arguments.html",
+      "destination": "/docs/advanced_features/server_arguments"
+    },
+    {
+      "source": "/docs/developer-guide/benchmark-and-profiling",
+      "destination": "/docs/developer_guide/benchmark_and_profiling"
+    },
+    {
+      "source": "/advanced_features/server_arguments",
+      "destination": "/docs/advanced_features/server_arguments"
+    },
+    {
+      "source": "/backend/offline_engine_api.html",
+      "destination": "/docs/basic_usage/offline_engine_api"
+    },
+    {
+      "source": "/supported_models/mindspore_models.html",
+      "destination": "/docs/supported-models/mindspore_models"
+    },
+    {
+      "source": "/references/release_process.html",
+      "destination": "/docs/developer_guide/release_process"
+    },
+    {
+      "source": "/advanced_features/session_radix_cache.html",
+      "destination": "/docs/advanced_features/session_radix_cache"
+    },
+    {
+      "source": "/backend/attention_backend.html",
+      "destination": "/docs/advanced_features/attention_backend"
+    },
+    {
+      "source": "/backend/lora.html",
+      "destination": "/docs/advanced_features/lora"
+    },
+    {
+      "source": "/platforms/ascend_npu_support_features.html",
+      "destination": "/docs/hardware-platforms/ascend-npus/reference/support_features"
+    },
+    {
+      "source": "/references/environment_variables",
+      "destination": "/docs/references/environment_variables"
+    },
+    {
+      "source": "/docs/advanced_features/hicache.html",
+      "destination": "/docs/advanced_features/hicache"
+    },
+    {
+      "source": "/platforms/ascend_npu_best_practice.html",
+      "destination": "/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_235b_a22b"
+    },
+    {
+      "source": "/platforms/ascend_npu_deepseek_example.html",
+      "destination": "/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v3_2"
+    },
+    {
+      "source": "/backend/separate_reasoning.html",
+      "destination": "/docs/advanced_features/separate_reasoning"
+    },
+    {
+      "source": "/references/hyperparameter_tuning.html",
+      "destination": "/docs/advanced_features/hyperparameter_tuning"
+    },
+    {
+      "source": "/get-started/install",
+      "destination": "/docs/get-started/install"
     }
   ],
   "colors": {
