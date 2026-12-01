@@ -1191,9 +1191,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         # Must stay ahead of the target verify launch below.
         host_tree = (
-            HostVerifyTree.from_linear_chain(verify_ids_2d)
-            if verify.needs_host_tree
-            else None
+            HostVerifyTree.from_block(verify_ids_2d) if verify.needs_host_tree else None
         )
 
         fold_eligible = (

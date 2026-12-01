@@ -16,7 +16,7 @@ Two entries run it:
 Each stage reads its launch state from `SamplingBatchInfo`, which the scheduler
 builds at each launch (`set_launch_state`). A verify differs only in what each
 stage gets: several rows per request, the penalty along the draft tree or
-chain, a grammar mask built over the draft tree, and custom logit processors
+block, a grammar mask built over the draft tree, and custom logit processors
 that read each row's draft prefix. Penalty and watermark keep
 per-request state, so each commits the sampled tokens or the verify's
 `VerifyAccept`. A `SamplingObserver` sees the decode logits between the penalty
@@ -211,7 +211,7 @@ def _adjust_before_watermark(
     Without ``draft_tokens``, one row per request, and the grammar mask is built
     here from the step's grammars. A verify passes ``draft_tokens`` [bs, width]
     (row ``i * width + j`` is request i's draft token j) and the mask it built
-    over the draft tree: the penalty follows the draft chain, or the tree
+    over the draft tree: the penalty follows the draft block, or the tree
     ``next_child`` / ``next_sibling`` give, and logit_bias gets ``width`` rows
     per request.
     """

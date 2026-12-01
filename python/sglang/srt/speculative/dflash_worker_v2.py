@@ -3570,9 +3570,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         # Must stay ahead of the target verify launch below.
         host_tree = (
-            HostVerifyTree.from_linear_chain(draft_tokens)
-            if verify.needs_host_tree
-            else None
+            HostVerifyTree.from_block(draft_tokens) if verify.needs_host_tree else None
         )
 
         # --- 2) Target verify.
