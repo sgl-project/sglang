@@ -12,6 +12,7 @@ Key MoE characteristics:
 - Post-hoc normalization of top-k weights
 """
 
+import re
 from typing import Iterable, List, Optional, Set, Tuple
 
 import torch
@@ -23,7 +24,6 @@ from sglang.kernels.ops.mamba.lfm_short_conv import (
     fused_lfm_short_conv_prefill,
 )
 from sglang.srt.configs.lfm2_moe import Lfm2MoeConfig
-from sglang.srt.distributed import get_pp_group
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.mamba.causal_conv1d import (
     causal_conv1d_fn,
@@ -42,6 +42,8 @@ from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.layers.utils.layer_list import make_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -56,8 +58,12 @@ from sglang.srt.models.lfm2 import (
     register_shortconv_verify_buffers,
     shortconv_target_verify,
 )
+from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import add_prefix, make_layers, set_weight_attrs
+
+# The checkpoint names the dense MLP's down projection w2.
+_CKPT_DENSE_DOWN_PROJ = "feed_forward.w2"
+_DENSE_DOWN_PROJ = "feed_forward.down_proj"
 
 
 class Lfm2MoeMLP(nn.Module):
@@ -163,6 +169,7 @@ class Lfm2MoeSparseMoeBlock(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("experts", prefix),
         )
+        self.topk.bind_runner_backend(self.experts.runner_backend)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Optimized expert forward pass using FusedMoE."""
@@ -320,11 +327,15 @@ class Lfm2MoeShortConv(nn.Module):
         self.conv_weight = nn.Parameter(
             torch.empty(self.hidden_size_per_partition, self.conv_kernel)
         )
-        set_weight_attrs(self.conv_weight, {"weight_loader": sharded_weight_loader(0)})
+        set_weight_attrs(
+            self.conv_weight,
+            {"weight_loader": sharded_weight_loader(0, parallel_group="tp")},
+        )
         if self.use_bias:
             self.conv_bias = nn.Parameter(torch.empty(self.hidden_size_per_partition))
             set_weight_attrs(
-                self.conv_bias, {"weight_loader": sharded_weight_loader(0)}
+                self.conv_bias,
+                {"weight_loader": sharded_weight_loader(0, parallel_group="tp")},
             )
         else:
             self.register_parameter("conv_bias", None)
@@ -590,6 +601,20 @@ class Lfm2MoeForCausalLM(nn.Module):
 
     fall_back_to_pt_during_load = False
 
+    # Checkpoint shard names of the fused layers, so ignore lists resolve (the
+    # dense MLP is w1/w3/w2). Split q/k/v keeps a partial qkv regex an error.
+    packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["w1", "w3"],
+    }
+    # The second entry renames the escaped form inside `re:` ignore patterns.
+    hf_to_sglang_mapper = WeightsMapper(
+        orig_to_new_substr={
+            _CKPT_DENSE_DOWN_PROJ: _DENSE_DOWN_PROJ,
+            re.escape(_CKPT_DENSE_DOWN_PROJ): re.escape(_DENSE_DOWN_PROJ),
+        }
+    )
+
     def __init__(
         self,
         config: Lfm2MoeConfig,
@@ -598,7 +623,7 @@ class Lfm2MoeForCausalLM(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
-        self.pp_group = get_pp_group()
+        self.pp_group = get_parallel().pp_group
         assert self.pp_group.is_first_rank and self.pp_group.is_last_rank
 
         self.quant_config = quant_config
@@ -700,8 +725,8 @@ class Lfm2MoeForCausalLM(nn.Module):
                 name = name.replace(".conv.conv.bias", ".conv.conv_bias")
 
             # Handle dense MLP w2 -> down_proj
-            if "feed_forward.w2" in name and "experts" not in name:
-                name = name.replace("feed_forward.w2", "feed_forward.down_proj")
+            if _CKPT_DENSE_DOWN_PROJ in name and "experts" not in name:
+                name = name.replace(_CKPT_DENSE_DOWN_PROJ, _DENSE_DOWN_PROJ)
 
             # Transformers >= v5.0 packs MoE expert weights into a single 3D tensor
             # per projection (experts.gate_up_proj / experts.down_proj) instead of

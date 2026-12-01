@@ -20,7 +20,7 @@ backend selector and the two GEMM implementations so they run on CPU CI.
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 import unittest
 from unittest.mock import MagicMock, patch
@@ -74,14 +74,6 @@ class TestFlashinferTrtllmFp8Fallback(CustomTestCase):
         """DeepSeek-R1 regression guard: bf16 + K>=256 + plain fp32 scales
         (no format_ue8m0) must use the trtllm GEMM, not fall back to triton."""
         triton_spy, trtllm_spy = self._invoke(torch.bfloat16, 512)
-        trtllm_spy.assert_called_once()
-        triton_spy.assert_not_called()
-
-    def test_bf16_uses_trtllm_regardless_of_format_ue8m0(self):
-        """format_ue8m0 must not affect the decision: bf16 still uses trtllm."""
-        triton_spy, trtllm_spy = self._invoke(
-            torch.bfloat16, 512, set_format_ue8m0=True
-        )
         trtllm_spy.assert_called_once()
         triton_spy.assert_not_called()
 

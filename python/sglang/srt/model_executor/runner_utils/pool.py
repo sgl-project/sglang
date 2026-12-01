@@ -174,6 +174,16 @@ def graph_pool_borrow_enabled() -> bool:
     return get_global_graph_memory_pool() is not None
 
 
+def prewarm_graph_pool_borrow() -> None:
+    """Initialize cuBLAS's persistent workspace outside borrowed storage.
+
+    Run on the forward stream before final KV sizing. Otherwise the first
+    borrowed GEMM leaves a cached workspace alive across graph replay.
+    """
+    if graph_pool_borrow_enabled():
+        torch.cuda.current_blas_handle()
+
+
 @contextmanager
 def graph_pool_user_scope(user: str) -> Iterator[None]:
     state = _get_graph_pool_borrow_state()
@@ -288,16 +298,6 @@ _PRECARVE_MIN_RUN_BYTES = 64 << 20
 _PRECARVE_SMALL_RESERVE_BYTES = 32 << 20
 # The caching allocator rounds large segment requests up to 2 MiB.
 _PRECARVE_GRANULARITY = 2 << 20
-
-
-def graph_pool_borrow_can_fit(nbytes: int) -> bool:
-    """Whether one free run fits the payload plus allocator padding and reserve."""
-    if nbytes <= 0:
-        return False
-    required = (
-        nbytes + _PRECARVE_GRANULARITY - 1
-    ) // _PRECARVE_GRANULARITY * _PRECARVE_GRANULARITY + _PRECARVE_SMALL_RESERVE_BYTES
-    return graph_pool_borrow_largest_run() >= required
 
 
 def _precarve_run_segments(runs: list[tuple[int, int]]) -> None:

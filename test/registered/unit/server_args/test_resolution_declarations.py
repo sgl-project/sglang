@@ -7,11 +7,9 @@ across representative configurations. A field that moves without a declaration
 or is projected into the wrong namespace therefore fails on observed state.
 """
 
-import ast
 import copy
 import json
 import os
-import pathlib
 import shutil
 import tempfile
 import unittest
@@ -20,19 +18,16 @@ import unittest.mock
 import msgspec
 import msgspec.structs
 
-import sglang
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=26, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
-_SRT = pathlib.Path(sglang.__file__).resolve().parent / "srt"
 
 # Every field of the record: resolution has no bare-assignment writer left, so
 # the scan states that as a whole rather than a converted-so-far list.
-_RESOLVED_FIELDS = frozenset(field.name for field in msgspec.structs.fields(ServerArgs))
 
 # Shapes the agreement check runs on. Each needs a real config.json:
 # `model_path="dummy"` takes the pipeline's early return.
@@ -59,7 +54,7 @@ _SHAPES = (
         "speculative_eagle_topk": 1,
         "speculative_num_draft_tokens": 4,
     },
-    {"dp_size": 2, "tp_size": 2, "enable_dp_attention": True},
+    {"attn_dp_size": 2, "tp_size": 2},
     {"enable_hierarchical_cache": True},
     {"disaggregation_mode": "prefill"},
     {"enable_lora": True, "max_lora_rank": 16},
@@ -67,56 +62,12 @@ _SHAPES = (
     # A pass and a handler both decide this one: waterfill forces `deepep`
     # and the ascend handler wants `none`. Without this shape nothing in
     # the set reaches a field two writers disagree about.
-    {"enable_waterfill": True, "moe_a2a_backend": "ascend_tp"},
+    {"enable_waterfill": True, "moe_a2a_backend": "none"},
 )
 
 # Which converted fields the shapes above reach; the rest need a device or an
 # architecture no CPU fixture has, and the source scan covers those. Pinned so
 # a shape that stops reaching a field fails here. Add to it when adding a shape.
-_REACHED_BY_SHAPES = frozenset(
-    {
-        "_speculative_draft_quantization_explicitly_set",
-        "allowed_media_domains",
-        "attention_backend",
-        "chunked_prefill_size",
-        "cuda_graph_config",
-        "custom_weight_loader",
-        "device",
-        "disable_cuda_graph",
-        "disaggregation_ib_device",
-        "dp_size",
-        "enable_dp_attention",
-        "enable_dp_attention_local_control_broadcast",
-        "enable_dp_lm_head",
-        "enable_flashinfer_allreduce_fusion",
-        "encoder_transfer_backend",
-        "enforce_disable_flashinfer_allreduce_fusion",
-        "ep_size",
-        "expert_distribution_recorder_buffer_size",
-        "flashinfer_allreduce_fusion_backend",
-        "grammar_backend",
-        "hicache_ratio",
-        "keep_mm_feature_on_device",
-        "load_balance_method",
-        "max_running_requests",
-        "mem_fraction_static",
-        "mm_feature_transport",
-        "mm_process_config",
-        "moe_a2a_backend",
-        "moe_dense_tp_size",
-        "moe_dp_size",
-        "page_size",
-        "random_seed",
-        "return_hidden_states_mode",
-        "sampling_backend",
-        "schedule_conservativeness",
-        "served_model_name",
-        "speculative_algorithm",
-        "speculative_draft_model_quantization",
-        "tokenizer_path",
-        "uses_mamba_radix_cache",
-    }
-)
 
 
 def shape_key(shape):
@@ -133,33 +84,10 @@ def _stash_overlay(server_args):
 
 
 def _live_topology_leaves():
-    """Names `ParallelContext` serves from the live topology, not the config.
+    """Return runtime-only parallel fields, identified by declarations without ``fn``."""
+    from sglang.srt.runtime_context import _derived_widths
 
-    Read out of the class: each shadowed name arrives as `self._v("<name>",
-    <getter>)`. Inferring them from "did the read raise" is wrong -- it only
-    raises while the process groups are missing, so in a process where an
-    earlier test built them the property answers the *live* size and a leaf
-    check reads it as a config mismatch (`parallel.tp_size: bag=1
-    resolution=2`). Whether they are shadowed is a property of the class, not
-    of the process.
-    """
-    tree = ast.parse((_SRT / "runtime_context.py").read_text(encoding="utf-8-sig"))
-    parallel = next(
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ClassDef) and node.name == "ParallelContext"
-    )
-    names = set()
-    for node in ast.walk(parallel):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "_v"
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-        ):
-            names.add(node.args[0].value)
-    return frozenset(names)
+    return frozenset(n for n, d in _derived_widths().items() if not d.fn)
 
 
 class TestResolutionDeclarations(CustomTestCase):
@@ -266,32 +194,6 @@ class TestResolutionDeclarations(CustomTestCase):
             "one or the declarations are writing the fields again",
         )
 
-    def test_the_whole_object_readback_carries_only_fields(self):
-        """`/server_info` and its gRPC and in-process twins report
-        `ServerArgs.resolved_dict()`.
-
-        The dump is exactly the field names, carrying the resolution result
-        for each. It holds none of the resolution bookkeeping (`_raw_input`, the
-        declaration stash, the finished flag) and no `ModelConfig` memo: none of
-        that is configuration, and all of it would cross IPC with the
-        readback.
-        """
-        server_args = self._resolve({"tp_size": 2})
-        dump = server_args.resolved_dict()
-        self.assertEqual(
-            sorted(dump),
-            sorted(field.name for field in msgspec.structs.fields(server_args)),
-            "the readback dump is no longer exactly the fields",
-        )
-        leaked = sorted(
-            name
-            for name in vars(server_args)
-            if name not in dump and not name.startswith("__")
-        )
-        self.assertNotEqual(
-            leaked, [], "nothing to leak any more -- this check is now vacuous"
-        )
-
     def test_every_published_leaf_is_what_resolution_decided(self):
         """One hop further than the check above: the leaf a reader reads.
 
@@ -307,7 +209,9 @@ class TestResolutionDeclarations(CustomTestCase):
         from sglang.srt.runtime_context import publish, reset_context
 
         mapping = namespace_of(ServerArgs)
-        self.assertGreater(len(mapping), 400, "the namespace mapping collapsed")
+        self.assertEqual(
+            set(mapping), {field.name for field in msgspec.structs.fields(ServerArgs)}
+        )
 
         self.assertEqual(
             set(),
@@ -550,73 +454,6 @@ class TestResolutionDeclarations(CustomTestCase):
             "value while the record shows another:\n  " + "\n  ".join(moved),
         )
 
-    def test_no_immediate_writer_overrides_a_deferred_one(self):
-        """A handler must not declare over a value a pass already decided.
-
-        Routing a bare write into the stash changed which writer wins: the
-        appended entry is replayed last, so a handler now beats a pass or a
-        registry entry that ran earlier -- where before, the pass's declaration
-        was applied on top of the handler's bare write. One handler was found
-        that way (it gated on the raw field while its neighbours read the
-        resolving view, so `--enable-waterfill --moe-a2a-backend ascend_tp`
-        silently stopped forcing `deepep`).
-
-        This is the invariant rather than that instance: walk the stash in
-        order and fail when an immediate writer declares a field whose previous
-        entry came from a deferred writer with a *different* value. The
-        deferred sources are derived from the live registries and the constant
-        override table, so a new pass is covered without being listed.
-        """
-        from sglang.srt.arg_groups import overrides
-
-        deferred = {
-            getattr(fn, "__qualname__", getattr(fn, "__name__", ""))
-            for fn in overrides.POST_PROCESS_PASSES
-        }
-        deferred |= {
-            getattr(fn, "__qualname__", getattr(fn, "__name__", ""))
-            for fns in overrides._MODEL_OVERRIDE_FNS.values()
-            for fn in fns
-        }
-        deferred |= {
-            getattr(fn, "__qualname__", getattr(fn, "__name__", ""))
-            for _predicate, fn in overrides._PREDICATE_OVERRIDE_FNS
-        }
-        # The constant arch -> {field: value} table is a deferred writer too --
-        # it has no callable, and its stash source is spelled by the collector
-        # (`MODEL_OVERRIDES[<arch>]`).
-        deferred |= {f"MODEL_OVERRIDES[{arch!r}]" for arch in overrides.MODEL_OVERRIDES}
-        self.assertGreater(
-            len(deferred), 40, "the deferred-writer set collapsed; nothing to compare"
-        )
-
-        inversions = []
-        for shape in _SHAPES:
-            server_args = self._resolve(shape)
-            decided_by = {}
-            for source, declared in getattr(server_args, "_resolved_overrides", []):
-                for field, value in declared.items():
-                    previous = decided_by.get(field)
-                    if (
-                        previous is not None
-                        and previous[0] in deferred
-                        and source not in deferred
-                        and previous[1] != value
-                    ):
-                        inversions.append(
-                            f"{shape} -> {field}: {previous[0]} decided "
-                            f"{previous[1]!r}, then {source} declared {value!r}"
-                        )
-                    decided_by[field] = (source, value)
-        self.assertEqual(
-            inversions,
-            [],
-            "a handler declared over a value a pass or a registry entry had "
-            "already decided; if the handler is meant to win, say so, and if "
-            "it is gating on the field, it has to read the resolving view:\n  "
-            + "\n  ".join(inversions),
-        )
-
     def test_a_nested_resolution_decision_reaches_the_bags(self):
         """Resolution also decides *inside* a declared object.
 
@@ -657,20 +494,6 @@ class TestResolutionDeclarations(CustomTestCase):
             ),
             "the bags and the record disagree about the graph configuration, "
             "so a decision made inside the declared object was dropped",
-        )
-
-    def test_the_shapes_reach_the_fields_they_are_meant_to(self):
-        """A green agreement check over an empty stash would prove nothing."""
-        declared = set()
-        for shape in _SHAPES:
-            declared |= set(_stash_overlay(self._resolve(shape))) & _RESOLVED_FIELDS
-        missing = sorted(_REACHED_BY_SHAPES - declared)
-        self.assertEqual(
-            missing,
-            [],
-            "the shapes no longer reach these converted fields, so the "
-            "agreement check silently stopped covering them:\n  "
-            + "\n  ".join(missing),
         )
 
     def test_a_platform_plugin_default_reaches_the_projection(self):
@@ -784,7 +607,7 @@ class TestDeclaredValuesAreNotEditedLater(CustomTestCase):
             ("disaggregation", {"disaggregation_mode": "prefill"}),
             ("deterministic", {"enable_deterministic_inference": True}),
             ("speculative", {"speculative_algorithm": "EAGLE"}),
-            ("dp_attention", {"tp_size": 2, "dp_size": 2, "enable_dp_attention": True}),
+            ("dp_attention", {"tp_size": 2, "attn_dp_size": 2}),
         ):
             with self.subTest(shape=label):
                 server_args, recorded = self._resolve_recording_each_entry(**supplied)

@@ -3,11 +3,11 @@ wrapping contracts — tensors are zero-copy views over the Rust-owned buffers, 
 pad values come from worker-precomputed hashes, since the scheduler loop must
 never hash features. Synthetic buffers, so this needs no Rust extension."""
 
-import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import numpy as np
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -15,12 +15,17 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.managers.req_types import (
+    MultimodalDataItem,
+    MultimodalProcessorOutput,
+)
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.rust_server.multimodal import (  # noqa: E402
     RustMmProcessor,
     RustMmSpec,
 )
 
-register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class TestWrapEncoded(CustomTestCase):
@@ -48,22 +53,45 @@ class TestWrapEncoded(CustomTestCase):
     OFFSETS = [(2, 5), (8, 8)]
 
     def transport(self, features):
-        """Inline: the features ride the numpy array itself."""
-        return dict(features=features, shm_names=None)
+        """Inline: each item's features ride their own shaped numpy array
+        (views of one backing array here, so a write shows through both)."""
+        return {
+            "mm.feature.0": features[:24].reshape(4, 6),
+            "mm.feature.1": features[24:].reshape(1, 6),
+        }
+
+    def meta(self):
+        """The `mm.meta` sidecar as the Rust worker encodes it."""
+        return np.frombuffer(
+            msgspec.msgpack.encode(
+                {
+                    "items": [
+                        {
+                            "modality": "image",
+                            "hash": item_hash,
+                            "identity": [item_hash] * 32,
+                            "offsets": [list(offset)],
+                            "model_specific_data": {"image_grid_thw": list(grid)},
+                        }
+                        for grid, item_hash, offset in zip(
+                            self.GRIDS, self.HASHES, self.OFFSETS
+                        )
+                    ],
+                    "token_ids": None,
+                    "mrope_delta": -3,
+                }
+            ),
+            dtype=np.uint8,
+        )
 
     def build(self):
         features = np.arange(30, dtype=np.float32)
-        output = RustMmProcessor.wrap_encoded(
-            self.spec,
-            SimpleNamespace(  # the shape of Rust's MmEncodedResult
-                grids=self.GRIDS,
-                hashes=self.HASHES,
-                offsets=self.OFFSETS,
-                mrope=np.arange(30, dtype=np.int64),
-                mrope_delta=-3,
-                **self.transport(features),
-            ),
-        )
+        buffers = {  # the `mm.*` buffers of one `IngressRequest`
+            "mm.mrope": np.arange(30, dtype=np.int64).reshape(3, 10),
+            "mm.meta": self.meta(),
+            **self.transport(features),
+        }
+        output = RustMmProcessor.wrap_encoded(self.spec, buffers)
         return output, features
 
     def test_wraps_and_slices_native_buffers(self):
@@ -83,23 +111,73 @@ class TestWrapEncoded(CustomTestCase):
         features[0] = 99
         self.assertEqual(output.mm_items[0].feature[0, 0].item(), 99)
 
-    def test_optional_pad_values_use_precomputed_hashes(self):
-        from sglang.srt.managers.schedule_batch import _compute_pad_value
+    def test_video_item_matches_the_python_processor_fields(self):
+        """A video item reaches the scheduler as Python's own Qwen3-VL item does:
+        modality VIDEO, one offset per temporal patch, and `video_grid_thw` as a
+        [1, 3] int64 tensor."""
+        meta = msgspec.msgpack.decode(self.meta().tobytes())
+        meta["items"][0] = {
+            "modality": "video",
+            "hash": 303,
+            "identity": [7] * 32,
+            "offsets": [[2, 3], [5, 6]],
+            "model_specific_data": {"video_grid_thw": [2, 1, 2]},
+        }
+        buffers = {
+            "mm.mrope": np.arange(30, dtype=np.int64).reshape(3, 10),
+            "mm.meta": np.frombuffer(msgspec.msgpack.encode(meta), dtype=np.uint8),
+            **self.transport(np.arange(30, dtype=np.float32)),
+        }
+        video = RustMmProcessor.wrap_encoded(self.spec, buffers).mm_items[0]
+        self.assertEqual(video.modality, Modality.VIDEO)
+        self.assertEqual(video.offsets, [(2, 3), (5, 6)])
+        self.assertEqual(list(video.model_specific_data), ["video_grid_thw"])
+        grid = video.model_specific_data["video_grid_thw"]
+        self.assertEqual((grid.tolist(), str(grid.dtype)), ([[2, 1, 2]], "torch.int64"))
 
-        # The whole point of worker-precomputed hashes is that the scheduler
-        # loop never runs hash_feature — make any call a hard failure.
-        with (
-            patch.dict(os.environ, {"SGLANG_MM_PRECOMPUTE_HASH": "1"}),
-            patch(
-                "sglang.srt.managers.mm_utils.hash_feature",
-                side_effect=AssertionError("scheduler loop must not hash features"),
-            ),
-        ):
-            output, _ = self.build()
-        self.assertEqual(
-            [item.pad_value for item in output.mm_items],
-            [_compute_pad_value(101), _compute_pad_value(202)],
-        )
+
+class FakeShmBuffer:
+    """The Rust extension's ``ShmBuffer`` contract: it owns the unlink until
+    ``release()`` hands it to the stubs, or ``discard()`` unlinks now."""
+
+    def __init__(self, name, shape):
+        self.name = name
+        self.dtype = "float32"
+        self.shape = shape
+        self.released = False
+        self.discarded = False
+
+    def release(self):
+        self.released = True
+
+    def discard(self):
+        from multiprocessing import shared_memory
+
+        self.discarded = True
+        try:
+            handle = shared_memory.SharedMemory(name=self.name)
+        except FileNotFoundError:
+            return
+        handle.close()
+        handle.unlink()
+
+
+def ring_words(payload: bytes) -> np.ndarray:
+    """The payload as the Rust worker parks it: zero-padded i64 words."""
+    words = np.zeros(-(-len(payload) // 8), dtype=np.int64)
+    words.view(np.uint8)[: len(payload)] = np.frombuffer(payload, dtype=np.uint8)
+    return words
+
+
+def segment_exists(name) -> bool:
+    from multiprocessing import shared_memory
+
+    try:
+        handle = shared_memory.SharedMemory(name=name)
+    except FileNotFoundError:
+        return False
+    handle.close()
+    return True
 
 
 class TestWrapEncodedShm(TestWrapEncoded):
@@ -110,6 +188,7 @@ class TestWrapEncodedShm(TestWrapEncoded):
     def setUp(self):
         super().setUp()
         self._segments = []
+        self._buffers = []
 
     def tearDown(self):
         # Defensive: unlink anything a failing test left behind.
@@ -135,8 +214,15 @@ class TestWrapEncodedShm(TestWrapEncoded):
         return names
 
     def transport(self, features):
-        """Shm: the worker parked each item's slice in its own segment."""
-        return dict(features=None, shm_names=self._park(features))
+        """Shm: the worker placed each item's slice in its own segment; the
+        buffer is the `ShmBuffer` stub naming it."""
+        self._buffers = [
+            FakeShmBuffer(name, (n, 6))
+            for name, n in zip(
+                self._park(features), [t * h * w for t, h, w in self.GRIDS]
+            )
+        ]
+        return {f"mm.feature.{i}": b for i, b in enumerate(self._buffers)}
 
     def test_wraps_and_slices_native_buffers(self):
         import torch
@@ -146,6 +232,10 @@ class TestWrapEncodedShm(TestWrapEncoded):
         output, features = self.build()
         for item in output.mm_items:
             self.assertIsInstance(item.feature, ShmPointerMMData)
+        # The wrapper never decides ownership: nothing released or discarded
+        # here, and the segments are still there for the drain loop to settle.
+        self.assertFalse(any(b.released or b.discarded for b in self._buffers))
+        self.assertTrue(all(segment_exists(b.name) for b in self._buffers))
         # The stub is a zero-copy view over the segment until materialized.
         self.assertEqual(
             [tuple(item.feature.shape) for item in output.mm_items], [(4, 6), (1, 6)]
@@ -163,6 +253,277 @@ class TestWrapEncodedShm(TestWrapEncoded):
         for item in output.mm_items:
             with self.assertRaises(FileNotFoundError):
                 shared_memory.SharedMemory(name=item.feature.shm_name)
+
+    def test_partial_wrap_failure_closes_stubs_and_decides_nothing(self):
+        """Item 1 fails after item 0's stub exists: the stub is closed, and the
+        wrapper neither releases nor discards; that is the drain loop's call."""
+        features = np.arange(30, dtype=np.float32)
+        meta = msgspec.msgpack.decode(self.meta().tobytes())
+        del meta["items"][1]["model_specific_data"]["image_grid_thw"]
+        buffers = {
+            "mm.mrope": np.arange(30, dtype=np.int64).reshape(3, 10),
+            "mm.meta": np.frombuffer(msgspec.msgpack.encode(meta), dtype=np.uint8),
+            **self.transport(features),
+        }
+        with self.assertRaises(KeyError):
+            RustMmProcessor.wrap_encoded(self.spec, buffers)
+        self.assertFalse(any(b.released or b.discarded for b in self._buffers))
+
+
+class TestDrainShmOwnership(TestWrapEncodedShm):
+    """``RustServer.drain`` must not leak a segment on any rejection path: a
+    header that never decodes (the buffers are never looked at) and a request
+    whose wrapping fails part-way both end with every segment unlinked and the
+    client told."""
+
+    # Reuse the shm fixture only; the inherited cases already ran above.
+    test_wraps_and_slices_native_buffers = None
+    test_optional_pad_values_use_precomputed_hashes = None
+    test_partial_wrap_failure_closes_stubs_and_decides_nothing = None
+
+    def _server(self, header, buffers):
+        from sglang.srt.rust_server.server import RustServer
+
+        errors = []
+        fake = SimpleNamespace(
+            recv_requests=lambda limit: [
+                SimpleNamespace(header=header, buffers=list(buffers.items()))
+            ],
+            push_error=lambda rid, msg: errors.append((rid, msg)),
+        )
+        server = RustServer(server=fake, http_port=0, mm_spec=self.spec)
+        server._mm_cache_namespace = "sha256:" + "12" * 32
+        return server, errors
+
+    @staticmethod
+    def _header(rid):
+        """A minimal generate header, as the Rust api_server encodes it."""
+        from sglang.srt.managers.io_struct import (
+            TokenizedGenerateReqInput,
+            msgpack_encode,
+        )
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        return msgpack_encode(
+            TokenizedGenerateReqInput(
+                rid=rid,
+                input_text="t",
+                input_ids=None,  # rides the `input_ids` buffer, as from Rust
+                input_embeds=None,
+                mm_inputs=None,
+                token_type_ids=None,
+                sampling_params=SamplingParams(),
+                return_logprob=False,
+                logprob_start_len=0,
+                top_logprobs_num=0,
+                token_ids_logprob=None,
+                stream=False,
+            )
+        )
+
+    def _request_buffers(self, meta=None):
+        features = np.arange(30, dtype=np.float32)
+        return {
+            "mm.mrope": np.arange(30, dtype=np.int64).reshape(3, 10),
+            "mm.meta": self.meta() if meta is None else meta,
+            **self.transport(features),
+        }
+
+    def test_malformed_header_discards_segments(self):
+        server, errors = self._server(b"\xc1", self._request_buffers())
+        self.assertEqual(server.drain(8), [])
+        self.assertFalse(any(segment_exists(b.name) for b in self._buffers))
+        self.assertFalse(any(b.released for b in self._buffers))
+
+    def test_wrap_failure_rejects_request_and_discards_segments(self):
+        meta = msgspec.msgpack.decode(self.meta().tobytes())
+        del meta["items"][1]["model_specific_data"]["image_grid_thw"]
+        header = self._header("r1")
+        server, errors = self._server(
+            header,
+            self._request_buffers(
+                np.frombuffer(msgspec.msgpack.encode(meta), dtype=np.uint8)
+            ),
+        )
+        self.assertEqual(server.drain(8), [], "rejected, not handed to the scheduler")
+        self.assertEqual([rid for rid, _ in errors], ["r1"])
+        self.assertFalse(any(segment_exists(b.name) for b in self._buffers))
+        self.assertFalse(any(b.released for b in self._buffers))
+
+    def test_admitted_request_keeps_segments_for_receivers(self):
+        from sglang.srt.managers.mm_utils import ShmPointerMMData
+
+        header = self._header("r2")
+        server, errors = self._server(header, self._request_buffers())
+        drained = server.drain(8)
+        self.assertEqual(errors, [], msg=str(errors))
+        (obj,) = drained
+        self.assertTrue(all(b.released for b in self._buffers))
+        # Still there until a receiver materializes: nothing unlinked early.
+        self.assertTrue(all(segment_exists(b.name) for b in self._buffers))
+        for item in obj.mm_inputs.mm_items:
+            self.assertIsInstance(item.feature, ShmPointerMMData)
+            item.feature.materialize()
+        self.assertFalse(any(segment_exists(b.name) for b in self._buffers))
+
+    def test_drain_admits_python_fallback_items_bound_by_their_processor(self):
+        """A Python processor binds its own cache fingerprint to each item; the
+        drain must admit such an item, not reject it as another processor's."""
+        import torch
+
+        from sglang.srt.rust_server.multimodal import PythonMmFallback
+
+        item = MultimodalDataItem(modality=Modality.IMAGE, feature=torch.zeros(2, 3))
+        item.set_pad_value()
+        item.bind_processor_fingerprint("sha256:" + "ab" * 32)
+        payload = PythonMmFallback.wrap(MultimodalProcessorOutput(mm_items=[item]))
+        buffers = {
+            "input_ids": np.arange(4, dtype=np.int64),
+            "mm.feature.0": ring_words(payload),
+            "mm.meta": np.frombuffer(msgspec.msgpack.encode({}), dtype=np.uint8),
+        }
+        server, errors = self._server(self._header("fallback"), buffers)
+        server.mm_spec = None
+        drained = server.drain(8)
+        self.assertEqual(errors, [])
+        (obj,) = drained
+        self.assertEqual(obj.mm_inputs.mm_items[0].identity, item.identity)
+
+    def test_python_fallback_hashes_items_as_the_python_frontend_does(self):
+        """An item the Python processor leaves unhashed must get the identity
+        the Python frontend gives it (bind the processor namespace, then hash),
+        so caches keyed by identity agree across the two servers."""
+        from types import MethodType
+
+        import torch
+
+        from sglang.srt.multimodal.processors.base_processor import (
+            BaseMultimodalProcessor,
+        )
+        from sglang.srt.rust_server.multimodal import PythonMmFallback
+
+        def unhashed_item():
+            return MultimodalDataItem(modality=Modality.IMAGE, feature=torch.ones(2, 3))
+
+        async def process_mm_data_async(**kwargs):
+            return MultimodalProcessorOutput(mm_items=[unhashed_item()])
+
+        processor = SimpleNamespace(
+            processor_fingerprint="sha256:" + "ab" * 32,
+            prefer_tokenized_input=True,
+            process_mm_data_async=process_mm_data_async,
+        )
+        for name in ("_bind_cache_namespaces", "finalize_cache_identities"):
+            method = getattr(BaseMultimodalProcessor, name)
+            setattr(processor, name, MethodType(method, processor))
+        with (
+            patch(
+                "sglang.srt.managers.multimodal_processor.get_mm_processor",
+                return_value=processor,
+            ),
+            patch("sglang.srt.hf_transformers.common.get_tokenizer_from_processor"),
+        ):
+            fallback = PythonMmFallback(
+                server_args=None,
+                model_config=SimpleNamespace(hf_config=None),
+                processor=None,
+                max_req_input_len=16,
+            )
+        try:
+            _, payload = fallback([1, 2], [b"image"], [], [])
+        finally:
+            fallback._loop.call_soon_threadsafe(fallback._loop.stop)
+
+        expected = unhashed_item()
+        expected.bind_processor_fingerprint(processor.processor_fingerprint)
+        expected.set_pad_value()
+        (item,) = PythonMmFallback.unwrap(
+            {"mm.feature.0": ring_words(payload)}
+        ).mm_items
+        self.assertEqual(item.identity, expected.identity)
+
+    def test_python_fallback_payload_rebuilds_tensors_in_the_ring_buffer(self):
+        """The fallback's payload must rebuild every tensor exactly, each a view
+        of the ring buffer, so the drain neither copies nor torch-unpickles it."""
+        import torch
+
+        from sglang.srt.rust_server.multimodal import PythonMmFallback
+
+        tensors = {
+            "feature": torch.randn(5, 6).t(),
+            "bf16": torch.randn(3, 2).to(torch.bfloat16),
+            "grid": torch.tensor([[1, 4, 6]]),
+            "scalar": torch.tensor(7),
+            "empty": torch.zeros(0, 3),
+        }
+        words = ring_words(PythonMmFallback.wrap({**tensors, "array": np.arange(5)}))
+        out = PythonMmFallback.unwrap({"mm.feature.0": words})
+        ring = range(words.ctypes.data, words.ctypes.data + words.nbytes)
+        for name, tensor in tensors.items():
+            self.assertEqual(out[name].dtype, tensor.dtype, name)
+            self.assertTrue(torch.equal(out[name], tensor), name)
+            if tensor.numel():
+                self.assertIn(out[name].data_ptr(), ring, name)
+        np.testing.assert_array_equal(out["array"], np.arange(5))
+
+    def test_external_wrapper_never_touches_ownership(self):
+        """An external package's `_wrap_mm_result` builds stubs from the
+        segment names and knows nothing about release/discard. Its segments
+        must still be there for the TP receivers after `drain` returns, and
+        must be unlinked when its wrapping fails."""
+        from sglang.srt.managers.mm_utils import ShmPointerMMData
+        from sglang.srt.rust_server.server import RustServer
+
+        class PackageServer(RustServer):
+            fail = False
+
+            def _wrap_mm_result(self, buffers):
+                if self.fail:
+                    raise RuntimeError("package wrapper failed")
+                stubs = []
+                for i in range(2):
+                    b = buffers[f"mm.feature.{i}"]
+                    stub = ShmPointerMMData.__new__(ShmPointerMMData)
+                    stub.__setstate__(
+                        {"shm_name": b.name, "shape": b.shape, "dtype": None}
+                    )
+                    stubs.append(stub)
+                meta = msgspec.msgpack.decode(memoryview(buffers["mm.meta"]))
+                return MultimodalProcessorOutput(
+                    mm_items=[
+                        MultimodalDataItem(
+                            modality=Modality.IMAGE,
+                            feature=stub,
+                            identity=bytes(item["identity"]),
+                        )
+                        for stub, item in zip(stubs, meta["items"])
+                    ]
+                )
+
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                server, errors = self._server(
+                    self._header("pkg"), self._request_buffers()
+                )
+                server.__class__ = PackageServer
+                server.fail = fail
+                drained = server.drain(8)
+                if fail:
+                    self.assertEqual(drained, [])
+                    self.assertEqual([rid for rid, _ in errors], ["pkg"])
+                    self.assertTrue(all(b.discarded for b in self._buffers))
+                    self.assertFalse(any(segment_exists(b.name) for b in self._buffers))
+                else:
+                    self.assertEqual(len(drained), 1)
+                    self.assertTrue(all(b.released for b in self._buffers))
+                    self.assertTrue(all(segment_exists(b.name) for b in self._buffers))
+                    for item in drained[0].mm_inputs.mm_items:
+                        self.assertEqual(
+                            item.processor_fingerprint, server._mm_cache_namespace
+                        )
+                        item.feature.close_and_unlink()
+                self._segments, self._buffers = [], []
+                self.setUp()
 
 
 if __name__ == "__main__":

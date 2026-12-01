@@ -7,31 +7,52 @@ contract accepts packed inference keyword arguments and returns packed logits.
 
 from __future__ import annotations
 
+import itertools
 import math
 import os
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
-from typing import Any, Callable
+from collections.abc import Callable, Iterable, Iterator
+from typing import Any
 
 import torch
-import torch.nn as nn
+from torch import nn
 from torch.distributed.tensor import DTensor
 
 from sglang.kernels.ops.activation.activation import (
+    silu_and_mul_with_activation_rounding,
     silu_and_mul_with_activation_rounding_,
 )
-from sglang.kernels.ops.diffusion import (
-    can_use_fused_inplace_qknorm_rope,
-    can_use_mxfp8_swizzled,
+from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import (
     can_use_silu_mul_mxfp8,
-    fused_inplace_qknorm_rope,
-    indexed_gate_bf16,
-    indexed_gate_bf16_,
-    indexed_scale_shift_bf16_,
-    indexed_scale_shift_mxfp8_,
     silu_mul_mxfp8,
 )
+from sglang.kernels.ops.diffusion import (
+    MINIMAX_H3_NORM_MODULATE,
+    BitExactFusionGate,
+    aten_head_rmsnorm,
+    can_use_aten_head_rmsnorm,
+    can_use_aten_head_rmsnorm_rope,
+    can_use_fused_inplace_qknorm_rope,
+    can_use_indexed_gate_rmsnorm_scale_shift,
+    can_use_rmsnorm_indexed_scale_shift,
+    fused_inplace_qknorm_rope,
+    fused_qknorm_rope_out_of_place,
+    indexed_gate_bf16,
+    indexed_gate_bf16_,
+    indexed_gate_fp32,
+    indexed_gate_fp32_,
+    indexed_gate_rmsnorm_scale_shift_,
+    indexed_scale_shift_bf16_,
+    indexed_scale_shift_fp32_,
+    indexed_scale_shift_mxfp8_,
+    rmsnorm_indexed_scale_shift,
+    tensors_equal,
+)
+from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
 from sglang.kernels.ops.layernorm.norm import fused_inplace_qknorm
+from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
+    can_use_mxfp8_swizzled,
+)
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
     MINIMAX_H3_ADALN_MODALITY_NUM,
@@ -40,34 +61,71 @@ from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
     MiniMaxH3DiTConfig,
 )
 from sglang.multimodal_gen.configs.models.fsdp import is_block
+from sglang.multimodal_gen.runtime.cache.conditioning import conditioning_weights_epoch
+from sglang.multimodal_gen.runtime.cache.spectrum import (
+    SpectrumMixin,
+    blend_h3_spectrum_prediction,
+    local_target_hidden,
+    target_audio_video_span,
+)
 from sglang.multimodal_gen.runtime.distributed import (
     get_tp_world_size,
     tensor_model_parallel_all_gather,
+)
+from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_partial import (
+    defers_reduce,
+    row_parallel_deferred,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ring_ctx,
     get_ulysses_ctx,
 )
+from sglang.multimodal_gen.runtime.layers.activation import SiluAndMul
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     AttentionRequirements,
 )
+from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
+    DynamicCudnnSDPAImpl,
+)
+from sglang.multimodal_gen.runtime.layers.attention.layer import (
+    PIPELINED_ATTENTION_BACKENDS,
+)
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
+    ComponentAttentionBackendNotAppliedError,
     claim_deferred_component_attn_backend,
     get_attn_backend,
+    get_component_attn_backend_context,
     get_component_forced_attn_backend,
     get_global_forced_attn_backend,
 )
+from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
+    LinearBase,
+    LinearMethodBase,
     MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
-from sglang.multimodal_gen.runtime.layers.usp import _ring_attention_varlen
+from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
+    RotaryEmbedding,
+)
+from sglang.multimodal_gen.runtime.layers.usp import (
+    _ring_attention_varlen,
+    _usp_all_gather,
+    _usp_input_all_to_all_packed_qkv,
+    _usp_output_all_to_all,
+    ulysses_head_group_pipelined_attention,
+    uncached_a2a_staging,
+)
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
-from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context,
+    get_forward_context_or_none,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
     is_layerwise_offloaded_module,
@@ -94,6 +152,7 @@ from sglang.multimodal_gen.runtime.platforms import (
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
+    is_in_breakable_cuda_graph,
 )
 
 logger = init_logger(__name__)
@@ -113,15 +172,20 @@ def _reject_non_lora_delta_tensors(adapter: dict[str, torch.Tensor]) -> None:
         )
 
 
+# DO NOT CHANGE, MILES-D IS USING: miles_diffusion keeps a clone in
+# miles/backends/fsdp_utils/models/diffusers/h3/weight_bridge.py; change both together.
+# TODO(rockdu): load weights and update weights in one format so the clone can go.
 def _diffusers_h3_checkpoint(
     iterator: Iterable[tuple[str, torch.Tensor]],
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Map Diffusers H3 names/layout to the fused native checkpoint layout."""
     mapping = get_param_names_mapping(_ARCH_DEFAULTS.param_names_mapping)
     pending: dict[str, dict[int, torch.Tensor]] = defaultdict(dict)
+    has_rope_inv_freq = False
 
     for source_name, tensor in iterator:
         target_name, merge_index, merge_count = mapping(source_name)
+        has_rope_inv_freq |= target_name == "rope.inv_freq"
 
         # Diffusers SwiGLU stores [value, gate]; the native fused MLP consumes
         # [gate, value]. Packed GPTQ tensors carry output channels on dim 1.
@@ -154,6 +218,26 @@ def _diffusers_h3_checkpoint(
     if pending:
         incomplete = ", ".join(sorted(pending))
         raise ValueError(f"Incomplete Diffusers H3 fused parameters: {incomplete}")
+    if not has_rope_inv_freq:
+        # Diffusers computes the rope frequencies from rope_theta instead of
+        # storing them: base^-(arange(0, 2n, 2) / 2n) with base 10000.
+        inv_freq_len = _ARCH_DEFAULTS.rope_inv_freq_len
+        exponents = torch.arange(0, 2 * inv_freq_len, 2, dtype=torch.float64)
+        yield (
+            "rope.inv_freq",
+            (10000.0 ** (-exponents / (2 * inv_freq_len))).to(_FP32_DTYPE),
+        )
+
+
+def _dwd_varlen_attention_available() -> bool:
+    """The DWD pixel head runs torch's varlen flash attention (CUDA, not ROCm)."""
+    if not current_platform.is_cuda() or torch.version.hip is not None:
+        return False
+    try:
+        from torch.nn.attention.varlen import varlen_attn  # noqa: F401
+    except ImportError:
+        return False
+    return True
 
 
 _BF16_DTYPE = torch.bfloat16
@@ -187,6 +271,8 @@ _MINIMAX_H3_FP32_PARAM_NAMES_IN_MODEL_ORDER = (
     "final_layer.audio_out.bias",
 )
 MINIMAX_H3_FP32_PARAM_NAMES = frozenset(_MINIMAX_H3_FP32_PARAM_NAMES_IN_MODEL_ORDER)
+# The modules an audio-free checkpoint (``audio_enabled: false``) omits.
+_MINIMAX_H3_AUDIO_MODULES = ("audio_patch_proj", "final_layer.audio_out")
 MINIMAX_H3_FP32_BUFFER_NAMES = frozenset({"rope.inv_freq"})
 
 
@@ -206,6 +292,7 @@ _FORWARD_SUPPORTED_KWARGS = frozenset(
         "rope_cache",
         "unique_timesteps",
         "adaln_cache_slot",
+        "adaln_timestep_bits",
         "inverse_indices",
         "update_mask",
         "update_audio_mask",
@@ -223,6 +310,8 @@ _FORWARD_SUPPORTED_KWARGS = frozenset(
         "local_embedding_layout",
         "packed_seq_params",
         "refiner_packed_seq_params",
+        # pi-H3 DWD: also return the generated video rows' pixel-head features
+        "return_dwd_features",
     }
 )
 
@@ -357,10 +446,11 @@ def _copy_grouped_qkv_tp_shard(
     return True
 
 
-def _norm(size: int, *, eps: float, dtype: torch.dtype = _BF16_DTYPE) -> nn.RMSNorm:
-    # RMSNorm uses fp32 accumulation with bf16 inputs and outputs.
-    # torch.nn.RMSNorm upcasts reduced-precision inputs for the variance
-    # reduction, matching that accumulation semantic.
+def _norm(
+    size: int, *, eps: float, dtype: torch.dtype = _BF16_DTYPE
+) -> nn.RMSNorm | RMSNorm:
+    if current_platform.is_npu():
+        return RMSNorm(size, eps=eps).to(dtype=dtype)
     return nn.RMSNorm(size, eps=eps, dtype=dtype)
 
 
@@ -369,9 +459,40 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x2, x1), dim=-1)
 
 
+def _modulate_rmsnorm_scale_shift(
+    x: torch.Tensor,
+    norm: nn.RMSNorm | RMSNorm,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    dtype: torch.dtype,
+    fused: bool = False,
+) -> torch.Tensor:
+    """RMSNorm + indexed AdaLN.
+
+    The reference chain rounds after the norm and after every modulation op.
+    ``fused`` (quality lossless / high) runs one fp32 pass with one rounding,
+    which moves the denoising trajectory at rounding level.
+    """
+    if (
+        fused
+        and not current_platform.is_npu()
+        and x.dtype == dtype == _BF16_DTYPE
+        and norm.weight is not None
+        and can_use_rmsnorm_indexed_scale_shift(x, norm.weight, shift, scale, indices)
+    ):
+        eps = norm.eps if norm.eps is not None else torch.finfo(x.dtype).eps
+        return rmsnorm_indexed_scale_shift(x, norm.weight, shift, scale, indices, eps)
+    return _modulate_scale_shift(norm(x), shift, scale, indices, dtype=dtype)
+
+
 def _accepts_mxfp8_input(linear: nn.Module) -> bool:
-    return linear.quant_method is not None and linear.quant_method.accepts_mxfp8_input(
-        linear
+    return (
+        isinstance(linear, LinearBase)
+        and linear.quant_method is not None
+        and isinstance(linear.quant_method, LinearMethodBase)
+        and linear.quant_method.accepts_mxfp8_input(linear)
     )
 
 
@@ -389,11 +510,15 @@ def _modulate_scale_shift(
         x.is_cuda
         and x.dtype == _BF16_DTYPE
         and dtype == _BF16_DTYPE
-        and shift.dtype == _BF16_DTYPE
-        and scale.dtype == _BF16_DTYPE
+        and shift.dtype == scale.dtype
         and x.is_contiguous()
+        and shift.stride(-1) == scale.stride(-1) == 1
     ):
-        return indexed_scale_shift_bf16_(x, shift, scale, indices)
+        # Serialized INT8 checkpoints keep the AdaLN tables in FP32.
+        if shift.dtype == _BF16_DTYPE:
+            return indexed_scale_shift_bf16_(x, shift, scale, indices)
+        if shift.dtype == _FP32_DTYPE:
+            return indexed_scale_shift_fp32_(x, shift, scale, indices)
     return (
         x * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)
     ).to(dtype)
@@ -402,49 +527,68 @@ def _modulate_scale_shift(
 def _modulate_gate(
     x: torch.Tensor,
     gate: torch.Tensor,
-    other: torch.Tensor,
+    other: torch.Tensor | PartialSum,
     indices: torch.Tensor,
     *,
     dtype: torch.dtype,
     allow_inplace: bool = True,
 ) -> torch.Tensor:
-    """Apply an indexed gated residual, optionally reusing the input buffer."""
+    """Apply an indexed gated residual, optionally reusing the input buffer.
+    ``other`` may be a two-rank row-parallel ``PartialSum``: the BF16 gate
+    kernels add it as they read; the other paths take it reduced."""
     # Apply the per-index gated residual: x + gate[idx] * other.
-    if (
+    rows = other.mine if isinstance(other, PartialSum) else other
+    kernel = (
         x.is_cuda
         and x.dtype == _BF16_DTYPE
         and dtype == _BF16_DTYPE
-        and gate.dtype == _BF16_DTYPE
-        and other.dtype == _BF16_DTYPE
+        and rows.dtype == _BF16_DTYPE
         and x.is_contiguous()
-        and other.is_contiguous()
-    ):
+        and rows.is_contiguous()
+        and gate.stride(-1) == 1
+    )
+    if kernel and gate.dtype == _BF16_DTYPE:
         if allow_inplace:
             return indexed_gate_bf16_(x, gate, other, indices)
         return indexed_gate_bf16(x, gate, other, indices)
+    if isinstance(other, PartialSum):
+        other = other.reduce()
+    if kernel and gate.dtype == _FP32_DTYPE:
+        if allow_inplace:
+            return indexed_gate_fp32_(x, gate, other, indices)
+        return indexed_gate_fp32(x, gate, other, indices)
     return (x + gate.index_select(0, indices) * other).to(dtype)
 
 
 def _silu_mul(hidden: torch.Tensor, *, reuse_input: bool) -> torch.Tensor:
     if (
-        reuse_input
-        and hidden.is_cuda
+        hidden.is_cuda
         and hidden.dtype == _BF16_DTYPE
         and hidden.is_contiguous()
         and hidden.shape[-1] % 16 == 0
     ):
-        return silu_and_mul_with_activation_rounding_(hidden)
+        if reuse_input:
+            return silu_and_mul_with_activation_rounding_(hidden)
+        # Quantized fc2 needs contiguous rows, so keep the fused result out of
+        # the packed fc1 buffer while preserving the eager BF16 SiLU rounding.
+        return silu_and_mul_with_activation_rounding(hidden)
     gate, up = hidden.chunk(2, dim=-1)
     return nn.functional.silu(gate) * up
+
+
+# ROCm: replays aten's rms_norm reduction, so the first call checks it against eager
+_ATEN_HEAD_RMSNORM = BitExactFusionGate("MiniMax-H3 ROCm QK RMSNorm")
 
 
 def _apply_qk_norm(
     q: torch.Tensor,
     k: torch.Tensor,
-    q_norm: nn.RMSNorm,
-    k_norm: nn.RMSNorm,
+    q_norm: nn.RMSNorm | RMSNorm,
+    k_norm: nn.RMSNorm | RMSNorm,
     head_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if current_platform.is_npu():
+        return q_norm(q), k_norm(k)
     if (
         q.is_cuda
         and q.dtype == _BF16_DTYPE
@@ -464,6 +608,22 @@ def _apply_qk_norm(
             head_dim=head_dim,
         )
         return q, k
+    if (
+        q_norm.eps is not None
+        and k_norm.eps is not None
+        and not torch.compiler.is_compiling()
+        and can_use_aten_head_rmsnorm(q, q_norm.weight)
+        and can_use_aten_head_rmsnorm(k, k_norm.weight)
+    ):
+        return _ATEN_HEAD_RMSNORM.run(
+            lambda: (
+                aten_head_rmsnorm(q, q_norm.weight, q_norm.eps),
+                aten_head_rmsnorm(k, k_norm.weight, k_norm.eps),
+            ),
+            lambda: (q_norm(q), k_norm(k)),
+            equal=tensors_equal,
+            logger=logger,
+        )
     return q_norm(q), k_norm(k)
 
 
@@ -526,16 +686,15 @@ def _apply_rope_qk(
     k: torch.Tensor,
     cos_sin_cache: torch.Tensor,
     positions: torch.Tensor,
+    *,
+    rotary_emb: RotaryEmbedding,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if not q.is_cuda:
         half = cos_sin_cache.shape[-1] // 2
-        cos_half, sin_half = cos_sin_cache.split(half, dim=-1)
-        cos = torch.cat((cos_half, cos_half), dim=-1).unsqueeze(1)
-        sin = torch.cat((sin_half, sin_half), dim=-1).unsqueeze(1)
-        return (
-            _apply_rope_cos_sin(q, cos, sin),
-            _apply_rope_cos_sin(k, cos, sin),
-        )
+        cos, sin = cos_sin_cache.split(half, dim=-1)
+        # forward_npu sends 3D q/k to forward_native; npu_rotary_mul needs BSND.
+        q, k = rotary_emb(query=q.unsqueeze(0), key=k.unsqueeze(0), cos=cos, sin=sin)
+        return q.squeeze(0), k.squeeze(0)
 
     from sgl_kernel import rotary_embedding as apply_sgl_kernel_rotary_embedding
 
@@ -548,6 +707,51 @@ def _apply_rope_qk(
         True,
     )
     return q, k
+
+
+# ROCm: also replays the bf16 rotary_embedding kernel in the norm's pass
+_ATEN_HEAD_RMSNORM_ROPE = BitExactFusionGate("MiniMax-H3 ROCm QK RMSNorm + RoPE")
+
+
+def _apply_qk_norm_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_norm: nn.RMSNorm | RMSNorm,
+    k_norm: nn.RMSNorm | RMSNorm,
+    head_dim: int,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    rotary_emb: RotaryEmbedding,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    def unfused():
+        normed_q, normed_k = _apply_qk_norm(q, k, q_norm, k_norm, head_dim)
+        return _apply_rope_qk(
+            normed_q, normed_k, cos_sin_cache, positions, rotary_emb=rotary_emb
+        )
+
+    if (
+        not current_platform.is_npu()
+        and q_norm.eps is not None
+        and k_norm.eps is not None
+        and not torch.compiler.is_compiling()
+        and can_use_aten_head_rmsnorm(q, q_norm.weight)
+        and can_use_aten_head_rmsnorm(k, k_norm.weight)
+        and can_use_aten_head_rmsnorm_rope(q, cos_sin_cache, positions)
+    ):
+        return _ATEN_HEAD_RMSNORM_ROPE.run(
+            lambda: (
+                aten_head_rmsnorm(
+                    q, q_norm.weight, q_norm.eps, cos_sin_cache, positions
+                ),
+                aten_head_rmsnorm(
+                    k, k_norm.weight, k_norm.eps, cos_sin_cache, positions
+                ),
+            ),
+            unfused,
+            equal=tensors_equal,
+            logger=logger,
+        )
+    return unfused()
 
 
 def _apply_rope(
@@ -617,6 +821,331 @@ class MiniMaxH3TimeEmbedder(nn.Module):
         return out
 
 
+def _minimax_h3_bind_attention_backend(
+    attention: MiniMaxH3Attention, dtype: torch.dtype
+) -> None:
+    if attention._attention_impl is None:
+        attention._set_attention_backend(
+            get_attn_backend(
+                attention.head_dim,
+                dtype,
+                selected_attention_backend=attention._selected_attention_backend,
+                attention_requirements=AttentionRequirements(packed_varlen=True),
+            )
+        )
+
+
+def _minimax_h3_pad_only_tail(
+    impl, cu_seqlens_host: tuple[int, ...] | None, max_seqlen: int
+) -> bool:
+    """Whether the packing ends in alignment rows (cu_seqlens ``[0, used,
+    total]``) that the pipelined group attention leaves zero."""
+    return (
+        isinstance(impl, DynamicCudnnSDPAImpl)
+        and cu_seqlens_host is not None
+        and len(cu_seqlens_host) == 3
+        and cu_seqlens_host[:2] == (0, max_seqlen)
+        and cu_seqlens_host[2] > max_seqlen
+    )
+
+
+def _minimax_h3_sequential_dense_attention(
+    attention: MiniMaxH3Attention,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_host: tuple[int, ...] | None,
+    max_seqlen: int,
+) -> torch.Tensor:
+    """The exchange-attend-exchange the pipelined dense attention replaces."""
+    impl = attention._attention_impl
+    # once per shape: leave no staging behind that later calls never use
+    with uncached_a2a_staging():
+        q, k, v = _usp_input_all_to_all_packed_qkv(q, k, v)
+        out = impl.forward_varlen(
+            q,
+            k,
+            v,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            cu_seqlens_host=cu_seqlens_host,
+        )
+        out = _usp_output_all_to_all(out[None], head_dim=2)[0]
+    if _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen):
+        # nothing reads the alignment rows, and the pipeline leaves them zero
+        _, rank = get_ulysses_ctx()
+        out[max(max_seqlen - rank * out.shape[0], 0) :].zero_()
+    return out
+
+
+def _minimax_h3_pipelined_dense_attention(
+    attention: MiniMaxH3Attention,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_host: tuple[int, ...] | None,
+    max_seqlen: int,
+    sequential,
+    fill=None,
+) -> torch.Tensor | None:
+    """Dense attention with the Ulysses exchange pipelined over head groups.
+
+    Returns None (caller keeps the sequential exchange) unless head-group
+    pipelining is enabled and a dense backend that runs a head group exactly
+    as it runs those heads in the full call would serve it. ``sequential()``
+    returns what the sequential exchange gives for this call; the first call
+    of each shape checks the pipeline against it.
+    """
+    groups = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
+    if (
+        envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
+        or groups in (0, 1)
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    if attention._attention_backend_enum not in PIPELINED_ATTENTION_BACKENDS:
+        return None
+    impl = attention._attention_impl
+    skip_softmax = getattr(impl, "_request_skip_softmax_threshold", None)
+    if skip_softmax is not None and skip_softmax()[0]:
+        return None
+    from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
+        ulysses_pipelined_attention,
+    )
+
+    attend = _minimax_h3_group_attend(
+        impl,
+        cu_seqlens=cu_seqlens,
+        cu_seqlens_host=cu_seqlens_host,
+        max_seqlen=max_seqlen,
+    )
+    return ulysses_pipelined_attention(
+        q,
+        k,
+        v,
+        attend,
+        groups,
+        fill=fill,
+        sequential=sequential,
+        signature=(
+            type(impl).__name__,
+            fill is not None,
+            _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen),
+        ),
+    )
+
+
+def _minimax_h3_group_attend(
+    impl,
+    *,
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_host: tuple[int, ...] | None,
+    max_seqlen: int,
+):
+    """One head group's attention over the gathered packed sequence.
+
+    Trailing alignment rows (cu_seqlens ``[0, used, total]``) only reach their
+    own rows, so they stay zero; the real rows run cuDNN SDPA varlen's own
+    per-segment call, written straight into the output when the backend can.
+    """
+    used = max_seqlen
+    pad_only_tail = _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen)
+
+    def attend(q_group, k_group, v_group):
+        if not pad_only_tail:
+            return impl.forward_varlen(
+                q_group,
+                k_group,
+                v_group,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                cu_seqlens_host=cu_seqlens_host,
+            )
+        out = torch.empty_like(q_group)
+        real = [t[:used].unsqueeze(0) for t in (q_group, k_group, v_group)]
+        dst = out[:used].unsqueeze(0)
+        if not impl.forward_into(*real, dst, None):
+            dst.copy_(impl.forward(*real, None))
+        out[used:].zero_()
+        return out
+
+    return attend
+
+
+# aiter's varlen kernel gives a head group the same bytes as those heads inside
+# the full call (checked at H3's shapes on MI355X)
+_COLLECTIVE_PIPELINED_ATTENTION_BACKENDS = (AttentionBackendEnum.AITER,)
+# packed kernels that return the softmax LSE the ring merge needs
+_RING_ATTENTION_BACKENDS = (AttentionBackendEnum.FA, AttentionBackendEnum.AITER)
+
+
+def _minimax_h3_collective_pipelined_attention(
+    attention: MiniMaxH3Attention,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_host: tuple[int, ...] | None,
+    max_seqlen: int,
+) -> torch.Tensor | None:
+    """Dense attention with the collective Ulysses exchange pipelined over head
+    groups, for backends the copy-engine pipeline does not serve.
+
+    Returns None (caller keeps the sequential exchange) unless pipelining is
+    enabled. Auto picks two groups: every further group adds a partial
+    attention wave (MI355X, 14 heads per rank: two groups save 1.5 ms per
+    layer, seven cost 2.8 ms).
+    """
+    groups = envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
+    if groups < 0:
+        groups = 2
+    world_size, _ = get_ulysses_ctx()
+    if (
+        envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
+        or groups in (0, 1)
+        or attention._attention_backend_enum
+        not in _COLLECTIVE_PIPELINED_ATTENTION_BACKENDS
+        or q.shape[1] % (world_size * groups)
+        or torch.compiler.is_compiling()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    impl = attention._attention_impl
+
+    def attend(q_group, k_group, v_group):
+        return impl.forward_varlen(
+            q_group,
+            k_group,
+            v_group,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            cu_seqlens_host=cu_seqlens_host,
+        )
+
+    return ulysses_head_group_pipelined_attention(q, k, v, attend, groups)
+
+
+def _supports_device_varlen_graph(impl) -> bool:
+    from sglang.multimodal_gen.runtime.layers.attention.backends import flash_attn
+    from sglang.multimodal_gen.runtime.layers.attention.backends.skip_softmax import (
+        get_request_skip_softmax_params,
+    )
+
+    # Native FA consumes device offsets and a static sequence-length bound.
+    # Skip-softmax needs host planning. FA3's packed-padding specialization
+    # also slices and zeroes the tail using a host length; keep its eager break.
+    return (
+        isinstance(impl, flash_attn.FlashAttentionImpl)
+        and get_request_skip_softmax_params() is None
+        and (
+            flash_attn.fa_ver == 4
+            or (flash_attn.fa_ver == 3 and not impl.packed_trailing_padding)
+        )
+    )
+
+
+def _live_attention_bounds() -> tuple[tuple[int, ...], int]:
+    from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.minimax_h3 import (
+        live_packed_prompt,
+    )
+
+    branch = live_packed_prompt.get()
+    if branch is None:
+        raise RuntimeError("H3 packed attention requires a live request branch")
+    bounds = branch.bounds
+    return bounds, max(bounds[1], bounds[-1] - bounds[1])
+
+
+def _minimax_h3_qknorm_rope_pipelined_attention(
+    attention: MiniMaxH3Attention,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    rope_cache: tuple[torch.Tensor, torch.Tensor],
+    *,
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_host: tuple[int, ...] | None,
+    max_seqlen: int,
+) -> torch.Tensor | None:
+    """The pipelined attention with QK-norm + RoPE writing into the exchange.
+
+    q/k are the raw projections. Each destination block gets its heads'
+    normalized q and k written in place, so the in-place norm and the pack
+    become one pass, and v moves on the copy engine. Same kernel arithmetic,
+    so the result is bit-identical. Returns None, having written nothing,
+    when the call cannot pipeline.
+    """
+    # under graph capture the forward keeps the in-place norm, and the pipeline
+    # runs from the attention core's eager break point instead
+    if (
+        envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
+        or envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS in (0, 1)
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    if cu_seqlens_host == ():
+        cu_seqlens_host, max_seqlen = _live_attention_bounds()
+        cu_seqlens = cu_seqlens[: len(cu_seqlens_host)]
+    _minimax_h3_bind_attention_backend(attention, q.dtype)
+    cos_sin_cache, positions = rope_cache
+    head_dim = attention.head_dim
+    q_weight, k_weight = attention.q_norm.weight, attention.k_norm.weight
+    pipeline_kwargs = dict(
+        cu_seqlens=cu_seqlens,
+        cu_seqlens_host=cu_seqlens_host,
+        max_seqlen=max_seqlen,
+    )
+
+    def sequential():
+        # the caller's fallback: the in-place norm, then the sequential exchange
+        q_normed, k_normed = q.clone(), k.clone()
+        fused_inplace_qknorm_rope(
+            q_normed,
+            k_normed,
+            q_weight,
+            k_weight,
+            cos_sin_cache,
+            positions,
+            is_neox=True,
+            eps=attention.q_norm.eps,
+            head_dim=head_dim,
+            rope_dim=cos_sin_cache.shape[-1],
+            round_norm_before_rope=True,
+        )
+        return _minimax_h3_sequential_dense_attention(
+            attention, q_normed, k_normed, v, **pipeline_kwargs
+        )
+
+    def fill(
+        head_start: int, head_count: int, q_dst: torch.Tensor, k_dst: torch.Tensor
+    ) -> None:
+        heads = slice(head_start, head_start + head_count)
+        fused_qknorm_rope_out_of_place(
+            q[:, heads],
+            k[:, heads],
+            q_dst,
+            k_dst,
+            q_weight,
+            k_weight,
+            cos_sin_cache,
+            positions,
+            is_neox=True,
+            eps=attention.q_norm.eps,
+            head_dim=head_dim,
+            rope_dim=cos_sin_cache.shape[-1],
+            round_norm_before_rope=True,
+        )
+
+    return _minimax_h3_pipelined_dense_attention(
+        attention, q, k, v, **pipeline_kwargs, sequential=sequential, fill=fill
+    )
+
+
 def _minimax_h3_attention_core_impl(
     attention: MiniMaxH3Attention,
     q: torch.Tensor,
@@ -638,34 +1167,51 @@ def _minimax_h3_attention_core_impl(
     kernel and sequence-parallel collectives execute eagerly.
     """
 
-    if ulysses_active:
-        from sglang.multimodal_gen.runtime.layers.usp import (
-            _usp_input_all_to_all,
-            _usp_input_all_to_all_packed_qkv,
-            _usp_output_all_to_all,
+    if cu_seqlens_host == ():
+        cu_seqlens_host, max_seqlen = _live_attention_bounds()
+        cu_seqlens = cu_seqlens[: len(cu_seqlens_host)]
+
+    _minimax_h3_bind_attention_backend(attention, q.dtype)
+
+    if ulysses_active and not ring_active and gate_compress is None:
+        pipeline_kwargs = dict(
+            cu_seqlens=cu_seqlens,
+            cu_seqlens_host=cu_seqlens_host,
+            max_seqlen=max_seqlen,
         )
-
-        q, k, v = _usp_input_all_to_all_packed_qkv(q, k, v)
-        if gate_compress is not None:
-            gate_compress = _usp_input_all_to_all(gate_compress[None], head_dim=2)[0]
-
-    if attention._attention_impl is None:
-        attention._set_attention_backend(
-            get_attn_backend(
-                attention.head_dim,
-                q.dtype,
-                selected_attention_backend=attention._selected_attention_backend,
-                attention_requirements=AttentionRequirements(packed_varlen=True),
+        out = _minimax_h3_pipelined_dense_attention(
+            attention,
+            q,
+            k,
+            v,
+            **pipeline_kwargs,
+            sequential=lambda: _minimax_h3_sequential_dense_attention(
+                attention, q, k, v, **pipeline_kwargs
+            ),
+        )
+        if out is None:
+            out = _minimax_h3_collective_pipelined_attention(
+                attention, q, k, v, **pipeline_kwargs
             )
-        )
+        if out is not None:
+            return out
+
+    if ulysses_active:
+        q, k, v = _usp_input_all_to_all_packed_qkv(q, k, v)
 
     if attention._attention_backend_enum is AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3:
+        from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (
+            vsa_h3_fold_gate,
+        )
+
         attn_metadata = (
             get_forward_context().attn_metadata
             if attention.prefix.startswith("blocks.")
             else None
         )
-        out = attention._attention_impl.forward_varlen(
+        # the gate stays on this rank's row shard; fold it after the output all-to-all
+        fold_after_exchange = ulysses_active and gate_compress is not None
+        attn_result = attention._attention_impl.forward_varlen(
             q,
             k,
             v,
@@ -673,18 +1219,36 @@ def _minimax_h3_attention_core_impl(
             max_seqlen=max_seqlen,
             cu_seqlens_host=cu_seqlens_host,
             attn_metadata=attn_metadata,
-            gate_compress=gate_compress,
+            gate_compress=None if fold_after_exchange else gate_compress,
+            return_compress=fold_after_exchange,
         )
+        if fold_after_exchange:
+            out, out_compress = attn_result
+        else:
+            out = attn_result
         if ulysses_active:
             out = _usp_output_all_to_all(out[None], head_dim=2)[0]
+        if fold_after_exchange:
+            from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (
+                vsa_h3_fold_gate,
+            )
+
+            _, ulysses_rank = get_ulysses_ctx()
+            vsa_h3_fold_gate(
+                out,
+                gate_compress,
+                _usp_all_gather(out_compress),
+                attn_metadata,
+                row_start=ulysses_rank * out.shape[0],
+            )
         return out
 
     if ring_active:
         ring_ws, _ = get_ring_ctx()
-        if attention._attention_backend_enum is not AttentionBackendEnum.FA:
+        if attention._attention_backend_enum not in _RING_ATTENTION_BACKENDS:
             raise NotImplementedError(
-                "MiniMax H3 ring parallelism requires the FlashAttention "
-                "backend (matches --ring-degree's general restriction)."
+                "MiniMax H3 ring parallelism requires the FlashAttention or "
+                "aiter backend (their packed kernels return the softmax LSE)."
             )
         # max_seqlen is cu_seqlens[1] (`used`) by construction -- the real,
         # non-padding row count ring needs, already a host int here.
@@ -693,7 +1257,9 @@ def _minimax_h3_attention_core_impl(
             k,
             v,
             attn_impl=attention._attention_impl,
-            real_seq_len=max_seqlen,
+            real_seq_len=cu_seqlens_host[1]
+            if cu_seqlens_host is not None
+            else max_seqlen,
             ring_ws=ring_ws,
         )
     else:
@@ -707,10 +1273,7 @@ def _minimax_h3_attention_core_impl(
                 and impl._sparse_ready(q, k)
                 and any(
                     stop - start >= impl.schedule.min_seq_len
-                    for start, stop in zip(
-                        cu_seqlens_host[:-1],
-                        cu_seqlens_host[1:],
-                    )
+                    for start, stop in itertools.pairwise(cu_seqlens_host)
                 )
             )
             if sparse_will_run and subblock_sparse_query_block_mask is None:
@@ -730,6 +1293,24 @@ def _minimax_h3_attention_core_impl(
                 ),
             )
         else:
+            extra_kwargs = {}
+            if (
+                current_platform.is_npu()
+                and attention._attention_backend_enum is AttentionBackendEnum.FA
+                and not attention.prefix.startswith("blocks.")
+            ):
+                from sglang.multimodal_gen.runtime.layers.attention.backends.ascend_fa import (
+                    AscendFAMetadata,
+                )
+
+                context = get_forward_context_or_none()
+                metadata = context.attn_metadata if context is not None else None
+                if (
+                    isinstance(metadata, AscendFAMetadata)
+                    and metadata.precision is not None
+                ):
+                    # Keep the refiner native when the DiT selects SD precision.
+                    extra_kwargs["attn_metadata"] = AscendFAMetadata(precision="bf16")
             out = attention._attention_impl.forward_varlen(
                 q,
                 k,
@@ -737,13 +1318,17 @@ def _minimax_h3_attention_core_impl(
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
                 cu_seqlens_host=cu_seqlens_host,
+                **extra_kwargs,
             )
     if ulysses_active:
         out = _usp_output_all_to_all(out[None], head_dim=2)[0]
     return out
 
 
-_minimax_h3_attention_core_bcg = eager_on_graph(True)(_minimax_h3_attention_core_impl)
+_minimax_h3_attention_core_bcg = eager_on_graph(
+    _minimax_h3_attention_core_impl,
+    output_factory=lambda attention, q, k, v, **kwargs: q.new_empty(q.shape),
+)
 
 
 class MiniMaxH3Attention(nn.Module):
@@ -771,6 +1356,7 @@ class MiniMaxH3Attention(nn.Module):
         self.local_inner_dim = self.num_heads * self.head_dim
         self.softmax_scale = self.head_dim**-0.5
         self.prefix = prefix
+        self._quant_config = quant_config
         self._attention_impl = None
         self._attention_backend_enum: AttentionBackendEnum | None = None
         # attention initializes on the first real QKV tensors, after the
@@ -793,21 +1379,27 @@ class MiniMaxH3Attention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
         )
-        # Official safetensors interleave Q/K/V by head. Comfy and GGUF
-        # checkpoints already store [q_all, k_all, v_all].
-        checkpoint_qkv_is_native = quant_config is not None and (
-            quant_config.get_name() == "gguf"
-            or quant_config.checkpoint_uses_native_qkv_layout
-        )
-        checkpoint_qkv_is_native = (
-            checkpoint_qkv_is_native or arch.checkpoint_uses_diffusers_layout
-        )
+        # explicit layout overrides checkpoint metadata and quantization inference
+        if arch.checkpoint_qkv_layout is not None:
+            checkpoint_qkv_is_native = arch.checkpoint_qkv_layout == "native"
+        else:
+            checkpoint_qkv_is_native = quant_config is not None and (
+                quant_config.get_name() == "gguf"
+                or quant_config.checkpoint_uses_native_qkv_layout
+            )
+            checkpoint_qkv_is_native = (
+                checkpoint_qkv_is_native
+                or arch.checkpoint_uses_diffusers_layout
+                or not arch.qkv_checkpoint_grouped
+            )
         if not checkpoint_qkv_is_native:
             self._install_qkv_weight_loader(arch)
         self.q_norm = _norm(arch.attention_head_dim, eps=arch.qk_norm_eps)
         self.k_norm = _norm(arch.attention_head_dim, eps=arch.qk_norm_eps)
         # cache width covers cos/sin for temporal, height, and width frequencies
         rope_dim = 6 * arch.rope_inv_freq_len
+        # Not apply_qk_norm_rope: Q/K are [tokens, heads, head_dim] and the norms
+        # are torch nn.RMSNorm, so the fused kernel is called directly.
         self._use_fused_qknorm_rope = (
             current_platform.is_cuda()
             and can_use_fused_inplace_qknorm_rope(
@@ -828,28 +1420,43 @@ class MiniMaxH3Attention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.out_proj",
         )
-        # VSA compression gate; stays bf16 and unquantized (zero gate == pure sparse).
+        # VSA compression gate; bf16 and unquantized (zero gate == pure sparse),
+        # unless a serialized checkpoint quantized it (FastVideo's Comfy INT8 file).
         self.to_gate_compress: ColumnParallelLinear | None = None
         if arch.has_gate_compress and prefix.startswith("blocks."):
+            gate_prefix = f"{prefix}.to_gate_compress"
+            markers = getattr(quant_config, "layer_markers", None) or {}
             self.to_gate_compress = ColumnParallelLinear(
                 arch.hidden_size,
                 self.inner_dim,
                 bias=False,
                 gather_output=False,
                 params_dtype=_BF16_DTYPE,
-                quant_config=None,
-                prefix=f"{prefix}.to_gate_compress",
+                quant_config=quant_config if gate_prefix in markers else None,
+                prefix=gate_prefix,
             )
         # VDN-H3: None for the dense model and for the token refiner
         self.hybrid = MiniMaxH3VDNHybridAttention.build(
             arch, quant_config, prefix=prefix, local_heads=self.num_heads
         )
 
+        self.rotary_emb = RotaryEmbedding(
+            head_size=self.head_dim,
+            rotary_dim=rope_dim,
+            is_neox_style=True,
+            use_precomputed_cache=False,
+        )
+
     def _set_attention_backend(self, backend) -> None:
         if (
             backend.get_enum() is AttentionBackendEnum.CUBE_SPARSE_ATTN
             and not self._cube_sparse_capable
+        ) or (
+            backend.get_enum() is AttentionBackendEnum.ASCEND_SPARSE_ATTN
+            and "token_refiner" in self.prefix.split(".")
         ):
+            # The text-only refiner has its own packed sequence and stays on
+            # dense FA; Ascend sparse attention applies to multimodal DiT blocks.
             backend = get_attn_backend(
                 self.head_dim,
                 _BF16_DTYPE,
@@ -864,10 +1471,11 @@ class MiniMaxH3Attention(nn.Module):
             num_kv_heads=self.num_heads,
             prefix=self.prefix,
             packed_trailing_padding=True,
+            quant_config=self._quant_config,
         )
-        # Ring only supports FA (see _minimax_h3_attention_core_impl); keep
-        # the resolved enum alongside the impl instance instead of a second
-        # get_attn_backend() call at the ring gate.
+        # Ring only supports _RING_ATTENTION_BACKENDS; keep the resolved enum
+        # alongside the impl instance instead of a second get_attn_backend()
+        # call at the ring gate.
         self._attention_backend_enum = backend.get_enum()
 
     def _install_qkv_weight_loader(self, arch: MiniMaxH3DiTArchConfig) -> None:
@@ -914,6 +1522,21 @@ class MiniMaxH3Attention(nn.Module):
             weight.weight_loader = _weight_loader
         # rank-local FSDP must reorder grouped QKV before selecting each shard
         weight.rank_local_weight_transform = _reorder_checkpoint_weight
+
+        if isinstance(self.qkv_proj.quant_method, UnquantizedLinearMethod):
+            # Heads are contiguous in the grouped checkpoint. Read only this
+            # TP rank's heads, then pack its local Q/K/V on CPU before H2D.
+            # This differs from FSDP, which slices the globally reordered tensor.
+            def _reorder_tp_slice(local_weight: torch.Tensor) -> torch.Tensor:
+                return _reorder_grouped_qkv_to_qkv(
+                    local_weight,
+                    num_query_groups=arch.num_attention_heads // self.tp_size,
+                    heads_per_group=1,
+                    head_dim=arch.attention_head_dim,
+                )
+
+            weight.rank_local_tp_shard_dim = 0
+            weight.rank_local_tp_weight_transform = _reorder_tp_slice
 
         # A quantized checkpoint stores metadata indexed by output row next to the
         # rows themselves (NVFP4 block scales, fp8 per-channel scales). Those rows
@@ -993,7 +1616,7 @@ class MiniMaxH3Attention(nn.Module):
             else tuple(int(item) for item in cu_seqlens.tolist())
         )
         out = torch.empty_like(x)
-        for sequence_start, sequence_stop in zip(bounds[:-1], bounds[1:]):
+        for sequence_start, sequence_stop in itertools.pairwise(bounds):
             if sequence_start == sequence_stop:
                 continue
             keys = key[sequence_start:sequence_stop].unsqueeze(0)
@@ -1050,10 +1673,13 @@ class MiniMaxH3Attention(nn.Module):
         ulysses_active: bool = False,
         ring_active: bool = False,
         x_prequant: tuple[torch.Tensor, torch.Tensor] | None = None,
+        project_out: bool = True,
     ) -> torch.Tensor:
         """x: [T, hidden] packed thd rows -> [T, hidden].
 
         ``x_prequant``: ``x`` already quantized for ``qkv_proj`` as ``(fp8, scales)``.
+        ``project_out=False`` returns the attention rows before ``out_proj``
+        (dense attention only).
 
         Operation order: fused qkv projection -> per-head q/k RMSNorm -> RoPE
         on q/k -> variable-length non-causal flash attention -> output projection.
@@ -1097,6 +1723,45 @@ class MiniMaxH3Attention(nn.Module):
                 ulysses_active=ulysses_active,
                 ring_active=ring_active,
             )
+        # The fused qk-norm/RoPE, pipelined Ulysses exchange and attention kernels
+        # are untraceable, and the traceable fallback is slower than eager, so a
+        # compiled DiT runs this section eager and compiles around it.
+        attend = self._attend_eager if torch.compiler.is_compiling() else self._attend
+        out = attend(
+            x,
+            q,
+            k,
+            v,
+            rope_cache=rope_cache,
+            cu_seqlens=cu_seqlens,
+            cu_seqlens_host=cu_seqlens_host,
+            max_seqlen=max_seqlen,
+            subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
+            ulysses_active=ulysses_active,
+            ring_active=ring_active,
+        )
+        if not project_out:
+            return out
+        out, _ = self.out_proj(out)
+        return out
+
+    def _attend(
+        self,
+        x: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        rope_cache: tuple[torch.Tensor, torch.Tensor] | None,
+        cu_seqlens: torch.Tensor,
+        cu_seqlens_host: tuple[int, ...] | None,
+        max_seqlen: int,
+        subblock_sparse_query_block_mask: torch.Tensor | None,
+        ulysses_active: bool,
+        ring_active: bool,
+    ) -> torch.Tensor:
+        """q/k/v [T, heads, head_dim] -> attention output [T, heads * head_dim]."""
+        total = x.shape[0]
         if rope_cache is None:
             q, k = _apply_qk_norm(
                 q,
@@ -1107,7 +1772,20 @@ class MiniMaxH3Attention(nn.Module):
             )
         else:
             cos_sin_cache, positions = rope_cache
-            if self._use_fused_qknorm_rope and not torch.compiler.is_compiling():
+            if self._use_fused_qknorm_rope:
+                if ulysses_active and not ring_active:
+                    out = _minimax_h3_qknorm_rope_pipelined_attention(
+                        self,
+                        q,
+                        k,
+                        v,
+                        rope_cache,
+                        cu_seqlens=cu_seqlens,
+                        cu_seqlens_host=cu_seqlens_host,
+                        max_seqlen=max_seqlen,
+                    )
+                    if out is not None:
+                        return out.reshape(total, self.num_heads * self.head_dim)
                 fused_inplace_qknorm_rope(
                     q,
                     k,
@@ -1122,14 +1800,16 @@ class MiniMaxH3Attention(nn.Module):
                     round_norm_before_rope=True,
                 )
             else:
-                q, k = _apply_qk_norm(
+                q, k = _apply_qk_norm_rope(
                     q,
                     k,
                     self.q_norm,
                     self.k_norm,
                     self.head_dim,
+                    cos_sin_cache,
+                    positions,
+                    self.rotary_emb,
                 )
-                q, k = _apply_rope_qk(q, k, cos_sin_cache, positions)
 
         gate_compress = None
         if (
@@ -1139,16 +1819,7 @@ class MiniMaxH3Attention(nn.Module):
             gate_flat, _ = self.to_gate_compress(x)
             gate_compress = gate_flat.view(total, self.num_heads, self.head_dim)
 
-        attention_core = (
-            _minimax_h3_attention_core_bcg
-            if self.bcg_breakpoint
-            else _minimax_h3_attention_core_impl
-        )
-        out = attention_core(
-            self,
-            q,
-            k,
-            v,
+        core_kwargs = dict(
             cu_seqlens=cu_seqlens,
             cu_seqlens_host=cu_seqlens_host,
             max_seqlen=max_seqlen,
@@ -1157,9 +1828,24 @@ class MiniMaxH3Attention(nn.Module):
             ring_active=ring_active,
             gate_compress=gate_compress,
         )
-        out = out.reshape(total, self.num_heads * self.head_dim)
-        out, _ = self.out_proj(out)
-        return out
+        if self.bcg_breakpoint and is_in_breakable_cuda_graph():
+            from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.minimax_h3 import (
+                live_packed_prompt,
+            )
+
+            branch = live_packed_prompt.get()
+            if cu_seqlens_host == () and branch is not None and branch.capture_varlen:
+                # The normal two capture-stream warmups initialize the same backend and workspace.
+                out = self._attention_impl.forward_varlen(
+                    q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
+                )
+            else:
+                out = _minimax_h3_attention_core_bcg(self, q, k, v, **core_kwargs)
+        else:
+            out = _minimax_h3_attention_core_impl(self, q, k, v, **core_kwargs)
+        return out.reshape(total, self.num_heads * self.head_dim)
+
+    _attend_eager = torch.compiler.disable(_attend)
 
 
 class MiniMaxH3MLP(nn.Module):
@@ -1196,6 +1882,7 @@ class MiniMaxH3MLP(nn.Module):
         self.reuse_fc1_activation = quant_config is None or (
             quant_config.get_name() == "gguf"
         )
+        self._npu_swiglu = SiluAndMul() if current_platform.is_npu() else None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if not isinstance(x, tuple) and x.device.type == "mps":
@@ -1214,9 +1901,22 @@ class MiniMaxH3MLP(nn.Module):
         if _accepts_mxfp8_input(self.fc2) and can_use_silu_mul_mxfp8(hidden):
             out, _ = self.fc2(silu_mul_mxfp8(hidden))
             return out
-        hidden = _silu_mul(hidden, reuse_input=self.reuse_fc1_activation)
-        out, _ = self.fc2(hidden)
+        out, _ = self.fc2(self._activate(hidden))
         return out
+
+    def fc2_input(self, x: torch.Tensor) -> torch.Tensor:
+        """fc2's input for ``x``: fc1 and SwiGLU, unquantized layers only."""
+        hidden, _ = self.fc1(x)
+        return self._activate(hidden)
+
+    def _activate(self, hidden: torch.Tensor) -> torch.Tensor:
+        if (
+            self._npu_swiglu is not None
+            and hidden.device.type == "npu"
+            and hidden.dtype in (torch.float16, torch.bfloat16)
+        ):
+            return self._npu_swiglu(hidden)
+        return _silu_mul(hidden, reuse_input=self.reuse_fc1_activation)
 
 
 class MiniMaxH3AdalnProj(nn.Module):
@@ -1258,7 +1958,8 @@ class MiniMaxH3AdalnProj(nn.Module):
             bias=True,
             gather_output=False,
             params_dtype=params_dtype,
-            quant_config=quant_config,
+            # an online quantization config must not touch that FP32 island
+            quant_config=None if arch.adaln_curve_grid is not None else quant_config,
             prefix=f"{prefix}.linear",
         )
 
@@ -1369,10 +2070,13 @@ class MiniMaxH3DiTBlock(nn.Module):
         *,
         prefix: str,
         use_adaln_cache: bool = False,
+        layer_index: int = 0,
     ) -> None:
         super().__init__()
+        self.layer_index = layer_index
         self.norm1 = _norm(arch.hidden_size, eps=arch.norm_eps)
         self.norm2 = _norm(arch.hidden_size, eps=arch.norm_eps)
+        MINIMAX_H3_NORM_MODULATE.mark(self)
         self.attn = MiniMaxH3Attention(
             arch,
             quant_config,
@@ -1407,6 +2111,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         ulysses_active: bool = False,
         ring_active: bool = False,
         adaln_params: tuple[torch.Tensor, ...] | None = None,
+        block_adaln_params: tuple[tuple[torch.Tensor, ...], ...] | None = None,
     ) -> torch.Tensor:
         """x: [T, H]; adaln_input: [M, t_dim]; combined_indices: [T]
         (= inverse_indices * modality_num + token_tags.clamp(min=0)).
@@ -1415,6 +2120,10 @@ class MiniMaxH3DiTBlock(nn.Module):
         norm1 -> scale/shift -> attention -> gated residual, followed by
         norm2 -> scale/shift -> MLP -> gated residual.
         """
+        if adaln_params is None and block_adaln_params is not None:
+            # Cache-DiT forwards the same kwargs to every wrapped block.
+            # Select by the original layer index, not the outer stack index.
+            adaln_params = block_adaln_params[self.layer_index]
         if adaln_params is None:
             if self.adaln_proj is None:
                 raise ValueError("MiniMax H3 AdaLN cache parameters are required")
@@ -1424,18 +2133,30 @@ class MiniMaxH3DiTBlock(nn.Module):
         # first gated residual writes to that tensor; the second one operates on
         # a block-local buffer.
         residual = x
-        h = self.norm1(x)
         h_prequant = None
-        if _accepts_mxfp8_input(self.attn.qkv_proj) and can_use_mxfp8_swizzled(h):
-            # the bf16 modulated rows stay in h for the VDN branch projections
-            h, h_fp8, h_scales = indexed_scale_shift_mxfp8_(
-                h, shift_msa, scale_msa, combined_indices, keep_bf16=True
-            )
-            h_prequant = (h_fp8, h_scales)
+        if _accepts_mxfp8_input(self.attn.qkv_proj):
+            h = self.norm1(x)
+            if can_use_mxfp8_swizzled(h):
+                # the bf16 modulated rows stay in h for the VDN branch projections
+                h, h_fp8, h_scales = indexed_scale_shift_mxfp8_(
+                    h, shift_msa, scale_msa, combined_indices, keep_bf16=True
+                )
+                h_prequant = (h_fp8, h_scales)
+            else:
+                h = _modulate_scale_shift(
+                    h, shift_msa, scale_msa, combined_indices, dtype=_BF16_DTYPE
+                )
         else:
-            h = _modulate_scale_shift(
-                h, shift_msa, scale_msa, combined_indices, dtype=_BF16_DTYPE
+            h = _modulate_rmsnorm_scale_shift(
+                x,
+                self.norm1,
+                shift_msa,
+                scale_msa,
+                combined_indices,
+                dtype=_BF16_DTYPE,
+                fused=MINIMAX_H3_NORM_MODULATE.is_enabled(self),
             )
+        peer = self._takes_peer_partials(x)
         h = self.attn(
             h,
             x_prequant=h_prequant,
@@ -1446,7 +2167,29 @@ class MiniMaxH3DiTBlock(nn.Module):
             subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
             ulysses_active=ulysses_active,
             ring_active=ring_active,
+            project_out=not peer,
         )
+        if peer:
+            # two-rank TP: the gate kernels add both ranks' out_proj partial
+            # sums as they load them instead of reading an all-reduced tensor
+            h = row_parallel_deferred(self.attn.out_proj, h, residual)
+        if self._fuses_gate_norm2(
+            residual, gate_msa, h, shift_mlp, scale_mlp, combined_indices
+        ):
+            # the gated residual and norm2 in one pass, at the same roundings
+            h = indexed_gate_rmsnorm_scale_shift_(
+                residual,
+                gate_msa,
+                h,
+                self.norm2.weight,
+                shift_mlp,
+                scale_mlp,
+                combined_indices,
+                self.norm2.eps,
+            )
+            return self._mlp_gated_residual(
+                residual, gate_mlp, h, combined_indices, peer
+            )
         x = _modulate_gate(
             residual,
             gate_msa,
@@ -1457,19 +2200,33 @@ class MiniMaxH3DiTBlock(nn.Module):
         )
 
         residual = x
-        h = self.norm2(x)
-        if _accepts_mxfp8_input(self.mlp.fc1) and can_use_mxfp8_swizzled(h):
-            _, h_fp8, h_scales = indexed_scale_shift_mxfp8_(
-                h, shift_mlp, scale_mlp, combined_indices, keep_bf16=False
-            )
-            h = self.mlp((h_fp8, h_scales))
+        if _accepts_mxfp8_input(self.mlp.fc1):
+            h = self.norm2(x)
+            if can_use_mxfp8_swizzled(h):
+                _, h_fp8, h_scales = indexed_scale_shift_mxfp8_(
+                    h, shift_mlp, scale_mlp, combined_indices, keep_bf16=False
+                )
+                h = self.mlp((h_fp8, h_scales))
+            else:
+                h = _modulate_scale_shift(
+                    h, shift_mlp, scale_mlp, combined_indices, dtype=_BF16_DTYPE
+                )
+                h = self.mlp(h)
         else:
-            h = _modulate_scale_shift(
-                h, shift_mlp, scale_mlp, combined_indices, dtype=_BF16_DTYPE
+            h = _modulate_rmsnorm_scale_shift(
+                x,
+                self.norm2,
+                shift_mlp,
+                scale_mlp,
+                combined_indices,
+                dtype=_BF16_DTYPE,
+                fused=MINIMAX_H3_NORM_MODULATE.is_enabled(self),
             )
-            h = self.mlp(h)
-        # `residual` is block-local here (see above), so this stays in-place
-        # even while Cache-DiT is attached.
+            # `residual` is block-local here (see above), so this stays
+            # in-place even while Cache-DiT is attached.
+            return self._mlp_gated_residual(
+                residual, gate_mlp, h, combined_indices, peer
+            )
         return _modulate_gate(
             residual,
             gate_mlp,
@@ -1477,6 +2234,64 @@ class MiniMaxH3DiTBlock(nn.Module):
             combined_indices,
             dtype=_BF16_DTYPE,
         )
+
+    def _takes_peer_partials(self, x: torch.Tensor) -> bool:
+        """Whether out_proj and fc2 may hand their two-rank TP partial sums to
+        the gate kernels (``row_parallel_deferred`` makes the per-call
+        decision)."""
+        return (
+            x.is_cuda
+            and x.dtype == _BF16_DTYPE
+            and self.attn.hybrid is None
+            and defers_reduce(self.attn.out_proj)
+            and defers_reduce(self.mlp.fc2)
+        )
+
+    def _mlp_gated_residual(
+        self,
+        residual: torch.Tensor,
+        gate: torch.Tensor,
+        h: torch.Tensor,
+        indices: torch.Tensor,
+        peer: bool,
+    ) -> torch.Tensor:
+        """``residual`` updated in place with ``gate[indices] * mlp(h)``."""
+        if peer:
+            out = row_parallel_deferred(self.mlp.fc2, self.mlp.fc2_input(h), residual)
+        else:
+            out = self.mlp(h)
+        return _modulate_gate(residual, gate, out, indices, dtype=_BF16_DTYPE)
+
+    def _fuses_gate_norm2(
+        self,
+        x: torch.Tensor,
+        gate: torch.Tensor,
+        other: torch.Tensor | PartialSum,
+        shift: torch.Tensor,
+        scale: torch.Tensor,
+        indices: torch.Tensor,
+    ) -> bool:
+        """Whether the attention's gated residual (in place) and the fused
+        norm2 modulation run as one kernel."""
+        return (
+            not self.preserve_input_for_cache_dit
+            and not _accepts_mxfp8_input(self.mlp.fc1)
+            and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
+            and self.norm2.weight is not None
+            and self.norm2.eps is not None
+            and can_use_indexed_gate_rmsnorm_scale_shift(
+                x, gate, other, self.norm2.weight, shift, scale, indices
+            )
+        )
+
+
+def _fp32_param_names_in_model_order(arch: MiniMaxH3DiTArchConfig) -> list[str]:
+    """The fp32 parameters in model order; audio-free checkpoints omit audio ones."""
+    return [
+        name
+        for name in _MINIMAX_H3_FP32_PARAM_NAMES_IN_MODEL_ORDER
+        if arch.audio_enabled or name.rsplit(".", 1)[0] not in _MINIMAX_H3_AUDIO_MODULES
+    ]
 
 
 class MiniMaxH3FinalLayer(nn.Module):
@@ -1517,15 +2332,108 @@ class MiniMaxH3FinalLayer(nn.Module):
             quant_config=None,
             prefix=f"{prefix}.video_out",
         )
-        self.audio_out = ColumnParallelLinear(
-            arch.hidden_size,
-            arch.audio_latents_dim,
-            bias=True,
-            gather_output=False,
-            params_dtype=_FP32_DTYPE,
-            quant_config=None,
-            prefix=f"{prefix}.audio_out",
+        # An audio-free checkpoint has no audio head; `_project` returns
+        # zero-width audio rows.
+        self.audio_out = (
+            ColumnParallelLinear(
+                arch.hidden_size,
+                arch.audio_latents_dim,
+                bias=True,
+                gather_output=False,
+                params_dtype=_FP32_DTYPE,
+                quant_config=None,
+                prefix=f"{prefix}.audio_out",
+            )
+            if arch.audio_enabled
+            else None
         )
+        # Parallel Decoding Distillation heads, one per denoise step, loaded by
+        # `load_pdd_fused_heads`. None on every ordinary run.
+        self._pdd_heads: dict[str, torch.Tensor] | None = None
+        # (name, device, dtype) -> that head's stacked (weight, bias), uploaded once
+        self._pdd_device_heads: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def load_pdd_fused_heads(self, path: str) -> None:
+        """Swap the output heads for a per-step stack (PDD).
+
+        PDD replicates the final linear layer once per time interval and lets one
+        backbone evaluation advance a whole block of them; the per-block heads
+        fuse into one because H3's euler-eta0 step is linear in the predicted
+        velocity. `tools/fuse_minimax_h3_pdd_heads.py` does that fusion offline,
+        leaving one head per denoise step. An audio-free model takes only
+        ``video_out.{weight,bias}``.
+        """
+        from safetensors import safe_open
+
+        with safe_open(path, "pt") as f:
+            heads = {k: f.get_tensor(k) for k in f.keys()}
+        names = ("video_out",) if self.audio_out is None else ("video_out", "audio_out")
+        expected = {
+            f"{name}.{suffix}" for name in names for suffix in ("weight", "bias")
+        }
+        if set(heads) != expected:
+            raise ValueError(
+                f"MiniMax-H3 PDD heads must hold exactly {sorted(expected)}, "
+                f"got {sorted(heads)}"
+            )
+        steps = heads["video_out.weight"].shape[0]
+        for name in names:
+            projection = getattr(self, name)
+            for suffix, shape in (
+                ("weight", (steps, projection.output_size, projection.input_size)),
+                ("bias", (steps, projection.output_size)),
+            ):
+                key = f"{name}.{suffix}"
+                if steps == 0 or heads[key].shape != shape:
+                    raise ValueError(f"MiniMax-H3 PDD {key} must have shape {shape}")
+                width = projection.output_size_per_partition
+                heads[key] = heads[key].narrow(1, projection.tp_rank * width, width)
+        self._pdd_heads = heads
+        self._pdd_device_heads = {}
+        logger.info("MiniMax-H3 PDD: %d fused output heads loaded from %s", steps, path)
+
+    def _new_pdd_output(self, h: torch.Tensor, name: str) -> torch.Tensor:
+        out_features = self._pdd_heads[f"{name}.weight"].shape[1]
+        return h.new_empty((*h.shape[:-1], out_features))
+
+    # The PDD head follows the live denoising step in forward context.
+    @eager_on_graph(output_factory=_new_pdd_output, pass_output=True)
+    def _pdd_project(
+        self, h: torch.Tensor, name: str, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        heads = self._pdd_heads
+        step = int(get_forward_context().current_timestep)
+        stack = heads[f"{name}.weight"]
+        if not 0 <= step < stack.shape[0]:
+            raise ValueError(
+                f"MiniMax-H3 PDD has {stack.shape[0]} fused heads but the loop is at "
+                f"step {step}; run with --num-inference-steps {stack.shape[0]} "
+                "(num_inference_steps counts denoise transitions)."
+            )
+        key = (name, h.device, h.dtype)
+        if key not in self._pdd_device_heads:
+            self._pdd_device_heads[key] = (
+                stack.to(device=h.device, dtype=h.dtype),
+                heads[f"{name}.bias"].to(device=h.device, dtype=h.dtype),
+            )
+        weight, bias = self._pdd_device_heads[key]
+        result = torch.nn.functional.linear(h, weight[step], bias[step])
+        if out is None:
+            return result
+        out.copy_(result)
+        return out
+
+    def _project(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._pdd_heads is not None:
+            video = self._pdd_project(h, "video_out")
+        else:
+            video, _ = self.video_out(h)
+        if self.audio_out is None:
+            return video, h.new_empty((h.shape[0], 0))
+        if self._pdd_heads is not None:
+            return video, self._pdd_project(h, "audio_out")
+        audio, _ = self.audio_out(h)
+        return video, audio
 
     def forward(
         self,
@@ -1551,16 +2459,15 @@ class MiniMaxH3FinalLayer(nn.Module):
             video = audio = None
             for start in range(0, x.shape[0], _MPS_MLP_TOKEN_CHUNK_SIZE):
                 stop = min(start + _MPS_MLP_TOKEN_CHUNK_SIZE, x.shape[0])
-                h = self.norm(x[start:stop])
-                h = _modulate_scale_shift(
-                    h,
+                h = _modulate_rmsnorm_scale_shift(
+                    x[start:stop],
+                    self.norm,
                     shift,
                     scale,
                     inverse_indices[start:stop],
                     dtype=_BF16_DTYPE,
                 ).to(_FP32_DTYPE)
-                video_chunk, _ = self.video_out(h)
-                audio_chunk, _ = self.audio_out(h)
+                video_chunk, audio_chunk = self._project(h)
                 if video is None:
                     video = torch.empty(
                         (x.shape[0], video_chunk.shape[-1]),
@@ -1579,13 +2486,12 @@ class MiniMaxH3FinalLayer(nn.Module):
                 torch.mps.empty_cache()
             assert video is not None and audio is not None
             return video, audio
-        h = self.norm(x)
-        h = _modulate_scale_shift(h, shift, scale, inverse_indices, dtype=_BF16_DTYPE)
+        h = _modulate_rmsnorm_scale_shift(
+            x, self.norm, shift, scale, inverse_indices, dtype=_BF16_DTYPE
+        )
         # Preserve full precision through both final output projections.
         h = h.to(_FP32_DTYPE)
-        video, _ = self.video_out(h)
-        audio, _ = self.audio_out(h)
-        return video, audio
+        return self._project(h)
 
 
 def _reject_adaln_lora(names: list[str]) -> None:
@@ -1606,19 +2512,19 @@ def _reject_adaln_lora(names: list[str]) -> None:
     )
 
 
-class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
-    _aliases = [
+class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin):
+    _aliases = (
         "MiniMaxH3Transformer3DModel",
         "MiniMaxH3PrunedTransformer3DModel",
-    ]
-    _fsdp_shard_conditions = [is_block]
+    )
+    _fsdp_shard_conditions = (is_block,)
     # refine_prompt_embeds drives a forward pass outside __call__.
     _fsdp_forward_methods = ("refine_prompt_embeds",)
     # parameters mix fp32 (patch projections, timestep embedder, and output
     # heads) with bf16 blocks; FSDP must gather in each parameter's own dtype
     _fsdp_mixed_dtype_params = True
     mps_stream_non_layer_weights = True
-    _compile_conditions = [is_block]
+    _compile_conditions = (is_block,)
     param_names_mapping = _ARCH_DEFAULTS.param_names_mapping
     reverse_param_names_mapping = _ARCH_DEFAULTS.reverse_param_names_mapping
     lora_param_names_mapping = _ARCH_DEFAULTS.lora_param_names_mapping
@@ -1672,10 +2578,12 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
             b = adapter[b_key]
             a64 = a.to(torch.float64)
             b64 = b.to(device=work_device, dtype=torch.float64)
-            projected[a_key] = (a64 @ work_basis.T).to(torch.float32)
+            # Keep the adapter dtype: the folded linear runs the LoRA delta with
+            # the raw activation dtype and rejects a float32 operand.
+            projected[a_key] = (a64 @ work_basis.T).to(a.dtype)
             projected[a_key[: -len("lora_A")] + "lora_output_offset"] = (
                 b64 @ (a64 @ work_mean)
-            ).to(torch.float32)
+            ).to(b.dtype)
 
         logger.info(
             "Projected %d MiniMax H3 AdaLN LoRA modules from width %d to %d",
@@ -1774,6 +2682,73 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         cache.weight_files = native_adaln_weight_files(weights_path)
         cache.invalidate()
 
+    def _adaln_memo_params(
+        self, adaln_input: torch.Tensor, timestep_bits: tuple[int, ...] | None
+    ) -> tuple[tuple[torch.Tensor, ...], ...] | None:
+        """Per-block AdaLN parameters memoized by the step's exact timesteps.
+
+        A block's AdaLN projection depends only on the step's unique timesteps
+        (the time embedding feeds a fixed weight), and a few-step release
+        reuses the same timestep schedule for every request. Each block's
+        projection is a weight-bandwidth-bound GEMV (2688 x 96768 BF16 =
+        520 MB read per block per step), so serving it from a small memo keyed
+        by the timesteps' bit patterns removes it after the first request with
+        the same schedule. The memo holds exactly what the same projection
+        computed for the same input, so outputs are bit-identical.
+        The memo is dropped when an AdaLN weight is rebound and whenever the
+        conditioning weights epoch advances: weight updates and LoRA merges
+        write in place, and an unmerged LoRA changes the projection without
+        touching its weight.
+        """
+        max_entries = 32
+        if (
+            timestep_bits is None
+            or self.adaln_cache is not None
+            or get_tp_world_size() > 1
+            or torch.compiler.is_compiling()
+            # CUDA only: torch.cuda's capture query is a stub on other builds
+            or adaln_input.device.type != "cuda"
+            or torch.cuda.is_current_stream_capturing()
+            or envs.SGLANG_CACHE_DIT_ENABLED
+            or hasattr(self, "_sglang_cache_dit_adapter")
+            or is_layerwise_offloaded_module(self)
+            or not all(type(block) is MiniMaxH3DiTBlock for block in self.blocks)
+            or any(block.adaln_proj is None for block in self.blocks)
+        ):
+            return None
+        weights = [block.adaln_proj.linear.weight for block in self.blocks]
+        version = (
+            conditioning_weights_epoch(),
+            # inference tensors track no version counter
+            *(
+                (w.data_ptr(), None if w.is_inference() else w._version)
+                for w in weights
+            ),
+        )
+        memo = self.__dict__.get("_adaln_memo")
+        if memo is None or memo[0] != version:
+            memo = (version, {})
+            self.__dict__["_adaln_memo"] = memo
+        entries = memo[1]
+        key = (
+            timestep_bits,
+            tuple(adaln_input.shape),
+            adaln_input.dtype,
+            adaln_input.device,
+        )
+        outputs = entries.pop(key, None)
+        if outputs is None:
+            outputs = [
+                block.adaln_proj.project_local(adaln_input) for block in self.blocks
+            ]
+            while len(entries) >= max_entries:
+                entries.pop(next(iter(entries)))
+        entries[key] = outputs
+        return tuple(
+            block.adaln_proj.split_output(output)
+            for block, output in zip(self.blocks, outputs)
+        )
+
     def _can_batch_block_adaln(self) -> bool:
         return (
             self.adaln_cache is None
@@ -1806,7 +2781,11 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
             ("adaln_out_features", arch.adaln_out_features),
             ("final_adaln_out_features", arch.final_adaln_out_features),
             ("video_patch_output_dim", arch.latents_dim * math.prod(arch.patch_size)),
-            ("audio_patch_output_dim", arch.audio_latents_dim),
+            *(
+                (("audio_patch_output_dim", arch.audio_latents_dim),)
+                if arch.audio_enabled
+                else ()
+            ),
         ):
             if value % tp_size:
                 raise ValueError(
@@ -1863,10 +2842,17 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         super().__init__(config=config, hf_config=hf_config)
         arch = self.config
         if (
-            adaln_cache_path is not None or adaln_weight_files is not None
-        ) and quant_config is not None:
+            (adaln_cache_path is not None or adaln_weight_files is not None)
+            and quant_config is not None
+            and not (
+                adaln_cache_path is None
+                and quant_config.get_name() in ("fp8", "mxfp8")
+                and not getattr(quant_config, "is_checkpoint_fp8_serialized", True)
+            )
+        ):
             raise ValueError(
-                "MiniMax H3 AdaLN cache is only compatible with unquantized weights"
+                "MiniMax H3 AdaLN cache requires unquantized weights or online "
+                "FP8 with AdaLN rebuilt from native checkpoint weights"
             )
         if arch.adaln_curve_grid is not None and (
             adaln_cache_path is not None or adaln_weight_files is not None
@@ -1905,14 +2891,18 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
             quant_config=None,
             prefix="video_patch_proj",
         )
-        self.audio_patch_proj = ColumnParallelLinear(
-            arch.audio_latents_dim,
-            arch.hidden_size,
-            bias=True,
-            gather_output=True,
-            params_dtype=_FP32_DTYPE,
-            quant_config=None,
-            prefix="audio_patch_proj",
+        self.audio_patch_proj = (
+            ColumnParallelLinear(
+                arch.audio_latents_dim,
+                arch.hidden_size,
+                bias=True,
+                gather_output=True,
+                params_dtype=_FP32_DTYPE,
+                quant_config=None,
+                prefix="audio_patch_proj",
+            )
+            if arch.audio_enabled
+            else None
         )
         self.condition_proj = ColumnParallelLinear(
             arch.text_dim,
@@ -1974,17 +2964,29 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                     quant_config,
                     prefix=f"blocks.{index}",
                     use_adaln_cache=self._adaln_precomputed,
+                    layer_index=index,
                 )
                 for index in range(arch.num_layers)
             ]
         )
-        self.layer_names = ["token_refiner.blocks", "blocks"]
+        # Offload the 50-layer DiT stack before token_refiner. Each
+        # LayerwiseOffloadManager ends with model.to(device) for leftovers;
+        # putting the 2-layer refiner first would copy the full INT8 DiT onto
+        # a 24GB card and OOM.
+        self.layer_names = ["blocks", "token_refiner.blocks"]
         self.final_layer = MiniMaxH3FinalLayer(
             arch,
             quant_config,
             prefix="final_layer",
             use_adaln_cache=self._adaln_precomputed,
         )
+        pdd_heads = envs.SGLANG_DIFFUSION_MINIMAX_H3_PDD_HEADS
+        if pdd_heads:
+            self.final_layer.load_pdd_fused_heads(pdd_heads)
+        self.dwd_norm_out = None
+        self.dwd_pixel_refiner = None
+        if arch.dwd_head_config is not None:
+            self._init_dwd_head(arch)
         self.adaln_cache = (
             MiniMaxH3AdalnCache(
                 arch,
@@ -2004,8 +3006,18 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         self._component_attention_backend_override = (
             claim_deferred_component_attn_backend()
         )
+        component_context = get_component_attn_backend_context()
+        self._required_component_attention_backend = (
+            component_context.backend
+            if component_context is not None
+            and component_context.require_backend_selection
+            else None
+        )
         self._resolved_attention_backend: AttentionBackendEnum | None = None
         self._mark_missing_params_required()
+        self._init_spectrum_state()
+        self._h3_spectrum_last_audio: torch.Tensor | None = None
+        self._h3_spectrum_last_video: torch.Tensor | None = None
 
     def set_cache_dit_input_preservation(self, enabled: bool) -> None:
         """Stop the blocks from overwriting the input Cache-DiT holds by reference.
@@ -2022,6 +3034,76 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         """
         for block in self.blocks:
             block.preserve_input_for_cache_dit = enabled
+
+    def _h3_spectrum_requested(self, *, sp_ws: int) -> bool:
+        """True when this forward should use Spectrum. Off path stays bit-exact."""
+        try:
+            forward_batch = get_forward_context().forward_batch
+        except AssertionError:
+            return False
+        if forward_batch is None or not forward_batch.enable_spectrum:
+            return False
+        if sp_ws > 1:
+            raise ValueError(
+                "MiniMax-H3 Spectrum requires sequence-parallel size 1 so "
+                "target audio/video rows stay on one rank. Disable "
+                "--enable-spectrum or run without SP / Ulysses / ring."
+            )
+        return True
+
+    def _h3_spectrum_record_targets(
+        self,
+        hidden: torch.Tensor,
+        audio_pos: torch.Tensor,
+        infer_out_pos: torch.Tensor,
+        row_start: int,
+        row_stop: int,
+    ) -> None:
+        audio_start, audio_stop, video_stop = target_audio_video_span(
+            audio_pos, infer_out_pos
+        )
+        sliced = local_target_hidden(
+            hidden, audio_start, video_stop, row_start, row_stop
+        )
+        if sliced is None:
+            return
+        local, _, _ = sliced
+        n_audio = audio_stop - audio_start
+        cpu_local = local.detach().to(device="cpu", dtype=local.dtype)
+        self._h3_spectrum_last_audio = cpu_local[:n_audio].contiguous()
+        self._h3_spectrum_last_video = cpu_local[n_audio:].contiguous()
+        self.spectrum_record_features(cpu_local)
+
+    def _h3_spectrum_predict_targets(
+        self,
+        hidden: torch.Tensor,
+        audio_pos: torch.Tensor,
+        infer_out_pos: torch.Tensor,
+        row_start: int,
+        row_stop: int,
+    ) -> torch.Tensor:
+        audio_start, audio_stop, video_stop = target_audio_video_span(
+            audio_pos, infer_out_pos
+        )
+        sliced = local_target_hidden(
+            hidden, audio_start, video_stop, row_start, row_stop
+        )
+        if sliced is None:
+            return hidden
+        local, local_start, local_stop = sliced
+        predicted = self.spectrum_predict_features(
+            local.detach().to(device="cpu", dtype=local.dtype)
+        )
+        predicted = blend_h3_spectrum_prediction(
+            predicted,
+            n_audio=audio_stop - audio_start,
+            last_audio=self._h3_spectrum_last_audio,
+            last_video=self._h3_spectrum_last_video,
+        )
+        hidden[local_start:local_stop].copy_(
+            predicted.to(device=hidden.device, dtype=hidden.dtype)
+        )
+        return hidden
 
     def _resolve_attention_backend_once(self) -> None:
         if self._resolved_attention_backend is not None:
@@ -2046,10 +3128,61 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
             selected_attention_backend=selected_backend,
             attention_requirements=AttentionRequirements(packed_varlen=True),
         )
+        required_backend = self._required_component_attention_backend
+        if required_backend is not None and backend.get_enum() != required_backend:
+            raise ComponentAttentionBackendNotAppliedError(
+                f"MiniMax H3 deferred attention requires {required_backend.name.lower()}, "
+                f"but selected {backend.get_enum().name.lower()}"
+            )
         for module in self.modules():
             if isinstance(module, MiniMaxH3Attention):
                 module._set_attention_backend(backend)
         self._resolved_attention_backend = backend.get_enum()
+
+    def _init_dwd_head(self, arch: MiniMaxH3DiTArchConfig) -> None:
+        """The pi-H3 decoder-free pixel head (minimax_h3_dwd.py)."""
+        from sglang.multimodal_gen.runtime.models.dits.minimax_h3_dwd import (
+            MiniMaxH3DWDNormOut,
+            MiniMaxH3DWDPixelRefiner,
+        )
+
+        config = arch.dwd_head_config
+        refiner = config.get("pixel_refiner") or {}
+        if (
+            config.get("linear_head", True)
+            or refiner.get("type") != "SolH3DWDHead"
+            or arch.adaln_curve_grid is None
+        ):
+            raise ValueError(
+                "MiniMax H3 serves only the Sol pixel refiner DWD head without a "
+                "linear head on a pruned (AdaLN curve) DiT, got "
+                f"dwd_head_config={config!r}"
+            )
+        if not _dwd_varlen_attention_available():
+            raise ValueError(
+                "the MiniMax H3 DWD pixel head needs PyTorch's CUDA varlen "
+                "attention (torch.nn.attention.varlen), which this platform lacks; "
+                "serve a VAE-output variant (e.g. --model-variant 4step-vae) instead"
+            )
+        # Under TP and SP every rank holds the whole (0.6B) head and decodes
+        # the frames from the gathered features.
+        self.dwd_norm_out = MiniMaxH3DWDNormOut(
+            arch.hidden_size, arch.time_embed_dim, arch.final_norm_eps
+        )
+        self.dwd_pixel_refiner = MiniMaxH3DWDPixelRefiner(
+            arch.hidden_size,
+            src_patch_size=tuple(config["pixel_patch_size"]),
+            first_frame_period=int(config["first_frame_period"]),
+            num_layers=int(refiner.get("num_layers", 8)),
+        )
+
+    def decode_dwd_pixels(
+        self, features: torch.Tensor, token_grid: tuple[int, int, int]
+    ) -> torch.Tensor:
+        """ImageNet-normalized frames (1, 3, F, H, W) from the last step's features."""
+        if self.dwd_pixel_refiner is None:
+            raise ValueError("this MiniMax H3 checkpoint has no DWD pixel head")
+        return self.dwd_pixel_refiner(features.unsqueeze(0), token_grid)
 
     def _mark_missing_params_required(self) -> None:
         for _, param in self.named_parameters():
@@ -2060,7 +3193,7 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                 param.missing_param_init = "error"
 
     def post_load_weights(self) -> None:
-        fp32_param_names = list(_MINIMAX_H3_FP32_PARAM_NAMES_IN_MODEL_ORDER)
+        fp32_param_names = _fp32_param_names_in_model_order(self.arch)
         if self.adaln_t_table is not None:
             fp32_param_names = [
                 name
@@ -2136,34 +3269,49 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         refiner_cu_seqlens: torch.Tensor,
         *,
         device: torch.device,
+        text_len: int | None = None,
     ) -> torch.Tensor:
         """Project and refine request-static text conditioning once."""
         self.materialize_mps_non_layer_weights(
             "condition_proj", "token_refiner.final_norm"
         )
-        text_len = int(refiner_cu_seqlens[1].item())
-        if text_len <= 0 or text_len > int(prompt_embeds.shape[0]):
+        if text_len is None:
+            # Compatibility for direct padded calls that only provide device boundaries.
+            text_len = int(refiner_cu_seqlens[1])
+            refiner_cu_seqlens = torch.cat(
+                (refiner_cu_seqlens[:2], refiner_cu_seqlens[1:2])
+            )
+        if not 0 < text_len <= prompt_embeds.shape[0]:
             raise ValueError(
-                "refiner cu_seqlens live text length must be in "
-                f"[1, {int(prompt_embeds.shape[0])}], got {text_len}"
+                f"invalid live prompt length {text_len} for {prompt_embeds.shape[0]} rows"
             )
         text_rows = prompt_embeds[:text_len].to(device=device, dtype=_BF16_DTYPE)
-        true_refiner_cu = torch.stack(
-            (
-                refiner_cu_seqlens[0],
-                refiner_cu_seqlens[1],
-                refiner_cu_seqlens[1],
-            )
-        )
         text_embed, _ = self.condition_proj(text_rows)
         refined = self.token_refiner(
             text_embed,
-            cu_seqlens=true_refiner_cu,
+            cu_seqlens=refiner_cu_seqlens,
             cu_seqlens_host=(0, text_len, text_len),
             max_seqlen=text_len,
         )
         self.release_mps_non_layer_weights("condition_proj", "token_refiner.final_norm")
         return refined
+
+    def supports_graph_device_varlen(self) -> bool:
+        # The embedding and PDD head remain eager breaks. Only independent
+        # self-attention can be folded into the intervening graph segment.
+        if hasattr(self, "_resolve_attention_backend_once"):
+            self._resolve_attention_backend_once()
+        for block in self.blocks:
+            attn = block.attn
+            if (
+                not isinstance(attn, MiniMaxH3Attention)
+                or attn.to_gate_compress is not None
+            ):
+                return False
+            _minimax_h3_bind_attention_backend(attn, _BF16_DTYPE)
+            if not _supports_device_varlen_graph(attn._attention_impl):
+                return False
+        return True
 
     def build_rope_cache(
         self,
@@ -2211,7 +3359,23 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         self.release_mps_non_layer_weights("rope")
         return result
 
-    @eager_on_graph(True)
+    def _new_embedding_outputs(
+        self, *, unique_timesteps, row_start, row_stop, device, **kwargs
+    ):
+        return (
+            torch.empty(
+                (row_stop - row_start, self.hidden_size),
+                device=device,
+                dtype=_BF16_DTYPE,
+            ),
+            torch.empty(
+                (unique_timesteps.numel(), self.arch.time_embed_dim),
+                device=device,
+                dtype=_FP32_DTYPE,
+            ),
+        )
+
+    @eager_on_graph(output_factory=_new_embedding_outputs, pass_output=True)
     def _embed(
         self,
         *,
@@ -2224,31 +3388,38 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         text_pos: torch.Tensor,
         refiner_cu_seqlens: torch.Tensor,
         refiner_max_seqlen: int,
+        use_live_text_len: bool = False,
+        refiner_text_len: int | None = None,
         row_start: int,
         row_stop: int,
         device: torch.device,
         refined_prompt_embeds_length: int | torch.Tensor | None = None,
         local_embedding_layout: dict[str, torch.Tensor | int] | None = None,
+        out: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build embeddings for one contiguous block-stack row shard.
 
-        Returns (decoder_input [S_local, H] bf16, t_emb [M, t_dim] fp32).
+        Returns embeddings [S_local, H] bf16 and t_emb [M, t_dim] fp32.
+        During BCG capture/replay, embeddings are filled directly in the pool.
         """
-        # BCG pads the prompt tensor only to stabilize its input signature.
-        # Raw-input callers recover the live length from refiner metadata;
-        # request-static refined inputs carry it as a host integer and avoid a
-        # per-step device scalar read. Running the refiner at the bucketed M
-        # dimension changes GEMM selection and is not bitwise equivalent.
-        if refined_prompt_embeds_length is None:
-            text_len = int(refiner_cu_seqlens[1].item())
-        elif torch.is_tensor(refined_prompt_embeds_length):
-            # BCG turns this request-varying host constant into a scalar input
-            # so different live lengths can replay one padded-text signature.
-            # _embed is an eager graph break, so this value is read outside
-            # captured CUDA graphs.
-            text_len = int(refined_prompt_embeds_length.item())
-        else:
+        # The embedding break keeps the live GEMM extent even when the graph's
+        # prompt and position buffers are padded to a request bucket.
+        if use_live_text_len:
+            from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.minimax_h3 import (
+                live_packed_prompt,
+            )
+
+            branch = live_packed_prompt.get()
+            if branch is None:
+                raise RuntimeError("H3 packed replay requires the live request branch")
+            text_len = branch.text_len
+        elif refined_prompt_embeds_length is not None:
             text_len = int(refined_prompt_embeds_length)
+        elif refiner_text_len is not None:
+            text_len = refiner_text_len
+        else:
+            # Direct callers that have neither refined rows nor host bounds.
+            text_len = int(refiner_cu_seqlens[1])
         if text_len <= 0 or text_len > int(text_embeddings_selected.shape[0]):
             raise ValueError(
                 "refiner cu_seqlens live text length must be in "
@@ -2265,29 +3436,36 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                     f"{self.hidden_size}, got {int(text_embed.shape[-1])}"
                 )
         else:
+            if not use_live_text_len:
+                refiner_cu_seqlens = torch.cat(
+                    (refiner_cu_seqlens[:2], refiner_cu_seqlens[1:2])
+                )
             text_embed = self.refine_prompt_embeds(
                 text_embeddings_selected,
                 refiner_cu_seqlens,
                 device=device,
+                text_len=text_len,
             )
 
         local_seq_len = row_stop - row_start
+        embeddings = (
+            torch.empty(
+                (local_seq_len, self.hidden_size), device=device, dtype=_BF16_DTYPE
+            )
+            if out is None
+            else out[0]
+        )
         trusted_layout = local_embedding_layout is not None
         if trusted_layout:
             used_len = text_len + int(img_pos.numel()) + int(audio_pos.numel())
             local_live_rows = min(max(used_len - row_start, 0), local_seq_len)
-            embeddings = torch.empty(
-                (local_seq_len, self.hidden_size), device=device, dtype=_BF16_DTYPE
-            )
             if local_live_rows < local_seq_len:
                 embeddings[local_live_rows:].zero_()
         else:
             # Direct model callers do not provide the serving-time partition
             # contract. Preserve their historical zero-fill/add semantics for
             # sparse or overlapping row maps.
-            embeddings = torch.zeros(
-                (local_seq_len, self.hidden_size), device=device, dtype=_BF16_DTYPE
-            )
+            embeddings.zero_()
 
         if local_embedding_layout is None:
             text_source_ids = torch.nonzero(
@@ -2359,8 +3537,7 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                 audio_embed.to(_BF16_DTYPE),
             )
 
-        t_emb = self._time_embedding(unique_timesteps)
-        return embeddings, t_emb
+        return embeddings, self._time_embedding(unique_timesteps)
 
     def forward(self, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed inference forward.
@@ -2405,6 +3582,11 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         audio_pos = self._pos_ids(
             _required_kwarg(kwargs, "audio_pos_info"), "audio_pos_info"
         )
+        if not self.arch.audio_enabled and audio_pos.numel():
+            raise ValueError(
+                "this MiniMax H3 checkpoint is audio-free (audio_enabled: false) "
+                f"but the request packs {audio_pos.numel()} audio rows"
+            )
         text_pos = self._pos_ids(
             _required_kwarg(kwargs, "text_pos_info"),
             "text_pos_info",
@@ -2419,14 +3601,17 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
             torch.int32
         )
         raw_cu_seqlens_host = self._psp_optional_field(psp, "cu_seqlens_q_host")
-        cu_seqlens_host = tuple(
-            int(value)
-            for value in (
-                cu_seqlens.tolist()
-                if raw_cu_seqlens_host is None
-                else raw_cu_seqlens_host
+        if self._psp_optional_field(psp, "bcg_live_bounds"):
+            cu_seqlens_host = ()
+        else:
+            cu_seqlens_host = tuple(
+                int(value)
+                for value in (
+                    cu_seqlens.tolist()
+                    if raw_cu_seqlens_host is None
+                    else raw_cu_seqlens_host
+                )
             )
-        )
         # max_seqlen_q is set to cu_seqlens[1] (`used`, the real/non-padding
         # row count) by construction -- already a plain host int here, so
         # ring can reuse it as real_seq_len below with no new device sync.
@@ -2435,6 +3620,7 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         refiner_cu = self._psp_field(
             refiner_psp, "refiner_packed_seq_params", "cu_seqlens_q"
         ).to(torch.int32)
+        refiner_bounds = self._psp_optional_field(refiner_psp, "cu_seqlens_q_host")
         refiner_max = int(
             self._psp_field(refiner_psp, "refiner_packed_seq_params", "max_seqlen_q")
         )
@@ -2503,7 +3689,12 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                 ),
             )
             self.release_mps_non_layer_weights("rope")
-        self.materialize_mps_non_layer_weights(*_MPS_EMBED_WEIGHT_PREFIXES)
+        embed_weight_prefixes = _MPS_EMBED_WEIGHT_PREFIXES
+        if not self.arch.audio_enabled:
+            embed_weight_prefixes = tuple(
+                p for p in embed_weight_prefixes if p != "audio_patch_proj"
+            )
+        self.materialize_mps_non_layer_weights(*embed_weight_prefixes)
         img_pos = img_pos.to(device)
         audio_pos = audio_pos.to(device)
         text_pos = text_pos.to(device)
@@ -2518,13 +3709,15 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
             text_pos=text_pos,
             refiner_cu_seqlens=refiner_cu.to(device),
             refiner_max_seqlen=refiner_max,
+            use_live_text_len=bool(self._psp_optional_field(psp, "bcg_live_bounds")),
+            refiner_text_len=refiner_bounds[1] if refiner_bounds is not None else None,
             row_start=row_start,
             row_stop=row_stop,
             device=device,
             refined_prompt_embeds_length=kwargs.get("refined_prompt_embeds_length"),
             local_embedding_layout=kwargs.get("local_embedding_layout"),
         )
-        self.release_mps_non_layer_weights(*_MPS_EMBED_WEIGHT_PREFIXES)
+        self.release_mps_non_layer_weights(*embed_weight_prefixes)
         # request-step AdaLN input shared by all blocks
         adaln_input = (
             t_emb
@@ -2554,50 +3747,85 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
 
         hidden = decoder_input
         cu_seqlens = cu_seqlens.to(device)
+        spectrum_on = self._h3_spectrum_requested(sp_ws=sp_ws)
+        run_transformer_blocks = self.begin_spectrum_step() if spectrum_on else True
+        if spectrum_on:
+            try:
+                timestep = get_forward_context().current_timestep
+            except AssertionError:
+                timestep = None
+            if timestep == 0:
+                self._h3_spectrum_last_audio = None
+                self._h3_spectrum_last_video = None
         block_adaln_params = None
         adaln_cache_plan_index = None
-        if self.adaln_cache is not None:
-            # prepare_adaln_plans resolved the slot on the host; the device
-            # lookup remains for callers that drive forward() directly.
+        # Skip-step forecasts still run embed + final_layer. Do not touch
+        # per-block AdaLN or the 50-layer stack — that is what lets Spectrum
+        # coexist with DiT layerwise offload.
+        if run_transformer_blocks:
+            if self.adaln_cache is not None:
+                # prepare_adaln_plans resolved the slot on the host; the device
+                # lookup remains for callers that drive forward() directly.
+                adaln_cache_plan_index = kwargs.get("adaln_cache_slot")
+                if adaln_cache_plan_index is None:
+                    adaln_cache_plan_index = self.adaln_cache.lookup(
+                        unique_timesteps.view(-1).to(device)
+                    )
+                block_adaln_params = self.adaln_cache.block_all(
+                    cache_plan_index=adaln_cache_plan_index,
+                    num_timesteps=adaln_input.shape[0],
+                )
+            elif (
+                memo := self._adaln_memo_params(
+                    adaln_input, kwargs.get("adaln_timestep_bits")
+                )
+            ) is not None:
+                block_adaln_params = memo
+            elif self._can_batch_block_adaln():
+                local_adaln = torch.stack(
+                    [
+                        block.adaln_proj.project_local(adaln_input)
+                        for block in self.blocks
+                    ]
+                )
+                gathered_adaln = tensor_model_parallel_all_gather(local_adaln)
+                block_adaln_params = tuple(
+                    block.adaln_proj.split_output(output)
+                    for block, output in zip(self.blocks, gathered_adaln)
+                )
+            # With sequence parallelism, shard rows across the group for the
+            # block stack. Attention trades sequence for heads internally
+            # (Ulysses) and/or ring-rotates KV across ring ranks; everything
+            # else, including the final layer, is row-local. Only the narrow
+            # video/audio logits are gathered after the final layer.
+            for block in self.blocks:
+                hidden = block(
+                    hidden,
+                    adaln_input=adaln_input,
+                    combined_indices=block_combined,
+                    rope_cache=rope_cache,
+                    cu_seqlens=cu_seqlens,
+                    cu_seqlens_host=cu_seqlens_host,
+                    max_seqlen=max_seqlen,
+                    subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
+                    ulysses_active=ulysses_ws > 1,
+                    ring_active=ring_ws > 1,
+                    block_adaln_params=block_adaln_params,
+                )
+            if spectrum_on:
+                self._h3_spectrum_record_targets(
+                    hidden, audio_pos, infer_out_pos, row_start, row_stop
+                )
+        elif spectrum_on:
+            hidden = self._h3_spectrum_predict_targets(
+                hidden, audio_pos, infer_out_pos, row_start, row_stop
+            )
+        if self.adaln_cache is not None and adaln_cache_plan_index is None:
             adaln_cache_plan_index = kwargs.get("adaln_cache_slot")
             if adaln_cache_plan_index is None:
                 adaln_cache_plan_index = self.adaln_cache.lookup(
                     unique_timesteps.view(-1).to(device)
                 )
-            block_adaln_params = self.adaln_cache.block_all(
-                cache_plan_index=adaln_cache_plan_index,
-                num_timesteps=adaln_input.shape[0],
-            )
-        elif self._can_batch_block_adaln():
-            local_adaln = torch.stack(
-                [block.adaln_proj.project_local(adaln_input) for block in self.blocks]
-            )
-            gathered_adaln = tensor_model_parallel_all_gather(local_adaln)
-            block_adaln_params = tuple(
-                block.adaln_proj.split_output(output)
-                for block, output in zip(self.blocks, gathered_adaln)
-            )
-        # With sequence parallelism, shard rows across the group for the
-        # block stack. Attention trades sequence for heads internally
-        # (Ulysses) and/or ring-rotates KV across ring ranks; everything
-        # else, including the final layer, is row-local. Only the narrow
-        # video/audio logits are gathered after the final layer.
-        for index, block in enumerate(self.blocks):
-            hidden = block(
-                hidden,
-                adaln_input=adaln_input,
-                combined_indices=block_combined,
-                rope_cache=rope_cache,
-                cu_seqlens=cu_seqlens,
-                cu_seqlens_host=cu_seqlens_host,
-                max_seqlen=max_seqlen,
-                subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
-                ulysses_active=ulysses_ws > 1,
-                ring_active=ring_ws > 1,
-                adaln_params=(
-                    None if block_adaln_params is None else block_adaln_params[index]
-                ),
-            )
         self.materialize_mps_non_layer_weights("final_layer")
         video_logits, audio_logits = self.final_layer(
             hidden,
@@ -2613,6 +3841,24 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
             ),
         )
         self.release_mps_non_layer_weights("final_layer")
+        dwd_features = None
+        if kwargs.get("return_dwd_features"):
+            if self.dwd_norm_out is None:
+                raise ValueError("this MiniMax H3 checkpoint has no DWD pixel head")
+            # full-width rows under TP; sequence-parallel ranks gather their
+            # row shards like the logits below
+            dwd_features = self.dwd_norm_out(hidden, adaln_input, block_inverse)
+            if sp_ws > 1:
+                from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+                    get_sp_group,
+                )
+
+                dwd_features = get_sp_group().all_gather(dwd_features, dim=0)
+            dwd_features = dwd_features.index_select(0, infer_out_pos.to(device))
+            if not skip_mask_out_condition:
+                # condition rows have no frames to predict
+                live = update_mask.view(-1).to(device).bool()
+                dwd_features = dwd_features[live]
         if sp_ws > 1:
             from sglang.multimodal_gen.runtime.distributed.parallel_state import (
                 get_sp_group,
@@ -2631,10 +3877,15 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         # rows have been removed. For hybrid TP+Ulysses, the preceding SP row
         # gather also carries only the TP-local output width.
         video_logits = video_logits.index_select(0, infer_out_pos.to(device))
-        audio_logits = audio_logits.index_select(0, audio_pos.to(device))
+        if self.arch.audio_enabled:
+            audio_logits = audio_logits.index_select(0, audio_pos.to(device))
+        else:
+            # No audio rows (checked above) and no audio head.
+            audio_logits = video_logits.new_empty((0, self.arch.audio_latents_dim))
         if get_tp_world_size() > 1:
             video_logits = tensor_model_parallel_all_gather(video_logits)
-            audio_logits = tensor_model_parallel_all_gather(audio_logits)
+            if self.arch.audio_enabled:
+                audio_logits = tensor_model_parallel_all_gather(audio_logits)
         if not skip_mask_out_condition:
             update_mask = update_mask.view(-1).to(device)
             if update_mask.shape[0] != video_logits.shape[0]:
@@ -2649,6 +3900,8 @@ class MiniMaxH3DiTModel(BaseDiT, LayerwiseOffloadableModuleMixin):
             update_audio_mask = kwargs.get("update_audio_mask")
             if update_audio_mask is not None:
                 audio_logits = audio_logits * update_audio_mask.view(-1).unsqueeze(-1)
+        if dwd_features is not None:
+            return video_logits, audio_logits, dwd_features
         return video_logits, audio_logits
 
 
