@@ -1,6 +1,6 @@
-"""CustomAllReduceV2 fused all-reduce + residual add + RMSNorm (gfx1250, 2shot_push)
-against the plain v2 all-reduce followed by an fp32 add + norm; every rank must
-match bit for bit, eagerly and under CUDA-graph replay.
+"""CustomAllReduceV2 fused all-reduce + residual add + RMSNorm (gfx1250, 1shot_push
+and 2shot_push) against the plain v2 all-reduce followed by an fp32 add + norm;
+every rank must match bit for bit, eagerly and under CUDA-graph replay.
 
 Run with ``python <this file>``; it relaunches under torchrun on 8 GPUs.
 """
@@ -15,8 +15,14 @@ import pytest
 import torch
 import torch.distributed as dist
 
+import sglang.srt.distributed.device_communicators.custom_all_reduce_v2 as carv2
 import sglang.srt.distributed.parallel_state as ps
 from sglang.kernels.jit.utils import cache_once
+from sglang.kernels.ops.communication.all_reduce import (
+    AllReduceAlgo,
+    custom_all_reduce,
+    custom_all_reduce_rmsnorm,
+)
 from sglang.srt.distributed.comm_cleanup import register_comm_cleanup
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
@@ -33,7 +39,9 @@ pytestmark = pytest.mark.skipif(not is_gfx1250_supported(), reason="gfx1250 only
 
 H = 7168
 EPS = 1e-6
-ROWS = [5, 8, 9, 16, 31, 64, 100, 256, 512]
+ROWS = [1, 5, 8, 9, 16, 18, 19, 31, 54, 64, 100, 256, 512]
+ONE_SHOT = AllReduceAlgo.ONE_SHOT_PUSH
+TWO_SHOT = AllReduceAlgo.TWO_SHOT_PUSH
 
 
 @cache_once
@@ -83,18 +91,49 @@ def _check(out, residual_out, x, residual, gamma):
             assert torch.equal(other, t), f"{name} differs on rank {i}"
 
 
+def _fused(algo, x, residual, gamma):
+    _, comm = _init()
+    partials = comm._rmsnorm_partials if algo == ONE_SHOT else None
+    return custom_all_reduce_rmsnorm(comm.obj, x, residual, gamma, EPS, algo, partials)
+
+
 @pytest.mark.parametrize("rows", ROWS)
 def test_fused_all_reduce_rmsnorm(rows: int):
     _, comm = _init()
     x, residual, gamma = _inputs(rows, rows)
-    assert comm.uses_two_shot_push(x.numel() * x.element_size())
     # repeated calls cycle the push epoch and the slot reset
     for _ in range(3):
         out, residual_out = comm.fused_allreduce_rmsnorm(x, residual, gamma, EPS)
         _check(out, residual_out, x, residual, gamma)
 
 
-@pytest.mark.parametrize("rows", [8, 64])
+@pytest.mark.parametrize("algo", [ONE_SHOT, TWO_SHOT])
+@pytest.mark.parametrize("rows", [1, 8, 31, 64])
+def test_fused_all_reduce_rmsnorm_algo(algo: AllReduceAlgo, rows: int):
+    x, residual, gamma = _inputs(rows, rows + 1)
+    for _ in range(3):
+        _check(*_fused(algo, x, residual, gamma), x, residual, gamma)
+
+
+def test_fused_interleaves_with_plain_all_reduce():
+    _, comm = _init()
+    sizes = [
+        (1, ONE_SHOT),
+        (8, TWO_SHOT),
+        (16, ONE_SHOT),
+        (64, TWO_SHOT),
+        (3, ONE_SHOT),
+    ]
+    for step in range(4):
+        for rows, algo in sizes:
+            x, residual, gamma = _inputs(rows, 10 * step + rows)
+            plain = custom_all_reduce(comm.obj, x, ONE_SHOT if step % 2 else TWO_SHOT)
+            ref = torch.stack(_gather(x)).float().sum(0)
+            torch.testing.assert_close(plain.float(), ref, rtol=1e-2, atol=1e-2)
+            _check(*_fused(algo, x, residual, gamma), x, residual, gamma)
+
+
+@pytest.mark.parametrize("rows", [1, 8, 64])
 def test_fused_all_reduce_rmsnorm_cuda_graph(rows: int):
     _, comm = _init()
     x, residual, gamma = _inputs(rows, rows)
@@ -104,21 +143,35 @@ def test_fused_all_reduce_rmsnorm_cuda_graph(rows: int):
         comm.fused_allreduce_rmsnorm(static_x, static_residual, gamma, EPS)
         torch.cuda.synchronize()
         with torch.cuda.graph(graph):
-            out, residual_out = comm.fused_allreduce_rmsnorm(
-                static_x, static_residual, gamma, EPS
-            )
-    static_x.copy_(x)
-    static_residual.copy_(residual)
-    graph.replay()
-    torch.cuda.synchronize()
-    _check(out, residual_out, x, residual, gamma)
+            outs = [
+                comm.fused_allreduce_rmsnorm(static_x, static_residual, gamma, EPS)
+                for _ in range(3)
+            ]
+    for step in range(2):
+        x, residual, _ = _inputs(rows, 7 * step + rows)
+        static_x.copy_(x)
+        static_residual.copy_(residual)
+        graph.replay()
+        torch.cuda.synchronize()
+        for out, residual_out in outs:
+            _check(out, residual_out, x, residual, gamma)
 
 
-def test_one_shot_sizes_are_not_fused():
+@pytest.mark.parametrize(
+    "rows, algo", [(1, ONE_SHOT), (18, ONE_SHOT), (19, TWO_SHOT), (54, TWO_SHOT)]
+)
+def test_routing(rows: int, algo: AllReduceAlgo, monkeypatch):
     _, comm = _init()
-    x, residual, gamma = _inputs(1, 0)
-    assert comm.uses_one_shot_push(x.numel() * x.element_size())
-    assert comm.fused_allreduce_rmsnorm(x, residual, gamma, EPS) is None
+    x, residual, gamma = _inputs(rows, 0)
+    taken = []
+
+    def spy(*args):
+        taken.append(args[5])
+        return custom_all_reduce_rmsnorm(*args)
+
+    monkeypatch.setattr(carv2, "custom_all_reduce_rmsnorm", spy)
+    assert comm.fused_allreduce_rmsnorm(x, residual, gamma, EPS) is not None
+    assert taken == [algo]
 
 
 if __name__ == "__main__":

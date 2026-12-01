@@ -3,13 +3,17 @@
 //   residual_out = all_reduce(input) + residual
 //   output       = rmsnorm(residual_out) * weight
 //
-// A 2shot_push variant: it shares the push plane, the epoch counter and the
-// slot layout conventions of `custom_all_reduce.cuh`, so it interleaves
-// freely with the plain push all-reduce. Ownership is by whole rows (rank c
-// owns rows [c * R, (c + 1) * R)). The exchange and the owner's reduction are
-// spread over the whole grid as in the plain kernel; the owner fans the bf16 sum
-// out to every rank, itself included, and one block per row (block b takes rows
-// b, b + grid, ...) drains it from local memory and normalises it.
+// Both variants share the push plane, the epoch counter and the slot layout
+// conventions of `custom_all_reduce.cuh`, so they interleave freely with the
+// plain push all-reduce:
+//   - 1shot_push (decode sizes): every rank reduces every row, a warp per
+//     segment of a row, and the segments exchange their sums of squares in a
+//     rank-local buffer; see the kernel.
+//   - 2shot_push: ownership is by whole rows (rank c owns rows
+//     [c * R, (c + 1) * R)). The exchange and the owner's reduction are spread
+//     over the whole grid as in the plain kernel; the owner fans the bf16 sum
+//     out to every rank, itself included, and one block per row (block b takes
+//     rows b, b + grid, ...) drains it from local memory and normalises it.
 #include <sgl_kernel/ffi.h>
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
@@ -26,6 +30,7 @@
 #include <tvm/ffi/object.h>
 
 #include <cstdint>
+#include <string>
 
 namespace sglang {
 
@@ -45,6 +50,7 @@ struct AllReduceRMSNormParams {
   uint32_t rank;
   float eps;
   float inv_hidden;
+  uint64_t* __restrict__ partials;  // 1shot only: rank-local, [num_rows * segments]
   PushWorkSpace<kWorldSize> ws;
 };
 
@@ -168,6 +174,171 @@ struct RowEpilogue {
 
 #define ALL_REDUCE_RMSNORM_KERNEL __global__ __launch_bounds__(1024, 1)
 
+/// Agent-scope accesses for the per-row partials, which only this GPU's
+/// workers exchange: they stay in L2.
+SGL_DEVICE uint64_t ld_relaxed_agent(const uint64_t* ptr) {
+#ifdef USE_ROCM
+  return __hip_atomic_load(const_cast<uint64_t*>(ptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+  return *reinterpret_cast<const volatile uint64_t*>(ptr);
+#endif
+}
+
+SGL_DEVICE void st_relaxed_agent(uint64_t* ptr, uint64_t val) {
+#ifdef USE_ROCM
+  __hip_atomic_store(ptr, val, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+  *reinterpret_cast<volatile uint64_t*>(ptr) = val;
+#endif
+}
+
+/// Every rank pushes its whole input to every peer and reduces every row
+/// itself: one cross-rank hop instead of 2shot's two, for decode sizes. A slot
+/// (dst, src) holds src's whole input; the local partial comes straight from
+/// the input, so the (r, r) slot is unused.
+///
+/// Every warp is an independent worker (round-robin over blocks, as the push
+/// is) and takes segments of `kWarpThreads` vectors: item `row * num_segs +
+/// seg` goes to worker item % workers. A worker reduces its segment, adds the
+/// residual and publishes the segment's sum of squares in `params.partials`,
+/// tagged with the plane's round so that no reset is needed; every worker of
+/// the row then sums the row's partials in the same order, so the scale agrees
+/// bit for bit across workers and ranks. Nothing here needs a block barrier,
+/// which on gfx1250 would wait for the push's peer stores to be acknowledged.
+/// A worker waits only on the other segments of its own row, which needs
+/// every block resident and `num_segs <= workers`.
+template <typename T, uint32_t kWorldSize, bool kUsePDL>
+ALL_REDUCE_RMSNORM_KERNEL void
+all_reduce_rmsnorm_1shot_push_kernel(const __grid_constant__ AllReduceRMSNormParams<kWorldSize> params) {
+  using namespace device;
+  constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
+  using T2 = packed_t<T>;
+  using vec_t = AlignedVector<T2, kVecSize>;
+  using Lamport = distributed::LamportTrait<T, kVecSize * 2, /*kAtom=*/4>;
+  const auto r = params.rank;
+  const auto row_vecs = params.row_vecs;
+  const auto num_vecs = params.num_rows * row_vecs;
+  const auto num_threads = blockDim.x * gridDim.x;
+  const auto global_tid = round_robin_tid();
+  const auto lane = threadIdx.x % kWarpThreads;
+  const auto worker = global_tid / kWarpThreads;
+  const auto num_workers = num_threads / kWarpThreads;
+  const auto num_segs = div_ceil(row_vecs, kWarpThreads);
+  const auto num_items = params.num_rows * num_segs;
+  const auto locate = [&](uint32_t item, uint32_t& row, uint32_t& v) {
+    row = item / num_segs;
+    v = (item - row * num_segs) * kWarpThreads + lane;
+    return v < row_vecs;
+  };
+
+  PDLWaitPrimary<kUsePDL>();
+  const auto epoch = distributed::PushEpoch<kWorldSize>{params.ws};
+  // + 1: the buffer starts zeroed, and the plane's first round is 0
+  const auto tag = uint64_t{params.ws.counter->round() + 1u} << 32;
+
+  void* push_ptrs[kWorldSize];
+  void* poll_ptrs[kWorldSize];
+#pragma unroll
+  for (uint32_t i = 0; i < kWorldSize; ++i) {
+    push_ptrs[i] = epoch.slot_ptr(/*dst=*/i, /*src=*/r);
+    poll_ptrs[i] = epoch.slot_ptr(/*dst=*/r, /*src=*/i);
+  }
+  for (auto vid = global_tid; vid < num_vecs; vid += num_threads) {
+    vec_t vec;
+    vec.load(params.input, vid);
+    Lamport::clear_pos_zero(vec.data());
+#pragma unroll
+    for (uint32_t i = 0; i < kWorldSize; ++i) {
+      if (i != r) ptx::st_relaxed_16B(vec, push_ptrs[i], vid);
+    }
+  }
+
+  // the first item's operands load while the peers' partials arrive
+  vec_t res, weight;
+  {
+    uint32_t row, v;
+    if (worker < num_items && locate(worker, row, v)) {
+      res.load(params.residual, row * row_vecs + v);
+      weight.load(params.weight, v);
+    }
+  }
+  vec_t pos_zero_vec;
+  Lamport::fill_pos_zero(pos_zero_vec.data());
+  for (auto item = worker; item < num_items; item += num_workers) {
+    uint32_t row, v;
+    const auto valid = locate(item, row, v);
+    const auto vid = row * row_vecs + v;
+    if (item != worker && valid) {
+      res.load(params.residual, vid);
+      weight.load(params.weight, v);
+    }
+    fp32x2_t acc[kVecSize];
+    float sum_sq = 0.0f;
+    if (valid) {
+      vec_t vec[kWorldSize];
+      vec_t local_vec;
+      local_vec.load(params.input, vid);
+      do {
+        bool has_zero = false;
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+          if (i != r) ptx::ld_relaxed_16B(vec[i], poll_ptrs[i], vid);
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < kWorldSize; ++i) {
+          has_zero |= (i != r) & Lamport::has_pos_zero(vec[i].data());
+        }
+        if (!has_zero) break;
+      } while (true);
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        if (i != r) ptx::st_global_16B(pos_zero_vec, poll_ptrs[i], vid);
+      }
+#pragma unroll
+      for (uint32_t i = 0; i < kWorldSize; ++i) {
+        if (i == r) vec[i] = local_vec;
+      }
+      const auto x = reduce_vec(vec);
+      vec_t res_out;
+#pragma unroll
+      for (uint32_t j = 0; j < kVecSize; ++j) {
+        const auto a = cast<fp32x2_t>(x[j]);
+        const auto b = cast<fp32x2_t>(res[j]);
+        acc[j] = fp32x2_t{a.x + b.x, a.y + b.y};
+        sum_sq += acc[j].x * acc[j].x + acc[j].y * acc[j].y;
+        res_out[j] = cast<T2>(acc[j]);
+      }
+      res_out.store(params.residual_out, vid);
+    }
+    sum_sq = warp::reduce_sum(sum_sq);
+    if (lane == 0) st_relaxed_agent(params.partials + item, tag | __float_as_uint(sum_sq));
+    const auto row_partials = params.partials + row * num_segs;
+    float part = 0.0f;
+    for (auto s = lane; s < num_segs; s += kWarpThreads) {
+      uint64_t word;
+      do {
+        word = ld_relaxed_agent(row_partials + s);
+      } while ((word & ~uint64_t{0xffffffffu}) != tag);
+      part += __uint_as_float(static_cast<uint32_t>(word));
+    }
+    const auto total = warp::reduce_sum(part);
+    if (valid) {
+      const auto scale = math::rsqrt(total * params.inv_hidden + params.eps);
+      vec_t y;
+#pragma unroll
+      for (uint32_t j = 0; j < kVecSize; ++j) {
+        const auto wf = cast<fp32x2_t>(weight[j]);
+        y[j] = cast<T2>(fp32x2_t{acc[j].x * scale * wf.x, acc[j].y * scale * wf.y});
+      }
+      y.store(params.output, vid);
+    }
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+  __syncthreads();
+  epoch.commit();
+}
+
 /// A slot (dst, src) holds two `chunk_vecs = rows_per_rank * row_vecs` halves:
 /// [0, chunk) takes src's partial of dst's rows, and [chunk, 2 * chunk) takes
 /// src's reduced rows. Only the second half of the (r, r) slot is used.
@@ -270,9 +441,12 @@ struct AllReduceRMSNormKernel {
       const tvm::ffi::TensorView weight,
       const tvm::ffi::TensorView out,
       const tvm::ffi::TensorView residual_out,
-      const double eps) {
+      const tvm::ffi::TensorView partials,
+      const double eps,
+      const std::string algo) {
     using namespace host;
     const auto& comm = *comm_ref.get();
+    CHECK_HOST(algo == "1shot_push" || algo == "2shot_push") << algo;
     CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
     CHECK_HOST(in.ndim() == 2 && in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLGPU);
     const auto num_rows = in.size(0);
@@ -291,8 +465,9 @@ struct AllReduceRMSNormKernel {
     const auto rows = static_cast<uint32_t>(num_rows);
 
     const auto& push = comm.get_push_obj();
+    const auto one_shot = algo == "1shot_push";
     const auto rows_per_rank = div_ceil(rows, kWorldSize);
-    const auto slot_bytes = int64_t{2} * rows_per_rank * row_vecs * 16;
+    const auto slot_bytes = one_shot ? int64_t{rows} * row_vecs * 16 : int64_t{2} * rows_per_rank * row_vecs * 16;
     const auto params = AllReduceRMSNormParams<kWorldSize>{
         .input = in.data_ptr(),
         .residual = residual.data_ptr(),
@@ -305,9 +480,26 @@ struct AllReduceRMSNormKernel {
         .rank = push.rank,
         .eps = static_cast<float>(eps),
         .inv_hidden = 1.0f / static_cast<float>(hidden),
+        .partials = static_cast<uint64_t*>(partials.data_ptr()),
         .ws = push.get_workspace<kWorldSize>(slot_bytes),
     };
     const auto stream = LaunchKernel::resolve_device(in.device());
+    if (one_shot) {
+      const auto num_segs = div_ceil(row_vecs, device::kWarpThreads);
+      CHECK_HOST(partials.ndim() == 1 && partials.IsContiguous() && is_type<int64_t>(partials.dtype()));
+      CHECK_HOST(partials.size(0) >= int64_t{rows} * num_segs) << partials.size(0) << " < " << rows * num_segs;
+      // a warp per segment where the grid allows: gfx1250 TP8 at 7168 is within
+      // noise of a fixed 1024 threads, and a narrower block launches faster
+      uint32_t threads = 128;
+      while (threads < 1024 && push.default_blocks * threads < rows * num_segs * device::kWarpThreads) {
+        threads *= 2;
+      }
+      // every segment of a row needs a worker of its own
+      CHECK_HOST(num_segs <= push.default_blocks * (threads / device::kWarpThreads)) << num_segs;
+      LaunchKernel(push.default_blocks, threads, stream)  //
+          .enable_pdl(kUsePDL)(all_reduce_rmsnorm_1shot_push_kernel<T, kWorldSize, kUsePDL>, params);
+      return;
+    }
     const auto launch = [&]<uint32_t kThreads, uint32_t kVecs>() {
       const auto kernel = all_reduce_rmsnorm_2shot_push_kernel<T, kWorldSize, kThreads, kVecs, kUsePDL>;
       LaunchKernel(push.default_blocks, kThreads, stream)  //

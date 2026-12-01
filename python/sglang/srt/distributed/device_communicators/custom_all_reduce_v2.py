@@ -93,6 +93,14 @@ _is_hip = is_hip()
 
 _ALIGN_BYTES = 1024
 _MAX_GRAPH_INPUTS = 131072
+# Fused all-reduce + add + RMSNorm on gfx1250 TP8 (hidden 7168, CUDA graphs,
+# back to back and with a 5 us late rank): the fused 1shot matches
+# all-reduce + norm back to back and wins by 1.4-2.2 us with the late rank up to
+# 256 KB, then loses by up to 3 us; the fused 2shot wins from 448 KB (7.8 us at
+# 756 KB, where the all-reduce alone still takes 1shot_push), and in between
+# every option is within ~1 us.
+_FUSED_RMSNORM_1SHOT_MAX_BYTES = 256 * 1024
+_FUSED_RMSNORM_PARTIALS = 4096
 # resolved once at import time; explicit constructor sizes take precedence
 _DEFAULT_MAX_SIZE = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.get() * 1024
 # forced per-direction workspace sizes; highest priority, override both the
@@ -289,6 +297,11 @@ class CustomAllReduceV2:
             (_MAX_GRAPH_INPUTS, self.world_size),
             dtype=torch.uint64,
             device=self.device,
+        )
+        # fused 1shot all-reduce + RMSNorm: one tagged sum of squares per
+        # 32-vector segment of a row
+        self._rmsnorm_partials = torch.zeros(
+            _FUSED_RMSNORM_PARTIALS, dtype=torch.int64, device=self.device
         )
         register_v2_push_slot_bytes(group, self._max_push_size)
         _lease = request_symm_workspace(
@@ -533,8 +546,10 @@ class CustomAllReduceV2:
         """All-reduce ``input``, add ``residual`` and RMSNorm the sum.
 
         Returns ``(output, residual_out)``, or None outside gfx1250 or when the
-        all-reduce would not take 2shot_push; the caller then all-reduces and
-        norms separately.
+        all-reduce would not take the push plane; the caller then all-reduces
+        and norms separately. Up to ``_FUSED_RMSNORM_1SHOT_MAX_BYTES`` the
+        fused 1shot_push runs, above it the fused 2shot_push, whichever push
+        algorithm the plain all-reduce would take.
         """
         if self.disabled or not is_gfx1250_supported() or input.dim() != 2:
             return None
@@ -555,25 +570,40 @@ class CustomAllReduceV2:
         # the kernel holds a row in one 1024-thread block, 4 vectors per thread
         if num_rows == 0 or row_bytes % 16 or row_bytes > 1024 * 4 * 16:
             return None
-        # 1shot sizes stay unfused: on gfx1250 TP8 the fused 1shot trailed
-        # all-reduce + a separate norm
         nbytes = num_rows * row_bytes
-        if not self.uses_two_shot_push(nbytes):
-            return None
-        # hier_2shot_push also reports TWO_SHOT_PUSH; on partition pairs its
-        # pair + cross stages beat the flat 2shot_push this kernel runs
-        if (
-            self.forced_algo is None
-            and choose_algo(
+        if self.forced_algo is not None:
+            algo = self.forced_algo
+        else:
+            choice = choose_algo(
                 self.config, nbytes, can_use_graph=self._can_use_graph()
-            ).use_hier
-        ):
+            )
+            # hier_2shot_push also reports TWO_SHOT_PUSH; on partition pairs its
+            # pair + cross stages beat the flat 2shot_push this kernel runs
+            if choice is None or choice.use_hier or choice.algo is None:
+                return None
+            if not choice.algo.is_push():
+                return None
+            if nbytes <= _FUSED_RMSNORM_1SHOT_MAX_BYTES:
+                algo = AllReduceAlgo.ONE_SHOT_PUSH
+            else:
+                algo = AllReduceAlgo.TWO_SHOT_PUSH
+        if algo == AllReduceAlgo.ONE_SHOT_PUSH:
+            # a slot holds a rank's whole input; a partial per 512-byte segment
+            segments = -(-row_bytes // 512)
+            if nbytes > self._max_push_size:
+                return None
+            if num_rows * segments > self._rmsnorm_partials.numel():
+                return None
+            return custom_all_reduce_rmsnorm(
+                self.obj, input, residual, weight, eps, algo, self._rmsnorm_partials
+            )
+        if algo != AllReduceAlgo.TWO_SHOT_PUSH:
             return None
         # a slot holds the partial and the reduced copy of each rank's rows
         rows_per_rank = -(-num_rows // self.world_size)
         if 2 * rows_per_rank * row_bytes > self._max_push_size:
             return None
-        return custom_all_reduce_rmsnorm(self.obj, input, residual, weight, eps)
+        return custom_all_reduce_rmsnorm(self.obj, input, residual, weight, eps, algo)
 
     def _allocate_graph_row(self, input: torch.Tensor, nbytes: int) -> torch.Tensor:
         index = self._num_registered_rows + len(self._pending_graph_inputs)
