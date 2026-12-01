@@ -247,8 +247,8 @@ class DFlyWorkerV2(BaseSpecWorker):
         )
         if on_publish is not None:
             on_publish(accept.new_seq_lens)
-        # The uncut correct count is used for acceptance accounting. Saved state
-        # must instead follow the committed token after any first-row restriction.
+        # correct_len stays uncut in ChainAccept, not exposed as an uncut metric.
+        # Saved state instead follows the committed token after a restriction.
         source_rows = (
             torch.arange(bs, device=self.device, dtype=torch.int64) * width
             + accept.commit_lens
