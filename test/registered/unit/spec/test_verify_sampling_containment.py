@@ -45,27 +45,9 @@ def _fake_spec(fallback=False):
     return SimpleNamespace(speculative_sampling_renorm_fallback=fallback)
 
 
-def _fake_flashinfer_modules():
-    """flashinfer.sampling with identifiable renorm functions."""
-    sampling = types.ModuleType("flashinfer.sampling")
-
-    def top_k_renorm_probs(probs, top_ks):
-        return probs
-
-    def top_p_renorm_probs(probs, top_ps):
-        return probs
-
-    sampling.top_k_renorm_probs = top_k_renorm_probs
-    sampling.top_p_renorm_probs = top_p_renorm_probs
-    package = types.ModuleType("flashinfer")
-    package.__path__ = []
-    return {"flashinfer": package, "flashinfer.sampling": sampling}
-
-
 def _sampling_info(need_k=True, need_p=False):
     return SimpleNamespace(
-        need_top_k_sampling=need_k,
-        need_top_p_sampling=need_p,
+        facts=SimpleNamespace(need_top_k=need_k, need_top_p=need_p, need_min_p=False),
         top_ks=torch.full((2, 1), 4, dtype=torch.int32),
         top_ps=torch.full((2, 1), 0.9, dtype=torch.float32),
     )
@@ -106,17 +88,18 @@ class ResolveVerifyRenormImplsTest(CustomTestCase):
         ):
             self.assertEqual(resolve_verify_renorm_impls(), (sentinel_k, sentinel_p))
 
-    def test_cuda_default_resolves_flashinfer(self):
-        modules = _fake_flashinfer_modules()
+    def test_cuda_default_resolves_policy_wrappers(self):
+        sentinel_k, sentinel_p = object(), object()
         with (
             patch.object(eu, "_is_hip", False),
             patch.object(eu, "_is_cuda", True),
             patch.object(eu, "get_exec", return_value=_fake_exec("flashinfer")),
-            patch.dict(sys.modules, modules),
+            patch.object(eu, "top_k_renorm_prob", sentinel_k),
+            patch.object(eu, "top_p_renorm_prob", sentinel_p),
         ):
             k_fn, p_fn = resolve_verify_renorm_impls()
-        self.assertIs(k_fn, modules["flashinfer.sampling"].top_k_renorm_probs)
-        self.assertIs(p_fn, modules["flashinfer.sampling"].top_p_renorm_probs)
+        self.assertIs(k_fn, sentinel_k)
+        self.assertIs(p_fn, sentinel_p)
 
     def test_cuda_failed_with_fallback_flag_degrades(self):
         sentinel_k, sentinel_p = object(), object()
@@ -132,37 +115,38 @@ class ResolveVerifyRenormImplsTest(CustomTestCase):
         ):
             self.assertEqual(resolve_verify_renorm_impls(), (sentinel_k, sentinel_p))
 
-    def test_cuda_failed_without_fallback_flag_still_resolves_flashinfer(self):
+    def test_cuda_failed_without_fallback_flag_still_resolves_policy_wrappers(self):
         # The fail-fast lives in _renorm_verify_probs (gated on renorm being
         # needed); the resolver keeps resolving so renorm-free batches stay
         # servable after a failure.
         eu._verify_sampling_ops_failed = True
-        modules = _fake_flashinfer_modules()
+        sentinel_k, sentinel_p = object(), object()
         with (
             patch.object(eu, "_is_hip", False),
             patch.object(eu, "_is_cuda", True),
             patch.object(eu, "get_exec", return_value=_fake_exec("flashinfer")),
             patch.object(eu, "get_spec", return_value=_fake_spec(fallback=False)),
-            patch.dict(sys.modules, modules),
+            patch.object(eu, "top_k_renorm_prob", sentinel_k),
+            patch.object(eu, "top_p_renorm_prob", sentinel_p),
         ):
             k_fn, p_fn = resolve_verify_renorm_impls()
-        self.assertIs(k_fn, modules["flashinfer.sampling"].top_k_renorm_probs)
-        self.assertIs(p_fn, modules["flashinfer.sampling"].top_p_renorm_probs)
+        self.assertIs(k_fn, sentinel_k)
+        self.assertIs(p_fn, sentinel_p)
 
-    def test_sgl_kernel_fallthrough_for_other_devices(self):
-        # CPU/XPU/MUSA keep the sgl_kernel kernels (NPU imports its own
-        # renorm in the caller and never reaches the resolver).
-        sgl_kernel = types.ModuleType("sgl_kernel")
-        sgl_kernel.top_k_renorm_prob = object()
-        sgl_kernel.top_p_renorm_prob = object()
+    def test_other_devices_fallthrough_to_platform_wrappers(self):
+        # The sglang.srt.layers.sampling_renorm wrappers already route to the
+        # per-platform kernels (sgl_kernel on MUSA/XPU, triton on HIP); NPU
+        # imports its own renorm in the caller and never reaches the resolver.
+        sentinel_k, sentinel_p = object(), object()
         with (
             patch.object(eu, "_is_hip", False),
             patch.object(eu, "_is_cuda", False),
-            patch.dict(sys.modules, {"sgl_kernel": sgl_kernel}),
+            patch.object(eu, "top_k_renorm_prob", sentinel_k),
+            patch.object(eu, "top_p_renorm_prob", sentinel_p),
         ):
             k_fn, p_fn = resolve_verify_renorm_impls()
-        self.assertIs(k_fn, sgl_kernel.top_k_renorm_prob)
-        self.assertIs(p_fn, sgl_kernel.top_p_renorm_prob)
+        self.assertIs(k_fn, sentinel_k)
+        self.assertIs(p_fn, sentinel_p)
 
 
 class RenormVerifyProbsTest(CustomTestCase):
@@ -459,30 +443,18 @@ class _FakeReq:
 class _FakeBatch:
     def __init__(self, reqs):
         self.reqs = list(reqs)
-        self.released = []
         self.filtered_with = None
-
-    def release_req(self, idx, remaining, offload_kv=True):
-        self.released.append((idx, remaining, offload_kv))
 
     def filter_batch(self, keep_indices=None, **kwargs):
         self.filtered_with = keep_indices
 
 
-class _FakeIpc:
+class _FakeRetirer:
     def __init__(self):
-        self.sent = []
+        self.aborted = []
 
-    class _Sender:
-        def __init__(self, outer):
-            self._outer = outer
-
-        def send_output(self, abort_req, req):
-            self._outer.sent.append((abort_req, req))
-
-    @property
-    def send_to_tokenizer(self):
-        return _FakeIpc._Sender(self)
+    def abort(self, req, *, reason=None, finished_reason=None, checkpoint=False):
+        self.aborted.append((req, reason, finished_reason, checkpoint))
 
 
 class SchedulerAbortBatchTest(CustomTestCase):
@@ -492,19 +464,10 @@ class SchedulerAbortBatchTest(CustomTestCase):
         from sglang.srt.managers.scheduler import Scheduler
 
         scheduler = object.__new__(Scheduler)
-        scheduler.ipc_channels = _FakeIpc()
-        # _make_abort_req reads the serving namespace for weight versions;
-        # stub it — these tests exercise the abort plumbing, not versions.
-        self._serving_patch = patch.object(
-            __import__("sglang.srt.managers.scheduler", fromlist=["get_serving"]),
-            "get_serving",
-            return_value=SimpleNamespace(weight_version="test"),
-        )
-        self._serving_patch.start()
-        self.addCleanup(self._serving_patch.stop)
+        scheduler.request_retirer = _FakeRetirer()
         return scheduler
 
-    def test_aborts_all_reqs_and_keeps_serving(self):
+    def test_aborts_all_reqs_and_drops_batch(self):
         scheduler = self._make_scheduler()
         reqs = [_FakeReq("r1"), _FakeReq("r2")]
         batch = _FakeBatch(reqs)
@@ -513,29 +476,27 @@ class SchedulerAbortBatchTest(CustomTestCase):
             batch, "flashinfer JIT failed"
         )
 
-        # Every req carries a 500 abort with the original message.
-        for req in reqs:
-            self.assertIsNotNone(req.to_finish)
-            self.assertEqual(req.to_finish.status_code, 500)
-            self.assertIn("flashinfer JIT failed", req.to_finish.message)
-        # Resources released (no KV offload for aborts) and batch emptied.
-        self.assertEqual(len(batch.released), 2)
-        for _, _, offload_kv in batch.released:
-            self.assertFalse(offload_kv)
+        # Every req is retired (finished + released + reported by the
+        # retirer) with a 500 abort carrying the failure detail.
+        self.assertEqual(len(scheduler.request_retirer.aborted), 2)
+        for (
+            req,
+            reason,
+            finished_reason,
+            checkpoint,
+        ) in scheduler.request_retirer.aborted:
+            self.assertEqual(reason.status_code, 500)
+            self.assertIn("flashinfer JIT failed", reason.message)
+            self.assertEqual(finished_reason["type"], "abort")
+            self.assertEqual(finished_reason["status_code"], 500)
+            self.assertFalse(checkpoint)
+        # The batch is dropped so the event loop continues without it.
         self.assertEqual(batch.filtered_with, [])
-        # Every aborted req is reported to the tokenizer with its reason.
-        self.assertEqual(len(scheduler.ipc_channels.sent), 2)
-        for abort_req, req in scheduler.ipc_channels.sent:
-            self.assertEqual(req.rid, abort_req.rid)
-            self.assertEqual(abort_req.finished_reason["type"], "abort")
-            self.assertEqual(abort_req.finished_reason["status_code"], 500)
-            self.assertIn("flashinfer JIT failed", abort_req.finished_reason["message"])
 
     def test_existing_to_finish_is_preserved_not_overwritten(self):
         # A req already aborting (client abort, abort method 3) keeps its
-        # own reason; it is still released and reported so the empty filter
-        # cannot orphan it.
-        from sglang.srt.managers.schedule_batch import FINISH_ABORT
+        # own reason when the batch is retired.
+        from sglang.srt.managers.req_types import FINISH_ABORT
 
         scheduler = self._make_scheduler()
         preset = FINISH_ABORT("client aborted")
@@ -547,18 +508,16 @@ class SchedulerAbortBatchTest(CustomTestCase):
             batch, "flashinfer JIT failed"
         )
 
-        self.assertIs(req.to_finish, preset)
-        self.assertEqual(len(batch.released), 1)
-        self.assertEqual(len(scheduler.ipc_channels.sent), 1)
-        abort_req, _ = scheduler.ipc_channels.sent[0]
-        self.assertEqual(abort_req.finished_reason["message"], "client aborted")
+        ((_, reason, finished_reason, _),) = scheduler.request_retirer.aborted
+        self.assertIs(reason, preset)
+        self.assertEqual(finished_reason["message"], "client aborted")
 
     def test_empty_batch_is_a_noop(self):
         scheduler = self._make_scheduler()
         batch = _FakeBatch([])
         scheduler._abort_batch_on_spec_sampling_op_failure(batch, "x")
         self.assertEqual(batch.filtered_with, [])
-        self.assertEqual(scheduler.ipc_channels.sent, [])
+        self.assertEqual(scheduler.request_retirer.aborted, [])
 
 
 class BaseSpecWorkerPrewarmTest(CustomTestCase):

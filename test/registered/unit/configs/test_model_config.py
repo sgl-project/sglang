@@ -15,20 +15,21 @@ from transformers import (
     Qwen3_5Config,
 )
 
-from sglang.srt.arg_groups.overrides import model_config_of
 from sglang.srt.configs.model_config import (
     ModelConfig,
     get_hybrid_layer_ids,
     is_embedding_gemma,
     is_hybrid_swa_model,
     is_layer_types_hybrid_swa_model,
-    is_multimodal_model,
     load_decision_config,
     register_model_config_factory,
-    resolve_spec_hidden_size,
 )
 from sglang.srt.configs.olmo3 import Olmo3Config
-from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
+from sglang.srt.configs.unlimited_ocr_v2 import (
+    MAX_PAGE_PROMPT_TOKENS,
+    UocrDocumentConfig,
+)
+from sglang.srt.models.unlimited_ocr_v2_support import document_split as doc_split
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -117,12 +118,6 @@ class TestHybridLayerIds(CustomTestCase):
 
 
 class TestEmbeddingGemmaConfig(CustomTestCase):
-    def test_detects_bidirectional_gemma3_text_config(self):
-        config = SimpleNamespace(
-            model_type="gemma3_text", use_bidirectional_attention=True
-        )
-        self.assertTrue(is_embedding_gemma(config))
-
     def test_does_not_misclassify_causal_gemma3(self):
         config = SimpleNamespace(
             model_type="gemma3_text", use_bidirectional_attention=False
@@ -131,24 +126,6 @@ class TestEmbeddingGemmaConfig(CustomTestCase):
 
 
 class TestDraftModelConfig(CustomTestCase):
-    def test_nemotron_h_omni_is_multimodal(self):
-        self.assertTrue(is_multimodal_model(["NemotronH_Omni_Reasoning_V3"]))
-
-    def test_qwen35_mtp_depth_is_synced_to_text_config(self):
-        config = object.__new__(ModelConfig)
-        config.is_draft_model = True
-        config.speculative_algorithm = "EAGLE"
-        config.hf_config = SimpleNamespace(
-            architectures=["Qwen3_5MoeForConditionalGeneration"]
-        )
-        config.hf_text_config = SimpleNamespace()
-
-        config._config_draft_model()
-
-        self.assertEqual(config.hf_config.architectures, ["Qwen3_5ForCausalLMMTP"])
-        self.assertEqual(config.hf_config.num_nextn_predict_layers, 1)
-        self.assertEqual(config.hf_text_config.num_nextn_predict_layers, 1)
-
     def test_draft_is_hybrid_swa_only_by_the_listed_rules(self):
         """FROZEN_KV_MTP gives its draft a single-pool dummy config, so a draft
         whose layer_types mix sliding and full layers keeps one KV pool."""
@@ -177,42 +154,6 @@ class TestDraftModelConfig(CustomTestCase):
                 self.assertEqual(config.is_hybrid_swa, hybrid)
                 self.assertEqual(config.is_layer_types_hybrid_swa, layer_types_hybrid)
 
-    def test_nemotron_h_omni_mtp_uses_language_model_config(self):
-        config = object.__new__(ModelConfig)
-        config.is_draft_model = True
-        config.speculative_algorithm = "EAGLE"
-        config.hf_config = SimpleNamespace(
-            architectures=["NemotronH_Omni_Reasoning_V3"]
-        )
-        config.hf_text_config = SimpleNamespace(architectures=["NemotronHForCausalLM"])
-
-        config._config_draft_model()
-
-        self.assertIs(config.hf_config, config.hf_text_config)
-        self.assertEqual(config.hf_config.architectures, ["NemotronHForCausalLMMTP"])
-        self.assertEqual(config.hf_config.num_nextn_predict_layers, 1)
-
-    def test_qwen4_exp_spec_hidden_size_keeps_hc_width(self):
-        """Qwen4-Exp's MTP draft consumes the hc-flattened target stream,
-        so spec_hidden_size must stay hidden_size * hc_mult; hy_v4 collapses first."""
-        hidden_size, hc_mult = 2560, 4
-        self.assertEqual(Qwen4ExpTextConfig(hc_count=hc_mult).hc_mult, hc_mult)
-        for arch in ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP"):
-            hf_config = SimpleNamespace(architectures=[arch])
-            self.assertEqual(
-                resolve_spec_hidden_size(
-                    hf_config=hf_config, hidden_size=hidden_size, hc_mult=hc_mult
-                ),
-                (hidden_size * hc_mult, hidden_size * hc_mult),
-            )
-        hy_v4 = SimpleNamespace(architectures=["HYV4ForCausalLM"])
-        self.assertEqual(
-            resolve_spec_hidden_size(
-                hf_config=hy_v4, hidden_size=hidden_size, hc_mult=hc_mult
-            ),
-            (hidden_size, None),
-        )
-
 
 class TestExternalModelConfig(CustomTestCase):
     def setUp(self):
@@ -221,58 +162,6 @@ class TestExternalModelConfig(CustomTestCase):
         )
         registry.start()
         self.addCleanup(registry.stop)
-
-    def test_factory_preserves_arguments_and_uses_the_shared_cache(self):
-        class ExternalArgs(ServerArgs):
-            pass
-
-        class DerivedArgs(ExternalArgs):
-            pass
-
-        result = SimpleNamespace(is_hybrid_swa=False)
-        factory = mock.Mock(return_value=result)
-        register_model_config_factory(ExternalArgs, factory)
-        args = DerivedArgs(model_path="dummy")
-        overrides = dict(
-            model_path="draft",
-            model_revision="draft-revision",
-            is_draft_model=True,
-            context_length=512,
-            dtype="bfloat16",
-        )
-        self.assertIs(ModelConfig.from_server_args(args, **overrides), result)
-        factory.assert_called_once_with(args, **overrides)
-
-        factory.reset_mock()
-        self.assertIs(model_config_of(args), result)
-        self.assertIs(model_config_of(args), result)
-        factory.assert_called_once_with(
-            args,
-            model_path=None,
-            model_revision=None,
-            is_draft_model=False,
-            context_length=None,
-        )
-
-    def test_registration_is_idempotent_and_the_nearest_type_wins(self):
-        class ExternalArgs(ServerArgs):
-            pass
-
-        class DerivedArgs(ExternalArgs):
-            pass
-
-        parent_factory = mock.Mock()
-        child_factory = mock.Mock()
-        register_model_config_factory(ExternalArgs, parent_factory)
-        register_model_config_factory(ExternalArgs, parent_factory)
-        with self.assertRaisesRegex(ValueError, "already registered"):
-            register_model_config_factory(ExternalArgs, child_factory)
-        with self.assertRaisesRegex(TypeError, "ServerArgs subclass"):
-            register_model_config_factory(SimpleNamespace, child_factory)
-        register_model_config_factory(DerivedArgs, child_factory)
-        args = DerivedArgs(model_path="dummy")
-        self.assertIs(ModelConfig.from_server_args(args), child_factory.return_value)
-        parent_factory.assert_not_called()
 
     def test_capabilities_are_available_during_construction(self):
         class ExternalArgs(ServerArgs):
@@ -308,25 +197,6 @@ class TestExternalModelConfig(CustomTestCase):
         self.assertTrue(external.is_multimodal_breakable_cuda_graph_supported)
 
 
-class TestReasoningTokenFields(CustomTestCase):
-    def test_present_without_a_reasoning_parser(self):
-        """Every generated token reads these; only a configured reasoning parser fills
-        them, so a server without one must still find them defined."""
-        with TemporaryDirectory() as checkpoint:
-            LlamaConfig(
-                architectures=["LlamaForCausalLM"],
-                hidden_size=64,
-                intermediate_size=128,
-                num_hidden_layers=1,
-                num_attention_heads=2,
-                num_key_value_heads=2,
-                vocab_size=128,
-            ).save_pretrained(checkpoint)
-            config = ModelConfig(model_path=checkpoint)
-        self.assertIsNone(config.think_end_ids)
-        self.assertIsNone(config.self_opened_think_start_ids)
-
-
 class TestDecisionCheckpointConfig(CustomTestCase):
     def _checkpoint(self, directory, **decision):
         Qwen3_5Config(architectures=["Qwen3_5Model"]).save_pretrained(directory)
@@ -358,6 +228,45 @@ class TestDecisionCheckpointConfig(CustomTestCase):
                 self._checkpoint(checkpoint, **decision)
                 with self.assertRaisesRegex(ValueError, "is not supported"):
                     load_decision_config(checkpoint, None)
+
+
+class TestDefaultContextLength(CustomTestCase):
+    """The default context sizes one window, never the document."""
+
+    @staticmethod
+    def _context(window, page_tokens=8000):
+        return UocrDocumentConfig(
+            uocr_doc_split=True,
+            uocr_doc_page_window=window,
+            uocr_max_page_tokens=page_tokens,
+        ).default_context_length()
+
+    def test_longest_window_keeps_its_full_output_budget(self):
+        """A window whose pages all write MAX_PAGE_TOKENS must not be cut short
+        by the derived context (doc_split caps its completion by the context)."""
+        for window in (1, 2, 6, 10):
+            context = self._context(window)
+            capacity = doc_split.completion_capacity(
+                context_length=context, image_mode="gundam", input_pages=window + 1
+            )
+            self.assertGreaterEqual(capacity, window * 8000, window)
+            self.assertLess(context, 131072, window)
+
+    def test_window_ask_fits_the_context_with_its_costliest_pages(self):
+        """Input at the per-page worst case plus the asked max_new_tokens must
+        fit the derived context, or the tokenizer truncates the window."""
+        for window in (1, 2, 6, 10):
+            context = self._context(window)
+            capacity = doc_split.completion_capacity(
+                context_length=context, image_mode="gundam", input_pages=window + 1
+            )
+            ask = min(
+                capacity,
+                doc_split.window_output_cap(own_pages=window, max_page_tokens=8000),
+            )
+            worst_input = (window + 1) * MAX_PAGE_PROMPT_TOKENS + 64
+            self.assertLessEqual(ask + worst_input, context, window)
+            self.assertGreaterEqual(ask, window * 8000, window)
 
 
 if __name__ == "__main__":

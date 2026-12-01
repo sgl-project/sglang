@@ -32,7 +32,8 @@
 
 # Adapted from OpenMOSS-Team/MOSS-Image-Base, revision 355120bd6b44ff67b8df18f57e40b928fc886cd3.
 
-import msgspec
+from dataclasses import dataclass
+
 import torch
 from torch import nn
 
@@ -96,13 +97,15 @@ def validate_skip_layers(skip_layers, num_layers):
     return skip_layers
 
 
-class _ConditioningGroup(msgspec.Struct, frozen=True):
+@dataclass(frozen=True, slots=True)
+class _ConditioningGroup:
     indices: torch.Tensor | None
     text: torch.Tensor
     rope: tuple[torch.Tensor, torch.Tensor]
 
 
-class MOSSImageConditioning(msgspec.Struct, frozen=True):
+@dataclass(frozen=True, slots=True)
+class MOSSImageConditioning:
     """Refined text and RoPE owned by one request and one CFG branch."""
 
     spatial_shape: tuple[int, int]
@@ -278,6 +281,7 @@ class _Block(nn.Module):
             if model_parallel_is_initialized() and get_sp_world_size() > 1
             else LocalAttention
         )
+        # No pinned default: sm_10x then gets the platform's dynamic cuDNN SDPA.
         self.attention = attention_cls(
             num_heads=heads,
             head_size=dim // heads,
@@ -285,7 +289,6 @@ class _Block(nn.Module):
                 AttentionBackendEnum.FA,
                 AttentionBackendEnum.TORCH_SDPA,
             },
-            default_attention_backend=AttentionBackendEnum.FA,
             compute_dtype=torch.bfloat16,
         )
         self.norm1, self.norm2 = _RMSNorm(dim), _RMSNorm(dim)
