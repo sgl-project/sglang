@@ -208,6 +208,23 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 else:
                     abort.assert_not_called()
 
+    def test_mlx_rejects_captured_requests_only(self):
+        for sampling_params, flags, rejected in (
+            ({"top_p": 0.9}, {"logprobs": True}, True),
+            ({"top_k": 20}, {"mask": True}, True),
+            ({}, {"logprobs": True}, False),
+        ):
+            with self.subTest(params=sampling_params, flags=flags):
+                with patch("sglang.srt.managers.scheduler.use_mlx", return_value=True):
+                    abort, _, passed, _ = _handle_request(
+                        DisaggregationMode.NULL, _sampling_req(sampling_params, **flags)
+                    )
+                self.assertEqual(passed, not rejected)
+                if rejected:
+                    self.assertIn("MLX backend", abort.call_args.args[1])
+                else:
+                    abort.assert_not_called()
+
     def test_rejected_streaming_turn_leaves_session_idle(self):
         """A turn rejected after `create_req` must not wedge its streaming session."""
         for name in ("sampling_mask", "dllm"):

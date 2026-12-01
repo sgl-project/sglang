@@ -3731,6 +3731,14 @@ class Scheduler(
             )
             return
 
+        if req.captures_sampling and use_mlx():
+            self._reject_bad_request(
+                req,
+                "return_sampling_logprobs or return_sampling_mask with top-k/top-p/"
+                "min-p sampling is not supported on the MLX backend.",
+            )
+            return
+
         if req.captures_sampling and req.return_sampling_mask:
             top_k = req.sampling_params.top_k
             sampling_mask_cap = self.server_args.sampling_mask_max_tokens

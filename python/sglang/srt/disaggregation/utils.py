@@ -1077,13 +1077,14 @@ class MetadataBuffers:
                     device="cpu",
                 )
         if self.enable_sampling_mask:
-            has_row = has_sampling_handoff_row(req)
             # Slot 0 holds mask length; slot 1 records whether prefill captured
-            # this request so decode rejects a sampling-defaults mismatch.
+            # this request so decode rejects a sampling-defaults mismatch. It is
+            # the capture bit, not the row bit: prefill runs a one-token budget
+            # where decode may keep zero.
             self.output_token_sampling_mask_len[req.metadata_buffer_index][1] = int(
-                has_row
+                req.captures_sampling
             )
-            if has_row:
+            if has_sampling_handoff_row(req):
                 # Prefill streams a request only once its KV transfer ends or it aborts,
                 # so the first token's row is the only one queued here.
                 chunk = req.sampling_mask_rows.view()

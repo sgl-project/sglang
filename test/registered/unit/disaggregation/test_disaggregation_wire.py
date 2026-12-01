@@ -2845,6 +2845,62 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     receiver.clear.assert_called_once()
                     self.assertIsNone(dreq.kv_receiver)
 
+    def test_pd_zero_budget_decode_accepts_captured_prefill(self):
+        """Prefill runs a one-token budget where decode keeps max_new_tokens=0;
+        both capture, so decode neither aborts nor queues the prefill row."""
+        with envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True):
+            buffers = MetadataBuffers(
+                size=1,
+                hidden_size=2,
+                hidden_states_dtype=torch.float32,
+                max_sampling_mask_tokens=4,
+            )
+            buffers.set_buf(
+                self._make_req(
+                    None,
+                    sampling_logprob=-0.5,
+                    sampling_mask=[7],
+                    sampling_mask_logprobs=[-0.5],
+                    max_new_tokens=1,
+                )
+            )
+            fields = dict.fromkeys(
+                f.name for f in dataclasses.fields(SchedulerBatchResultProcessor)
+            )
+            fields["model_config"] = SimpleNamespace(self_opened_think_start_ids=None)
+            queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
+            queue.scheduler = SimpleNamespace(
+                kv_checksum_computer=None,
+                batch_result_processor=SchedulerBatchResultProcessor(**fields),
+            )
+            queue.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+            queue.metadata_buffers = buffers
+            aborted = []
+            decode_req = SimpleNamespace(
+                rid="r0",
+                bootstrap_host="127.0.0.1",
+                bootstrap_room=9,
+                output_ids=[],
+                require_reasoning=False,
+                return_logprob=False,
+                captures_sampling=True,
+                sampling_params=SimpleNamespace(max_new_tokens=0),
+                sampling_mask_rows=SamplingMaskRows(),
+                time_stats=SimpleNamespace(set_wait_queue_entry_time=lambda: None),
+                finish_outside_step=lambda reason: aborted.append(reason),
+            )
+            queue._commit_transfer_to_req(
+                DecodeRequest(
+                    req=decode_req,
+                    kv_receiver=SimpleNamespace(clear=lambda: None),
+                    metadata_buffer_index=0,
+                )
+            )
+            self.assertEqual(aborted, [])
+            self.assertEqual(
+                decode_req.sampling_mask_rows.take().selected_logprobs.tolist(), []
+            )
+
     def test_rebootstrap_commit_keeps_emitted_output(self):
         """A PD rebootstrap with output keeps its output ids and their sampling-mask
         rows; the prefill worker's fresh token and row are dropped."""
