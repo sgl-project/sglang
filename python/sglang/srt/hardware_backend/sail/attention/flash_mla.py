@@ -22,7 +22,7 @@ from typing import Optional, Tuple
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.dsa_nvtx import flashmla_kv_leaf_nvtx
+from sglang.srt.layers.attention.dsa_nvtx import flashmla_kv_leaf_nvtx, in_sparse_range
 
 try:
     import flash_mla as _flashmla
@@ -149,7 +149,7 @@ def flash_mla_with_kvcache(
             "FlashMLA dense FP8 with kvcache is not supported on SAIL."
         )
 
-    nvtx_pushed = SGLANG_PROFILE_NVTX
+    nvtx_pushed = SGLANG_PROFILE_NVTX and not in_sparse_range()
     if nvtx_pushed:
         batch_size = len(cache_seqlens) if cache_seqlens is not None else q.shape[0]
         if q.dim() == 4:
