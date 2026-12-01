@@ -975,6 +975,9 @@ class Envs:
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE = EnvInt(None)
     SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM = EnvBool(False)
+    # Opt-in L3 write floor: prefixes shorter than this many page-aligned
+    # tokens stay out of storage; 0 preserves the upstream write-through path.
+    SGLANG_HICACHE_MIN_WRITE_TOKENS = EnvInt(0)
     # gfx950: override --hicache-ratio for Mamba states in ratio mode; a cached KV
     # prefix cannot be reused after its host state is evicted.
     SGLANG_HICACHE_MAMBA_HOST_RATIO = EnvFloat(None)

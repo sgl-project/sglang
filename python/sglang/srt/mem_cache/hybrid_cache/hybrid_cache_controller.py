@@ -2026,6 +2026,8 @@ class HybridCacheController(BaseHiCacheController):
             operation.completed_tokens += self.page_size * len(batch_hashes)
 
     def _page_backup_with_stable_layout(self, operation):
+        # SGLANG_HICACHE_MIN_WRITE_TOKENS gating + ancestor backfill is handled in
+        # UnifiedRadixCache.write_backup_storage so multi-turn prefixes stay unbroken in L3.
         if self.storage_stop_event.is_set():
             # Stopping: no new backend writes. The sidecar write below is one
             # backend call the base loop's own stop check does not see; the

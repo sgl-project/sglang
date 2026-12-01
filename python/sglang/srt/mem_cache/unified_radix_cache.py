@@ -85,6 +85,10 @@ from sglang.srt.mem_cache.kv.plan import (
     TREE_TOKEN,
     TREE_WINDOW,
 )
+from sglang.srt.mem_cache.l3_backup_ledger import (
+    L3BackupLedger,
+    complete_page_tokens,
+)
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
@@ -540,6 +544,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # ongoing_backup: the ack drain settles every write at a rank-agreed
         # written prefix of this span (buffer mode reads it from its entry).
         self._backup_requested_tokens: dict[int, int] = {}
+        # Durable-L3 ledger for SGLANG_HICACHE_MIN_WRITE_TOKENS: a prefix is
+        # marked written only after a full storage ack, so a skipped or short
+        # submission stays retryable instead of being remembered as done.
+        self._l3_backup_ledger = L3BackupLedger()
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.reset()
             # The dropped writes' content no longer reaches a storage ack.
@@ -2658,15 +2666,12 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         return transfers
 
-    @rank_consensus
-    def write_backup_storage(self, node_id: NodeId) -> None:
-        if not self.enable_storage or self.cache_controller is None:
-            return
+    def _submit_storage_backup(self, node_id: NodeId) -> Optional[int]:
         spec = self.tree_core.build_storage_backup_spec(
             node_id, self.hicache_storage_pass_prefix_keys
         )
         if spec is None:
-            return
+            return None
 
         kv_xfer = PoolTransfer(
             name=PoolName.KV,
@@ -2693,6 +2698,47 @@ class UnifiedRadixCache(BasePrefixCache):
         self._backup_requested_tokens[operation_id] = (
             len(spec.hash_value) * self.page_size
         )
+        return operation_id
+
+    @rank_consensus
+    def write_backup_storage(self, node_id: NodeId) -> None:
+        if not self.enable_storage or self.cache_controller is None:
+            return
+        min_write = envs.SGLANG_HICACHE_MIN_WRITE_TOKENS.get()
+        if min_write > 0:
+            try:
+                path_nodes = self.tree_core.collect_path_info([node_id])[0]
+            except KeyError:
+                return
+            if not path_nodes:
+                return
+            total_tokens = path_nodes[-1].path_end
+            # L3 writes whole pages; compare the threshold against the span
+            # that can actually be written, not the logical prefix end.
+            writable_tokens = complete_page_tokens(total_tokens, self.page_size)
+            if writable_tokens < min_write:
+                logger.info(
+                    "Skip L3 backup (writable prefix=%d of %d < min=%d, node=%s)",
+                    writable_tokens,
+                    total_tokens,
+                    min_write,
+                    node_id,
+                )
+                return
+            # Backfill any unbacked ancestor from root to leaf so L3 keeps an
+            # unbroken prefix chain. Only a full ack marks a prefix durable.
+            ledger = self._l3_backup_ledger
+            for p in path_nodes:
+                if not self.is_backuped(p.node_id):
+                    continue
+                last_hash = self.get_last_hash_value(p.node_id)
+                if ledger.is_written(last_hash) or ledger.is_inflight(p.node_id):
+                    continue
+                operation_id = self._submit_storage_backup(p.node_id)
+                if operation_id is not None:
+                    ledger.mark_submitted(p.node_id, operation_id, last_hash)
+            return
+        self._submit_storage_backup(node_id)
 
     def is_backuped(self, node_id: NodeId) -> bool:
         return self.tree_core.is_backuped(node_id)
@@ -4228,6 +4274,11 @@ class UnifiedRadixCache(BasePrefixCache):
             if entry is not None:
                 node_id, lock_params = entry
                 self.dec_host_lock_ref(node_id, lock_params)
+                self._l3_backup_ledger.mark_acked(
+                    node_id,
+                    operation.id,
+                    complete=requested_tokens is not None and not short,
+                )
         if short:
             logger.warning(
                 "HiCache storage backup operation %d wrote %d of %d tokens; the "
@@ -4356,6 +4407,7 @@ class UnifiedRadixCache(BasePrefixCache):
             # L3 is empty now: every storage-presence belief is stale, and a
             # retained positive would skip that page's backup forever.
             self.storage_existence_cache.clear()
+            self._l3_backup_ledger.clear()
         return ok
 
     # ---- HiCache: Async Event Management ----
