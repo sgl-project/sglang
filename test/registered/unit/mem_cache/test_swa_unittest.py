@@ -6,7 +6,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.environ import InvariantCheckLevel, envs
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.swa import (
     PureSWATokenToKVPoolAllocator,
@@ -50,7 +50,7 @@ def _build_swa_allocator(
 
     req_to_token_pool = ReqToTokenPool(
         size=req_size,
-        max_context_len=max_context_len,
+        row_width=max_context_len,
         device=device,
         enable_memory_saver=False,
     )
