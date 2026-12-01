@@ -55,7 +55,7 @@ if TYPE_CHECKING:
         GenerateReqInput,
         TokenizedGenerateReqInput,
     )
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
