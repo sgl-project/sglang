@@ -744,6 +744,7 @@ class TestMooncakeEarlySend(CustomTestCase):
             enable_trace=False,
             enable_staging=False,
             enable_deferred_decode_kv_release=True,
+            _track_partial_room_quiescence=False,
             _staging_outstanding=defaultdict(int),
             request_status={1: KVPoll.WaitingForInput},
             transfer_infos={1: {"peer": peer}},
