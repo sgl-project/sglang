@@ -1,5 +1,5 @@
 """CPU tests for the DeepSeek-V4 MegaMoE fixes at attention TP > 1: the MLP-sync padding rows in the
-request indices, and the per-rank MegaMoE token gate.
+request indices, the per-rank MegaMoE token gate, and the ROCm start-up check of the prefill size.
 
 The tests import the real modules and replace only the per-forward parallel and DP context, so they
 need no GPU and no process group.
@@ -12,8 +12,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import sglang.srt.arg_groups.mega_moe_hook as hook
 import sglang.srt.layers.attention.dsv4.dsv41_sparse as sparse
 import sglang.srt.layers.moe.mega_moe_flydsl as mega
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -93,6 +95,71 @@ def test_gate_without_global_counts_uses_local_rows(gate):
 
 def test_gate_capture_mode_always_true(gate):
     assert gate([10**6], 4, capture=True) is True
+
+
+# ---------- start-up check of the largest prefill forward (mega_moe_hook.py) ----------
+
+
+@pytest.fixture
+def startup(monkeypatch):
+    monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR", "8192")
+    monkeypatch.setattr(hook, "get_platform", lambda: SimpleNamespace(is_hip=True))
+
+    def run(chunk, dp=1, graph=Backend.DISABLED, graph_max_bs=None):
+        cfg = SimpleNamespace(
+            moe_a2a_backend="megamoe",
+            disaggregation_mode="null",
+            enable_prefill_cp=False,
+            chunked_prefill_size=chunk,
+            cuda_graph_config=SimpleNamespace(
+                prefill=SimpleNamespace(
+                    backend=graph, max_bs=graph_max_bs, bs=[graph_max_bs or 0]
+                )
+            ),
+            tp_size=4,
+            attn_dp_size=dp,
+            attn_cp_size=1,
+            ep_size=4,
+            moe_dp_size=1,
+            dcp_size=1,
+        )
+        monkeypatch.setattr(hook, "resolving_view", lambda server_args: cfg)
+        hook.validate_mega_moe_token_budget(None, "DeepseekV4ForCausalLM")
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(chunk=32768),  # 8192 per attention TP rank = MTPR
+        dict(chunk=16384, dp=2),  # per DP rank, attention TP 2
+        dict(chunk=16384, graph_max_bs=65536),  # graphs off: not captured
+    ],
+)
+def test_startup_accepts_prefill_within_mtpr_per_rank(startup, kwargs):
+    startup(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        # Eager: the gate sends the chunk to the fallback MoE, which cannot
+        # read the repacked MegaMoE weights.
+        dict(chunk=32769),
+        dict(chunk=16385, dp=2),
+        # Capture: the gate is always true, so MegaMoE gets 8193 rows per rank.
+        dict(chunk=16384, graph=Backend.BREAKABLE, graph_max_bs=32769),
+    ],
+)
+def test_startup_rejects_prefill_above_mtpr_per_rank(startup, kwargs):
+    with pytest.raises(ValueError, match="8192 x"):
+        startup(**kwargs)
+
+
+def test_startup_rejects_unbounded_prefill(startup):
+    with pytest.raises(ValueError, match="--chunked-prefill-size"):
+        startup(chunk=-1)
 
 
 if __name__ == "__main__":
