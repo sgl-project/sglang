@@ -274,7 +274,7 @@ class TestPackedGatherCompletion(unittest.TestCase):
 
 
 class TestRuntimeReserve(unittest.TestCase):
-    def reserve(self, *, ep=1, streamed=False, prefill_requests=1):
+    def reserve(self, *, ep=1, streamed=False, prefill_requests=1, dcp=16):
         projection = torch.empty(1, dtype=torch.bfloat16)
         layer = SimpleNamespace(
             use_dsa=True,
@@ -283,7 +283,7 @@ class TestRuntimeReserve(unittest.TestCase):
             qk_rope_head_dim=64,
         )
         setattr(layer, "w_vc_stream_shard" if streamed else "w_vc_qrep", projection)
-        parallel = SimpleNamespace(attn_tp_size=16, moe_ep_size=ep)
+        parallel = SimpleNamespace(attn_tp_size=16, dcp_size=dcp, moe_ep_size=ep)
         with patch.object(dcp_memory, "get_parallel", return_value=parallel):
             return dcp_memory.runtime_gather_reserve_bytes(
                 SimpleNamespace(modules=lambda: [layer]),
@@ -298,6 +298,11 @@ class TestRuntimeReserve(unittest.TestCase):
 
     def test_ep_native_headroom(self):
         self.assertEqual(self.reserve(ep=16) - self.reserve(), 1 << 30)
+
+    def test_dcp_size_not_attention_tp_sizes_prefix_shards(self):
+        # TP16/DCP2 must reserve each rank's DCP-half prefix send, not a
+        # TP-sixteenth: using attn_tp_size here under-reserves the gather.
+        self.assertGreater(self.reserve(dcp=2), self.reserve(dcp=16))
 
     def test_multi_request_extends_hold_two_prefix_copies(self):
         # Single-request extends admit the packed read (one prefix copy); with
