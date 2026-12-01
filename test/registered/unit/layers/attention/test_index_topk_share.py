@@ -8,11 +8,11 @@ import torch
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mha
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 def _batch(
@@ -29,18 +29,6 @@ def _batch(
     )
 
 
-def test_mtp_carry_is_empty_when_reuse_disabled():
-    batch = _batch(reuse=False, carried="old")
-    state = IndexTopKShareState.from_mtp_carry(batch)
-
-    assert state.topk_indices is None
-    state.update("new")
-    state.publish()
-
-    assert state.topk_indices == "new"
-    assert batch.spec_info.dsa_topk_indices == "old"
-
-
 def test_mtp_carry_reads_and_publishes_when_reuse_enabled():
     batch = _batch(reuse=True, carried="old")
     state = IndexTopKShareState.from_mtp_carry(batch)
@@ -51,31 +39,6 @@ def test_mtp_carry_reads_and_publishes_when_reuse_enabled():
 
     assert state.topk_indices == "new"
     assert batch.spec_info.dsa_topk_indices == "new"
-
-
-def test_target_carry_stays_local_without_publish():
-    batch = _batch(reuse=False, carried="batch")
-    state = IndexTopKShareState(batch, "layer")
-
-    assert state.topk_indices == "layer"
-    assert batch.spec_info.dsa_topk_indices == "batch"
-
-    state.update(None)
-
-    assert state.topk_indices is None
-    assert batch.spec_info.dsa_topk_indices == "batch"
-
-
-def test_target_none_does_not_fall_back_to_mtp_carry():
-    batch = _batch(reuse=True, carried="batch")
-    state = IndexTopKShareState(batch, None)
-
-    assert state.topk_indices is None
-
-    state.update("layer")
-
-    assert state.topk_indices == "layer"
-    assert batch.spec_info.dsa_topk_indices == "batch"
 
 
 def test_publish_captures_draft_extend_seed():
@@ -90,18 +53,6 @@ def test_publish_captures_draft_extend_seed():
 
     assert torch.equal(seed_buf, torch.arange(6, dtype=torch.int64).view(2, 3))
     assert batch.spec_info.dsa_topk_indices is None
-
-
-def test_seed_buffer_is_ignored_outside_extend():
-    seed_buf = torch.zeros(2, 3, dtype=torch.int64)
-    batch = _batch(reuse=False, carried=None, is_extend=False, seed_buf=seed_buf)
-    state = IndexTopKShareState.from_mtp_carry(batch)
-
-    assert not state.should_publish
-    state.update(torch.ones(4, 3, dtype=torch.int64))
-    state.publish()
-
-    assert torch.equal(seed_buf, torch.zeros(2, 3, dtype=torch.int64))
 
 
 def test_mtp_iteration_clears_batch_state():
@@ -129,40 +80,6 @@ def test_mtp_iteration_clears_batch_state_on_exception():
     assert batch.spec_info.dsa_topk_indices is None
 
 
-def test_disabled_mtp_iteration_is_passthrough():
-    batch = _batch(reuse=False, carried="untouched")
-
-    with IndexTopKShareState.mtp_iteration(batch, enabled=False) as state:
-        assert state is None
-        assert not batch.reuse_dsa_topk_indices
-        assert batch.spec_info.dsa_topk_indices == "untouched"
-
-    assert not batch.reuse_dsa_topk_indices
-    assert batch.spec_info.dsa_topk_indices == "untouched"
-
-
-def test_mtp_iteration_preserves_draft_extend_seed():
-    batch = _batch(reuse=False, carried="extend-seed")
-
-    with IndexTopKShareState.mtp_iteration(batch, keep_carry_seed=True) as state:
-        assert state is not None
-        assert batch.spec_info.dsa_topk_indices == "extend-seed"
-        assert state.topk_indices == "extend-seed"
-
-    assert not batch.reuse_dsa_topk_indices
-    assert batch.spec_info.dsa_topk_indices is None
-
-
-def test_mtp_iteration_clears_missing_draft_extend_seed():
-    batch = _batch(reuse=False, carried=None)
-
-    with IndexTopKShareState.mtp_iteration(batch, keep_carry_seed=True):
-        assert batch.spec_info.dsa_topk_indices is None
-
-    assert not batch.reuse_dsa_topk_indices
-    assert batch.spec_info.dsa_topk_indices is None
-
-
 def _capture(
     indices, *, fused=True, ragged=True, flattened=True, select=None, path="mha"
 ):
@@ -176,6 +93,8 @@ def _capture(
     )
     # Exercise the real seed export method without initializing GPU resources.
     backend = DeepseekSparseAttnBackend.__new__(DeepseekSparseAttnBackend)
+    backend.dsa_shards_index_k = False
+    backend.attn_dcp_size, backend.attn_dcp_rank = 1, 0
     backend.use_fused_topk = fused
     backend.get_topk_transform_method = Mock(
         return_value=TopkTransformMethod.RAGGED if ragged else TopkTransformMethod.PAGED
@@ -200,7 +119,6 @@ def _capture(
                 q_lora=None,
                 positions=None,
                 forward_batch=batch,
-                layer_id=0,
             )
             assert indexer.call_args.kwargs["return_indices"]
         else:

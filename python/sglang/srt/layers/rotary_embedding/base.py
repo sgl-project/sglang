@@ -9,15 +9,18 @@ import torch
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.environ import envs
-from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
+from sglang.srt.layers.rotary_embedding.utils import (
+    apply_rotary_emb,
+    rotary_embedding_cpu,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_exec, publish_role
 from sglang.srt.utils import (
     cpu_has_amx_support,
-    get_bool_env_var,
     is_cpu,
     is_cuda,
     is_hip,
+    is_mlu,
     is_mps,
     is_musa,
     is_npu,
@@ -33,7 +36,8 @@ logger = logging.getLogger(__name__)
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_is_mlu = is_mlu()
+_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 _is_npu = is_npu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
@@ -57,11 +61,11 @@ if _is_npu:
     # generic rope path. A warning is emitted so the missing kernel is
     # visible in logs instead of being silently swallowed.
     try:
-        from sgl_kernel_npu.norm.fused_rope_qk_mqa import fused_rope_qk_mqa
+        from sgl_kernel_npu.operators.rope import fused_rope_qk_mqa
     except ImportError:
         fused_rope_qk_mqa = None
         logger.warning(
-            "sgl_kernel_npu.norm.fused_rope_qk_mqa is unavailable; "
+            "sgl_kernel_npu.operators.rope.fused_rope_qk_mqa is unavailable; "
             "falling back to the generic rope implementation. Upgrade "
             "sgl_kernel_npu to enable the fused kernel."
         )
@@ -81,6 +85,8 @@ if _is_xpu:
             "XPU rotary embedding will use the generic rotary_embedding kernel. "
             "Upgrade sgl_kernel to enable the fused XPU kernel."
         )
+# Head sizes sgl_kernel.rotary_embedding accepts on XPU; it raises on any other.
+_XPU_ROTARY_EMBEDDING_HEAD_SIZES = (32, 64, 96, 128, 256)
 
 
 class RotaryEmbedding(BaseFusedOp):
@@ -126,6 +132,7 @@ class RotaryEmbedding(BaseFusedOp):
             and not (_is_npu)
             and not (_is_musa)
             and not (_is_mps)
+            and not (_is_mlu)
             and not (current_platform.is_out_of_tree())
         ):
             # rotary_embedding from sglang.kernels.ops.attention.rope and vllm._custom_ops has the same implementation.
@@ -437,7 +444,7 @@ class RotaryEmbedding(BaseFusedOp):
             # rotary_embedding_cpu requires query and the cache to share a dtype;
             # forward_cuda/forward_xpu already align them, forward_cpu did not.
             self._match_cos_sin_cache_dtype(query)
-            return torch.ops.sgl_kernel.rotary_embedding_cpu(
+            return rotary_embedding_cpu(
                 positions,
                 query,
                 key,
@@ -510,17 +517,22 @@ class RotaryEmbedding(BaseFusedOp):
                     "save kv cache is not supported for fallback_rotary_embedding."
                 )
                 if _is_hip:
-                    self.cos_sin_cache = self.cos_sin_cache.to(query.device)
+                    # HIP keeps the buffer fp32 for the fused QSA indexer, but
+                    # this kernel reads it in the query dtype.
+                    if self.cos_sin_cache.device != query.device:
+                        self.cos_sin_cache = self.cos_sin_cache.to(query.device)
+                    cos_sin_cache = self.cos_sin_cache_as(query.dtype)
                 else:
                     self.cos_sin_cache = self.cos_sin_cache.to(
                         query.device, dtype=query.dtype
                     )
+                    cos_sin_cache = self.cos_sin_cache
                 self.fallback_rotary_embedding(
                     positions,
                     query,
                     key,
                     self.head_size,
-                    self.cos_sin_cache,
+                    cos_sin_cache,
                     self.is_neox_style,
                 )
         return query, key
@@ -565,6 +577,11 @@ class RotaryEmbedding(BaseFusedOp):
                 self.is_neox_style,
             )
             return query, key
+        elif (
+            self.head_size != self.rotary_dim
+            or self.head_size not in _XPU_ROTARY_EMBEDDING_HEAD_SIZES
+        ):
+            return self.forward_native(positions, query, key)
         else:
             self._match_cos_sin_cache_dtype(query)
             # Use fallback kernel of 'rotary_embedding'.
@@ -589,6 +606,58 @@ class RotaryEmbedding(BaseFusedOp):
             if k_2d:
                 k_out = k_out.view(k_out.shape[0], -1)
             return q_out, k_out
+
+    def forward_mlu(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        offsets: Optional[torch.Tensor] = None,
+        fused_set_kv_buffer_arg: Optional[FusedSetKVBufferArg] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Apply MLU RoPE directly from the shared compact cache."""
+        import torch_mlu_ops
+
+        if fused_set_kv_buffer_arg is not None:
+            raise NotImplementedError(
+                "fused_set_kv_buffer_arg is not supported for mlu implementation"
+            )
+
+        if query.numel() == 0:
+            return query, key
+
+        if self.cos_sin_cache.dtype != query.dtype or (
+            self.cos_sin_cache.dtype != key.dtype
+        ):
+            return self.forward_native(positions, query, key, offsets)
+
+        if offsets is not None:
+            positions = positions + offsets
+        positions = positions.to(torch.int32)
+
+        cos, sin = self.cos_sin_cache.chunk(2, dim=-1)
+        num_tokens = positions.shape[-1]
+        for x in (query, key):
+            # Vendor interface uses [batch, tokens, heads, head_size].
+            # These views write through to the original query/key tensors.
+            x = x.view(num_tokens, -1, self.head_size).unsqueeze(0)
+            x_rot = x[..., : self.rotary_dim]
+
+            torch_mlu_ops.apply_rotary(
+                input=x_rot,
+                sin_cache=sin,
+                cos_cache=cos,
+                position_ids=positions,
+                cu_seqlens=None,
+                interleaved=not self.is_neox_style,
+                discrete=True,
+                dynamic_ntk=False,
+                max_seqlen=x_rot.shape[1],
+                output=x_rot,
+                compressed_cache=True,
+            )
+
+        return query, key
 
 
 class LinearScalingRotaryEmbedding(RotaryEmbedding):

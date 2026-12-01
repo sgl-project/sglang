@@ -57,7 +57,9 @@ from sglang.kernels.ops.attention.dsv4.opus_sparse_prefill_hip import (
     opus_sparse_prefill,
 )
 from sglang.kernels.ops.attention.dsv4.swapab_gluon_hip import swapab_attention
+from sglang.kernels.plugin_kernels.amd.spec import StepMetadata
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.amd.binding import is_metadata_unread
 from sglang.srt.layers.attention import deepseek_v4_backend as _cuda_backend
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.deepseek_v4_backend import (
@@ -76,7 +78,9 @@ from sglang.srt.layers.attention.dsv4.compressor_v2 import (
 from sglang.srt.layers.attention.dsv4.dsv41_sparse import token_req_indices
 from sglang.srt.layers.attention.dsv4.indexer import C4IndexerBackendMixin
 from sglang.srt.layers.attention.dsv4.low_ratio_backend_hip import (
+    LowRatioExtendSlots,
     build_low_ratio_decode_workspaces,
+    build_low_ratio_extend_k_slots,
     low_ratio_candidate_span,
     low_ratio_decode_rows_are_identity,
     low_ratio_identity_skip_enabled,
@@ -91,7 +95,7 @@ from sglang.srt.layers.attention.dsv4.metadata import (
 )
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
     SparsePrefillChunkCache,
-    SparsePrefillWorkspace,
+    SparsePrefillKVBuffer,
 )
 from sglang.srt.layers.attention.hip_flash_mla import (
     _apply_inverse_rope,
@@ -106,20 +110,18 @@ from sglang.srt.mem_cache.dsv41_request_window import (
     direct_window_layout,
     window_layout,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
-from sglang.srt.monokernels.runtime import is_metadata_unread
-from sglang.srt.monokernels.spec import StepMetadata
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_spec,
 )
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
-from sglang.srt.speculative.ragged_verify import resolve_ragged_verify_layout
 from sglang.srt.utils import ceil_align, is_gfx95_supported
 
 if TYPE_CHECKING:
-    from sgl_kernel.flash_mla import FlashMLASchedMeta
+    from flash_mla.flash_mla_interface import FlashMLASchedMeta
 
     from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
         FP4DecodeWorkspace,
@@ -161,6 +163,9 @@ _OPUS_PREFILL_MIN_TOKENS = 1024
 _OPUS_PREFILL_MAX_ROWS_PER_TOKEN = {1: 256, 2: 128}
 # One ratio's bf16 workspace stays within 1 GiB.
 _OPUS_PREFILL_MAX_WORKSPACE_ROWS = 1 << 20
+# DeepSeek-V4.1's prefill graph metadata width when the user sets no
+# cuda_graph_config[prefill].max_seq_len; longer contexts run eager.
+_PREFILL_GRAPH_DEFAULT_MAX_SEQ_LEN = 16 * 1024
 
 
 @dataclass
@@ -247,9 +252,9 @@ def _create_flashmla_metadata():
 
     if is_hip():
         return None
-    import sgl_kernel.flash_mla as flash_mla
+    from sglang.kernels.ops.attention.flash_mla_interface import get_mla_metadata
 
-    return flash_mla.get_mla_metadata()[0]
+    return get_mla_metadata()[0]
 
 
 def _create_dummy_paged_compress_data(compress_ratio: int):
@@ -896,16 +901,11 @@ class DeepseekV4HipRadixBackend(
     forward_low_ratio_sources = DeepseekV4AttnBackend.forward_low_ratio_sources
     _forward_low_ratio_sources_cp = DeepseekV4AttnBackend._forward_low_ratio_sources_cp
     write_tail_source_kv = DeepseekV4AttnBackend.write_tail_source_kv
-    low_ratio_prefill_graph = DeepseekV4AttnBackend.low_ratio_prefill_graph
+    # No two-level candidates on HIP: the ratio-1/2 sources stay one eager break.
+    low_ratio_prefill_graph = False
     # This attribute is used in python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py.
     # PrefillCudaGraphRunner looks this up via getattr; contexts over prefill.max_seq_len run eager.
     can_run_prefill_cuda_graph = DeepseekV4AttnBackend.can_run_prefill_cuda_graph
-    prefill_cuda_graph_default_max_seq_len = (
-        DeepseekV4AttnBackend.prefill_cuda_graph_default_max_seq_len
-    )
-    _prefill_graph_replays_any_context = (
-        DeepseekV4AttnBackend._prefill_graph_replays_any_context
-    )
     _prefill_graph_seq_limit = DeepseekV4AttnBackend._prefill_graph_seq_limit
     _low_ratio_in_prefill_graph = DeepseekV4AttnBackend._low_ratio_in_prefill_graph
     _low_ratio_compress = DeepseekV4AttnBackend._low_ratio_compress
@@ -928,7 +928,6 @@ class DeepseekV4HipRadixBackend(
         super().__init__()
         self.model_runner = model_runner
         self.device = torch.device(model_runner.device)
-        self.max_context_len = model_runner.model_config.context_len
         head_dim = model_runner.model_config.head_dim
         assert head_dim == 512, (
             "DSV4 MQA head_dim = qk_nope_head_dim(448) + qk_rope_head_dim(64) = 512"
@@ -947,7 +946,7 @@ class DeepseekV4HipRadixBackend(
         assert self.token_to_kv_pool.swa_page_size % SWA_WINDOW == 0
         self.hisparse_coordinator = model_runner.hisparse_coordinator
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
-        self.MAX_SEQ_LEN_FOR_CAPTURE = self.req_to_token.shape[1]
+        self.max_kv_len = self.req_to_token_pool.row_width
 
         assert isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool)
         # index_topk and candidate_* are optional HF-config keys
@@ -976,6 +975,8 @@ class DeepseekV4HipRadixBackend(
         )
         # published by the candidate-source layer, consumed by the later index-source layers
         self.candidate_masks = None
+        # this forward's extend slot tables by ratio, built in _refresh_fp4_prefill_workspace
+        self.low_ratio_extend_k_slots: Dict[int, LowRatioExtendSlots] = {}
         self.enable_deepseek_v4_fp4_indexer: bool = (
             get_exec().kernel.enable_deepseek_v4_fp4_indexer
         )
@@ -1036,7 +1037,10 @@ class DeepseekV4HipRadixBackend(
         # output mode of the fp8 verify: deepseek_v4 fuses the fp8 wo_a quant into it
         self._fp8_verify_epi = (
             "invrope_mxfp8"
-            if any(getattr(m, "wo_a_fp8", False) for m in model_runner.model.modules())
+            if any(
+                getattr(m, "wo_a_fp8_block128", False)
+                for m in model_runner.model.modules()
+            )
             else "bf16"
         )
         self._fp8_split_kv_hint: Dict[int, int] = {}
@@ -1058,7 +1062,6 @@ class DeepseekV4HipRadixBackend(
             self.enable_deepseek_v4_fp4_indexer
             and self.speculative_num_steps == 0
             and self.has_c4
-            and envs.SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP.get()
         ):
             from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
                 aiter_has_fp4_rowgroup,
@@ -1067,7 +1070,7 @@ class DeepseekV4HipRadixBackend(
 
             if aiter_has_fp4_rowgroup():
                 self._fp4_c4_rowgroup_columns = rowgroup_table_columns(
-                    max(self.max_context_len, self.MAX_SEQ_LEN_FOR_CAPTURE), 4
+                    self.max_kv_len, 4
                 )
                 logger.info(
                     "DSv4 C4 indexer: decode / target-verify on the row-group FP4 "
@@ -1075,10 +1078,9 @@ class DeepseekV4HipRadixBackend(
                     self._fp4_c4_rowgroup_columns,
                 )
             else:
-                logger.warning(
-                    "SGLANG_HIP_DSV4_C4_INDEXER_ROWGROUP is set but the installed AITER "
-                    "has no row-group FP4 MQA logits kernel (#6145); keeping the "
-                    "schedule-based C4 indexer."
+                logger.info(
+                    "DSv4 C4 indexer: the installed AITER has no row-group FP4 MQA "
+                    "logits kernel (#6145); using the schedule-based C4 indexer."
                 )
         self.speculative_step_id = speculative_step_id
         self.forward_metadata: Union[
@@ -1086,9 +1088,9 @@ class DeepseekV4HipRadixBackend(
             DSV4RawVerifyMetadata,
             DSV4RawDecodeMetadata,
         ] = None
-        self.opus_prefill_workspace = SparsePrefillWorkspace(self.device)
+        self.opus_prefill_workspace = SparsePrefillKVBuffer(self.device)
         self.opus_compressed_workspaces = {
-            ratio: SparsePrefillWorkspace(self.device) for ratio in (1, 2)
+            ratio: SparsePrefillKVBuffer(self.device) for ratio in (1, 2)
         }
         # Reset with the metadata: its inputs belong to one prefill forward.
         self._opus_prefill_state: Optional[_OpusPrefillState] = None
@@ -1341,7 +1343,7 @@ class DeepseekV4HipRadixBackend(
     ) -> Union[DSV4Metadata, DSV4RawVerifyMetadata]:
         # Only DSPARK's uniform draft block defers into the graph; EAGLE's fixed-tier
         # plan trips planner invariants. Graph path only: the upgrade sizes page_table
-        # by MAX_SEQ_LEN_FOR_CAPTURE, wider than an eager caller's max_seq_len.
+        # by max_kv_len, wider than an eager caller's max_seq_len.
         if (
             use_prefill_cuda_graph
             and self.is_dspark
@@ -1530,7 +1532,7 @@ class DeepseekV4HipRadixBackend(
             req_to_token=self.req_to_token,
             req_pool_indices_repeated=req_pool_indices_repeated,
             seq_lens_casual=seq_lens_casual,
-            max_seq_len=self.MAX_SEQ_LEN_FOR_CAPTURE,
+            max_seq_len=self.max_kv_len,
             out_loc=out_cache_loc,
             need_compress=need_compress,
             num_groups=bs,
@@ -1606,7 +1608,7 @@ class DeepseekV4HipRadixBackend(
             req_to_token=self.req_to_token,
             req_pool_indices_repeated=req_pool_indices,
             seq_lens_casual=seq_lens,
-            max_seq_len=self.MAX_SEQ_LEN_FOR_CAPTURE,
+            max_seq_len=self.max_kv_len,
             out_loc=out_cache_loc,
             need_compress=need_compress,
             direct_window=True,
@@ -1697,7 +1699,7 @@ class DeepseekV4HipRadixBackend(
             raw = self.forward_metadata
             # Graph path only: the page table is sized for the capture maximum.
             self.forward_metadata = self.init_forward_metadata_dspark_draft_block(
-                max_seq_len=self.MAX_SEQ_LEN_FOR_CAPTURE,
+                max_seq_len=self.max_kv_len,
                 req_pool_indices=raw.req_pool_indices,
                 seq_lens=raw.seq_lens,
                 out_cache_loc=raw.out_cache_loc,
@@ -1750,7 +1752,7 @@ class DeepseekV4HipRadixBackend(
             metadata.fp4_k_write_metadata = prepare_fp4_k_write_metadata(
                 metadata.c4_compress_metadata,
                 metadata.core_attn_metadata.c4_out_loc,
-                self.MAX_SEQ_LEN_FOR_CAPTURE,
+                self.max_kv_len,
             )
             metadata.fp4_q_positions = metadata.core_attn_metadata.positions.to(
                 torch.int64
@@ -1803,7 +1805,7 @@ class DeepseekV4HipRadixBackend(
                             StepMetadata.LOW_RATIO_DECODE_SCHEDULE,
                         )
                     },
-                    max_context_len=self.max_context_len,
+                    max_kv_len=self.max_kv_len,
                     num_requests=forward_batch.batch_size,
                     page8_ratios=self.token_to_kv_pool.low_ratio_index_k_page8_ratios(),
                 )
@@ -1889,6 +1891,7 @@ class DeepseekV4HipRadixBackend(
         kernel reads, so only the pinned buffers it fills may be read from a graph."""
         if metadata is None:
             metadata = self.forward_metadata
+        self.low_ratio_extend_k_slots = {}
         if (
             isinstance(metadata, DSV4Metadata)
             and metadata.core_metadata.low_ratios
@@ -1904,9 +1907,17 @@ class DeepseekV4HipRadixBackend(
                         if metadata.late_layer_tail is not None
                         else _as_int_list(forward_batch.extend_seq_lens_cpu)
                     ),
-                    max_context_len=self.max_context_len,
+                    max_kv_len=self.max_kv_len,
                     page8_ratios=self.token_to_kv_pool.low_ratio_index_k_page8_ratios(),
                 )
+            )
+            self.low_ratio_extend_k_slots = build_low_ratio_extend_k_slots(
+                self.req_to_token,
+                ratios=metadata.core_metadata.low_ratios,
+                seq_lens_cpu=forward_batch.seq_lens_cpu,
+                req_pool_indices=forward_batch.req_pool_indices,
+                index_topk=self.index_topk,
+                identity_skip=self.low_ratio_identity_skip,
             )
         if not self._fp4_workspaces_enabled(metadata):
             return
@@ -1982,7 +1993,7 @@ class DeepseekV4HipRadixBackend(
 
         seq_lens = seq_lens[:bs]
         req_pool_indices = req_pool_indices[:bs]
-        chosen_max_seq_len = self.MAX_SEQ_LEN_FOR_CAPTURE
+        chosen_max_seq_len = self.max_kv_len
         if seq_lens_cpu is not None:
             seq_lens_cpu = seq_lens_cpu[:bs]
             assert seq_lens_cpu.max().item() <= chosen_max_seq_len
@@ -2031,7 +2042,7 @@ class DeepseekV4HipRadixBackend(
                 )
         elif bucket == _GraphBucket.TARGET_VERIFY:
             assert out_cache_loc is not None
-            ragged_layout = resolve_ragged_verify_layout(forward_batch)
+            ragged_layout = forward_batch.ragged_verify_layout
             if ragged_layout is not None:
                 ragged_layout = ragged_layout.padded_to_bucket(padded_bs=bs)
                 num_tokens_v = ragged_layout.graph_num_tokens
@@ -2127,7 +2138,7 @@ class DeepseekV4HipRadixBackend(
                 getattr(
                     forward_batch.spec_info, "candidate_max_seq_len_upper_bound", None
                 )
-                or self.MAX_SEQ_LEN_FOR_CAPTURE
+                or self.max_kv_len
             )
 
         if forward_batch.forward_mode.is_decode_or_idle():
@@ -2159,7 +2170,7 @@ class DeepseekV4HipRadixBackend(
                 block_size=int(forward_batch.spec_info.draft_token_num),
             )
         elif forward_batch.forward_mode.is_target_verify():
-            ragged_layout = resolve_ragged_verify_layout(forward_batch)
+            ragged_layout = forward_batch.ragged_verify_layout
             metadata = self.init_forward_metadata_target_verify(
                 max_seq_len=max_seq_len,
                 req_pool_indices=req_pool_indices,
@@ -2390,6 +2401,12 @@ class DeepseekV4HipRadixBackend(
             seq_lens_cpu=seq_lens_cpu,
         )
 
+    @property
+    def prefill_cuda_graph_default_max_seq_len(self) -> Optional[int]:
+        if self.low_ratios != (1, 2) or get_parallel().attn_cp_size > 1:
+            return None
+        return _PREFILL_GRAPH_DEFAULT_MAX_SEQ_LEN
+
     def _graph_metadata_max_seq_len(self, forward_batch: ForwardBatch) -> Optional[int]:
         """
         Capture and replay build the metadata at this fixed context length, so a
@@ -2405,7 +2422,7 @@ class DeepseekV4HipRadixBackend(
         if not self.low_ratios:
             self.forward_metadata = self._build_forward_metadata(
                 forward_batch,
-                max_seq_len_override=self.MAX_SEQ_LEN_FOR_CAPTURE,
+                max_seq_len_override=self.max_kv_len,
                 use_prefill_cuda_graph=True,
             )
             self.init_forward_metadata_in_graph(forward_batch)
@@ -2457,7 +2474,7 @@ class DeepseekV4HipRadixBackend(
             )
             replay_metadata = self._build_forward_metadata(
                 replay_batch,
-                max_seq_len_override=self.MAX_SEQ_LEN_FOR_CAPTURE,
+                max_seq_len_override=self.max_kv_len,
                 use_prefill_cuda_graph=True,
             )
             self.forward_metadata = replay_metadata
@@ -2493,7 +2510,7 @@ class DeepseekV4HipRadixBackend(
             is_draft_runner=self.is_draft_worker,
             skip_prefill=False,
             max_bs=max_bs,
-            max_context_len=self.max_context_len,
+            max_kv_len=self.max_kv_len,
             num_draft_tokens=self.speculative_num_draft_tokens,
             device=self.device,
             is_read=False,
@@ -2570,8 +2587,9 @@ class DeepseekV4HipRadixBackend(
 
         win = self.token_to_kv_pool.unified_swa_window
         ctx = min(
-            envs.SGLANG_DSV4_FP8_DECODE_SPLIT_CTX.get() or self.max_context_len,
-            self.max_context_len,
+            envs.SGLANG_DSV4_FP8_DECODE_SPLIT_CTX.get()
+            or self.model_runner.model_config.context_len,
+            self.model_runner.model_config.context_len,
         )
         # longest KV one decode row of each stream can see
         self._fp8_split_kv_hint = {
@@ -3058,8 +3076,16 @@ class DeepseekV4HipRadixBackend(
         return o
 
     def get_swa_out_cache_loc(self, forward_batch: ForwardBatch) -> torch.Tensor:
-        # Idle metadata may be stale; zero-padded locations target the dummy slot.
+        # Idle metadata may be stale or unset: idle writes the request window's
+        # idle layout, or translates the zero-padded out_cache_loc to the dummy slot.
+        out_cache_loc = forward_batch.out_cache_loc
         window = self.token_to_kv_pool.request_window
+        if forward_batch.forward_mode.is_idle():
+            if window is not None:
+                return window.activate_idle(out_cache_loc.shape[0])
+            return self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                out_cache_loc
+            ).to(torch.int32)
         if window is not None:
             layout = self.forward_metadata.core_attn_metadata.request_window_layout
             window.activate(layout)
@@ -3068,14 +3094,9 @@ class DeepseekV4HipRadixBackend(
         if isinstance(metadata, DSV4Metadata) and metadata.late_layer_tail is not None:
             # the tail's rows are a subset of the extend, so it owns its own store target
             return metadata.late_layer_tail.swa_out_cache_loc
-        out_cache_loc = forward_batch.out_cache_loc
         core = getattr(self.forward_metadata, "core_attn_metadata", None)
         cached = core.swa_out_cache_loc if core is not None else None
-        if (
-            cached is not None
-            and not forward_batch.forward_mode.is_idle()
-            and cached.shape[0] == out_cache_loc.shape[0]
-        ):
+        if cached is not None and cached.shape[0] == out_cache_loc.shape[0]:
             return cached
         return self.token_to_kv_pool.translate_loc_from_full_to_swa(out_cache_loc).to(
             torch.int32
@@ -3513,11 +3534,6 @@ class DeepseekV4HipRadixBackend(
                 self, layer, x, q_lora, pos, forward_batch=forward_batch
             )
         elif forward_batch.forward_mode.is_extend():
-            if envs.SGLANG_DSV41_TORCH_PREFILL_INDEXER.get():
-                raise NotImplementedError(
-                    "SGLANG_DSV41_TORCH_PREFILL_INDEXER (the torch prefill indexer "
-                    "oracle) is not supported on HIP"
-                )
             # HIP rejects V4.1 prefill CP, the only caller passing rows_per_request
             assert rows_per_request is None, "V4.1 prefill CP is not supported on HIP"
             assert (
@@ -3777,6 +3793,7 @@ class DeepseekV4MultiStepBackend(DeepseekV4HipRadixBackend):
         inner_fb = SimpleNamespace(
             batch_size=forward_batch.batch_size,
             forward_mode=ForwardMode.DECODE,
+            ragged_verify_layout=None,
             # Propagate the real runtime mode so inner backends can detect IDLE
             # and apply their idle substitution.
             actual_forward_mode=actual_forward_mode,

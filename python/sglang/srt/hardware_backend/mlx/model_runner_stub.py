@@ -27,6 +27,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
 )
+from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 
 logger = logging.getLogger(__name__)
 
@@ -297,7 +298,7 @@ class MlxModelRunnerStub(ModelRunner):
                 )
             self.req_to_token_pool = MlxAuxiliaryStateReqToTokenPool(
                 size=self.max_running_requests,
-                max_context_len=self.model_config.context_len,
+                row_width=self.model_config.context_len,
                 device="cpu",
                 enable_memory_saver=False,
                 auxiliary_state_size=auxiliary_state_size,
@@ -305,10 +306,15 @@ class MlxModelRunnerStub(ModelRunner):
         else:
             self.req_to_token_pool = ReqToTokenPool(
                 size=self.max_running_requests,
-                max_context_len=self.model_config.context_len,
+                row_width=self.model_config.context_len,
                 device="cpu",
                 enable_memory_saver=False,
             )
+        self.sampling_params_pool = SamplingParamsPool(
+            num_rows=self.req_to_token_pool.req_to_token.shape[0],
+            vocab_size=self.model_config.vocab_size,
+            device=self.req_to_token_pool.device,
+        )
 
         dummy_kv = _DummyKVCache(
             size=self.max_total_num_tokens,
@@ -323,6 +329,9 @@ class MlxModelRunnerStub(ModelRunner):
             kvcache=dummy_kv,
             need_sort=False,
         )
+        if isinstance(self.req_to_token_pool, MlxAuxiliaryStateReqToTokenPool):
+            # The radix cache's state component reaches the slots here.
+            self.token_to_kv_pool_allocator.state = self.req_to_token_pool.state
 
         # No CUDA graphs, no attention backend
         self.decode_cuda_graph_runner = None
@@ -337,7 +346,7 @@ class MlxModelRunnerStub(ModelRunner):
             f"zero GPU KV cache allocation)"
         )
 
-    def alloc_memory_pool(self, memory_pool_config=None):
+    def alloc_memory_pool(self, memory_pool_config=None, *, draft_parallel_layout=None):
         """No-op: MLX manages its own KV cache."""
         pass
 
