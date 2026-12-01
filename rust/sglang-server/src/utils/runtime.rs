@@ -221,8 +221,12 @@ impl Runtime {
     /// Start a scheduler intake poll before releasing any pipeline guards.
     /// Python may report idle again only after an empty, fully-idle poll.
     pub fn recv_requests(&self, max: usize) -> Vec<crate::message::request::SchedulerRequest> {
-        self.core.report_scheduler_idle(false);
-        self.to_scheduler_rx.drain(max)
+        // Popped requests still hold their pipeline guards until this returns.
+        let requests = self.to_scheduler_rx.drain(max);
+        if !requests.is_empty() {
+            self.core.report_scheduler_idle(false);
+        }
+        requests
     }
 
     /// Python's `--warmups` finished (see [`CoreHandle::finish_custom_warmups`]).

@@ -159,14 +159,12 @@ fn response_timeout(secs: u64) -> Duration {
 /// permits a configured admin key with native gRPC, so existing management
 /// RPCs must enforce that key too.
 fn require_admin_bearer<T>(request: &Request<T>, key: &str) -> Result<(), Status> {
-    let authorized = request
-        .metadata()
-        .get_all("authorization")
-        .iter()
-        .collect::<Vec<_>>();
-    let token = (authorized.len() == 1)
-        .then(|| authorized[0].to_str().ok())
-        .flatten()
+    let authorization = request.metadata().get_all("authorization");
+    let mut values = authorization.iter();
+    let token = values
+        .next()
+        .filter(|_| values.next().is_none())
+        .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
         .map(|(_, token)| token);
@@ -1461,8 +1459,7 @@ impl SglangService for GrpcService {
 
 /// Without the Shutdown opt-in, `--grpc-port` still refuses an admin key.
 /// Attach and detach remain unavailable when no admin key is configured.
-const HICACHE_GRPC_UNAVAILABLE: &str =
-    "HiCache attach/detach is not available over gRPC; use the HTTP endpoint with --admin-api-key.";
+const HICACHE_GRPC_UNAVAILABLE: &str = "HiCache attach/detach requires --admin-api-key; native gRPC also requires SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC=1.";
 
 fn hicache_status(error: HiCacheError) -> Status {
     match error {

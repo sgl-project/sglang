@@ -549,6 +549,9 @@ def test_pd_shutdown_capability_fails_closed(
         config.get_serving.return_value.admin_api_key = None
         assert not config.supports_pd_shutdown_drain()
         config.get_serving.return_value.admin_api_key = "admin"
+        config.get_serving.return_value.grpc_port = None
+        assert not config.supports_pd_shutdown_drain()
+        config.get_serving.return_value.grpc_port = 30001
         config.get_disagg.return_value.enable_pd_role_switch = True
         assert not config.supports_pd_shutdown_drain()
 

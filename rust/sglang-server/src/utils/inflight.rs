@@ -32,7 +32,8 @@ impl InFlightCount {
     }
 }
 
-/// One unit of in-flight work. Dropping the last one wakes [`InFlightCount::changed`].
+/// One unit of in-flight work. Dropping the last one wakes the drain waiters
+/// after [`InFlightCount::notify_on_empty`] has enabled notifications.
 pub struct InFlight(Arc<InFlightCount>);
 
 impl std::fmt::Debug for InFlight {

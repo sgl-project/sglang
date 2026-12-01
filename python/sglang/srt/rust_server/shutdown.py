@@ -68,7 +68,7 @@ logger = logging.getLogger(__name__)
 
 # How often the wait re-checks for a SIGTERM.
 _POLL_SECS = 1.0
-_UCRED = struct.Struct("3i")
+_UCRED = struct.Struct("iII")
 # How long the killed schedulers get to be reaped: Python's drain reaps them
 # through ``kill_process_tree``, whose default ``wait_timeout`` this is.
 _REAP_TIMEOUT_SECS = 60

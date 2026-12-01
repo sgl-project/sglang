@@ -6,7 +6,7 @@ package sglang.api.v1;
 // SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC=1 and --admin-api-key is configured.
 // Scope: a single-node, single-DP owning runtime (unified, Prefill, or Decode)
 // whose launcher has installed the native SIGTERM drain and parent-supervisor
-// notification. P/D requires TP=DP=PP=1, Mooncake and deferred KV release.
+// notification. P/D requires TP=DP=PP=attention-CP=1, Mooncake and deferred KV release.
 // Role switching is excluded. This is per-role support, not cluster shutdown.
 message ShutdownRequest {
   // Required, nonempty, and equal to GetServerInfoResponse.instance_id.
@@ -30,10 +30,10 @@ message ShutdownResponse {
 // - RPC cancellation/disconnection after acceptance does not undo shutdown.
 //   A lost response is an ambiguous outcome; retry only against the same
 //   expected instance, or let the process supervisor establish exit.
-// - Preserve the configured native SIGTERM policy. In particular, the current
-//   drain marks health unavailable but still admits requests until listener
-//   close. This draft does not promise a new stop-admission boundary, a drain
-//   deadline, or a drain-completion receipt.
+// - Health becomes unavailable when draining starts. With opt-in P/D draining,
+//   Generate returns UNAVAILABLE once the drain latches. The local P/D
+//   quiescence wait is bounded after frontend work reaches zero. This RPC
+//   does not return a drain-completion receipt.
 // - Unsupported ownership/topology fails before mutation; an arbitrary DP
 //   listener is not automatically an authorized whole-engine shutdown owner.
 // - An Authorization bearer token matching --admin-api-key is required.

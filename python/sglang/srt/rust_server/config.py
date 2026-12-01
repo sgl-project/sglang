@@ -65,9 +65,9 @@ logger = logging.getLogger(__name__)
 
 
 def supports_pd_shutdown_drain() -> bool:
-    """Only backends/configurations with a local transfer-quiescence proof.
-    Unknown configurations keep their existing SIGTERM behavior and cannot
-    opt into the native P/D Shutdown RPC through missing launch metadata.
+    """Require the native RPC opt-in, gRPC address, admin key and a supported
+    topology with a local transfer-quiescence proof. Other engines retain
+    the existing in-flight-only SIGTERM drain.
     """
     parallel = get_parallel()
     return (

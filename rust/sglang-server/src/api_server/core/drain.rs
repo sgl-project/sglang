@@ -8,7 +8,7 @@
 //! `SGLANG_FORCE_SHUTDOWN` exits). Like Python, an in-flight request can hold the drain until
 //! the orchestrator terminates the process.
 //!
-//! Prefill/Decode also waits for a fresh scheduler-idle report after the drain
+//! Opt-in, supported Prefill/Decode serving also waits for a fresh scheduler-idle report after the drain
 //! begins (see [`DrainState::report_scheduler_idle`]), so KV handoff and local
 //! PD queues can finish after the frontend in-flight count has already hit
 //! zero. A missing quiescence report can only hold the drain for a bounded
@@ -22,6 +22,7 @@ use tokio::time::Instant;
 
 use crate::utils::inflight::{InFlight, InFlightCount};
 
+// Bound the wait for transfer cleanup after the frontend stops holding work.
 const PD_QUIESCENCE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
@@ -34,20 +35,19 @@ pub(crate) struct DrainState {
     unhealthy: AtomicBool,
     /// Client generation / P/D pipeline work alive (see [`InFlight`]).
     in_flight: Arc<InFlightCount>,
-    /// Prefill/Decode waits for [`Self::report_scheduler_idle`] after begin.
+    /// Supported, opt-in Prefill/Decode waits for a fresh scheduler-idle report.
     requires_scheduler_idle: bool,
     /// Serialize P/D admission with the compound zero-work/idle close check.
     /// Independent atomics alone could latch between tracking and validation.
-    admission: Mutex<()>,
+    /// Holds the current deadline, if waiting for P/D quiescence.
+    admission: Mutex<Option<Instant>>,
     /// Fresh idle report observed after the drain began (and since the last
     /// [`Self::track`]); cleared when tracking invalidates a stale report.
     scheduler_idle: AtomicBool,
-    /// Latched once a drain is first seen with nothing in flight (and, for
-    /// P/D, a fresh scheduler-idle report), so every waiter (each listener's
-    /// shutdown, the close deadline) agrees it ended even if a request on a
-    /// still-open connection is admitted afterwards.
+    /// First terminal outcome shared by all listener and close-deadline waiters.
+    /// With the P/D gate, a normal drain latches after the idle report or the
+    /// quiescence deadline. Later calls cannot change the outcome.
     drain_end: OnceLock<DrainEnd>,
-    pd_deadline: OnceLock<Instant>,
 }
 
 /// How a drain ended.
@@ -61,9 +61,15 @@ pub(crate) enum DrainEnd {
     Forced,
 }
 
+enum DrainProgress {
+    Waiting,
+    AwaitingQuiescence(Instant),
+    Ended(DrainEnd),
+}
+
 impl DrainState {
-    /// `requires_scheduler_idle` is set for Prefill/Decode serving
-    /// ([`CoreConfig::is_disaggregation`](crate::api_server::handlers::CoreConfig)).
+    /// `requires_scheduler_idle` is true when the listener advertises support
+    /// for the opt-in P/D shutdown gate.
     pub(crate) fn new(requires_scheduler_idle: bool) -> Self {
         Self {
             requires_scheduler_idle,
@@ -75,7 +81,10 @@ impl DrainState {
     /// Invalidates any prior scheduler-idle report so a normal P/D drain must
     /// observe a fresh idle after this work.
     pub(crate) fn track(self: &Arc<Self>) -> InFlight {
-        let _admission = self.admission_guard();
+        let mut admission = self.admission_guard();
+        if let Some(deadline) = admission.as_deref_mut() {
+            *deadline = None;
+        }
         self.invalidate_scheduler_idle();
         self.in_flight.track()
     }
@@ -90,9 +99,6 @@ impl DrainState {
         let first = !self.draining.swap(true, Ordering::SeqCst);
         if first {
             self.in_flight.notify_on_empty();
-            if self.requires_scheduler_idle {
-                let _ = self.pd_deadline.set(Instant::now() + PD_QUIESCENCE_TIMEOUT);
-            }
             // A pre-drain idle report is stale; wait for a fresh one.
             self.invalidate_scheduler_idle();
             tracing::warn!(
@@ -131,14 +137,16 @@ impl DrainState {
     /// after the drain began. Ignored for unified serving and for
     /// force/unhealthy drains.
     pub(crate) fn report_scheduler_idle(&self, idle: bool) {
-        if !self.requires_scheduler_idle || !self.is_draining() {
+        if !self.requires_scheduler_idle || !self.is_draining() || self.is_latched() {
             return;
         }
-        let _admission = self.admission_guard();
+        let admission = self.admission_guard();
         if self.is_latched() {
             return;
         }
-        if self.scheduler_idle.swap(idle, Ordering::SeqCst) != idle {
+        let changed = self.scheduler_idle.swap(idle, Ordering::SeqCst) != idle;
+        drop(admission);
+        if changed {
             self.in_flight.changed.notify_waiters();
         }
     }
@@ -153,7 +161,7 @@ impl DrainState {
         !self.requires_scheduler_idle || self.scheduler_idle.load(Ordering::SeqCst)
     }
 
-    fn admission_guard(&self) -> Option<MutexGuard<'_, ()>> {
+    fn admission_guard(&self) -> Option<MutexGuard<'_, Option<Instant>>> {
         self.requires_scheduler_idle
             .then(|| self.admission.lock().expect("P/D drain admission lock"))
     }
@@ -171,26 +179,31 @@ impl DrainState {
         }
     }
 
-    fn end(&self) -> Option<DrainEnd> {
-        let _admission = self.admission_guard();
+    fn drain_progress(&self) -> DrainProgress {
+        let mut admission = self.admission_guard();
         if !self.is_draining() {
-            return None;
+            return DrainProgress::Waiting;
         }
         if self.force_reason().is_some() {
-            return Some(DrainEnd::Forced);
+            return DrainProgress::Ended(DrainEnd::Forced);
         }
         if let Some(end) = self.drain_end.get() {
-            return Some(*end);
+            return DrainProgress::Ended(*end);
         }
         if self.in_flight.get() != 0 {
-            return None;
+            return DrainProgress::Waiting;
         }
         let end = if self.scheduler_quiesced() {
             DrainEnd::Drained
-        } else if self.pd_deadline.get().is_some_and(|d| Instant::now() >= *d) {
-            DrainEnd::QuiescenceUnconfirmed
         } else {
-            return None;
+            let deadline = *admission
+                .as_deref_mut()
+                .expect("P/D quiescence requires an admission guard")
+                .get_or_insert_with(|| Instant::now() + PD_QUIESCENCE_TIMEOUT);
+            if Instant::now() < deadline {
+                return DrainProgress::AwaitingQuiescence(deadline);
+            }
+            DrainEnd::QuiescenceUnconfirmed
         };
         if self.drain_end.set(end).is_ok() {
             if end == DrainEnd::QuiescenceUnconfirmed {
@@ -198,7 +211,7 @@ impl DrainState {
             }
             self.in_flight.changed.notify_waiters();
         }
-        self.drain_end.get().copied()
+        DrainProgress::Ended(*self.drain_end.get().expect("drain outcome is latched"))
     }
 
     /// Wait until `check` yields a value, re-checking on every state change.
@@ -218,15 +231,18 @@ impl DrainState {
 
     /// Resolve once the drain has ended, and how.
     pub(crate) async fn ended(&self) -> DrainEnd {
-        if self.requires_scheduler_idle {
-            let deadline = self
-                .wait_until(|state| state.pd_deadline.get().copied())
-                .await;
-            if let Ok(end) = tokio::time::timeout_at(deadline, self.wait_until(Self::end)).await {
-                return end;
+        loop {
+            let notified = self.in_flight.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.drain_progress() {
+                DrainProgress::Ended(end) => return end,
+                DrainProgress::Waiting => notified.await,
+                DrainProgress::AwaitingQuiescence(deadline) => {
+                    let _ = tokio::time::timeout_at(deadline, notified).await;
+                }
             }
         }
-        self.wait_until(Self::end).await
     }
 
     /// Resolve once the drain must stop waiting for in-flight requests. A
@@ -281,22 +297,40 @@ mod tests {
         assert_eq!(settles(state.ended()).await, Some(DrainEnd::Drained));
     }
 
-    /// Prefill/Decode waits for a fresh idle report after begin; a pre-drain
-    /// idle is ignored, and tracking invalidates a stale report.
     #[tokio::test(start_paused = true)]
     async fn pd_drain_times_out_without_claiming_quiescence() {
         let state = Arc::new(DrainState::new(true));
         let work = state.track();
         state.begin(false);
-        tokio::time::advance(PD_QUIESCENCE_TIMEOUT).await;
-        // The deadline bounds only the P/D proof, not client work.
-        assert!(state.end().is_none());
+        tokio::time::advance(PD_QUIESCENCE_TIMEOUT * 2).await;
+        assert!(matches!(state.drain_progress(), DrainProgress::Waiting));
+
         drop(work);
+        let quiet_since = Instant::now();
+        // No further scheduler notification: the waiting listener drives the deadline.
         assert_eq!(state.ended().await, DrainEnd::QuiescenceUnconfirmed);
+        assert_eq!(quiet_since.elapsed(), PD_QUIESCENCE_TIMEOUT);
         state.report_scheduler_idle(true);
         assert_eq!(state.ended().await, DrainEnd::QuiescenceUnconfirmed);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn pd_drain_restarts_quiescence_wait_after_late_work() {
+        let state = Arc::new(DrainState::new(true));
+        state.begin(false);
+        assert!(matches!(
+            state.drain_progress(),
+            DrainProgress::AwaitingQuiescence(_)
+        ));
+        tokio::time::advance(PD_QUIESCENCE_TIMEOUT / 2).await;
+        drop(state.track());
+        let quiet_since = Instant::now();
+        assert_eq!(state.ended().await, DrainEnd::QuiescenceUnconfirmed);
+        assert_eq!(quiet_since.elapsed(), PD_QUIESCENCE_TIMEOUT);
+    }
+
+    /// Prefill/Decode waits for a fresh idle report after begin; a pre-drain
+    /// idle is ignored, and tracking invalidates a stale report.
     #[tokio::test]
     async fn pd_drain_waits_for_fresh_scheduler_idle() {
         let state = Arc::new(DrainState::new(true));
