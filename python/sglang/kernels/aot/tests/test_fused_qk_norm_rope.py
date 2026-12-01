@@ -219,3 +219,110 @@ def test_fused_qk_norm_rope(
         rtol=5e-2,
         atol=1e-1,
     )
+
+
+@pytest.mark.skipif(not _is_cuda, reason="Skipping CUDA/ROCm only tests.")
+@pytest.mark.parametrize("head_dim", [64, 128, 256])
+@pytest.mark.parametrize("rotary_lanes", [2, 4, 8, 16, 32])
+def test_fused_qk_norm_rope_neox_rotary_lanes_coverage(head_dim, rotary_lanes):
+    """Regression test for NeoX RoPE across all valid rotary_lanes powers of 2.
+
+    Covers both partial RoPE (rotary_lanes < 32, where the warp diverges inside
+    `if (applyRotary)` and requires `__syncwarp(active_mask)`) and full-warp
+    RoPE (rotary_lanes == 32, where `active_mask` must avoid `(1u << 32)` UB).
+    """
+    set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
+    device = "cuda"
+    torch_dtype = torch.bfloat16
+    num_heads_q, num_heads_k, num_heads_v = (16, 8, 8)
+    num_tokens = 16
+    hidden_size = (num_heads_q + num_heads_k + num_heads_v) * head_dim
+    partial_rotary_factor = rotary_lanes / 32.0
+    rotary_dim = head_dim * rotary_lanes // 32
+
+    torch.random.manual_seed(42)
+    qkv = torch.randn(num_tokens, hidden_size, dtype=torch_dtype, device=device)
+    qkv_copy = qkv.clone()
+    position_ids = torch.arange(num_tokens, dtype=torch.int32, device=device) + 100
+    q_weight = torch.randn(head_dim, dtype=torch_dtype, device=device) * 5.0
+    k_weight = torch.randn(head_dim, dtype=torch_dtype, device=device) * 5.0
+
+    eps = 1e-5
+    base = 10000.0
+    sgl_fused_qk_norm_rope(
+        qkv,
+        num_heads_q,
+        num_heads_k,
+        num_heads_v,
+        head_dim,
+        eps,
+        q_weight,
+        k_weight,
+        base,
+        True,  # is_neox
+        position_ids,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        rotary_dim,
+    )
+
+    ref_output = torch_ref_rms_norm_rope(
+        qkv_copy,
+        num_heads_q,
+        num_heads_k,
+        num_heads_v,
+        head_dim,
+        eps,
+        q_weight,
+        k_weight,
+        base,
+        True,
+        position_ids,
+        partial_rotary_factor,
+    )
+    torch.testing.assert_close(qkv, ref_output, rtol=5e-2, atol=1e-1)
+
+
+@pytest.mark.skipif(not _is_cuda, reason="Skipping CUDA/ROCm only tests.")
+@pytest.mark.parametrize(
+    "head_dim,invalid_rotary_dim",
+    [
+        (128, -4),
+        (128, 256),  # rotary_dim > head_dim (would make rotary_lanes == 64)
+        (128, 12),  # odd rotary_lanes == 3 (half_rotary_lanes == 1 via truncation)
+    ],
+)
+def test_fused_qk_norm_rope_neox_invalid_rotary_dim(head_dim, invalid_rotary_dim):
+    """Host validation must reject out-of-range or odd-lane rotary_dim."""
+    device = "cuda"
+    torch_dtype = torch.bfloat16
+    num_heads_q, num_heads_k, num_heads_v = (4, 2, 2)
+    num_tokens = 2
+    hidden_size = (num_heads_q + num_heads_k + num_heads_v) * head_dim
+
+    qkv = torch.randn(num_tokens, hidden_size, dtype=torch_dtype, device=device)
+    position_ids = torch.arange(num_tokens, dtype=torch.int32, device=device)
+    q_weight = torch.ones(head_dim, dtype=torch_dtype, device=device)
+    k_weight = torch.ones(head_dim, dtype=torch_dtype, device=device)
+
+    with pytest.raises(RuntimeError):
+        sgl_fused_qk_norm_rope(
+            qkv,
+            num_heads_q,
+            num_heads_k,
+            num_heads_v,
+            head_dim,
+            1e-5,
+            q_weight,
+            k_weight,
+            10000.0,
+            True,
+            position_ids,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            invalid_rotary_dim,
+        )

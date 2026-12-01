@@ -212,11 +212,11 @@ __global__ void fusedQKNormRopeKernel(
 
     } else {
       // Neox style
-      // Before data exchange with in warp, we need to sync.
-      __syncwarp();
       int const half_rotary_lanes = rotary_lanes / 2;
       // Avoid UB from (1u << 32) when rotary_lanes == 32
       unsigned int active_mask = 0xffffffffu >> (32 - rotary_lanes);
+      // Before data exchange within warp, sync only the participating rotary lanes.
+      __syncwarp(active_mask);
       // Limitation: The operation below requires half_rotary_lanes to be a power of 2.
       // because it relies on __shfl_xor_sync to exchange data within a warp.
       for (int i = 0; i < numElemsPerThread; i++) {
@@ -232,8 +232,8 @@ __global__ void fusedQKNormRopeKernel(
         float theta = pos_id * freq;
         __sincosf(theta, &sin_vals[i], &cos_vals[i]);
       }
-      // __shfl_xor_sync does not provide memfence. Need to sync again.
-      __syncwarp();
+      // __shfl_xor_sync does not provide memfence. Sync participating lanes again.
+      __syncwarp(active_mask);
     }
 
     for (int i = 0; i < numElemsPerThread; i++) {
@@ -385,13 +385,20 @@ void fused_qk_norm_rope(
   TORCH_CHECK(k_weight.dim() == 1, "Key weights must be 1D: [head_dim]");
   TORCH_CHECK(q_weight.size(0) == head_dim, "Query weights size must match head dimension");
   TORCH_CHECK(k_weight.size(0) == head_dim, "Key weights size must match head dimension");
+  TORCH_CHECK(
+      rotary_dim >= 0 && rotary_dim <= head_dim,
+      "rotary_dim must be in [0, head_dim], got ",
+      rotary_dim,
+      " with head_dim ",
+      head_dim);
   TORCH_CHECK(rotary_dim % (head_dim / 32) == 0, "rotary_dim must be divisible by numElemsPerThread");
   if (is_neox) {
-    int64_t half_rotary_lanes = rotary_dim / (head_dim / 32) / 2;
+    int64_t rotary_lanes = rotary_dim / (head_dim / 32);
+    int64_t half_rotary_lanes = rotary_lanes / 2;
     TORCH_CHECK(
-        half_rotary_lanes >= 1 && (half_rotary_lanes & (half_rotary_lanes - 1)) == 0,
-        "half_rotary_lanes must be a power of 2 for neox style, got ",
-        half_rotary_lanes);
+        rotary_lanes % 2 == 0 && half_rotary_lanes >= 1 && (half_rotary_lanes & (half_rotary_lanes - 1)) == 0,
+        "rotary_lanes must be an even power of 2 in [2, 32] for neox style, got ",
+        rotary_lanes);
   }
   CHECK_INPUT(qkv, torch::kBFloat16);
   CHECK_INPUT(position_ids, torch::kInt32);
