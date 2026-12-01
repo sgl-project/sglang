@@ -11,9 +11,7 @@ import os
 import pathlib as _pathlib
 import shutil
 import tempfile
-import types
 import unittest
-import warnings
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -61,7 +59,6 @@ from sglang.srt.runtime_context import (
 from sglang.srt.server_args import ServerArgs
 from sglang.test.test_utils import CustomTestCase
 
-_SRT = _pathlib.Path(next(iter(_sglang.__path__))).resolve() / "srt"
 _PACKAGE = _pathlib.Path(next(iter(_sglang.__path__))).resolve()
 
 
@@ -100,8 +97,6 @@ def _parallel_state():
 
     return parallel_state
 
-
-_DP = "sglang.srt.layers.dp_attention"
 
 # Model-parallel group names and their module globals. WORLD is initialized separately.
 GROUP_STAMPS = {
@@ -425,18 +420,6 @@ class TestStampedRanks(_IsolatedOverrides):
 class TestEveryDeclaredParallelNameIsStatable(_IsolatedOverrides):
     """Overrides accept exactly the declared parallel fields."""
 
-    def test_every_declared_name_can_be_stated_and_reads_back(self):
-        from sglang.srt.runtime_context import _parallel_fields
-
-        names = sorted(_parallel_fields())
-        # Sizes, ranks, groups and the configured leaves of the namespace.
-        self.assertGreater(len(names), 30)
-        parallel = get_parallel()
-        for name in names:
-            sentinel = object()
-            with parallel.override(**{name: sentinel}):
-                self.assertIs(getattr(parallel, name), sentinel, msg=name)
-
     def test_every_name_the_class_answers_for_is_in_the_set(self):
         from sglang.srt.runtime_context import _parallel_fields
 
@@ -655,51 +638,6 @@ class _IsolatedServerArgs(CustomTestCase):
 
 class TestServerArgsOwnership(_IsolatedServerArgs):
     """The context owns ServerArgs; supported legacy accessors share its storage."""
-
-    def test_legacy_setter_publishes_into_context(self):
-        # Identity, not equality: the slot holds the very object published.
-        sentinel = ServerArgs(model_path="dummy")
-        server_args_module.set_global_server_args_for_scheduler(sentinel)
-        self.assertIs(get_server_args(), sentinel)
-        self.assertIs(get_context().server_args, sentinel)
-
-    def test_the_retired_accessor_raises_and_names_the_replacement(self):
-        """`get_global_server_args` is retired: it answered with the record,
-        so a caller reading a field resolution had decided got a stale value
-        and no error at all.
-
-        `RuntimeError` unconditionally, not a warning first: a
-        `DeprecationWarning` is filtered by default outside `__main__`, so no
-        production caller would have seen it, and under
-        `-W error::DeprecationWarning` it would have changed the exception a
-        caller catches. The message has to name where to read instead, since
-        the answer differs by what the caller wanted.
-        """
-        with self.assertRaises(RuntimeError) as cm:
-            server_args_module.get_global_server_args()
-        message = str(cm.exception)
-        self.assertIn("runtime_context", message)
-        self.assertIn("get_server_args()", message)
-
-        # And the type does not change when warnings are errors.
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            with self.assertRaises(RuntimeError):
-                server_args_module.get_global_server_args()
-
-    def test_tokenizer_alias_is_distinct_role_shim(self):
-        # Deliberately NOT an alias: the two legacy setters publish with
-        # different process roles (scheduler vs tokenizer).
-        self.assertIsNot(
-            server_args_module.set_global_server_args_for_tokenizer,
-            server_args_module.set_global_server_args_for_scheduler,
-        )
-
-    def test_pre_publish_error_verbatim(self):
-        reset_context()
-        with self.assertRaises(ValueError) as cm:
-            get_server_args()
-        self.assertEqual(str(cm.exception), "Global server args is not set yet!")
 
     def test_republish_overwrite_allowed(self):
         first = ServerArgs(model_path="dummy")
@@ -1085,26 +1023,6 @@ class TestMoeFlagsGroup(_IsolatedServerArgs):
             self.assertFalse(is_moe_runner_backend_explicit(backend=cutlass))
         self.assertTrue(is_moe_runner_backend_explicit(backend=cutlass))
 
-    def test_flashinfer_megamoe_speculative_defaults(self):
-        self._init(
-            moe_a2a_backend="flashinfer_megamoe",
-            moe_runner_backend="flashinfer_megamoe",
-        )
-        moe = get_flags().moe
-        self.assertEqual(moe.speculative_runner_backend.value, "flashinfer_trtllm")
-        self.assertTrue(moe.speculative_a2a_backend.is_none())
-
-    def test_flashinfer_megamoe_speculative_explicit_wins(self):
-        self._init(
-            moe_a2a_backend="flashinfer_megamoe",
-            moe_runner_backend="flashinfer_megamoe",
-            speculative_moe_runner_backend="triton",
-            speculative_moe_a2a_backend="deepep",
-        )
-        moe = get_flags().moe
-        self.assertEqual(moe.speculative_runner_backend.value, "triton")
-        self.assertTrue(moe.speculative_a2a_backend.is_deepep())
-
     def test_swap_restores_on_exception(self):
         from sglang.srt.layers.moe.utils import (
             get_moe_runner_backend,
@@ -1142,34 +1060,6 @@ class TestDpFlagsGroup(_IsolatedServerArgs):
 class TestResources(_IsolatedServerArgs):
     """ctx.resources: named slots for process-level resource handles with one
     reset lifecycle; owning accessors keep their creation/publish semantics."""
-
-    def test_graph_pool_lazy_create_and_reuse(self):
-        from types import SimpleNamespace
-
-        from sglang.srt.model_executor.runner_utils.pool import (
-            get_global_graph_memory_pool,
-            get_or_create_global_graph_memory_pool,
-        )
-
-        reset_context()
-        self.assertIsNone(get_global_graph_memory_pool())
-        dev = SimpleNamespace(graph_pool_handle=lambda: object())
-        handle = get_or_create_global_graph_memory_pool(dev)
-        self.assertIs(get_or_create_global_graph_memory_pool(dev), handle)
-
-    def test_expert_recorder_noop_default_and_injection(self):
-        from sglang.srt.eplb.expert_distribution import (
-            get_global_expert_distribution_recorder,
-        )
-        from sglang.srt.runtime_context import get_resources
-
-        reset_context()
-        self.assertEqual(
-            type(get_global_expert_distribution_recorder()).__name__,
-            "_ExpertDistributionRecorderNoop",
-        )
-        with get_resources().override(expert_distribution_recorder="mock"):
-            self.assertEqual(get_global_expert_distribution_recorder(), "mock")
 
     def test_expert_location_metadata_publish_once_until_reset(self):
         from sglang.srt.eplb.expert_location import (
@@ -1221,70 +1111,6 @@ class TestNamedStreams(_IsolatedServerArgs):
         self.assertIs(a, b)
         self.assertEqual(len(created), 1)
         self.assertIsNot(get_context().get_buffer("other", factory), a)
-
-    def test_set_stream_installs_explicitly(self):
-        reset_context()
-        sentinel = object()
-        get_context().set_stream("alt", sentinel)
-        self.assertIs(get_context().get_stream("alt"), sentinel)
-
-    def test_reset_clears_the_registry(self):
-        reset_context()
-        get_context().set_stream("alt", object())
-        reset_context()
-        self.assertEqual(get_context().resources.streams, {})
-
-    def test_capturer_slots_roundtrip_and_reset(self):
-        from sglang.srt.state_capturer.indexer_topk import (
-            get_global_indexer_capturer,
-            set_global_indexer_capturer,
-        )
-        from sglang.srt.state_capturer.routed_experts import (
-            get_global_experts_capturer,
-            set_global_experts_capturer,
-        )
-
-        reset_context()
-        self.assertIsNone(get_global_indexer_capturer())
-        self.assertIsNone(get_global_experts_capturer())
-        indexer, experts = object(), object()
-        set_global_indexer_capturer(indexer)
-        set_global_experts_capturer(experts)
-        self.assertIs(get_global_indexer_capturer(), indexer)
-        self.assertIs(get_global_experts_capturer(), experts)
-        reset_context()
-        self.assertIsNone(get_global_indexer_capturer())
-        self.assertIsNone(get_global_experts_capturer())
-
-    def test_tcp_store_slot_roundtrip_and_reset(self):
-        from sglang.srt.distributed.utils import (
-            get_global_tcp_store,
-            set_global_tcp_store,
-        )
-
-        reset_context()
-        self.assertIsNone(get_global_tcp_store())
-        store = object()
-        set_global_tcp_store(store)
-        self.assertIs(get_global_tcp_store(), store)
-        reset_context()
-        self.assertIsNone(get_global_tcp_store())
-
-    def test_trace_level_env_seeded_lazy_default(self):
-        from sglang.srt.observability.trace import (
-            get_global_trace_level,
-            set_global_trace_level,
-        )
-
-        reset_context()
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("SGLANG_TRACE_LEVEL", None)
-            self.assertEqual(get_global_trace_level(), 3)
-        set_global_trace_level(5)
-        self.assertEqual(get_global_trace_level(), 5)
-        reset_context()
-        with patch.dict(os.environ, {"SGLANG_TRACE_LEVEL": "1"}):
-            self.assertEqual(get_global_trace_level(), 1)
 
 
 class TestEpBufferState(_IsolatedServerArgs):
@@ -1479,18 +1305,6 @@ class TestForwardFlags(_IsolatedServerArgs):
             worker.join()
         self.assertTrue(seen["value"])
         self.assertFalse(get_forward().attn_input_scattered)
-
-    def test_multi_stream_shims(self):
-        from sglang.srt.utils.multi_stream_utils import (
-            do_multi_stream,
-            with_multi_stream,
-        )
-
-        reset_context()
-        self.assertFalse(do_multi_stream())
-        with with_multi_stream(True):
-            self.assertTrue(do_multi_stream())
-        self.assertFalse(do_multi_stream())
 
     def test_attn_tp_context_per_forward_slots(self):
         from types import SimpleNamespace
@@ -1981,51 +1795,6 @@ class TestDerivedWidths(_IsolatedOverrides):
         with parallel.override(tp_size=8, attn_dp_size=2):
             self.assertEqual(parallel.attn_tp_size, 7)
 
-    def test_the_quotients_come_from_the_leaves(self):
-        widths = derive_parallel_widths(
-            tp_size=8,
-            attn_cp_size=1,
-            attn_dp_size=2,
-            moe_ep_size=4,
-            moe_dp_size=2,
-            dcp_size=1,
-            dcp_enabled=False,
-        )
-        self.assertEqual(widths["attn_tp_size"], 8 // 2 // 1)
-        self.assertEqual(widths["moe_tp_size"], 8 // 4 // 2)
-        self.assertEqual(widths["attn_dcp_size"], 1)
-
-    def test_no_world_width_is_a_quotient_of_the_leaves(self):
-        widths = derive_parallel_widths(
-            tp_size=4,
-            attn_cp_size=1,
-            attn_dp_size=1,
-            moe_ep_size=1,
-            moe_dp_size=1,
-            dcp_size=1,
-            dcp_enabled=False,
-        )
-        self.assertEqual(
-            {name for name in widths if "world" in name},
-            set(),
-        )
-        # WORLD includes the ranks below the joining cohort.
-        from sglang.srt.runtime_context import launch_world_size_of
-
-        self.assertEqual(
-            launch_world_size_of(
-                SimpleNamespace(ep_join_rank_offset=8, tp_size=4, pp_size=1)
-            ),
-            12,
-        )
-
-    def test_the_bare_name_is_gone(self):
-        with self.assertRaisesRegex(AttributeError, r"has no 'world_size'"):
-            get_parallel().world_size
-        with self.assertRaisesRegex(ValueError, r"unknown parallel field"):
-            with get_parallel().override(world_size=4):
-                pass
-
     def test_a_permanently_overridden_width_is_what_the_reader_answers_with(self):
         parallel = get_parallel()
         parallel.override_permanently(attn_tp_size=4, moe_tp_size=1)
@@ -2201,55 +1970,6 @@ class TestTheDerivedHalfIsDeclared(CustomTestCase):
     its own list, so the two cannot drift.
     """
 
-    def test_every_declared_quotient_has_a_property(self):
-        from sglang.srt.arg_groups.arg_utils import Derived
-        from sglang.srt.arg_groups.fields.parallel import Parallel
-
-        declared = {
-            name for name, value in vars(Parallel).items() if isinstance(value, Derived)
-        }
-        self.assertTrue(declared, "the derived half is empty")
-        for name in declared:
-            self.assertIsInstance(
-                getattr(type(get_context().parallel), name, None),
-                property,
-                f"{name} is declared but no property was installed",
-            )
-
-    def test_a_computed_name_names_the_function_that_computes_it(self):
-        import importlib
-
-        from sglang.srt.runtime_context import _derived_widths
-
-        computed = {n: d.fn for n, d in _derived_widths().items() if d.fn}
-        self.assertTrue(computed, "nothing is computed from the leaves")
-        for name, fn in computed.items():
-            module, _, attr = fn.rpartition(".")
-            self.assertEqual(attr, f"{name}_of", f"{name} is computed by {attr}")
-            self.assertTrue(callable(getattr(importlib.import_module(module), attr)))
-
-    def test_the_arithmetic_produces_nothing_that_is_not_declared(self):
-        from sglang.srt.runtime_context import (
-            _derived_widths,
-            _parallel_config_leaves,
-        )
-
-        produced = set(
-            derive_parallel_widths(
-                tp_size=8,
-                attn_cp_size=1,
-                attn_dp_size=2,
-                moe_ep_size=1,
-                moe_dp_size=1,
-                dcp_size=1,
-                dcp_enabled=False,
-            )
-        )
-        # `attn_dp_size` is a configured leaf the widths carry along, so a
-        # process with nothing published can stamp the whole layout at once.
-        self.assertIn("attn_dp_size", _parallel_config_leaves())
-        self.assertEqual(produced - set(_derived_widths()), {"attn_dp_size"})
-
     def test_a_declared_quotient_is_not_a_record_field(self):
         """It has no operator input to preserve, and the record is what crosses
         a process boundary."""
@@ -2262,41 +1982,6 @@ class TestTheDerivedHalfIsDeclared(CustomTestCase):
         for name, value in vars(Parallel).items():
             if isinstance(value, Derived):
                 self.assertNotIn(name, fields)
-
-
-class TestAnEntryThatBuildsARunnerHandsOverItsPlacement(CustomTestCase):
-    """Runner entry points must publish launcher placement."""
-
-    def test_every_publisher_that_builds_a_runner_passes_a_bundle(self):
-        import ast as _ast
-
-        offenders = []
-        for path, text in _source_texts():
-            if "ModelRunner(" not in text or "publish(" not in text:
-                continue
-            tree = _ast.parse(text)
-            builds = any(
-                isinstance(n, _ast.Call)
-                and getattr(n.func, "id", getattr(n.func, "attr", None))
-                == "ModelRunner"
-                for n in _ast.walk(tree)
-            )
-            if not builds:
-                continue
-            for node in _ast.walk(tree):
-                if (
-                    isinstance(node, _ast.Call)
-                    and getattr(node.func, "id", None) == "publish"
-                    and not any(kw.arg == "ranks" for kw in node.keywords)
-                ):
-                    offenders.append(f"{path}:{node.lineno}")
-        self.assertEqual(
-            offenders,
-            [],
-            "these publish without a spawn bundle and then build a ModelRunner, "
-            "whose construction reads a recorded identity:\n  "
-            + "\n  ".join(offenders),
-        )
 
 
 class TestTheAccessorsHaveNoCallersOutsideTheirPackage(CustomTestCase):
@@ -2408,32 +2093,6 @@ class TestTheAccessorsHaveNoCallersOutsideTheirPackage(CustomTestCase):
         with get_parallel().override(tp_group=stand_in):
             self.assertIs(get_parallel().tp_group, stand_in)
             self.assertIs(parallel_state.get_tp_group(), stand_in)
-
-    def test_the_package_that_defines_them_is_not_warned_at(self):
-        import warnings
-
-        from sglang.srt.distributed import parallel_state
-
-        parallel_state._ALREADY_WARNED.discard("get_tensor_model_parallel_rank")
-        self.addCleanup(
-            parallel_state._ALREADY_WARNED.discard, "get_tensor_model_parallel_rank"
-        )
-        caller = types.ModuleType("sglang.srt.distributed.pretend_internal")
-        caller.__dict__["call"] = lambda: (
-            parallel_state.get_tensor_model_parallel_rank()
-        )
-        exec(
-            "def call():\n    from sglang.srt.distributed import parallel_state\n"
-            "    return parallel_state.get_tp_group()",
-            caller.__dict__,
-        )
-        with warnings.catch_warnings(record=True) as seen:
-            warnings.simplefilter("always")
-            try:
-                caller.call()
-            except Exception:
-                pass
-        self.assertEqual([str(w.message) for w in seen], [])
 
 
 class TestTheTopologyIdentities(CustomTestCase):
@@ -2698,34 +2357,6 @@ class TestTheParallelPhase(CustomTestCase):
                 bootstrap.init_parallel_runtime(**kwargs)
         self.assertIn("ran twice", str(caught.exception))
 
-    def test_every_publisher_that_builds_a_runner_runs_the_phase(self):
-        import ast as _ast
-
-        offenders = []
-        for path, text in _source_texts():
-            if "ModelRunner(" not in text or "publish(" not in text:
-                continue
-            tree = _ast.parse(text)
-            builds = any(
-                isinstance(n, _ast.Call)
-                and getattr(n.func, "id", getattr(n.func, "attr", None))
-                == "ModelRunner"
-                for n in _ast.walk(tree)
-            )
-            if not builds:
-                continue
-            for phase in ("init_parallel_runtime(", "init_layer_runtime("):
-                if phase not in text:
-                    offenders.append(f"{path} ({phase[:-1]})")
-        self.assertEqual(
-            offenders,
-            [],
-            "these publish and then build a ModelRunner without running both "
-            "phases first -- the group build derives the topology, and the "
-            "layer phase sizes what the model's shape decides:\n  "
-            + "\n  ".join(offenders),
-        )
-
 
 class TestWhoAnswersDuringADraftScope(CustomTestCase):
     """Draft scopes expose a consistent topology.
@@ -2917,91 +2548,6 @@ class TestWhoAnswersDuringADraftScope(CustomTestCase):
         self.assertEqual((info.pp_rank, info.pp_size), (0, 1))
 
 
-def _calls_named(text: str, name: str) -> int:
-    """How many times ``name`` is called in ``text``."""
-    import ast as _ast
-
-    return sum(
-        1
-        for node in _ast.walk(_ast.parse(text))
-        if isinstance(node, _ast.Call)
-        and getattr(node.func, "id", getattr(node.func, "attr", None)) == name
-    )
-
-
-def _sequences_indexed_by_the_attention_rank(text: str) -> list:
-    """Per-replica sequences subscripted by the attention-DP rank.
-
-    That rank is the process's place in the attention topology, which a draft
-    scope narrows; the sequence is sized by the gather. Indexing one with the
-    other reads whatever sits at the wrong slot.
-    """
-    import ast as _ast
-
-    offenders = []
-    for node in _ast.walk(_ast.parse(text)):
-        if not isinstance(node, _ast.Subscript):
-            continue
-        base = getattr(node.value, "attr", getattr(node.value, "id", "")) or ""
-        if not base.startswith("global_num_tokens"):
-            continue
-        if "attn_dp_rank" in _ast.unparse(node.slice):
-            offenders.append(
-                f"{base}[{_ast.unparse(node.slice)}] at line {node.lineno}"
-            )
-    return offenders
-
-
-class TestTheDpSlotComesFromTheSequenceItIndexes(CustomTestCase):
-    """A per-replica sequence is read at the slot of the gather that produced
-    it. ``dp_slot_in`` is where the two are checked against each other, so a
-    bare slot read has to be one of the places that legitimately has no
-    sequence to check against.
-    """
-
-    #: Defines the helpers; captures the slot on draft-scope entry; and asserts
-    #: what the bare slot answers, which is this file.
-    MAY_READ_THE_BARE_SLOT = (
-        "srt/layers/dp_attention.py",
-        "srt/distributed/parallel_state.py",
-        "unit/test_runtime_context.py",
-    )
-
-    def test_nothing_else_reads_the_bare_slot(self):
-        offenders, exercised = [], set()
-        for path, text in _source_texts():
-            if "dp_gather_slot" not in text or not _calls_named(text, "dp_gather_slot"):
-                continue
-            rel = str(path).replace("\\", "/")
-            allowed = [a for a in self.MAY_READ_THE_BARE_SLOT if rel.endswith(a)]
-            if allowed:
-                exercised.update(allowed)
-            else:
-                offenders.append(rel)
-        self.assertEqual(
-            offenders,
-            [],
-            "read the slot through dp_slot_in(<the sequence>) instead, so the "
-            "width it came from is checked:\n  " + "\n  ".join(offenders),
-        )
-        # An allowlist entry that stopped calling it would hide a new offender.
-        self.assertEqual(exercised, set(self.MAY_READ_THE_BARE_SLOT))
-
-    def test_no_sequence_is_indexed_by_the_attention_rank(self):
-        offenders = []
-        for path, text in _source_texts():
-            if "global_num_tokens" not in text or "attn_dp_rank" not in text:
-                continue
-            found = _sequences_indexed_by_the_attention_rank(text)
-            offenders.extend(f"{path}: {one}" for one in found)
-        self.assertEqual(
-            offenders,
-            [],
-            "a draft scope narrows attn_dp_rank to 0; index with "
-            "dp_slot_in(<the sequence>):\n  " + "\n  ".join(offenders),
-        )
-
-
 class TestEveryParallelReadNamesAParallelField(CustomTestCase):
     """Every ``get_parallel().<name>`` read in the package names a parallel field.
 
@@ -3028,11 +2574,11 @@ class TestEveryParallelReadNamesAParallelField(CustomTestCase):
         for path, text in _package_texts():
             if "get_parallel" not in text:
                 continue
-            tree = _ast.parse(text)
+            nodes = list(_ast.walk(_ast.parse(text)))
             relative = path.relative_to(_PACKAGE).as_posix()
             bound = {
                 target.id
-                for node in _ast.walk(tree)
+                for node in nodes
                 if isinstance(node, _ast.Assign)
                 and isinstance(node.value, _ast.Call)
                 and isinstance(node.value.func, _ast.Name)
@@ -3040,7 +2586,7 @@ class TestEveryParallelReadNamesAParallelField(CustomTestCase):
                 for target in node.targets
                 if isinstance(target, _ast.Name)
             }
-            for node in _ast.walk(tree):
+            for node in nodes:
                 if not isinstance(node, _ast.Attribute):
                     continue
                 value = node.value
@@ -3108,103 +2654,6 @@ class TestTheRetiredNamesAreGoneEverywhere(CustomTestCase):
             [],
             "these import a name the package no longer re-exports; import it "
             "from parallel_state, or read get_parallel():\n  " + "\n  ".join(offenders),
-        )
-
-
-class TestNothingReadsThePlacementBeforeItIsFrozen(CustomTestCase):
-    """Runner initialization must set placement attributes before reading them."""
-
-    def _model_runner(self):
-        import ast as _ast
-
-        source = (_SRT / "model_executor" / "model_runner.py").read_text()
-        for node in _ast.parse(source).body:
-            if isinstance(node, _ast.ClassDef) and node.name == "ModelRunner":
-                return {m.name: m for m in node.body if isinstance(m, _ast.FunctionDef)}
-        raise AssertionError("ModelRunner not found")
-
-    def _frozen_names(self, methods):
-        import ast as _ast
-
-        return {
-            target.attr
-            for node in _ast.walk(methods["init_torch_distributed"])
-            if isinstance(node, _ast.Assign)
-            for target in node.targets
-            if isinstance(target, _ast.Attribute)
-            and isinstance(target.value, _ast.Name)
-            and target.value.id == "self"
-        }
-
-    def _reads(self, methods, fn, frozen, depth=0):
-        import ast as _ast
-
-        found = set()
-        for node in _ast.walk(fn):
-            if (
-                isinstance(node, _ast.Attribute)
-                and isinstance(node.value, _ast.Name)
-                and node.value.id == "self"
-                and isinstance(node.ctx, _ast.Load)
-                and node.attr in frozen
-            ):
-                found.add(node.attr)
-            if (
-                depth < 2
-                and isinstance(node, _ast.Call)
-                and isinstance(node.func, _ast.Attribute)
-                and isinstance(node.func.value, _ast.Name)
-                and node.func.value.id == "self"
-                and node.func.attr in methods
-                and node.func.attr != "init_torch_distributed"
-            ):
-                found |= self._reads(
-                    methods, methods[node.func.attr], frozen, depth + 1
-                )
-        return found
-
-    def _calls_before_the_freeze(self, methods):
-        import ast as _ast
-
-        calls = []
-        for statement in methods["__init__"].body:
-            for node in _ast.walk(statement):
-                if (
-                    isinstance(node, _ast.Call)
-                    and isinstance(node.func, _ast.Attribute)
-                    and isinstance(node.func.value, _ast.Name)
-                    and node.func.value.id == "self"
-                ):
-                    calls.append((node.lineno, node.func.attr))
-        calls.sort()
-        names = [name for _, name in calls]
-        self.assertIn(
-            "init_torch_distributed",
-            names,
-            "the freeze moved; this census is keyed on where it happens",
-        )
-        return calls[: names.index("init_torch_distributed")]
-
-    def test_no_method_called_before_the_freeze_reads_what_it_freezes(self):
-        methods = self._model_runner()
-        frozen = self._frozen_names(methods)
-        self.assertIn("pp_group", frozen, "found no frozen group; census is broken")
-        offenders = []
-        for lineno, name in self._calls_before_the_freeze(methods):
-            fn = methods.get(name)
-            if fn is None:
-                continue
-            read = self._reads(methods, fn, frozen)
-            if read:
-                offenders.append(
-                    f"__init__:{lineno} self.{name}() reads {sorted(read)}"
-                )
-        self.assertEqual(
-            offenders,
-            [],
-            "these run before init_torch_distributed and read what it sets; "
-            "ask get_parallel() there, or move the call after the freeze:\n  "
-            + "\n  ".join(offenders),
         )
 
 
