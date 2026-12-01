@@ -124,16 +124,6 @@ def _verify(batch):
 
 
 class TestFirstRowOnlyAccept(CustomTestCase):
-    def _verify(self, first_row_only):
-        verify = VerifyStep(
-            batch=None,
-            facts=SamplingFacts(custom_logit_processor=True),
-            watermark=None,
-            watermark_full_mask=True,
-        )
-        verify.first_row_only_indices = torch.tensor(first_row_only)
-        return verify
-
     def test_first_row_only_chain_commits_one_token_and_counts_the_uncut_accept(self):
         """Request 0 accepted 2 drafts and was cut to one token, request 1 accepted
         none, request 2 is not first-row-only."""
@@ -145,9 +135,7 @@ class TestFirstRowOnlyAccept(CustomTestCase):
             new_seq_lens=torch.tensor([13, 21, 33]),
             out_tokens=torch.tensor([[21, 22, 23], [31, 0, 0], [41, 42, 43]]),
         )
-        self._verify([0, 1]).restrict_chain_accept_to_first_row(
-            accept, prefix_lens=torch.tensor([10, 20, 30])
-        )
+        accept.restrict_to_first_row(torch.tensor([0, 1]))
         self.assertEqual(accept.commit_lens.tolist(), [1, 1, 3])
         self.assertEqual(accept.commit_lens.dtype, torch.int32)
         self.assertEqual(accept.bonus.tolist(), [21, 31, 43])
@@ -231,7 +219,7 @@ class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
                 )
                 verify = _verify(batch)
                 verify_input = _verify_input(layout, kind=kind, bs=2)
-                result = verify.run(
+                logits, info = verify.adjust(
                     logits_output,
                     draft_tokens=verify_input.draft_token.reshape(
                         -1, verify_input.draft_token_num
@@ -239,14 +227,18 @@ class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
                     tree=verify_input,
                     host_tree=_host_tree(layout, 2),
                     barrier=None,
-                    accept_core=lambda logits, info: accept_draft_tree(
-                        verify,
+                )
+                result = verify.commit(
+                    accept_draft_tree(
+                        batch,
                         logits,
                         info,
+                        watermark=False,
                         verify_input=verify_input,
                         logits_output=logits_output,
                         speculative_runtime_hooks=None,
                     ),
+                    logits_output=logits_output,
                 )
                 tokens = result.accept_tokens()
                 self.assertEqual(
