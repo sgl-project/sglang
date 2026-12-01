@@ -462,6 +462,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             acceptance_estimator=self._acceptance_estimator,
         )
         self._verify_epilogue = None
+        self._verify_epilogue_kwargs: Optional[dict] = None
         self._deferred_draft_kv: Optional[DeferredDraftKVStore] = None
         self._sampling_accept_graph: Optional[DsparkSamplingAcceptGraph] = None
         # Counter-based draws from the server seed: every TP rank draws the same coins,
@@ -515,9 +516,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 kv_injector=self._kv_injector,
                 target_model=self.model_runner.model,
             )
-            self._verify_epilogue = DsparkVerifyEpilogue(
-                max_bs=max_bs,
-                verify_num_draft_tokens=self.verify_num_draft_tokens,
+            self._verify_epilogue_kwargs = dict(
                 device=self.device,
                 tp_sync=self._tp_sync,
                 simulated_num_correct_drafts=self._simulated_num_correct_drafts,
@@ -548,6 +547,11 @@ class DSparkWorkerV2(BaseSpecWorker):
                         else None
                     ),
                 ),
+            )
+            self._verify_epilogue = DsparkVerifyEpilogue(
+                max_bs=max_bs,
+                verify_num_draft_tokens=self.verify_num_draft_tokens,
+                **self._verify_epilogue_kwargs,
             )
             if (
                 envs.SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH.get()
