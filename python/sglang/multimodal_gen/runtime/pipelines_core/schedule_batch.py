@@ -309,6 +309,12 @@ class Req:
 
         object.__setattr__(self, name, value)
 
+    def allows_dynamic_batching(self, mode: str) -> bool:
+        if self.sampling_params is None:
+            return False
+        preference = self.sampling_params.allow_dynamic_batching
+        return mode == "dynamic" if preference is None else preference
+
     @property
     def batch_size(self):
         # Determine batch size
@@ -425,8 +431,13 @@ class Req:
      embedded_guidance_scale: {server_args.pipeline_config.embedded_cfg_scale}
                     n_tokens: {self.n_tokens}
                   flow_shift: {effective_flow_shift}
-                 save_output: {self.save_output}
-        """  # type: ignore[attr-defined]
+                 save_output: {self.save_output}"""  # type: ignore[attr-defined]
+        if server_args.log_requests:
+            from sglang.multimodal_gen.runtime.utils.request_logger import (
+                sampling_log_details,
+            )
+
+            debug_str += sampling_log_details(self, server_args)
         logger.info(debug_str)
 
 
