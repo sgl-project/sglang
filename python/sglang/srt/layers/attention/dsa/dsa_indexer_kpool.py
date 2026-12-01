@@ -32,7 +32,14 @@ from sglang.srt.layers.attention.mqa_logits_utils import (
 from sglang.srt.layers.layernorm import LayerNorm
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
-from sglang.srt.utils import ceil_align, is_cuda, is_gfx1250_supported, is_hip, is_npu
+from sglang.srt.utils import (
+    ceil_align,
+    is_cuda,
+    is_gfx95_supported,
+    is_gfx1250_supported,
+    is_hip,
+    is_npu,
+)
 
 if is_cuda():
     try:
@@ -45,6 +52,10 @@ if is_npu():
         import custom_ops  # noqa: F401
     except ImportError:
         pass
+
+_is_gfx95_supported = is_gfx95_supported()
+if _is_gfx95_supported:
+    from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
@@ -1071,21 +1082,25 @@ class IndexerKPool(MultiPlatformOp):
                     "artifacts present in the image."
                 )
             from sglang.kernels.ops.attention.dsa import aiter_paged_mqa_logits
-            from sglang.kernels.ops.attention.dsa.paged_mqa_logits import (
-                GROUPED_SCHEDULE_WAVES_PER_EU,
-            )
-            from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 
             mqa_seqlens, mqa_block_tables, mqa_next_n = (
                 self._kpool_verify_next_n_layout(
                     forward_batch, metadata, pool_seqlens, pool_block_tables, n_real
                 )
             )
+            mqa_schedule, mqa_waves_per_eu = None, None
             # gfx950 MTP verify: split each request's keys by its real length and
             # keep the draft rows of one key range on one die
-            mqa_schedule = dsa_indexer_hip.grouped_logits_persistent_schedule(
-                forward_batch, layer_id, mqa_seqlens, pool_max_seq_len, mqa_next_n
-            )
+            if _is_gfx95_supported:
+                mqa_schedule, mqa_waves_per_eu = (
+                    dsa_indexer_hip.grouped_logits_persistent_schedule(
+                        forward_batch,
+                        layer_id,
+                        mqa_seqlens,
+                        pool_max_seq_len,
+                        mqa_next_n,
+                    )
+                )
             logits = aiter_paged_mqa_logits(
                 q_fp8,
                 kv_cache_fp8,
@@ -1097,9 +1112,7 @@ class IndexerKPool(MultiPlatformOp):
                 kv_block_size=block_kv,
                 persistent_schedule=mqa_schedule,
                 next_n=mqa_next_n,
-                waves_per_eu=(
-                    None if mqa_schedule is None else GROUPED_SCHEDULE_WAVES_PER_EU
-                ),
+                waves_per_eu=mqa_waves_per_eu,
             )
         elif use_tilelang_paged_mqa:
             from sglang.kernels.ops.attention.dsa.tilelang_kernel import (

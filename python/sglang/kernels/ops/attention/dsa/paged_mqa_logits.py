@@ -158,24 +158,44 @@ def aiter_paged_mqa_logits_persistent_schedule(
     )
 
 
-# gfx950 hands workgroup i to die (XCD) i % 8.
+# gfx950 (MI355X): 256 CUs; workgroup i runs on die (XCD) i % 8.
+_GFX950_CUS = 256
 _GFX950_DIES = 8
-# Key ranges in the grouped work table: two resident rounds of the MI355X's 256 CUs
-# at 4 workgroups per CU and 6 draft rows per range, rounded up to whole dies.
-_GROUPED_SCHEDULE_SLOTS = 344
-# The grouped table is measured for 6 draft rows per request and up to 80 requests.
-GROUPED_SCHEDULE_NEXT_N = 6
-GROUPED_SCHEDULE_MAX_REQUESTS = 80
-# Workgroups per CU that the grouped table is sized and measured for.
-GROUPED_SCHEDULE_WAVES_PER_EU = 4
+# The grouped work table is measured for 6 draft rows per request, up to 80
+# requests, launched at 4 workgroups per CU.
+_GROUPED_SCHEDULE_NEXT_N = 6
+_GROUPED_SCHEDULE_MAX_REQUESTS = 80
+_GROUPED_SCHEDULE_WAVES_PER_EU = 4
+# Resident rounds of workgroups that the table's key ranges fill.
+_GROUPED_SCHEDULE_ROUNDS = 2
+
+
+def can_use_aiter_paged_mqa_logits_grouped_schedule(
+    num_requests: int, next_n: int
+) -> bool:
+    """Whether a gfx950 ``next_n`` batch is in the grouped work table's measured
+    cells; other batches keep aiter's even split."""
+    return (
+        next_n == _GROUPED_SCHEDULE_NEXT_N
+        and num_requests <= _GROUPED_SCHEDULE_MAX_REQUESTS
+    )
+
+
+def _grouped_schedule_slots(next_n: int) -> int:
+    """Key ranges in the grouped work table: its resident rounds of workgroups at
+    ``next_n`` rows per range, rounded up to whole dies."""
+    workgroups = _GROUPED_SCHEDULE_ROUNDS * _GFX950_CUS * _GROUPED_SCHEDULE_WAVES_PER_EU
+    return -(-workgroups // (next_n * _GFX950_DIES)) * _GFX950_DIES
 
 
 def aiter_paged_mqa_logits_grouped_schedule(
     request_lens: torch.Tensor, max_seq_len: int, next_n: int
-) -> torch.Tensor:
-    """Work table for ``aiter_paged_mqa_logits`` with ``next_n > 1`` (gfx950): each
-    request's keys are split by its real length, and the ``next_n`` rows that score
-    one key range run on one die, where they read the same index-K pages.
+) -> tuple[torch.Tensor, int]:
+    """Work table for ``aiter_paged_mqa_logits`` with ``next_n > 1`` (gfx950), and the
+    ``waves_per_eu`` to launch it with: each request's keys are split by its real
+    length, and the ``next_n`` rows that score one key range run on one die, where
+    they read the same index-K pages. Call it where
+    ``can_use_aiter_paged_mqa_logits_grouped_schedule`` holds.
 
     aiter's builder balances the ranges but lays the table out range by range, which
     puts the rows of a range on ``next_n`` different dies; the table is regrouped
@@ -184,7 +204,7 @@ def aiter_paged_mqa_logits_grouped_schedule(
         deepgemm_fp8_paged_mqa_logits_persistent_schedule,
     )
 
-    slots = _GROUPED_SCHEDULE_SLOTS
+    slots = _grouped_schedule_slots(next_n)
     table = deepgemm_fp8_paged_mqa_logits_persistent_schedule(
         request_lens.shape[0],
         next_n,
@@ -193,12 +213,13 @@ def aiter_paged_mqa_logits_grouped_schedule(
         NumCTAs=slots * next_n,
     )
     # entry [range, row] moves to workgroup ((range // 8) * next_n + row) * 8 + range % 8
-    return (
+    table = (
         table.view(slots // _GFX950_DIES, _GFX950_DIES, next_n, 4)
         .transpose(1, 2)
         .contiguous()
         .view(-1, 4)
     )
+    return table, _GROUPED_SCHEDULE_WAVES_PER_EU
 
 
 def aiter_paged_mqa_logits_verify(

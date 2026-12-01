@@ -12,10 +12,7 @@ from sglang.kernels.ops.attention.dsa import (
     aiter_paged_mqa_logits_grouped_schedule,
     aiter_paged_mqa_logits_persistent_schedule,
     aiter_paged_mqa_logits_verify,
-)
-from sglang.kernels.ops.attention.dsa.paged_mqa_logits import (
-    GROUPED_SCHEDULE_MAX_REQUESTS,
-    GROUPED_SCHEDULE_NEXT_N,
+    can_use_aiter_paged_mqa_logits_grouped_schedule,
 )
 from sglang.kernels.ops.attention.fla.layernorm_gated import rms_norm_gated
 from sglang.srt.layers.dcp.layout import get_dcp_lens
@@ -34,14 +31,14 @@ class _PerForwardMemo:
     def __init__(self) -> None:
         self._key: Optional[Tuple[Any, ...]] = None
         self._last_layer_id = -1
-        self._value: Optional[torch.Tensor] = None
+        self._value: Any = None
 
     def get(
         self,
         key: Tuple[Any, ...],
         layer_id: int,
-        compute: Callable[[], torch.Tensor],
-    ) -> torch.Tensor:
+        compute: Callable[[], Any],
+    ) -> Any:
         if key != self._key or layer_id <= self._last_layer_id:
             self._key = key
             self._value = compute()
@@ -60,7 +57,7 @@ _fp4_query_starts = _PerForwardMemo()
 # Generic paged-logits path: per-row work table balanced over the real lengths.
 _paged_logits_schedule = _PerForwardMemo()
 # Grouped verify rows (next_n per request): work table balanced over the real
-# lengths, with the rows of one key range on one die.
+# lengths, with the rows of one key range on one die, and its workgroups per CU.
 _grouped_logits_schedule = _PerForwardMemo()
 
 
@@ -117,16 +114,14 @@ def grouped_logits_persistent_schedule(
     request_lens: torch.Tensor,
     max_seq_len: int,
     next_n: int,
-) -> Optional[torch.Tensor]:
-    """The work table for target-verify logits scored next_n rows per request, shared
-    by the forward's layers, or None outside its measured cells (gfx950, 6 draft rows
-    per request, up to 80 requests), which keep aiter's even split."""
-    if (
-        not _is_gfx95
-        or next_n != GROUPED_SCHEDULE_NEXT_N
-        or request_lens.shape[0] > GROUPED_SCHEDULE_MAX_REQUESTS
+) -> Tuple[Optional[torch.Tensor], Optional[int]]:
+    """The work table for target-verify logits scored next_n rows per request and the
+    workgroups per CU to launch it with, shared by the forward's layers; (None, None)
+    outside the table's measured cells, which keep aiter's even split."""
+    if not can_use_aiter_paged_mqa_logits_grouped_schedule(
+        request_lens.shape[0], next_n
     ):
-        return None
+        return None, None
     return _grouped_logits_schedule.get(
         key=(
             id(forward_batch),

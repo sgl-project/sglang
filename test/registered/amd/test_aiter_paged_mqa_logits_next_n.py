@@ -5,7 +5,10 @@ import unittest
 
 import torch
 
-from sglang.kernels.ops.attention.dsa import aiter_paged_mqa_logits
+from sglang.kernels.ops.attention.dsa import (
+    aiter_paged_mqa_logits,
+    can_use_aiter_paged_mqa_logits_grouped_schedule,
+)
 from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 from sglang.srt.utils import is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
@@ -112,12 +115,15 @@ class TestAiterPagedMqaLogitsNextN(CustomTestCase):
         ctx_lens = torch.zeros(bs, dtype=torch.int32, device="cuda")
 
         def score(forward_batch=None, layer_id=0):
-            schedule = None
+            schedule, waves_per_eu = None, None
             if forward_batch is not None:
-                schedule = dsa_indexer_hip.grouped_logits_persistent_schedule(
-                    forward_batch, layer_id, ctx_lens, max_seq_len, NEXT_N
+                schedule, waves_per_eu = (
+                    dsa_indexer_hip.grouped_logits_persistent_schedule(
+                        forward_batch, layer_id, ctx_lens, max_seq_len, NEXT_N
+                    )
                 )
                 self.assertIsNotNone(schedule)
+                self.assertIsNotNone(waves_per_eu)
             return aiter_paged_mqa_logits(
                 q_fp8,
                 kv_cache,
@@ -129,7 +135,7 @@ class TestAiterPagedMqaLogitsNextN(CustomTestCase):
                 kv_block_size=BLOCK_KV,
                 persistent_schedule=schedule,
                 next_n=NEXT_N,
-                waves_per_eu=None if schedule is None else 4,
+                waves_per_eu=waves_per_eu,
             )
 
         def assert_same(got, want, lens, what):
@@ -142,32 +148,41 @@ class TestAiterPagedMqaLogitsNextN(CustomTestCase):
 
         forward_batch = types.SimpleNamespace()
         # other draft widths and larger batches keep aiter's even split
-        self.assertIsNone(
+        self.assertFalse(
+            can_use_aiter_paged_mqa_logits_grouped_schedule(bs, NEXT_N - 2)
+        )
+        self.assertFalse(can_use_aiter_paged_mqa_logits_grouped_schedule(81, NEXT_N))
+        self.assertTrue(can_use_aiter_paged_mqa_logits_grouped_schedule(80, NEXT_N))
+        self.assertEqual(
             dsa_indexer_hip.grouped_logits_persistent_schedule(
                 forward_batch, 0, ctx_lens, max_seq_len, NEXT_N - 2
-            )
+            ),
+            (None, None),
         )
-        self.assertIsNone(
+        self.assertEqual(
             dsa_indexer_hip.grouped_logits_persistent_schedule(
                 forward_batch, 0, ctx_lens.repeat(11), max_seq_len, NEXT_N
-            )
+            ),
+            (None, None),
         )
 
         ctx_lens.copy_(torch.tensor(cases[0], dtype=torch.int32))
         # one table per forward: later layers reuse it, the next forward rebuilds it
-        first = dsa_indexer_hip.grouped_logits_persistent_schedule(
+        first, _ = dsa_indexer_hip.grouped_logits_persistent_schedule(
             forward_batch, 0, ctx_lens, max_seq_len, NEXT_N
         )
+        # 344 key ranges of 6 rows: two resident rounds of 256 CUs at 4 workgroups per CU
+        self.assertEqual(tuple(first.shape), (344 * NEXT_N, 4))
         self.assertIs(
             dsa_indexer_hip.grouped_logits_persistent_schedule(
                 forward_batch, 1, ctx_lens, max_seq_len, NEXT_N
-            ),
+            )[0],
             first,
         )
         self.assertIsNot(
             dsa_indexer_hip.grouped_logits_persistent_schedule(
                 forward_batch, 0, ctx_lens, max_seq_len, NEXT_N
-            ),
+            )[0],
             first,
         )
 
