@@ -127,6 +127,59 @@ impl SupernodeBalance {
     const DEFAULT_TRANSFER_COST_RATIO: f64 = 0.20;
     /// Ignore tiny remote deltas whose RPC/setup overhead outweighs recompute.
     const MIN_REMOTE_TOKENS: u64 = 4_096;
+    /// Number of leading tokens hashed to assign a deterministic cold-miss home GPU.
+    const PREFIX_HOME_TOKENS: usize = 256;
+    /// Maximum extra in-flight/queued requests tolerated before a cold-miss escapes home.
+    const HOME_AHEAD_SLACK: u64 = 4;
+
+    fn prefix_home_key(request: &PickRequest<'_>) -> Option<u64> {
+        let tokens = request.token_ids.filter(|t| !t.is_empty())?;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            *h ^= 0xff;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(
+            &mut h,
+            request
+                .cache_namespace
+                .cache_salt
+                .as_deref()
+                .unwrap_or("")
+                .as_bytes(),
+        );
+        mix(
+            &mut h,
+            request
+                .cache_namespace
+                .lora_name
+                .as_deref()
+                .unwrap_or("")
+                .as_bytes(),
+        );
+        for &tok in tokens.iter().take(Self::PREFIX_HOME_TOKENS) {
+            mix(&mut h, &tok.to_le_bytes());
+        }
+        Some(h)
+    }
+
+    fn rendezvous_weight(prefix_key: u64, url: &str) -> u64 {
+        let mut h = prefix_key;
+        for &b in url.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // SplitMix64 finalizer for uniform worker distribution.
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    }
 
     pub(super) fn from_env() -> Result<Self, PickError> {
         let invalid =
@@ -202,6 +255,76 @@ impl SupernodeBalance {
             .map(|(_, engine)| engine.url.clone())
     }
 
+    /// Deterministic prefix-home placement for cold/evicted misses
+    /// (`affinity.is_none()`) among supernode workers, consolidating related
+    /// turns on one home GPU unless it is slot-full or noticeably busier than
+    /// the lightest peer.
+    fn pick_cold_home(
+        all_engines: &[Arc<Worker>],
+        candidates: &[Arc<Worker>],
+        uncached: &HashMap<&str, u64>,
+        request: &PickRequest<'_>,
+        load: &EngineReportedLoadSnapshot,
+    ) -> Option<SupernodeDecision> {
+        if !candidates.iter().any(|w| w.supernode_domain().is_some()) {
+            return None;
+        }
+        let prefix_key = Self::prefix_home_key(request)?;
+        let input = request.input_tokens;
+        let mut observed = Vec::with_capacity(candidates.len());
+        for engine in candidates {
+            let obs = EngineObservation::observe(engine, load)?;
+            let work = request
+                .total_input_tokens
+                .saturating_sub(Self::cached_tokens(uncached, engine, input));
+            observed.push((engine, obs, work));
+        }
+        let &(best_engine, best_obs, best_work) = observed.iter().min_by(|(le, lo, lw), (re, ro, rw)| {
+            (
+                !lo.has_open_slot(),
+                lo.pending_prefill.saturating_add(*lw),
+                lo.ahead,
+                lo.total_tokens,
+                &le.id.0,
+            )
+                .cmp(&(
+                    !ro.has_open_slot(),
+                    ro.pending_prefill.saturating_add(*rw),
+                    ro.ahead,
+                    ro.total_tokens,
+                    &re.id.0,
+                ))
+        })?;
+        let &(home_engine, home_obs, home_work) = observed.iter().max_by(|(le, _, _), (re, _, _)| {
+            Self::rendezvous_weight(prefix_key, &le.url)
+                .cmp(&Self::rendezvous_weight(prefix_key, &re.url))
+                .then_with(|| re.id.0.cmp(&le.id.0))
+        })?;
+        let stay_home = (home_obs.has_open_slot() || !best_obs.has_open_slot())
+            && home_obs.ahead <= best_obs.ahead.saturating_add(Self::HOME_AHEAD_SLACK);
+        let (chosen, prefill_work, escaped_home) = if stay_home {
+            (home_engine, home_work, None)
+        } else {
+            (best_engine, best_work, Some(home_engine))
+        };
+        let peer_hint = Self::peer_hint_for(all_engines, chosen, uncached, input).or_else(|| {
+            let home = escaped_home?;
+            let same_domain = chosen.supernode_domain().is_some()
+                && chosen.supernode_domain() == home.supernode_domain();
+            (same_domain && home.id != chosen.id).then(|| home.url.clone())
+        });
+        Some(SupernodeDecision {
+            pick: Pick {
+                engine: Arc::clone(chosen),
+                reason: "no_cache_candidate",
+            },
+            plan: SupernodePrefillPlan {
+                peer_hint,
+                prefill_work,
+            },
+        })
+    }
+
     pub(super) fn pick(
         &self,
         config: &AffinityConfig,
@@ -215,7 +338,11 @@ impl SupernodeBalance {
         let input = request.input_tokens;
         let sources_by_domain = Self::best_source_by_domain(all_engines, uncached, input);
         if sources_by_domain.is_empty() {
-            return None;
+            return if affinity.is_none() {
+                Self::pick_cold_home(all_engines, candidates, uncached, request, load)
+            } else {
+                None
+            };
         }
 
         let owner_state = match affinity {
@@ -269,7 +396,13 @@ impl SupernodeBalance {
             }
         }
 
-        let best_peer = peer_plans.into_iter().min_by(|a, b| a.cmp_rank(b))?;
+        let Some(best_peer) = peer_plans.into_iter().min_by(|a, b| a.cmp_rank(b)) else {
+            return if affinity.is_none() {
+                Self::pick_cold_home(all_engines, candidates, uncached, request, load)
+            } else {
+                None
+            };
+        };
         // If an open cross-domain/non-peer candidate already beats the best
         // same-domain peer even without NVLink pull, defer to ordinary
         // affinity/fallback so the request can spill across domains cleanly.
@@ -553,20 +686,70 @@ mod tests {
             .fallback_plan(&all, &plain_b, &uncached, req.input_tokens, 100_000)
             .is_none());
 
-        // Supernode workers on a cold miss (empty uncached) also defer to PowerOfTwo.
+        // Supernode workers on a cold miss without token_ids defer to PowerOfTwo,
+        // while with token_ids they consolidate on a deterministic prefix-home GPU
+        // and escape with same-domain home peer_hint when home is overloaded.
         let s0 = worker("s0", Some("node0"));
         let s1 = worker("s1", Some("node0"));
-        let super_all = vec![Arc::clone(&s0), Arc::clone(&s1)];
+        let s2 = worker("s2", Some("node0"));
+        let super_all = vec![Arc::clone(&s0), Arc::clone(&s1), Arc::clone(&s2)];
         let empty = HashMap::new();
         let super_snap = EngineReportedLoadSnapshot::from_native_cache_workers(
             2,
             HashMap::from([
-                (s0.url.clone(), load_entry(0, 0, 0, 100_000, 100_000, 5_000_000, 16)),
-                (s1.url.clone(), load_entry(0, 0, 0, 100_000, 100_000, 5_000_000, 16)),
+                (s0.url.clone(), load_entry(4, 0, 0, 100_000, 100_000, 5_000_000, 16)),
+                (s1.url.clone(), load_entry(4, 0, 0, 100_000, 100_000, 5_000_000, 16)),
+                (s2.url.clone(), load_entry(4, 0, 0, 100_000, 100_000, 5_000_000, 16)),
             ]),
         );
         assert!(sb
             .pick(&cfg(), &super_all, None, &super_all, &empty, &req, &super_snap)
             .is_none());
+
+        let tokens: Vec<u32> = (100..400).collect();
+        let mut cold_req = PickRequest::new(&model, Stage::Plain, 100_000);
+        cold_req.token_ids = Some(&tokens);
+        let home_pick = sb
+            .pick(&cfg(), &super_all, None, &super_all, &empty, &cold_req, &super_snap)
+            .unwrap();
+        assert_eq!(home_pick.pick.reason, "no_cache_candidate");
+        let home_url = home_pick.pick.engine.url.clone();
+
+        // Mild extra load (+2 <= HOME_AHEAD_SLACK) still stays on home.
+        let mild_snap = EngineReportedLoadSnapshot::from_native_cache_workers(
+            3,
+            super_all
+                .iter()
+                .map(|w| {
+                    let running = if w.url == home_url { 6 } else { 4 };
+                    (w.url.clone(), load_entry(running, 0, 0, 100_000, 100_000, 5_000_000, 16))
+                })
+                .collect(),
+        );
+        let stay_pick = sb
+            .pick(&cfg(), &super_all, None, &super_all, &empty, &cold_req, &mild_snap)
+            .unwrap();
+        assert_eq!(stay_pick.pick.engine.url, home_url);
+
+        // Slot-full home escapes to an open peer and carries home as peer_hint.
+        let hot_snap = EngineReportedLoadSnapshot::from_native_cache_workers(
+            4,
+            super_all
+                .iter()
+                .map(|w| {
+                    let entry = if w.url == home_url {
+                        load_entry(16, 2, 10_000, 100_000, 100_000, 5_000_000, 16)
+                    } else {
+                        load_entry(4, 0, 0, 100_000, 100_000, 5_000_000, 16)
+                    };
+                    (w.url.clone(), entry)
+                })
+                .collect(),
+        );
+        let escape_pick = sb
+            .pick(&cfg(), &super_all, None, &super_all, &empty, &cold_req, &hot_snap)
+            .unwrap();
+        assert_ne!(escape_pick.pick.engine.url, home_url);
+        assert_eq!(escape_pick.plan.peer_hint.as_deref(), Some(home_url.as_str()));
     }
 }
