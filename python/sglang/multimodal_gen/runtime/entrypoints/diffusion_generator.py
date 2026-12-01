@@ -61,6 +61,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import GREEN, RESET, init
 from sglang.multimodal_gen.runtime.warmup.server import (
     run_sync_client_warmup,
     should_run_explicit_client_warmup,
+    should_run_synthetic_server_warmup,
 )
 
 logger = init_logger(__name__)
@@ -208,7 +209,10 @@ class DiffGenerator:
         return processes
 
     def _run_client_warmup_if_needed(self) -> None:
-        if not should_run_explicit_client_warmup(self.server_args):
+        if not (
+            should_run_explicit_client_warmup(self.server_args)
+            or should_run_synthetic_server_warmup(self.server_args)
+        ):
             return
 
         run_sync_client_warmup(
