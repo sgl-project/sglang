@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -12,6 +13,23 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
+
+
+@lru_cache
+def _make_score_mod(cap: float | None, method: str, device: torch.device):
+    if cap is None or cap <= 0:
+        return None
+    if method != "tanh":
+        raise ValueError(f"Unsupported logit capping method: {method}")
+
+    # A captured Python float can introduce item() inside a dynamic FlexAttention
+    # score subgraph. Capture a device scalar once per cap and device instead.
+    cap_tensor = torch.tensor(cap, dtype=torch.float32, device=device)
+
+    def softcap(score, batch, head, q_idx, kv_idx):
+        return cap_tensor * torch.tanh(score / cap_tensor)
+
+    return softcap
 
 
 class TorchFlexAttnBackend(AttentionBackend):
@@ -92,6 +110,7 @@ class TorchFlexAttnBackend(AttentionBackend):
         scaling=None,
         enable_gqa=False,
         causal=False,
+        score_mod=None,
     ):
         """Run the extend forward by using torch flex attention op.
 
@@ -157,6 +176,7 @@ class TorchFlexAttnBackend(AttentionBackend):
                     per_req_value.unsqueeze(0),
                     block_mask=self.extend_block_masks[seq_idx],
                     scale=scaling,
+                    score_mod=score_mod,
                     enable_gqa=enable_gqa,
                 )
                 .squeeze(0)
@@ -180,6 +200,7 @@ class TorchFlexAttnBackend(AttentionBackend):
         scaling=None,
         enable_gqa=False,
         causal=False,
+        score_mod=None,
     ):
         """Run the decode forward by using torch flex attention op.
 
@@ -228,6 +249,7 @@ class TorchFlexAttnBackend(AttentionBackend):
                     per_req_value.unsqueeze(0),
                     block_mask=self.decode_block_masks[seq_idx],
                     scale=scaling,
+                    score_mod=score_mod,
                     enable_gqa=enable_gqa,
                 )
                 .squeeze(0)
@@ -280,6 +302,9 @@ class TorchFlexAttnBackend(AttentionBackend):
             forward_batch.extend_prefix_lens,
             forward_batch.extend_seq_lens,
             scaling=layer.scaling,
+            score_mod=_make_score_mod(
+                layer.logit_cap, layer.logit_capping_method, q.device
+            ),
             enable_gqa=use_gqa,
             causal=causal,
         )
@@ -321,6 +346,9 @@ class TorchFlexAttnBackend(AttentionBackend):
             forward_batch.req_pool_indices,
             forward_batch.seq_lens,
             scaling=layer.scaling,
+            score_mod=_make_score_mod(
+                layer.logit_cap, layer.logit_capping_method, q.device
+            ),
             enable_gqa=use_gqa,
             causal=False,
         )

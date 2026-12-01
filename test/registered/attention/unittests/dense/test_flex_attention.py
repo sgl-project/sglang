@@ -56,6 +56,24 @@ class TestFlexDenseAttentionBackendCorrectness(CustomTestCase):
             with self.subTest(case=case.name, backend=case.backend):
                 run_dense_attention_case(self, case)
 
+    def test_logit_softcap(self):
+        for mode in (ForwardMode.EXTEND, ForwardMode.DECODE):
+            with self.subTest(mode=mode):
+                run_dense_attention_case(
+                    self,
+                    DenseAttentionCase(
+                        name="gqa_logit_softcap",
+                        backend="flex_attention",
+                        forward_mode=mode,
+                        num_heads=4,
+                        num_kv_heads=2,
+                        page_size=16,
+                        prefix_lens=(0, 15),
+                        extend_lens=(5, 2) if mode.is_extend() else (),
+                        logit_cap=0.1,
+                    ),
+                )
+
     # Layout-robustness. See dense/test_triton.py for full rationale.
     # Flex attention uses PyTorch flex_attention which builds the mask
     # from logical positions, so it's robust to all non-tidy layouts.
