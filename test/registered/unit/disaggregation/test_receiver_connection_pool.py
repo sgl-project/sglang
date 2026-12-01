@@ -30,12 +30,13 @@ from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
 )
 from sglang.srt.disaggregation.nixl.conn import (
-    KVArgsRegisterInfo as NixlKVArgsRegisterInfo,
-)
-from sglang.srt.disaggregation.nixl.conn import (
     NixlKVManager,
 )
+from sglang.srt.disaggregation.nixl.peer import (
+    KVArgsRegisterInfo as NixlKVArgsRegisterInfo,
+)
 from sglang.test.mori_stub import mori_stub
+from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -191,12 +192,23 @@ class TestReceiverControlMessages(CustomTestCase):
         }
         manager.transport = SimpleNamespace(
             session_id="mooncake-peer",
-            agent_name="nixl-peer",
-            agent_metadata=b"agent-desc",
             engine_key="mori-peer",
             engine_desc_blob=b"engine-desc",
             mem_desc_blobs=lambda keys: [mori_descs[key.kind] for key in keys],
         )
+        if backend == "nixl":
+            # NIXL builds its registration from what its transport exports.
+            attach_nixl_transport(
+                manager,
+                SimpleNamespace(
+                    name="nixl-peer",
+                    get_agent_metadata=lambda: b"agent-desc",
+                    register_memory=lambda descs, mem_type: descs,
+                ),
+                kv=[0x1000],
+                aux=[0x2000],
+                state=[[0x3000]],
+            )
         receiver = CommonKVReceiver(manager, "prefill:8998", 17)
         receiver.required_dst_info_num = 3
         receiver.bootstrap_infos = [
@@ -327,10 +339,12 @@ class TestReceiverControlMessages(CustomTestCase):
                 else:
                     registration_type = MooncakeKVArgsRegisterInfo
                 info = registration_type.from_zmq(frames)
-                self.assertEqual(info.dst_aux_item_lens, [64] if exchange else None)
-                self.assertEqual(info.dst_kv_item_lens, [16])
-                self.assertEqual(info.dst_state_item_lens, [[32]])
-                self.assertTrue(info.dst_draft_rows_dcp_collapsed)
+                # The NIXL registration holds the decode's geometry in its layout.
+                layout = info.layout if backend == "nixl" else info
+                self.assertEqual(layout.dst_aux_item_lens, [64] if exchange else None)
+                self.assertEqual(layout.dst_kv_item_lens, [16])
+                self.assertEqual(layout.dst_state_item_lens, [[32]])
+                self.assertTrue(layout.dst_draft_rows_dcp_collapsed)
                 if backend == "mooncake":
                     self.assertEqual(info.num_draft_entries, 0)
                     # A peer that predates the draft-count field parses None.
@@ -340,7 +354,7 @@ class TestReceiverControlMessages(CustomTestCase):
                     with_draft = registration_type.from_zmq(frames[:-2] + [b"1"])
                     self.assertEqual(with_draft.num_draft_entries, 1)
                 if backend == "nixl":
-                    self.assertEqual(info.dst_state_data_lens, [[512]])
+                    self.assertEqual(layout.dst_state_data_lens, [[512]])
 
     def test_metadata_wire_is_preserved_for_all_peers(self):
         for backend in self.backends:

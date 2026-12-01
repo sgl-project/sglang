@@ -69,7 +69,7 @@ from sglang.srt.speculative.eagle_disaggregation import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
-from sglang.test.nixl_utils import attach_nixl_transport
+from sglang.test.nixl_utils import attach_nixl_transport, nixl_peer_layout
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=23, suite="base-a-test-cpu")
@@ -1706,19 +1706,20 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
             state=prefill.kv_args.state_data_ptrs,
             peers=("decode",),
             peer_state=[dst_ptrs],
+            peer_layout=nixl_peer_layout(
+                dst_attn_tp_size=decode_tp,
+                dst_tp_rank=dst_rank,
+                dst_state_item_lens=[[item_len] * len(dst_ptrs)],
+            ),
         )
         prefill.enable_kv_packing = False
         prefill._prepared_state_plans = {}
         prefill._state_layout_rejections = {}
         handles = list(
             prefill.maybe_send_extra(
-                "decode",
+                prefill.decode_kv_args_table["decode"],
                 [np.array(self.SRC_PAGES, dtype=np.int32)],
-                [dst_ptrs],
                 [self.DST_PAGES],
-                decode_tp,
-                decode_tp_rank=dst_rank,
-                dst_state_item_lens=[[item_len] * len(dst_ptrs)],
             )
         )
         self.assertEqual(len(handles), 1)

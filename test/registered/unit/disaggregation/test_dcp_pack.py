@@ -13,6 +13,7 @@ from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixi
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.nixl_utils import nixl_peer, nixl_peer_layout, nixl_registration
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
@@ -236,9 +237,18 @@ class TestTryDcpPack(CustomTestCase):
         pack_offset = 4 * item_len
         mgr = object.__new__(NixlKVManager)
         mgr.kv_args = SimpleNamespace(kv_data_ptrs=[kv.data_ptr()], num_draft_entries=0)
-        dst = SimpleNamespace(
-            dst_dcp_rank=1, dst_dcp_size=2, dcp_token_item_lens=[item_len]
-        )
+
+        def dst(dcp_size):
+            return nixl_peer(
+                None,
+                nixl_registration(
+                    "decode",
+                    layout=nixl_peer_layout(dst_dcp_rank=1, dst_dcp_size=dcp_size),
+                ),
+                needs_dcp_relayout=True,
+                dcp_token_item_lens=[item_len],
+            )
+
         with (
             patch(
                 "sglang.srt.disaggregation.common.dcp_pack.device_stream_context",
@@ -248,9 +258,8 @@ class TestTryDcpPack(CustomTestCase):
                 "sglang.srt.disaggregation.common.dcp_pack.copy_mla_rows_into_pack"
             ) as copy_mock,
         ):
-            packed = mgr._pack_dcp_rank_once(buf, dst, src, {})
-            dst.dst_dcp_size = 4
-            overflow = mgr._pack_dcp_rank_once(buf, dst, src, {})
+            packed = mgr._pack_dcp_rank_once(buf, dst(2), src, {})
+            overflow = mgr._pack_dcp_rank_once(buf, dst(4), src, {})
 
         self.assertIsNone(overflow)
         gather_stream.synchronize.assert_called_once_with()

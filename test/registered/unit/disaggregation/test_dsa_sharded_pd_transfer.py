@@ -17,6 +17,7 @@ from sglang.srt.disaggregation.nixl.buffers import BufferKeys
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
+from sglang.test.nixl_utils import nixl_peer, nixl_peer_layout, nixl_registration
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -220,16 +221,24 @@ class TestDSANIXLShardedPDTransfer(_FragmentedPagesTestMixin, CustomTestCase):
             state_item_lens=[[_INDEX_PAGE_BYTES] * len(src)],
         )
         mgr._local_keys = BufferKeys.for_buffers([], [], [list(range(len(src)))])
-        peer_keys = BufferKeys.for_buffers([], [], [list(range(len(dst)))])
-        mgr._peers = {"decode": SimpleNamespace(keys=peer_keys)}
+        decode = nixl_peer(
+            None,
+            nixl_registration(
+                "decode",
+                state=[[x.ctypes.data for x in dst]],
+                layout=nixl_peer_layout(
+                    dst_state_item_lens=[[_INDEX_PAGE_BYTES] * len(dst)]
+                ),
+            ),
+        )
         src_by_key = dict(zip(mgr._local_keys.state[0], src))
-        dst_by_key = dict(zip(peer_keys.state[0], dst))
+        dst_by_key = dict(zip(decode.keys.state[0], dst))
         byte_count = 0
 
         # Apply exactly the byte ranges submitted to the transport.
         def transfer_copies(peer, copies):
             nonlocal byte_count
-            self.assertEqual(peer, "decode")
+            self.assertIs(peer, decode)
             for copy in copies:
                 s_buf = src_by_key[copy.src].reshape(-1)
                 d_buf = dst_by_key[copy.dst].reshape(-1)
@@ -241,16 +250,7 @@ class TestDSANIXLShardedPDTransfer(_FragmentedPagesTestMixin, CustomTestCase):
             return [SimpleNamespace(xfer=object(), result=None, error=None)]
 
         mgr._transfer_copies = transfer_copies
-        handles = list(
-            mgr.maybe_send_extra(
-                "decode",
-                [logical],
-                [[x.ctypes.data for x in dst]],
-                [dst_pages],
-                decode_tp_size=1,
-                dst_state_item_lens=[[_INDEX_PAGE_BYTES] * len(dst)],
-            )
-        )
+        handles = list(mgr.maybe_send_extra(decode, [logical], [dst_pages]))
         self.assertEqual(len(handles), int(np.any(logical % size == rank)))
         return byte_count
 
