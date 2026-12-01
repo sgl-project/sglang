@@ -42,3 +42,13 @@ See the [action API](/docs/sglang-diffusion/api/openai_api#action-generation-sgl
     href="/cookbook/vla/Runway/Praxis-1"
   />
 </CardGroup>
+
+## GensPI
+
+<CardGroup cols={2}>
+  <Card
+    title="Motubrain 2.0"
+    mode="card"
+    href="/cookbook/vla/GensPI/Motubrain-2.0"
+  />
+</CardGroup>
