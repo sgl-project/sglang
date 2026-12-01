@@ -602,7 +602,7 @@ Hybrid window attention constraints:
 **Ascend sparse attention (`ascend_sparse_attn`)**
 
 On Linux with Ascend NPUs, install the [NPU software stack](/docs/sglang-diffusion/installation#ascend-npu)
-and a compatible [MindIE-SD](https://gitcode.com/Ascend/MindIE-SD/tree/3.2.0) build exposing
+with CANN >= 9.2.0 and [MindIE-SD 3.3.1](https://pypi.org/project/mindiesd/3.3.1/) exposing
 `sparse_attention` and the native operators for your selected sparse mode.
 Backend loading reports a missing MindIE-SD dependency before model execution.
 
@@ -631,6 +631,10 @@ video-span route requires matching Q/KV blocks, so this adapter defaults
 `block_size` to 256 for those modes. The public sparse API does not forward a
 separate KV block-size override. On A5, MindIE-SD remaps `rf_v2` to `rf_v3` and
 rejects `ada_bsa`.
+
+CANN 9.1.0 has an FP8 sparse-attention block-shape incompatibility: its operator
+requires `[128, 256]`, while the MindIE-SD video-span route requires equal Q/KV
+block sizes. Use CANN >= 9.2.0 for this backend.
 
 The Ascend FA dense route requires the public metadata API from
 [PR #46029](https://github.com/sgl-project/sglang/pull/46029), including for
@@ -1243,22 +1247,26 @@ self-attention. H3 refiners and cross-attention do not inherit its quantized pat
 
 #### Install the optional SDK
 
-Use Linux with an Ascend 950 (A5), the CANN toolkit/operator packages, and a
+Use Linux with an Ascend 950 (A5), CANN >= 9.2.0 toolkit/operator packages, and a
 matching Torch/TorchNPU installation. Activate the Python environment that runs
 SGLang before building: the SDK's native extension uses that environment's Torch
 ABI. Keep the Torch/TorchNPU versions required by your SGLang checkout; the SDK's
-root `requirements.txt` pins Torch/TorchNPU 2.9 and must not replace them.
+root `requirements.txt` specifies Torch/TorchNPU >= 2.9.0 and must not override
+your SGLang environment. The CANN requirement here applies to the MindIE-SD
+quantized and sparse attention backends, not to native Ascend FA.
 
-Install the official [3.2.0 wheel](https://pypi.org/project/mindiesd/3.2.0/#files)
+Install the official [3.3.1 wheel](https://pypi.org/project/mindiesd/3.3.1/#files)
 if its Python, architecture, glibc, and Torch ABI match your environment.
 
 ```bash
-python3 -m pip install --no-deps --only-binary=:all: "mindiesd==3.2.0"
+python3 -m pip install --no-deps --only-binary=:all: "mindiesd==3.3.1"
 ```
 
 `--no-deps` preserves the installed Torch/TorchNPU versions.
 
-If no compatible wheel is available, build the `3.2.0` release in a user-owned directory.
+If no compatible wheel is available, build the pinned `dev` source below in a
+user-owned directory. This commit defaults to version `3.3.1`; it is a development
+snapshot, not a source tag for the PyPI release.
 The example sets `ASCEND_COMPUTE_UNIT=ascend950` for quantized FA on Ascend 950.
 For sparse attention on a supported 910-series device, set `ASCEND_COMPUTE_UNIT`
 to the target chip or leave it unset to use the SDK defaults for your CANN version.
@@ -1266,41 +1274,19 @@ to the target chip or leave it unset to use the SDK defaults for your CANN versi
 ```bash
 # Adjust this path to your CANN installation.
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
-git clone --branch 3.2.0 --depth 1 https://gitcode.com/Ascend/MindIE-SD.git
+git clone --branch dev --single-branch https://gitcode.com/Ascend/MindIE-SD.git
 cd MindIE-SD
-# Release commit: 65bd01133998ab018052fdb6f55dea5a873e584f
+git checkout 66496d0bf1cce8557918c806a8e306b7b56300f3
 python3 -m pip install "setuptools>=65.5" build wheel "cmake<4.1"
 
-# 3.2.0 makes build/vendors read-only before the following AICPU copy.
-# Restore owner write permission between those two build steps.
-python3 - <<'PY'
-from pathlib import Path
-
-path = Path("build/build_ops.sh")
-source = path.read_text(encoding="utf-8")
-marker = "    sync_aicpu_ops_to_transformer_vendor\n"
-assert source.count(marker) == 1
-source = source.replace(
-    marker,
-    '    chmod u+w "${current_script_dir}/vendors"\n' + marker,
-    1,
-)
-path.write_text(source, encoding="utf-8")
-PY
-
-MINDIE_SD_VERSION_OVERRIDE=3.2.0 ASCEND_COMPUTE_UNIT=ascend950 \
+ASCEND_COMPUTE_UNIT=ascend950 \
   python3 -m build --wheel --no-isolation
-python3 -m pip install --no-deps dist/mindiesd-3.2.0-*.whl
+python3 -m pip install --no-deps dist/mindiesd-3.3.1-*.whl
 ```
 
-The release still defaults its package version to `3.1.0`, so the build command
-sets the release version explicitly. The permission workaround addresses the non-root `customize_transformer`
-directory creation failure in the release's
-[build script](https://gitcode.com/Ascend/MindIE-SD/blob/3.2.0/build/build_ops.sh).
-It does not require root or disable operator builds. You also need the CANN
-development toolchain; see the pinned
-[installation guide](https://gitcode.com/Ascend/MindIE-SD/blob/3.2.0/docs/en/installation.md)
-and [build guide](https://gitcode.com/Ascend/MindIE-SD/blob/3.2.0/docs/en/developer_guide/build_guide.md).
+You also need the CANN development toolchain; see the
+[installation guide](https://gitcode.com/Ascend/MindIE-SD/blob/dev/docs/en/installation.md)
+and [build guide](https://gitcode.com/Ascend/MindIE-SD/blob/dev/docs/en/developer_guide/build_guide.md).
 
 | Environment | Validation status |
 | --- | --- |
