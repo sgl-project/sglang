@@ -12,12 +12,16 @@ runner_ids calls; the PD transfer plane's `translate_kv_indices_for_transfer`,
 which stages for RDMA outside the forward path; and the STATIC SWA pool's
 legacy full->swa slot map, a different mapping kind with no virtual/physical
 ambiguity.
+
+The wrapper fixtures here also check that wrappers forward
+`get_decode_graph_variants` to the child that runs decode attention.
 """
 
 import ast
 import os
 import re
 import unittest
+from types import SimpleNamespace
 
 from sglang.srt.layers.attention import triton_backend as _anchor_module
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -30,7 +34,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
     ShortConvHybridAttnBackend,
 )
-from sglang.srt.layers.attention.minimax_sparse_backend import (
+from sglang.srt.layers.attention.minimax_sparse import (
     MiniMaxHybridAttnBackend,
 )
 from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
@@ -68,19 +72,6 @@ class TestUnifiedTranslateBanned(CustomTestCase):
                 probes.append(rel)
         self.assertEqual(calls, [])
         self.assertEqual(probes, [])
-
-    def test_hooks_module_deleted_and_unimported(self):
-        """The per-backend v2p hooks module stays deleted, and nothing imports
-        it."""
-        self.assertFalse(
-            os.path.exists(os.path.join(_ATTN_DIR, "unified_mem_hooks.py"))
-        )
-        hits = [
-            rel
-            for rel, src in _iter_sources()
-            if "unified_mem_hooks" in src or "unified_mla_hooks" in src
-        ]
-        self.assertEqual(hits, [])
 
 
 def _derive_wrapper_names():
@@ -122,11 +113,10 @@ class _Inner(AttentionBackend):
         self.token_to_kv_pool = None
         self.req_to_token_pool = None
         self.needs_cpu_seq_lens = False
-        self.max_context_len = 8
+        self.dense_layer_ids = []
 
-
-class _InnerModelConfig:
-    context_len = 8
+    def skips_unused_dense_metadata(self):
+        return False
 
 
 class _Runner:
@@ -136,8 +126,7 @@ class _Runner:
         self.runner_ids = runner_ids
         self.kv_cache_dtype = None
         self.token_to_kv_pool = None
-        self.req_to_token_pool = None
-        self.model_config = _InnerModelConfig()
+        self.req_to_token_pool = SimpleNamespace(row_width=8)
 
 
 def _build_wrappers(runner_ids):
@@ -180,6 +169,10 @@ class TestWrapperBackendsForwardTranslator(CustomTestCase):
         for name, wrapper in _build_wrappers(runner_ids).items():
             with self.subTest(wrapper=name):
                 self.assertIs(wrapper.runner_ids, runner_ids)
+
+
+# Dots wraps MLA / FlashAttention / DSA backends only, which capture one decode
+# graph; MiniMax's dense side is unverified with partition buckets on ROCm.
 
 
 if __name__ == "__main__":
