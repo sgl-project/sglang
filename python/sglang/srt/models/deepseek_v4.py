@@ -138,7 +138,6 @@ from sglang.srt.managers.mm_utils import (
     pad_mm_tokens,
 )
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE, MultimodalInputs
-from sglang.srt.mem_cache.deepseek_v4_memory_pool import decoder_tail_start_layer
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -4066,7 +4065,7 @@ class DeepseekV4Model(nn.Module):
             assert config.kv_source_layer_ids, (
                 "decoder SWA bounded replay needs kv_source_layer_ids"
             )
-            last_source = decoder_tail_start_layer(config.kv_source_layer_ids)
+            last_source = max(config.kv_source_layer_ids)
             self.tail_writes_source_kv = True
             self.late_layer_start = (
                 last_source if self.tail_writes_source_kv else last_source + 1

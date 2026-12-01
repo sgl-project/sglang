@@ -388,6 +388,15 @@ def branch_checkpoint(
     return None
 
 
+def carry_late_window_floors(reqs: List[Req]) -> List[int]:
+    """Req.late_window_floor per row: the prefix where the request's SWA window
+    last restarted, kept across its later chunks."""
+    for req in reqs:
+        if resets_swa_window(req):
+            req.late_window_floor = req.prefix_len
+    return [req.late_window_floor for req in reqs]
+
+
 @dataclasses.dataclass
 class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     """Store all information of a batch on the scheduler."""
@@ -860,10 +869,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.seq_lens_cpu = seq_lens_cpu
         self.extend_num_tokens = extend_num_tokens
         if hicache_drops_late_swa_rows():
-            for r in reqs:
-                if resets_swa_window(r):
-                    r.late_window_floor = r.prefix_len
-            self.late_window_floors = [r.late_window_floor for r in reqs]
+            self.late_window_floors = carry_late_window_floors(reqs)
 
         if get_exec().features.enable_encoder_swa_bounded_replay:
             for req in reqs:

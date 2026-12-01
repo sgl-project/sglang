@@ -108,12 +108,6 @@ def resolve_compress_state_ring_size(compress_ratio: int) -> int:
     return get_compress_state_ring_size(compress_ratio, num_draft_tokens)
 
 
-def decoder_tail_start_layer(kv_source_layer_ids: Sequence[int]) -> int:
-    """First layer of the decoder SWA bounded replay tail: the last kv-source layer,
-    which writes its compressed KV for every row before running the tail."""
-    return max(kv_source_layer_ids)
-
-
 def collect_sources_by_ratio(
     compression_ratios: Sequence[int], kv_source_layers: Sequence[int], stage: range
 ) -> dict[int, List[int]]:
@@ -2176,7 +2170,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         layer_ids = self.swa_layer_ids()
         if not (hicache_drops_late_swa_rows() and self.kv_source_layers):
             return layer_ids
-        late_layer_start = decoder_tail_start_layer(self.kv_source_layers)
+        # DeepseekV4Model starts the decoder tail at the last kv-source layer.
+        late_layer_start = max(self.kv_source_layers)
         return [layer_id for layer_id in layer_ids if layer_id < late_layer_start]
 
     def _swa_local_layer_id(self, layer_id: int) -> int:

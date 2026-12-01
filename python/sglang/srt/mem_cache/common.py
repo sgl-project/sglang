@@ -44,9 +44,8 @@ logger = logging.getLogger(__name__)
 
 
 def hicache_drops_late_swa_rows() -> bool:
-    """Whether HiCache keeps no SWA rows of the decoder SWA bounded replay tail, which
-    rebuilds its window from each extend. PD decode resumes a restored request with
-    no extend, and encoder replay keeps no SWA in the tree at all."""
+    """Whether HiCache skips the SWA rows the decoder replay tail rebuilds each extend;
+    PD decode resumes with no extend, and encoder replay keeps no SWA in the tree."""
     features = get_exec().features
     return (
         features.enable_decoder_swa_bounded_replay

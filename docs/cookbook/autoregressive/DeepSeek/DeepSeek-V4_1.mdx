@@ -228,7 +228,7 @@ To enable HiCache, open the **HiCache** card in the [Playground above](#playgrou
 
 The Write policy knob controls the GPU → CPU write and defaults to `write_through` (the upstream default): every page is mirrored to the CPU tier as it is written. `write_through_selective` backs up only hot data and `write_back` defers the copy to eviction, trading cache freshness for host-side I/O.
 
-With decoder SWA bounded replay (the default), the CPU tier keeps the sliding-window KV of layers 0–19 only. The late layers, from source layer 20 on, rebuild their window from each prompt's last 128 tokens and never read a cached prefix's, so the same host memory holds about twice as many windows.
+With decoder SWA bounded replay (the default) and no encoder SWA replay, the CPU tier keeps the sliding-window KV of layers 0–19 only. The late layers, from source layer 20 on, rebuild their window from each prompt's last 128 tokens and never read a cached prefix's, so the same host memory holds about twice as many windows.
 
 The card is not offered on MI355X: hierarchical cache has not been validated on ROCm for this model yet.
 

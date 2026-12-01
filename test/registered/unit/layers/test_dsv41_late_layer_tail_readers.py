@@ -17,6 +17,7 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     DeepseekV4AttnBackend,
     late_layer_whole_extend,
 )
+from sglang.srt.managers.schedule_batch import carry_late_window_floors
 from sglang.srt.model_executor import forward_batch_info
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -119,16 +120,38 @@ class TestWholeExtendLayout(CustomTestCase):
         # window would reach back to 1000 or 960, below the hit.
         for whole in (True, False):
             _, _, floor = late_layer_tail_layout(
-                extend_lens_cpu=[40],
-                seq_lens_cpu=[1024 + 64 + 40],
+                extend_lens_cpu=[300, 40],
+                seq_lens_cpu=[1000, 1024 + 64 + 40],
                 tail_len=SWA_WINDOW,
                 device=CPU,
-                whole_extend=[whole],
-                window_floors=[1024],
+                whole_extend=[False, whole],
+                window_floors=[0, 1024],
             )
             torch.testing.assert_close(
-                floor, torch.full((40,), 1024, dtype=torch.int32)
+                floor[:SWA_WINDOW],
+                torch.full((SWA_WINDOW,), 1000 - SWA_WINDOW, dtype=torch.int32),
             )
+            torch.testing.assert_close(
+                floor[SWA_WINDOW:], torch.full((40,), 1024, dtype=torch.int32)
+            )
+
+    def test_window_floor_restarts_with_the_swa_window(self):
+        # A new slot or a retraction moves the floor to the new prefix; a later
+        # chunk keeps the first chunk's.
+        def req(req_pool_idx, is_retracted, prefix_len, late_window_floor):
+            return SimpleNamespace(
+                kv=SimpleNamespace(req_pool_idx=req_pool_idx),
+                is_retracted=is_retracted,
+                prefix_len=prefix_len,
+                late_window_floor=late_window_floor,
+            )
+
+        reqs = [
+            req(None, False, 1024, 0),
+            req(3, False, 1088, 1024),
+            req(5, True, 512, 2048),
+        ]
+        self.assertEqual(carry_late_window_floors(reqs), [1024, 1024, 512])
 
 
 class TestPrefillGraphTailCapacity(CustomTestCase):

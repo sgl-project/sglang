@@ -816,7 +816,7 @@ def build_deepseek_v4_hicache_stack(
         host_swa_layer_ids = tuple(kvcache.host_swa_layer_ids())
         host_swa_buffers = [
             buffer
-            for layer_id, buffer in zip(swa.layer_ids, swa_info.buffers)
+            for layer_id, buffer in zip(swa.layer_ids, swa_info.buffers, strict=True)
             if layer_id in host_swa_layer_ids
         ]
         _require_single_row_dsv4_swa_pages(
