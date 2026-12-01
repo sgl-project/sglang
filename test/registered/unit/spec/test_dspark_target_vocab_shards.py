@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 import msgspec
 import torch
 
+from sglang.kernels.ops.speculative.dspark import sharded_accept_hip
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import sharded_verify
@@ -255,6 +256,36 @@ class TestAcceptOnShards(CustomTestCase):
                 draft_block=_greedy_block(greedy=False),
                 sampling_info=_sampling(any_greedy=False),
             )
+
+
+class TestSampledAcceptOnTargetShard(CustomTestCase):
+    # The Triton interpreter rejects this kernel's load masks, so it needs a GPU.
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+    def test_shard_columns_equal_full_rows(self):
+        """The sharded chain rule reads the same target columns from this rank's
+        vocab shard (target_start 0) as from full rows."""
+        device = "cuda"
+        torch.manual_seed(0)
+        start = 2 * WIDTH
+        full = torch.randn(BS * STRIDE, VOCAB, device=device)
+        common = dict(
+            candidates=torch.randint(start, start + WIDTH, (BS, STRIDE), device=device),
+            draft_logits=torch.randn(BS, STRIDE - 1, WIDTH, device=device),
+            temperatures=torch.full((BS,), 0.7, device=device),
+            vocab_start=start,
+            width=WIDTH,
+            gather_stacked=lambda t: t,
+            key=7,
+            offset=torch.zeros(1, dtype=torch.int64, device=device),
+        )
+        want = sharded_accept_hip.accept_sampling_sharded(target_logits=full, **common)
+        got = sharded_accept_hip.accept_sampling_sharded(
+            target_logits=full[:, start : start + WIDTH].contiguous(),
+            target_start=0,
+            **common,
+        )
+        for g, w in zip(got, want):
+            self.assertTrue(torch.equal(g, w))
 
 
 class TestEpilogueOnShards(CustomTestCase):
