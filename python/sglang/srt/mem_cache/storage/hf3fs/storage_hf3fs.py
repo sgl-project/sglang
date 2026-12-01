@@ -449,7 +449,7 @@ class HiCacheHF3FS(HiCacheStorage):
         )
         if len(indices) != len(keys):
             logger.error(
-                f"[Rank {self.rank}] HiCacheHF3FS batch_get: mismatched lengths {len(indices)} != {len(keys)}"
+                f"[Rank {self.rank}] HiCacheHF3FS batch_set: mismatched lengths {len(indices)} != {len(keys)}"
             )
             # free allocated pages
             if indices:
