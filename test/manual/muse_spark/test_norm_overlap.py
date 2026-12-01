@@ -73,6 +73,7 @@ class Fixture:
                 _is_cpu=device == "cpu",
                 get_forward=lambda: self.forward,
                 _use_split_bf16_router=lambda _: split,
+                muse_workspace=lambda: None,
                 bf16_gemm_dispatch=lambda x, w, _: self.project(x),
                 get_global_experts_capturer=lambda: None,
             ),
