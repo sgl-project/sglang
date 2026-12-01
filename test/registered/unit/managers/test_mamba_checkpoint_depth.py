@@ -33,6 +33,7 @@ from sglang.srt.server_args import (
     set_global_server_args_for_scheduler,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -333,7 +334,7 @@ class TestMambaTrackPosition(unittest.TestCase):
                 self.assertEqual(req.kv.mamba_next_track_idx, 1 - next_idx)
 
 
-class TestMambaBranchChunkAlignment(unittest.TestCase):
+class TestMambaBranchChunkAlignment(CustomTestCase):
     """REGRESSION (#51902): chunk cuts before `mamba_branching_seqlen` must leave
     the chunk covering the fork point on the checkpoint grid so
     `branch_checkpoint` captures the fork state instead of dropping it."""
@@ -437,6 +438,50 @@ class TestMambaBranchChunkAlignment(unittest.TestCase):
             ),
             1000,
         )
+
+    def test_mixed_alignments_keep_feasible_branch_cuts(self):
+        # The length must be a multiple of 48, but only the distance from
+        # the cut to the branch must be a multiple of 64 (not LCM(48, 64)).
+        adder = self._adder()
+        for prefix, length, branch, expected in (
+            (0, 200, 256, 192),
+            (16, 300, 256, 48),
+            (0, 200, 272, 144),
+        ):
+            with self.subTest(prefix=prefix, length=length, branch=branch):
+                cut = adder.align_branch_chunk_tokens(
+                    self._req(branch),
+                    prefix,
+                    length,
+                    allow_new_split=True,
+                    align_size=48,
+                )
+                self.assertEqual(cut, expected)
+                self.assertEqual(cut % 48, 0)
+                self.assertEqual((branch - prefix - cut) % CHUNK, 0)
+
+    def test_branch_alignment_bounds_and_incompatible_grids(self):
+        adder = self._adder()
+        for strict in (False, True):
+            adder.strict_chunk_grid = strict
+            for prefix, length, branch, alignment, expected in (
+                (0, 100, 32, None, 100),
+                (32, 100, 64, None, 100),
+                (32, 100, 96, None, 100),
+                (32, 200, 256, 64, 200),
+                (0, 200, 256, 48, 192),
+            ):
+                with self.subTest(strict=strict, prefix=prefix, branch=branch):
+                    self.assertEqual(
+                        adder.align_branch_chunk_tokens(
+                            self._req(branch),
+                            prefix,
+                            length,
+                            allow_new_split=True,
+                            align_size=alignment,
+                        ),
+                        expected,
+                    )
 
     def test_mamba_branch_chunk_grid_respects_extra_buffer_flag(self):
         tree = SimpleNamespace(page_size=16)

@@ -37,7 +37,8 @@ logger = logging.getLogger(__name__)
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-# ======================================================================="""Request scheduler policy"""
+# ==============================================================================
+"""Request scheduler policy"""
 
 import os
 import random
@@ -1439,12 +1440,24 @@ class PrefillAdder:
             length_grid = math.lcm(length_grid, self.mamba_chunk_grid)
         end = prefix_len + extend_len
         if end < branch:
-            step = math.lcm(grid, length_grid)
-            cut_len = extend_len - (end - branch) % step
+            cut_limit = extend_len
         elif allow_new_split and (branch - prefix_len) % grid:
-            cut_len = branch - grid - prefix_len
+            cut_limit = branch - grid - prefix_len
         else:
             return extend_len
+        # Solve cut_len % length_grid == 0 and
+        # cut_len % grid == (branch - prefix_len) % grid. Rounding the distance
+        # from the branch modulo the LCM would discard valid aligned cuts.
+        common = math.gcd(grid, length_grid)
+        distance = branch - prefix_len
+        if distance % common:
+            return extend_len
+        modulus = grid // common
+        residue = (
+            distance // common * pow(length_grid // common, -1, modulus) % modulus
+        ) * length_grid
+        step = math.lcm(grid, length_grid)
+        cut_len = cut_limit - (cut_limit - residue) % step
         if 0 < cut_len < extend_len and cut_len % length_grid == 0:
             return cut_len
         return extend_len
