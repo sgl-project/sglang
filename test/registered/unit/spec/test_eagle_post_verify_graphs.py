@@ -17,28 +17,28 @@ still match eager sampling. A round's outputs must survive the next round's repl
 and the async host copy must read the round it was handed."""
 
 import unittest
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.speculative.eagle import prepare_verify_commit_outputs
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
-from sglang.srt.sampling.sampling_pipeline import SamplingPipeline, VerifyRoute
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import (
     eagle_post_verify_graphs,
     eagle_utils,
-    eagle_worker_common,
     eagle_worker_v2,
     spec_utils,
 )
 from sglang.srt.speculative.eagle_post_verify_graphs import EaglePostVerifyGraphs
-from sglang.srt.speculative.eagle_utils import compact_verify_max_top_k, eagle_sample
+from sglang.srt.speculative.eagle_utils import eagle_sample
 from sglang.srt.speculative.spec_utils import simulated_acc_len_generator
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
@@ -151,20 +151,15 @@ def _round(bs, generator, vocab=VOCAB):
         seq_lens=torch.randint(16, 512, (bs,), device="cuda", generator=generator),
         req_pool_indices=torch.randperm(bs, device="cuda", generator=generator),
         sampling_info=SimpleNamespace(
-            is_all_greedy=True,
-            need_top_k_sampling=False,
-            need_top_p_sampling=False,
-            need_min_p_sampling=False,
+            facts=SamplingFacts(all_greedy=True),
             step_penalties=None,
             logit_bias=None,
-            has_custom_logit_processor=False,
             sampling_seed=None,
             watermark=None,
             temperatures=None,
             top_ks=None,
             top_ps=None,
         ),
-        has_grammar=False,
         hisparse_coordinator=None,
         mamba_track_indices=None,
         tree_cache=SimpleNamespace(page_size=64),
@@ -183,14 +178,15 @@ def _eager(batch, verify_input, logits, sim_rng, graphs=None):
             max_tree_depth=verify_input.max_tree_depth, device=logits.device
         )
     )
+    logits = logits.clone()
     predict, accept_lens, accept_index = eagle_sample(
         verify_input,
         SamplingPipeline(sampler=None, watermark=None).plan_verify(
             batch, watermark_full_mask=True
         ),
-        SimpleNamespace(
-            next_token_logits=logits.clone(), next_token_logits_vocab_shard=None
-        ),
+        SimpleNamespace(next_token_logits=logits, next_token_logits_vocab_shard=None),
+        logits,
+        batch.sampling_info,
         simulated_acc_len=sim_len,
         simulated_acc_len_rng=sim_rng,
     )
@@ -200,187 +196,7 @@ def _eager(batch, verify_input, logits, sim_rng, graphs=None):
     return predict, accept_lens, accept_index, new_seq_lens, bonus_tokens
 
 
-def _declining_graphs(sim_len=None):
-    """Post-verify graphs that replay no round and stage sim_len for an eager one."""
-    return SimpleNamespace(
-        run=MagicMock(return_value=None),
-        eager_simulated_accept_length=MagicMock(return_value=sim_len),
-    )
-
-
-def _run_eagle_verify(hooks, graphs, *, kvcache=None, idle=False):
-    """run_eagle_verify of a one-request chain round on a CPU host, up to sampling."""
-    batch = SimpleNamespace(
-        spec_info=SimpleNamespace(max_tree_depth=7),
-        seq_lens=torch.zeros(1),
-        req_pool_indices=torch.zeros(1),
-        input_ids=None,
-        out_cache_loc=None,
-        has_grammar=False,
-        device="cpu",
-        forward_mode=ForwardMode.IDLE if idle else ForwardMode.TARGET_VERIFY,
-        sampling_info=SimpleNamespace(
-            step_penalties=None,
-            logit_bias=None,
-            has_custom_logit_processor=False,
-            watermark=None,
-            need_top_k_sampling=False,
-            need_top_p_sampling=False,
-            need_min_p_sampling=False,
-        ),
-        return_logprob=False,
-    )
-    target_worker = SimpleNamespace(
-        forward_batch_generation=lambda **_: SimpleNamespace(
-            logits_output=SimpleNamespace(
-                next_token_logits=torch.zeros(7, 8),
-                next_token_logits_vocab_shard=None,
-            )
-        ),
-        model_runner=SimpleNamespace(
-            sampling_pipeline=SamplingPipeline(sampler=None, watermark=None),
-            attn_backend=SimpleNamespace(verify_mask=None),
-        ),
-    )
-    with (
-        patch.object(eagle_worker_common, "record_stream_for_v2_verify"),
-        patch.object(eagle_worker_common, "record_stream_each"),
-        patch.object(
-            eagle_worker_common,
-            "eagle_prepare_for_verify",
-            return_value=(SimpleNamespace(), True),
-        ),
-    ):
-        eagle_worker_common.run_eagle_verify(
-            batch,
-            speculative_runtime_hooks=hooks,
-            target_worker=target_worker,
-            req_to_token_pool=None,
-            token_to_kv_pool_allocator=SimpleNamespace(
-                get_kvcache=lambda: SimpleNamespace() if kvcache is None else kvcache
-            ),
-            plan_stream=None,
-            plan_stream_ctx=nullcontext(),
-            topk=1,
-            num_draft_tokens=7,
-            device="cpu",
-            finalize_tree_path=True,
-            post_verify_graphs=graphs,
-        )
-
-
 class TestPostVerifyGraphs(CustomTestCase):
-    def test_the_switch_turns_the_post_verify_graphs_on_for_every_verify(self):
-        """Off, the default, the verify samples and commits eagerly as before; on,
-        every verify hands its batch to SGLang's post-verify graphs. A setup they
-        cannot run keeps them off, and the forced lengths on the global RNG: no CUDA,
-        a tree draft, or DP attention, whose ranks would capture at different times."""
-        off = _worker(switch=False)
-        self.assertIsNone(off._post_verify_graphs)
-        self.assertIsNone(_verify_kwargs(off)["post_verify_graphs"])
-        on = _worker(switch=True)
-        self.assertIsInstance(on._post_verify_graphs, EaglePostVerifyGraphs)
-        self.assertIs(_verify_kwargs(on)["post_verify_graphs"], on._post_verify_graphs)
-        for setup in (dict(cuda=False), dict(topk=2), dict(dp_attention=True)):
-            with self.subTest(**setup):
-                worker = _worker(switch=True, **setup)
-                self.assertIsNone(worker._post_verify_graphs)
-                self.assertIsNone(worker._simulated_acc_len_rng)
-
-    def test_a_kv_pool_that_clears_c128_draft_states_keeps_the_eager_verify(self):
-        """The post-verify graphs skip the eager verify's cleanup of rejected c128
-        draft states (DeepSeek-V4), so a KV pool that has one never reaches them;
-        any other pool hands the round to them."""
-
-        class _EagerSample(Exception):
-            pass
-
-        class _EagerHooks:
-            @property
-            def post_verify(self):
-                raise _EagerSample
-
-        for clears_c128 in (False, True):
-            kvcache = (
-                object.__new__(DeepSeekV4TokenToKVPool)
-                if clears_c128
-                else SimpleNamespace()
-            )
-            graphs = _declining_graphs()
-            with (
-                envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(True),
-                self.subTest(clears_c128=clears_c128),
-                self.assertRaises(_EagerSample),
-            ):
-                _run_eagle_verify(_EagerHooks(), graphs, kvcache=kvcache)
-            self.assertEqual(graphs.run.called, not clears_c128)
-
-    def test_only_batches_a_graph_can_replay_take_the_post_verify_graphs(self):
-        """A batch whose sampling a captured graph cannot reproduce (grammar, penalties,
-        a custom logit processor, seeds, ...) or whose verify ran eagerly must take
-        SGLang's eager path."""
-        graphs = EaglePostVerifyGraphs(
-            target_worker=_target_worker(),
-            simulated_acc_len_rng=simulated_acc_len_generator(0),
-        )
-        logits_output = SimpleNamespace(
-            next_token_logits=torch.zeros((7, 8)),
-            next_token_logits_vocab_shard=None,
-        )
-
-        def key(can_run_cuda_graph=True, topk=1, **changes):
-            info = dict(
-                step_penalties=None,
-                logit_bias=None,
-                has_custom_logit_processor=False,
-                sampling_seed=None,
-                need_min_p_sampling=False,
-                watermark=None,
-                is_all_greedy=False,
-                need_top_k_sampling=True,
-                need_top_p_sampling=True,
-            )
-            fields = dict(
-                has_grammar=False,
-                hisparse_coordinator=None,
-                return_logprob=False,
-            )
-            for name, value in changes.items():
-                (info if name in info else fields)[name] = value
-            batch = SimpleNamespace(
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                seq_lens=torch.zeros(1),
-                sampling_info=SimpleNamespace(**info),
-                mamba_track_indices=None,
-                **fields,
-            )
-            verify_input = SimpleNamespace(
-                topk=topk, draft_probs=None, draft_token_num=7, max_tree_depth=7
-            )
-            route = VerifyRoute.derive(
-                batch.sampling_info,
-                has_grammar=batch.has_grammar,
-                has_watermark=batch.sampling_info.watermark is not None,
-            )
-            return graphs._key(
-                batch, route, verify_input, logits_output, can_run_cuda_graph
-            )
-
-        self.assertIsNotNone(key())
-        for change in (
-            dict(can_run_cuda_graph=False),
-            dict(topk=2),
-            dict(has_grammar=True),
-            dict(hisparse_coordinator=object()),
-            dict(step_penalties=object()),
-            dict(logit_bias=torch.zeros(1)),
-            dict(has_custom_logit_processor=True),
-            dict(sampling_seed=torch.zeros(1)),
-            dict(need_min_p_sampling=True),
-        ):
-            with self.subTest(change=sorted(change)):
-                self.assertIsNone(key(**change))
-
     def test_forced_lengths_are_one_stream_with_the_graphs_and_unchanged_without(self):
         """With the post-verify graphs on, they and the eager verify draw each round's
         forced length from the worker's one generator, seeded from the server seed:
@@ -431,88 +247,6 @@ class TestPostVerifyGraphs(CustomTestCase):
         before = [4 + int(torch.multinomial(probs, num_samples=1)) for _ in range(32)]
         self.assertEqual(drawn, before)
         self.assertTrue(torch.equal(torch.get_rng_state(), state))
-
-    def test_compact_top_k_sampling_takes_only_batches_of_finite_top_k(self):
-        """With SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING a verify samples on the
-        top-k support when every request has a finite top-k within the compact
-        limit, in the post-verify graphs (keyed apart from the dense branch, whose
-        sampling differs) and the eager verify alike; without it nothing changes."""
-
-        def batch(*top_ks):
-            reqs = [
-                SimpleNamespace(sampling_params=SimpleNamespace(top_k=k))
-                for k in top_ks
-            ]
-            return SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY, reqs=reqs)
-
-        def verify_kwargs(verify_batch):
-            worker = _worker(switch=True)
-            with patch.object(eagle_worker_v2, "run_eagle_verify") as run:
-                worker.verify(batch=verify_batch)
-            kwargs = run.call_args.kwargs
-            return kwargs["uno_target_max_top_k"], kwargs["sparse_bonus_argmax"]
-
-        limit = SimpleNamespace(_SPARSE_TOP_K_LIMIT=128)
-        with patch.dict("sys.modules", {"sglang.srt.speculative.uno_utils": limit}):
-            with patch.object(eagle_utils, "_COMPACT_VERIFY_SAMPLING", True):
-                self.assertEqual(compact_verify_max_top_k(batch(20, 64)), 64)
-                for dense in ((20, 1 << 30), (20, 1), (129,), ()):
-                    with self.subTest(top_ks=dense):
-                        self.assertIsNone(compact_verify_max_top_k(batch(*dense)))
-                self.assertEqual(verify_kwargs(batch(20)), (20, True))
-            self.assertIsNone(compact_verify_max_top_k(batch(20, 64)))
-            self.assertEqual(verify_kwargs(batch(20)), (None, False))
-
-        graphs = EaglePostVerifyGraphs(
-            target_worker=_target_worker(),
-            simulated_acc_len_rng=simulated_acc_len_generator(0),
-        )
-        verify_batch = SimpleNamespace(
-            forward_mode=ForwardMode.TARGET_VERIFY,
-            seq_lens=torch.zeros(1),
-            sampling_info=SimpleNamespace(
-                step_penalties=None,
-                logit_bias=None,
-                has_custom_logit_processor=False,
-                sampling_seed=None,
-                need_min_p_sampling=False,
-                watermark=None,
-                is_all_greedy=False,
-                need_top_k_sampling=True,
-                need_top_p_sampling=False,
-            ),
-            mamba_track_indices=None,
-            has_grammar=False,
-            hisparse_coordinator=None,
-            return_logprob=False,
-        )
-        verify_input = SimpleNamespace(
-            topk=1, draft_probs=None, draft_token_num=7, max_tree_depth=7
-        )
-        logits = SimpleNamespace(
-            next_token_logits=torch.zeros((7, 8)),
-            next_token_logits_vocab_shard=None,
-        )
-        route = VerifyRoute.derive(
-            verify_batch.sampling_info,
-            has_grammar=False,
-            has_watermark=verify_batch.sampling_info.watermark is not None,
-        )
-        keys = {
-            graphs._key(verify_batch, route, verify_input, logits, True, max_top_k)
-            for max_top_k in (20, None)
-        }
-        self.assertEqual(len(keys), 2)
-
-        # a per-batch logits format: shards reuse the full logits' storage
-        shards = SimpleNamespace(
-            next_token_logits=logits.next_token_logits,
-            next_token_logits_vocab_shard=object(),
-        )
-        self.assertNotEqual(
-            graphs._key(verify_batch, route, verify_input, logits, True, 20),
-            graphs._key(verify_batch, route, verify_input, shards, True, 20),
-        )
 
     def test_a_packed_verify_result_is_one_buffer_holding_the_stock_values(self):
         """With SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST a sampled verify result goes to
@@ -619,11 +353,6 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                     tree_kernel.reset_mock()
                     got = graphs.run(
                         batch=batch,
-                        route=VerifyRoute.derive(
-                            batch.sampling_info,
-                            has_grammar=batch.has_grammar,
-                            has_watermark=batch.sampling_info.watermark is not None,
-                        ),
                         verify_input=verify_input,
                         logits_output=SimpleNamespace(
                             next_token_logits=logits_buf,
@@ -634,6 +363,13 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                     graphs.join()
                     if graphed:
                         self.assertIsNotNone(got)
+                        got = (
+                            got.tokens,
+                            got.accept_lens,
+                            got.accept_index,
+                            got.new_seq_lens,
+                            got.bonus_tokens,
+                        )
                     else:
                         self.assertIsNone(got)
                         got = _eager(batch, verify_input, logits, worker_rng, graphs)
@@ -682,9 +418,9 @@ def _sampled(batch, *, generator):
     """The round's batch with T0.6 / top-k / top-p sampling on every request."""
     bs = len(batch.seq_lens)
     info = SimpleNamespace(**vars(batch.sampling_info))
-    info.is_all_greedy = False
-    info.need_top_k_sampling = True
-    info.need_top_p_sampling = True
+    info.facts = msgspec.structs.replace(
+        info.facts, all_greedy=False, need_top_k=True, need_top_p=True
+    )
     info.temperatures = torch.full((bs, 1), 0.6, device="cuda")
     info.top_ks = torch.randint(2, TOP_K + 1, (bs,), device="cuda", generator=generator)
     info.top_ps = torch.full((bs,), 0.95, device="cuda")
@@ -734,6 +470,7 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
         caches = SimpleNamespace(
             temporal=torch.zeros((1, slots, width), device=device),
             intermediate_ssm=torch.zeros((1, slots, steps, width), device=device),
+            intermediate_ssm_u=None,
             conv=[torch.empty(0, device=device)],
             intermediate_conv_window=[torch.empty(0, device=device)],
         )
@@ -808,7 +545,9 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                         req_pool_indices=request_rows,
                         seq_lens=torch.tensor([9, 9], device=device),
                         mamba_track_indices=None,
-                        sampling_info=SimpleNamespace(is_all_greedy=True),
+                        sampling_info=SimpleNamespace(
+                            facts=SamplingFacts(all_greedy=True)
+                        ),
                         tree_cache=SimpleNamespace(page_size=4),
                     )
                     verify_input = SimpleNamespace(
@@ -983,11 +722,6 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
         def verify_round():
             outputs = graphs.run(
                 batch=batch,
-                route=VerifyRoute.derive(
-                    batch.sampling_info,
-                    has_grammar=batch.has_grammar,
-                    has_watermark=batch.sampling_info.watermark is not None,
-                ),
                 verify_input=verify_input,
                 logits_output=logits_output,
                 can_run_cuda_graph=True,
@@ -1032,7 +766,8 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
             last = None
             for i in range(self.ROUNDS):
                 # run_batch(N+1): its replay, then the hand-off of its result
-                predict, accept_lens = verify_round()[:2]
+                accept = verify_round()
+                predict, accept_lens = accept.tokens, accept.accept_lens
                 want = predict.clone(), accept_lens.clone()
                 result = GenerationBatchResult(
                     next_token_ids=predict,

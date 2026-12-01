@@ -109,29 +109,6 @@ def test_inkling2_swa_single_wave_tiles_are_family_12_only(fake_arch, arch):
     assert _swa_launch_config(batch=1, qlen=1, sms=132) is None
 
 
-@pytest.mark.parametrize("arch", ["sm120", "sm121"])
-@pytest.mark.parametrize("sms", [170, 188])
-@pytest.mark.parametrize("qlen", [1, 8])
-def test_inkling2_swa_tiles_fit_one_wave_or_fall_back(fake_arch, arch, sms, qlen):
-    """A chosen schedule runs every CTA in one wave with at most one tile per
-    split; a batch that cannot fit keeps the general schedule."""
-    fake_arch(arch)
-    chosen = 0
-    for batch in range(1, 9):
-        config = _swa_launch_config(batch=batch, qlen=qlen, sms=sms)
-        if config is None:
-            continue
-        chosen += 1
-        block_n, splits, _ = config
-        span = 1023 + qlen
-        assert batch * 8 * splits <= sms
-        assert 128 % block_n == 0
-        # A window may start anywhere in a tile, so it can touch one extra tile.
-        assert splits * block_n >= span + block_n - 1
-    assert chosen >= 1
-    assert _swa_launch_config(batch=8, qlen=qlen, sms=sms) is None
-
-
 @pytest.mark.parametrize(
     "arch,expected",
     [

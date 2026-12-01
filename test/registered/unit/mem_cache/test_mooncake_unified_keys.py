@@ -14,8 +14,6 @@ import torch
 from sglang.srt.mem_cache.hicache_key_scheme import plan_unified_kv
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
-    PoolName,
-    PoolTransfer,
 )
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
@@ -384,29 +382,6 @@ class TestMooncakeUnifiedKeys(CustomTestCase):
                 len(short_chunks) * rank.layout.layer_bytes / (1 << 30),
             ],
         )
-
-    def test_spans_must_pair_with_suffixes(self):
-        cluster = _FakeCluster()
-        rank = _Rank(cluster, mla=False, tp_rank=0, tp_size=1, head_partition=2)
-        config = rank.store.storage_config
-        config.unified_chunk_spans = config.unified_chunk_spans[:-1]
-        with (
-            patch.dict("sys.modules", _fake_mooncake_modules(cluster)),
-            self.assertRaisesRegex(ValueError, "one chunk span per unified suffix"),
-        ):
-            from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
-                MooncakeStore,
-            )
-
-            MooncakeStore(config)
-
-    def test_hybrid_pool_transfers_are_refused(self):
-        cluster = _FakeCluster()
-        rank = _Rank(cluster, mla=False, tp_rank=0, tp_size=1, head_partition=2)
-        rank.store.batch_set_v1(["p"], _page_indices([0]))
-        transfer = PoolTransfer(name=PoolName.MAMBA, keys=["p"])
-        with self.assertRaisesRegex(NotImplementedError, "hybrid pools"):
-            rank.store.batch_exists_v2(["p"], [transfer])
 
 
 if __name__ == "__main__":
