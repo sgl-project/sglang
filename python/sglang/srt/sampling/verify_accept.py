@@ -74,8 +74,13 @@ class TreeAccept(VerifyAccept, frozen=True):
     def compute_logprobs(
         self, batch: ScheduleBatch, logits_output: LogitsProcessorOutput
     ) -> None:
+        flat_accept_idx = self.accept_index.long().reshape(-1)
         compute_spec_logprobs(
-            batch, logits_output, self.tokens, accept_index=self.accept_index
+            batch,
+            logits_output,
+            logits_output.next_token_logits[flat_accept_idx],
+            self.tokens[flat_accept_idx],
+            self.accept_index.shape[1],
         )
 
 
@@ -137,9 +142,19 @@ class ChainAccept(VerifyAccept):
     def compute_logprobs(
         self, batch: ScheduleBatch, logits_output: LogitsProcessorOutput
     ) -> None:
+        bs = len(batch.seq_lens)
+        width = self.out_tokens.shape[1]
+        next_token_logits = logits_output.next_token_logits
+        # Guards the layout contract the identity gather rests on: out token
+        # (b, j) must come from logits row b * width + j.
+        assert next_token_logits.shape[0] == bs * width, (
+            f"chain layout expects {bs * width} logits rows, got "
+            f"{next_token_logits.shape[0]}"
+        )
         compute_spec_logprobs(
             batch,
             logits_output,
+            next_token_logits,
             self.out_tokens.reshape(-1),
-            chain_stride=self.out_tokens.shape[1],
+            width,
         )
