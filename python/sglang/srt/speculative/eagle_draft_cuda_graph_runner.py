@@ -323,6 +323,9 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         self.make_draft_step_fold = megakernel_entry(
             model_runner.model, "draft_step_fold"
         )
+        self.megakernel_capture_begin = megakernel_entry(
+            model_runner.model, "capture_begin"
+        )
         self.draft_step_folds = []  # keeps the captured graphs' folds alive
 
         # Capture
@@ -601,6 +604,13 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             set_is_extend_in_batch(False)
             if get_spec().speculative_use_rejection_sampling:
                 self._read_sampling_params(req_pool_indices)
+            if self.megakernel_capture_begin is not None:
+                self.megakernel_capture_begin(
+                    runner="draft_loop",
+                    bs=num_seqs,
+                    stream=torch.cuda.current_stream(),
+                    forward_batch=forward_batch,
+                )
             return self.draft_runtime.run_draft_loop(
                 runner=self,
                 forward_batch=forward_batch,
