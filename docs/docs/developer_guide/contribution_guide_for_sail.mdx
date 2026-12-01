@@ -3,7 +3,7 @@ title: "Contribution guide for SAIL"
 description: "Develop SGLang-for-SAIL: source builds, local tests, recipe-based PPU CI, kernel changes, and pull requests."
 mode: wide
 ---
-This guide covers the SGLang-for-SAIL development workflow: building from source, testing locally, and getting changes through CI and review. It separates recipe-based PPU CI from the inherited upstream test workflows.
+This guide covers how to build SGLang-for-SAIL from source, test changes locally, and use PPU CI for pull request validation.
 
 Unless noted, run all commands from the repository root.
 
@@ -19,6 +19,7 @@ git clone https://github.com/YOUR_USERNAME/sglang-for-sail.git
 cd sglang-for-sail
 git remote add upstream https://github.com/t-head/sglang-for-sail.git
 git fetch upstream
+# Replace x.x.x with the target release version.
 BASE_BRANCH=release/x.x.x
 git switch -c feature/my-change "upstream/$BASE_BRANCH"
 ```
@@ -90,40 +91,65 @@ PPU recipe CI is configured under `test/ppu/`, with orchestration under `scripts
 | `test/ppu/policy/models/` | Per-model `fast_sanity` and `model_sanity` policies and resource requirements. |
 | `test/ppu/policy/datasets/` and `test/ppu/golden/` | Dataset definitions and accuracy references. |
 | `test/ppu/unit/`, `test/ppu/module/`, `test/ppu/e2e/` | Device-facing tests, separate from recipe selection. |
-| `test/registered/` | Registered suites, including the opt-in single-device PPU suite. |
+| `test/registered/` | Registered suites, including the single-device PPU suite. |
 
-See `test/ppu/README.md` for the generated model/card matrix and `scripts/ci/ppu/README.md` for runner prerequisites. The two tiers differ:
+See `scripts/ci/ppu/README.md` for runner prerequisites. The two tiers differ:
 
 - **Fast Sanity**: full-layer dummy weights, with streaming and non-streaming probes.
 - **Model Sanity**: real weights, full GSM8K evaluation, KV-cache checks, and diagnostic microbenchmarks.
 
 Recipe jobs request 2, 4, or 8 PPU cards; they are not an A → B → C single-/dual-device pipeline.
 
-You can run structural checks without PPU hardware using Python 3.12 and PyYAML:
+#### Add or update a Model Recipe
+
+Treat the committed `ppu-serving/v1` recipe as the source of serving parameters. When adding a model or changing its serving features or parameters, update `test/ppu/recipes/<org>/<model>.yaml` in the same PR. Use `test/ppu/recipes/zai-org/GLM-5.3.yaml` as a starting point and consult the [Model Recipe authoring guide](https://github.com/t-head/sglang-for-sail/blob/9b9cb110c178187bdf2bcdbfd0147a321afab0bc/test/ppu/AUTHORING.md). Use the supported preset slots as applicable (`prefill`, `decode`, `decode_ep`, and the PD pair `pd_prefill` / `pd_decode`) and place board-specific settings under `zhenwu_m890` or `zhenwu_810e`.
+
+- Keep private IPs, registry domains, host paths, physical NIC names, credentials, and shell commands out of YAML. Use `ppu.assets`, `hf_model_id`, and supported placeholders such as `{master_addr}` and `{ib_devices}`.
+- Leave cache switches and runner-injected options out of recipe arguments. The runner enables cache for accuracy validation and disables it for performance benchmarking. It supplies options such as `--host`, `--port`, `--load-format`, `--model-path`, and `--served-model-name`.
+- Coordinate with the test team before changing the recipe parser, PPU workflows, model gate eligibility, or accuracy tolerances. Confirm model weights and runner capacity before enabling a gate. Update `replaces_legacy_cases` in the model policy when a Model Sanity policy replaces existing cases.
+
+Update your checkout with the target branch before editing. Run these checks from the repository root with Python 3.12 and PyYAML. Substitute `upstream/release/x.x.x` if `origin` points to your fork. Replace `x.x.x` with the target release version.
 
 ```bash
 python3 -m pip install PyYAML
 python3 -B scripts/ci/ppu/ppu_recipe.py validate --all --sglang-parser skip
+python3 -B scripts/ci/ppu/ppu_recipe.py diff --base-ref origin/release/x.x.x
+python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --output test/ppu/README.md
 python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --check
 python3 -B -m unittest discover -s scripts/ci/ppu -p 'test_recipe*.py'
 ```
 
-`--sglang-parser skip` validates recipe structure only, not compatibility with the installed server. In a provisioned SAIL runtime, also run with `--sglang-parser required`. After recipe or policy changes, regenerate the matrix (never edit it by hand): `python3 -B scripts/ci/ppu/ppu_recipe.py render-matrix --output test/ppu/README.md`.
+Commit the regenerated `test/ppu/README.md` with the recipe and let the generator own its contents. In a provisioned SAIL runtime, also run `validate --all --require-sglang-parser` to check the installed server parser.
+
+If you are backporting to an older commit whose recipe CLI only provides `validate` and `resolve`, run `validate` and compare the output of `resolve` from the base and candidate with matching hardware, variant, and preset options.
+
+For changes under `test/ppu/` or to model E2E cases, complete the three **Model Recipe Sign-off** items in the PR body. Use this checklist if the PR template omits it:
+
+```markdown
+### Model Recipe Sign-off
+- [ ] Preserved required topology, parallelism, quantization, KV dtype, tool-call and reasoning parsers, and speculative decoding. Reviewed the CI Resolved Command Diff and confirmed each change is intentional.
+- [ ] Verified behavior on PPU beyond HTTP 200 with non-empty content or reasoning, complete SSE [DONE] framing, or GSM8K accuracy within the policy tolerance, as applicable.
+- [ ] Updated replaces_legacy_cases when applicable, passed local validation and the generated matrix check where available, and linked verification evidence.
+```
+
+Run Fast Sanity for the affected models before requesting merge. Changes to an 810E model's recipe, policy, or golden reference automatically include that model's 810E policy in the PR matrix when eligible. Model owners investigate `NEW_OR_CHANGED` and `RECURRING` model regressions. Route `NOT_RUN` and `INFRA_ABORT` to the test team. Link formal acceptance results to the recipe commit and its resolved command.
 
 For CI infrastructure changes, run `node --test scripts/ci/ppu/test_ppu_approval.cjs`. On Linux with `flock`, `git`, `jq`, PyYAML, and `huggingface-hub`, also run `bash scripts/ci/ppu/run_selftests.sh`.
 
-The separate registered PPU suite is:
+To run the separate registered PPU suite, first update your checkout with the target branch:
 
 ```bash
 # Requires a provisioned single-device PPU runtime and its model/dataset assets.
-python3 test/run_suite.py --hw ppu --suite extra-test-1-gpu-ppu --continue-on-error
+python3 test/run_suite.py --hw ppu --suite stage-a-test-1-gpu-ppu --continue-on-error
 ```
 
 This suite is not recipe Fast Sanity. CI prepares its environment through `scripts/ci/ppu/build_and_test.sh` and `prepare_runtime.py`. Registering a test with `register_ppu_ci(...)` does not add it to the recipe matrix.
 
+The runner validates all registered suites before selecting tests. If your checkout reports an unrelated registration error, run the affected test file directly in the provisioned PPU runtime. To run the single-device EAGLE3 and DFlash smoke checks in CI, use the legacy dispatch described below.
+
 ## Write documentation
 
-Documentation is a good way for new contributors to learn the SGLang codebase. See [docs/README.md](../../README.md) for the current Mintlify setup and validation commands.
+Documentation is a good way for new contributors to learn the SGLang codebase. See [docs/README.md](https://github.com/t-head/sglang-for-sail/blob/9b9cb110c178187bdf2bcdbfd0147a321afab0bc/docs/README.md) for the current Mintlify setup and validation commands.
 
 ## Test the accuracy
 If your code changes model output, run an accuracy evaluation appropriate for the affected model and feature. For example, after launching a server, run the unified GSM8K evaluator:
@@ -188,78 +214,28 @@ Find any of the following reviewers to review your pull request:
 - @linkewy
 - @xujiantaoxjt-cyber
 
-## How to trigger CI tests
+## Run PPU CI
 
-### PPU workflow overview
+Use the PPU checks below for validation. Leave community CI at its default settings. Community checks may appear on the PR, and their results are outside PPU acceptance criteria.
 
-This tree has no `.github/workflows/ci.yaml`. Its PPU entry points are independent of the inherited upstream workflows:
+### Run checks on a pull request
 
-| Workflow under `.github/workflows/` | Purpose | PR authorization |
+| Check in GitHub Actions | What it verifies | Labels |
 | --- | --- | --- |
-| `pr-test-ppu.yml` | Native candidate build and recipe Fast Sanity. | `run-ci` + fresh `run-ci-ppu`. |
-| `nightly-test-ppu.yml` | Recipe Model Sanity; also reused by PR Fast Sanity. | Direct Model Sanity requires `run-ci` + fresh `run-ci-ppu-nightly`. |
-| `pr-test-ppu-extra.yml` | Opt-in registered single-device suite on `main` PRs. | `run-ci` + `run-ci-ppu-extra`, through the generic PR gate. |
+| **PR Test (PPU)** | Fast Sanity checks that affected models can start and serve requests on PPU. | `run-ci` and `run-ci-ppu` |
+| **Nightly Test (PPU)** | Model Sanity checks accuracy with real model weights. | `run-ci` and `run-ci-ppu-nightly` |
 
-The normal recipe PR path is:
+1. Target your release branch (`release/x.x.x`) and mark the PR ready for review.
+2. Ask a maintainer to review the latest commit and apply `run-ci` and the label for the check you need.
+3. After each push, ask a maintainer to remove and reapply the check-specific label. The same process applies to fork PRs.
+4. Open the PR's **Checks** tab and verify that the run passed for your latest commit. For a Recipe change, confirm Fast Sanity covered the affected models.
 
-```text
-PPU revision approval -> change/run-scope check -> Linux infrastructure selftests
-                                                     |
-                                  +------------------+------------------+
-                                  |                                     |
-                         native SAIL wheel build                cluster configuration check
-                                  |                                     |
-                                  +------------------+------------------+
-                                                     |
-                                            recipe Fast Sanity
-                                                     |
-                                           pr-test-ppu-finish
-```
+### Run a check manually
 
-The finish job checks the selftests, native build, cluster check, and Fast Sanity result when PPU tests are in scope. An approved recipe PR is in scope even without a PPU-path match; legacy-only dispatch is separate and does not satisfy this check. Note that `nightly-test-ppu.yml` has PR, manual, and reusable triggers but no `schedule` trigger of its own.
+In **Actions**, select the check, choose **Run workflow**, and select your release branch (`release/x.x.x`). Manual runs require write access.
 
-### Approve recipe CI for a PR revision
-
-Recipe workflows accept PRs targeting `main`, `sail_ci_cd`, and `release/**`. They run via `pull_request_target`, using the base branch's workflow definition and the approved PR head as the candidate source. Approval is restricted to `t-head/sglang-for-sail`.
-
-1. Mark the PR ready for review and have a maintainer inspect its current head revision.
-2. Ensure `run-ci` is present. A maintainer with `write`, `maintain`, or `admin` permission applies the workload label: `run-ci-ppu` (Fast Sanity) or `run-ci-ppu-nightly` (Model Sanity). The two labels may arrive in either order.
-3. After **every new push**, remove and reapply the workload label. Its latest addition must be newer than the latest push to the head branch; an old label does not approve new code.
-4. Check the resulting Actions run and tested SHA. Reruns recheck live PR state, label provenance, and head SHA, so rerunning an old revision cannot authorize a newer one.
-
-These rules also apply to fork PRs. Being the PR author, holding a generic slash-command permission, or having review approval does not grant recipe-CI approval; only the labels do.
-
-Maintainers can also dispatch manually. `pr-test-ppu.yml` offers `preflight_only`, `model_filter`, `run_model_sanity`, and `run_legacy_sanity` (the last runs only EAGLE3/DFlash single-device checks on the two configured board types). Manual Model Sanity supports model filtering and candidate artifact reuse. See `scripts/ci/ppu/README.md` and the workflow inputs for prerequisites and allowed refs.
-
-### Inherited slash commands and PPU Extra
-
-The comment handler (`scripts/ci/utils/slash_command_handler.py`) reads `scripts/ci/opt_in_ci_tiers.json`. Its `ppu` argument selects **PPU Extra**, not recipe Fast Sanity or Model Sanity.
-
-| Command | Behavior |
-| --- | --- |
-| `/tag-run-ci-label [hardware ...]` | Add `run-ci` and the selected opt-in labels; does not itself start tests. |
-| `/tag-and-rerun-ci [hardware ...]` | Add labels and request eligible reruns. No-argument `/run-ci` is an alias. |
-| `/rerun-failed-ci` | Retry latest-commit runs that failed, skipped, were canceled, or timed out; eligible generic-gate skips are rerun in full. |
-| `/run-extra-ci ppu` | Add `run-ci` / `run-ci-ppu-extra` and rerun eligible PPU Extra runs. `/run-ci ppu` and `/run-full-ci ppu` select the same tier. |
-| `/run-cpu-ci` | Dispatch the CPU unit suite without PPU hardware or a `run-ci` label. |
-| `/rerun-test`, `/rerun-group` | Selective reruns for supported upstream backends; not a PPU recipe launcher. |
-
-The bare `extra` argument and shared `run-ci-extra` label are retired; use a hardware-specific tier. Label commands require `can_tag_run_ci_label` in `.github/CI_PERMISSIONS.json`, and hardware rerun commands also require `can_rerun_failed_ci`. PR authors may run `/rerun-failed-ci` on their own PRs, but that does not grant labeling permission. See the [upstream command reference](/docs/developer_guide/contribution_guide#how-to-trigger-ci-tests) for selective-rerun permissions and syntax.
-
-<Note>
-Labels added with `GITHUB_TOKEN` do not trigger new label-event workflows; for recipe CI, use the maintainer-applied workload-label process above. A comment reaction is not evidence that PPU tests ran, so inspect the Actions jobs. If the handler is silent, check its run, permissions, and command syntax.
-</Note>
-
-### Rate limits and concurrency
-
-The generic `.github/workflows/pr-gate.yml` (used by PPU Extra) defaults to a 120-minute cooldown for low-permission actors, with workflow and per-user overrides. Recipe workflows use `ppu-approval.yml`, which has no cooldown.
-
-Concurrency is workflow-specific:
-
-- `pr-test-ppu.yml` and `pr-test-ppu-extra.yml` cancel older runs; the former groups by PR/run-mode and isolates unrelated label events.
-- `nightly-test-ppu.yml` uses `queue: max`. In `t-head/sglang-for-sail`, scheduled or manually dispatched `model_sanity` runs through the nightly dispatcher or the nightly test workflow share the cross-release `sglang-ppu-nightly` group. Other runs, including PR-triggered runs and `fast_sanity`, use the run-specific group `ppu-{tier}-{ref}-{run_id}`.
-
-Do not assume a new push cancels every PPU workload or removes the need to renew revision approval.
+- **PR Test (PPU)** runs Fast Sanity. Use `model_filter` to enter comma-separated policy names for specific models. Choose `run_legacy_sanity` only for standalone EAGLE3 and DFlash smoke checks.
+- **Nightly Test (PPU)** runs Model Sanity. Leave `target_ref` blank to test the selected branch. Use `model_filter` to enter comma-separated policy names for specific models.
 
 ## Code style guidance
 - Avoid code duplication. If the same code snippet (more than five lines) appears multiple times, extract it into a shared function.
@@ -299,7 +275,7 @@ For an AOT kernel change:
 1. Implement the kernel under `python/sglang/kernels/aot/csrc/` and update its declaration and Torch registration. For SAIL, check `common_extension_sail.cc` and the source lists in `setup_sail.py`; update the CUDA CMake configuration only when that build also needs the change.
 2. Expose the Python API under `python/sglang/kernels/aot/python/sgl_kernel/`.
 3. Add correctness tests under `python/sglang/kernels/aot/tests/`, or registered operator regressions under `test/registered/kernels/ops/`, and benchmarks when applicable.
-4. Rebuild through the native SAIL build entry point above and run the affected tests on PPU hardware. Selective upstream reruns do not build a PR-local AOT wheel.
+4. Rebuild through the native SAIL build entry point above and run the affected tests on PPU hardware.
 
 ### Update JIT kernels
 
@@ -309,7 +285,7 @@ For lightweight operations, prefer the in-tree JIT path under `python/sglang/ker
 
 ### Hardware backends
 
-The runtime backend is `python/sglang/srt/hardware_backend/sail/`, with platform identity in `python/sglang/srt/platforms/sail.py`.
+The runtime backend is `python/sglang/srt/hardware_backend/ppu/`, with platform identity in `python/sglang/srt/platforms/sail.py`.
 
 - `SailSRTPlatform` uses CUDA-compatible PyTorch device operations. Its platform identity is SAIL, but its device type stays `cuda`; do not replace tensor device strings with `ppu` or `sail`.
 - Auto-detection recognizes SAIL before generic CUDA. Use `current_platform.is_sail()` for platform-specific behavior. `SGLANG_PLATFORM` selects installed plugin entry points; it is not a generic device-name override.
