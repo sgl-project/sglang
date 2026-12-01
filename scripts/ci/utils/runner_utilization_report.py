@@ -141,12 +141,17 @@ def run_gh_command(args: list[str], max_retries: int = 10) -> dict:
     """
     # A stalled gh process must not occupy a worker until the workflow's
     # 55-minute timeout. Bound both each request and the whole retry loop.
-    if _quota_reserve is not None:
-        _quota_reserve.before_request()
     deadline = time.monotonic() + 120
     last_err = "retry budget exhausted"
     attempts = 0
     for attempt in range(max_retries):
+        if _quota_reserve is not None:
+            # Retries spend quota too, so every attempt is checked. Time
+            # spent paused for the quota to reset is not request time, so
+            # it doesn't use up this call's retry budget.
+            paused_from = time.monotonic()
+            _quota_reserve.before_request()
+            deadline += time.monotonic() - paused_from
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break

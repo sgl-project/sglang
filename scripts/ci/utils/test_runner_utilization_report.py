@@ -626,6 +626,41 @@ class TestQuotaReserve(unittest.TestCase):
             rur.run_gh_command(["repos/o/r/actions/runs/1/jobs"])
         run.assert_not_called()
 
+    def test_retry_attempt_is_checked_against_the_reserve(self):
+        guard, _ = self._guard(
+            [(15000, 9000, self.RESET), (15000, 5000, self.RESET)], max_wait=0
+        )
+        result = subprocess.CompletedProcess([], 1, stderr="gh: (HTTP 503)")
+        with (
+            patch.object(rur, "_quota_reserve", guard),
+            patch.object(rur.subprocess, "run", return_value=result) as run,
+            patch.object(rur.random, "uniform", return_value=0),
+            self.assertRaises(rur.QuotaReserveReached),
+        ):
+            rur.run_gh_command(["repos/o/r/actions/runs/1/jobs"])
+        self.assertEqual(run.call_count, 1)
+
+    def test_quota_pause_does_not_use_up_the_retry_budget(self):
+        guard, sleeps = self._guard(
+            [(15000, 5000, self.RESET), (15000, 15000, self.RESET + 3600)]
+        )
+        monotonic = [0.0]
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            monotonic[0] += seconds
+
+        ok = subprocess.CompletedProcess([], 0, stdout='{"jobs": []}')
+        with (
+            patch.object(rur, "_quota_reserve", guard),
+            patch.object(rur.time, "monotonic", side_effect=lambda: monotonic[0]),
+            patch.object(rur.time, "sleep", side_effect=sleep),
+            patch.object(rur.subprocess, "run", return_value=ok) as run,
+        ):
+            rur.run_gh_command(["repos/o/r/actions/runs/1/jobs"])
+        self.assertEqual(sleeps, [605.0])  # longer than the 120s retry budget
+        self.assertEqual(run.call_args.kwargs["timeout"], 30)
+
     def test_run_listing_keeps_newest_runs_when_stopped(self):
         page = {
             "total_count": 500,
