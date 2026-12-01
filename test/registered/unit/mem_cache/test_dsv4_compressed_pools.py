@@ -24,6 +24,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
     DeepSeekV4UniformFP8KVPool,
     _num_dsv4_physical_kv_pages,
+    collect_sources_by_ratio,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -43,7 +44,7 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 class TestDSV4CompressedPools(CustomTestCase):
     def test_pp_consumer_collects_remote_source(self):
-        sources = deepseek_v4_memory_pool.collect_sources_by_ratio(
+        sources = collect_sources_by_ratio(
             [0, 0] + [2] * 18 + [1] * 20, [2, 8, 14, 20], range(9, 27)
         )
         self.assertEqual(sources, {1: [20], 2: [8, 14]})
