@@ -618,6 +618,8 @@ class Inkling2ForConditionalGeneration(nn.Module):
     allow_patterns_overrides = ["model*.safetensors"]
     # Tinker's Inkling layout: fused attention, wo_ud, shared-outer routed experts, unembed.
     supported_lora_modules = ["qkvr", "wo_ud", "gate_up_proj", "down_proj", "lm_head"]
+    # Set by the first complete load; later loads may be one bucket of an online update.
+    _loaded_full_checkpoint = False
 
     def __init__(self, config: Inkling2MMConfig, quant_config=None, prefix: str = ""):
         super().__init__()
@@ -864,8 +866,9 @@ class Inkling2ForConditionalGeneration(nn.Module):
             expected = set(range(len(projections))) if name.endswith(".weight") else {0}
             if not expected.issubset(shards):
                 missing.add(f"{name} shards {sorted(expected - shards)}")
-        if missing:
+        if missing and not self._loaded_full_checkpoint:
             raise ValueError(f"Missing checkpoint tensors: {sorted(missing)}")
+        self._loaded_full_checkpoint = True
         self.post_load_weights()
         return loaded
 

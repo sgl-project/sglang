@@ -301,6 +301,27 @@ def test_packed_checkpoint_loads_bitwise_without_requantizing(
             )
 
 
+def test_weight_update_loads_in_buckets_after_a_complete_load(monkeypatch):
+    """An online weight update sends the checkpoint in buckets, so only the first
+    load must be complete."""
+    target = _target(monkeypatch, precision=("nvfp4", "mxfp8"))
+    weights = load(save(_weights(target)))
+    experts = target.llm.layers[0].mlp.experts
+    with pytest.raises(ValueError, match="Missing checkpoint tensors"):
+        target.load_weights(list(weights.items())[:1])
+    target.load_weights(weights.items())
+
+    update = {
+        name: value.flip(0) if value.shape[0] > 1 else value
+        for name, value in weights.items()
+    }
+    for name, value in update.items():
+        assert target.load_weights([(name, value)])
+    for name, value in update.items():
+        actual = getattr(experts, name.rsplit(".", 1)[1].replace("_weight_", "_"))
+        assert torch.equal(actual.view(torch.uint8), value.view(torch.uint8))
+
+
 def test_mega_nvfp4_padding_matches_padded_checkpoint():
     """Intermediate 1152 runs NVFP4 MegaMoE at 1280: zero gate/up rows, zero w2
     columns and zero scales, laid out as if the checkpoint were 1280 wide."""
