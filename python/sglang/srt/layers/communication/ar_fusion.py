@@ -149,7 +149,6 @@ def moe_finalize_all_reduce_residual_norm(
     )
 
 
-
 # The residual + RMSNorm epilogue with the normalized rows only as MXFP8, for an
 # MXFP8 attention input (MiniMax M3.1).
 

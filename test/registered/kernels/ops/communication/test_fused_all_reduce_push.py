@@ -356,7 +356,6 @@ def test_mhc(rows, kind):
             assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
 
-
 def _poisoned_scales(rows, hidden):
     """A scale buffer whose padding bytes the kernel must zero to pass the check."""
     padded_rows = (rows + 127) // 128 * 128
@@ -403,13 +402,16 @@ def test_moe_finalize_all_reduce_residual_norm_mxfp8(rows):
         *args, residual.clone(), gamma, EPS, **kwargs
     )
     scales = _poisoned_scales(rows, 6144)
-    quantized, _, res_q = fused_all_reduce.push.moe_finalize_all_reduce_residual_norm_mxfp8(
-        *args, residual.clone(), gamma, EPS, scales=scales, **kwargs
+    quantized, _, res_q = (
+        fused_all_reduce.push.moe_finalize_all_reduce_residual_norm_mxfp8(
+            *args, residual.clone(), gamma, EPS, scales=scales, **kwargs
+        )
     )
     assert torch.equal(res_q.view(torch.int16), res.view(torch.int16))
     partial = (_finalize(gemm2, idx, weights, top_k).float() + sh.float()).bfloat16()
     ref_normalized, _ = _residual_norm_ref(_all_reduce(partial), residual, gamma)
     _check_quant(normalized, quantized, scales, ref_normalized)
+
 
 def test_empty_batch():
     """No rows: empty outputs and no launch (an idle batch skips the call on every rank)."""
