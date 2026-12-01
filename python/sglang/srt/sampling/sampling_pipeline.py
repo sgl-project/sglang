@@ -39,7 +39,7 @@ import torch
 
 from sglang.srt.sampling.custom_logit_processor import (
     apply_custom_logit_processor,
-    first_row_only_rows,
+    first_row_only_batch_indices,
 )
 from sglang.srt.sampling.grammar_mask import (
     apply_grammar_mask,
@@ -257,9 +257,9 @@ class VerifyStep(msgspec.Struct, frozen=True):
         batch = self.batch
         info = batch.sampling_info
         if info.facts.custom_logit_processor:
-            cut_rows = first_row_only_rows(info)
-            if cut_rows is not None:
-                accept = accept.first_row_only(cut_rows)
+            batch_indices = first_row_only_batch_indices(info)
+            if batch_indices is not None:
+                accept = accept.first_row_only(batch_indices)
         if info.penalties is not None:
             info.penalties.commit(
                 accept.accept_tokens(), accept_mask=accept.accept_mask()

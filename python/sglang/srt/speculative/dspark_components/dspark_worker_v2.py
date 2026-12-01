@@ -515,7 +515,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 verify_num_draft_tokens=self.verify_num_draft_tokens,
                 device=self.device,
                 tp_sync=self._tp_sync,
-                simulated_correct_len=self._simulated_num_correct_drafts,
+                simulated_num_correct_drafts=self._simulated_num_correct_drafts,
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
                 fused_accept_tail=envs.SGLANG_DSPARK_FUSED_ACCEPT_TAIL.get(),
                 accept_tail_min_bs=envs.SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS.get(),
@@ -591,7 +591,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             tp_sync=self._tp_sync,
             verify_epilogue=self._verify_epilogue,
             simulate_acc_len=self._simulate_acc_len,
-            simulated_correct_len=self._simulated_num_correct_drafts,
+            simulated_num_correct_drafts=self._simulated_num_correct_drafts,
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
         )
@@ -1359,7 +1359,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             batch=batch,
             seq_lens_pre_verify=prefix_lens,
             seq_lens_post_verify=accept.new_seq_lens,
-            commit_lens=accept.accept_lens,
+            accept_lens=accept.accept_lens,
         )
 
         folded_commit = graph_accept and (
@@ -1503,13 +1503,13 @@ class DSparkWorkerV2(BaseSpecWorker):
         batch: ScheduleBatch,
         seq_lens_pre_verify: torch.Tensor,
         seq_lens_post_verify: torch.Tensor,
-        commit_lens: torch.Tensor,
+        accept_lens: torch.Tensor,
     ) -> None:
         """Commit the last accepted verify step's KDA/mamba state (chain
-        layout: step index = commit_lens - 1) into the persistent caches."""
+        layout: step index = accept_lens - 1) into the persistent caches."""
         if not self._need_mamba_verify_commit:
             return
-        # Chain layout only: step index = commit_lens - 1. A tree (topk > 1)
+        # Chain layout only: step index = accept_lens - 1. A tree (topk > 1)
         # layout would need the accept-index mapping the shared spec_utils
         # commit helper does.
         assert get_spec().speculative_eagle_topk in (None, 1)
@@ -1541,7 +1541,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 ):
                     mamba_track_indices = None
 
-        if commit_lens.is_cuda:
+        if accept_lens.is_cuda:
             from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
                 fused_commit_track_indices,
             )
@@ -1549,14 +1549,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             last_correct_step_indices, mamba_steps_to_track = (
                 fused_commit_track_indices(
                     None,
-                    commit_lens,
+                    accept_lens,
                     seq_lens_pre_verify if mamba_track_indices is not None else None,
                     self.verify_num_draft_tokens,
                     mamba_track_interval,
                 )
             )
         else:
-            last_correct_step_indices = commit_lens.to(torch.int64) - 1
+            last_correct_step_indices = accept_lens.to(torch.int64) - 1
             mamba_steps_to_track = None
             if mamba_track_indices is not None:
                 to_track_mask = (
@@ -1570,7 +1570,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     tracking_point - seq_lens_pre_verify - 1, min=0
                 )
                 can_track_mask = to_track_mask & (
-                    to_track_ith < commit_lens.to(to_track_ith.dtype)
+                    to_track_ith < accept_lens.to(to_track_ith.dtype)
                 )
                 mamba_steps_to_track = torch.where(
                     can_track_mask,

@@ -3932,13 +3932,13 @@ class DFlashWorkerV2(BaseSpecWorker):
                 prefix_lens=prefix_lens,
                 draft_tokens=draft_tokens[:, 1:],
                 bonus_tokens=bonus_tokens,
-                correct_len=num_correct_drafts,
+                num_correct_drafts=num_correct_drafts,
                 cap_trim_lens=(
                     torch.zeros_like(accept_lens)
                     if cap_trim_lens is None
                     else cap_trim_lens
                 ),
-                commit_lens=accept_lens,
+                accept_lens=accept_lens,
                 rids=[req.rid for req in batch.reqs],
             )
         )
