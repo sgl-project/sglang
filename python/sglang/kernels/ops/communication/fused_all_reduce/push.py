@@ -141,7 +141,6 @@ def moe_finalize_all_reduce_residual_norm(
     return out, residual_out
 
 
-
 def mxfp8_empty(
     num_tokens: int, hidden_size: int, device
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -150,7 +149,9 @@ def mxfp8_empty(
     padded_rows = (num_tokens + 127) // 128 * 128
     return (
         torch.empty(num_tokens, hidden_size, dtype=torch.float8_e4m3fn, device=device),
-        torch.empty(padded_rows * (hidden_size // 32), dtype=torch.uint8, device=device),
+        torch.empty(
+            padded_rows * (hidden_size // 32), dtype=torch.uint8, device=device
+        ),
     )
 
 
