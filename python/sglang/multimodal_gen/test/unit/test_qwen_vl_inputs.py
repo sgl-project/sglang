@@ -39,6 +39,14 @@ def model(request, srt_runtime):
             deepstack_visual_indexes=[],
         ),
     )
+    if request.param is Qwen3VLConfig:
+        # Use the three-axis rotary layout from the Qwen3-VL checkpoint.
+        config.text_config.rope_parameters = {
+            "rope_type": "default",
+            "rope_theta": 5_000_000.0,
+            "mrope_section": [24, 20, 20],
+            "mrope_interleaved": True,
+        }
     yield (
         Qwen2_5_VLModel(config, enable_image_understanding=True)
         if isinstance(config, Qwen2_5_VLConfig)
