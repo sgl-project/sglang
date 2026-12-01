@@ -931,6 +931,15 @@ class ModelConfig:
             if n_group is not None:
                 self.hf_config.topk_group = n_group
 
+        # ERNIE 5.5 mxfp4 ckpts may declare the routed-expert layout via expert_dtype.
+        if (
+            not self.is_fp4_experts
+            and is_ernie5_5(self.hf_config)
+            and str(quantization_config.get("expert_dtype") or "").lower() == "mxfp4"
+        ):
+            self.is_fp4_experts = True
+            logger.info("Detected ERNIE 5.5 mxfp4 routed-expert layout.")
+
         # Handle hybrid NVFP4 moe (nvidia/DeepSeek-V4-Pro-NVFP4)
         self.nvfp4_moe_meta: Optional[dict] = None
         hybrid_quant_cfg = _quant_config_to_dict(
@@ -1063,6 +1072,7 @@ class ModelConfig:
         self.hf_eos_token_id = self._get_hf_eos_token_id()
         # Set by scheduler when reasoning_parser is enabled
         self.think_end_ids: Optional[List[int]] = None
+        self.think_end_lookahead_id: Optional[int] = None
         self.self_opened_think_start_ids: Optional[List[int]] = None
         self.request_selectable_think_end_id_sequences: Optional[List[List[int]]] = None
 
@@ -2324,6 +2334,7 @@ class ModelConfig:
             "auto-round-int8",
             "quark_int4fp8_moe",
             "quark_mxfp4",
+            "inkling2",
             "minimax_m3_nvfp4",
         ]
         if is_gfx95_supported():

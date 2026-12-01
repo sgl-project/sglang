@@ -234,14 +234,15 @@ class TestMixedPrecisionMoEDetection(unittest.TestCase):
 @unittest.skipUnless(torch.xpu.is_available(), "requires an Intel XPU")
 class TestMXFp4ExpertKernel(unittest.TestCase):
     def test_packed_weight_only_matches_bf16_reference(self):
+        """Use eight experts to satisfy the CRI grouped GEMM tile size."""
         generator = torch.Generator().manual_seed(7)
-        experts, hidden, intermediate = 3, 256, 256
+        experts, hidden, intermediate = 8, 256, 256
         layer = torch.nn.Module()
         scheme = CompressedTensorsW4A16Mxfp4MoE(has_input_global_scale=False)
         scheme.create_moe_runner(layer, MoeRunnerConfig())
         states = torch.randn(4, hidden, generator=generator).to(torch.bfloat16)
         weights = torch.tensor([[0.7, 0.3]] * 4, dtype=torch.float32)
-        ids = torch.tensor([[0, 1], [1, 2], [2, 0], [1, -1]], dtype=torch.int32)
+        ids = torch.tensor([[0, 1], [2, 3], [4, 5], [7, -1]], dtype=torch.int32)
 
         def make_weights(name, output_size, input_size):
             packed = torch.randint(

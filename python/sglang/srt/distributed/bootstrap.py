@@ -148,6 +148,8 @@ def init_parallel_runtime(
 
         reserve_runtime_memory(device=device, gpu_id=get_device().gpu_id)
     maybe_init_shared_mooncake_transfer_engine(gpu_id=get_device().gpu_id)
+    if device == "xpu":
+        _set_xpu_ccl_defaults()
 
     parallel = get_parallel()
     if device == "cpu":
@@ -220,10 +222,11 @@ def measure_pre_model_load_memory(*, device: str, is_draft_worker: bool) -> floa
     # Draft workers reuse the target pool config and may exist on only one PP
     # stage; including them in this WORLD reduction would deadlock on absent
     # peers.
+    solo = get_exec().moe.is_ep_offset_joiner  # Solo boot: no WORLD peers yet.
     pre_model_load_memory = get_available_gpu_memory(
         device,
         get_device().gpu_id,
-        distributed=get_world_group().world_size > 1 and not is_draft_worker,
+        distributed=get_world_group().world_size > 1 and not (is_draft_worker or solo),
         cpu_group=get_world_group().cpu_group,
     )
     local_gpu_memory = get_available_gpu_memory(device, get_device().gpu_id)
@@ -275,6 +278,14 @@ def _set_all_reduce_flags() -> None:
         # cutedsl has no legacy workspace for tagged groups to reduce over.
         and not uses_cutedsl_ar_fusion()
     )
+
+
+def _set_xpu_ccl_defaults() -> None:
+    # oneCCL reads this when the first communicator is created. On Arc Pro B70 (TP4,
+    # PCIe) it cuts graph-mode decode-size all-reduces from 17-26 us to 15-16 us
+    # and leaves prefill-size ones unchanged; a user-set value wins.
+    if "Arc" in torch.xpu.get_device_name():
+        os.environ.setdefault("CCL_SYCL_ALLREDUCE_ARC", "1")
 
 
 def _set_shm_master_env(dist_init_method: Optional[str]) -> None:
@@ -329,10 +340,14 @@ def _init_parallel_groups(
     tp_rank, pp_rank = parallel.tp_rank, parallel.pp_rank
     is_ep_joiner = get_exec().moe.is_ep_joiner
     is_scale_joiner = get_exec().moe.is_ep_scale_joiner
-    rank_offset = parallel.ep_join_rank_offset if is_scale_joiner else 0
+    is_offset_joiner = get_exec().moe.is_ep_offset_joiner
+    rank_offset = parallel.ep_join_rank_offset if is_offset_joiner else 0
     world_size = (
         rank_offset + tp_size * pp_size if is_scale_joiner else tp_size * pp_size
     )
+    # Recover-into-retired-slot: WORLD is the launch cohort, not tp*pp.
+    if is_offset_joiner and not is_scale_joiner:
+        world_size = (server_args.elastic_ep_initial_size or tp_size) * pp_size
     rank = rank_offset + tp_size * pp_rank + tp_rank
 
     init_distributed_environment(

@@ -26,22 +26,9 @@ def get_layer_config(config, layer, layer_name: str):
     from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
     from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 
-    def get_config(name: str, quantized: bool = True):
-        if not config.extra_config:
-            return (
-                config.weight_bits if quantized else 16,
-                config.group_size if quantized else -1,
-                config.sym if quantized else True,
-            )
-
-        # Exact match first
+    def find_extra_config(name: str):
         if name in config.extra_config:
-            cfg = config.extra_config[name]
-            return (
-                cfg.get("bits", config.weight_bits if quantized else 16),
-                cfg.get("group_size", config.group_size if quantized else -1),
-                cfg.get("sym", config.sym if quantized else True),
-            )
+            return config.extra_config[name]
 
         REGEX_SPECIAL_CHARS = set(r"*+?^$()[]{}|\\")
         for pattern, cfg in config.extra_config.items():
@@ -52,19 +39,18 @@ def get_layer_config(config, layer, layer_name: str):
 
             try:
                 if re.fullmatch(pattern, name):
-                    return (
-                        cfg.get("bits", config.weight_bits if quantized else 16),
-                        cfg.get("group_size", config.group_size if quantized else -1),
-                        cfg.get("sym", config.sym if quantized else True),
-                    )
+                    return cfg
             except re.error:
                 # Invalid regex, ignore.
                 continue
+        return None
 
+    def get_config(name: str, quantized: bool = True):
+        cfg = (find_extra_config(name) if config.extra_config else None) or {}
         return (
-            config.weight_bits if quantized else 16,
-            config.group_size if quantized else -1,
-            config.sym if quantized else True,
+            cfg.get("bits", config.weight_bits if quantized else 16),
+            cfg.get("group_size", config.group_size if quantized else -1),
+            cfg.get("sym", config.sym if quantized else True),
         )
 
     # 1. Exact match from config
@@ -96,7 +82,7 @@ def get_layer_config(config, layer, layer_name: str):
             )
 
     # 4. Handle fused QKV or other patterns
-    if config.extra_config:
+    if config.extra_config and find_extra_config(layer_name) is None:
         for fusion_key, sub_keys in config.packed_modules_mapping.items():
             if fusion_key in layer_name and layer_name.count(fusion_key) == 1:
                 sub_names = [

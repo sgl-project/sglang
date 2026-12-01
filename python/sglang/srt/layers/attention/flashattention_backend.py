@@ -1037,7 +1037,7 @@ class FlashAttentionBackend(AttentionBackend):
             or self.topk > 1
         ):
             raise ValueError(
-                "fa4 reads only a paged ring on a plain MHA pool with topk 1."
+                "FlashAttention reads only a paged ring on a plain MHA pool with topk 1."
             )
         self._draft_kv_ring = ring
         self._ring_page_cols = (
@@ -2994,7 +2994,7 @@ class FlashAttentionBackend(AttentionBackend):
                 is_draft_runner=self.is_draft_runner,
                 skip_prefill=self.skip_prefill,
                 max_bs=max_bs,
-                max_context_len=self.max_kv_len,
+                max_kv_len=self.max_kv_len,
                 num_draft_tokens=self.speculative_num_draft_tokens,
                 device=self.device,
                 is_read=self.topk > 1,
