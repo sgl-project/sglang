@@ -88,6 +88,7 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.tm.enable_trace = False
         self.tm.incremental_streaming_output = False
         self.tm.disaggregation_mode = DisaggregationMode.NULL
+        self.tm.init_cancel_retirement_static_support()
         self.tm._config_updates = []
         self.tm.init_request_dispatcher()
 
@@ -355,6 +356,37 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
         await self._no_request()
 
+    async def test_unknown_capacity_restores_plain_abort_for_same_instance(self):
+        """A full scheduler table must not leave an aborted client running."""
+        state = self._state()
+        self.tm.enable_metrics = True
+        self.tm.metrics_collector = Mock()
+
+        pending = await self._cancel()
+        self.assertEqual(pending.status_code, 202)
+        control = await self._next_request()
+        self.tm._release_req_states_on_failure({state.obj.rid: state})
+        self._receipt(control, status="unknown", reason="receipt_capacity")
+
+        replayed = await self._next_request()
+        self.assertIsInstance(replayed, AbortReq)
+        self.assertEqual(replayed.rid, state.obj.rid)
+        self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
+        self.assertFalse(self.tm._cancel_retirement_abort_mark_ids)
+
+    async def test_static_support_is_snapshotted_at_startup(self):
+        with patch.object(
+            self.tm,
+            "_cancel_retirement_static_support_reason",
+            wraps=self.tm._cancel_retirement_static_support_reason,
+        ) as support:
+            self.tm.init_cancel_retirement_static_support()
+            support.assert_called_once()
+            self.tm._cancel_retirement_static_support_error = "configured unsupported"
+            response = await self._cancel()
+            self.assertEqual(response.status_code, 422)
+            support.assert_called_once()
+
     async def test_scheduler_rejection_restores_plain_abort_for_same_instance(self):
         state = self._state()
         pending = await self._cancel()
@@ -419,6 +451,7 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
 
     async def test_topology_is_rejected_before_an_unknown_rid_lookup(self):
         with get_serving().override(tokenizer_worker_num=2):
+            self.tm.init_cancel_retirement_static_support()
             response = await self._cancel(rid="not-on-this-worker")
         self.assertEqual(response.status_code, 422)
         self.assertEqual(response.json()["status"], "unsupported")

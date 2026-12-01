@@ -775,6 +775,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
 
         self.maybe_init_router_registration()
+        self.init_cancel_retirement_static_support()
+
+    def init_cancel_retirement_static_support(self):
+        self._cancel_retirement_static_support_error = (
+            self._cancel_retirement_static_support_reason()
+        )
 
     def init_model_config(self):
         server_args = self.server_args
@@ -3013,7 +3019,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         # Topology is process-wide and must win over a missing local RID in
         # multi-tokenizer mode. Per-request ownership remains a live check.
-        if reason := self._cancel_retirement_static_support_reason():
+        if reason := self._cancel_retirement_static_support_error:
             return response("unsupported", reason)
         registry = getattr(self, "_cancel_retirement_registry", None)
         if registry is None:
@@ -3150,7 +3156,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def _replay_deferred_abort(self, rid: str) -> None:
         try:
-            self.abort_request(rid)
+            self.abort_request(rid, metric_already_recorded=True)
         except Exception:
             logger.exception(
                 "Failed to replay ordinary abort for rejected retirement %s", rid
@@ -3162,7 +3168,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             marks.pop(recv_obj.cancellation_id, None) if marks is not None else None
         )
         replay = False
-        if recv_obj.status == "unsupported" and marked_state is not None:
+        if (
+            recv_obj.status == "unsupported"
+            or recv_obj.reason in ("receipt_capacity", "dispatch_failed")
+        ) and marked_state is not None:
             # The scheduler rejected the operation before aborting. Restore
             # ordinary cancellation only for the instance marked by this wait.
             replay = self._restore_rejected_abort(
@@ -3174,12 +3183,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if replay:
             self._replay_deferred_abort(recv_obj.rid)
 
-    def abort_request(self, rid: str = "", abort_all: bool = False):
+    def abort_request(
+        self,
+        rid: str = "",
+        abort_all: bool = False,
+        metric_already_recorded: bool = False,
+    ):
         # Empty rid would startswith-match every request on the scheduler.
         if not abort_all and not rid:
             logger.warning("Ignore abort_request with empty rid and abort_all=False")
             return
         state = None if abort_all else self.rid_to_state.get(rid)
+        newly_aborted = False
         if not abort_all:
             if state is not None:
                 if state.abort_sent:
@@ -3193,6 +3208,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         # only while this exact instance still owns the RID.
                         self._cancel_retirement_deferred_aborts[instance_id] = state
                     return
+                newly_aborted = True
                 state.abort_sent = True
             elif get_serving().tokenizer_worker_num == 1:
                 return
@@ -3200,7 +3216,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         try:
             self._dispatch_to_scheduler(req)
         except BaseException:
-            if state is not None:
+            if newly_aborted and state is not None:
                 state.abort_sent = False
             raise
         if abort_all:
@@ -3209,7 +3225,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             for pending in self.rid_to_state.values():
                 if not pending.dispatched and not pending.waiting_at_pause_gate:
                     pending.abort_sent = True
-        if self.enable_metrics:
+        if (
+            self.enable_metrics
+            and not metric_already_recorded
+            and (abort_all or newly_aborted)
+        ):
             # TODO: also use custom_labels from the request
             self.metrics_collector.observe_one_aborted_request(
                 self.metrics_collector.labels
