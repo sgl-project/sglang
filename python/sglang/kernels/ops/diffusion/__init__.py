@@ -235,7 +235,7 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         "diffusion.modulate_scale_shift",
         KernelBackend.JIT,
         "modulate.modulate_scale_shift_jit:modulate_scale_shift",
-        _CUDA,
+        frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
     ),
     (
         "diffusion.residual_gate_add",
