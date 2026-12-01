@@ -391,6 +391,9 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
         "parallelism: allocatable slots per microbatch are bounded by "
         "pp-max-micro-batch-size, so the threshold may never be reached"
     )
+    assert cfg.idle_prefill_coalesce_ms <= 0, (
+        "--idle-prefill-coalesce-ms is not supported with pipeline parallelism"
+    )
 
 
 def check_server_args(server_args: Any):
@@ -687,6 +690,23 @@ def check_server_args(server_args: Any):
         raise ValueError(
             "--gc-freeze-every-batches requires --gc-freeze-after-batches > 0."
         )
+
+    if (
+        not math.isfinite(cfg.idle_prefill_coalesce_ms)
+        or cfg.idle_prefill_coalesce_ms < 0
+    ):
+        raise ValueError("--idle-prefill-coalesce-ms must be a finite number >= 0.")
+    if cfg.idle_prefill_coalesce_ms > 0:
+        if attn_dp_enabled_of(cfg):
+            raise ValueError(
+                "--idle-prefill-coalesce-ms is not currently supported with "
+                "attention DP (--attn-dp-size)."
+            )
+        if envs.SGLANG_RUST_SERVER.get():
+            raise ValueError(
+                "--idle-prefill-coalesce-ms is not currently supported with "
+                "SGLANG_RUST_SERVER."
+            )
 
     if cfg.kv_canary_sweep_interval > 0 and cfg.kv_canary == "none":
         raise ValueError(
