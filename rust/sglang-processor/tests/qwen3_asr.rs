@@ -9,6 +9,7 @@ use sglang_processor::dynamo_multimodal::{
     processor::{PositionOutput, TensorData},
     registry::ProcessorSpec,
 };
+use sha2::{Digest, Sha256};
 
 fn wav(sample_rate: u32, samples: u32) -> Vec<u8> {
     let bytes = 2 * samples;
@@ -42,7 +43,10 @@ fn wav_uses_the_shared_family_and_expands_the_prompt() {
     )
     .unwrap();
     let prompt = [7, 1, 2, 3, 9];
-    let audio = wav(16000, 16_001);
+    let reference: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/mm_parity/qwen3-asr-0.6b.audio.json")).unwrap();
+    let samples = u32::try_from(reference["samples"].as_u64().unwrap()).unwrap();
+    let audio = wav(16_000, samples);
     let limits = DecodeLimits {
         max_bytes: 1 << 20,
         max_frames: MAX_SAMPLES,
@@ -74,6 +78,37 @@ fn wav_uses_the_shared_family_and_expands_the_prompt() {
     };
     assert!(mask[..101].iter().all(|&value| value == 1));
     assert!(mask[101..].iter().all(|&value| value == 0));
+
+    fn sha256<const N: usize>(bytes: impl Iterator<Item = [u8; N]>) -> String {
+        let mut digest = Sha256::new();
+        for word in bytes {
+            digest.update(word);
+        }
+        format!("{:x}", digest.finalize())
+    }
+    assert_eq!(
+        sha256(mask.iter().map(|value| value.to_le_bytes())),
+        reference["mask_sha256"].as_str().unwrap(),
+    );
+    // The published Dynamo profile is still experimental. Keep the Python
+    // reference for the one known float divergence and check everything else
+    // exactly so this exception cannot hide a handoff regression.
+    let TensorData::F32(features) = &item.feature.data else {
+        panic!("expected F32 log-mel features");
+    };
+    let feature_sha256 = sha256(features.iter().map(|value| value.to_le_bytes()));
+    if let Some(gap) = reference["known_gap"].as_str() {
+        assert_ne!(
+            feature_sha256,
+            reference["feature_sha256"].as_str().unwrap(),
+            "features now match Python; remove the known gap: {gap}",
+        );
+    } else {
+        assert_eq!(
+            feature_sha256,
+            reference["feature_sha256"].as_str().unwrap()
+        );
+    }
 
     assert!(
         processor

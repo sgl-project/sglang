@@ -1,0 +1,9 @@
+{
+  "checkpoint": "Qwen/Qwen3-ASR-0.6B",
+  "revision": "5eb144179a02acc5e5ba31e748d22b0cf3e303b0",
+  "reference": "WhisperFeatureExtractor from transformers 5.19.0 with torch 2.15.0 on CPU (arm64); PCM sample i = (i % 251) * 16 - 2000, divided by 32768.0",
+  "samples": 16001,
+  "feature_sha256": "c9aac6f4ae9669f66e8c1524655d8c76857b3a683ed0e99ee94c05567fc6df20",
+  "mask_sha256": "7514e8b2f1b2cbd059018baad8fc14c01dc51b53c0a33b9c491d25aa052581d6",
+  "known_gap": "Dynamo's log-mel float values are not bit-exact to WhisperFeatureExtractor. This applies only to feature bytes."
+}
