@@ -58,6 +58,15 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 
 _GREEDY_VARIANT = "greedy"
+_NO_DSA_SEED_VARIANT = "no_dsa_seed"
+
+
+def _format_variant_label(base: Optional[str], no_dsa_seed: bool) -> Optional[str]:
+    if not no_dsa_seed:
+        return base
+    return (
+        f"{base}_{_NO_DSA_SEED_VARIANT}" if base is not None else _NO_DSA_SEED_VARIANT
+    )
 
 
 @dataclass
@@ -115,6 +124,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
     state). Instead it sets up its own state directly while making sure
     the parent's capture() / backend contract is satisfied.
     """
+
+    _draft_noseed_cuda_graph: bool = False
 
     def __init__(
         self,
@@ -324,6 +335,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             model_runner.model, "draft_step_fold"
         )
         self.draft_step_folds = []  # keeps the captured graphs' folds alive
+        self._draft_noseed_cuda_graph = envs.SGLANG_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get()
 
         # Capture
         try:
@@ -355,7 +367,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         return self.backend.cache_loc_dtype
 
     def _make_graph_key(self, bs, variant_label=None, attention_variant=None):
-        # variant_label is _GREEDY_VARIANT or None.
+        # variant_label encodes greedy and/or no-DSA-seed variants, or None.
         return ShapeKey(
             size=bs, variant_label=variant_label, attention_variant=attention_variant
         )
@@ -363,13 +375,22 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
     def _sampling_variant(self, forward_batch: ForwardBatch) -> Optional[str]:
         # Under rejection sampling an all-greedy batch replays the graph that
         # skips the draft proposal distribution (see draft_forward).
-        if (
-            get_spec().speculative_use_rejection_sampling
-            and forward_batch.sampling_info is not None
-            and forward_batch.sampling_info.facts.all_greedy
-        ):
-            return _GREEDY_VARIANT
-        return None
+        base = (
+            _GREEDY_VARIANT
+            if (
+                get_spec().speculative_use_rejection_sampling
+                and forward_batch.sampling_info is not None
+                and forward_batch.sampling_info.facts.all_greedy
+            )
+            else None
+        )
+        no_seed = (
+            self._draft_noseed_cuda_graph
+            and self.buffers.dsa_seed_topk is not None
+            and forward_batch.spec_info is not None
+            and getattr(forward_batch.spec_info, "dsa_topk_indices", None) is None
+        )
+        return _format_variant_label(base, no_seed)
 
     # -----------------------------------------------------------------
     # can_run_graph
@@ -632,17 +653,28 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                 if get_spec().speculative_use_rejection_sampling
                 else (None,)
             )
-            for variant in variants:
-                self.backend.capture_one(
-                    self._make_graph_key(
-                        num_seqs,
-                        variant_label=variant,
-                        attention_variant=attention_variant,
-                    ),
-                    functools.partial(run_once, greedy=variant == _GREEDY_VARIANT),
-                    capture_inputs=None,
-                    post_warmup_hook=post_warmup_hook,
-                )
+
+            def _capture_variants(no_dsa_seed: bool):
+                for variant in variants:
+                    self.backend.capture_one(
+                        self._make_graph_key(
+                            num_seqs,
+                            variant_label=_format_variant_label(variant, no_dsa_seed),
+                            attention_variant=attention_variant,
+                        ),
+                        functools.partial(run_once, greedy=variant == _GREEDY_VARIANT),
+                        capture_inputs=None,
+                        post_warmup_hook=post_warmup_hook,
+                    )
+
+            _capture_variants(no_dsa_seed=False)
+            if self._draft_noseed_cuda_graph and self.buffers.dsa_seed_topk is not None:
+                orig_dsa_seed = spec_info.dsa_topk_indices
+                spec_info.dsa_topk_indices = None
+                try:
+                    _capture_variants(no_dsa_seed=True)
+                finally:
+                    spec_info.dsa_topk_indices = orig_dsa_seed
 
     def _postprocess_output_to_raw_bs(self, out, raw_bs):
         parent_list, top_scores_index, draft_tokens, draft_probs = (
