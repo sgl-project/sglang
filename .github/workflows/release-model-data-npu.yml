@@ -8,13 +8,24 @@
 #   * GLM-5.3-W8A8 1P1D 32p PCP with the L3 Mooncake store (perf: L2 host +
 #     L3 storage HiCache hit rates);
 #   * Kimi-K3-W4A8 1P1D dummy with the L3 Mooncake store (perf: basic serving
-#     plus L2 host / L3 storage hit rates).
+#     plus L2 host / L3 storage hit rates);
+#   * Qwen3.5-397B-A17B-W4A8 1P1D 16p with the L3 Mooncake store (perf: L2
+#     host / L3 storage hit rates, basic decode probes, and a 1024x1024 image
+#     benchmark).
 # The two 32p GLM cases run on 4 NPU nodes (2 prefill + 2 decode); the
-# DSV4-Flash and Kimi-K3 cases run on 2 NPU nodes (1 prefill + 1 decode). Each
-# PD-separated pool is paired with one router node. Metrics land in the
-# versioned shared-disk layout (/root/.cache/tests/output/...) consumed by the
-# data dashboard, and are also uploaded as workflow artifacts for direct
+# DSV4-Flash, Kimi-K3 and Qwen3.5 cases run on 2 NPU nodes (1 prefill + 1
+# decode). Each PD-separated pool is paired with one router node. Metrics land
+# in the versioned shared-disk layout (/root/.cache/tests/output/...) consumed
+# by the data dashboard, and are also uploaded as workflow artifacts for direct
 # download.
+#
+# Use the workflow_dispatch "case_filter" input to run a subset of the matrix
+# without editing it, e.g. case_filter=test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake
+# runs only the Qwen3.5 case; leave it empty or "all" to run every case.
+#
+# TEMPORARY: while the Qwen3.5 case is being validated, PR-triggered runs only
+# execute that case (see the collect-multi-node job condition). Revert that
+# clause to restore "PR runs collect every case".
 #
 name: Release Model Data (NPU)
 
@@ -32,12 +43,17 @@ on:
         description: 'NPU image used by the enabled case. Defaults to the Ascend a3 image the multi-node PD case below needs.'
         required: false
         type: string
-        default: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060'
+        default: 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B062'
       use_image_sglang:
         description: "If 'true' (default), the job imports sglang from the image's site-packages. Set 'false' to use the checked-out source."
         required: false
         type: string
         default: 'true'
+      case_filter:
+        description: 'Comma-separated matrix "name" values to run, e.g. "test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake". Leave empty or "all" to run every case.'
+        required: false
+        type: string
+        default: 'all'
 
 concurrency:
   group: npu-release-model-data-${{ github.ref }}
@@ -62,13 +78,20 @@ jobs:
 
   # Multi-node PD separation with one router node. Each case declares its
   # topology in NPU_TEST_RESOURCE_INFO (2 prefill + 2 decode for the 32p GLM
-  # cases, 1 prefill + 1 decode for the DSV4-Flash and Kimi-K3 cases), starts
-  # the L3 Mooncake store on its prefill side, and uses the Mooncake backend
-  # for the PD KV transfer. max-parallel: 1 keeps the cases serial because they
-  # share the NPU cluster.
+  # cases, 1 prefill + 1 decode for the DSV4-Flash, Kimi-K3 and Qwen3.5 cases),
+  # starts the L3 Mooncake store on its prefill side, and uses the Mooncake
+  # backend for the PD KV transfer. max-parallel: 1 keeps the cases serial
+  # because they share the NPU cluster.
   collect-multi-node:
     name: ${{ matrix.name }}
     needs: [metadata]
+    # case_filter lets a manual run pick a subset (e.g. only the Qwen3.5 case).
+    #
+    # TEMPORARY: PR-triggered runs only execute the newly added Qwen3.5 case,
+    # so validating this PR does not re-collect the other four cases. Revert
+    # the `github.event_name == 'pull_request'` clause once the case is
+    # verified, restoring the case_filter-only condition.
+    if: ${{ !cancelled() && ((github.event_name == 'pull_request' && matrix.name == 'test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake') || (github.event_name == 'workflow_dispatch' && (inputs.case_filter == '' || inputs.case_filter == 'all' || contains(format(',{0},', inputs.case_filter), format(',{0},', matrix.name))))) }}
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -90,6 +113,9 @@ jobs:
           - name: test_npu_kimi_k3_w4a8_1p1d_mooncake_dummy
             test_type: perf
             test_case: test/registered/npu/basic_function/mooncake/test_npu_kimi_k3_w4a8_1p1d_mooncake_dummy.py
+          - name: test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake
+            test_type: perf
+            test_case: test/registered/npu/basic_function/mooncake/test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake.py
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
       runner: linux-amd64-cpu-4
@@ -102,12 +128,12 @@ jobs:
       # Release data is collected from the case's dumped metrics.
       # workflow_dispatch defaults the image; pull_request runs have no inputs,
       # so fall back to the a3 image here as well.
-      image: ${{ inputs.image || 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060' }}
+      image: ${{ inputs.image || 'swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B062' }}
       # prefill_decode_deployment is intentionally omitted: each case declares
-      # its 1P1D topology (1 prefill + 1 decode for the DSV4-Flash and Kimi-K3
-      # cases, 2 prefill + 2 decode for the 32p GLM cases, plus one router
-      # node) in NPU_TEST_RESOURCE_INFO, which the runner reads from the case
-      # file.
+      # its 1P1D topology (1 prefill + 1 decode for the DSV4-Flash, Kimi-K3 and
+      # Qwen3.5 cases, 2 prefill + 2 decode for the 32p GLM cases, plus one
+      # router node) in NPU_TEST_RESOURCE_INFO, which the runner reads from the
+      # case file.
       container_patches: ${{ matrix.container_patches || '' }}
       run_start_metadata: ${{ needs.metadata.outputs.run_start_metadata }}
       use_image_sglang: ${{ inputs.use_image_sglang || 'true' }}
