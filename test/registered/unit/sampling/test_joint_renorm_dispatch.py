@@ -6,6 +6,7 @@ or on a platform without the kernel, the two single-filter kernels must run in
 the original order: top-p on the original distribution, then top-k.
 """
 
+import unittest
 from types import SimpleNamespace
 from unittest import mock
 
@@ -128,3 +129,7 @@ class TestJointRenormDispatch(CustomTestCase):
         self.assertIs(out, probs)
         self.assertEqual(order, ["top_k"])
         fused.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
