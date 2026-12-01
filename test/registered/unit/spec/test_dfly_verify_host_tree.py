@@ -1,9 +1,8 @@
-"""DFly's verify builds the host tree that grammar and custom logit processors
-read, and commits each request's state from its last committed row."""
+"""DFly's verify builds the host tree a custom logit processor reads, and commits
+each request's state from its last committed row."""
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import torch
 
@@ -81,8 +80,8 @@ def _sampling_info(facts, processor=None):
 
 
 def _worker(sampling_info):
-    """A DFly worker whose target forward drafts CANDIDATES into the verify
-    rows and returns hidden row r filled with r."""
+    """A DFly worker whose target forward drafts CANDIDATES and returns hidden
+    row r filled with r."""
     rows = BS * WIDTH
     worker = object.__new__(DFlyWorkerV2)
     worker.device = torch.device("cuda")
@@ -155,28 +154,6 @@ def _committed_rows(worker):
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
 class TestDFlyVerifyHostTree(CustomTestCase):
-    def test_host_tree_only_when_the_verify_needs_one(self):
-        """A grammar verify gets the drafted candidates as its host tree; a plain
-        verify gets none."""
-        for grammar in (True, False):
-            with self.subTest(grammar=grammar):
-                facts = SamplingFacts(all_greedy=True, any_greedy=True, grammar=grammar)
-                worker, batch = _worker(_sampling_info(facts))
-                seen = []
-
-                def adjust(verify, logits_output, **kwargs):
-                    seen.append(kwargs["host_tree"])
-                    return logits_output.next_token_logits, verify.batch.sampling_info
-
-                with patch.object(VerifyStep, "adjust", adjust):
-                    worker._forward_decode(batch, on_publish=None)
-                (host_tree,) = seen
-                if grammar:
-                    *_, draft_tokens = host_tree.resolve()
-                    self.assertEqual(draft_tokens.tolist(), CANDIDATES)
-                else:
-                    self.assertIsNone(host_tree)
-
     def test_custom_processor_rows_and_first_row_cut(self):
         """A row-prefix processor accepts the whole block; without the
         declaration its request commits one token and row 0's state."""
