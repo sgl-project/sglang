@@ -72,11 +72,11 @@ class TestApplyCustomLogitProcessor(CustomTestCase):
             vocab_size=4,
             facts=SamplingFacts(custom_logit_processor=True),
             custom_params=params,
-            custom_logit_processors={
-                0: ProcessorRows(
-                    processor=processor, rows=[0, 2], indices=torch.tensor([0, 2])
+            custom_logit_processors=[
+                ProcessorRows(
+                    processor=processor, rows_host=[0, 2], rows=torch.tensor([0, 2])
                 )
-            },
+            ],
             device="cpu",
         )
         logits = torch.zeros(batch_size * num_tokens, 4)

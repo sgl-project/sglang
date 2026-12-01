@@ -147,9 +147,9 @@ class TestVerifyPenaltyPaths(CustomTestCase):
             all_greedy=True, any_greedy=True, grammar=True, custom_logit_processor=True
         )
         info.custom_params = [{"req": 0}, {"req": 1}]
-        info.custom_logit_processors = {
-            0: ProcessorRows(processor=_Record(), rows=[1], indices=torch.tensor([1]))
-        }
+        info.custom_logit_processors = [
+            ProcessorRows(processor=_Record(), rows_host=[1], rows=torch.tensor([1]))
+        ]
         verify_input = SimpleNamespace(
             draft_token_num=width,
             draft_token=verify_tokens.reshape(-1),

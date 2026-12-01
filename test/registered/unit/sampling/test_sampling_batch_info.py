@@ -605,12 +605,11 @@ class TestStepBuilds(CustomTestCase):
         self.assertTrue(info.facts.custom_logit_processor)
         self.assertIsNotNone(info.custom_logit_processors)
         self.assertEqual(len(info.custom_logit_processors), 1)
-        key = list(info.custom_logit_processors.keys())[0]
-        entry = info.custom_logit_processors[key]
+        entry = info.custom_logit_processors[0]
         self.assertIsInstance(entry.processor, DisallowedTokensLogitsProcessor)
-        self.assertEqual(entry.rows, [0])
-        self.assertEqual(entry.indices.tolist(), entry.rows)
-        self.assertEqual(entry.indices.dtype, torch.long)
+        self.assertEqual(entry.rows_host, [0])
+        self.assertEqual(entry.rows.tolist(), entry.rows_host)
+        self.assertEqual(entry.rows.dtype, torch.long)
         # custom_params should be collected for all reqs
         self.assertEqual(len(info.custom_params), 2)
 
