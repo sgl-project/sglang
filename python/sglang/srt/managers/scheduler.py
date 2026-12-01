@@ -2394,7 +2394,7 @@ class Scheduler(
         """Grammar barrier (spec-v2 overlap): advance the FSM over any not-yet
         -processed decode result still in the queue, so a following verify()'s
         bitmask sees the previous batch's committed tokens. Invoked mid-worker
-        (before generate_token_bitmask) so the CPU advance overlaps the target
+        (before build_verify_grammar_mask) so the CPU advance overlaps the target
         verify forward. Idempotent; no-op when the queue is empty or has no grammar.
         """
         for prev_batch, prev_result in self.result_queue:
@@ -5542,7 +5542,7 @@ class Scheduler(
         self._on_step_forward_recorded(forward_done)
         return forward_done
 
-    def _set_sampling_step_state(self, batch: ScheduleBatch) -> None:
+    def _set_sampling_launch_state(self, batch: ScheduleBatch) -> None:
         if batch.forward_mode.is_decode():
             if batch.decode_rows is None or not batch.decode_rows.matches(batch):
                 batch.decode_rows = DecodeRows.build(batch, self.sampling_params_pool)
@@ -5554,7 +5554,7 @@ class Scheduler(
                 batch.req_pool_indices[:num_reqs],
                 batch.req_pool_indices_cpu[:num_reqs],
             )
-        batch.sampling_info.set_step_state(
+        batch.sampling_info.set_launch_state(
             batch.reqs, rows, num_prefill_rows=batch.num_prefill_rows()
         )
 
@@ -5590,7 +5590,7 @@ class Scheduler(
 
         # Run forward
         if self.is_generation:
-            self._set_sampling_step_state(batch)
+            self._set_sampling_launch_state(batch)
             if self.enable_overlap:
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).

@@ -27,7 +27,7 @@ def _batch(rids, block_size, *, sampling_seeds=None, encoder=False, empty=False)
     sampling_info = (
         None
         if sampling_seeds is None
-        else SimpleNamespace(sampling_seed=torch.tensor(sampling_seeds))
+        else SimpleNamespace(sampling_seeds=torch.tensor(sampling_seeds))
     )
     num_tokens = 0 if empty else len(rids) * block_size
     return SimpleNamespace(
