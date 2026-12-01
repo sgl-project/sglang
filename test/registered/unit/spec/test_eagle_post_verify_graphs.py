@@ -30,7 +30,6 @@ from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import (
     eagle_post_verify_graphs,
@@ -182,12 +181,11 @@ def _eager(batch, verify_input, logits, sim_rng, graphs=None):
     logits = logits.clone()
     predict, accept_lens, accept_index = eagle_sample(
         verify_input,
-        SamplingPipeline(sampler=None, watermark=None).plan_verify(
-            batch, watermark_full_mask=True
-        ),
+        batch,
         SimpleNamespace(next_token_logits=logits, next_token_logits_vocab_shard=None),
         logits,
         batch.sampling_info,
+        watermark=False,
         simulated_acc_len=sim_len,
         simulated_acc_len_rng=sim_rng,
     )
@@ -473,13 +471,6 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                     graphs.join()
                     if graphed:
                         self.assertIsNotNone(got)
-                        got = (
-                            got.tokens,
-                            got.accept_lens,
-                            got.accept_index,
-                            got.new_seq_lens,
-                            got.bonus_tokens,
-                        )
                     else:
                         self.assertIsNone(got)
                         got = _eager(batch, verify_input, logits, worker_rng, graphs)
@@ -976,8 +967,7 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
             last = None
             for i in range(self.ROUNDS):
                 # run_batch(N+1): its replay, then the hand-off of its result
-                accept = verify_round()
-                predict, accept_lens = accept.tokens, accept.accept_lens
+                predict, accept_lens = verify_round()[:2]
                 want = predict.clone(), accept_lens.clone()
                 result = GenerationBatchResult(
                     next_token_ids=predict,
