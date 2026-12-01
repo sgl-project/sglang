@@ -10,6 +10,9 @@ import torch
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.uno_tree import build_uno_tree_proposal
+from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
+    STOCK_SPECULATIVE_RUNTIME_HOOKS,
+)
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
@@ -18,12 +21,10 @@ from sglang.srt.model_executor.forward_context import (
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_schedule, get_spec
-from sglang.srt.sampling.sampling_batch_info import adjusts_logits
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.speculative.eagle_utils import default_tree_mask_mode
 from sglang.srt.speculative.eagle_worker_common import (
-    STOCK_SPECULATIVE_RUNTIME_HOOKS,
     bind_eagle_runtime_hooks,
     build_eagle_verify_input,
     run_eagle_verify,
@@ -249,10 +250,10 @@ class UnoWorkerV2(BaseSpecWorker):
         if sampling_info is None:
             raise RuntimeError("UNO requires sampling metadata.")
 
-        if sampling_info.need_min_p_sampling:
+        if sampling_info.facts.need_min_p:
             raise NotImplementedError("UNO does not support min-p sampling.")
 
-        if adjusts_logits(sampling_info, has_grammar=batch.has_grammar):
+        if sampling_info.facts.edits_logits:
             raise NotImplementedError(
                 "UNO does not support logit adjustments (grammar, penalties, "
                 "logit bias, custom logit processors, or watermarks)."
@@ -503,7 +504,7 @@ class UnoWorkerV2(BaseSpecWorker):
         )
 
         sampling_info = batch.sampling_info
-        if sampling_info.is_all_greedy:
+        if sampling_info.facts.all_greedy:
             clean_root_tokens = torch.argmax(
                 draft_logits[:, 0, :],
                 dim=-1,
@@ -572,7 +573,6 @@ class UnoWorkerV2(BaseSpecWorker):
             topk=self.candidate_top_k,
             num_draft_tokens=self.verify_width,
             device=self.device,
-            metadata_ready_pre_pad=False,
             finalize_tree_path=True,
             uno_target_max_top_k=draft_state.max_top_k,
         )
@@ -682,7 +682,7 @@ class UnoWorkerV2(BaseSpecWorker):
             req_pool_indices=batch.req_pool_indices,
         )
         sampling_info = batch.sampling_info
-        all_greedy = sampling_info.is_all_greedy
+        all_greedy = sampling_info.facts.all_greedy
         max_top_k = draft_state.max_top_k
         uniform_top_k_value = draft_state.uniform_top_k_value
         draft_result, candidates = self._run_draft_block(
