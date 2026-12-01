@@ -141,12 +141,13 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         with self.assertRaises(zmq.Again):
             await self.scheduler_input.recv(flags=zmq.NOBLOCK)
 
-    def _receipt(self, request, *, instance=None, status="retired"):
+    def _receipt(self, request, *, instance=None, status="retired", reason=""):
         output = CancellationRetirementOutput(
             rid=request.rid,
             cancellation_id=request.cancellation_id,
             request_instance_id=instance or request.request_instance_id,
             status=status,
+            reason=reason,
         )
         output = msgpack_decode(msgpack_encode(output))
         self.assertIsInstance(output, CancellationRetirementOutput)
@@ -182,6 +183,76 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
         await self._no_request()
 
+    async def test_pending_generation_send_requires_scheduler_retirement(self):
+        state = self._state()
+        state.dispatched = False
+        tokenized = TokenizedGenerateReqInput(
+            rid=state.obj.rid,
+            input_text="",
+            input_ids=array("q", [1]),
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            time_stats=APIServerReqTimeStats(),
+        )
+        self.tm.mm_processor = None
+
+        async def prepare_mm(_):
+            return []
+
+        self.tm.cuda_vmm_feature_transport = SimpleNamespace(
+            prepare_for_dispatch_async=prepare_mm,
+            cancel_for_dispatch=Mock(),
+        )
+        self.tm.positional_embeds_transport = SimpleNamespace(
+            prepare_for_dispatch=Mock(return_value=[]),
+            cancel_for_dispatch=Mock(),
+        )
+        loop = asyncio.get_running_loop()
+        generation_send = loop.create_future()
+        generation_started = asyncio.Event()
+        dispatched = []
+
+        def dispatch(obj):
+            dispatched.append(obj)
+            if isinstance(obj, TokenizedGenerateReqInput):
+                generation_started.set()
+                return generation_send
+            future = loop.create_future()
+            future.set_result(None)
+            return future
+
+        with patch.object(self.tm, "_dispatch_to_scheduler", side_effect=dispatch):
+            generation_task = asyncio.create_task(self.tm._send_one_request(tokenized))
+            self.tasks.append(generation_task)
+            await asyncio.wait_for(generation_started.wait(), 1)
+            self.assertFalse(state.dispatched)
+
+            pending = await self._cancel()
+            self.assertEqual(pending.status_code, 202)
+            self.assertEqual(pending.json()["status"], "pending")
+            self.assertEqual(len(dispatched), 2)
+            self.assertIsInstance(dispatched[0], TokenizedGenerateReqInput)
+            control = dispatched[1]
+            self.assertIsInstance(control, CancellationRetirementReq)
+
+            generation_send.set_result(None)
+            await generation_task
+            self.assertTrue(state.dispatched)
+            retry = await self._cancel()
+            self.assertEqual(retry.status_code, 202)
+
+            self._receipt(control, status="retired")
+            confirmed = await self._cancel()
+            self.assertEqual(confirmed.status_code, 200)
+            self.assertEqual(confirmed.json()["status"], "retired")
+
     async def test_dispatched_wait_marks_abort_once_and_deduplicates_disconnect(self):
         state = self._state()
         self.tm.enable_metrics = True
@@ -196,6 +267,39 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
         self.tm.abort_request(state.obj.rid)
         self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
+        await self._no_request()
+
+    async def test_scheduler_rejection_restores_plain_abort_for_same_instance(self):
+        state = self._state()
+        pending = await self._cancel()
+        self.assertEqual(pending.status_code, 202)
+        control = await self._next_request()
+        self.assertTrue(state.abort_sent)
+
+        self._receipt(control, status="unsupported", reason="unsupported_request_queue")
+        rejected = await self._cancel()
+        self.assertEqual(rejected.status_code, 422)
+        self.assertFalse(state.abort_sent)
+
+        self.tm.abort_request(state.obj.rid)
+        ordinary = await self._next_request()
+        self.assertIsInstance(ordinary, AbortReq)
+        self.assertEqual(ordinary.rid, state.obj.rid)
+
+    async def test_scheduler_rejection_does_not_clear_reused_rid_abort(self):
+        old_state = self._state(instance="instance-a")
+        pending = await self._cancel()
+        self.assertEqual(pending.status_code, 202)
+        control = await self._next_request()
+        new_state = self._state(instance="instance-b")
+        new_state.abort_sent = True
+
+        self._receipt(control, status="unsupported", reason="unsupported_request_queue")
+        rejected = await self._cancel()
+        self.assertEqual(rejected.status_code, 422)
+        self.assertTrue(old_state.abort_sent)
+        self.assertTrue(new_state.abort_sent)
+        self.tm.abort_request(new_state.obj.rid)
         await self._no_request()
 
     async def test_topology_is_rejected_before_an_unknown_rid_lookup(self):
@@ -448,9 +552,11 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.assertEqual(rejected.status_code, 422)
         legacy = await self.client.post("/abort_request", json={"rid": rid})
         self.assertEqual(legacy.status_code, 200)
-        # The wait-mode cancellation already fenced this state; disconnect does
-        # not emit a second legacy AbortReq.
-        await self._no_request()
+        # Scheduler rejection did not cancel the captured instance, so the
+        # later plain abort remains eligible and reaches the scheduler.
+        ordinary = await self._next_request()
+        self.assertIsInstance(ordinary, AbortReq)
+        self.assertEqual(ordinary.rid, rid)
 
     async def test_wait_requires_enabled_feature_exact_rid_and_bounded_timeout(self):
         self._state()
