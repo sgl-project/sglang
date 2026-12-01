@@ -171,22 +171,29 @@ class TestDevicePoolEntry(CustomTestCase):
                         expected,
                     )
 
-    def test_grouped_ranges_reject_unpacked_buffer_count_mismatch(self):
+    def test_grouped_ranges_support_different_buffer_counts_per_layer(self):
+        components = [
+            [torch.zeros((4, width), dtype=torch.uint8) for width in (3, 4, 5)],
+            [torch.zeros((4, width), dtype=torch.uint8) for width in (6, 7, 8)],
+        ]
         pool = DevicePoolEntry(
             name=PoolName.KV,
             indices_from_pool=PoolName.KV,
             device_pool=None,
-            components=[
-                [torch.zeros((4, width), dtype=torch.uint8) for width in (3, 4, 5)]
-            ],
+            components=components,
             layer_mapping={0: 0, 1: (1, 2)},
             page_size=1,
             rows_are_pages=True,
             packed=False,
         )
-        self.assertIsNotNone(pool.get_prepared_layers_range_meta([0], [1]))
-        with self.assertRaisesRegex(ValueError, "different number of buffers"):
-            pool.get_prepared_layers_range_meta([0], [0, 1])
+        self.assertEqual(
+            pool.get_prepared_layers_range_meta([1], [0, 1]),
+            (
+                [[buffer[1].data_ptr() for buffer in group] for group in components],
+                [[3, 4, 5], [6, 7, 8]],
+                [[0, 3, 7], [0, 6, 13]],
+            ),
+        )
 
     def test_rejects_invalid_pages_and_empty_buffers(self):
         with self.assertRaisesRegex(ValueError, "has no storage buffers"):
@@ -638,28 +645,6 @@ class TestUmbpMultiBufferLayerMapping(CustomTestCase):
         buffers = [torch.zeros((8, 4), dtype=torch.uint8) for _ in range(4)]
         entry = self._entry([buffers], {0: (0, 1), 1: (2, 3)})
         self.assertEqual(_ordered_layers(entry), [0, 1])
-
-    def test_range_items_emits_every_buffer_of_a_multi_buffer_layer(self):
-        from sglang.srt.mem_cache.storage.umbp.umbp_direct_linker import (
-            UMBPDirectLinker,
-            _PoolRangePlan,
-        )
-
-        buffers = [torch.zeros((8, 4), dtype=torch.uint8) for _ in range(4)]
-        entry = self._entry([buffers], {0: (0, 1), 1: (2, 3)})
-        plan = _PoolRangePlan(
-            name=PoolName.KV, keys=["k"], locations=[0], entries_per_page=1, entry=entry
-        )
-
-        items = UMBPDirectLinker._range_items(
-            object.__new__(UMBPDirectLinker), plan, [0, 1]
-        )
-
-        # One list per logical layer, each carrying that layer's two buffers in
-        # (component, buffer) order -- the order the object is serialized in.
-        self.assertEqual([len(layer) for layer in items], [2, 2])
-        offsets = [item[3] for layer in items for item in layer]
-        self.assertEqual(offsets, entry._component_offsets[0])
 
 
 if __name__ == "__main__":

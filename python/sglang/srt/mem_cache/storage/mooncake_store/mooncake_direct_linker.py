@@ -583,7 +583,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     # Build split-head metadata inside the worker to bound the
                     # number of live pointer ranges across all layer groups.
                     entry = self.pools[name]
-                    objects = len(entry.components)
+                    objects = entry.objects_per_page
                     step = max(1, _MAX_BATCH_RANGES // len(entry.kv_buffer))
                     for start in range(0, len(locations), step):
                         end = start + step

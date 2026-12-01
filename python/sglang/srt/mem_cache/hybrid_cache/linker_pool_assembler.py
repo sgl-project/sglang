@@ -155,49 +155,43 @@ class DevicePoolEntry:
         component's ranges for every mapped layer. Returns None when no layer
         is mapped.
         """
-        per_layer = []
+        indices_by_layer = []
         for layer in layers:
             mapped = self.layer_mapping.get(layer)
-            if mapped is None:
-                continue
-            buffer_indices = [mapped] if isinstance(mapped, int) else list(mapped)
-            per_layer.append(
-                [
-                    (*component[index], offsets[index])
-                    for component, offsets in zip(
-                        self.buffer_meta, self._component_offsets
-                    )
-                    for index in buffer_indices
-                ]
-            )
-        if not per_layer:
+            if mapped is not None:
+                indices_by_layer.append(
+                    (mapped,) if isinstance(mapped, int) else mapped
+                )
+        if not indices_by_layer:
             return None
 
-        # Per-row Python loops dominated large loads; build the grid in numpy.
         rows = np.asarray(locations, dtype=np.int64)
-        if self.packed:
-            items = np.array(
-                [item for items in per_layer for item in items], dtype=np.int64
-            )
-            ptrs = rows[:, None] * items[:, 1] + items[:, 0]
-            # Every row shares one read-only size and offset list.
-            sizes, offsets = items[:, 2].tolist(), items[:, 3].tolist()
-            return ptrs.tolist(), [sizes] * len(rows), [offsets] * len(rows)
-
-        if len({len(items) for items in per_layer}) != 1:
-            raise ValueError(
-                f"Pool {self.name} maps a different number of buffers per layer."
-            )
-        if not per_layer[0]:
+        if not rows.size or not any(indices_by_layer):
             return [], [], []
-        # Each component is a separate object, with layer-major ranges.
-        component_count = len(self.components)
-        items = (
-            np.asarray(per_layer, dtype=np.int64)
-            .reshape(len(per_layer), component_count, -1, 4)
-            .transpose(1, 0, 2, 3)
-            .reshape(component_count, -1, 4)
-        )
+
+        components = list(zip(self.buffer_meta, self._component_offsets, strict=True))
+        if self.packed:
+            objects = [
+                [
+                    (*component[index], offsets[index])
+                    for indices in indices_by_layer
+                    for component, offsets in components
+                    for index in indices
+                ]
+            ]
+        else:
+            objects = [
+                [
+                    (*component[index], offsets[index])
+                    for indices in indices_by_layer
+                    for index in indices
+                ]
+                for component, offsets in components
+            ]
+
+        # Vectorize pointer arithmetic across (row, object, range). Sizes and
+        # offsets are independent of the row and can be shared across pages.
+        items = np.asarray(objects, dtype=np.int64)
         ptrs = rows[:, None, None] * items[None, :, :, 1] + items[None, :, :, 0]
         return (
             ptrs.reshape(-1, items.shape[1]).tolist(),

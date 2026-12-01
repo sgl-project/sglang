@@ -74,10 +74,10 @@ class TestPackedDraftRanges(CustomTestCase):
         )
         self.assertEqual(_ordered_layers(entry), [3, 5])
         linker = UMBPDirectLinker.__new__(UMBPDirectLinker)
-        linker.pools = {PoolName.SWA: entry}
-        plan = _PoolRangePlan(PoolName.SWA, ["page"], [1], 1, entry)
+        linker.pool_layers = {PoolName.SWA: [3, 5]}
+        plan = _PoolRangePlan(PoolName.SWA, ["page"], [1], entry)
         self.assertEqual(
-            linker._layer_group_ranges(plan, [3]),
+            entry.get_prepared_layers_range_meta(plan.locations, [3]),
             (
                 [[buffers[0][1].data_ptr(), buffers[2][1].data_ptr()]],
                 [[3, 7]],
@@ -85,7 +85,7 @@ class TestPackedDraftRanges(CustomTestCase):
             ),
         )
         self.assertEqual(
-            linker._layer_group_ranges(plan, [3, 5]),
+            linker._all_layer_ranges(plan),
             (
                 [
                     [
@@ -152,7 +152,8 @@ class TestUnifiedHeadGroups(CustomTestCase):
                 batch_exists=lambda keys: [key in objects for key in keys],
             ),
         )
-        linker.pools = {PoolName.KV: _head_group_entry(entry, 2)}
+        grouped_entry = _head_group_entry(entry, 2)
+        linker.pools = {PoolName.KV: grouped_entry}
         linker.pool_layers = {PoolName.KV: [0, 1, 2]}
         linker.layer_group = 2
         linker.num_layers = 3
@@ -161,7 +162,9 @@ class TestUnifiedHeadGroups(CustomTestCase):
         self.enterContext(mock.patch.object(umbp_direct_linker, "RANGES_PER_CALL", 12))
         range_meta = self.enterContext(
             mock.patch.object(
-                linker, "_layer_group_ranges", wraps=linker._layer_group_ranges
+                grouped_entry,
+                "get_prepared_layers_range_meta",
+                wraps=grouped_entry.get_prepared_layers_range_meta,
             )
         )
         linker.layer_done_counter = unified_cache_linker.LayerWiseLoadCounter(3)
@@ -196,7 +199,7 @@ class TestUnifiedHeadGroups(CustomTestCase):
         for buffer in buffers:
             torch.testing.assert_close(buffer[dest_slots], buffer[source_slots])
         self.assertEqual(
-            [call.args[0].locations for call in range_meta.call_args_list],
+            [call.args[0] for call in range_meta.call_args_list],
             [[3], [1], [4], [2], [4], [2]],
         )
 
