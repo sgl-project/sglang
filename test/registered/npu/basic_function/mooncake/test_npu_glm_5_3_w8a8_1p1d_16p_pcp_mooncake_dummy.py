@@ -214,10 +214,13 @@ GLM_5_3_PCP_PD_SEP_PREFILL_ARGS = [
     "kernel_ascend",
     "--hicache-ratio",
     1.2,
-    # MLA on NPU maps page_first to page_first_kv_split, which the Mooncake L3
-    # backend's get_page_buffer_meta supports (layer_first_kv_split does not).
+    # The dummy case runs bf16 KV (no modelslim quantization). With
+    # kernel_ascend plus the page_first layout the NPU AIV host<->device copy
+    # handed a non-registered host pointer to MTE and killed the scheduler
+    # (aicore exception, ACL 507015); the DCP dummy passes with layer_first, so
+    # use the same layout here. The real-weight case keeps page_first.
     "--hicache-mem-layout",
-    "page_first",
+    "layer_first",
     "--hicache-write-policy",
     "write_through",
     "--hicache-storage-prefetch-policy",
