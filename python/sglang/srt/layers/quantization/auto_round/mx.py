@@ -73,8 +73,6 @@ def _from_native_mxfp_config(cls, config: dict[str, Any]):
     act_group_size = int(cls.get_from_keys_or(config, ["act_group_size"], group_size))
     if bits not in (4, 8):
         raise NotImplementedError("AutoRound MX loading supports MXFP4 and MXFP8 only")
-    # MXFP4 executes as W4A16 on XPU (moe_grouped_mm_nt_xe20_w4a16 consumes
-    # bf16 activations), so an unquantized-activation export is the common case.
     if act_bits not in (bits, 16):
         raise NotImplementedError(
             f"AutoRound MX loading supports act_bits in {{{bits}, 16}}, got {act_bits}"
@@ -116,8 +114,6 @@ def _from_native_mxfp_config(cls, config: dict[str, Any]):
                 "mxfp4-pack-quantized" if local_bits == 4 else "mxfp8-quantized"
             ),
         }
-        # Omitted for W4A16: an input_activations entry would declare activation
-        # quantization the XPU MXFP4 path does not perform.
         if local_act_bits < 16:
             group["input_activations"] = {
                 "num_bits": local_act_bits,

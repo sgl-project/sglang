@@ -67,6 +67,8 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     NPUCompressedTensorsW4A16Int4DynamicMoE,
     NPUCompressedTensorsW8A8Int8,
     NPUCompressedTensorsW8A8Int8DynamicMoE,
+    XPUCompressedTensorsW4A4Mxfp4,
+    XPUCompressedTensorsW4A4Mxfp4MoE,
     XPUCompressedTensorsW8A8Int8,
     XPUCompressedTensorsWNA16,
 )
@@ -658,6 +660,24 @@ class CompressedTensorsConfig(QuantizationConfig):
         is_per_tensor_activation = input_quant.strategy == QuantizationStrategy.TENSOR
         return is_symmetric_activation and is_per_tensor_activation
 
+    def _is_dynamic_mxfp4(self, input_quant: QuantizationArgs | None) -> bool:
+        return self._is_mxfp4_linear(input_quant) and input_quant.dynamic is True
+
+    def _is_xpu_mxfp4_w4a4(self, input_quant: QuantizationArgs | None) -> bool:
+        if not (_is_xpu and self._is_dynamic_mxfp4(input_quant)):
+            return False
+        from sgl_kernel import is_xe3_arch
+
+        try:
+            return is_xe3_arch()
+        except RuntimeError as error:
+            if "Unsupported XPU architecture" not in str(error):
+                raise
+            raise RuntimeError(
+                "AutoRound MXFP4 requires an sglang-kernel-xpu build for the "
+                "current device (a CRI-enabled build for Xe3P)."
+            ) from error
+
     def _is_fp8_w8a16(self, weight_quant: BaseModel, input_quant: BaseModel) -> bool:
         # Confirm weights quantized.
         if weight_quant is None:
@@ -729,13 +749,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         )
 
     def _is_mxfp4_linear(self, weight_quant: QuantizationArgs) -> bool:
-        """MXFP4 dense linear: fp4 weights with E8M0 group scales, group_size 32.
-
-        Selects the weight-only FP4 Marlin scheme, the only MXFP4 linear path in
-        tree; MoE uses the same weight predicate but selects its own method.
-        Predicated on the weights alone so it covers both mxfp4a16 and the w4a4
-        variant, whose weights blocks are byte-identical.
-        """
+        """Recognize the group-32 FP4 layout shared by W4A16 and W4A4."""
         if weight_quant is None:
             return False
 
@@ -849,14 +863,17 @@ class CompressedTensorsConfig(QuantizationConfig):
         # would otherwise reach the non-nvfp4 NotImplementedError, which reports
         # an unsupported group_size rather than selecting the weight-only path.
         if self._is_mxfp4_linear(weight_quant):
-            # FP4 Marlin is weight-only on every architecture: there is no native
-            # MXFP4 linear kernel, on Blackwell or elsewhere. A w4a4 checkpoint
-            # therefore runs with unquantized activations, and unlike NVFP4 it
-            # carries no input_global_scale to drop.
+            if self._is_xpu_mxfp4_w4a4(input_quant):
+                return XPUCompressedTensorsW4A4Mxfp4()
+            if _is_xpu:
+                raise NotImplementedError(
+                    "Dense MXFP4 on Intel XPU requires Xe3P and dynamic "
+                    "group-32 MXFP4 activations. BMG W4A16 supports MXFP4 experts only."
+                )
             if input_quant is not None:
                 logger.warning_once(
-                    "MXFP4 w4a4 has no native kernel; serving this checkpoint "
-                    "weight-only via FP4 Marlin instead. Activation "
+                    "Native MXFP4 W4A4 linear is unavailable on this device; serving "
+                    "this checkpoint weight-only via FP4 Marlin instead. Activation "
                     "quantization is ignored."
                 )
             return CompressedTensorsW4A16Mxfp4(
@@ -1061,14 +1078,14 @@ class CompressedTensorsConfig(QuantizationConfig):
                         "--enable-w4a4-mxfp4-megamoe. For W4A16 use "
                         "--moe-a2a-backend none."
                     )
-                if input_quant is not None and not (
-                    self._is_mxfp4_linear(input_quant) and input_quant.dynamic
-                ):
+                if input_quant is not None and not self._is_dynamic_mxfp4(input_quant):
                     raise ValueError(
                         "Split-expert MXFP4 MegaMoE requires either weight-only "
                         "metadata or dynamic group-32 MXFP4 activations."
                     )
                 return CompressedTensorsW4A4Mxfp4MegaMoE()
+            if self._is_xpu_mxfp4_w4a4(input_quant):
+                return XPUCompressedTensorsW4A4Mxfp4MoE()
             if input_quant is not None:
                 logger.warning_once(
                     "Serving MXFP4 MoE weight-only; activation quantization is ignored."

@@ -18,7 +18,11 @@ from sglang.srt.utils import is_xpu
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["CompressedTensorsW4A16Mxfp4MoE"]
+__all__ = [
+    "CompressedTensorsW4A16Mxfp4MoE",
+    "CompressedTensorsW4A4Mxfp4MegaMoE",
+    "XPUCompressedTensorsW4A4Mxfp4MoE",
+]
 
 MXFP4_GROUP_SIZE = 32
 _is_xpu = is_xpu()
@@ -75,6 +79,15 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
     ):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
 
+        if (
+            hidden_size % self.group_size != 0
+            or intermediate_size_per_partition % self.group_size != 0
+        ):
+            raise ValueError(
+                f"MXFP4 experts require hidden_size and intermediate_size_per_partition "
+                f"to be divisible by {self.group_size}, got {hidden_size} and "
+                f"{intermediate_size_per_partition}."
+            )
         layer.params_dtype = params_dtype
         layer.intermediate_size_per_partition = intermediate_size_per_partition
         layer.hidden_size = hidden_size
@@ -222,7 +235,7 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
         if _is_xpu:
-            from sgl_kernel import fused_experts
+            from sgl_kernel import fused_experts, is_xe3_arch
 
             from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
@@ -230,11 +243,16 @@ class CompressedTensorsW4A16Mxfp4MoE(CompressedTensorsMoEScheme):
             topk_weights, topk_ids = route_dropped_experts_to_local(
                 topk_weights=topk_weights, topk_ids=topk_ids
             )
+            gate_up = layer.w13_weight_packed
+            down = layer.w2_weight_packed
+            if is_xe3_arch():
+                gate_up = gate_up.view(torch.int8)
+                down = down.view(torch.int8)
             return StandardCombineInput(
                 hidden_states=fused_experts(
                     dispatch_output.hidden_states,
-                    layer.w13_weight_packed,
-                    layer.w2_weight_packed,
+                    gate_up,
+                    down,
                     topk_weights,
                     topk_ids,
                     use_mxfp4_w4a16=True,
@@ -320,3 +338,65 @@ class CompressedTensorsW4A4Mxfp4MegaMoE(CompressedTensorsW4A16Mxfp4MoE):
         raise RuntimeError(
             "Split MXFP4 MegaMoE must run through the model's MegaMoE forward."
         )
+
+
+class XPUCompressedTensorsW4A4Mxfp4MoE(CompressedTensorsW4A16Mxfp4MoE):
+    """Split-expert MXFP4 using the existing Xe3P W4A4 grouped GEMM."""
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return 35
+
+    def create_moe_runner(
+        self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
+    ) -> None:
+        if not hasattr(torch.ops.sgl_kernel, "mxfp4_blockwise_scaled_grouped_mm"):
+            raise RuntimeError(
+                "Intel XPU MXFP4 W4A4 MoE requires a CRI-enabled "
+                "sglang-kernel-xpu build with the MXFP4 grouped GEMM."
+            )
+        if (
+            not moe_runner_config.is_gated
+            or moe_runner_config.activation != "silu"
+            or moe_runner_config.swiglu_limit is not None
+            or moe_runner_config.gemm1_alpha is not None
+            or moe_runner_config.gemm1_beta is not None
+            or moe_runner_config.gemm1_clamp_limit is not None
+            or moe_runner_config.apply_router_weight_on_input
+            or moe_runner_config.no_combine
+        ):
+            raise ValueError(
+                "Intel XPU MXFP4 W4A4 requires standard gated SiLU, "
+                "with routing weights applied to the combined expert outputs."
+            )
+        self.moe_runner_config = moe_runner_config
+        logger.info_once("Using Intel XPU grouped GEMM for native MXFP4 W4A4 MoE")
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        dispatch_output: StandardDispatchOutput,
+    ) -> CombineInput:
+        from sgl_kernel import cutlass_fused_experts_mxfp4
+
+        from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+        hidden_states = dispatch_output.hidden_states
+        if hidden_states.shape[0] == 0:
+            return StandardCombineInput(hidden_states=hidden_states)
+        topk_weights, topk_ids, _ = dispatch_output.topk_output
+        topk_weights, topk_ids = route_dropped_experts_to_local(
+            topk_weights=topk_weights, topk_ids=topk_ids
+        )
+        output = cutlass_fused_experts_mxfp4(
+            hidden_states.contiguous(),
+            layer.w13_weight_packed,
+            layer.w2_weight_packed,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
+            topk_weights,
+            topk_ids,
+        )
+        if self.moe_runner_config.routed_scaling_factor is not None:
+            output.mul_(self.moe_runner_config.routed_scaling_factor)
+        return StandardCombineInput(hidden_states=output)
