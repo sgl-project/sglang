@@ -390,8 +390,6 @@ def sample_draft_block(
 
 
 class DraftBlockProposer:
-    deferred_draft_kv = None
-
     def __init__(
         self,
         *,
@@ -436,8 +434,6 @@ class DraftBlockProposer:
                 )
             )
         )
-        # SGLANG_DSPARK_DEFER_CONTEXT_KV's draft KV store, set by its attach_draft.
-        self.deferred_draft_kv = None
         # Persistent (bs, gamma) mask-token buffer: only column 0 (the bonus
         # token) changes per step, so avoid a fresh torch.full every decode.
         self._draft_block_ids_buf: Optional[torch.Tensor] = None
@@ -690,9 +686,6 @@ class DraftBlockProposer:
         )
         if draft_sampler is not None:
             draft_sampler.prepare_step(bs=bs, sampling_info=sampling_info)
-        deferred_draft_kv = self.deferred_draft_kv
-        if before_forward is None and deferred_draft_kv is not None:
-            before_forward = deferred_draft_kv.before_draft_forward
         if before_forward is not None:
             before_forward(
                 graph_bs=(
@@ -706,7 +699,7 @@ class DraftBlockProposer:
             )
         with torch.inference_mode():
             draft_out = self.draft_model_runner.forward(draft_forward_batch)
-        # before_draft_forward took runs_graph as whether the graph writes the staging.
+        # The callback used this graph decision to prepare the forward.
         assert before_forward is None or draft_out.can_run_graph == runs_graph
         logits_output = draft_out.logits_output
         raw_hidden = logits_output.hidden_states

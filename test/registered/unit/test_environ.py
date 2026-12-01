@@ -4,9 +4,11 @@ import os
 import re
 import unittest
 import warnings
+from unittest.mock import patch
 
 import sglang.srt.environ as environ_module
 from sglang.srt.environ import (
+    _DEPRECATED_ENVS,
     EnvField,
     _DeprecatedEnv,
     envs,
@@ -19,23 +21,13 @@ register_cpu_ci(est_time=18, suite="base-a-test-cpu")
 
 
 NV_MEGA_RUNTIME_CHILDREN = (
-    "SGLANG_DSPARK_FUSED_ACCEPT_TAIL",
-    "SGLANG_DSPARK_DEFER_CONTEXT_KV",
-    "SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK",
-    "SGLANG_OPT_DSV41_DSPARK_POST_FOLD",
     "SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS",
-    "SGLANG_OPT_DSV41_BLOCKWISE_REJECTION",
-    "SGLANG_OPT_DSV41_DSPARK_ONE_LAUNCH_COMMIT_STAGE",
     "SGLANG_OPT_MXFP4_DEFERRED_FINALIZED_SHAPE",
     "SGLANG_OPT_CUTEDSL_EP_DEFERRED_FINALIZE",
     "SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH",
     "SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE",
     "SGLANG_OPT_DSV41_DSPARK_MID_FOLD",
-    "SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE",
-    "SGLANG_OPT_DSV41_TARGET_METADATA_EARLY",
     "SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW",
-    "SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH",
-    "SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH",
     "SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH",
     "SGLANG_OPT_SPEC_RELAY_IN_PLACE",
     "SGLANG_OPT_FREEZE_ENV_READS",
@@ -49,6 +41,23 @@ NV_MEGA_RUNTIME_CHILDREN = (
     "SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST",
     "SGLANG_OPT_SCHEDULER_SHM_SYNC_LEADER_TCP",
     "SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND",
+)
+
+
+DSPARK_MOVED_ENVS = (
+    "SGLANG_DSPARK_FUSED_ACCEPT_TAIL",
+    "SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS",
+    "SGLANG_DSPARK_ACCEPT_TAIL_MAX_BS",
+    "SGLANG_DSPARK_DEFER_CONTEXT_KV",
+    "SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK",
+    "SGLANG_OPT_DSV41_DSPARK_POST_FOLD",
+    "SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD",
+    "SGLANG_OPT_DSV41_BLOCKWISE_REJECTION",
+    "SGLANG_OPT_DSV41_DSPARK_ONE_LAUNCH_COMMIT_STAGE",
+    "SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE",
+    "SGLANG_OPT_DSV41_TARGET_METADATA_EARLY",
+    "SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH",
+    "SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH",
 )
 
 
@@ -95,6 +104,14 @@ class TestEnvField(unittest.TestCase):
             self.assertIs(envs.SGLANG_TEST_RETRACT.get(), True)
         self.assertTrue(envs.SGLANG_TEST_RETRACT.is_set())
         self.assertIsNone(envs.SGLANG_TEST_RETRACT.get())
+
+    def test_remaining_nv_mega_children_follow_master(self):
+        with patch.dict(os.environ, {name: "" for name in NV_MEGA_RUNTIME_CHILDREN}):
+            for enabled in (False, True):
+                with envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(enabled):
+                    for name in NV_MEGA_RUNTIME_CHILDREN:
+                        with self.subTest(master=enabled, child=name):
+                            self.assertIs(getattr(envs, name).get(), enabled)
 
     def test_implicit_bool_raises(self):
         message = re.escape(
@@ -157,6 +174,22 @@ class TestDeprecatedEnvRegistry(unittest.TestCase):
 
         caught = self._apply(old_name, _DeprecatedEnv())
         self.assertIn(f"{old_name} is deprecated", str(caught[0].message))
+
+    def test_moved_dspark_envs_warn_without_forwarding(self):
+        for name in DSPARK_MOVED_ENVS:
+            for value in ("0", "1"):
+                with self.subTest(name=name, value=value):
+                    self.assertFalse(hasattr(envs, name))
+                    deprecation = _DEPRECATED_ENVS[name]
+                    self.assertIsNone(deprecation.replacement)
+                    with patch.dict(os.environ, {name: value}):
+                        caught = self._apply(name, deprecation)
+                    self.assertEqual(len(caught), 1)
+                    self.assertIn(name, str(caught[0].message))
+                    self.assertIn(
+                        "The NVIDIA megakernel plugin owns this path now; unset it.",
+                        str(caught[0].message),
+                    )
 
     def test_renamed_env_forwards_value(self):
         old_name, new_name = "SGLANG_TEST_OLD_ENV", "SGLANG_TEST_NEW_ENV"

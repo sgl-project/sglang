@@ -170,8 +170,7 @@ class TestDSparkRuntime(CustomTestCase):
         )
         worker = self._worker(dispatch)
         worker._prepare_inputs_once = False
-        worker._verify_inputs_ready = worker._simulated_correct_len = None
-        worker._sim_draw_ahead = False
+        worker._simulated_correct_len = None
         worker._block_pos_offsets = torch.arange(5)
         worker.model_runner = SimpleNamespace()
         worker._target_worker = SimpleNamespace(

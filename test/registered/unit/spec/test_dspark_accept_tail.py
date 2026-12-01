@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import msgspec
 import torch
@@ -7,6 +8,7 @@ import torch
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
+    CommitInjectCtx,
     DsparkVerifyEpilogue,
     TargetVerifyExecutor,
 )
@@ -138,67 +140,79 @@ class TestAcceptTailParity(CustomTestCase):
                     self._run(simulated_correct_len, verify_lens)
 
 
-class _NoSiteTpSync(_RecordingTpSync):
-    def enabled(self, site):
-        return False
-
-
-def _verify_out(logits):
-    # A static verify graph's output always carries the target hidden states.
-    return SimpleNamespace(
-        next_token_logits=logits,
-        hidden_states=logits.new_zeros(logits.shape[0], 4),
-    )
-
-
-def _verify_batch(candidates, prefix_lens):
-    rows = candidates.numel()
-    return SimpleNamespace(
-        batch_size=BS,
-        input_ids=candidates.view(-1),
-        seq_lens=prefix_lens,
-        req_pool_indices=torch.arange(BS, device=candidates.device),
-        out_cache_loc=candidates.new_zeros(rows),
-        positions=candidates.new_zeros(rows),
-    )
-
-
-class TestFusedStaticAcceptTail(CustomTestCase):
-    """SGLANG_DSPARK_FUSED_ACCEPT_TAIL: the one-launch accept tail (the Triton kernel on
-    CUDA) writes what the static epilogue's separate ops write."""
-
-    def _static_accept(self, *, fused, simulated, tp_sync, device="cpu"):
-        candidates, logits, prefix_lens = (t.to(device) for t in _greedy_inputs())
-        epilogue = DsparkVerifyEpilogue(
-            max_bs=BS + 1,
-            verify_num_draft_tokens=STRIDE,
-            device=device,
-            tp_sync=tp_sync,
-            simulated_correct_len=simulated,
-            fused_accept_tail=fused,
-        )
-        epilogue._static_epilogue(
-            _verify_out(logits), _verify_batch(candidates, prefix_lens)
-        )
-        return epilogue
-
-    def test_fused_matches_separate_ops(self):
-        devices = ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)
-        for device in devices:
-            for simulated in (None, torch.tensor([1], device=device)):
-                with self.subTest(device=device, simulated=simulated is not None):
-                    kw = dict(simulated=simulated, device=device)
-                    fused = self._static_accept(
-                        fused=True, tp_sync=_NoSiteTpSync(), **kw
-                    )
-                    self.assertTrue(fused._serves_accept_tail(BS))
-                    separate = self._static_accept(
-                        fused=False, tp_sync=_NoSiteTpSync(), **kw
-                    )
-                    got = msgspec.structs.asdict(fused.read_accept(BS))
-                    ref = msgspec.structs.asdict(separate.read_accept(BS))
-                    for field, value in ref.items():
-                        self.assertTrue(torch.equal(got[field], value), field)
+class TestNativeStaticCommit(CustomTestCase):
+    def test_static_commit_is_immediate_gated_and_preserves_inkling_state(self):
+        candidates, logits, prefix_lens = _greedy_inputs()
+        for bs in (1, BS):
+            for armed in (False, True):
+                for folds_draft in (False, True):
+                    with self.subTest(bs=bs, armed=armed, folds_draft=folds_draft):
+                        full = SimpleNamespace(key="full", write=None)
+                        runner = SimpleNamespace(
+                            runner_ids=SimpleNamespace(space=lambda _: full)
+                        )
+                        injector = SimpleNamespace(
+                            model_runner=runner,
+                            draft_model_runner=runner,
+                            swa_ring_size=32,
+                            inject_target_hidden=Mock(),
+                        )
+                        draft = SimpleNamespace(
+                            folds_static_verify_commit=folds_draft,
+                            store_verify_commit=Mock(),
+                        )
+                        pool = SimpleNamespace(
+                            set_swa_key_buffer_radix_fused_norm_rope=object()
+                        )
+                        epilogue = DsparkVerifyEpilogue(
+                            max_bs=BS,
+                            verify_num_draft_tokens=STRIDE,
+                            device="cpu",
+                            tp_sync=_RecordingTpSync(),
+                            commit_ctx=CommitInjectCtx(
+                                draft_model=draft,
+                                block_pos_offsets=torch.arange(STRIDE),
+                                resolve_pool=lambda: pool,
+                                resolve_req_to_token=lambda: None,
+                                kv_injector=injector,
+                            ),
+                        )
+                        verify_lens = torch.tensor([STRIDE, 0, STRIDE])[:bs]
+                        epilogue.begin_step(verify_lens, armed=armed)
+                        batch = SimpleNamespace(
+                            batch_size=bs,
+                            input_ids=candidates[:bs].reshape(-1),
+                            seq_lens=prefix_lens[:bs],
+                            req_pool_indices=torch.tensor([2, 0, 7])[:bs],
+                            out_cache_loc=torch.arange(bs * STRIDE),
+                            positions=torch.arange(bs * STRIDE),
+                        )
+                        out = SimpleNamespace(
+                            next_token_logits=logits[: bs * STRIDE],
+                            hidden_states=torch.randn(bs * STRIDE, 4),
+                        )
+                        epilogue._static_epilogue(out, batch)
+                        injector.inject_target_hidden.assert_called_once()
+                        writes = injector.inject_target_hidden.call_args.kwargs
+                        self.assertIs(writes["target_hidden"], out.hidden_states)
+                        self.assertIs(writes["cache_loc"], batch.out_cache_loc)
+                        self.assertIs(writes["positions"], batch.positions)
+                        self.assertTrue(writes["state_slot"].is_contiguous())
+                        expected = torch.tensor([1, 0, STRIDE])[:bs] * int(armed)
+                        self.assertTrue(torch.equal(writes["commit_lens"], expected))
+                        self.assertTrue(
+                            torch.equal(
+                                writes["state_slot"].view(bs, STRIDE)[:, 0],
+                                batch.req_pool_indices,
+                            )
+                        )
+                        self.assertEqual(
+                            draft.store_verify_commit.call_count, int(folds_draft)
+                        )
+                        if folds_draft:
+                            stored = draft.store_verify_commit.call_args.kwargs
+                            self.assertIs(stored["verify_hidden"], out.hidden_states)
+                            self.assertTrue(torch.equal(stored["valid"], expected > 0))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
