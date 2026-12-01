@@ -137,8 +137,27 @@ _RAW_ONLY_SETTINGS = (
 # tokens, torch_ipc and vmm_fd, two engine starts each), Nov 2026.
 _SNAPSHOT_MODEL_CLASSES: frozenset[str] = frozenset(
     {
+        "sglang.srt.models.deepseek_v2.DeepseekV2ForCausalLM",
+        "sglang.srt.models.deepseek_v2.DeepseekV3ForCausalLM",
+        "sglang.srt.models.deepseek_v4.DeepseekV4ForCausalLM",
+        "sglang.srt.models.gemma.GemmaForCausalLM",
+        "sglang.srt.models.gemma4_mm.Gemma4ForConditionalGeneration",
+        "sglang.srt.models.gemma4_unified.Gemma4UnifiedForConditionalGeneration",
+        "sglang.srt.models.glm4_moe.GlmMoeDsaForCausalLM",
+        "sglang.srt.models.glm5_next.Glm5NextForConditionalGeneration",
+        "sglang.srt.models.kimi_linear.KimiLinearForCausalLM",
+        "sglang.srt.models.llama.LlamaForCausalLM",
+        "sglang.srt.models.mimo.MiMoForCausalLM",
+        "sglang.srt.models.minimax_m2.MiniMaxM2ForCausalLM",
+        "sglang.srt.models.mistral.MistralForCausalLM",
+        "sglang.srt.models.mixtral.MixtralForCausalLM",
+        "sglang.srt.models.nemotron_h.NemotronHForCausalLM",
+        "sglang.srt.models.qwen2.Qwen2ForCausalLM",
         "sglang.srt.models.qwen3.Qwen3ForCausalLM",
+        "sglang.srt.models.qwen3_5.Qwen3_5ForConditionalGeneration",
+        "sglang.srt.models.qwen3_5.Qwen3_5MoeForConditionalGeneration",
         "sglang.srt.models.qwen3_moe.Qwen3MoeForCausalLM",
+        "sglang.srt.models.qwen3_vl_moe.Qwen3VLMoeForConditionalGeneration",
     }
 )
 
