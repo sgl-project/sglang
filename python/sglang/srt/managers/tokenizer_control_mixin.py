@@ -50,6 +50,7 @@ from sglang.srt.managers.io_struct import (
     InitWeightsSendGroupForRemoteInstanceReqOutput,
     InitWeightsUpdateGroupReqInput,
     InitWeightsUpdateGroupReqOutput,
+    KVControlReqOutput,
     ListExternalCorporaReqInput,
     ListExternalCorporaReqOutput,
     LoadLoRAAdapterFromTensorsReqInput,
@@ -158,6 +159,7 @@ _COMMUNICATOR_SPECS = [
     ("dumper_control", DumperControlReqOutput),
     ("scale_elastic_ep", ScaleElasticEPReqOutput),
     ("rpc", RpcReqOutput),
+    ("kv_control", KVControlReqOutput),
 ]
 
 
@@ -1135,3 +1137,8 @@ class TokenizerControlMixin:
             self.record_config_updates(
                 "tokenizer.weight_version", weight_version=weight_version
             )
+
+    async def kv_control(self: TokenizerManager, command: Dict[str, Any]):
+        from sglang.srt.managers.kv_control.service import send_tokenizer_control
+
+        return await send_tokenizer_control(self, command)

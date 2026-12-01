@@ -529,6 +529,13 @@ from sglang.srt.runtime_context import (
 elastic_ep_router.route_class = ORJSONRoute
 app.include_router(elastic_ep_router)
 
+from sglang.srt.managers.kv_control.http import create_kv_control_router
+
+kv_control_router = create_kv_control_router(
+    lambda: _global_state.tokenizer_manager, route_class=ORJSONRoute
+)
+app.include_router(kv_control_router)
+
 # Outermost, and registered at import so that tokenizer workers get it too.
 add_api_key_middleware(
     app, get_keys=lambda: (get_serving().api_key, get_serving().admin_api_key)
