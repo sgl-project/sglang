@@ -35,7 +35,10 @@ from sglang.srt.configs.speculators import (
 )
 from sglang.srt.connector import create_remote_connector
 from sglang.srt.utils import is_remote_url, lru_cache_frozenset
-from sglang.srt.utils.hf_transformers_patches import _ensure_gguf_version
+from sglang.srt.utils.hf_transformers_patches import (
+    _ensure_gguf_version,
+    hf_dynamic_module_lock,
+)
 
 from .common import (
     _CONFIG_REGISTRY,
@@ -403,37 +406,41 @@ def get_config(
         client.pull_files(ignore_pattern=["*.pt", "*.safetensors", "*.bin"])
         model = client.get_local_dir()
 
-    if model_config_parser == "auto":
-        # `model` is post-rewrite (gguf parent / runai uri / remote pull).
-        model_config_parser = "mistral" if is_mistral_model(model) else "hf"
+    with hf_dynamic_module_lock(trust_remote_code):
+        if model_config_parser == "auto":
+            # `model` is post-rewrite (gguf parent / runai uri / remote pull).
+            model_config_parser = "mistral" if is_mistral_model(model) else "hf"
 
-    parser = get_model_config_parser(model_config_parser)
-    try:
-        config = parser.parse(
-            model, trust_remote_code=trust_remote_code, revision=revision, **kwargs
-        )
-    except (OSError, ValueError):
-        # A Kev LoRA checkpoint has no model config. It serves the text backbone
-        # of the base its head.pt pins.
-        from sglang.srt.configs.model_config import load_pointer_adapter
-
-        meta = load_pointer_adapter(model, revision)
-        if meta is None:
-            raise
-        base = parser.parse(
-            meta["base"],
-            trust_remote_code=trust_remote_code,
-            revision=meta["base_revision"],
-            **kwargs,
-        )
-        if base.model_type != "qwen3_5":
-            raise ValueError(
-                f"Kev checkpoints on a {base.model_type} base are not supported, "
-                "only on Qwen3.5 and Qwen3.8 bases"
+        parser = get_model_config_parser(model_config_parser)
+        try:
+            config = parser.parse(
+                model, trust_remote_code=trust_remote_code, revision=revision, **kwargs
             )
-        config = copy.deepcopy(base.text_config)
-        _set_architectures(config, "Qwen3_5ForCausalLM")
-        POINTER_ADAPTER_BASES[(model, revision)] = (meta["base"], meta["base_revision"])
+        except (OSError, ValueError):
+            # A Kev LoRA checkpoint has no model config. It serves the text backbone
+            # of the base its head.pt pins.
+            from sglang.srt.configs.model_config import load_pointer_adapter
+
+            meta = load_pointer_adapter(model, revision)
+            if meta is None:
+                raise
+            base = parser.parse(
+                meta["base"],
+                trust_remote_code=trust_remote_code,
+                revision=meta["base_revision"],
+                **kwargs,
+            )
+            if base.model_type != "qwen3_5":
+                raise ValueError(
+                    f"Kev checkpoints on a {base.model_type} base are not supported, "
+                    "only on Qwen3.5 and Qwen3.8 bases"
+                )
+            config = copy.deepcopy(base.text_config)
+            _set_architectures(config, "Qwen3_5ForCausalLM")
+            POINTER_ADAPTER_BASES[(model, revision)] = (
+                meta["base"],
+                meta["base_revision"],
+            )
 
     if model_override_args:
         if isinstance(config, DeepseekV41Config):
