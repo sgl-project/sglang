@@ -56,9 +56,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_mask import SamplingMaskChunk  # noqa: E402
 from sglang.srt.state_capturer.routed_experts_codec import (  # noqa: E402
     BASE64_INT32,
-    ZSTD,
     RoutedExpertsEncoder,
-    decode_routed_experts,
 )
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
@@ -535,9 +533,7 @@ class TestOutputStoreFinalization(unittest.IsolatedAsyncioTestCase, CustomTestCa
         self.tm.request_metrics_exporter_manager.exporter_enabled.return_value = False
         self.store = _FakeOutputStore()
         self.tm.output_store = self.store
-        # With --routed-experts-encoding zstd the scheduler sends narrow numpy rows.
-        self.tm.routed_experts_encoder = RoutedExpertsEncoder(ZSTD)
-        self.routed_experts = np.arange(4, dtype=np.uint8).reshape(2, 1, 2)
+        self.routed_experts = np.arange(4, dtype=np.int32).reshape(2, 1, 2)
         self.indexer_topk = torch.arange(24, dtype=torch.int32).reshape(2, 3, 4)
 
     def _state(self, rid, *, via_store):
@@ -585,9 +581,7 @@ class TestOutputStoreFinalization(unittest.IsolatedAsyncioTestCase, CustomTestCa
             splits, {"routed_experts_splits": [], "indexer_topk_splits": []}
         )
         stash = collector.to_stash(**splits)
-        stored = stash.routed_experts[(0, 1)]
-        self.assertEqual(stored.dtype, np.int32)
-        np.testing.assert_array_equal(stored, self.routed_experts)
+        np.testing.assert_array_equal(stash.routed_experts[(0, 1)], self.routed_experts)
         np.testing.assert_array_equal(
             stash.indexer_topk[(0, 3)], self.indexer_topk.numpy()
         )
@@ -627,8 +621,9 @@ class TestOutputStoreFinalization(unittest.IsolatedAsyncioTestCase, CustomTestCa
         await self.tm._handle_batch_output(self._batch("inline_rid"))
 
         meta_info = state.out_list[-1]["meta_info"]
-        np.testing.assert_array_equal(
-            decode_routed_experts(meta_info["routed_experts"]), self.routed_experts
+        self.assertEqual(
+            meta_info["routed_experts"],
+            pybase64.b64encode(self.routed_experts.tobytes()).decode("utf-8"),
         )
         self.assertEqual(
             meta_info["indexer_topk"],
