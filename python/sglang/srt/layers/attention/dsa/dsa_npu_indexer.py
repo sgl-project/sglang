@@ -63,13 +63,19 @@ def _quantize_npu_indexer_activation(x, hadamard, dst_type, scale_type):
 
 
 def plan_indexer_query_shard(
-    prefix_lens: List[int], extend_lens: List[int], tp_size: int, tp_rank: int
+    prefix_lens: List[int],
+    extend_lens: List[int],
+    tp_size: int,
+    tp_rank: int,
+    total_rows_floor: int = 0,
 ):
     """One attention-TP rank's share of an extend batch's indexer queries.
 
     The token shard's partition, derived rather than recomputed: the token
     shard skips this top-k's all-gather on the strength of both picking the
-    same rows, so they must not be two implementations.
+    same rows, so they must not be two implementations. ``total_rows_floor``
+    must match the token-shard plan's (the batch's padded row count), or the
+    two sites drift and ``resolve`` falls back to the all-gather.
 
     Returns ``(start, rows, num_real, cum_query_lens, key_lens)``.
     """
@@ -78,6 +84,7 @@ def plan_indexer_query_shard(
         [p + e for p, e in zip(prefix_lens, extend_lens)],
         tp_size,
         tp_rank,
+        total_rows_floor=total_rows_floor,
     )
     return (
         plan.local_start,
@@ -174,7 +181,11 @@ def _build_indexer_query_shard(
     ):
         return None
     start, rows, num_real, cum_query_lens, key_lens = plan_indexer_query_shard(
-        prefix_lens, extend_lens, parallel.attn_tp_size, parallel.attn_tp_rank
+        prefix_lens,
+        extend_lens,
+        parallel.attn_tp_size,
+        parallel.attn_tp_rank,
+        total_rows_floor=forward_batch.input_ids.shape[0],
     )
     # Every rank logs, so a grep counts ranks; /server_info cannot show it.
     print_info_once(

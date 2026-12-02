@@ -110,28 +110,24 @@ def _build_dsa_token_shard_plan(forward_batch) -> Optional[DsaTokenShardPlan]:
         )
         return None
 
+    # BCG bucket padding and DP MAX_LEN padding make the batch wider than its
+    # real tokens; cut the rows to cover the padded width so the plan survives
+    # a graph replay. See plan_dsa_token_shard for the row-count invariant:
+    # the padding lands outside the cumulative query lens, so the operators
+    # never read it.
+    num_rows = forward_batch.input_ids.shape[0]
     plan = plan_dsa_token_shard(
         extend_lens,
         [p + e for p, e in zip(prefix_lens, extend_lens)],
         parallel.attn_tp_size,
         parallel.attn_tp_rank,
+        total_rows_floor=num_rows,
     )
     if plan.num_tokens < parallel.attn_tp_size:
         print_info_once(
             f"DSA token-shard is off for batches under {parallel.attn_tp_size} "
             f"tokens (this one has {plan.num_tokens}): the slice would be mostly "
             "padding"
-        )
-        return None
-
-    # Attention-DP MAX_LEN pads a rank to the widest DP rank, past the
-    # attn_tp_size alignment the plan covers. Refused here, before the indexer
-    # reads the plan, so neither it nor attention ever takes a token slice.
-    num_rows = forward_batch.input_ids.shape[0]
-    if num_rows > plan.num_tokens_pad:
-        print_info_once(
-            f"DSA token-shard is off for batches padded past the plan ({num_rows} "
-            f"rows for {plan.num_tokens} tokens): attention-DP MAX_LEN padding"
         )
         return None
 

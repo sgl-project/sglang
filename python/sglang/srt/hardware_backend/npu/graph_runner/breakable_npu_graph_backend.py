@@ -80,12 +80,13 @@ class BreakableNPUGraphBackend(BreakableCudaGraphBackend):
         capture_inputs: Optional[Any] = None,
         post_warmup_hook: Optional[Callable[[], None]] = None,
     ) -> None:
-        # Every TP rank runs the capture bucket at the same width; publish that
-        # layout so ascend_ops skips the live row-count exchange, a host sync
-        # the captured graph cannot contain.
-        with get_forward().scoped(
-            ascend_allgather_row_sizes=[shape_key.size] * self._tp_group.world_size
-        ):
+        # Every TP rank runs the capture bucket at the same width; publish
+        # that layout so ascend_ops skips the live row-count exchange, a host
+        # sync the captured graph cannot contain. The dispatcher derives the
+        # per-rank rows from its live input — the FFN entry may slice the
+        # bucket over attention TP, so the local row count is not the bucket
+        # size itself.
+        with get_forward().scoped(ascend_allgather_capture_uniform=True):
             super().capture_one(
                 shape_key,
                 forward_fn,
