@@ -10,9 +10,9 @@ import torch
 
 # Load Transformers before mocking torch_npu so package discovery sees a real spec.
 import sglang.srt.hf_transformers  # noqa: F401
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_npu_ci(est_time=3, suite="extra-a-test-npu")
 
 for name in (
     "torch_npu",
@@ -38,6 +38,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 @pytest.fixture
 def backend():
     obj = mod.AscendAttnBackend.__new__(mod.AscendAttnBackend)
+    obj.use_quant_flash_attn = False
     obj.use_flash_mla = obj.use_mla = True
     obj.use_paged_mtp = False
     obj.use_dsa = False
@@ -57,6 +58,8 @@ def backend():
     obj.q_head_num_padding = None
     obj.req_to_token = torch.arange(1024).view(2, 512)
     obj.req_to_token_pool = SimpleNamespace(req_to_token=obj.req_to_token)
+    obj.max_kv_len = 512
+    obj.max_num_pages = 4
     obj.graph_metadata = {"block_tables": torch.empty(2, 4, dtype=torch.int32)}
     obj.flash_mla_mask = torch.ones(16, 16, dtype=torch.int8).triu(1)
     obj.flash_mla_metadata = Mock(side_effect=lambda **kw: kw["cache_seqlens"].clone())
@@ -86,7 +89,9 @@ def make_batch(mode, lengths):
         seq_lens=torch.tensor(lengths, dtype=torch.int64),
         seq_lens_cpu=None,
         spec_algorithm=SimpleNamespace(
-            is_dflash=lambda: False, is_dflash_family=lambda: True
+            is_dflash=lambda: False,
+            is_dflash_family=lambda: True,
+            uses_block_verify=lambda: True,
         ),
         req_pool_indices=torch.arange(len(lengths)),
         spec_info=SimpleNamespace(draft_token_num=8)
@@ -277,8 +282,15 @@ def test_non_speculative_decode_keeps_default_operators(backend, graph, use_fia)
         patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
         patch.object(mod, "is_fia_nz", return_value=False),
         patch.object(mod, "torch_npu", npu_ops),
-        patch.object(
-            torch.ops.npu, "npu_fused_infer_attention_score", eager_fia, create=True
+        patch.multiple(
+            mod,
+            fused_infer_attention_score=eager_fia,
+            fused_infer_attention_score_v2=Mock(),
+            fused_infer_attention_score_get_max_workspace=Mock(return_value=0),
+            fused_infer_attention_score_out=graph_fia,
+            paged_attention=Mock(),
+            paged_attention_mla=paged_mla,
+            create=True,
         ),
     ):
         output = backend.forward_decode(
@@ -341,6 +353,7 @@ def test_cpu_length_gate_respects_backend_capability_and_explicit_override(
         is_dspark=lambda: dspark,
         is_none=lambda: not dspark,
         is_dflash_family=lambda: dspark,
+        uses_block_verify=lambda: dspark,
         get_num_tokens_per_req_for_target_verify=lambda count, **kwargs: count,
     )
     model_config = SimpleNamespace(
@@ -364,7 +377,9 @@ def test_cpu_length_gate_respects_backend_capability_and_explicit_override(
         model_config=model_config,
         kv_cache_dtype=torch.bfloat16,
         kv_cache_configurator=SimpleNamespace(modelslim_cache_layout=None),
-        req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros(2, 512)),
+        req_to_token_pool=SimpleNamespace(
+            row_width=512, req_to_token=torch.zeros(2, 512)
+        ),
         token_to_kv_pool=object(),
         use_mla_backend=not is_draft,
         spec_algorithm=spec,
@@ -544,15 +559,10 @@ def test_merged_cache_preserves_split_views_and_page_boundary_writes(
     key = torch.arange(3 * 512, dtype=torch.float32).view(3, 1, 512).to(torch.bfloat16)
     rope = torch.arange(3 * 64, dtype=torch.float32).view(3, 1, 64).to(torch.bfloat16)
 
-    def scatter(destination, indices, updates):
+    def scatter(destination, indices, updates, *, impl):
         destination.index_copy_(0, indices.flatten().long(), updates)
 
-    with patch.object(
-        pool_mod,
-        "torch_npu",
-        SimpleNamespace(npu_scatter_nd_update_=scatter),
-        create=True,
-    ):
+    with patch.object(pool_mod, "scatter_nd_update_", scatter, create=True):
         pool.set_kv_buffer(SimpleNamespace(layer_id=0), locations, key, rope)
     combined = pool.get_combined_kv_buffer(0).view(-1, 1, 576)
     torch.testing.assert_close(combined[locations], torch.cat((key, rope), dim=-1))
@@ -616,6 +626,8 @@ def test_pool_configurator_only_merges_dspark_target_cache(
     config = config_mod.KVCacheConfigurator.__new__(config_mod.KVCacheConfigurator)
     config.is_draft_worker = is_draft
     config.modelslim_cache_layout = None
+    config.kv_shard_rank = None
+    config.server_args = SimpleNamespace(indexer_kv_cache_dtype=None)
     config.spec_algorithm = SimpleNamespace(is_dspark=lambda: dspark)
     config.model_config = SimpleNamespace(
         kv_lora_rank=512,
@@ -679,7 +691,7 @@ def test_pool_configurator_only_merges_dspark_target_cache(
             )
         else:
             config._build_ascend_mla_kv_pool(
-                max_total_num_tokens=256, is_dsa_model=False
+                max_total_num_tokens=256, max_running_requests=4, is_dsa_model=False
             )
     constructor.assert_called_once()
     requested = flash_mla_env == "1" and dspark and not is_draft
