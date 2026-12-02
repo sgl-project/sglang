@@ -2,6 +2,7 @@
 title: ERNIE-5.5-Flash
 description: "Deploy ERNIE-5.5-Flash with SGLang — Baidu's 280B-total / 14B-active Mixture-of-Experts model with hybrid HCA + MLA-DSA attention, DSpark speculative decoding and up to 1M context. FP4, FP8 and BF16 recipes for B300, GB300, B200, GB200 and H100, with HiCache and PD disaggregation."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment
