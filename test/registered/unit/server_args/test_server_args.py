@@ -5822,6 +5822,67 @@ class TestAccessKeyRedaction(CustomTestCase):
         self._assert_no_secret(repr(server_args))
 
 
+class TestQwen4ExpEncoderDisaggregation(CustomTestCase):
+    def test_encoder_and_language_roles_resolve(self):
+        directory = tempfile.mkdtemp(prefix="qwen4_exp_epd_", dir=os.getcwd())
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        with open(os.path.join(directory, "config.json"), "w") as handle:
+            json.dump(
+                {
+                    "architectures": ["Qwen4ExpForConditionalGeneration"],
+                    "model_type": "qwen4_exp",
+                    "text_config": {
+                        "model_type": "qwen4_exp_text",
+                        "hidden_size": 16,
+                        "intermediate_size": 32,
+                        "num_attention_heads": 2,
+                        "num_key_value_heads": 2,
+                        "num_hidden_layers": 2,
+                        "head_dim": 8,
+                        "vocab_size": 128,
+                        "max_position_embeddings": 2048,
+                        "layer_types": ["full_attention", "full_attention"],
+                    },
+                    "vision_config": {
+                        "hidden_size": 16,
+                        "intermediate_size": 32,
+                        "num_heads": 2,
+                        "depth": 2,
+                        "out_hidden_size": 16,
+                    },
+                },
+                handle,
+            )
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        for role_args in (
+            ["--encoder-only"],
+            ["--language-only", "--disaggregation-mode", "prefill"],
+        ):
+            with self.subTest(role_args=role_args), patch.dict(os.environ):
+                args = ServerArgs.from_cli_args(
+                    parser.parse_args(
+                        [
+                            "--model-path",
+                            directory,
+                            "--device",
+                            "cuda",
+                            "--random-seed",
+                            "42",
+                            "--mamba-radix-cache-strategy",
+                            "no_buffer",
+                            "--disable-overlap-schedule",
+                        ]
+                        + role_args
+                    )
+                )
+                args.resolve_once()
+                self.assertEqual(
+                    resolution_result(args, "encoder_transfer_backend"),
+                    "zmq_to_scheduler",
+                )
+
+
 class TestNoneMeansUnset(CustomTestCase):
     """A valued field the resolution rewrites carries `None` for "not set".
 
