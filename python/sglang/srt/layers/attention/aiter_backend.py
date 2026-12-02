@@ -58,6 +58,9 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.spec_info import SpecInput
 
+# Set when aiter cannot be imported, so AiterAttnBackend fails at startup
+# instead of hitting undefined kernel names on the first forward pass.
+_AITER_IMPORT_ERROR: Optional[ImportError] = None
 try:
     from aiter import (
         flash_attn_varlen_fp8_pertensor_func,
@@ -85,7 +88,8 @@ try:
         unified_attention_3d_mtp_func,
         unified_attention_3d_mtp_ragged_func,
     )
-except ImportError:
+except ImportError as e:
+    _AITER_IMPORT_ERROR = e
     _unified_attention_has_equal_seqlen_q = False
     print(
         "aiter is AMD specific kernel library. Please make sure aiter is installed on your AMD device."
@@ -777,6 +781,12 @@ class AiterAttnBackend(AttentionBackend):
         kv_indptr_buf: Optional[torch.Tensor] = None,
         topk: int = 1,
     ):
+        if _AITER_IMPORT_ERROR is not None:
+            raise ImportError(
+                "attention_backend='aiter' requires the aiter package on a ROCm "
+                "device, but it could not be imported. Install aiter, or choose "
+                "another --attention-backend (for example triton)."
+            ) from _AITER_IMPORT_ERROR
         super().__init__()
         # Lazy import to avoid the initialization of cuda context
         from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
