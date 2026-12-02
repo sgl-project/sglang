@@ -676,6 +676,7 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
 
 class TestUnifiedPageEnvelopeHostPool(CustomTestCase):
     def test_clear_and_destroy_retry_failed_transfer_fence(self):
+        """Failed layout waits must retain backing and ownership until a safe retry."""
         full, swa = _build_unified_host_pair(_build_unified_swa_pool())
         self.addCleanup(full.destroy)
         self.addCleanup(swa.destroy)
