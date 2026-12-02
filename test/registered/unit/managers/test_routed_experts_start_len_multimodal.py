@@ -22,6 +22,7 @@ EXPANDED = list(range(100, 140))  # one image token expanded to many
 def _scheduler():
     scheduler = MagicMock()
     scheduler.enable_session_radix_cache = False
+    scheduler.tree_cache.supports_media_prefix = False
     scheduler.disaggregation_mode = DisaggregationMode.NULL
     scheduler.validate_dllm_request.return_value = None
     scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
