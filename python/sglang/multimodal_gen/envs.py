@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     SGLANG_EXTERNAL_MODEL_PACKAGE: str = ""
     SGLANG_DIFFUSION_DISABLE_SP_PAD_MASK: bool = False
     SGLANG_DIFFUSION_DISABLE_STAGE_NAN_CHECK: bool = False
+    SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG: bool = False
     SGLANG_DIFFUSION_DISABLE_MAPPED_COURIER: bool = False
     SGLANG_DIFFUSION_HOST_SPILL_DIR: str = os.path.expanduser(
         "~/.cache/sglang/diffusion/host_spill"
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_TEST_FORCE_HOST_AVAILABLE_GIB: float | None = None
     SGLANG_DIFFUSION_TEST_CAP_DEVICE_MEMORY_GIB: float | None = None
     SGLANG_TEST_NUM_INFERENCE_STEPS: int | None = None
+    SGLANG_DIFFUSION_CI_DIAGNOSTICS: bool = False
     SGLANG_DIFFUSION_STAGE_LOGGING: bool = False
     SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY: bool = False
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS: int = 64
@@ -137,6 +139,7 @@ if TYPE_CHECKING:
     SGLANG_CACHE_DIT_SECONDARY_DMD_SVD_PRECISION: str = "medium"
     # model loading
     SGLANG_USE_RUNAI_MODEL_STREAMER: bool = True
+    SGLANG_DIFFUSION_REPLICATED_WEIGHT_COPY: bool = True
     SGLANG_LINGBOT_ENABLE_INTERACTIVE_KV_WINDOW: bool = False
     SGLANG_LINGBOT_LAZY_VAE_ENCODE_BLACK_FRAMES: int | None = None
     SGLANG_DIFFUSION_FLASHINFER_FP4_GEMM_BACKEND: str | None = None
@@ -155,6 +158,7 @@ if TYPE_CHECKING:
     SGLANG_USE_ROCM_VAE_CONV2D: bool = False
     SGLANG_USE_ROCM_VAE_CONV2D_BF16: bool = False
     SGLANG_USE_ROCM_AITER_TGEMM: bool = False
+    SGLANG_USE_NVENC: bool = False
 
 
 def get_default_cache_root() -> str:
@@ -300,6 +304,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_DIFFUSION_DISABLE_STAGE_NAN_CHECK": _lazy_bool(
         "SGLANG_DIFFUSION_DISABLE_STAGE_NAN_CHECK"
     ),
+    # Encode large compressed PNG outputs with Pillow on one thread instead of
+    # the strip-parallel encoder; pixels are identical either way.
+    "SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG": _lazy_bool(
+        "SGLANG_DIFFUSION_DISABLE_PARALLEL_PNG"
+    ),
     # Select a built-in platform or an installed platform entry point.
     # Empty means automatic plugin activation followed by built-in detection.
     "SGLANG_DIFFUSION_PLATFORM_OVERRIDE": _lazy_str(
@@ -349,6 +358,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_TEST_NUM_INFERENCE_STEPS": _lazy_int("SGLANG_TEST_NUM_INFERENCE_STEPS"),
     # If set, sgl_diffusion will enable stage logging, which will print the time
     # taken for each stage
+    "SGLANG_DIFFUSION_CI_DIAGNOSTICS": _lazy_bool("SGLANG_DIFFUSION_CI_DIAGNOSTICS"),
     "SGLANG_DIFFUSION_STAGE_LOGGING": _lazy_bool("SGLANG_DIFFUSION_STAGE_LOGGING"),
     # Kill-switch for the warmup-calibrated auto residency promotion that runs
     # under `--performance-mode auto` with server warmup. Set to disable the
@@ -524,6 +534,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SGLANG_USE_RUNAI_MODEL_STREAMER": _lazy_bool(
         "SGLANG_USE_RUNAI_MODEL_STREAMER", "true"
     ),
+    # a DiT that every rank loads whole reaches the GPUs as one host slice per
+    # rank plus an all-gather; 0 has every rank copy the whole checkpoint
+    "SGLANG_DIFFUSION_REPLICATED_WEIGHT_COPY": _lazy_bool(
+        "SGLANG_DIFFUSION_REPLICATED_WEIGHT_COPY", "true"
+    ),
     "SGLANG_LINGBOT_ENABLE_INTERACTIVE_KV_WINDOW": _lazy_bool(
         "SGLANG_LINGBOT_ENABLE_INTERACTIVE_KV_WINDOW"
     ),
@@ -595,6 +610,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ROCm: route unquantized bf16/fp16 linears through aiter tgemm, which picks
     # the backend per (M, N, K) from aiter's bf16_tuned_gemm CSVs
     "SGLANG_USE_ROCM_AITER_TGEMM": _lazy_bool("SGLANG_USE_ROCM_AITER_TGEMM"),
+    # Use NVENC to accelerate video output encoding on the GPU.
+    "SGLANG_USE_NVENC": _lazy_bool("SGLANG_USE_NVENC"),
 }
 
 # Add cache-dit Secondary Transformer Env Vars via programmatic generation to reduce duplication
