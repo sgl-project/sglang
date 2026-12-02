@@ -31,7 +31,7 @@ import os
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import KW_ONLY, dataclass, fields
-from functools import cached_property
+from functools import cached_property, lru_cache
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -435,6 +435,12 @@ def _set_kv_buffer_prefix_valid_impl_fp8(
         num_warps=num_warps,
         num_stages=2,
     )
+
+
+@lru_cache(maxsize=1)
+def _fp8_no_scale_fused() -> bool:
+    # The fused writer's Triton FP8 store needs SM89+ on CUDA.
+    return _is_hip or torch.cuda.get_device_capability() >= (8, 9)
 
 
 def _resolve_fused_scale(
@@ -2366,10 +2372,10 @@ def _set_mha_kv_buffer_prefix_valid(
     page_size = pool.page_size if pool.use_hnd else 1  # HND: address rows by page.
 
     # No scale: the eager fallback below is a plain saturating cast, which the fused kernel does
-    # bit-exactly at scale 1.0 (one launch instead of five per layer).
+    # bit-exactly at scale 1.0 (one launch instead of five per layer), where it can store FP8.
     fused_k_scale = (
         1.0
-        if k_scale is None
+        if k_scale is None and _fp8_no_scale_fused()
         else _resolve_fused_scale(
             k_scale,
             getattr(layer, "k_scale", None),
@@ -2378,7 +2384,7 @@ def _set_mha_kv_buffer_prefix_valid(
     )
     fused_v_scale = (
         1.0
-        if v_scale is None
+        if v_scale is None and _fp8_no_scale_fused()
         else _resolve_fused_scale(
             v_scale,
             getattr(layer, "v_scale", None),

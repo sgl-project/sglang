@@ -12,7 +12,11 @@ from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
     FusedDraftPlacement,
 )
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, _resolve_fused_scale
+from sglang.srt.mem_cache.memory_pool import (
+    MHATokenToKVPool,
+    _fp8_no_scale_fused,
+    _resolve_fused_scale,
+)
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.prefix_valid import (
     assert_bytes_equal,
@@ -249,7 +253,7 @@ class TestPrefixValidFp8Pool(CustomTestCase):
 
     def test_eager_fallbacks(self):
         """Unresolved GPU scales and non-FP8 storage retain the old writer; a missing
-        scale fuses at 1.0."""
+        scale fuses at 1.0 where the fused kernel can store FP8 (ROCm, CUDA SM89+)."""
         unresolved = SimpleNamespace(
             layer_id=0,
             k_scale=torch.tensor(0.625, device=DEVICE),
@@ -257,6 +261,7 @@ class TestPrefixValidFp8Pool(CustomTestCase):
             k_scale_float=None,
             v_scale_float=None,
         )
+        eager = not _fp8_no_scale_fused()
         missing = SimpleNamespace(
             layer_id=0,
             k_scale=None,
@@ -275,14 +280,14 @@ class TestPrefixValidFp8Pool(CustomTestCase):
             ),
             # No K scale is the eager path's plain saturating cast, which the fused kernel
             # does at 1.0.
-            ("missing_k_scale", fp8_dtype, missing, None, missing.v_scale, False),
+            ("missing_k_scale", fp8_dtype, missing, None, missing.v_scale, eager),
             (
                 "no_scales",
                 fp8_dtype,
                 SimpleNamespace(layer_id=0),
                 None,
                 None,
-                False,
+                eager,
             ),
             (
                 "non_fp8_cache",
