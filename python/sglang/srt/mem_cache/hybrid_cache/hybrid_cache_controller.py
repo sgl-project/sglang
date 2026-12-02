@@ -1386,6 +1386,7 @@ class HybridCacheController(BaseHiCacheController):
                 array("q", prefetch_key.token_ids),
                 extra_key=prefetch_key.extra_key,
                 cache_salt=prefetch_key.cache_salt,
+                request_cache_salt=prefetch_key.request_cache_salt,
                 is_bigram=prefetch_key.is_bigram,
             ),
             last_hash=last_hash,
@@ -2113,9 +2114,14 @@ class HybridCacheController(BaseHiCacheController):
         if transfer.name == PoolName.MAMBA:
             return True
 
-        # Mooncake gives MHA draft and draft-SWA objects rank-specific keys.
-        # MLA/DeepSeek-V4 draft pools remain TP0-only.
-        if self.storage_backend_type == "mooncake" and transfer.name in (
+        # Mooncake (and a backend that says so) gives MHA draft and draft-SWA
+        # objects rank-specific keys. MLA/DeepSeek-V4 draft pools remain
+        # TP0-only.
+        rank_keyed = (
+            self.storage_backend_type == "mooncake"
+            or self.storage_backend.rank_keyed_mha_drafts is True
+        )
+        if rank_keyed and transfer.name in (
             PoolName.DRAFT,
             PoolName.DRAFT_SWA,
         ):
