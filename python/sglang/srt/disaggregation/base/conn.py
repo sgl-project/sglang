@@ -235,10 +235,6 @@ class BaseKVSender(ABC):
     def pop_decode_prefix_len(self) -> int:
         return 0
 
-    def get_max_transfer_tokens(self) -> Optional[int]:
-        """Optional page-aligned limit for one scheduler KV send."""
-        return None
-
     @abstractmethod
     def get_transfer_metric(self) -> KVTransferMetric:
         """Return backend-specific transfer metrics for this sender."""

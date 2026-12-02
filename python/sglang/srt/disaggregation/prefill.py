@@ -1783,15 +1783,9 @@ class SchedulerDisaggregationPrefillMixin:
             )
 
     def _can_send_kv_on_transfer_info(self: Scheduler) -> bool:
-        """PP resolves parked requests on a cross-stage poll, unified memory may
-        move the rows a held send pins, and a DCP relayout bounds each send by
-        the pack buffer, which only decode's transfer info tells."""
-        kv_manager = self.disagg_prefill_bootstrap_queue.kv_manager
-        return (
-            get_parallel().pp_size == 1
-            and not get_memory().enable_unified_memory
-            and kv_manager._dcp_pack_max_tokens is None
-        )
+        """PP resolves parked requests on a cross-stage poll, and unified memory
+        may move the rows a held send pins."""
+        return get_parallel().pp_size == 1 and not get_memory().enable_unified_memory
 
     def send_kv_on_transfer_info(self: Scheduler, req: Req) -> None:
         """Build a parked request's last send now, on the scheduler thread; the
@@ -2243,21 +2237,15 @@ class SchedulerDisaggregationPrefillMixin:
             ledger_state_indices = [_rows_on_device(p) for p in state_indices]
             state_indices = [_rows_on_host(p) for p in state_indices]
 
-        transfer_chunk_tokens = req.disagg_kv_sender.get_max_transfer_tokens()
         if self.enable_staging:
             # One sender.send per grid slot; the sender's cumulative page
             # counter marks only the final sub-send of the request's last send
             # as is_last, routing aux/state correctly.
-            transfer_chunk_tokens = staging_grid_tokens(
-                get_schedule().chunked_prefill_size, page_size
-            )
-        if transfer_chunk_tokens is not None:
-            # Prefill cache hits can leave more KV to transfer than the DCP pack buffer holds.
             segments = compute_grid_segments(
                 start_idx,
                 end_idx,
                 req.disagg_decode_prefix_len,
-                transfer_chunk_tokens,
+                staging_grid_tokens(get_schedule().chunked_prefill_size, page_size),
             )
         else:
             segments = [(start_idx, end_idx)]

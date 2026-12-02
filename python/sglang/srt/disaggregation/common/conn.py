@@ -740,19 +740,6 @@ class CommonKVManager(BaseKVManager):
         )
         self._dcp_pack_max_tokens = max_tokens
 
-    def max_transfer_tokens(self, bootstrap_room: int) -> Optional[int]:
-        """The most KV tokens one send of the room carries: bounded by the DCP
-        pack buffer when one of its decode peers needs a relayout."""
-        if self._dcp_pack_max_tokens is None:
-            return None
-        for peer, info in self.transfer_infos.get(bootstrap_room, {}).items():
-            if (
-                not info.is_dummy
-                and self.decode_kv_args_table[peer].requires_dcp_relayout
-            ):
-                return self._dcp_pack_max_tokens
-        return None
-
     def _on_transfer_info_ready(self, bootstrap_room: int) -> int:
         """Every decode peer of the room sent its transfer info (bootstrap
         thread): record the replica factor and the prefix decode already holds
@@ -2642,9 +2629,6 @@ class CommonKVSender(BaseKVSender):
             )
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
         return decode_prefix_len
-
-    def get_max_transfer_tokens(self) -> Optional[int]:
-        return self.kv_mgr.max_transfer_tokens(self.bootstrap_room)
 
     def get_transfer_metric(self) -> KVTransferMetric:
         total_bytes = self._transfer_num_kv_indices * self.kv_mgr.kv_item_lens_sum

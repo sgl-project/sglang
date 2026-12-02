@@ -611,7 +611,7 @@ class TestNixlTransferWorker(CustomTestCase):
                 mgr.send_aux.assert_not_called()
                 mgr.maybe_send_extra.assert_not_called()
 
-    def test_dcp_destinations_use_disjoint_pack_regions_before_chunk_barrier(self):
+    def test_dcp_destinations_use_disjoint_pack_regions_before_window_barrier(self):
         room = 23
         mgr = self._make_manager(room)
         agents = ("agent0a", "agent0b", "agent1")
@@ -659,10 +659,13 @@ class TestNixlTransferWorker(CustomTestCase):
             aux_item_lens=[64],
         )
         mgr._dcp_pack_buffers = [SimpleNamespace(get_size=lambda: 16)]
+        mgr._dcp_pack_max_tokens = 4
 
-        packed_rank0 = ([0x9000], np.arange(2, dtype=np.int64))
-        packed_rank1 = ([0x9008], np.arange(2, dtype=np.int64))
-        try_pack = MagicMock(side_effect=[packed_rank0, packed_rank1])
+        packs = [
+            ([0x9000 + i], np.arange(2, dtype=np.int64))
+            for i in (0, 8, 100, 108)  # (window, DCP rank) packs
+        ]
+        try_pack = MagicMock(side_effect=packs)
         dcp_pack_module = types.ModuleType("sglang.srt.disaggregation.common.dcp_pack")
         dcp_pack_module.try_pack_dcp_src = try_pack
         submitted = []
@@ -680,8 +683,9 @@ class TestNixlTransferWorker(CustomTestCase):
             return DONE
 
         mgr.transport = SimpleNamespace(status=status)
-        chunk = self._make_chunk(room, [1], is_last_chunk=False)
-        chunk.num_kv_tokens = 4
+        # Two pages, two windows of one page each.
+        chunk = self._make_chunk(room, [1, 5], is_last_chunk=False)
+        chunk.num_kv_tokens = 8
 
         with patch.dict(
             sys.modules,
@@ -689,20 +693,24 @@ class TestNixlTransferWorker(CustomTestCase):
         ):
             self._run_worker_once(mgr, chunk)
 
-        self.assertEqual(try_pack.call_count, 2)
         self.assertEqual(
             [call.kwargs["pack_offset_bytes"] for call in try_pack.call_args_list],
-            [0, 8],
+            [0, 8, 0, 8],
         )
         self.assertEqual(
             submitted,
             [
-                ("agent0a", packed_rank0),
-                ("agent0b", packed_rank0),
-                ("agent1", packed_rank1),
+                ("agent0a", packs[0]),
+                ("agent0b", packs[0]),
+                ("agent1", packs[1]),
+                ("agent0a", packs[2]),
+                ("agent0b", packs[2]),
+                ("agent1", packs[3]),
             ],
         )
-        self.assertEqual(submitted_counts_at_poll, [3, 3, 3])
+        # Each window settles before the next repacks; the chunk barrier
+        # polls every handle again.
+        self.assertEqual(submitted_counts_at_poll, [3] * 3 + [6] * 9)
 
     def test_success_is_sent_after_kv_aux_and_state_handles_complete(self):
         room = 24

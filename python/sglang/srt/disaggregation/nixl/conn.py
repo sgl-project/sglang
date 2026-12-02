@@ -37,6 +37,7 @@ from sglang.srt.disaggregation.common.utils import (
     FastQueue,
     TransferKVChunk,
     build_dcp_token_transfer_plan,
+    dcp_pack_windows,
     group_concurrent_contiguous,
     pack_int_lists,
     run_on_device,
@@ -1795,10 +1796,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 )
 
                 reqs_to_be_processed = list(room_transfer_infos.values())
-                # Note(kpham-sgl): Pack each DCP rank once into its fixed region.
-                # NIXL reads regions asynchronously; the chunk barrier prevents
-                # reuse until every transfer completes.
-                packed_source_by_dcp_rank = {}
+                # Sent after the loop, one pack-buffer window at a time.
+                dcp_reqs = []
 
                 # Set when staging allocation/watermark is not yet ready and
                 # the chunk has been re-enqueued. We then break out of the
@@ -1837,9 +1836,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         and self.kv_args.kv_data_ptrs
                     ):
                         is_dcp_transfer = dst_info.requires_dcp_relayout
-                        if is_dcp_transfer:
-                            chunked_dst_kv_indice = req.dst_kv_indices
-                        else:
+                        if not is_dcp_transfer:
                             chunked_dst_kv_indice = req.dst_kv_indices[
                                 kv_chunk.index_slice
                             ]
@@ -1899,41 +1896,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
                         if kv_handles is None:
                             if is_dcp_transfer:
-                                pack_buffer = (
-                                    self._dcp_pack_buffers[worker_index]
-                                    if self._dcp_pack_buffers
-                                    else None
-                                )
-                                if kv_chunk.num_kv_tokens is None:
-                                    raise ValueError(
-                                        "PD DCP transfer requires num_kv_tokens"
-                                    )
-                                plan = build_dcp_token_transfer_plan(
-                                    src_prefill_kv_indices,
-                                    chunked_dst_kv_indice,
-                                    physical_page_size=self.kv_args.page_size,
-                                    dcp_size=dst_info.dst_dcp_size,
-                                    dcp_rank=dst_info.dst_dcp_rank,
-                                    src_page_offset=(kv_chunk.index_slice.start or 0),
-                                    decode_prefix_len=req.decode_prefix_len or 0,
-                                    num_kv_tokens=kv_chunk.num_kv_tokens,
-                                    draft_rows_collapsed=dst_info.dst_draft_rows_dcp_collapsed,
-                                )
-                                packed_src = self._pack_dcp_rank_once(
-                                    pack_buffer,
-                                    dst_info,
-                                    plan.target_src_token_indices,
-                                    packed_source_by_dcp_rank,
-                                )
-                                handles.extend(
-                                    self.send_kvcache_dcp(
-                                        req.agent_name,
-                                        dst_info,
-                                        plan,
-                                        packed_src,
-                                        pack_buffer=pack_buffer,
-                                    )
-                                )
+                                dcp_reqs.append(req)
                             elif (
                                 self.is_mla_backend
                                 or self.is_hybrid_mla_backend
@@ -2048,6 +2011,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                                 req.dst_aux_index,
                             )
                         )
+
+                if dcp_reqs and not staging_deferred:
+                    if not self._send_kvcache_dcp_windows(
+                        kv_chunk, dcp_reqs, worker_index, handles
+                    ):
+                        settle_timed_out = True
+                        raise RuntimeError(f"NIXL DCP transfer for room {room} failed")
 
                 settled, _ = self._await_handles(handles, failure_seen=False)
                 if not settled:
@@ -2484,6 +2454,64 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             dst_keys=self._peers[peer_name].keys.kv,
         )
 
+    def _send_kvcache_dcp_windows(
+        self,
+        kv_chunk: TransferKVChunk,
+        dcp_reqs: List[TransferInfo],
+        worker_index: int,
+        handles: List[Handle],
+    ) -> bool:
+        """Send the chunk's KV to its DCP relayout peers one pack-buffer window
+        at a time. NIXL reads a window's packed regions asynchronously, so its
+        writes settle before the next window repacks. Returns False when a
+        write did not settle."""
+        if kv_chunk.num_kv_tokens is None:
+            raise ValueError("PD DCP transfer requires num_kv_tokens")
+        pack_buffer = (
+            self._dcp_pack_buffers[worker_index] if self._dcp_pack_buffers else None
+        )
+        windows = dcp_pack_windows(
+            kv_chunk.index_slice.start or 0,
+            kv_chunk.num_kv_tokens,
+            page_size=self.kv_args.page_size,
+            max_tokens=self._dcp_pack_max_tokens,
+        )
+        for pages, src_page_offset, num_kv_tokens in windows:
+            window_start = len(handles)
+            packed_source_by_dcp_rank = {}
+            for req in dcp_reqs:
+                dst_info = self.decode_kv_args_table[req.agent_name]
+                plan = build_dcp_token_transfer_plan(
+                    kv_chunk.prefill_kv_indices[pages],
+                    req.dst_kv_indices,
+                    physical_page_size=self.kv_args.page_size,
+                    dcp_size=dst_info.dst_dcp_size,
+                    dcp_rank=dst_info.dst_dcp_rank,
+                    src_page_offset=src_page_offset,
+                    decode_prefix_len=req.decode_prefix_len or 0,
+                    num_kv_tokens=num_kv_tokens,
+                    draft_rows_collapsed=dst_info.dst_draft_rows_dcp_collapsed,
+                )
+                packed_src = self._pack_dcp_rank_once(
+                    pack_buffer,
+                    dst_info,
+                    plan.target_src_token_indices,
+                    packed_source_by_dcp_rank,
+                )
+                handles.extend(
+                    self.send_kvcache_dcp(
+                        req.agent_name,
+                        dst_info,
+                        plan,
+                        packed_src,
+                        pack_buffer=pack_buffer,
+                    )
+                )
+            settled, _ = self._await_handles(handles[window_start:], failure_seen=False)
+            if not settled:
+                return False
+        return True
+
     def _pack_dcp_rank_once(
         self,
         pack_buffer,
@@ -2491,7 +2519,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         src_token_indices,
         packed_source_by_dcp_rank,
     ):
-        """Pack one source region per DCP rank for the current chunk.
+        """Pack one source region per DCP rank for the current window.
 
         Note(kpham-sgl): TP ranks may share a DCP rank (`tp_rank % dcp_size`),
         so they reuse one packed source while sending to distinct destination GPUs.
