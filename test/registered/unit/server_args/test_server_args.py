@@ -2441,6 +2441,35 @@ class TestFa4PageSizeAutoForce(CustomTestCase):
         self.assertEqual(resolved_view(args).page_size, 128)
 
 
+class TestAiterBackendRequiresAiterPackage(CustomTestCase):
+    """Without the aiter package, an aiter attention backend in any phase must fail
+    at startup instead of with a NameError in the first forward pass."""
+
+    def _make_args(self, attention_backend, prefill=None, decode=None):
+        args = ServerArgs(model_path="dummy")
+        args.attention_backend = attention_backend
+        args.prefill_attention_backend = prefill
+        args.decode_attention_backend = decode
+        args._model_config = MagicMock()
+        return args
+
+    @patch("sglang.srt.arg_groups.attention_hook.find_spec", return_value=None)
+    def test_aiter_backend_without_aiter_raises(self, _):
+        for backends in (
+            {"attention_backend": "aiter"},
+            {"attention_backend": "triton", "prefill": "aiter"},
+            {"attention_backend": "triton", "decode": "aiter"},
+        ):
+            with self.subTest(**backends):
+                args = self._make_args(**backends)
+                with self.assertRaisesRegex(ValueError, "requires the aiter package"):
+                    handle_attention_backend_compatibility(args)
+
+    @patch("sglang.srt.arg_groups.attention_hook.find_spec", return_value=None)
+    def test_other_backend_without_aiter_is_accepted(self, _):
+        handle_attention_backend_compatibility(self._make_args("triton"))
+
+
 class TestContextParallelServerArgs(CustomTestCase):
     def setUp(self):
         self.parser = server_args_module.argparse.ArgumentParser()
