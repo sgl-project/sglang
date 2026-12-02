@@ -501,6 +501,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         global_page_size: int,
         cls: type = DeepSeekV4SingleKVPool,
         kv_layout: NPUDSV4KVLayout,
+        **extra,
     ) -> NPUDeepSeekV4SingleKVPool:
         # NPU does not use the HiSparse c4 device pool; fail loud if someone
         # enables it so the silent layout mismatch surfaces at init.

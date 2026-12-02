@@ -51,9 +51,10 @@ from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
 from sglang.srt.mem_cache.deepseek_v4_compress_state import CompressStatePool
 from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
 from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.hisparse_paged_layout import HiSparsePagedGeometry
 from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.srt.runtime_context import get_exec, get_platform, get_spec
-from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip
+from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip, is_npu, is_xpu
 
 logger = logging.getLogger(__name__)
 
@@ -330,6 +331,16 @@ class DeepSeekV4SingleKVPool(KVCache):
         return dim_per_token
 
     def create_buffer(self, *, num_pages: int):
+        self._set_page_geometry()
+        return torch.zeros(
+            num_pages,
+            self.bytes_per_page_padded,
+            dtype=self.store_dtype,
+            device=self.device,
+        )
+
+    def _set_page_geometry(self) -> None:
+        """kv_cache_total_dim (bytes per token) and bytes_per_page_padded of a page."""
         bytes_per_token = self.get_bytes_per_token()
         self.kv_cache_total_dim = bytes_per_token
         self.bytes_per_page_padded = self.kv_layout.page_bytes(self.page_size)
@@ -344,13 +355,6 @@ class DeepSeekV4SingleKVPool(KVCache):
                 == ceil_div(self.page_size * bytes_per_token, 576) * 576
             )
         assert self.store_dtype == torch.uint8
-
-        return torch.zeros(
-            num_pages,
-            self.bytes_per_page_padded,
-            dtype=self.store_dtype,
-            device=self.device,
-        )
 
     def set_key_buffer(
         self,
@@ -481,7 +485,16 @@ class HiSparseC4DevicePool(HiSparseDevicePoolMappingMixin, DeepSeekV4SingleKVPoo
         end_layer: int | None = None,
         kv_layout: Union[str, KVLayout] = KVLayout.V4,
         global_page_size: int | None = None,
+        *,
+        hs_host_rows: int = 0,
     ):
+        # Paged residency (SGLANG_HISPARSE_PAGED): hs_host_rows > 0 puts every layer's
+        # device pages and that many host rows in one mapped address range, so a map
+        # entry at or above host_row0 names a host row that attention reads in place.
+        # The parent constructor creates the buffers, so these come first.
+        self._hs_va = None
+        self._hs_el = None
+        self._hs_host_rows = int(hs_host_rows)
         super().__init__(
             size,
             page_size,
@@ -507,6 +520,171 @@ class HiSparseC4DevicePool(HiSparseDevicePoolMappingMixin, DeepSeekV4SingleKVPoo
             device=self.device,
         )
         self.compress_ratio = 4
+
+    # ---- paged residency: device pages and host rows in one address range ---------------------------------------------
+    def _create_buffers(self):
+        if not self._hs_host_rows:
+            return super()._create_buffers()
+        # Before any mapping: what the range cannot hold or serve.
+        if self.kv_layout is not KVLayout.V4:
+            raise ValueError(
+                "SGLANG_HISPARSE_PAGED on DeepSeek-V4 needs the V4 KV layout of the "
+                f"ratio-4 cache, got {self.kv_layout}."
+            )
+        if self.memory_saver_adapter.enabled:
+            raise ValueError(
+                "SGLANG_HISPARSE_PAGED on DeepSeek-V4 is not supported with the memory saver."
+            )
+        if self.custom_mem_pool is not None:
+            raise ValueError(
+                "SGLANG_HISPARSE_PAGED on DeepSeek-V4 is not supported with a custom "
+                "memory pool (PD NVLink transfers)."
+            )
+        if _is_hip or is_npu() or is_xpu():
+            raise ValueError(
+                "SGLANG_HISPARSE_PAGED on DeepSeek-V4 needs CUDA virtual memory "
+                "management and host memory the GPU reads in place (GB200 / GB300)."
+            )
+        from sglang.srt.mem_cache.hisparse_elastic import ElasticFamily
+        from sglang.srt.mem_cache.pool_host.base import host_memory_preflight
+
+        self._set_page_geometry()
+        page_bytes = self.bytes_per_page_padded
+        P = self.page_size
+        # A row's stride in address arithmetic: a padded page is P rows of it.
+        item = page_bytes // P
+        assert item * P == page_bytes, (page_bytes, P)
+        num_pages = _num_dsv4_physical_kv_pages(
+            self.size, self.page_size, self.global_page_size
+        )
+        host_rows = ceil_div(self._hs_host_rows, P) * P
+        host_bytes = [host_rows * item] * self.layer_num
+        allocation_bytes, available_bytes = host_memory_preflight(
+            host_bytes, device=self.device
+        )
+        if allocation_bytes > available_bytes:
+            raise ValueError(
+                "Not enough host memory for the HiSparse ratio-4 host rows: "
+                f"{allocation_bytes / 1e9:.2f} GB requested, "
+                f"{available_bytes / 1e9:.2f} GB free."
+            )
+        fam = ElasticFamily(
+            self.device,
+            self.layer_num,
+            num_pages * page_bytes,
+            num_pages * page_bytes,  # mapped once: no band
+            "c4",
+            host_rows=host_rows,
+            item=item,
+            page=P,
+        )
+        self._hs_va = fam
+        self.kv_buffer = [
+            fam.view(l, num_pages * page_bytes).view(torch.uint8).view(num_pages, page_bytes)
+            for l in range(self.layer_num)
+        ]
+        for buf in self.kv_buffer:  # the static pool's torch.zeros
+            buf.zero_()
+        # The range's limits, as the paging allocator reads them: no band lent from
+        # index keys (DeepSeekV4IndexerPool is a pool of its own), rows mapped once.
+        self._hs_el = dict(
+            size=self.size,
+            row=item,
+            E=0,
+            band_max=0,
+            k_min=self.size,
+            k_max=self.size,
+            kv=fam,
+            ik=None,
+            pinned=True,
+            dev_max_page=self.size // P,
+        )
+        logger.info(
+            "HiSparse DeepSeek-V4 paged: %d ratio-4 layers x (%d device pages + %d "
+            "host pages of %d B); host row 0 at index %d",
+            self.layer_num,
+            num_pages,
+            host_rows // P,
+            page_bytes,
+            fam.host_row0(0),
+        )
+
+    def get_key_buffer(self, layer_id: int):
+        """The layer's pages as attention reads them: under paged residency the
+        device pages, then the range's gap, then its host pages (page h0 / P on),
+        so a slot at or above host_row0 is a host row read in place. Writers and
+        prefill gathers get it too; they only touch device slots."""
+        if self._hs_va is None:
+            return super().get_key_buffer(layer_id)
+        view = (
+            self._hs_va.unified_view(layer_id - self.start_layer)
+            .view(torch.uint8)
+            .view(-1, self.bytes_per_page_padded)
+        )
+        # as the parent's: the store dtype viewed as the KV dtype
+        return view.view(self.dtype) if self.store_dtype != self.dtype else view
+
+    def hs_paged_geometry(self) -> HiSparsePagedGeometry:
+        """Paging's view: a row is one compressed entry (4 tokens) in a page of 64
+        padded to bytes_per_page_padded, i.e. row_stride = page bytes / 64."""
+        return HiSparsePagedGeometry(
+            page_rows=self.page_size,
+            row_stride=self.bytes_per_page_padded // self.page_size,
+            compress_ratio=self.compress_ratio,
+            row_copy="dsv4_split",
+            rowcache_needs_prefetch=False,
+        )
+
+    def hs_layer_ptrs(self) -> list:
+        """Per pool layer, the base address of its pages."""
+        return [[int(buf.data_ptr())] for buf in self.kv_buffer]
+
+    def hs_host_region(self) -> List[torch.Tensor]:
+        """The host pages of the range, per layer [host pages, page bytes] (not contiguous across layers)."""
+        assert self._hs_va is not None
+        fam = self._hs_va
+        region = fam.host_region()
+        return [
+            region[l].view(fam.host_rows // self.page_size, self.bytes_per_page_padded)
+            for l in range(self.layer_num)
+        ]
+
+    def hs_paged_warmup(self) -> None:
+        """Load the resident-row kernels paging launches on this pool while device
+        memory has room (a Triton kernel first loaded with the pool full fails to
+        load): compressed row translation, the length mask, the resident page table."""
+        from sglang.kernels.ops.kvcache.hisparse_resident import (
+            mask_resident_seq_lens,
+            resident_page_table,
+            translate_resident_rows,
+        )
+
+        dev = self.device
+        mapping = torch.zeros(self.page_size, dtype=torch.int64, device=dev)
+        one = torch.zeros(1, dtype=torch.int64, device=dev)
+        resident = torch.zeros(1, dtype=torch.int8, device=dev)
+        top_k = torch.full((1, 1), -1, dtype=torch.int32, device=dev)
+        req_to_token = torch.zeros((1, 4), dtype=torch.int32, device=dev)
+        lens = mask_resident_seq_lens(
+            seq_lens=one, req_pool_indices=one, resident=resident
+        )
+        translate_resident_rows(
+            top_k=top_k,
+            req_pool_indices=one,
+            seq_lens=lens,
+            resident=resident,
+            req_to_token=req_to_token,
+            mapping=mapping,
+            num_real_reqs=torch.zeros(1, dtype=torch.int32, device=dev),
+            output=torch.empty_like(top_k),
+            compress_ratio=self.compress_ratio,
+        )
+        resident_page_table(
+            page_table=torch.zeros((1, 1), dtype=torch.int32, device=dev),
+            mapping=mapping,
+            seq_lens=one,
+            page_size=self.page_size,
+        )
 
     def translate_loc_from_full_to_compressed(self, full_indices: torch.Tensor):
         mask = (full_indices + 1) % self.compress_ratio == 0
@@ -1768,11 +1946,17 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         if not self._unified_kv:
             for ratio, config in configs.items():
                 pool_cls = kv_pool_cls
+                extra = {}
                 if ratio == 4 and enable_hisparse:
                     assert not self.uniform_fp8, (
                         "enable_hisparse is not supported with --dsv4-attn-backend trtllm."
                     )
                     pool_cls = HiSparseC4DevicePool
+                    if envs.SGLANG_HISPARSE_PAGED.get():
+                        # Paged residency: host rows for the whole logical ratio-4 space
+                        # (the allocator's map, its padding page included) in the pool's
+                        # address range. Resident layers are in a pool of their own.
+                        extra["hs_host_rows"] = self.c4_logical_size + page_size // 4
                 self.kv_pools[ratio] = self._make_kv_pool(
                     size=config.kv_size,
                     page_size=page_size // ratio,
@@ -1783,6 +1967,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     global_page_size=page_size,
                     cls=pool_cls,
                     kv_layout=self.compressed_kv_layout(ratio),
+                    **extra,
                 )
             for ratio, sources in low_ratio_sources.items():
                 self.kv_pools[ratio] = self._make_kv_pool(
@@ -1857,10 +2042,12 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         global_page_size: int,
         cls: type = DeepSeekV4SingleKVPool,
         kv_layout: KVLayout = KVLayout.V4,
+        **extra,
     ) -> DeepSeekV4SingleKVPool:
         """Build a full / SWA / c4 / c128 single-KV pool. ``global_page_size``
         is the model-wide logical page size. CUDA pools use it to reserve enough
-        physical rows for the allocator's dummy logical page.
+        physical rows for the allocator's dummy logical page. ``extra``: keyword
+        arguments of ``cls`` only (HiSparseC4DevicePool's hs_host_rows).
         Overridden by :class:`DSV4NPUTokenToKVPool` to swap in the NPU bf16
         PA_ND variant, which needs ``global_page_size`` for its kernel view."""
         return cls(
@@ -1874,6 +2061,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             enable_memory_saver,
             global_page_size=global_page_size,
             kv_layout=kv_layout,
+            **extra,
         )
 
     def _window_kv_layout(self) -> KVLayout:

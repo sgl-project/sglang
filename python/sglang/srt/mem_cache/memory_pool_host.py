@@ -294,10 +294,23 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         self.device_buffers = device_buffers
         self.gpu_device = device_buffers[0].device if device_buffers else device
 
-        if layout == "layer_first":
-            mapping_lengths = [num_host_pages * self.item_bytes] * self.layer_num
+        self.device_ptrs = torch.tensor(
+            [x.data_ptr() for x in self.device_buffers],
+            dtype=torch.uint64,
+            device=self.gpu_device,
+        )
+        self._allocate_host_buffers()
+        self.can_use_jit = False
+        self.can_use_write_back_jit = False
+        self._init_write_back_staging_buffers()
+        self.clear()
+
+    def _allocate_host_buffers(self) -> None:
+        """Allocate (and register) kv_buffer and set data_refs and data_ptrs."""
+        if self.layout == "layer_first":
+            mapping_lengths = [self.num_host_pages * self.item_bytes] * self.layer_num
         else:
-            mapping_lengths = [num_host_pages * self.layer_num * self.item_bytes]
+            mapping_lengths = [self.num_host_pages * self.layer_num * self.item_bytes]
         allocation_bytes, available_bytes = host_memory_preflight(
             mapping_lengths,
             allocator=self.allocator,
@@ -305,7 +318,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         )
         if allocation_bytes > available_bytes:
             raise ValueError(
-                f"Not enough host memory for V4 paged pool {pool_name}. "
+                f"Not enough host memory for V4 paged pool {self.pool_name}. "
                 f"Requesting {allocation_bytes / 1e9:.2f} GB but only have "
                 f"{available_bytes / 1e9:.2f} GB free."
             )
@@ -323,7 +336,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         if self.layout == "layer_first":
             self.kv_buffer = [
                 alloc_func(
-                    (num_host_pages, self.item_bytes),
+                    (self.num_host_pages, self.item_bytes),
                     dtype=self.dtype,
                     device=self.device,
                     pin_memory=self.pin_memory,
@@ -334,7 +347,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             self.data_refs = [self.kv_buffer[i] for i in range(self.layer_num)]
         elif self.layout == "page_first":
             self.kv_buffer = alloc_func(
-                (num_host_pages, self.layer_num, self.item_bytes),
+                (self.num_host_pages, self.layer_num, self.item_bytes),
                 dtype=self.dtype,
                 device=self.device,
                 pin_memory=self.pin_memory,
@@ -343,7 +356,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             )
         elif self.layout == "page_first_direct":
             self.kv_buffer = alloc_func(
-                (num_host_pages, self.layer_num, 1, self.item_bytes),
+                (self.num_host_pages, self.layer_num, 1, self.item_bytes),
                 dtype=self.dtype,
                 device=self.device,
                 pin_memory=self.pin_memory,
@@ -359,16 +372,11 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             allocation_bytes / 1e9,
             self.pool_name,
             self.layer_num,
-            num_host_pages,
+            self.num_host_pages,
             self.item_bytes,
             self.layout,
         )
 
-        self.device_ptrs = torch.tensor(
-            [x.data_ptr() for x in self.device_buffers],
-            dtype=torch.uint64,
-            device=self.gpu_device,
-        )
         self.data_ptrs = (
             make_kernel_ptr_table(
                 self.data_refs,
@@ -378,10 +386,6 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             if self.data_refs
             else None
         )
-        self.can_use_jit = False
-        self.can_use_write_back_jit = False
-        self._init_write_back_staging_buffers()
-        self.clear()
 
     def _init_write_back_staging_buffers(self):
         self.staging_buffer = None
