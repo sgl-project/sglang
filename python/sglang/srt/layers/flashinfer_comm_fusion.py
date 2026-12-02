@@ -1181,6 +1181,42 @@ def _sync_max_token_num_across_group(
     return int(val.item())
 
 
+def _dedup_cpu_groups(
+    *cpu_groups: Optional[ProcessGroup],
+) -> list[ProcessGroup]:
+    unique: list[ProcessGroup] = []
+    for group in cpu_groups:
+        if group is not None and all(group is not existing for existing in unique):
+            unique.append(group)
+    return unique
+
+
+def _get_tp_cpu_group() -> Optional[ProcessGroup]:
+    try:
+        tp_group = get_parallel().tp_group
+        if tp_group is not None and tp_group.world_size > 1:
+            return tp_group.cpu_group
+    except Exception:
+        pass
+    return None
+
+
+def _sync_flag_across_groups(
+    flag: bool,
+    cpu_groups: list[ProcessGroup],
+    *,
+    op,
+) -> bool:
+    """Synchronize a boolean decision across all participating CPU groups so
+    every rank takes the exact same branch before issuing further collectives."""
+    if not cpu_groups or not dist.is_initialized():
+        return bool(flag)
+    val = torch.tensor([1 if flag else 0], dtype=torch.int32)
+    for group in cpu_groups:
+        dist.all_reduce(val, op=op, group=group)
+    return bool(val.item())
+
+
 def resolve_fusion_world_size(*, use_attn_tp_group: bool) -> int:
     """Peer count of the fusion group. Reads sizes only -- deliberately does not
     reach for a group coordinator, which some callers hit before one exists."""
@@ -1283,16 +1319,14 @@ def ensure_workspace_initialized(
     group_registry = buffers.setdefault(_GROUP_WORKSPACES_BUFFER_KEY, {})
     reg_key = _group_registry_key(group_key)
     role_key = _workspace_buffer_key(use_attn_tp_group)
-    other_key = _workspace_buffer_key(not use_attn_tp_group)
 
     owner = group_registry.get(reg_key)
     if owner is not None and owner.group != group_key:
         owner = None
 
-    existing_role = buffers.get(role_key)
     if owner is None:
-        role_mgr = existing_role
-        other_mgr = buffers.get(other_key)
+        role_mgr = buffers.get(role_key)
+        other_mgr = buffers.get(_workspace_buffer_key(not use_attn_tp_group))
         if (
             isinstance(role_mgr, FlashInferWorkspaceManager)
             and role_mgr is not other_mgr
@@ -1303,9 +1337,9 @@ def ensure_workspace_initialized(
         else:
             if (
                 not allow_resize
-                and existing_role is not None
-                and existing_role.initialized
-                and existing_role.group != group_key
+                and role_mgr is not None
+                and role_mgr.initialized
+                and role_mgr.group != group_key
             ):
                 # Do not allocate a new workspace or rebind the role slot from
                 # a runtime fused op when another group's workspace is already
@@ -1629,6 +1663,7 @@ def pre_initialize_workspaces(
     dtype: torch.dtype,
     use_oneshot: Optional[bool] = None,
     prefill_token_budget: Optional[int] = None,
+    moe_prefill_token_budget: Optional[int] = None,
 ):
     """Pre-initialize flashinfer workspaces before CUDA graph capture.
 
@@ -1654,13 +1689,13 @@ def pre_initialize_workspaces(
     )
     effective_dtype = dtype or torch.bfloat16
 
-    def _plan_group(ws: int, coord) -> tuple[int, str]:
+    def _plan_group(ws: int, coord, token_budget: Optional[int]) -> tuple[int, str]:
         group_nnodes = _resolve_group_nnodes(ws, coord.cpu_group)
         group_backend = _normalize_fusion_backend(
             backend, is_multi_node=(group_nnodes > 1)
         )
         group_max_token_num = max_token_num
-        if prefill_token_budget is not None:
+        if token_budget is not None:
             group_max_token_num = resolve_flashinfer_allreduce_max_token_num(
                 base_max_token_num=max_token_num,
                 hidden_dim=hidden_dim,
@@ -1668,7 +1703,7 @@ def pre_initialize_workspaces(
                 backend=group_backend,
                 world_size=ws,
                 nnodes=group_nnodes,
-                prefill_token_budget=prefill_token_budget,
+                prefill_token_budget=token_budget,
             )
         group_max_token_num = _sync_max_token_num_across_group(
             group_max_token_num, coord.cpu_group
@@ -1721,7 +1756,14 @@ def pre_initialize_workspaces(
         # mutable aliasing between role slots.
         if attn_ws <= 1:
             return
-        attn_target, _ = _plan_group(attn_ws, attn_coord)
+        shared_budget = prefill_token_budget
+        if moe_prefill_token_budget is not None:
+            shared_budget = (
+                moe_prefill_token_budget
+                if shared_budget is None
+                else max(shared_budget, moe_prefill_token_budget)
+            )
+        attn_target, _ = _plan_group(attn_ws, attn_coord, shared_budget)
         if not _init_group(True, attn_ws, attn_coord, attn_target):
             return
         _bind_shared_role_slot(
@@ -1730,86 +1772,115 @@ def pre_initialize_workspaces(
         )
         return
 
+    effective_moe_budget = (
+        moe_prefill_token_budget
+        if moe_prefill_token_budget is not None
+        else prefill_token_budget
+    )
     moe_target, moe_backend = (
-        _plan_group(moe_ws, moe_coord) if moe_ws > 1 else (max_token_num, backend)
+        _plan_group(moe_ws, moe_coord, effective_moe_budget)
+        if moe_ws > 1
+        else (max_token_num, backend)
     )
     attn_target, attn_backend = (
-        _plan_group(attn_ws, attn_coord) if attn_ws > 1 else (max_token_num, backend)
+        _plan_group(attn_ws, attn_coord, prefill_token_budget)
+        if attn_ws > 1
+        else (max_token_num, backend)
     )
 
     moe_needs_alloc = _group_needs_alloc(moe_ws, moe_rank, moe_coord, moe_target)
     attn_needs_alloc = _group_needs_alloc(attn_ws, attn_rank, attn_coord, attn_target)
-    if moe_needs_alloc and attn_needs_alloc:
-        # Budget both distinct groups simultaneously before committing either
-        # workspace so an enlarged MoE allocation cannot starve the base
-        # attention decode workspace (which would disable fusion globally while
-        # leaving the MoE workspace resident).
-        use_symm_device_memory = not is_confidential_compute()
-        enlarged = moe_target > max_token_num or attn_target > max_token_num
-        enlarged_both_ok = False
-        if enlarged:
-            enlarged_both_ok = _preflight_check_workspace_memory(
-                world_size=moe_ws,
-                max_token_num=moe_target,
-                hidden_dim=hidden_dim,
-                dtype=effective_dtype,
-                cpu_group=moe_coord.cpu_group,
-                use_symm_device_memory=use_symm_device_memory,
-                backend=moe_backend,
-                use_oneshot=use_oneshot,
-                extra_specs=[
-                    (
+    if moe_ws > 1 and attn_ws > 1:
+        extra_vote_groups = _dedup_cpu_groups(attn_coord.cpu_group, _get_tp_cpu_group())
+        joint_vote_groups = _dedup_cpu_groups(moe_coord.cpu_group, *extra_vote_groups)
+        if _sync_flag_across_groups(
+            moe_needs_alloc and attn_needs_alloc,
+            joint_vote_groups,
+            op=dist.ReduceOp.BAND,
+        ):
+            # Budget both distinct groups simultaneously before committing
+            # either workspace so an enlarged MoE allocation cannot starve the
+            # base attention decode workspace (which would disable fusion
+            # globally while leaving the MoE workspace resident).
+            # Agree across all participating groups on which probe stages run
+            # so heterogeneous attention subgroups (e.g. TP12 + DP3 across two
+            # 6-GPU nodes where outer TP4 groups enlarge while middle ranks
+            # stay at base) never diverge into mismatched collectives.
+            use_symm_device_memory = not is_confidential_compute()
+            any_moe_enlarged = _sync_flag_across_groups(
+                moe_target > max_token_num,
+                joint_vote_groups,
+                op=dist.ReduceOp.BOR,
+            )
+            any_attn_enlarged = _sync_flag_across_groups(
+                attn_target > max_token_num,
+                joint_vote_groups,
+                op=dist.ReduceOp.BOR,
+            )
+
+            def _joint_probe(probe_moe: int, probe_attn: int) -> bool:
+                return _preflight_check_workspace_memory(
+                    world_size=moe_ws,
+                    max_token_num=probe_moe,
+                    hidden_dim=hidden_dim,
+                    dtype=effective_dtype,
+                    cpu_group=moe_coord.cpu_group,
+                    use_symm_device_memory=use_symm_device_memory,
+                    backend=moe_backend,
+                    use_oneshot=use_oneshot,
+                    extra_specs=[
+                        (
+                            attn_ws,
+                            probe_attn,
+                            hidden_dim,
+                            effective_dtype,
+                            attn_backend,
+                            use_oneshot,
+                        )
+                    ],
+                    extra_cpu_groups=extra_vote_groups,
+                )
+
+            preflight_ok = False
+            if any_moe_enlarged or any_attn_enlarged:
+                preflight_ok = _joint_probe(moe_target, attn_target)
+            if not preflight_ok and any_moe_enlarged and any_attn_enlarged:
+                # Try preserving MoE prefill fusion with a base attention
+                # workspace before shrinking both groups to base.
+                if _joint_probe(moe_target, max_token_num):
+                    logger.warning(
+                        "FlashInfer joint workspace preflight failed for "
+                        "enlarged MoE (ws=%d, max_token_num=%d) + Attention "
+                        "(ws=%d, max_token_num=%d); falling back Attention to "
+                        "base max_token_num=%d while keeping MoE enlarged.",
+                        moe_ws,
+                        moe_target,
                         attn_ws,
                         attn_target,
-                        hidden_dim,
-                        effective_dtype,
-                        attn_backend,
-                        use_oneshot,
-                    )
-                ],
-                extra_cpu_groups=[attn_coord.cpu_group],
-            )
-            if not enlarged_both_ok:
-                logger.warning(
-                    "FlashInfer joint workspace preflight failed for enlarged "
-                    "MoE (ws=%d, max_token_num=%d) + Attention (ws=%d, "
-                    "max_token_num=%d); falling back both groups to base "
-                    "max_token_num=%d so decode allreduce fusion remains "
-                    "available.",
-                    moe_ws,
-                    moe_target,
-                    attn_ws,
-                    attn_target,
-                    max_token_num,
-                )
-                moe_target = max_token_num
-                attn_target = max_token_num
-        if not enlarged_both_ok:
-            base_both_ok = _preflight_check_workspace_memory(
-                world_size=moe_ws,
-                max_token_num=max_token_num,
-                hidden_dim=hidden_dim,
-                dtype=effective_dtype,
-                cpu_group=moe_coord.cpu_group,
-                use_symm_device_memory=use_symm_device_memory,
-                backend=moe_backend,
-                use_oneshot=use_oneshot,
-                extra_specs=[
-                    (
-                        attn_ws,
                         max_token_num,
-                        hidden_dim,
-                        effective_dtype,
-                        attn_backend,
-                        use_oneshot,
                     )
-                ],
-                extra_cpu_groups=[attn_coord.cpu_group],
-            )
-            if not base_both_ok:
-                _flashinfer_allreduce_unavailable = True
-                _sync_allreduce_unavailable_across_tp()
-                return
+                    attn_target = max_token_num
+                    preflight_ok = True
+            if not preflight_ok:
+                if any_moe_enlarged or any_attn_enlarged:
+                    logger.warning(
+                        "FlashInfer joint workspace preflight failed for "
+                        "enlarged MoE (ws=%d, max_token_num=%d) + Attention "
+                        "(ws=%d, max_token_num=%d); falling back both groups "
+                        "to base max_token_num=%d so decode allreduce fusion "
+                        "remains available.",
+                        moe_ws,
+                        moe_target,
+                        attn_ws,
+                        attn_target,
+                        max_token_num,
+                    )
+                    moe_target = max_token_num
+                    attn_target = max_token_num
+                if not _joint_probe(max_token_num, max_token_num):
+                    _flashinfer_allreduce_unavailable = True
+                    _sync_allreduce_unavailable_across_tp()
+                    return
 
     # Initialize MoE workspace
     _init_group(False, moe_ws, moe_coord, moe_target)

@@ -1252,6 +1252,7 @@ class TestMnnvlPrefillSizingAndHardening(CustomTestCase):
         from sglang.srt.model_executor.runner.base_runner import (
             BaseRunner,
             _resolve_flashinfer_allreduce_prefill_token_budget,
+            _resolve_flashinfer_allreduce_token_budgets,
         )
 
         # Mixed chunk: PrefillAdder deducts running decode rows from the chunk
@@ -1400,6 +1401,60 @@ class TestMnnvlPrefillSizingAndHardening(CustomTestCase):
                 hidden_dim=2560,
                 dtype=torch.bfloat16,
                 prefill_token_budget=16384,
+                moe_prefill_token_budget=16384,
+            )
+
+        # TP8 + attention DP2: two 4,096-row mixed batches gather into an
+        # 8,192-row MoE/TP allreduce while attention stays at the local 4,096.
+        with (
+            get_context().override_server_args(
+                flashinfer_allreduce_fusion_backend="mnnvl",
+                disaggregation_mode="null",
+                tp_size=8,
+                attn_dp_size=2,
+                chunked_prefill_size=4096,
+                enable_mixed_chunk=True,
+                max_running_requests=2048,
+                speculative_num_draft_tokens=None,
+            ),
+            patch.object(fusion, "pre_initialize_workspaces") as pre_init_mock,
+        ):
+            self.assertEqual(
+                _resolve_flashinfer_allreduce_token_budgets(2048),
+                (4096, 8192),
+            )
+            runner._pre_initialize_flashinfer_allreduce_workspace()
+            pre_init_mock.assert_called_once_with(
+                max_token_num=2048,
+                hidden_dim=2560,
+                dtype=torch.bfloat16,
+                prefill_token_budget=4096,
+                moe_prefill_token_budget=8192,
+            )
+
+        # Decode-only disagg with attn_dp_size=2 scales MoE by gathered rows
+        # while keeping per-rank attention local.
+        with get_context().override_server_args(
+            disaggregation_mode="decode",
+            tp_size=8,
+            attn_dp_size=2,
+            max_running_requests=4096,
+            speculative_num_draft_tokens=None,
+        ):
+            self.assertEqual(
+                _resolve_flashinfer_allreduce_token_budgets(2048),
+                (2048, 4096),
+            )
+        with get_context().override_server_args(
+            disaggregation_mode="decode",
+            tp_size=8,
+            attn_dp_size=2,
+            max_running_requests=256,
+            speculative_num_draft_tokens=None,
+        ):
+            self.assertEqual(
+                _resolve_flashinfer_allreduce_token_budgets(2048),
+                (2048, 2048),
             )
 
     def test_fused_rmsnorm_falls_back_without_destroying_live_target_workspace(self):
@@ -1487,17 +1542,29 @@ class TestMnnvlPrefillSizingAndHardening(CustomTestCase):
             )
             self.assertFalse(fusion.is_flashinfer_allreduce_unavailable())
 
-            # Target-sized requests continue reusing the live workspace.
-            self.assertTrue(
-                fusion.ensure_workspace_initialized(
-                    max_token_num=2048,
-                    hidden_dim=2560,
-                    dtype=torch.bfloat16,
-                    token_num=64,
-                    use_attn_tp_group=True,
-                    allow_resize=False,
+            # Target-sized requests continue reusing the live workspace and
+            # read the role slot only once on the ready hot path.
+            role_lookups = []
+
+            class _CountingDict(dict):
+                def get(self, key, default=None):
+                    if key == "flashinfer_fusion_attn_tp_workspace":
+                        role_lookups.append(key)
+                    return super().get(key, default)
+
+            counting_buffers = _CountingDict(buffers)
+            with get_resources().override(buffers=counting_buffers):
+                self.assertTrue(
+                    fusion.ensure_workspace_initialized(
+                        max_token_num=2048,
+                        hidden_dim=2560,
+                        dtype=torch.bfloat16,
+                        token_num=64,
+                        use_attn_tp_group=True,
+                        allow_resize=False,
+                    )
                 )
-            )
+            self.assertEqual(len(role_lookups), 1)
 
             # A narrowed draft group reaching the runtime fused op must neither
             # allocate a second workspace nor overwrite the target role slot.
@@ -1537,14 +1604,104 @@ class TestMnnvlPrefillSizingAndHardening(CustomTestCase):
         def same_node(pg, source_rank=0):
             return [True] * (4 if pg is attn_coord.cpu_group else 8)
 
-        # Scenario A: 520 MiB free under CC fits one enlarged 16k workspace
-        # (~482 MiB) alone, does NOT fit enlarged MoE + base Attn (544 MiB),
-        # while base MoE + base Attn (124 MiB) fits easily.
+        # Scenario A0: 600 MiB free under CC fits enlarged MoE + base Attn
+        # (482 + 62 = 544 MiB), does NOT fit both enlarged (964 MiB). Joint
+        # preflight must probe (16384, 2048) and keep MoE prefill fusion.
         # At H=2560 bf16:
         #   16384 tokens -> 3*2*16384*2560*2 + 2 MiB = 482 MiB
         #   2048 tokens  -> 3*2*2048*2560*2 + 2 MiB = 62 MiB
-        free_520mib = 520 * (1 << 20)
+        free_600mib = 600 * (1 << 20)
         fake_comm = _FakeFlashInferComm()
+        create_600 = MagicMock(side_effect=fake_comm.create_allreduce_fusion_workspace)
+        with (
+            _confidential_compute(True),
+            get_context().override_server_args(
+                flashinfer_allreduce_fusion_backend="mnnvl",
+                tp_size=8,
+                nnodes=1,
+            ),
+            override_platform(is_sm100=True, device_sm=103),
+            patch.object(fusion, "is_flashinfer_available", return_value=True),
+            patch.object(fusion, "_flashinfer_comm", fake_comm),
+            patch.object(fusion, "_TorchDistBackend", return_value=MagicMock()),
+            patch.object(fusion, "_create_allreduce_fusion_workspace", create_600),
+            patch.object(fusion, "in_the_same_node_as", side_effect=same_node),
+            patch.object(fusion, "_sync_allreduce_unavailable_across_tp"),
+            patch.object(fusion, "resolve_fusion_group", side_effect=split_groups),
+            patch.object(
+                fusion,
+                "resolve_flashinfer_allreduce_fusion_backend",
+                return_value="mnnvl",
+            ),
+            patch.object(torch.cuda, "mem_get_info", return_value=(free_600mib, 0)),
+            patch.object(torch.distributed, "all_reduce"),
+            patch.object(torch.distributed, "get_rank", return_value=0),
+        ):
+            fusion.pre_initialize_workspaces(
+                max_token_num=2048,
+                hidden_dim=2560,
+                dtype=torch.bfloat16,
+                prefill_token_budget=16384,
+            )
+
+        self.assertEqual(
+            [
+                (c.kwargs["world_size"], c.kwargs["max_token_num"])
+                for c in create_600.call_args_list
+            ],
+            [(8, 16384), (4, 2048)],
+        )
+        self.assertFalse(fusion.is_flashinfer_allreduce_unavailable())
+
+        # Distinct budgets (TP8 + attn DP2: attn=4096, gathered MoE=8192).
+        fusion.cleanup_flashinfer_workspace()
+        create_dp2 = MagicMock(side_effect=fake_comm.create_allreduce_fusion_workspace)
+        with (
+            _confidential_compute(True),
+            get_context().override_server_args(
+                flashinfer_allreduce_fusion_backend="mnnvl",
+                tp_size=8,
+                attn_dp_size=2,
+                nnodes=1,
+            ),
+            override_platform(is_sm100=True, device_sm=103),
+            patch.object(fusion, "is_flashinfer_available", return_value=True),
+            patch.object(fusion, "_flashinfer_comm", fake_comm),
+            patch.object(fusion, "_TorchDistBackend", return_value=MagicMock()),
+            patch.object(fusion, "_create_allreduce_fusion_workspace", create_dp2),
+            patch.object(fusion, "in_the_same_node_as", side_effect=same_node),
+            patch.object(fusion, "_sync_allreduce_unavailable_across_tp"),
+            patch.object(fusion, "resolve_fusion_group", side_effect=split_groups),
+            patch.object(
+                fusion,
+                "resolve_flashinfer_allreduce_fusion_backend",
+                return_value="mnnvl",
+            ),
+            patch.object(torch.cuda, "mem_get_info", return_value=(2 * (1 << 30), 0)),
+            patch.object(torch.distributed, "all_reduce"),
+            patch.object(torch.distributed, "get_rank", return_value=0),
+        ):
+            fusion.pre_initialize_workspaces(
+                max_token_num=2048,
+                hidden_dim=2560,
+                dtype=torch.bfloat16,
+                prefill_token_budget=4096,
+                moe_prefill_token_budget=8192,
+            )
+
+        self.assertEqual(
+            [
+                (c.kwargs["world_size"], c.kwargs["max_token_num"])
+                for c in create_dp2.call_args_list
+            ],
+            [(8, 8192), (4, 4096)],
+        )
+
+        # Scenario A: 520 MiB free under CC fits one enlarged 16k workspace
+        # (~482 MiB) alone, does NOT fit enlarged MoE + base Attn (544 MiB),
+        # while base MoE + base Attn (124 MiB) fits easily.
+        fusion.cleanup_flashinfer_workspace()
+        free_520mib = 520 * (1 << 20)
         create = MagicMock(side_effect=fake_comm.create_allreduce_fusion_workspace)
         voted_groups = []
 
@@ -1682,6 +1839,142 @@ class TestMnnvlPrefillSizingAndHardening(CustomTestCase):
         self.assertNotIn("flashinfer_fusion_moe_tp_workspace", buffers)
         self.assertNotIn("flashinfer_fusion_attn_tp_workspace", buffers)
         self.assertNotIn("flashinfer_fusion_workspaces_by_group", buffers)
+
+    def test_heterogeneous_dp3_tp12_joint_preflight_lockstep_retry(self):
+        """TP12 + attention DP3 across two 6-GPU nodes: middle ranks (4..7)
+        span both nodes so their local attention cap stays at 2048 while outer
+        TP4 groups enlarge to 16384. All ranks must agree on the retry before
+        branching so middle ranks never enter the TP unavailable vote early."""
+        moe_coord = MagicMock()
+        moe_coord.device_group = object()
+        moe_coord.cpu_group = object()
+        attn_coord = MagicMock()
+        attn_coord.device_group = object()
+        attn_coord.cpu_group = object()
+
+        def split_groups(*, use_attn_tp_group):
+            if use_attn_tp_group:
+                return (4, 0, attn_coord)
+            return (12, 4, moe_coord)
+
+        def same_node_middle_rank(pg, source_rank=0):
+            if pg is attn_coord.cpu_group:
+                # Middle TP4 (ranks 4..7): 2 ranks on node 0, 2 on node 1.
+                return [True, True, False, False]
+            # MoE TP12: 6 ranks per node across 2 nodes.
+            return [True] * 6 + [False] * 6
+
+        for base_retry_passes in (True, False):
+            fusion.cleanup_flashinfer_workspace()
+            fusion._flashinfer_allreduce_unavailable = False
+
+            events = []
+            bor_calls = [0]
+            joint_probe_calls = [0]
+
+            def fake_all_reduce(tensor, op=None, group=None):
+                if op == torch.distributed.ReduceOp.BOR:
+                    bor_calls[0] += 1
+                    # BOR 1-2: any_moe_enlarged across [moe, attn] -> stays 0.
+                    # BOR 3-4: any_attn_enlarged across [moe, attn] -> outer
+                    # TP4 peers set it to 1 even though middle rank is 0.
+                    if bor_calls[0] >= 3:
+                        tensor.fill_(1)
+
+            def fake_preflight(**kwargs):
+                is_joint = bool(kwargs.get("extra_specs"))
+                if is_joint:
+                    joint_probe_calls[0] += 1
+                    events.append(
+                        (
+                            "joint_probe",
+                            kwargs["max_token_num"],
+                            kwargs["extra_specs"][0][1],
+                        )
+                    )
+                    # Stage 1 fails on an outer rank; Stage 3 base retry passes
+                    # or fails depending on the sub-case.
+                    return False if joint_probe_calls[0] == 1 else base_retry_passes
+                return True
+
+            def record_unavail_sync():
+                events.append(("unavail_sync",))
+
+            fake_comm = _FakeFlashInferComm()
+            create = MagicMock(side_effect=fake_comm.create_allreduce_fusion_workspace)
+            with (
+                get_context().override_server_args(
+                    flashinfer_allreduce_fusion_backend="mnnvl",
+                    tp_size=12,
+                    attn_dp_size=3,
+                    nnodes=2,
+                ),
+                override_platform(is_sm100=True, device_sm=103),
+                patch.object(fusion, "is_flashinfer_available", return_value=True),
+                patch.object(fusion, "_flashinfer_comm", fake_comm),
+                patch.object(fusion, "_TorchDistBackend", return_value=MagicMock()),
+                patch.object(fusion, "_create_allreduce_fusion_workspace", create),
+                patch.object(
+                    fusion,
+                    "_preflight_check_workspace_memory",
+                    side_effect=fake_preflight,
+                ),
+                patch.object(
+                    fusion, "in_the_same_node_as", side_effect=same_node_middle_rank
+                ),
+                patch.object(fusion, "is_one_nvlink_clique", return_value=True),
+                patch.object(torch.cuda, "current_device", return_value=0),
+                patch.object(
+                    fusion,
+                    "_sync_allreduce_unavailable_across_tp",
+                    side_effect=record_unavail_sync,
+                ),
+                patch.object(fusion, "resolve_fusion_group", side_effect=split_groups),
+                patch.object(torch.distributed, "is_initialized", return_value=True),
+                patch.object(
+                    torch.distributed, "all_reduce", side_effect=fake_all_reduce
+                ),
+            ):
+                fusion.pre_initialize_workspaces(
+                    max_token_num=2048,
+                    hidden_dim=2560,
+                    dtype=torch.bfloat16,
+                    prefill_token_budget=16384,
+                )
+
+            self.assertEqual(bor_calls[0], 4)
+            if base_retry_passes:
+                # Middle rank ran Stage 1 + Stage 3 in lockstep before allocating.
+                self.assertEqual(
+                    events,
+                    [
+                        ("joint_probe", 2048, 2048),
+                        ("joint_probe", 2048, 2048),
+                        ("unavail_sync",),
+                        ("unavail_sync",),
+                    ],
+                )
+                self.assertEqual(
+                    [
+                        (c.kwargs["world_size"], c.kwargs["max_token_num"])
+                        for c in create.call_args_list
+                    ],
+                    [(12, 2048), (4, 2048)],
+                )
+                self.assertFalse(fusion.is_flashinfer_allreduce_unavailable())
+            else:
+                # Middle rank completed both Stage 1 and Stage 3 before
+                # entering the TP unavailable vote (never early).
+                self.assertEqual(
+                    events,
+                    [
+                        ("joint_probe", 2048, 2048),
+                        ("joint_probe", 2048, 2048),
+                        ("unavail_sync",),
+                    ],
+                )
+                create.assert_not_called()
+                self.assertTrue(fusion.is_flashinfer_allreduce_unavailable())
 
 
 if __name__ == "__main__":

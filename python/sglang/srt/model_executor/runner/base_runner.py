@@ -76,22 +76,34 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _resolve_flashinfer_allreduce_prefill_token_budget(
+def _resolve_flashinfer_allreduce_token_budgets(
     base_max_token_num: int,
-) -> int:
-    """Compute a rank-invariant token budget for FlashInfer allreduce workspaces.
+) -> tuple[int, int]:
+    """Compute rank-invariant ``(attn_budget, moe_budget)`` token budgets for
+    FlashInfer allreduce workspaces.
 
     Reads only published runtime-context config (never per-runner mutable state
     such as ``ModelRunner.max_running_requests``) so every rank in a fusion
     group agrees on the same budget before workspace preflight and allocation.
+    With attention DP (``attn_dp_size > 1``), attention stays sized to the
+    local per-DP-rank batch while MoE is sized to the DP-gathered row count.
     """
     schedule = get_schedule()
+    parallel = get_parallel()
     disagg_mode = get_disagg().disaggregation_mode
+    attn_dp_size = max(int(parallel.attn_dp_size or 1), 1)
     draft_tokens = max(max_speculative_num_draft_tokens() or 1, 1)
-    decode_headroom = max(schedule.max_running_requests or 0, 0) * draft_tokens
+    max_reqs = schedule.max_running_requests
+    local_reqs = (
+        max(1, max_reqs // attn_dp_size) if max_reqs is not None and max_reqs > 0 else 0
+    )
+    decode_headroom = local_reqs * draft_tokens
 
     if disagg_mode == "decode":
-        return max(base_max_token_num, decode_headroom)
+        return (
+            max(base_max_token_num, decode_headroom),
+            max(base_max_token_num, decode_headroom * attn_dp_size),
+        )
 
     chunk = (
         schedule.chunked_prefill_size
@@ -99,7 +111,7 @@ def _resolve_flashinfer_allreduce_prefill_token_budget(
         else 0
     )
     if chunk > 0:
-        if schedule.enable_dynamic_chunking and get_parallel().pp_size > 1:
+        if schedule.enable_dynamic_chunking and parallel.pp_size > 1:
             chunk = max(
                 chunk,
                 schedule.max_prefill_tokens or 0,
@@ -113,14 +125,26 @@ def _resolve_flashinfer_allreduce_prefill_token_budget(
         )
 
     if chunk <= 0:
-        return base_max_token_num
+        return base_max_token_num, base_max_token_num
 
     if disagg_mode != "prefill" and schedule.enable_mixed_chunk:
         # PrefillAdder already deducts running mixed-decode rows from the chunk
         # budget (and mixed steps degrade decode rows to 1 token each), so size
         # by the max of chunk and decode_headroom rather than summing them.
-        return max(base_max_token_num, chunk, decode_headroom)
-    return max(base_max_token_num, chunk)
+        local_budget = max(chunk, decode_headroom)
+    else:
+        local_budget = chunk
+
+    return (
+        max(base_max_token_num, local_budget),
+        max(base_max_token_num, local_budget * attn_dp_size),
+    )
+
+
+def _resolve_flashinfer_allreduce_prefill_token_budget(
+    base_max_token_num: int,
+) -> int:
+    return _resolve_flashinfer_allreduce_token_budgets(base_max_token_num)[0]
 
 
 def _allocate_decode_buffers(
@@ -402,14 +426,15 @@ class BaseRunner(ABC):
             # live target workspaces.
             return
 
-        prefill_token_budget = _resolve_flashinfer_allreduce_prefill_token_budget(
-            FUSE_ALLREDUCE_MAX_BATCH_SIZE
+        attn_token_budget, moe_token_budget = (
+            _resolve_flashinfer_allreduce_token_budgets(FUSE_ALLREDUCE_MAX_BATCH_SIZE)
         )
         pre_initialize_workspaces(
             max_token_num=FUSE_ALLREDUCE_MAX_BATCH_SIZE,
             hidden_dim=mr.model_config.hidden_size,
             dtype=mr.dtype,
-            prefill_token_budget=prefill_token_budget,
+            prefill_token_budget=attn_token_budget,
+            moe_prefill_token_budget=moe_token_budget,
         )
 
     def _pre_initialize_fi_a2a_workspace(self):
