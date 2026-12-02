@@ -397,7 +397,7 @@ class ReasonerGrammarObject(BaseGrammarObject):
         return self.apply_vocab_mask_fn
 
     def copy(self):
-        new_obj = ReasonerGrammarObject(
+        new_obj = type(self)(
             grammar=self.grammar.copy() if self.grammar is not None else None,
             think_end_ids=self.think_end_ids,
             think_excluded_token_ids=self.think_excluded_token_ids,
@@ -492,6 +492,11 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
                     "by the tokenizer."
                 )
         self._enable_strict_thinking = enable_strict_thinking
+        # A detector may provide its own ReasonerGrammarObject subclass.
+        get_object_cls = getattr(detector, "get_reasoner_grammar_object_cls", None)
+        self._grammar_object_cls = (
+            get_object_cls() if get_object_cls is not None else ReasonerGrammarObject
+        )
         self._answer_frame = reasoning_parser.detector.get_answer_frame()
         if self._answer_frame is not None:
             self.grammar_backend.reserve_framing_tokens(
@@ -521,11 +526,16 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
         tokenizer: Union[PreTrainedTokenizer, PreTrainedTokenizerFast],
     ) -> Optional[List[int]]:
         excluded_ids = []
-        if (not self.enable_strict_thinking) or (
-            not reasoning_parser.detector.think_excluded_tokens
-        ):
+        if not self.enable_strict_thinking:
             return None
-        for token in reasoning_parser.detector.think_excluded_tokens:
+        detector = reasoning_parser.detector
+        get_excluded_ids = getattr(detector, "get_think_excluded_token_ids", None)
+        if get_excluded_ids is not None:
+            # A detector framing by token ids names them; no text encodes to them.
+            return get_excluded_ids(tokenizer) or None
+        if not detector.think_excluded_tokens:
+            return None
+        for token in detector.think_excluded_tokens:
             new_ids = tokenizer.encode(token, add_special_tokens=False)
             if not new_ids:
                 raise ValueError(
@@ -548,7 +558,7 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
                 move_vocab_mask_fn=self.grammar_backend.move_vocab_mask,
                 apply_vocab_mask_fn=self.grammar_backend.apply_vocab_mask,
             )
-        obj = ReasonerGrammarObject(
+        obj = self._grammar_object_cls(
             grammar=grammar,
             think_end_ids=self.think_end_ids,
             think_excluded_token_ids=self.think_excluded_token_ids,

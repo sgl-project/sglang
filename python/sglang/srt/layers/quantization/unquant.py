@@ -4,7 +4,7 @@ import collections
 import logging
 import time
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Iterable, List, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, List, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -436,6 +436,20 @@ _BF16_SM107_FUSED_A_SPLITK_KEYS = frozenset(
 _use_sm107_splitk_tactics = False
 # The warp split-K table in use; rebound by initialize_bf16_gemm_config.
 _active_warp_splitk_tactics = _BF16_WARP_SPLITK_TUNED_TACTICS
+
+
+def register_bf16_splitk_tactics(
+    *,
+    cluster: Mapping[tuple[int, int, int], tuple[int, int, int, int]],
+    warp: Mapping[tuple[int, int, int], tuple[int, int, int, int, int]],
+) -> None:
+    """Route a model's exact ``(m, n, k)`` dense BF16 GEMMs to FlashInfer's cluster or
+    warp split-K with the tactics it measured (cutedsl backend only); warp entries win,
+    as in the built-in tables. Call before the tactics are precompiled."""
+    _BF16_SPLITK_TUNED_TACTICS.update(cluster)
+    _BF16_WARP_SPLITK_TUNED_TACTICS.update(warp)
+    if _active_warp_splitk_tactics is not _BF16_WARP_SPLITK_TUNED_TACTICS:
+        _active_warp_splitk_tactics.update(warp)
 
 
 def use_bf16_splitk_gemm(m: int, n: int, k: int) -> bool:

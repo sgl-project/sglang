@@ -23,6 +23,7 @@ from sglang.srt.function_call.deepseekv31_detector import DeepSeekV31Detector
 from sglang.srt.function_call.deepseekv32_detector import DeepSeekV32Detector
 from sglang.srt.function_call.deepseekv41_detector import DeepSeekV41Detector
 from sglang.srt.function_call.dots_detector import DotsToolDetector
+from sglang.srt.function_call.ergo_detector import ErgoDetector
 from sglang.srt.function_call.ernie55_detector import Ernie5_5Detector
 from sglang.srt.function_call.gemma4_detector import Gemma4Detector
 from sglang.srt.function_call.gigachat3_detector import GigaChat3Detector
@@ -94,6 +95,7 @@ class FunctionCallParser:
         "glm": Glm4MoeDetector,
         "glm47": Glm47MoeDetector,
         "flint": Glm47MoeDetector,
+        "ergo": ErgoDetector,
         "gpt-oss": GptOssDetector,
         "granite_toolcall_parser": GraniteToolCallDetector,
         "k2_horizon": K2V3Detector,

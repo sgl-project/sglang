@@ -135,6 +135,13 @@ class MoeRunner:
             from sglang.srt.layers.moe.moe_runner import (  # noqa: F401
                 flashinfer_cutlass,
             )
+        elif runner_backend.is_flashinfer_prims_ts():
+            self.runner_core = None  # FlashInfer Prims-TS only supports fused path
+            # Import here (not at module top, to avoid a circular import) to
+            # register the flashinfer_prims_ts fused func before the pool lookup.
+            from sglang.srt.layers.moe.moe_runner import (  # noqa: F401
+                flashinfer_prims_ts,
+            )
         elif runner_backend.is_flashinfer_megamoe():
             if lora_enabled:
                 raise NotImplementedError(

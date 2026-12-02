@@ -374,6 +374,10 @@ class Envs:
     # Copy rank-local MoE slices into independent CPU storage before H2D when
     # they reference a larger mmap-backed checkpoint storage.
     SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D = EnvBool(False)
+    # Ergo: how many MoE layers (from the first) keep their routed experts in GPU
+    # memory; the experts of the later layers live in page-locked host memory that
+    # the GPU reads in place. Unset: every layer's experts are in GPU memory.
+    SGLANG_ERGO_GPU_EXPERT_LAYERS = EnvInt(None)
     # Fallback for the expert_pack load format when --model-loader-extra-config
     # carries no pack_path.
     SGLANG_EXPERT_PACK_PATH = EnvStr(None)
@@ -635,6 +639,22 @@ class Envs:
     SGLANG_DSPARK_USE_ONLINE_ESTIMATOR = EnvBool(False)
     SGLANG_DSPARK_FOLDED_PROPOSAL = EnvBool(True)
     SGLANG_DSPARK_STACKED_CTX_KV = EnvBool(True)
+    # Non-static, non-compact DSpark verify (eager accept + commit): project the verify's
+    # target hidden (fc + hidden_norm + stacked K/V projection) on a side stream right
+    # after the verify graph, overlapping the eager sampling/accept chain; the commit
+    # then only stores. Same kernels, same inputs: bit-identical results.
+    SGLANG_DSPARK_OVERLAP_COMMIT_PROJ = EnvBool(False)
+    # Ergo attention (decode and target verify) and its DSpark draft's attention
+    # with an FP8 KV cache on trtllm_mha: q/k RMSNorm, RoPE, the FP8 Q quant and the
+    # K/V cache store in one launch (norm, RoPE and the fused FP8 store otherwise).
+    # Bit-identical to the unfused path.
+    SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV = EnvBool(False)
+    # DSpark/DFlash verify target probs under top-p (no top-k): softmax(logits / T) on
+    # FlashInfer's cluster softmax and the top-p renorm on FlashInfer's one-launch cluster
+    # kernel, falling back to deterministic AIR top-p where unsupported. Not bitwise:
+    # probs are within ~4e-6 relative of torch's, and the kept set can differ from AIR's
+    # only at the nucleus boundary (AIR's float32 masses vs exact fixed-point ones).
+    SGLANG_OPT_SPEC_VERIFY_FAST_PROBS = EnvBool(False)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
@@ -1122,6 +1142,16 @@ class Envs:
     # every layer whose shape, activation (SiTU, or SwiGLU with a limit) and MXFP8
     # activations they cover; anything else runs flashinfer.
     SGLANG_USE_CUDA_MXFP4_DECODE_MOE = EnvBool(False)
+    # --moe-runner-backend flashinfer_prims_ts on Rubin (SM107): split every MoE
+    # layer's experts two ways (TP-N/TP-N) over the GPU's locality domains, each
+    # half in its domain's memory and run on its green context (bitwise equal).
+    # Needs FlashInfer's non-gated (ReLU2) partitioning;
+    # without it, or off Rubin, it logs once and runs unpartitioned.
+    SGLANG_PRIMS_TS_PARTITIONED = EnvBool(False)
+    # flashinfer_prims_ts startup autotune. Unset: skip it when FlashInfer's SM107
+    # MoE config carries measured untuned MXFP8 defaults (they match autotuned
+    # tactics), else tune; 1 / 0 always / never tune.
+    SGLANG_PRIMS_TS_AUTOTUNE = EnvBool(None)
     # Manual MoE input row limit (EPv1 and EPv2); 0 leaves it to SGLANG_MORI_RECV_BOUND.
     SGLANG_MORI_MOE_MAX_INPUT_TOKENS = EnvInt(0)
 
@@ -1540,6 +1570,29 @@ class Envs:
     SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS = EnvInt(0)
     # Measured with 4 KV heads per rank on one GPU type; re-tune elsewhere.
     SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS_MIN_BS = EnvInt(12)
+    # Same KV split for the ENCODER_ONLY target-verify call (the DSPARK/DFLASH draft's
+    # full-attention layers: bs*L expanded single-token rows on XQA / native NVFP4,
+    # else bs rows with the verify window folded into the GQA group). That call
+    # ignores SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS, and FlashInfer picks only
+    # sm_count // (rows * kv_heads) splits. 0 keeps FlashInfer's choice.
+    SGLANG_TRTLLM_MHA_ENCODER_VERIFY_KV_SPLITS = EnvInt(0)
+    # Run trtllm_mha's fixed-q-len verify attention on FlashInfer's experimental
+    # Prims-TS decode instead of trtllm-gen (FP8 KV, SM100-family; the calls it
+    # cannot serve, and any plan/validation failure, fall back to trtllm-gen).
+    # TARGET: the target's full-attention verify layers (seq_len_q=L, causal).
+    SGLANG_TRTLLM_MHA_PRIMS_TS_TARGET = EnvBool(False)
+    # SWA: the target's sliding-window verify layers (causal, no forced split).
+    SGLANG_TRTLLM_MHA_PRIMS_TS_SWA = EnvBool(False)
+    # Forced KV splits per (request, KV head) for the TARGET calls
+    # (Prims-TS's own choice, SMs / batch, is as slow as trtllm-gen's default on
+    # skewed lengths). 0 keeps Prims-TS's choice.
+    # The best count follows KV length, not batch (one VR200, Ergo per-rank shapes):
+    # ~48 at ~100K-token contexts, 8-16 at 20K; 32 is within ~3% of the best at
+    # 100K and batch >= 16 (at short contexts it is ~10% behind trtllm-gen).
+    SGLANG_TRTLLM_MHA_PRIMS_TS_TARGET_SPLITS = EnvInt(32)
+    # Batch-dependent alternative: when > 0, splits = this // (batch * kv_heads),
+    # clamped to [2, SMs], instead of the fixed count above.
+    SGLANG_TRTLLM_MHA_PRIMS_TS_TARGET_SPLIT_CTAS = EnvInt(0)
     # SM120 FlashMLA decode backend: "flashinfer" (default), "triton", or "torch".
     SGLANG_SM120_FLASHMLA_BACKEND = EnvStr("flashinfer")
     # Store DeepSeek-V4 SWA KV directly in FlashInfer's 64-token SM120 page
@@ -1782,6 +1835,18 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(2)
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
+    # Ergo under --moe-a2a-backend megamoe: rows per rank of its symmetric buffer
+    # (DeepGEMM rounds up to a multiple of 1920). Larger attention-TP slices, e.g.
+    # a 16K prefill chunk over 8 ranks, run as several launches.
+    SGLANG_OPT_ERGO_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK = EnvIntWithAlias(
+        1920, deprecated_name="SGLANG_ERGO_MEGA_MOE_TOKENS_PER_RANK"
+    )
+    # Ergo under all-reduce EP on sm_107 with MXFP4 experts: decode steps of at most 8 rows run the routed experts,
+    # their norm and the all-reduce as one persistent launch (layers/moe/ergo_persistent_experts.py). Each rank keeps WINDOWS
+    # blocks of 32 experts (its own and its ring predecessors') in the kernel's layout on top of the regular expert
+    # stack: about 67 GB per block for Ergo MXFP4 (WINDOWS=2: KV pool 29.5M -> 4.5M tokens per GPU).
+    SGLANG_OPT_ERGO_PERSISTENT_EXPERTS = EnvBool(False)
+    SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_WINDOWS = EnvInt(2)
 
     # ===================================================================
     # Top-k kernels
@@ -2779,6 +2844,61 @@ class Envs:
     # Fusions not bit-exact with the eager ops: the input RMSNorm into mhc_pre,
     # and the VHA postmix into the wo_a fp8 quant.
     SGLANG_OPT_ERNIE5_5_FUSE_INEXACT = EnvBool(True)
+
+    # ===================================================================
+    # Ergo
+    # ===================================================================
+    # Sequence-parallel extend under attention TP: the fp32 residual stream and
+    # its norms stay on each rank's ceil(T / tp) token rows, the attention and
+    # shared-expert row-parallel outputs are reduce-scattered onto them instead
+    # of all-reduced, the column-parallel inputs are all-gathered from them, and
+    # each rank routes its own rows (no routed all-gather; under all-reduce EP
+    # the routed partial sums are reduce-scattered). Not bit-exact with the
+    # all-reduce path. EXTEND passes of at least ..._MIN_TOKENS tokens only;
+    # decode, target verify, mixed batches, DP attention and CUDA graphs are
+    # unchanged.
+    SGLANG_ERGO_PREFILL_SEQ_PARALLEL = EnvBool(False)
+    SGLANG_ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS = EnvInt(2048)
+    # The sequence-parallel extend above (same MIN_TOKENS) under
+    # --moe-a2a-backend megamoe: each rank's MegaMoE launch takes and returns its
+    # own rows, with no broadcast of the routed output to every rank. Without it,
+    # megamoe extends stay replicated whatever SGLANG_ERGO_PREFILL_SEQ_PARALLEL is.
+    SGLANG_ERGO_MEGA_MOE_SEQ_PARALLEL = EnvBool(False)
+    # Which MegaMoE implementation `--moe-a2a-backend megamoe` runs for Ergo:
+    # "jit" (default; in-tree JIT kernel, models/ergo_megamoe.py) or
+    # "deepgemm" (DeepGEMM MegaMoE via layers/moe/ergo_mega_moe.py).
+    SGLANG_ERGO_MEGAMOE_IMPL = EnvStr("jit")
+    # Bounded per-message token cache for Ergo chat rendering (0 disables).
+    SGLANG_ERGO_TOKEN_CACHE_MAX_TOKENS = EnvInt(8_000_000)
+    # Fuse Ergo Q/K RMSNorm directly on strided QKV output in one launch.
+    SGLANG_ERGO_FUSE_QK_NORM = EnvBool(False)
+    # Mask padded rows inside the sigmoid warp/Triton router instead of a separate launch.
+    SGLANG_ERGO_FUSE_ROUTE_PAD_MASK = EnvBool(False)
+    # The sequence-parallel extend's reduce-scatters and all-gathers as NVLS
+    # multimem kernels on two persistent symmetric buffers (2 x rows x hidden BF16,
+    # rows = the largest extend pass) that wo and the down projections write
+    # into; NCCL when the attention TP group has no multicast workspace.
+    SGLANG_ERGO_SEQ_PARALLEL_MULTIMEM = EnvBool(False)
+    # With --enable-shared-experts-attn-tp and one of the sequence-parallel knobs
+    # above: every rank also keeps the whole shared expert (2 x hidden x shared
+    # intermediate BF16 per MoE layer, 256 MB on Ergo) and runs it on its own
+    # rows in sequence-parallel extends, which drops the shared expert's
+    # all-gather and reduce-scatter. Decode keeps the sharded copy.
+    SGLANG_ERGO_PREFILL_REPLICATED_SHARED_EXPERT = EnvBool(False)
+    # Ergo MoE router logits of at most 64 rows (decode, target verify) from a bf16 copy of
+    # the bf16-rounded router weights with one JIT GEMV launch (exact products, fp32 sums
+    # in a fixed order) instead of x.float(), the TF32 cuBLAS split-K GEMM and its reduce
+    # kernel. Logits differ from TF32's in fp32 summation order only; +4 MB a MoE layer.
+    SGLANG_OPT_ERGO_ROUTER_GEMV = EnvBool(False)
+    # Ergo TP8 on VR200 (sm_107): FlashInfer cluster / warp split-K for the dense BF16
+    # GEMMs of <= 32 decode rows (shared-expert up, wqkv, the dense block's up/down; the
+    # DSpark draft's qkv shares wqkv's shape), tactics measured there instead of the
+    # GB300 TGV / cuBLAS routes. Same math, different fp32 summation order.
+    SGLANG_OPT_ERGO_VR_GEMM_TABLE = EnvBool(False)
+    # Ergo MoE layers outside sequence-parallel extends: the shared-expert output norm
+    # plus the routed sum and the post-FFN norm-blend-norm in one launch (two today);
+    # bit-identical (same per-row reductions and roundings).
+    SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS = EnvBool(False)
 
     # ===================================================================
     # Symmetric memory

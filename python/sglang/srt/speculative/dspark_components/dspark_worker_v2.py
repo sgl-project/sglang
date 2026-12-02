@@ -1255,6 +1255,16 @@ class DSparkWorkerV2(BaseSpecWorker):
                 hidden_strided = None
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
+        if not run_compact:
+            # SGLANG_DSPARK_OVERLAP_COMMIT_PROJ: start the commit's projection now, so
+            # it overlaps the grammar mask, sampling and accept below.
+            with self._draft_context():
+                self._verify_executor.begin_commit_projection(
+                    logits_output=logits_output,
+                    verify_window=verify_window,
+                    bs=bs,
+                    run_compact=run_compact,
+                )
         epilogue = self._verify_executor.verify_epilogue
         folded_accept = (
             fold_eligible

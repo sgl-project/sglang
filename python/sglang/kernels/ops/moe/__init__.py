@@ -21,6 +21,31 @@ _SM12X = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))})
 
 register_kernel(
     KernelSpec(
+        op="moe.pack_shared_routed",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.ergo:pack_shared_routed",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+# Token rows to FlashInfer Prims-TS routed MoE (all-reduce EP), and the per-expert
+# RMSNorm finalization of its expert-grouped output rows (Ergo).
+for _fn in (
+    "prims_ts_token_routes",
+    "expert_rmsnorm_permuted_routes",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.moe.prims_ts_routes:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
+
+register_kernel(
+    KernelSpec(
         op="moe.shared_expert_gate",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.shared_expert_gate:shared_expert_gate",

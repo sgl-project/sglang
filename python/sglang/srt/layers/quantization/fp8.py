@@ -2685,7 +2685,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             return NotImplementedError(
                 "NVIDIA MXFP8 MoE does not support "
                 f"--moe-runner-backend {get_moe_runner_backend().value}; use "
-                "deep_gemm, cutlass, flashinfer_trtllm or flashinfer_trtllm_routed."
+                "deep_gemm, cutlass, flashinfer_trtllm, flashinfer_trtllm_routed "
+                "or flashinfer_prims_ts."
             )
 
         def _quantize_with_flashinfer_trtllm(weight: torch.Tensor):
@@ -2704,6 +2705,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             return qweight.view_as(weight), scale_u8
 
         from sglang.srt.layers.quantization.mxfp8_block_convert import _ue8m0_to_fp32
+
+        # Prims-TS reads the shuffled MajorK weights and 128x4 scales TRT-LLM-gen does.
+        uses_trtllm_gen_layout = (
+            get_moe_runner_backend().is_flashinfer_trtllm()
+            or get_moe_runner_backend().is_flashinfer_trtllm_routed()
+            or get_moe_runner_backend().is_flashinfer_prims_ts()
+        )
 
         def _quantize_canonical(weight: torch.Tensor):
             """MXFP8 with the canonical row-major per-32 UE8M0 scale kept as-is.
@@ -2793,10 +2801,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             elif get_moe_runner_backend().is_deep_gemm():
                 w13_q, w13_s = _quantize_for_deepgemm(layer.w13_weight.data)
                 w2_q, w2_s = _quantize_for_deepgemm(layer.w2_weight.data)
-            elif (
-                get_moe_runner_backend().is_flashinfer_trtllm()
-                or get_moe_runner_backend().is_flashinfer_trtllm_routed()
-            ):
+            elif uses_trtllm_gen_layout:
                 # Match FlashInfer TRT-LLM MoE test contracts:
                 # 1) quantize in canonical (non-swizzled) scale layout, and
                 # 2) do row/layout shuffling in align_mxfp8_moe_weights_for_flashinfer_trtllm.
@@ -2821,10 +2826,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 w2_q = layer.w2_weight.data
                 w13_s = layer.w13_weight_scale_inv.data
                 w2_s = layer.w2_weight_scale_inv.data
-            elif (
-                get_moe_runner_backend().is_flashinfer_trtllm()
-                or get_moe_runner_backend().is_flashinfer_trtllm_routed()
-            ):
+            elif uses_trtllm_gen_layout:
                 w13_q = layer.w13_weight.data
                 w2_q = layer.w2_weight.data
                 w13_s = layer.w13_weight_scale_inv.data
@@ -2844,6 +2846,16 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         # Keep parameter objects to preserve weight_loader attrs for hot reload.
         # Prefer in-place copy; rebind only when shape/dtype changes (online quantize).
         def _copy_or_rebind(param: Parameter, new_value: torch.Tensor) -> None:
+            # Serialized weights are already in place; host-backed ones must
+            # not be written through their device view either.
+            if (
+                param.data.data_ptr() == new_value.data_ptr()
+                and param.data.shape == new_value.shape
+                and param.data.dtype == new_value.dtype
+                and param.data.stride() == new_value.stride()
+                and param.data.device == new_value.device
+            ):
+                return
             if (
                 param.data.shape == new_value.shape
                 and param.data.dtype == new_value.dtype
@@ -2864,16 +2876,28 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         layer.w2_weight_scale_inv.format_ue8m0 = True
         layer.w13_input_scale = None
         layer.w2_input_scale = None
-
+        # Host-backed layers run with tight GPU headroom, so release scale
+        # temporaries instead of letting them accumulate in the allocator cache.
         if (
-            get_moe_runner_backend().is_flashinfer_trtllm()
-            or get_moe_runner_backend().is_flashinfer_trtllm_routed()
+            getattr(layer, "_has_host_backed_weights", False)
+            and torch.cuda.is_available()
         ):
+            torch.cuda.empty_cache()
+
+        if uses_trtllm_gen_layout:
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 align_mxfp8_moe_weights_for_flashinfer_trtllm,
             )
 
             align_mxfp8_moe_weights_for_flashinfer_trtllm(layer)
+            if get_moe_runner_backend().is_flashinfer_prims_ts():
+                from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts_partition import (
+                    shard_mxfp8_moe_weights_for_prims_ts,
+                )
+
+                layer.prims_ts_partition_shards = shard_mxfp8_moe_weights_for_prims_ts(
+                    layer
+                )
 
         if _is_hip and _is_gfx95_supported and get_moe_runner_backend().is_aiter():
             from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
@@ -3326,7 +3350,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             or moe_runner_backend.is_flashinfer_trtllm_routed()
             or moe_runner_backend.is_hpc_ops()
             or moe_runner_backend.is_flashinfer_megamoe()
+            or moe_runner_backend.is_flashinfer_prims_ts()
         ):
+            if moe_runner_backend.is_flashinfer_prims_ts() and not self.use_mxfp8:
+                raise ValueError(
+                    "--moe-runner-backend flashinfer_prims_ts supports only MXFP8 "
+                    "experts (--quantization mxfp8 or an MXFP8 checkpoint)."
+                )
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
             self._owns_moe_runner = True
         else:
@@ -3659,6 +3689,21 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     else None
                 ),
                 activation_type=activation_type,
+            )
+        elif self.runner.runner_backend.is_flashinfer_prims_ts():
+            from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts import (
+                FlashInferPrimsTsMoeQuantInfo,
+            )
+
+            quant_info = FlashInferPrimsTsMoeQuantInfo(
+                w13_weight=layer.w13_weight,
+                w13_scale=layer.w13_weight_scale_inv,
+                w2_weight=layer.w2_weight,
+                w2_scale=layer.w2_weight_scale_inv,
+                num_experts=layer.num_experts,
+                num_local_experts=layer.num_local_experts,
+                intermediate_size=layer.intermediate_size_per_partition,
+                partition_shards=layer.prims_ts_partition_shards,
             )
         elif self.runner.runner_backend.is_hpc_ops():
             quant_info = self._get_hpc_ops_quant_info(layer)

@@ -78,6 +78,17 @@ del _mod, _fn
 
 register_kernel(
     KernelSpec(
+        op="communication.ergo_persistent_experts",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.communication.ergo_persistent_experts:ergo_persistent_experts",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 7), max_sm=(10, 7))}
+        ),
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="communication.engram_gather_peer",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.communication.engram_gather_peer:engram_gather_peer",
@@ -128,3 +139,14 @@ for _fn in ("all_gather_matmul", "matmul_reduce_scatter"):
         )
     )
 del _fn
+
+register_kernel(
+    KernelSpec(
+        op="communication.ergo_fp8_fp4_relu2_mega_moe",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.communication.ergo_megamoe:fp8_fp4_relu2_mega_moe",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))}
+        ),
+    )
+)

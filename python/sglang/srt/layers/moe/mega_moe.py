@@ -56,6 +56,13 @@ def _use_amd_flydsl_mega_moe() -> bool:
     return _is_hip and get_moe_a2a_backend().is_megamoe()
 
 
+def is_mega_moe_relu2(experts) -> bool:
+    """Non-gated ReLU2 experts (Ergo): plain `[E, I, H]` L1 weights, no gate/up
+    interleave, and DeepGEMM's `activation="relu2"` (SM100 FP8 activations only)."""
+    config = experts.moe_runner_config
+    return not config.is_gated and getattr(config, "activation", None) == "relu2"
+
+
 def _mega_moe_mma_type(experts) -> str:
     if experts._mega_moe_nvfp4:
         return "nvfp4xnvfp4"
@@ -360,6 +367,7 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
     if not get_moe_a2a_backend().is_megamoe() or _use_amd_flydsl_mega_moe():
         return
     from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+    from sglang.srt.models.ergo_megamoe import allocate_ergo_megamoe_buffers
 
     buffers = {}
     for module in model.modules():
@@ -374,6 +382,12 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
             # A model-owned MoE block that sizes its own buffer.
             buf = module.mega_moe_buffer()
             buffers[id(buf)] = buf
+        elif hasattr(module, "allocate_mega_moe_buffer"):
+            # Models with their own MegaMoE call (Ergo).
+            buf = module.allocate_mega_moe_buffer()
+            if buf is not None:
+                buffers[id(buf)] = buf
+    buffers.update(allocate_ergo_megamoe_buffers(model))
     if buffers:
         logger.info(
             "MegaMoE symmetric buffers resident before KV cache sizing: "
@@ -812,7 +826,13 @@ def build_mega_moe_experts_weights(experts) -> None:
     num_groups, n1, packed_k1 = w13.shape
     # Packed E2M1 weights hold two K elements per byte; E4M3 holds one.
     k1 = packed_k1 * (1 if mma_type == "fp8xfp8" else 2)
-    check_mega_moe_shapes(hidden=k1, intermediate=n1 // 2, mma_type=mma_type)
+    is_gated = getattr(experts.moe_runner_config, "is_gated", True)
+    relu2 = is_mega_moe_relu2(experts)
+    if relu2 and mma_type not in ("fp8xfp8", "fp8xfp4"):
+        raise ValueError(f"DeepGEMM MegaMoE has no ReLU2 path for {mma_type}")
+    check_mega_moe_shapes(
+        hidden=k1, intermediate=n1 if not is_gated else n1 // 2, mma_type=mma_type
+    )
     _, n2, packed_k2 = w2.shape
     k2 = packed_k2 * (1 if mma_type == "fp8xfp8" else 2)
 
@@ -839,13 +859,23 @@ def build_mega_moe_experts_weights(experts) -> None:
     # the deep-ep path consumes the non-transposed interleaved scale and a
     # swizzle-aware activation kernel. L2 weight is untouched by the mega
     # transform, so the existing `w2_weight.data` is shared directly.
-    gran = 16 if mma_type == "mxf4xmxf4" else 8
-    w13_sf_interleaved = _interleave_mega_moe_gate_up(w13_sf, gran=gran)
+    if not is_gated:
+        w13_sf_interleaved, w13_interleaved = w13_sf, w13
+    else:
+        gran = 16 if mma_type == "mxf4xmxf4" else 8
+        w13_sf_interleaved = _interleave_mega_moe_gate_up(w13_sf, gran=gran)
+        w13_interleaved = _interleave_mega_moe_gate_up(w13, gran=gran)
     w13_sf_utccp = _transpose_mega_moe_sf_for_utccp(w13_sf_interleaved)
     w2_sf_utccp = _transpose_mega_moe_sf_for_utccp(w2_sf)
-    w13_interleaved = _interleave_mega_moe_gate_up(w13, gran=gran)
 
-    localize = _is_mega_moe_localization_enabled()
+    # Non-gated JIT MegaMoE keeps 3D weights and plain scales for StandardDispatcher
+    # oversized-prefill fallback; DeepGEMM MegaMoE localizes and drops plain scales.
+    from sglang.srt.layers.moe.ergo_mega_moe import ergo_megamoe_impl
+
+    jit_megamoe = ergo_megamoe_impl() == "jit"
+    localize = _is_mega_moe_localization_enabled() and not (
+        not is_gated and jit_megamoe
+    )
     mega_l1, mega_l2 = w13_interleaved, w2
     if localize:
         import deep_gemm
@@ -856,6 +886,9 @@ def build_mega_moe_experts_weights(experts) -> None:
         w13_interleaved, w2 = mega_l1.transpose(0, 1), mega_l2.transpose(0, 1)
         experts._mega_moe_weights_localized = True
 
+    if relu2 and not jit_megamoe:
+        # DeepGEMM MegaMoE has no non-mega fallback: keep only UTCCP scales (~4 GB/GPU saved).
+        w13_sf_interleaved, w2_sf = w13_sf_utccp, w2_sf_utccp
     experts.w13_weight.data = w13_interleaved
     experts.w2_weight.data = w2
     experts.w13_weight_scale_inv.data = w13_sf_interleaved

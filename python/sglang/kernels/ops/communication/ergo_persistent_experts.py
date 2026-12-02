@@ -1,0 +1,90 @@
+"""Ergo routed experts of a decode step as one persistent launch with the all-reduce fused in.
+
+Coverage: sm_107a, 1-8 rows, MXFP4 x MXFP8 experts (hidden 8192, intermediate 4096, 256 experts, top-8), all-reduce
+EP over exactly 8 ranks with every rank holding all rows. Everything else stays on the regular MoE path.
+
+The kernel (``csrc/moe/ergo_persistent_experts.cuh``) routes in every CTA (sigmoid, biased top-8, renormalized, times the
+routed scaling factor), places the picks on a ring window of replicated expert blocks, streams the touched experts'
+weights as contiguous unit images split evenly over the SMs of each die, applies ReLU^2 and Ergo's per-expert output
+RMSNorm, and sums the routes into ``out`` across all 8 ranks; ``shared`` (a partial of the sharded shared expert) is
+reduced into ``shared_out`` in the same exchange.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Optional
+
+import torch
+
+from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.kernels.kernel_api_logging import debug_kernel_api
+
+if TYPE_CHECKING:
+    from tvm_ffi import Module
+
+
+@cache_once
+def _jit_module() -> Module:
+    return load_jit(
+        "ergo_persistent_experts",
+        cuda_files=["moe/ergo_persistent_experts.cuh"],
+        cuda_wrappers=[("run", "ErgoPersistentExperts::run")],
+        cuda_arch_policy="specific",
+    )
+
+
+@debug_kernel_api
+def ergo_persistent_experts(
+    *,
+    wimg_ptrs: torch.Tensor,
+    sm_dom: torch.Tensor,
+    num_sms_per_domain: tuple[int, int],
+    logits: torch.Tensor,
+    bias: torch.Tensor,
+    x: torch.Tensor,
+    gain: torch.Tensor,
+    workspace: dict[str, torch.Tensor],
+    out: torch.Tensor,
+    ar_peers: torch.Tensor,
+    shared: Optional[torch.Tensor],
+    shared_out: Optional[torch.Tensor],
+    rank: int,
+    windows: int,
+    routed_scaling_factor: float,
+    eps: float,
+) -> None:
+    """Run one MoE layer's routed experts and the all-reduce.
+
+    wimg_ptrs: CPU int64 [2], the base of each die's unit images [windows * 32][1024][17408 B] (see
+    ``srt/layers/moe/ergo_persistent_experts.py``). sm_dom: int16 [num SMs], ``die << 8 | index of the SM in its die``.
+    logits [T, 256] fp32, bias [256] fp32, x [T, 8192] bf16, gain [windows * 32, 8192] fp32 (the window experts'
+    output-norm scales). ar_peers: CPU int64 [8], every rank's all-reduce receive area mapped here.
+    """
+    w = workspace
+    _jit_module().run(
+        wimg_ptrs,
+        sm_dom,
+        num_sms_per_domain[0],
+        num_sms_per_domain[1],
+        logits,
+        bias,
+        x,
+        gain,
+        w["part"],
+        w["part_flag"],
+        w["h"],
+        w["hsf"],
+        w["h_flag"],
+        w["y"],
+        w["ssq"],
+        w["y_flag"],
+        out,
+        w["epoch"],
+        ar_peers,
+        shared,
+        shared_out,
+        rank,
+        windows,
+        routed_scaling_factor,
+        eps,
+    )

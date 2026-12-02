@@ -1927,7 +1927,12 @@ class ModelRunner:
         Extension point for per-forward SP gating; the default behavior shards iff
         it holds a gathered buffer.
         """
-        return require_gathered_buffer()
+        if not require_gathered_buffer():
+            return False
+        model = getattr(self, "model", None)
+        if model is not None and hasattr(model, "attn_tp_sequence_sharded"):
+            return model.attn_tp_sequence_sharded(num_tokens)
+        return True
 
     def _prepare_eager_forward_batch(self, forward_batch: ForwardBatch) -> None:
         """Pad / normalize a batch for the eager (non-cuda-graph) forward.

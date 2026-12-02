@@ -199,3 +199,165 @@ def table_qk_norm_rope_(
         KV_OUT=kv_out is not None,
         num_warps=num_warps,
     )
+
+
+@triton.jit
+def _to_fp8_e4m3_satfinite(x):
+    """CUDA's ``__nv_fp8_e4m3(float)``: RNE, +-inf and finite overflow to +-448, NaN kept."""
+    x = tl.where(x > 448.0, 448.0, x)
+    x = tl.where(x < -448.0, -448.0, x)
+    return x.to(tl.float8e4nv)
+
+
+@triton.jit
+def _table_qk_norm_rope_fp8_kv_kernel(
+    qkv_ptr,
+    q_weight_ptr,
+    k_weight_ptr,
+    cos_sin_ptr,
+    pos_ptr,
+    row_stride,
+    q_size,
+    q_out_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    loc_ptr,
+    k_scale_ptr,
+    v_scale_ptr,
+    k_cache_stride,
+    v_cache_stride,
+    NHQ: tl.constexpr,
+    NH: tl.constexpr,
+    D: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    # `_table_qk_norm_rope_kernel` (MATCH_CUDA, BF16_TABLE, MROPE off; one head per
+    # program), its lines kept as they are, then `fused_fp8_qkv_kv_cache`'s FP8 Q
+    # quant and K/V cache store instead of the bf16 stores into qkv.
+    t = tl.program_id(0).to(tl.int64)
+    heads = tl.program_id(1) + tl.arange(0, 1)
+    NHK: tl.constexpr = NH - NHQ
+    loc = tl.load(loc_ptr + t).to(tl.int64)
+    hv = tl.program_id(1) - NH
+    if hv >= 0:
+        d = tl.arange(0, D)
+        v = tl.load(qkv_ptr + t * row_stride + q_size + (NHK + hv) * D + d)
+        inv_v = tl.div_rn(1.0, tl.load(v_scale_ptr))
+        v8 = _to_fp8_e4m3_satfinite(v.to(tl.float32) * inv_v)
+        tl.store(v_cache_ptr + loc * v_cache_stride + hv * D + d, v8)
+        return
+
+    HALF: tl.constexpr = D // 2
+    half_ar = tl.arange(0, HALF)[None, :]
+    d_ar = tl.arange(0, D)[None, :]
+    pos = tl.load(pos_ptr + t).to(tl.int64)
+    cos = tl.load(cos_sin_ptr + pos * D + half_ar)
+    sin = tl.load(cos_sin_ptr + pos * D + HALF + half_ar)
+
+    is_q = (heads < NHQ)[:, None]
+    col0 = tl.where(heads < NHQ, heads * D, q_size + (heads - NHQ) * D).to(tl.int64)
+    row = (qkv_ptr + t * row_stride + col0)[:, None]
+    mask = (heads < NH)[:, None]
+
+    x = tl.load(row + d_ar, mask=mask, other=0).to(tl.float32)
+    ms = tl.sum(x * x, 1) / D
+    inv = (1.0 / tl.sqrt(ms + EPS))[:, None]
+    w1 = tl.where(
+        is_q, tl.load(q_weight_ptr + half_ar), tl.load(k_weight_ptr + half_ar)
+    ).to(tl.float32)
+    w2 = tl.where(
+        is_q,
+        tl.load(q_weight_ptr + HALF + half_ar),
+        tl.load(k_weight_ptr + HALF + half_ar),
+    ).to(tl.float32)
+    x1 = tl.load(row + half_ar, mask=mask, other=0).to(tl.float32) * inv * w1
+    x2 = tl.load(row + HALF + half_ar, mask=mask, other=0).to(tl.float32) * inv * w2
+    x1 = x1.to(tl.bfloat16)
+    x2 = x2.to(tl.bfloat16)
+    x1 = x1.to(tl.float32)
+    x2 = x2.to(tl.float32)
+    cos = cos.to(tl.float32)
+    sin = sin.to(tl.float32)
+    o1 = x1 * cos - x2 * sin
+    o2 = x2 * cos + x1 * sin
+    # The unfused path stores the rotated heads in bf16 and quantizes those.
+    o1 = o1.to(tl.bfloat16).to(tl.float32)
+    o2 = o2.to(tl.bfloat16).to(tl.float32)
+
+    q_row = (q_out_ptr + t * q_size + heads * D)[:, None]
+    tl.store(q_row + half_ar, _to_fp8_e4m3_satfinite(o1), mask=mask & is_q)
+    tl.store(q_row + HALF + half_ar, _to_fp8_e4m3_satfinite(o2), mask=mask & is_q)
+    inv_k = tl.div_rn(1.0, tl.load(k_scale_ptr))
+    k_row = (k_cache_ptr + loc * k_cache_stride + (heads - NHQ) * D)[:, None]
+    is_k = mask & (heads >= NHQ)[:, None]
+    tl.store(k_row + half_ar, _to_fp8_e4m3_satfinite(o1 * inv_k), mask=is_k)
+    tl.store(k_row + HALF + half_ar, _to_fp8_e4m3_satfinite(o2 * inv_k), mask=is_k)
+
+
+def table_qk_norm_rope_fp8_kv(
+    qkv: torch.Tensor,
+    positions: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    num_q_heads: int,
+    num_k_heads: int,
+    head_dim: int,
+    eps: float,
+    *,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cache_loc: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+) -> torch.Tensor:
+    """``table_qk_norm_rope_(qkv, ...)`` (default numerics, FP32 table, no MRoPE)
+    followed by ``fused_fp8_qkv_kv_cache`` of its q, k and the untouched v, in one
+    launch with bit-identical results: returns q as FP8 E4M3 (scale 1)
+    [T, num_q_heads * head_dim] and stores K / V as FP8 divided by the float32
+    [1] ``k_scale`` / ``v_scale`` at ``k_cache[cache_loc[t]]`` /
+    ``v_cache[cache_loc[t]]`` ([num_slots, num_k_heads * head_dim] views, unit
+    column stride). ``qkv`` is left as it was."""
+    T = qkv.shape[0]
+    q_size = num_q_heads * head_dim
+    kv_size = num_k_heads * head_dim
+    assert qkv.ndim == 2 and qkv.stride(1) == 1 and qkv.dtype == torch.bfloat16
+    assert qkv.shape[1] >= q_size + 2 * kv_size
+    assert cos_sin_cache.dtype == torch.float32 and cos_sin_cache.is_contiguous()
+    assert cos_sin_cache.ndim == 2 and cos_sin_cache.shape[1] == head_dim
+    assert positions.shape == (T,) and positions.stride(0) == 1
+    assert cache_loc.shape == (T,) and cache_loc.stride(0) == 1
+    assert k_cache.dtype == v_cache.dtype == torch.float8_e4m3fn
+    assert k_cache.ndim == v_cache.ndim == 2
+    assert k_cache.shape[1] == v_cache.shape[1] == kv_size
+    assert k_cache.stride(1) == v_cache.stride(1) == 1
+    assert k_scale.dtype == v_scale.dtype == torch.float32
+    assert k_scale.numel() == v_scale.numel() == 1
+    q_out = torch.empty((T, q_size), dtype=torch.float8_e4m3fn, device=qkv.device)
+    if T == 0:
+        return q_out
+    num_heads = num_q_heads + num_k_heads
+    _table_qk_norm_rope_fp8_kv_kernel[(T, num_heads + num_k_heads)](
+        qkv,
+        q_weight,
+        k_weight,
+        cos_sin_cache,
+        positions,
+        qkv.stride(0),
+        q_size,
+        q_out,
+        k_cache,
+        v_cache,
+        cache_loc,
+        k_scale,
+        v_scale,
+        k_cache.stride(0),
+        v_cache.stride(0),
+        NHQ=num_q_heads,
+        NH=num_heads,
+        D=head_dim,
+        EPS=eps,
+        # table_qk_norm_rope_'s configuration for its default numerics.
+        num_warps=4,
+    )
+    return q_out

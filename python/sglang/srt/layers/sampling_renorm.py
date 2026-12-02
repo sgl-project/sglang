@@ -32,6 +32,14 @@ try:
 except ImportError:  # pragma: no cover - non-CUDA builds
     _flashinfer_sampling = None
 
+# Optional FlashInfer cluster top-p renorm kernel; falls back to None when unavailable.
+try:
+    from flashinfer._top_p_renorm_specialized import (
+        top_p_renorm_probs_specialized as _fi_top_p_renorm_cluster,
+    )
+except ImportError:
+    _fi_top_p_renorm_cluster = None
+
 
 def _flashinfer_has_deterministic(name: str) -> bool:
     # top-p has had is_deterministic since 0.6.7; top-k only since
@@ -81,6 +89,20 @@ def _top_p_renorm_prob(
     return _platform.top_p_renorm_prob(probs, top_p)
 
 
+def top_p_renorm_prob_cluster(
+    probs: torch.Tensor, top_p: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """FlashInfer's one-launch cluster top-p renorm of fp32 [rows, vocab] probs, or None
+    where FlashInfer does not serve the call (shape, device, build); the caller then
+    takes ``top_p_renorm_prob``. Its fixed-point sums do not depend on a summation
+    order, so it is deterministic across ranks like the AIR ``is_deterministic`` path."""
+    if _fi_top_p_renorm_cluster is None or not probs.is_cuda:
+        return None
+    return _fi_top_p_renorm_cluster(
+        probs, top_p.reshape(-1).to(torch.float32).contiguous(), True
+    )
+
+
 def _top_k_renorm_prob(
     probs: torch.Tensor,
     top_k: Union[torch.Tensor, int],
@@ -114,4 +136,5 @@ __all__ = [
     "renorm_deterministic",
     "top_k_renorm_prob",
     "top_p_renorm_prob",
+    "top_p_renorm_prob_cluster",
 ]

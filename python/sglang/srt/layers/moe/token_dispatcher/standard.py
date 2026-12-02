@@ -82,6 +82,9 @@ class StandardCombineInput(NamedTuple):
     """Standard combine input."""
 
     hidden_states: torch.Tensor
+    # With no_combine_rows: hidden_states holds the runner's expert-sorted rows and
+    # this [num_tokens, top_k] int32 maps each route to its row (-1: not on this rank).
+    route_index: Optional[torch.Tensor] = None
 
     @property
     def format(self) -> CombineInputFormat:
@@ -300,7 +303,7 @@ class StandardDispatcher(BaseDispatcher):
         )
 
     def combine(self, combine_input: StandardCombineInput) -> torch.Tensor:
-        (hidden_states,) = combine_input
+        hidden_states = combine_input.hidden_states
         if should_use_flashinfer_cutlass_moe_fp4_allgather():
             hidden_states, global_hidden_states = (
                 get_local_dp_buffer(get_parallel().tp_group),

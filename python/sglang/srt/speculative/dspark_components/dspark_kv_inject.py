@@ -156,6 +156,7 @@ class TargetHiddenKvInjector:
         final_pos: Optional[torch.Tensor] = None,
         target_hidden_is_projected: bool = False,
         iteration_ids: Optional[IterationIds] = None,
+        precomputed_ctx_kv: Optional[tuple] = None,
     ) -> None:
         self._inject(
             target_hidden=target_hidden,
@@ -167,6 +168,7 @@ class TargetHiddenKvInjector:
             final_pos=final_pos,
             target_hidden_is_projected=target_hidden_is_projected,
             iteration_ids=iteration_ids,
+            precomputed_ctx_kv=precomputed_ctx_kv,
         )
 
     def _inject(
@@ -182,6 +184,7 @@ class TargetHiddenKvInjector:
         target_hidden_is_projected: bool = False,
         iteration_ids: Optional[IterationIds] = None,
         swa_loc: Optional[torch.Tensor] = None,
+        precomputed_ctx_kv: Optional[tuple] = None,
     ) -> None:
         if target_hidden is None or target_hidden.numel() == 0:
             return
@@ -236,6 +239,9 @@ class TargetHiddenKvInjector:
             )
         if swa_loc is not None:
             swa_loc = swa_loc.to(device=device, dtype=torch.int64, non_blocking=True)
+        # Only the draft that built precomputed_ctx_kv (DSparkDraftMixin.precompute_ctx_kv)
+        # takes it.
+        extra = {} if precomputed_ctx_kv is None else {"ctx_kv": precomputed_ctx_kv}
         with torch.inference_mode():
             self.draft_model.write_target_hidden_kv(
                 target_hidden=target_hidden,
@@ -246,6 +252,7 @@ class TargetHiddenKvInjector:
                 commit_lens=commit_lens,
                 target_hidden_is_projected=target_hidden_is_projected,
                 swa_loc=swa_loc,
+                **extra,
             )
 
     def _inject_mla(
