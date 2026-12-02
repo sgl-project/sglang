@@ -16,7 +16,25 @@ from sglang.srt.speculative.dflash_utils import (
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
+    from sglang.srt.sampling.sampling_params import SamplingParams
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+
+def validate_sampling_mask_request(
+    sampling_params: SamplingParams, sampling_mask_max_tokens: int
+) -> Optional[str]:
+    """Validate capture policy; the producer enforces each row's exact capacity."""
+    top_k = sampling_params.top_k
+    finite_top_k = top_k != TOP_K_ALL and 1 <= top_k <= sampling_mask_max_tokens
+    top_p_only = (
+        top_k == TOP_K_ALL and sampling_params.top_p < 1 and sampling_params.min_p == 0
+    )
+    if finite_top_k or top_p_only:
+        return None
+    return (
+        f"return_sampling_mask requires 1 <= top_k <= {sampling_mask_max_tokens} "
+        "or top-p-only sampling (top_p < 1, min_p = 0, top_k unset or -1)."
+    )
 
 
 def validate_spec_sampling_mask_request(

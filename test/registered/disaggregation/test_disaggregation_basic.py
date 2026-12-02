@@ -233,6 +233,29 @@ class TestDisaggregationAccuracy(PauseResumeInPlaceMixin, PDDisaggregationServer
         self.assertEqual(response.status_code, 400, response.text)
         self.assertIn("synthesizes its first token", response.text)
 
+    def test_sampling_mask_real_pd_zero_output(self):
+        """An internal handoff token must not appear as a sampling row in zero output."""
+        for mode in ("selected", "support"):
+            with self.subTest(mode=mode):
+                response = requests.post(
+                    self.lb_url + "/generate",
+                    json={
+                        "text": "The capital of France is",
+                        "sampling_params": {"top_p": 0.7, "max_new_tokens": 0},
+                        "return_sampling_mask": True,
+                        "sampling_logprobs_mode": mode,
+                    },
+                    timeout=60,
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                data = response.json()
+                self.assertEqual(data["output_ids"], [])
+                self.assertEqual(data["meta_info"]["completion_tokens"], 0)
+                self.assertEqual(data["meta_info"]["output_token_sampling_mask"], [])
+                self.assertEqual(
+                    data["meta_info"]["output_token_sampling_logprobs"], []
+                )
+
     def test_first_token_finish(self):
         client = openai.Client(api_key="empty", base_url=f"{self.lb_url}/v1")
         tokenizer = AutoTokenizer.from_pretrained(self.model)

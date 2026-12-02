@@ -408,7 +408,6 @@ from sglang.srt.rust_server.server import (
     drain_notify_name,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
@@ -418,6 +417,7 @@ from sglang.srt.speculative.eagle_utils import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import (
+    validate_sampling_mask_request,
     validate_spec_sampling_mask_request,
 )
 from sglang.srt.speculative.uno_validation import validate_uno_request
@@ -3710,11 +3710,9 @@ class Scheduler(
                 f"max_new_tokens={req.sampling_params.max_new_tokens}.",
             )
             return
-        if req.sampling_params.max_new_tokens == 0 and (
-            self.disaggregation_mode == DisaggregationMode.NULL or standalone_prefill
-        ):
-            # The tokenizer returns empty rows. Capture has no output token,
-            # even in a mixed batch where another request runs the sampler.
+        if req.sampling_params.max_new_tokens == 0:
+            # Both real PD endpoints must skip capture too: the internal handoff
+            # token is not client output when decode's requested budget is zero.
             req.return_sampling_mask = False
 
         if (
@@ -3735,7 +3733,7 @@ class Scheduler(
 
         if req.return_sampling_mask:
             if self.disaggregation_mode == DisaggregationMode.DECODE and (
-                _is_fake_transfer(req)
+                self.transfer_backend == TransferBackend.FAKE or _is_fake_transfer(req)
             ):
                 self._reject_bad_request(
                     req,
@@ -3755,22 +3753,10 @@ class Scheduler(
                     "decode servers when using disaggregated serving.",
                 )
                 return
-            top_k = req.sampling_params.top_k
-            sampling_mask_cap = self.server_args.sampling_mask_max_tokens
-            # The sampling probability threshold does not bound the record size.
-            # The producer must return an exact row within the cap or abort.
-            top_p_only = (
-                top_k == TOP_K_ALL
-                and req.sampling_params.top_p < 1
-                and req.sampling_params.min_p == 0
+            error_msg = validate_sampling_mask_request(
+                req.sampling_params, self.server_args.sampling_mask_max_tokens
             )
-            finite_top_k = top_k != TOP_K_ALL and 1 <= top_k <= sampling_mask_cap
-            if not (finite_top_k or top_p_only):
-                error_msg = (
-                    f"return_sampling_mask requires 1 <= top_k <= {sampling_mask_cap} "
-                    "or top-p-only sampling "
-                    "(top_p < 1, min_p = 0, top_k unset or -1)."
-                )
+            if error_msg is not None:
                 self._reject_bad_request(req, error_msg)
                 return
 
