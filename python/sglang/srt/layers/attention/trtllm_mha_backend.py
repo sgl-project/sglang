@@ -1075,8 +1075,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self, source: dict, max_bs: int, max_num_pages: int
     ) -> None:
         if self.decode_split_hoist or (
-            self.decode_seq_len_splits == 1
-            and not self.decode_adaptive_scheduler
+            self.decode_seq_len_splits == 1 and not self.decode_adaptive_scheduler
         ):
             return
         source["decode_seq_len_order"] = torch.empty(
@@ -2109,11 +2108,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         )
         # A sliding-window layer reads at most window_left + 1 tokens per request, so
         # its requests are already balanced and length groups only add launches.
-        num_splits = (
-            1
-            if window_left >= 0
-            else min(seq_len_splits, num_requests)
-        )
+        num_splits = 1 if window_left >= 0 else min(seq_len_splits, num_requests)
         reorder_requests = metadata is not None and metadata.decode_reorder_requests
         if num_splits == 1 and not reorder_requests:
             return run_group(query, block_tables, seq_lens, out)

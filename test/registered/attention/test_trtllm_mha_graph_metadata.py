@@ -695,7 +695,9 @@ def test_decode_uses_forward_variant_and_restores_request_order(
     monkeypatch.setattr(
         trtllm_mha_backend,
         "flashinfer",
-        SimpleNamespace(decode=SimpleNamespace(trtllm_batch_decode_with_kv_cache=decode)),
+        SimpleNamespace(
+            decode=SimpleNamespace(trtllm_batch_decode_with_kv_cache=decode)
+        ),
         raising=False,
     )
     query = torch.arange(4 * q_len * 8, dtype=torch.float32).view(-1, 2, 4)
