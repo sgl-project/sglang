@@ -114,8 +114,8 @@ def fused_kda_conv_gating_verify_kernel(
     USE_GDC: tl.constexpr = False,
     # ReplaySSM fused ring-write (spec verify): per-slot rings consumed by the
     # commit-time exact fold (kda_replayssm_spec_decode.py). Off -> dead code.
-    replayssm_rawv=None,  # [slots, HV, L, V] activation dtype
-    replayssm_rawk=None,  # [slots, H,  L, K] activation dtype
+    replayssm_rawv=None,  # [slots, HV, L, V] SSM state dtype
+    replayssm_rawk=None,  # [slots, H,  L, K] SSM state dtype
     replayssm_g=None,  # [slots, HV, L, K] fp32
     replayssm_beta=None,  # [slots, HV, L]    fp32
     stride_rawv_slot: tl.constexpr = 0,
@@ -545,8 +545,10 @@ def fused_kda_conv_gating_verify(
         assert replayssm_rawk.stride()[1:] == (max_cache_len * K, K, 1)
         assert replayssm_g.stride()[1:] == (max_cache_len * K, K, 1)
         assert replayssm_beta.stride()[1:] == (max_cache_len, 1)
-        assert replayssm_rawv.dtype == mixed_qkv.dtype
-        assert replayssm_rawk.dtype == mixed_qkv.dtype
+        # rawv/rawk follow the SSM state dtype (fp32 by default); the stored
+        # k/v are activation-dtype values, so an fp32 ring holds them exactly.
+        assert replayssm_rawv.dtype in (torch.float32, mixed_qkv.dtype)
+        assert replayssm_rawk.dtype == replayssm_rawv.dtype
         assert replayssm_g.dtype == torch.float32
         assert replayssm_beta.dtype == torch.float32
         stride_rawv_slot = replayssm_rawv.stride(0)

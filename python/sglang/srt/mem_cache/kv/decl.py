@@ -386,7 +386,18 @@ def with_state_replay(
                 "GDN speculative ring needs a power-of-two length of at least "
                 f"{min_len} (16 and the draft tokens), got {length}"
             )
+    from sglang.srt.configs.mamba_utils import kda_replayssm_record_dtype
+
     dtype = geometry.conv_dtype if replay.speculative else geometry.temporal_dtype
+    # KDA's raw v/k are the fold's inputs (the SSM dtype by default); GDN's are
+    # the low parts of its activation-dtype compact d/k.
+    raw_dtype = (
+        kda_replayssm_record_dtype(
+            conv_dtype=geometry.conv_dtype, ssm_dtype=geometry.temporal_dtype
+        )
+        if replay.is_kda
+        else geometry.conv_dtype
+    )
     ring = [
         TensorPartDecl(
             name="replayssm_d",
@@ -416,14 +427,14 @@ def with_state_replay(
                 TensorPartDecl(
                     name="replayssm_rawv",
                     shape=(hv, length, value_dim),
-                    dtype=geometry.conv_dtype,
+                    dtype=raw_dtype,
                     layer_ids=layer_ids,
                     slice_axis=0,
                 ),
                 TensorPartDecl(
                     name="replayssm_rawk",
                     shape=(replay.key_heads, length, key_dim),
-                    dtype=geometry.conv_dtype,
+                    dtype=raw_dtype,
                     layer_ids=layer_ids,
                     slice_axis=0,
                 ),
