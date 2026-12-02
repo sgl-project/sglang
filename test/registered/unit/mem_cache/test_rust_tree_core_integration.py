@@ -1924,24 +1924,34 @@ def test_dynamo_format_events_match_python_hashes_and_name_the_adapter():
 @pytest.mark.parametrize("dynamo_format", [False, True])
 @pytest.mark.parametrize("is_eagle", [False, True])
 @pytest.mark.parametrize(
-    "salt, adapter",
+    "salt, request_salt, adapter",
     [
-        (None, None),
-        ("tenant-a", None),
-        (None, "adapter-a"),
-        ("tenant-a", "adapter-a"),
+        (None, None, None),
+        ("tenant-a", "tenant-a", None),
+        (None, None, "adapter-a"),
+        ("tenant-a", "tenant-a", "adapter-a"),
+        # A multimodal namespace keeps the caller's own salt, or its absence.
+        ("sglang-mm-v1:00", "tenant-a", None),
+        ("sglang-mm-v1:00", None, "adapter-a"),
     ],
 )
 def test_backup_and_prefetch_storage_identities_match_across_tree_cores(
-    dynamo_format, is_eagle, salt, adapter
+    dynamo_format, is_eagle, salt, request_salt, adapter
 ):
     """A backup (tree node, native on Rust) and a prefetch (Python span rebuild)
     give a page one wire identity, even on a non-publishing shard."""
     lora_id = "a" * 32
     extra_key = None if adapter is None else "user-" + lora_id
     tokens = array("q", range(1, 9 + is_eagle))
-    key = RadixKey(tokens, extra_key=extra_key, cache_salt=salt, is_bigram=is_eagle)
+    namespace = dict(
+        extra_key=extra_key,
+        cache_salt=salt,
+        request_cache_salt=request_salt,
+        is_bigram=is_eagle,
+    )
+    key = RadixKey(tokens, **namespace)
     storage_keys = get_storage_hash_str(key, page_size=2)
+    published_salt = request_salt if request_salt != salt else msgspec.UNSET
     backups = {}
     for backend in ("python", "rust"):
         lora_names = KvEventLoraNames()
@@ -1966,16 +1976,14 @@ def test_backup_and_prefetch_storage_identities_match_across_tree_cores(
         ).last_device_node
         backup = core.storage_event_metadata(parent) | core.storage_event_metadata(leaf)
         assert list(backup) == storage_keys
+        assert {page.request_cache_salt for page in backup.values()} == {
+            published_salt if dynamo_format else msgspec.UNSET
+        }
         for prefix_pages in range(4):
             split = 2 * prefix_pages
             # As the controller builds it, from the hit query's storage keys.
             prefetch = core.kv_events.prefetch_storage_metadata(
-                RadixKey(
-                    tokens[split:],
-                    extra_key=extra_key,
-                    cache_salt=salt,
-                    is_bigram=is_eagle,
-                ),
+                RadixKey(tokens[split:], **namespace),
                 tokens[:split].tolist(),
                 storage_keys[prefix_pages - 1] if prefix_pages else None,
                 storage_keys=storage_keys[prefix_pages:],

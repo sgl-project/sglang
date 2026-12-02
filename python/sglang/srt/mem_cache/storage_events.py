@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from collections import defaultdict, deque
+from collections import defaultdict
 from typing import Optional
 
 import msgspec
@@ -141,7 +141,8 @@ class StorageEventReducer:
                 self._metadata.pop(block_hash, None)
                 self._digests.pop(block_hash, None)
                 self._conflicted.discard(block_hash)
-        # Out-of-order completions: parent first lets the recorder coalesce a chain.
+        # Completions arrive out of order. Walk depth first, parent before child,
+        # so each chain stays contiguous and the recorder coalesces it.
         # An orphan still publishes; Dynamo indexes kvcr pages by (parent, page) edge.
         stores = {
             event.block_hashes[0]: event
@@ -149,7 +150,7 @@ class StorageEventReducer:
             if isinstance(event, BlockStored)
         }
         children = defaultdict(list)
-        roots = deque()
+        roots = []
         for block_hash, event in stores.items():
             if event.parent_block_hash in stores:
                 children[event.parent_block_hash].append(block_hash)
@@ -157,11 +158,12 @@ class StorageEventReducer:
                 roots.append(block_hash)
         ordered = [event for event in result if isinstance(event, BlockRemoved)]
         visited = 0
-        while roots:
-            block_hash = roots.popleft()
+        pending = roots[::-1]
+        while pending:
+            block_hash = pending.pop()
             ordered.append(stores[block_hash])
             visited += 1
-            roots.extend(children[block_hash])
+            pending.extend(reversed(children[block_hash]))
         if visited != len(stores):
             raise ValueError("Cyclic storage inventory prefix metadata")
         return ordered

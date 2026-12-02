@@ -120,10 +120,12 @@ class TestStorageEventReducer(CustomTestCase):
 
     def test_stores_are_ordered_parent_before_child(self):
         reducer = StorageEventReducer(1)
-        parent, child = stored(99), stored(1, parent=99)
+        a1, a2, b1, b2 = stored(99), stored(1, 99), stored(98), stored(2, 98)
+        # Each chain stays contiguous, so the recorder coalesces it.
         # One shard has no digest to compare, so it never computes one.
         with patch("hashlib.blake2b", side_effect=AssertionError("digested")):
-            self.assertEqual(reduce(reducer, {0: [child, parent]}), [parent, child])
+            got = reduce(reducer, {0: [a2, b2, a1, b1]})
+        self.assertEqual(got, [a1, a2, b1, b2])
 
     def test_child_is_stored_without_its_parent(self):
         """Dynamo indexes a kvcr page by its parent edge, parent or not."""
