@@ -208,6 +208,8 @@ class _IndexerTpSplit(NamedTuple):
     rows_per_rank: List[int]
 
 
+from sglang.srt.layers.attention.dsa.head_gate import _match_head_gate_q_scale
+
 if _is_cuda or _is_hip:
     # Plain-torch graph helpers: usable wherever the split-op surface is.
     from sglang.srt.layers.attention.dsa.head_gate import (
@@ -748,6 +750,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     ):
         weights = self._project_head_gates(x)
         weights = weights * self.n_heads**-0.5
+        weights = _match_head_gate_q_scale(weights, q_scale)
         weights = weights.unsqueeze(-1) * q_scale * self.softmax_scale
         return weights
 
@@ -755,11 +758,13 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     def _apply_q_scale_and_softmax_scale(
         self, weights: torch.Tensor, q_scale: torch.Tensor
     ):
+        weights = _match_head_gate_q_scale(weights, q_scale)
         return weights.unsqueeze(-1) * q_scale * self.softmax_scale
 
     @torch.compile(dynamic=True)
     def _scale_head_gates(self, weights_raw: torch.Tensor, q_scale: torch.Tensor):
         weights = weights_raw * self.n_heads**-0.5
+        weights = _match_head_gate_q_scale(weights, q_scale)
         return weights.unsqueeze(-1) * q_scale * self.softmax_scale
 
     def _fused_k_weights(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -2695,7 +2700,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 enable_dual_stream,
                 forward_batch=forward_batch,
             )
-
             if enable_dual_stream:
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
