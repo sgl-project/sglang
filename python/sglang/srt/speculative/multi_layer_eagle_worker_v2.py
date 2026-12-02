@@ -1154,7 +1154,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
-        grammar_barrier=None,
+        sampling_barrier=None,
         pp_proxy_tensors=None,
     ):
         self.draft_worker.last_draft_extend_staged = False
@@ -1210,7 +1210,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
             assert verify_input.is_verify_input()
             batch.spec_info = verify_input
             staged = self.draft_worker._draft_extend_plan_for_decode(batch)
-            batch_output = self.verify(batch, grammar_barrier=grammar_barrier)
+            batch_output = self.verify(batch, sampling_barrier=sampling_barrier)
             # Publish before draft_extend so the fence is at verify-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
@@ -1222,7 +1222,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
             )
             return batch_output
 
-    def verify(self, batch: ScheduleBatch, grammar_barrier=None):
+    def verify(self, batch: ScheduleBatch, sampling_barrier=None):
         return run_eagle_verify(
             batch,
             speculative_runtime_hooks=self._speculative_runtime_hooks,
@@ -1235,5 +1235,5 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
             num_draft_tokens=self.speculative_num_draft_tokens,
             device=self.device,
             finalize_tree_path=False,
-            grammar_barrier=grammar_barrier,
+            sampling_barrier=sampling_barrier,
         )

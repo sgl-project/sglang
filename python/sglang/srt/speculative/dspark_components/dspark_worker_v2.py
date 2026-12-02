@@ -26,8 +26,10 @@ from sglang.srt.runtime_context import (
     get_spec,
     mamba_track_grid,
 )
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.verify_accept import BlockAccept
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -83,7 +85,6 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
     draft_folds_static_commit,
     target_model_type,
 )
-from sglang.srt.speculative.host_verify_tree import HostVerifyTree
 from sglang.srt.speculative.online_acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
@@ -515,7 +516,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 verify_num_draft_tokens=self.verify_num_draft_tokens,
                 device=self.device,
                 tp_sync=self._tp_sync,
-                simulated_correct_len=self._simulated_num_correct_drafts,
+                simulated_num_correct_drafts=self._simulated_num_correct_drafts,
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
                 fused_accept_tail=envs.SGLANG_DSPARK_FUSED_ACCEPT_TAIL.get(),
                 accept_tail_min_bs=envs.SGLANG_DSPARK_ACCEPT_TAIL_MIN_BS.get(),
@@ -591,7 +592,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             tp_sync=self._tp_sync,
             verify_epilogue=self._verify_epilogue,
             simulate_acc_len=self._simulate_acc_len,
-            simulated_correct_len=self._simulated_num_correct_drafts,
+            simulated_num_correct_drafts=self._simulated_num_correct_drafts,
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
         )
@@ -822,7 +823,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
-        grammar_barrier=None,
+        sampling_barrier=None,
         *,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> GenerationBatchResult:
@@ -845,21 +846,21 @@ class DSparkWorkerV2(BaseSpecWorker):
                 )
                 if plan.heterogeneous:
                     return self._forward_dp_spec_prefill_coordination(
-                        batch, plan, on_publish, grammar_barrier, pp_proxy_tensors
+                        batch, plan, on_publish, sampling_barrier, pp_proxy_tensors
                     )
             self._verify_planner.note_non_decode_step()
             self._observers.note_prefill_step()
             return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
 
-        return self._forward_decode(batch, on_publish, grammar_barrier)
+        return self._forward_decode(batch, on_publish, sampling_barrier)
 
     def _forward_dp_spec_prefill_coordination(
-        self, batch, plan, on_publish, grammar_barrier, pp_proxy_tensors
+        self, batch, plan, on_publish, sampling_barrier, pp_proxy_tensors
     ):
         """Pair local prefill with peer verification after the shared draft pass."""
         if not batch.forward_mode.is_extend():
             return self._forward_decode(
-                batch, on_publish, grammar_barrier, coordination_plan=plan
+                batch, on_publish, sampling_barrier, coordination_plan=plan
             )
 
         rank = get_parallel().attn_dp_rank
@@ -1038,7 +1039,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish,
-        grammar_barrier=None,
+        sampling_barrier=None,
         coordination_plan=None,
     ) -> GenerationBatchResult:
         if batch.spec_info is None:
@@ -1116,9 +1117,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._verify_inputs_ready.record()
 
         sampling_info = batch.sampling_info
-        verify = self.target_worker.model_runner.sampling_pipeline.plan_verify(
-            batch, watermark_full_mask=False
-        )
+        facts = batch.sampling_info.facts
         # Simulated acceptance overrides num_correct_drafts; the bonus is drawn at that
         # row with the request's sampling params. SGLANG_SIMULATE_ACC_GREEDY also runs
         # the draft and accept greedy, on a greedy stand-in for the batch's info.
@@ -1130,8 +1129,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             simulate_bonus_sampling_info = sampling_info
             if (
                 self._simulate_acc_greedy
-                and not verify.facts.edits_logits
-                and not verify.facts.truncates
+                and not facts.edits_logits
+                and not facts.truncates
             ):
                 sampling_info = SamplingBatchInfo.greedy(
                     bs, vocab_size=sampling_info.vocab_size, device=device
@@ -1193,6 +1192,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             if self.num_folded_verify_ids_steps == 1:
                 logger.info("Verify ids read from the draft graph output (first step).")
 
+        verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
+            batch, VerifyRows.block(verify_ids_2d, positions=verify_window.positions_2d)
+        )
         # Must stay ahead of the target verify launch below.
         host_tree = (
             HostVerifyTree.from_block(verify_ids_2d) if verify.needs_host_tree else None
@@ -1207,7 +1209,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             and sampling_info.facts.all_greedy
             # A live grammar forces the eager path: the folded epilogue accepts inside
             # the cuda graph off its own buffers, where the mask below never lands.
-            and not verify.facts.edits_logits
+            and not facts.edits_logits
             # The graph accept is greedy: a sampled simulated bonus stays in the graph
             # only when the epilogue draws it there (SGLANG_DSPARK_SIMULATE_FOLD).
             and (
@@ -1262,15 +1264,11 @@ class DSparkWorkerV2(BaseSpecWorker):
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
         target_logits, info = verify.adjust(
-            logits_output,
-            draft_tokens=verify_ids_2d,
-            positions=verify_window.positions_2d,
-            host_tree=host_tree,
-            barrier=grammar_barrier,
+            logits_output, host_tree=host_tree, barrier=sampling_barrier
         )
         # Without a stage, adjust returns the batch's info, which would replace
         # a simulated greedy accept's stand-in.
-        if verify.facts.edits_logits:
+        if facts.edits_logits:
             sampling_info = info
         region_accept = None
         if (
@@ -1293,7 +1291,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         graph_accept = folded_accept or region_accept is not None
         if graph_accept:
             # Graph accepts need no logits-editing stage, so commit never cuts them.
-            assert not verify.facts.edits_logits
+            assert not facts.edits_logits
         if region_accept is not None:
             accept = region_accept
         else:
@@ -1359,7 +1357,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             batch=batch,
             seq_lens_pre_verify=prefix_lens,
             seq_lens_post_verify=accept.new_seq_lens,
-            commit_lens=accept.accept_lens,
+            accept_lens=accept.accept_lens,
         )
 
         folded_commit = graph_accept and (
@@ -1395,7 +1393,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             draft_tokens=draft_tokens,
             draft_block=draft_block,
             sampling_info=sampling_info,
-            facts=verify.facts,
+            facts=facts,
             num_correct_drafts=accept.num_correct_drafts,
             cap_trim_lens=accept.cap_trim_lens,
             bonus_tokens=accept.bonus_tokens,
@@ -1503,13 +1501,13 @@ class DSparkWorkerV2(BaseSpecWorker):
         batch: ScheduleBatch,
         seq_lens_pre_verify: torch.Tensor,
         seq_lens_post_verify: torch.Tensor,
-        commit_lens: torch.Tensor,
+        accept_lens: torch.Tensor,
     ) -> None:
         """Commit the last accepted verify step's KDA/mamba state (chain
-        layout: step index = commit_lens - 1) into the persistent caches."""
+        layout: step index = accept_lens - 1) into the persistent caches."""
         if not self._need_mamba_verify_commit:
             return
-        # Chain layout only: step index = commit_lens - 1. A tree (topk > 1)
+        # Chain layout only: step index = accept_lens - 1. A tree (topk > 1)
         # layout would need the accept-index mapping the shared spec_utils
         # commit helper does.
         assert get_spec().speculative_eagle_topk in (None, 1)
@@ -1541,7 +1539,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 ):
                     mamba_track_indices = None
 
-        if commit_lens.is_cuda:
+        if accept_lens.is_cuda:
             from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
                 fused_commit_track_indices,
             )
@@ -1549,14 +1547,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             last_correct_step_indices, mamba_steps_to_track = (
                 fused_commit_track_indices(
                     None,
-                    commit_lens,
+                    accept_lens,
                     seq_lens_pre_verify if mamba_track_indices is not None else None,
                     self.verify_num_draft_tokens,
                     mamba_track_interval,
                 )
             )
         else:
-            last_correct_step_indices = commit_lens.to(torch.int64) - 1
+            last_correct_step_indices = accept_lens.to(torch.int64) - 1
             mamba_steps_to_track = None
             if mamba_track_indices is not None:
                 to_track_mask = (
@@ -1570,7 +1568,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     tracking_point - seq_lens_pre_verify - 1, min=0
                 )
                 can_track_mask = to_track_mask & (
-                    to_track_ith < commit_lens.to(to_track_ith.dtype)
+                    to_track_ith < accept_lens.to(to_track_ith.dtype)
                 )
                 mamba_steps_to_track = torch.where(
                     can_track_mask,

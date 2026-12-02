@@ -45,6 +45,8 @@ from sglang.srt.disaggregation.common.bootstrap import (
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
+    ABORT_REASON_DECODE,
+    ABORT_REASON_REQUEST,
     MetadataBuffers,
     check_stage_state_wires,
     check_state_wire,
@@ -52,6 +54,7 @@ from sglang.srt.disaggregation.utils import (
     filter_kv_indices_for_shard_rank,
     get_dsv41_spec_layout,
     get_spec_kv_layout,
+    is_abort_failure_reason,
     state_wire,
 )
 from sglang.srt.environ import envs
@@ -104,6 +107,11 @@ def _get_bootstrap_session(bootstrap_addr: str) -> requests.Session:
         )
         sessions[bootstrap_addr] = session
     return session
+
+
+def _pp_abort_key(bootstrap_room: int) -> str:
+    # PPConsensusStore keys are int | str; a str key cannot collide with a room.
+    return f"abort:{bootstrap_room}"
 
 
 def _pp_held_key(bootstrap_room: int) -> str:
@@ -806,6 +814,22 @@ class CommonKVManager(BaseKVManager):
             self.defer_decode_allocation and bootstrap_room in self._staging_outstanding
         )
 
+    def _failed_by_requested_abort_pp(self, bootstrap_room: int) -> bool:
+        """PP0 only: whether every PP stage that failed the room recorded an abort."""
+        # The flag precedes the Failed status on the same ordered channel,
+        # so a Failed stage without a flag failed for another reason.
+        statuses = self.request_status.collect(bootstrap_room)
+        aborts = self.request_status.collect(_pp_abort_key(bootstrap_room))
+        return all(
+            status != KVPoll.Failed or aborted == 1
+            for status, aborted in zip(statuses, aborts)
+        )
+
+    def _mark_aborted_by_decode(self, bootstrap_room: int) -> None:
+        """Fail the room as a requested abort rather than a transfer error."""
+        self.record_failure(bootstrap_room, ABORT_REASON_DECODE)
+        self.update_status(bootstrap_room, KVPoll.Failed)
+
     def _add_staging_outstanding(
         self, room: int, delta: int, *, if_counted: bool = False
     ) -> int:
@@ -928,6 +952,7 @@ class CommonKVManager(BaseKVManager):
                     self._pop_staging_outstanding(bootstrap_room)
                     self._forget_sends(bootstrap_room)
                     if isinstance(self.request_status, PPConsensusStore):
+                        self.request_status.pop(_pp_abort_key(bootstrap_room), None)
                         self.request_status.pop(_pp_held_key(bootstrap_room), None)
                     self.request_status[bootstrap_room] = status
                 return
@@ -1014,7 +1039,22 @@ class CommonKVManager(BaseKVManager):
 
     def record_failure(self, bootstrap_room: int, failure_reason: str):
         with self.failure_lock:
-            self.failure_records[bootstrap_room] = failure_reason
+            # An abort that lands after a real error (decode reacts to prefill's
+            # own failure with an ABORT) must not replace the root cause.
+            if is_abort_failure_reason(failure_reason):
+                failure_reason = self.failure_records.setdefault(
+                    bootstrap_room, failure_reason
+                )
+            else:
+                self.failure_records[bootstrap_room] = failure_reason
+        # Only live rooms, so a concluded room cannot leak a key; the status
+        # lock keeps clear() from popping the room between check and set.
+        if isinstance(self.request_status, PPConsensusStore):
+            with self._status_lock:
+                if bootstrap_room in self.request_status:
+                    self.request_status[_pp_abort_key(bootstrap_room)] = int(
+                        is_abort_failure_reason(failure_reason)
+                    )
 
     def _room_notify_targets(self, bootstrap_room: int) -> List[Tuple[str, int]]:
         infos = self.transfer_infos.get(bootstrap_room)
@@ -2493,7 +2533,7 @@ class CommonKVSender(BaseKVSender):
         self._transfer_num_kv_indices = 0
         self._transfer_num_state_indices = 0
         self._transfer_start_time: Optional[float] = None
-        self._early_send_wait_event: Optional[object] = None
+        self._next_send_wait_event: Optional[object] = None
         self.trace_ctx = TraceNullContext()
         if self.kv_mgr.sender_trace_module and get_observability().enable_trace:
             self.trace_ctx = TraceReqContext(
@@ -2705,10 +2745,11 @@ class CommonKVSender(BaseKVSender):
         ):
             self._transfer_start_time = time.perf_counter()
 
-        # The early-send event belongs to exactly one chunk; the Mooncake, Mori
-        # and NIXL workers synchronize on it before reading source KV.
-        wait_event = self._early_send_wait_event
-        self._early_send_wait_event = None
+        # The wait event belongs to exactly one chunk, the next one sent; the
+        # Mooncake, Mori and NIXL workers synchronize on it before reading
+        # source KV.
+        wait_event = self._next_send_wait_event
+        self._next_send_wait_event = None
         self.kv_mgr.add_transfer_request(
             self.bootstrap_room,
             kv_indices,
@@ -2835,6 +2876,9 @@ class CommonKVSender(BaseKVSender):
                 with self.kv_mgr._staging_lock:
                     self.kv_mgr.request_status.pop(self.bootstrap_room, None)
                     self.kv_mgr.request_status.pop(
+                        _pp_abort_key(self.bootstrap_room), None
+                    )
+                    self.kv_mgr.request_status.pop(
                         _pp_held_key(self.bootstrap_room), None
                     )
             else:
@@ -2873,6 +2917,13 @@ class CommonKVSender(BaseKVSender):
         worker report finds no record and is dropped."""
         self.kv_mgr._forget_sends(self.bootstrap_room)
 
+    def failed_by_requested_abort(self) -> bool:
+        if isinstance(self.kv_mgr.request_status, PPConsensusStore):
+            return self.kv_mgr._failed_by_requested_abort_pp(self.bootstrap_room)
+        with self.kv_mgr.failure_lock:
+            reason = self.kv_mgr.failure_records.get(self.bootstrap_room)
+        return is_abort_failure_reason(reason)
+
     def abort(self):
         if self.kv_mgr.deferred_bootstrap is not None and not self._owns_bootstrap_room:
             return
@@ -2890,10 +2941,7 @@ class CommonKVSender(BaseKVSender):
             )
         ):
             return
-        self.kv_mgr.record_failure(
-            self.bootstrap_room,
-            "Aborted by AbortReq.",
-        )
+        self.kv_mgr.record_failure(self.bootstrap_room, ABORT_REASON_REQUEST)
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
         self.conclude_state = KVPoll.Failed
         # Some abort paths release the request without ever clearing the
