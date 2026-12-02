@@ -1,5 +1,4 @@
 import sys
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -71,10 +70,7 @@ def test_ascend_attention_masked_inputs_fall_back_to_sdpa(
         side_effect=AssertionError("masked inputs must not use Ascend fused attention")
     )
     monkeypatch.setattr(
-        vision,
-        "torch_npu",
-        SimpleNamespace(npu_fused_infer_attention_score=fused_attention),
-        raising=False,
+        vision, "fused_infer_attention_score", fused_attention, raising=False
     )
     backend = vision.VisionAscendAttention(
         head_dim=head_dim,
