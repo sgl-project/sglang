@@ -225,6 +225,37 @@ if _is_hip:
         dynamic_mxfp4_quant = e8m0_shuffle = err
 
 
+def quantize_to_mxfp4(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize [..., K] floats to MXFP4 along K: packed E2M1 [..., K / 2] uint8
+    (element 2j in the low nibble of byte j) and UE8M0 scales [..., K / 32] uint8.
+
+    Each 32-element block takes the smallest power-of-two scale that keeps its
+    largest magnitude within E2M1's range, so no value is clipped.
+    """
+    *lead, k = weight.shape
+    blocks = weight.float().reshape(-1, k // 32, 32)
+    # E2M1's largest magnitude is 6. The floor keeps an all-zero block finite.
+    mantissa, exponent = torch.frexp(blocks.abs().amax(dim=-1).clamp(min=1e-30) / 6.0)
+    exponent = torch.where(mantissa == 0.5, exponent - 1, exponent)
+    magnitude = torch.ldexp(blocks.abs(), -exponent.unsqueeze(-1))
+    # Indices into E2M1's magnitudes {0, 0.5, 1, 1.5, 2, 3, 4, 6}; ties go to
+    # the even mantissa.
+    code = (
+        (magnitude > 0.25).to(torch.uint8)
+        + (magnitude >= 0.75)
+        + (magnitude > 1.25)
+        + (magnitude >= 1.75)
+        + (magnitude > 2.5)
+        + (magnitude >= 3.5)
+        + (magnitude > 5.0)
+    )
+    code = code | (((blocks < 0) & (code != 0)).to(torch.uint8) << 3)
+    nibbles = code.reshape(-1, k // 2, 2)
+    packed = nibbles[..., 0] | (nibbles[..., 1] << 4)
+    scale = (exponent + _UE8M0_ONE).to(torch.uint8)
+    return packed.reshape(*lead, k // 2), scale.reshape(*lead, k // 32)
+
+
 def _dequant_mxfp4_to_bf16_torch(
     packed: torch.Tensor, scale: torch.Tensor
 ) -> torch.Tensor:
@@ -267,6 +298,18 @@ def _dequant_mxfp4_to_bf16(packed: torch.Tensor, scale: torch.Tensor) -> torch.T
 
         return mxfp4_dequant(packed, scale)
     return _dequant_mxfp4_to_bf16_torch(packed, scale)
+
+
+def _moe_runner_config(layer: torch.nn.Module, method=None):
+    return getattr(layer, "moe_runner_config", None) or getattr(
+        method, "moe_runner_config", None
+    )
+
+
+def _w13_rows(layer: torch.nn.Module, intermediate_size: int, method=None) -> int:
+    """Rows of an expert's first projection: gated experts stack gate and up."""
+    config = _moe_runner_config(layer, method)
+    return (2 if getattr(config, "is_gated", True) else 1) * intermediate_size
 
 
 class Mxfp4Config(QuantizationConfig):
@@ -374,8 +417,10 @@ class Mxfp4Config(QuantizationConfig):
         elif isinstance(layer, FusedMoE):
             if self.is_checkpoint_mxfp4_serialized:
                 return Mxfp4MoEMethod(prefix=prefix)
-            else:
+            elif _is_hip:
                 return Mxfp4DynamicQuantMoEMethod()
+            else:
+                return Mxfp4OnlineMoEMethod(prefix=prefix)
         else:
             if self.is_checkpoint_mxfp4_serialized:
                 raise NotImplementedError("Mxfp4 attention layer is not implemented")
@@ -503,9 +548,21 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         **extra_weight_attrs,
     ):
         self.num_experts = num_experts
+        self.with_bias = with_bias
+        self._create_packed_weights(
+            layer, hidden_size, intermediate_size_per_partition, extra_weight_attrs
+        )
+
+    def _create_packed_weights(
+        self,
+        layer: torch.nn.Module,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        extra_weight_attrs: dict,
+    ):
         weight_dtype = torch.uint8
         scale_dtype = torch.uint8
-        self.with_bias = with_bias
+        with_bias = self.with_bias
         if self.use_deepgemm_mxfp4_w4a16_mma and with_bias:
             raise ValueError("SAIL MXFP4 W4A16 MMA does not support expert bias.")
         mxfp4_block = 32
@@ -629,7 +686,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         w13_weight = torch.nn.Parameter(
             torch.zeros(
                 layer.num_local_experts,
-                2 * intermediate_size_per_partition_after_pad,
+                _w13_rows(layer, intermediate_size_per_partition_after_pad, self),
                 hidden_size // 2,
                 dtype=weight_dtype,
             ),
@@ -642,7 +699,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             torch.full(
                 (
                     layer.num_local_experts,
-                    2 * intermediate_size_per_partition_after_pad,
+                    _w13_rows(layer, intermediate_size_per_partition_after_pad, self),
                     hidden_size // mxfp4_block,
                 ),
                 fill_value=_UE8M0_ONE,
@@ -661,7 +718,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             w13_weight_bias = torch.nn.Parameter(
                 torch.zeros(
                     layer.num_local_experts,
-                    2 * intermediate_size_per_partition_after_pad,
+                    _w13_rows(layer, intermediate_size_per_partition_after_pad, self),
                     dtype=torch.bfloat16,
                 ),
                 requires_grad=False,
@@ -852,8 +909,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         if self.use_flashinfer:
             # Per-expert buffers are local (create_weights receives num_local_experts).
             E = layer.num_local_experts
-            _alpha = getattr(layer.moe_runner_config, "gemm1_alpha", None) or 1.702
-            _limit = getattr(layer.moe_runner_config, "gemm1_clamp_limit", None) or 7.0
+            runner_config = _moe_runner_config(layer, self)
+            _alpha = getattr(runner_config, "gemm1_alpha", None) or 1.702
+            _limit = getattr(runner_config, "gemm1_clamp_limit", None) or 7.0
             layer.gemm1_alpha = Parameter(
                 torch.tensor([_alpha] * E, dtype=torch.float32).cuda(),
                 requires_grad=False,
@@ -873,14 +931,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 layer.w13_weight.dim() == 3
                 and layer.w13_weight.shape[0] == E
                 and layer.w13_weight.shape[1]
-                == self.intermediate_size_per_partition * 2
+                == _w13_rows(layer, self.intermediate_size_per_partition, self)
                 and layer.w13_weight.shape[2] == self.hidden_size // 2
             )
             assert (
                 layer.w13_weight_scale.dim() == 3
                 and layer.w13_weight_scale.shape[0] == E
                 and layer.w13_weight_scale.shape[1]
-                == self.intermediate_size_per_partition * 2
+                == _w13_rows(layer, self.intermediate_size_per_partition, self)
                 and layer.w13_weight_scale.shape[2] == self.hidden_size // sf_block_size
             )
             assert (
@@ -900,7 +958,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 layer.w13_weight_bias.dim() == 2
                 and layer.w13_weight_bias.shape[0] == E
                 and layer.w13_weight_bias.shape[1]
-                == self.intermediate_size_per_partition * 2
+                == _w13_rows(layer, self.intermediate_size_per_partition, self)
             )
             assert (
                 layer.w2_weight_bias.dim() == 2
@@ -933,7 +991,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 new_shape = list(shape)
                 return x.reshape(*new_shape)
 
-            if getattr(layer.moe_runner_config, "gate_up_interleaved", True):
+            if not getattr(runner_config, "is_gated", True):
+                # One projection per row: no gate/up pairs to reorder.
+                pass
+            elif getattr(runner_config, "gate_up_interleaved", True):
                 w13_weight_scale = swap_every_two_rows(w13_weight_scale, -2)
                 w13_weight = swap_every_two_rows(w13_weight, -2)
                 w13_bias = swap_every_two_rows(w13_bias, -1)
@@ -1032,7 +1093,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 torch.stack(gemm1_scales_mxfp4_shuffled)
                 .reshape(
                     E,
-                    2 * self.intermediate_size_per_partition,
+                    _w13_rows(layer, self.intermediate_size_per_partition, self),
                     self.hidden_size // sf_block_size,
                 )
                 .view(torch.float8_e4m3fn)
@@ -1066,7 +1127,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 reserve_trtllm_mxfp4_moe_workspace,
             )
 
-            layer.use_cuda_mxfp4_decode_moe = cuda_mxfp4_decode_moe_supported(
+            layer.use_cuda_mxfp4_decode_moe = getattr(
+                runner_config, "is_gated", True
+            ) and cuda_mxfp4_decode_moe_supported(
                 layer,
                 "situ",
                 layer.w13_weight.shape[1] // 2,  # after the 128 padding
@@ -1532,9 +1595,17 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         E = layer.num_local_experts
         device = layer.w13_weight.device
 
+        gate_up_interleaved = getattr(
+            _moe_runner_config(layer, self), "gate_up_interleaved", True
+        )
+
         def _stack_up_gate_w13(unpadded, last_pad, last_un):
-            gate_rows = unpadded[:, 0::2, :]
-            up_rows = unpadded[:, 1::2, :]
+            if gate_up_interleaved:
+                gate_rows = unpadded[:, 0::2, :]
+                up_rows = unpadded[:, 1::2, :]
+            else:
+                gate_rows = unpadded[:, :N_un, :]
+                up_rows = unpadded[:, N_un:, :]
             out = torch.zeros(
                 E, 2 * N_pad, last_pad, dtype=unpadded.dtype, device=device
             )
@@ -1550,9 +1621,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         )
 
         bias_dtype = layer.w13_weight_bias.dtype
-        w13_bias_padded = torch.zeros(E, 2 * N_pad, dtype=bias_dtype, device=device)
-        w13_bias_padded[:, :N_un] = layer.w13_weight_bias.data[:, 1::2]
-        w13_bias_padded[:, N_pad : N_pad + N_un] = layer.w13_weight_bias.data[:, 0::2]
+        w13_bias_padded = _stack_up_gate_w13(
+            layer.w13_weight_bias.data.unsqueeze(-1), 1, 1
+        ).squeeze(-1)
 
         def _pad_w2_3d(unpadded, last_pad, last_un):
             out = torch.zeros(E, K_pad, last_pad, dtype=unpadded.dtype, device=device)
@@ -2008,6 +2079,91 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         return self.runner.run(
             dispatch_output._replace(hidden_states=x_padded), quant_info
         )
+
+
+class Mxfp4OnlineMoEMethod(Mxfp4MoEMethod):
+    """MXFP4 experts from an unquantized checkpoint: they load as floats and are
+    quantized once loading ends."""
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        with_bias: bool = False,
+        **extra_weight_attrs,
+    ):
+        self.num_experts = num_experts
+        self.with_bias = with_bias
+        self._packed_weight_args = (
+            hidden_size,
+            intermediate_size_per_partition,
+            extra_weight_attrs,
+        )
+        unquantized_shapes = {
+            "w13_weight": (
+                layer.num_local_experts,
+                _w13_rows(layer, intermediate_size_per_partition, self),
+                hidden_size,
+            ),
+            "w2_weight": (
+                layer.num_local_experts,
+                hidden_size,
+                intermediate_size_per_partition,
+            ),
+        }
+        for name, shape in unquantized_shapes.items():
+            weight = torch.nn.Parameter(
+                torch.empty(shape, dtype=params_dtype), requires_grad=False
+            )
+            layer.register_parameter(name, weight)
+            set_weight_attrs(weight, extra_weight_attrs)
+
+    def process_weights_after_loading(self, layer):
+        runner_config = _moe_runner_config(layer, self)
+        is_gated = getattr(runner_config, "is_gated", True)
+        unquantized = {
+            name: getattr(layer, name).data for name in ("w13_weight", "w2_weight")
+        }
+        del layer.w13_weight
+        del layer.w2_weight
+        self._create_packed_weights(layer, *self._packed_weight_args)
+        for name, weight in unquantized.items():
+            packed_param = getattr(layer, name)
+            scale_param = getattr(layer, name + "_scale")
+            # The packed buffers may be padded past the checkpoint's sizes.
+            packed = packed_param.data.to(weight.device)
+            scale = scale_param.data.to(weight.device)
+            num_rows, k = weight.shape[1:]
+            for expert_id in range(weight.shape[0]):
+                expert_packed, expert_scale = quantize_to_mxfp4(weight[expert_id])
+                if name == "w13_weight" and is_gated:
+                    rows = num_rows // 2
+                    padded_rows = packed.shape[1] // 2
+                    packed[expert_id, :rows, : k // 2] = expert_packed[:rows]
+                    packed[expert_id, padded_rows : padded_rows + rows, : k // 2] = (
+                        expert_packed[rows:]
+                    )
+                    scale[expert_id, :rows, : k // 32] = expert_scale[:rows]
+                    scale[expert_id, padded_rows : padded_rows + rows, : k // 32] = (
+                        expert_scale[rows:]
+                    )
+                else:
+                    packed[expert_id, :num_rows, : k // 2] = expert_packed
+                    scale[expert_id, :num_rows, : k // 32] = expert_scale
+            packed_param.data = packed
+            scale_param.data = scale
+        for bias_name in ("w13_weight_bias", "w2_weight_bias"):
+            bias = getattr(layer, bias_name, None)
+            if bias is not None:
+                bias.data = bias.data.to(packed.device)
+        if is_gated and runner_config is not None:
+            updated_config = replace(runner_config, gate_up_interleaved=False)
+            layer.moe_runner_config = updated_config
+            self.moe_runner_config = updated_config
+        super().process_weights_after_loading(layer)
 
 
 class Mxfp4DynamicQuantMoEMethod(FusedMoEMethodBase):

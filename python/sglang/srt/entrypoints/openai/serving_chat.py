@@ -3672,6 +3672,15 @@ class OpenAIServingChat(OpenAIServingBase):
         if not self.reasoning_parser:
             return False
 
+        if (
+            self.chat_encoding_spec == "ergo"
+            and chat_encoding.continues_final_assistant(
+                last_role=request.messages[-1].role if request.messages else None,
+                continue_final_message=request.continue_final_message,
+            )
+        ):
+            return False
+
         if self.reasoning_parser == "iquest_q1":
             return IQuestQ1ReasoningDetector.thinking_enabled(
                 request.chat_template_kwargs or {}
