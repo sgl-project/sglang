@@ -1174,7 +1174,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         )
 
         if ret.forward_mode.is_idle():
-            ret.positions = torch.empty((0,), dtype=torch.int64, device=device)
+            if (
+                ret.ragged_verify_layout is not None
+                and ret.spec_info is not None
+                and getattr(ret.spec_info, "positions", None) is not None
+            ):
+                ret.positions = ret.spec_info.positions
+            else:
+                ret.positions = torch.empty((0,), dtype=torch.int64, device=device)
             if model_runner.model_config.model_is_mrope:
                 # DP padding can turn an idle rank into a target verify batch.
                 ret.mrope_positions = ret.positions.unsqueeze(0).expand(3, -1)
@@ -1378,7 +1385,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             ).to(batch.device, non_blocking=True)
 
     def _init_num_token_non_padded(self, *, device, is_draft_worker: bool) -> None:
-        if self.input_ids is not None:
+        if self.forward_mode.is_idle():
+            # An idle rank's ragged verify placeholders are padding, not tokens.
+            num_tokens = 0
+        elif self.input_ids is not None:
             num_tokens = len(self.input_ids)
         elif (
             is_draft_worker

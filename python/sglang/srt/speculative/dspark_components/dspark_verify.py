@@ -44,7 +44,8 @@ from sglang.srt.managers.overlap_utils import (
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -250,17 +251,14 @@ class TargetVerifyExecutor:
         if self.verify_epilogue is not None:
             self.verify_epilogue.sim_seed_buf.fill_(self._simulated_bonus_seed)
 
-    def run_idle_participation(
+    def _build_idle_verify_batch(
         self,
         *,
         batch: ScheduleBatch,
         idle_layout: Optional[RaggedVerifyLayout],
-    ) -> None:
-        """Run a dummy target-verify forward so an idle DP rank joins the
-        token-keyed collective ops of the busy ranks' verify step."""
+        defer_metadata_init: bool = False,
+    ) -> tuple[ForwardBatch, bool]:
         device = self.model_runner.device
-        if self.verify_epilogue is not None:
-            self.verify_epilogue.begin_step(None, armed=False)
         num_dummy_tokens = (
             idle_layout.graph_num_tokens if idle_layout is not None else 0
         )
@@ -275,26 +273,47 @@ class TargetVerifyExecutor:
             custom_mask=None,
             capture_hidden_mode=CaptureHiddenMode.FULL,
             ragged_verify_layout=idle_layout,
+            live_seq_lens_cpu=batch.seq_lens_cpu,
         )
+        input_ids_backup = batch.input_ids
+        spec_info_backup = batch.spec_info
+        out_cache_loc_backup = batch.out_cache_loc
         batch.out_cache_loc = torch.zeros(
             (num_dummy_tokens,), dtype=torch.int64, device=device
         )
-        if idle_layout is not None:
-            num_dummy_slots = int(idle_layout.verify_lens.numel())
-            batch.seq_lens = torch.ones(
-                (num_dummy_slots,), dtype=torch.int64, device=device
+        try:
+            return verify_input.prepare_for_verify(
+                batch,
+                self.target_worker,
+                defer_metadata_init=defer_metadata_init,
             )
-            batch.req_pool_indices = torch.zeros(
-                (num_dummy_slots,), dtype=torch.int64, device=device
-            )
-            batch.seq_lens_cpu = torch.ones((num_dummy_slots,), dtype=torch.int64)
-            batch.seq_lens_sum = num_dummy_slots
-            batch.forward_mode = ForwardMode.TARGET_VERIFY
-        verify_input.live_seq_lens_cpu = batch.seq_lens_cpu
-        verify_forward_batch, _ = verify_input.prepare_for_verify(
-            batch, self.target_worker
+        finally:
+            batch.input_ids = input_ids_backup
+            batch.spec_info = spec_info_backup
+            batch.out_cache_loc = out_cache_loc_backup
+
+    def run_idle_participation(
+        self,
+        *,
+        batch: ScheduleBatch,
+        idle_layout: Optional[RaggedVerifyLayout],
+    ) -> None:
+        """Run a dummy target-verify forward so an idle DP rank joins the
+        token-keyed collective ops of the busy ranks' verify step."""
+        if self.verify_epilogue is not None:
+            self.verify_epilogue.begin_step(None, armed=False)
+        verify_forward_batch, can_run_cuda_graph = self._build_idle_verify_batch(
+            batch=batch,
+            idle_layout=idle_layout,
         )
-        if not _is_npu:
+        if idle_layout is not None and not can_run_cuda_graph:
+            # Eager fallback pads from zero rows in prepare_mlp_sync_batch.
+            verify_forward_batch, _ = self._build_idle_verify_batch(
+                batch=batch,
+                idle_layout=None,
+                defer_metadata_init=True,
+            )
+        if can_run_cuda_graph and not _is_npu:
             verify_forward_batch.mark_forward_metadata_ready()
         self.target_worker.forward_batch_generation(
             batch=None,
