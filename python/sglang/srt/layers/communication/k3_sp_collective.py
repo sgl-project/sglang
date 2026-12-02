@@ -78,7 +78,7 @@ def _init_state() -> Optional[_State]:
     if (
         device_sm in (100, 103)
         and group.world_size in _SUPPORTED_WORLD_SIZES
-        and a2a in ("megamoe", "deepep")
+        and (a2a in ("megamoe", "deepep") or get_parallel().dwdp_size > 1)
     ):
         # pull barriers only; any request gets at least one semaphore per SM
         lease = request_group_workspace(

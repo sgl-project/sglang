@@ -146,9 +146,9 @@ def attn_tp_gather(tensor: torch.Tensor, *, owned: bool = False) -> torch.Tensor
     the local DP buffer, or in a buffer of its own for an output that
     outlives the next use of that buffer (``owned``)."""
     parallel = get_parallel()
-    if owned or batches_are_unpadded():
+    if owned or batches_are_unpadded() or parallel.dwdp_size > 1:
         # MLP sync, which sizes the local DP buffer for a batch, does not run
-        # for an unpadded one.
+        # for an unpadded one or under DWDP (SGLANG_SCHEDULER_SKIP_ALL_GATHER).
         gathered = tensor.new_empty(
             (tensor.shape[0] * parallel.attn_tp_size, tensor.shape[-1])
         )

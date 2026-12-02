@@ -2194,6 +2194,27 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             self._forward_num_tokens()
         )
 
+        parallel = get_parallel()
+        if (
+            parallel.dwdp_size > 1
+            and parallel.attn_tp_size > 1
+            and self.input_ids is not None
+        ):
+            # Hybrid EP x DWDP skips MLP sync (SGLANG_SCHEDULER_SKIP_ALL_GATHER)
+            # while running SP-MoE over attn_tp_size, so align the local batch
+            # rows to a multiple of attn_tp_size before reduce-scatter.
+            tokens = self.input_ids.shape[0]
+            tokens_padded = ceil_align(tokens, parallel.attn_tp_size)
+            if tokens_padded != tokens:
+                self._original_batch_size = self.batch_size
+                bs = self.batch_size
+                if self.forward_mode.is_decode():
+                    bs = self.batch_size = tokens_padded
+                elif self.forward_mode.is_extend():
+                    self.extend_num_tokens = tokens_padded
+                self._pad_inputs_to_size(model_runner, tokens_padded, bs)
+            return
+
         attn_tp_context = get_attn_tp_context()
         input_scattered = attn_tp_context.use_input_scattered(self)
         if not input_scattered:

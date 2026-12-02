@@ -348,7 +348,15 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
             cfg.tp_size // cfg.attn_dp_size // cfg.attn_cp_size,
             1,
         )
-        local_chunked_prefill_size = cfg.chunked_prefill_size
+        if kimi and cfg.dwdp_size > 1 and token_alignment > 1:
+            # Hybrid EP x DWDP runs SP-MoE over each rank's 1/attn_tp_size slice
+            # of the DP-rank chunked prefill budget.
+            local_chunked_prefill_size = (
+                cfg.chunked_prefill_size + token_alignment - 1
+            ) // token_alignment
+            token_alignment = 1
+        else:
+            local_chunked_prefill_size = cfg.chunked_prefill_size
     elif kimi and cfg.tp_size // cfg.attn_cp_size > 1:
         token_partition_size = cfg.tp_size // cfg.attn_cp_size
         token_partition_name = "attn_tp_size (SP-MoE rows)"

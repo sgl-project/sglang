@@ -2277,8 +2277,8 @@ class ModelRunner:
 
             if (
                 forward_batch.global_num_tokens_cpu is not None
-                and self.pp_group.is_last_rank
-            ):
+                or forward_batch._original_num_tokens is not None
+            ) and self.pp_group.is_last_rank:
                 forward_batch.post_forward_mlp_sync_batch(ret)
 
             return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)

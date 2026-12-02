@@ -38,10 +38,23 @@ _EXPERT_SCALE_NAMES = (
 )
 
 
+class _DwdpSubgroup:
+    """Lightweight (cpu_group, device_group) pair for a hybrid EP x DWDP subgroup."""
+
+    def __init__(self, cpu_group: dist.ProcessGroup, device_group: dist.ProcessGroup):
+        self.cpu_group = cpu_group
+        self.device_group = device_group
+
+
 class DwdpManager:
     def __init__(self, server_args: ServerArgs):
-        self.dwdp_size = get_parallel().dwdp_size
-        self.dwdp_rank = get_parallel().tp_rank
+        parallel = get_parallel()
+        self.dwdp_size = parallel.dwdp_size
+        self.local_ep_size = parallel.tp_size // self.dwdp_size
+        self.local_ep_rank = parallel.attn_tp_rank
+        self.dwdp_rank = (
+            parallel.attn_dp_rank if self.local_ep_size > 1 else parallel.tp_rank
+        )
         self.device_id = torch.cuda.current_device()
         self.layout: Optional[DwdpExpertLayout] = None
 
@@ -66,19 +79,21 @@ class DwdpManager:
                 f"DWDP requires a uniform routed expert count across MoE layers, "
                 f"got {sorted(expert_counts)}"
             )
-        num_routed = expert_counts.pop()
-        if num_routed % self.dwdp_size != 0:
+        num_routed_global = expert_counts.pop()
+        if num_routed_global % (self.dwdp_size * self.local_ep_size) != 0:
             raise ValueError(
-                f"DWDP requires num_routed_experts ({num_routed}) to be divisible "
-                f"by dwdp_size ({self.dwdp_size})"
+                f"DWDP requires num_routed_experts ({num_routed_global}) to be divisible "
+                f"by dwdp_size * local_ep_size ({self.dwdp_size} * {self.local_ep_size})"
             )
+        num_routed = num_routed_global // self.local_ep_size
         self.layout = DwdpExpertLayout(
             num_routed_experts=num_routed,
             dwdp_size=self.dwdp_size,
             dwdp_rank=self.dwdp_rank,
         )
         logger.info(
-            f"DWDP layout: {self.layout.num_routed_experts} experts, "
+            f"DWDP layout: {self.layout.num_routed_experts} experts/group "
+            f"(global={num_routed_global}, local_ep={self.local_ep_rank}/{self.local_ep_size}), "
             f"local [{self.layout.local_expert_start}, {self.layout.local_expert_end}), "
             f"prefetch_per_peer={self.layout.num_prefetch_experts}"
         )
@@ -103,7 +118,24 @@ class DwdpManager:
             local_params, self.layout.num_routed_experts
         )
 
-        group = get_parallel().tp_group
+        parallel = get_parallel()
+        if self.local_ep_size > 1:
+            from sglang.srt.layers.communication.kda_dwdp.layout import (
+                shard_group_layout,
+            )
+
+            tp_group = parallel.tp_group
+            members_list, my_idx, _ = shard_group_layout(
+                list(tp_group.ranks),
+                self.local_ep_size,
+                self.dwdp_size,
+                tp_group.rank_in_group,
+            )
+            cpu_groups = [dist.new_group(m, backend="gloo") for m in members_list]
+            dev_groups = [dist.new_group(m, backend="nccl") for m in members_list]
+            group = _DwdpSubgroup(cpu_groups[my_idx], dev_groups[my_idx])
+        else:
+            group = parallel.tp_group
         transport = DWDPTransport.create(
             layer_weight_specs=layer_weight_specs,
             local_params=local_params,
@@ -139,8 +171,19 @@ class DwdpManager:
                 {
                     name: weight_buffer.get_full_tensor(li, name)
                     for name in weight_buffer.weight_names(li)
-                }
+                },
+                local_ep_size=self.local_ep_size,
+                local_ep_rank=self.local_ep_rank,
             )
+            if experts._mega_moe_weights_built:
+                experts.mega_l1_weights = (
+                    experts.w13_weight.data,
+                    experts.w13_weight_scale.data,
+                )
+                experts.mega_l2_weights = (
+                    experts.w2_weight.data,
+                    experts.w2_weight_scale.data,
+                )
         self._allgather_small_params(moe_layers, group, exclude=prefetched_names)
 
         # Now that layer.num_local_experts == num_routed and weights point to full

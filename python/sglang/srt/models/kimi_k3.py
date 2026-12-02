@@ -1033,8 +1033,16 @@ class KimiK3MoE(nn.Module):
             _mega_moe_mma_type,
         )
 
+        parallel = get_parallel()
+        # Hybrid EP x DWDP runs MegaMoE strictly within the intra-DP attn_tp
+        # subgroup (each DP replica executes independently without cross-DP sync).
+        ep_group = (
+            parallel.attn_tp_group.device_group
+            if parallel.dwdp_size > 1 and parallel.attn_tp_size > 1
+            else parallel.moe_ep_group.device_group
+        )
         return _get_mega_moe_symm_buffer(
-            get_parallel().moe_ep_group.device_group,
+            ep_group,
             num_experts=self.experts.num_experts,
             num_max_tokens_per_rank=(
                 envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
@@ -1133,6 +1141,16 @@ class KimiK3MoE(nn.Module):
             dtype=torch.bfloat16,
             device=routed_input.device,
         )
+        from sglang.srt.layers.moe.dwdp import get_global_dwdp_manager
+
+        dwdp_mgr = get_global_dwdp_manager()
+        if dwdp_mgr is not None:
+            dwdp_mgr.wait_prefetch(self.layer_idx)
+        global_tokens_hint = (
+            num_tokens * buf.group.size()
+            if get_parallel().dwdp_size > 1
+            else _mega_moe_global_tokens_hint(buf)
+        )
         with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
             deep_gemm.fp8_fp4_mega_moe(
                 y,
@@ -1142,8 +1160,10 @@ class KimiK3MoE(nn.Module):
                 recipe=(1, 1, 32),
                 activation="situ",
                 fast_math=True,
-                global_num_tokens=_mega_moe_global_tokens_hint(buf),
+                global_num_tokens=global_tokens_hint,
             )
+        if dwdp_mgr is not None:
+            dwdp_mgr.record_compute_and_prefetch_next(self.layer_idx)
         y = y[:num_tokens]
         # fp8xfp4: the pre-dispatch routes rows past valid_token_count to -1 and
         # the combine writes zeros for a row with no route, so only mxf4 masks.
@@ -1377,6 +1397,132 @@ class KimiK3MoE(nn.Module):
             and not is_in_tc_piecewise_cuda_graph()
         )
 
+    def _forward_hybrid_dwdp_sp(
+        self,
+        hidden_states: torch.Tensor,
+        prefix_sum: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Native SP-MoE path for hybrid EP x DWDP without MegaMoE.
+
+        Receives and returns this rank's ``1 / attn_tp_size`` token shard
+        (``[chunk, H]``) from ``ffn_boundary`` / ``k3_sp_collective``:
+        replicated DWDP shared experts overlap on ``alt_stream`` while front
+        GEMMs, latent/top-k all-gather, local-EP routed experts, and latent
+        reduce-scatter execute on the main stream.
+        """
+        from sglang.srt.layers.moe.topk import (
+            StandardTopKOutput,
+            StandardTopKOutputPacked,
+        )
+
+        parallel = get_parallel()
+        group = parallel.attn_tp_group
+        tp_size = parallel.attn_tp_size
+
+        chunk = hidden_states.shape[0]
+        if chunk == 0:
+            return hidden_states if prefix_sum is None else hidden_states + prefix_sum
+        m_pad = chunk * tp_size
+        local_x = hidden_states
+
+        main_stream = torch.cuda.current_stream()
+        local_shared = None
+        use_alt = self.shared_experts is not None and self.alt_stream is not None
+        if use_alt:
+            self.alt_stream.wait_stream(main_stream)
+            local_x.record_stream(self.alt_stream)
+            with torch.cuda.stream(self.alt_stream):
+                local_shared = self.shared_experts(local_x)
+        elif self.shared_experts is not None:
+            local_shared = self.shared_experts(local_x)
+
+        local_logits = self.gate(local_x)
+        local_topk = self.topk(local_x, local_logits)
+        local_routed, _ = self.routed_expert_down_proj(local_x)
+
+        routed_pad = local_routed.new_empty((m_pad, local_routed.shape[1]))
+        group.all_gather_into_tensor(routed_pad, local_routed.contiguous())
+
+        k = local_topk.topk_ids.shape[1]
+        is_packed = isinstance(local_topk, StandardTopKOutputPacked)
+        can_pack_4b = (
+            local_topk.topk_ids.element_size() == 4
+            and local_topk.topk_weights.element_size() == 4
+            and (not is_packed or local_topk.packed_topk_ids.element_size() == 4)
+        )
+        if can_pack_4b:
+            parts = [
+                local_topk.topk_ids.contiguous().view(torch.int32),
+                local_topk.topk_weights.contiguous().view(torch.int32),
+            ]
+            if is_packed:
+                parts.append(local_topk.packed_topk_ids.contiguous().view(torch.int32))
+            local_tk = torch.cat(parts, dim=1)
+            full_tk = local_tk.new_empty((m_pad, local_tk.shape[1]))
+            group.all_gather_into_tensor(full_tk, local_tk)
+            full_ids = full_tk[:, :k].contiguous().view(local_topk.topk_ids.dtype)
+            full_weights = (
+                full_tk[:, k : 2 * k].contiguous().view(local_topk.topk_weights.dtype)
+            )
+            if is_packed:
+                full_packed = (
+                    full_tk[:, 2 * k :]
+                    .contiguous()
+                    .view(local_topk.packed_topk_ids.dtype)
+                )
+                full_topk = StandardTopKOutputPacked(
+                    topk_weights=full_weights,
+                    topk_ids=full_ids,
+                    router_logits=local_logits,
+                    packed_topk_ids=full_packed,
+                )
+            else:
+                full_topk = StandardTopKOutput(
+                    topk_weights=full_weights,
+                    topk_ids=full_ids,
+                    router_logits=local_logits,
+                )
+        else:
+            full_ids = local_topk.topk_ids.new_empty((m_pad, k))
+            group.all_gather_into_tensor(full_ids, local_topk.topk_ids.contiguous())
+            full_weights = local_topk.topk_weights.new_empty((m_pad, k))
+            group.all_gather_into_tensor(
+                full_weights, local_topk.topk_weights.contiguous()
+            )
+            if is_packed:
+                full_packed = local_topk.packed_topk_ids.new_empty((m_pad, k))
+                group.all_gather_into_tensor(
+                    full_packed, local_topk.packed_topk_ids.contiguous()
+                )
+                full_topk = StandardTopKOutputPacked(
+                    topk_weights=full_weights,
+                    topk_ids=full_ids,
+                    router_logits=local_logits,
+                    packed_topk_ids=full_packed,
+                )
+            else:
+                full_topk = StandardTopKOutput(
+                    topk_weights=full_weights,
+                    topk_ids=full_ids,
+                    router_logits=local_logits,
+                )
+
+        expert_out = self.experts(routed_pad, full_topk)
+
+        local_latent = expert_out.new_empty((chunk, expert_out.shape[1]))
+        group.reduce_scatter_tensor(local_latent, expert_out.contiguous())
+        local_latent = self._latent_norm(local_latent)
+        local_out, _ = self.routed_expert_up_proj(local_latent)
+
+        if use_alt:
+            main_stream.wait_stream(self.alt_stream)
+            local_shared.record_stream(main_stream)
+        if local_shared is not None:
+            local_out = _add3(local_out, local_shared, prefix_sum)
+        elif prefix_sum is not None:
+            local_out = local_out + prefix_sum
+        return local_out
+
     def _forward_unfused(
         self,
         hidden_states: torch.Tensor,
@@ -1386,6 +1532,14 @@ class KimiK3MoE(nn.Module):
     ) -> torch.Tensor:
         """Front section with three separate GEMMs, each reading
         hidden_states: shared-expert MLP, router gate, latent down-proj."""
+        parallel = get_parallel()
+        if (
+            self.use_latent_moe
+            and parallel.dwdp_size > 1
+            and parallel.attn_tp_size > 1
+            and not self._use_mega_moe
+        ):
+            return self._forward_hybrid_dwdp_sp(hidden_states, prefix_sum=prefix_sum)
         # Shared experts on original hidden_states; under SBO they go to the
         # side stream, joined at the tail. CUDA issues this after the front so
         # they overlap the routed a2a rather than the front GEMMs; NPU starts
@@ -3085,8 +3239,10 @@ def _is_moe_layer(config: KimiLinearConfig, layer_idx: int) -> bool:
 
 def _shards_moe_rows() -> bool:
     """Whether an MoE layer runs on its attention-TP token shard (SP-MoE): an
-    EP a2a backend with attention TP."""
-    return _uses_ep_a2a() and get_parallel().attn_tp_group.world_size > 1
+    EP a2a backend or hybrid EP x DWDP with attention TP."""
+    return (
+        _uses_ep_a2a() or get_parallel().dwdp_size > 1
+    ) and get_parallel().attn_tp_group.world_size > 1
 
 
 def _fuses_attn_all_reduce(config: KimiLinearConfig) -> bool:
@@ -3340,7 +3496,9 @@ class KimiK3DecoderLayer(nn.Module):
         # Only drain in-flight DWDP gathers before MLP when the layer actually runs
         # NVLink EP all-to-all; dense MLP layers (layer 0) and non-a2a configs let
         # gathers overlap through MLP.
-        self._kda_dwdp_drain_before_mlp = self._is_moe_layer and _uses_ep_a2a()
+        self._kda_dwdp_drain_before_mlp = (
+            self._is_moe_layer and _uses_ep_a2a() and get_parallel().dwdp_size <= 1
+        )
         self._declare_stages(config, layer_idx, attn_bank)
 
     def _declare_stages(self, config, layer_idx, attn_bank):

@@ -460,7 +460,16 @@ class FusedMoE(torch.nn.Module):
             )
         else:
             storage_ep_size = self.moe_ep_size
-            self._expert_storage_rank = self.moe_ep_rank
+            parallel = get_parallel()
+            if parallel.dwdp_size > 1 and parallel.tp_size > parallel.dwdp_size:
+                # Hybrid EP x DWDP: ranks with the same intra-DP attn_tp_rank
+                # across dwdp_size DP replicas hold a contiguous expert range so
+                # each DP replica gathers a contiguous local EP partition.
+                self._expert_storage_rank = (
+                    parallel.attn_tp_rank * parallel.dwdp_size + parallel.attn_dp_rank
+                )
+            else:
+                self._expert_storage_rank = self.moe_ep_rank
         assert self._num_global_routed % storage_ep_size == 0
         self._num_local_routed = self._num_global_routed // storage_ep_size
         self.num_local_experts = self._num_local_routed + num_fused_shared_experts
@@ -710,22 +719,26 @@ class FusedMoE(torch.nn.Module):
     def num_global_routed_experts(self) -> int:
         return self._num_global_routed
 
-    def bind_full_expert_weights(self, weights: Dict[str, torch.Tensor]) -> None:
+    def bind_full_expert_weights(
+        self,
+        weights: Dict[str, torch.Tensor],
+        *,
+        local_ep_size: int = 1,
+        local_ep_rank: int = 0,
+    ) -> None:
         """Rebind this layer's expert weight tensors to externally provided
-        full [num_experts, ...] tensors and collapse its EP view to a single
-        rank that owns every routed expert (ep_size=1, no expert remapping).
-
-        Callers are weight-replication schemes that materialize all expert
-        weights locally after load time (e.g. DWDP's composite-VA prefetch).
+        full-per-DWDP-group tensors and set its EP view to the intra-DP
+        ``(local_ep_size, local_ep_rank)`` partition (default ``(1, 0)`` for
+        full-model DWDP where every rank owns every routed expert).
         """
-        self.moe_ep_size = 1
-        self.moe_ep_rank = 0
-        self._num_local_routed = self._num_global_routed
-        self.num_local_experts = self.num_experts
+        self.moe_ep_size = local_ep_size
+        self.moe_ep_rank = local_ep_rank
+        self._num_local_routed = self._num_global_routed // local_ep_size
+        self.num_local_experts = self.num_experts // local_ep_size
         self.moe_runner_config.num_local_experts = self.num_local_experts
 
-        self.dispatcher.moe_ep_size = 1
-        self.dispatcher.moe_ep_rank = 0
+        self.dispatcher.moe_ep_size = local_ep_size
+        self.dispatcher.moe_ep_rank = local_ep_rank
         self.dispatcher.num_local_experts = self.num_local_experts
         self.dispatcher.num_local_routed_experts = self._num_local_routed
         self.dispatcher.local_expert_mapping = None

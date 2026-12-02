@@ -502,9 +502,10 @@ def handle_dwdp(server_args: Any):
     assert cfg.dwdp_size >= 2, (
         f"dwdp_size must be >= 2 when enabled, got {cfg.dwdp_size}"
     )
-    assert cfg.dwdp_size == cfg.tp_size, (
-        f"dwdp_size ({cfg.dwdp_size}) must equal tp_size ({cfg.tp_size})"
+    assert cfg.tp_size % cfg.dwdp_size == 0, (
+        f"dwdp_size ({cfg.dwdp_size}) must divide tp_size ({cfg.tp_size})"
     )
+    local_ep_size = cfg.tp_size // cfg.dwdp_size
     assert cfg.disaggregation_mode in (
         "null",
         "prefill",
@@ -541,26 +542,29 @@ def handle_dwdp(server_args: Any):
         "_handle_dwdp",
         enable_dp_lm_head=True,
     )
+    if local_ep_size == 1:
+        declare_resolution(
+            server_args,
+            "_handle_dwdp",
+            moe_dense_tp_size=1,
+        )
     declare_resolution(
         server_args,
         "_handle_dwdp",
-        moe_dense_tp_size=1,
-    )
-    declare_resolution(
-        server_args,
-        "_handle_dwdp",
-        ep_size=cfg.dwdp_size,
+        ep_size=cfg.tp_size,
     )
     declare_resolution(
         server_args,
         "_handle_dwdp",
         moe_dp_size=1,
     )
-    declare_resolution(
-        server_args,
-        "_handle_dwdp",
-        moe_a2a_backend="none",
-    )
+    use_local_megamoe = local_ep_size > 1 and cfg.moe_a2a_backend == "megamoe"
+    if not use_local_megamoe:
+        declare_resolution(
+            server_args,
+            "_handle_dwdp",
+            moe_a2a_backend="none",
+        )
 
     envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.set(True)
 
@@ -571,9 +575,9 @@ def handle_dwdp(server_args: Any):
     )
 
     logger.info(
-        f"DWDP enabled: dwdp_size={cfg.dwdp_size}, "
-        f"auto-forced attn_dp_size={cfg.attn_dp_size}, ep_size={cfg.dwdp_size}, "
-        f"moe_dense_tp_size=1, moe_a2a_backend=none, "
+        f"DWDP enabled: dwdp_size={cfg.dwdp_size}, local_ep_size={local_ep_size}, "
+        f"auto-forced attn_dp_size={cfg.attn_dp_size}, ep_size={cfg.tp_size}, "
+        f"moe_a2a_backend={'megamoe' if use_local_megamoe else 'none'}, "
         f"dp_attention_local_control_broadcast=True, "
         f"enable_dp_lm_head=True, SCHEDULER_SKIP_ALL_GATHER=True, "
         f"disable_cuda_graph=True"

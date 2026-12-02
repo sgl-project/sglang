@@ -259,6 +259,8 @@ def cal_padded_tokens(forward_batch: "ForwardBatch"):
             get_parallel().attn_cp_rank
         ]
 
+    if forward_batch.global_num_tokens_cpu is None:
+        return forward_batch.input_ids.shape[0]
     global_num_tokens = forward_batch.global_num_tokens_cpu.copy()
     attn_cp_size = get_parallel().attn_cp_size
     # Non-CP forwards (including speculative forwards) use attention-TP padding
@@ -280,11 +282,18 @@ def cal_padded_tokens(forward_batch: "ForwardBatch"):
 
 def dsa_cache_seqlens_may_be_padded(forward_batch: "ForwardBatch") -> bool:
     """Whether pad_dsa_cache_seqlens may append zero-length metadata rows: the
-    interleave CP physical shard or the DP / MLP-sync padded token count."""
-    attn_cp_size = get_parallel().attn_cp_size
+    interleave CP physical shard, the DP / MLP-sync padded token count, or
+    hybrid EP x DWDP's attn_tp-aligned token count."""
+    parallel = get_parallel()
+    attn_cp_size = parallel.attn_cp_size
     needs_cp_pad = attn_cp_size > 1 and can_dsa_prefill_cp_interleave(forward_batch)
     needs_dp_pad = forward_batch.global_num_tokens_cpu is not None
-    return needs_cp_pad or needs_dp_pad
+    needs_dwdp_pad = (
+        parallel.dwdp_size > 1
+        and parallel.attn_tp_size > 1
+        and forward_batch._original_num_tokens is not None
+    )
+    return needs_cp_pad or needs_dp_pad or needs_dwdp_pad
 
 
 def pad_dsa_cache_seqlens(forward_batch: "ForwardBatch", dsa_cache_seqlens):
