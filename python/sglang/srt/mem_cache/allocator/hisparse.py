@@ -477,6 +477,18 @@ class DeepSeekV4HiSparseTokenToKVPoolAllocator(HiSparseAllocatorBase):
     def swa_available_size(self):
         return self.logical_attn_allocator.swa_available_size()
 
+    def check_decode_capacity(
+        self, *, num_tokens: int, tree_cache, requests=None, spec_algorithm=None
+    ) -> bool:
+        # Decode reuses each request's reserved C4 device buffer. The wrapped
+        # logical allocator handles any additional pages.
+        return self.logical_attn_allocator.check_decode_capacity(
+            num_tokens=num_tokens,
+            tree_cache=tree_cache,
+            requests=requests,
+            spec_algorithm=spec_algorithm,
+        )
+
     def window_pool_names(self):
         return self.logical_attn_allocator.window_pool_names()
 
