@@ -91,6 +91,12 @@ def _fa4_draft_reads_kv_dtype(
     )
 
 
+def mxfp8_kv_via_bf16(*, platform) -> bool:
+    """SM90 and SM120 lack the tcgen05 block-scaled operands of the FA4 MXFP8
+    path: prefill reads a BF16 copy of an MXFP8 cache, decode dequantizes inline."""
+    return platform.is_sm90 or platform.is_sm120
+
+
 def configure_kv_cache_dtype(
     *,
     server_args_kv_cache_dtype: str,
