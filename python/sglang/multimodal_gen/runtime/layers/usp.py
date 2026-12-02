@@ -9,7 +9,14 @@ import torch
 import torch.distributed as dist
 from torch.distributed.tensor.experimental._attention import _cp_options
 
-from sglang.kernels.ops.diffusion import pack_qkv_destination_major, usp_merge_heads
+from sglang.kernels.ops.diffusion import (
+    can_use_pack_qkv_norm_rope,
+    can_use_pack_qkv_rownorm_rope,
+    pack_qkv_destination_major,
+    pack_qkv_norm_rope_destination_major,
+    pack_qkv_rownorm_rope_destination_major,
+    usp_merge_heads,
+)
 from sglang.multimodal_gen.runtime.distributed.device_communicators import (
     flashinfer_ulysses,
 )
@@ -627,6 +634,160 @@ def _usp_input_all_to_all_qkv(
             .view(b, world_size * s_local, h_local, 3 * d)
         )
     q, k, v = packed.split(d, dim=-1)
+    # Copy out before the staging buffer is recycled by the next collective.
+    return q.contiguous(), k.contiguous(), v.contiguous()
+
+
+def can_exchange_qkv_norm_rope(
+    segments,
+    rope: torch.Tensor,
+    *,
+    padded_heads: int | None = None,
+    batch_size: int = 1,
+) -> bool:
+    """Whether ``ulysses_exchange_qkv_norm_rope`` can serve these inputs."""
+    world_size = get_ulysses_parallel_world_size()
+    return (
+        world_size > 1
+        and rope.shape[0] % batch_size == 0
+        and can_use_pack_qkv_norm_rope(segments, rope, world_size, padded_heads)
+    )
+
+
+def ulysses_exchange_qkv_norm_rope(
+    segments,
+    rope: torch.Tensor,
+    eps: float,
+    *,
+    padded_heads: int | None = None,
+    batch_size: int = 1,
+    round_norm_before_rope: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Ulysses input exchange that applies Q/K RMSNorm + RoPE while packing.
+
+    ``segments``, ``rope``, ``padded_heads`` and ``round_norm_before_rope`` are as in
+    ``pack_qkv_norm_rope_destination_major``, with the rows of all segments
+    covering ``batch_size`` sequences batch-major. Returns
+    ``[b, s_global, h_local, 128]`` Q/K/V like ``_usp_input_all_to_all_qkv`` on
+    the normalized and rotated inputs. Callers check the inputs with
+    ``can_exchange_qkv_norm_rope`` first.
+    """
+    if not can_exchange_qkv_norm_rope(
+        segments, rope, padded_heads=padded_heads, batch_size=batch_size
+    ):
+        raise ValueError("invalid input for ulysses_exchange_qkv_norm_rope")
+    world_size = get_ulysses_parallel_world_size()
+    first = segments[0][0]
+    rows, head_size = rope.shape[0], first.shape[-1]
+    global_heads = first.shape[1] if padded_heads is None else padded_heads
+    h_local = global_heads // world_size
+    packed = pack_qkv_norm_rope_destination_major(
+        segments,
+        rope,
+        eps,
+        world_size,
+        padded_heads=padded_heads,
+        round_norm_before_rope=round_norm_before_rope,
+        out=_a2a_staging_buffer(
+            "usp_packed_qkv_src",
+            (world_size, rows, h_local, 3 * head_size),
+            first.dtype,
+            first.device,
+        ),
+    )
+    return _exchange_packed_qkv(
+        packed,
+        batch_size=batch_size,
+    )
+
+
+def can_exchange_qkv_rownorm_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    rope: torch.Tensor,
+    *,
+    batch_size: int = 1,
+) -> bool:
+    """Whether ``ulysses_exchange_qkv_rownorm_rope`` can serve these inputs."""
+    world_size = get_ulysses_parallel_world_size()
+    return (
+        world_size > 1
+        and q.shape[0] % batch_size == 0
+        and can_use_pack_qkv_rownorm_rope(q, k, v, q_weight, k_weight, rope, world_size)
+    )
+
+
+def ulysses_exchange_qkv_rownorm_rope(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    rope: torch.Tensor,
+    eps: float,
+    *,
+    batch_size: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``ulysses_exchange_qkv_norm_rope`` with the RMSNorm spanning all heads.
+
+    Arguments are as in ``pack_qkv_rownorm_rope_destination_major``, with the
+    rows covering ``batch_size`` sequences batch-major. Callers check the inputs
+    with ``can_exchange_qkv_rownorm_rope`` first.
+    """
+    if not can_exchange_qkv_rownorm_rope(
+        q, k, v, q_weight, k_weight, rope, batch_size=batch_size
+    ):
+        raise ValueError("invalid input for ulysses_exchange_qkv_rownorm_rope")
+    world_size = get_ulysses_parallel_world_size()
+    rows, heads, head_size = q.shape
+    packed = pack_qkv_rownorm_rope_destination_major(
+        q,
+        k,
+        v,
+        q_weight,
+        k_weight,
+        rope,
+        eps,
+        world_size,
+        out=_a2a_staging_buffer(
+            "usp_packed_qkv_src",
+            (world_size, rows, heads // world_size, 3 * head_size),
+            q.dtype,
+            q.device,
+        ),
+    )
+    return _exchange_packed_qkv(
+        packed,
+        batch_size=batch_size,
+    )
+
+
+def _exchange_packed_qkv(
+    packed: torch.Tensor, *, batch_size: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """All-to-all of a destination-major ``[world, rows, h_local, 3 * d]`` pack.
+
+    Returns ``[b, s_global, h_local, d]`` Q/K/V, ``rows`` covering ``batch_size``
+    sequences batch-major.
+    """
+    world_size, rows, h_local, packed_width = packed.shape
+    head_size = packed_width // 3
+    packed = _usp_all_to_all_single(packed, role="usp_packed_qkv_recv")
+    s_local = rows // batch_size
+    if batch_size == 1:
+        # Rank j's rows arrive at offset j * rows, so this view is sequence-major.
+        packed = packed.view(1, world_size * rows, h_local, 3 * head_size)
+    else:
+        packed = (
+            packed.view(world_size, batch_size, s_local, h_local, 3 * head_size)
+            .permute(1, 0, 2, 3, 4)
+            .contiguous()
+            .view(batch_size, world_size * s_local, h_local, 3 * head_size)
+        )
+    q, k, v = packed.split(head_size, dim=-1)
     # Copy out before the staging buffer is recycled by the next collective.
     return q.contiguous(), k.contiguous(), v.contiguous()
 
