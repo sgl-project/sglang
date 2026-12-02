@@ -967,13 +967,13 @@ def post_experts_output_is_complete(*, is_tp_path: bool) -> bool:
         # hang the collective.
         return True
     a2a = get_moe_a2a_backend()
-    # The flashinfer and pplx combines, and the megamoe kernel's internal
-    # combine, sum each token's expert outputs back to its source rank.
+    # The flashinfer, pplx and MSCCL++ combines, and the megamoe kernel's
+    # internal combine, sum each token's expert outputs back to its source rank.
     return (
         a2a.is_flashinfer()
         or a2a.is_pplx()
         or a2a.is_flashinfer_megamoe()
-        or get_moe_a2a_backend().is_mscclpp()
+        or a2a.is_mscclpp()
     )
 
 

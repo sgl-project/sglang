@@ -251,6 +251,7 @@ class Glm4MoeLiteSparseMoeBlock(nn.Module):
                 parallel_group="replicated"
                 if get_moe_a2a_backend().is_deepep()
                 or get_moe_a2a_backend().is_mooncake()
+                or get_moe_a2a_backend().is_mscclpp()
                 or should_use_flashinfer_cutlass_moe_fp4_allgather()
                 else "tp",
             )

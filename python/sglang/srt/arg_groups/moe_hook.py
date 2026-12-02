@@ -285,6 +285,25 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
         )
 
 
+def validate_mscclpp_model(server_args: Any) -> None:
+    architectures = model_config_of(server_args).hf_config.architectures or []
+    # Models whose MSCCL++ path, including replicated shared experts, is validated.
+    validated_architectures = (
+        "Qwen3MoeForCausalLM",
+        "Qwen2MoeForCausalLM",
+        "DeepseekV2ForCausalLM",
+        "DeepseekV3ForCausalLM",
+    )
+    if not any(
+        architecture in validated_architectures for architecture in architectures
+    ):
+        raise ValueError(
+            "MSCCL++ MoE A2A is not validated for model architectures "
+            f"{architectures}. Supported architectures: "
+            f"{sorted(validated_architectures)}."
+        )
+
+
 def validate_ascend_ops_config(view: Any) -> dict:
     """Validate and report the configuration for the Ascend Ops backend."""
     a2a_backend = view.moe_a2a_backend
@@ -462,6 +481,13 @@ def handle_a2a_moe(server_args: Any):
             "--enable-two-batch-overlap and --enable-single-batch-overlap "
             "when using --moe-a2a-backend mscclpp."
         )
+    if a2a_backend == "mscclpp" and cfg.enforce_shared_experts_fusion:
+        raise ValueError(
+            "MSCCL++ MoE does not support fused shared experts. Remove "
+            "--enforce-shared-experts-fusion when using --moe-a2a-backend mscclpp."
+        )
+    if a2a_backend == "mscclpp":
+        validate_mscclpp_model(server_args)
 
     if a2a_backend == "deepep_v2":
         validate_deepep_v2_model_architecture(server_args)

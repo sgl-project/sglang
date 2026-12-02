@@ -1791,6 +1791,10 @@ def _a2a_fusion_adjustments(view: Any) -> dict:
     if view.moe_a2a_backend == "deepep_v2":
         # Fused shared experts are not validated with DeepEP v2.
         return {"disable_shared_experts_fusion": True}
+    if view.moe_a2a_backend == "mscclpp":
+        # The combine output is complete, so shared experts stay unfused and
+        # replicated; every rank adds the full shared output after combine.
+        return {"disable_shared_experts_fusion": True}
     return {}
 
 

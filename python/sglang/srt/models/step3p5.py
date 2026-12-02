@@ -496,6 +496,7 @@ class Step3p5DecoderLayer(nn.Module):
                     or get_moe_a2a_backend().is_ascend_fuseep()
                     or get_moe_a2a_backend().is_flashinfer()
                     or get_moe_a2a_backend().is_flashinfer_megamoe()
+                    or get_moe_a2a_backend().is_mscclpp()
                     or should_use_flashinfer_cutlass_moe_fp4_allgather()
                     else {}
                 ),
