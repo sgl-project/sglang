@@ -48,7 +48,7 @@ from sglang.srt.utils.gauge_histogram import GaugeHistogram
 if TYPE_CHECKING:
     from prometheus_client import Gauge
 
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 logger = logging.getLogger(__name__)
 
