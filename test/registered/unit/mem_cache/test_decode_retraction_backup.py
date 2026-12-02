@@ -69,6 +69,7 @@ class TestDecodeRetractionBackup(CustomTestCase):
     device = "cuda"
 
     def test_retry_reset_returns_each_restored_slot_once(self):
+        """A retried restore drain must not return completed slots or transfers twice."""
         slots = LogicalHostPool(size=2, page_size=1)
         cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
         released_transfers = Mock()
