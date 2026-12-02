@@ -29,7 +29,7 @@ from sglang.srt.managers.overlap_utils import (
     RelayPayload,
     resolve_forward_inputs,
 )
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative import ngram_disaggregation
 from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
