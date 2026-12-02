@@ -30,16 +30,15 @@ def test_cuda_graph_collective_with_capture_only_allocations() -> None:
     from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
         FullCudaGraphBackend,
     )
-    from sglang.srt.runtime_context import get_context
+    from sglang.srt.runtime_context import reset_context
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+    from sglang.test.test_utils import publish_build_topology
 
     rank = int(os.environ["RANK"])
     local_rank = int(os.environ["LOCAL_RANK"])
     world_size = int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(local_rank)
 
-    config_override = get_context().override_server_args(enable_symm_mem=True)
-    config_override.install()
     backend = None
     try:
         set_custom_all_reduce(False)
@@ -50,10 +49,10 @@ def test_cuda_graph_collective_with_capture_only_allocations() -> None:
             distributed_init_method="env://",
             backend="nccl",
         )
-        initialize_model_parallel(
-            tensor_model_parallel_size=world_size,
-            enable_symm_mem=True,
+        publish_build_topology(
+            tp_size=world_size, world_rank=rank, enable_symm_mem=True
         )
+        initialize_model_parallel(enable_symm_mem=True)
         tp_group = get_tp_group()
 
         with use_symmetric_memory(tp_group):
@@ -115,7 +114,7 @@ def test_cuda_graph_collective_with_capture_only_allocations() -> None:
             backend.cleanup()
         destroy_model_parallel()
         destroy_distributed_environment()
-        config_override.restore()
+        reset_context()
 
 
 if __name__ == "__main__":
