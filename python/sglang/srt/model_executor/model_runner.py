@@ -1762,9 +1762,9 @@ class ModelRunner:
     def model_context(self):
         """Select the per-model values of this runner's current model.
 
-        Reads ``self.model`` when entered and restores the previous values on
-        exit, including on exceptions. Values resolved before the model was
-        built come from its role's installed entry (none without one).
+        Values come from the entry resolved for the runner's role before its
+        model was built (none without one); the previous values are restored
+        on exit, including on exceptions.
         """
         entry = self._execution_config()
         values = {
