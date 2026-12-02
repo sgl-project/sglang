@@ -219,12 +219,16 @@ class TestPrebuiltFirstToken(CustomTestCase):
                 self.assertEqual([req.rid for req in stream_reqs], sent)
 
 
-def _running_req(cache, start):
-    """A request whose prefill of ``PROMPT`` tokens ran and that decodes on."""
+def _running_req(cache, start, generated=0):
+    """A request whose prefill of ``PROMPT`` tokens ran and that decodes on;
+    the last ``generated`` of them are its own output, prefilled again after a
+    retraction."""
     tokens = array("q", range(start, start + PROMPT))
+    prompt_len = PROMPT - generated
     params = SamplingParams(max_new_tokens=8)
     params.normalize(None)
-    req = Req(f"r{start}", "", tokens, params)
+    req = Req(f"r{start}", "", tokens[:prompt_len], params)
+    req.output_ids.extend(tokens[prompt_len:])
     pool = cache.req_to_token_pool
     allocator = cache.token_to_kv_pool_allocator
     acquire_rows(pool, allocator.state, [req])
@@ -278,17 +282,21 @@ def _process_prefill(cache, allocator, reqs, *, lease, spies=()):
     return [c.args for c in take.call_args_list], mocks
 
 
-def _checkpoint_batch(*, lease, spare_slots=None, level=3, turns=(None, None)):
+def _checkpoint_batch(
+    *, lease, spare_slots=None, level=3, turns=(None, None), generated=0
+):
     """Process one prefill result of requests that decode on over a unified
     state pool, so each is checkpointed at hybrid cache checkpoint level
     ``level``; ``spare_slots`` leaves only that many state slots free. Each of
     ``turns`` makes one request: ``None`` an ordinary one, ``"first"`` or
-    ``"later"`` a streaming session's first or a later turn. Returns the state
-    band's takes, per request what the tree holds for it, and the free slots."""
+    ``"later"`` a streaming session's first or a later turn; ``generated`` is
+    how many of its prefilled tokens each request had generated. Returns the
+    state band's takes, per request what the tree holds for it, and the free
+    slots."""
     setup_allocator_context()
     _, allocator, cache = build_mamba_cache(page_size=1)
     cache.components[ComponentType.MAMBA].checkpoints_level = level
-    reqs = [_running_req(cache, 100 * (i + 1)) for i in range(len(turns))]
+    reqs = [_running_req(cache, 100 * (i + 1), generated) for i in range(len(turns))]
     for req, turn in zip(reqs, turns):
         if turn is not None:
             _stream(cache, req, publishes_prompt=turn == "first")
@@ -302,7 +310,7 @@ def _checkpoint_batch(*, lease, spare_slots=None, level=3, turns=(None, None)):
     tree = []
     for req in reqs:
         match = cache.match_prefix(
-            MatchPrefixParams(key=RadixKey(req.origin_input_ids))
+            MatchPrefixParams(key=RadixKey(req.full_untruncated_fill_ids[:PROMPT]))
         )
         value = cache.tree_core.get_component_device_value(
             match.last_device_node, ComponentType.MAMBA
@@ -393,14 +401,29 @@ class TestCheckpointStateSlots(CustomTestCase):
         )
         self.assertEqual(sum(value is not None for _, _, value in tree), 1)
 
-    def test_deferred_checkpoints_lease_no_state_slot(self):
-        """Below checkpoint level 3 a running request away from a branching
-        point publishes no state, so its checkpoint takes no slot and the batch
-        leases none, as with one take per request."""
+    def test_level2_prompt_end_checkpoints_lease_their_state_slots(self):
+        """Below checkpoint level 3 a running request whose prompt is complete
+        publishes its prompt-end state, so the batch leases a slot for each,
+        as with one take per request."""
         takes, tree, available = _checkpoint_batch(lease=True, level=2)
+        self.assertEqual(takes, [(2,)])
+        per_request = _checkpoint_batch(lease=False, level=2)
+        self.assertEqual(per_request[0], [(1,)] * 2)
+        self.assertEqual((tree, available), per_request[1:])
+        self.assertTrue(all(value is not None for _, _, value in tree))
+
+    def test_deferred_checkpoints_lease_no_state_slot(self):
+        """Below checkpoint level 3 a request prefilled again after a
+        retraction, its generated tokens included, is checkpointed past its
+        prompt and away from a branching point. It publishes no state, so its
+        checkpoint takes no slot and the batch leases none, as with one take
+        per request."""
+        takes, tree, available = _checkpoint_batch(lease=True, level=2, generated=4)
         self.assertEqual(takes, [])
+        self.assertTrue(all(value is None for _, _, value in tree))
         self.assertEqual(
-            (takes, tree, available), _checkpoint_batch(lease=False, level=2)
+            (takes, tree, available),
+            _checkpoint_batch(lease=False, level=2, generated=4),
         )
 
     def test_a_mixed_batch_counts_only_tree_checkpoints(self):
