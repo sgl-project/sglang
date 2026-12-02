@@ -112,7 +112,8 @@ class TestWholeExtendLayout(CustomTestCase):
             floor[:340], torch.full((340,), 700, dtype=torch.int32)
         )
         torch.testing.assert_close(
-            floor[340:], torch.full((300,), 700 - SWA_WINDOW, dtype=torch.int32)
+            floor[340:],
+            torch.full((300,), 1000 - 300 - SWA_WINDOW, dtype=torch.int32),
         )
 
     def test_window_floor_carries_to_the_next_chunk(self):

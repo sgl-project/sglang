@@ -493,25 +493,31 @@ class TestV41KVPoolLayouts(CustomTestCase):
             hicache_io_backend="kernel",
             hicache_host_memory_mode="cache",
         )
-        with (
-            patch.object(assembler, "get_memory", return_value=memory),
-            patch.object(
-                assembler, "_deepseek_v4_num_host_pages", return_value=(3, 10, 0)
-            ),
-            patch.object(assembler, "_get_allocator_type", return_value="default"),
-            patch.object(
-                assembler,
-                "DeepSeekV4PagedHostPool",
-                partial(DeepSeekV4PagedHostPool, pin_memory=False),
-            ),
-            patch.object(assembler, "HybridCacheController"),
-        ):
-            group, _ = assembler.build_deepseek_v4_hicache_stack(
-                params=params,
-                kvcache=pool,
-                load_cache_event=None,
-                storage_backend=None,
-            )
+
+        def build():
+            with (
+                patch.object(assembler, "get_memory", return_value=memory),
+                patch.object(
+                    assembler, "_deepseek_v4_num_host_pages", return_value=(3, 10, 0)
+                ),
+                patch.object(assembler, "_get_allocator_type", return_value="default"),
+                patch.object(
+                    assembler,
+                    "DeepSeekV4PagedHostPool",
+                    partial(DeepSeekV4PagedHostPool, pin_memory=False),
+                ),
+                patch.object(assembler, "HybridCacheController"),
+                patch.object(assembler, "reserve_dsv4_paged_host_memory") as reserve,
+            ):
+                group, _ = assembler.build_deepseek_v4_hicache_stack(
+                    params=params,
+                    kvcache=pool,
+                    load_cache_event=None,
+                    storage_backend=None,
+                )
+            return group, reserve.call_args.kwargs
+
+        group, _ = build()
         swa = group.entry_map[PoolName.SWA]
         # Target transfer layers 0-4, then the two draft layers at 5 and 6.
         self.assertEqual(
@@ -531,31 +537,17 @@ class TestV41KVPoolLayouts(CustomTestCase):
         sidecar = self.make_pool([0, 0], [], KVLayout.V4)
         params.mtp_draft_device_pools = ()
         params.sidecar_draft_device_pools = (sidecar,)
-        with (
-            patch.object(assembler, "get_memory", return_value=memory),
-            patch.object(
-                assembler, "_deepseek_v4_num_host_pages", return_value=(3, 10, 0)
-            ),
-            patch.object(assembler, "_get_allocator_type", return_value="default"),
-            patch.object(
-                assembler,
-                "DeepSeekV4PagedHostPool",
-                partial(DeepSeekV4PagedHostPool, pin_memory=False),
-            ),
-            patch.object(assembler, "HybridCacheController"),
-        ):
-            group, _ = assembler.build_deepseek_v4_hicache_stack(
-                params=params,
-                kvcache=pool,
-                load_cache_event=None,
-                storage_backend=None,
-            )
+        group, reserved = build()
         target_bytes = pool.swa_kv_pool.paged_buffer_info().page_bytes
-        sidecar_bytes = 2 * sidecar.swa_kv_pool.paged_buffer_info().page_bytes
+        sidecar_page_bytes = sidecar.swa_kv_pool.paged_buffer_info().page_bytes
+        sidecar_bytes = 2 * sidecar_page_bytes
         self.assertNotEqual(sidecar_bytes, 2 * target_bytes)
         budget = 10 * (5 * target_bytes + sidecar_bytes)
         pages = group.entry_map[PoolName.SWA].host_pool.num_host_pages
         self.assertEqual(pages, budget // (3 * target_bytes + sidecar_bytes))
+        self.assertEqual(
+            reserved["sidecar_draft_swa_layer_bytes"], [pages * sidecar_page_bytes] * 2
+        )
 
     def test_host_keeps_late_swa_rows_where_nothing_rebuilds_them(self):
         from sglang.srt.mem_cache.common import hicache_drops_late_swa_rows
