@@ -416,9 +416,7 @@ def write_github_summary(
     target_files: list,
     raw_entries: list,
     recommended: set,
-    buckets: dict,
-    suite_pool_sizes: dict,
-    force_full: set,
+    blocks: list,
     baseline_gaps: dict,
     precision_mode: bool,
     skip_all_suites: bool = False,
@@ -426,59 +424,72 @@ def write_github_summary(
     decision_reason: str = "",
     full_run_paths: list | None = None,
     unknown_recommended: list | None = None,
-    section_title: str = "Recommended tests from coverage",
-    show_decision: bool = True,
 ) -> None:
-    """Append a markdown section with the recommendation results to every
-    target file: $GITHUB_STEP_SUMMARY and/or a plain report file."""
+    """Append one markdown section covering both blocks to every target file:
+
+    $GITHUB_STEP_SUMMARY and/or a plain report file. A single table (with a
+    Block column) and single details blocks avoid duplicating the recommendation
+    per block.
+    """
     full_run_paths = full_run_paths or []
     unknown_recommended = unknown_recommended or []
     lines = []
-    lines.append(f"### {section_title}")
+    lines.append("### NPU coverage recommendation")
     lines.append("")
-    if show_decision:
-        if decision:
-            lines.append(f"**Decision**: `{decision}` — {decision_reason}")
-            lines.append("")
-        if precision_mode:
-            lines.append(
-                "Precision mode **on** — a3 suites run only the bucketed subset below."
-            )
-        elif skip_all_suites and not force_full:
-            lines.append("**All suites skipped**: the changes recommend no test.")
-        else:
-            lines.append("Precision mode **off** — suites run in full.")
-        if full_run_paths:
-            lines.append("")
-            lines.append(
-                "**Full run forced — pipeline configuration changed** "
-                "(not judgeable from coverage):"
-            )
-            lines.append("")
-            lines.extend(f"- `{p}`" for p in full_run_paths)
+    if decision:
+        lines.append(f"**Decision**: `{decision}` — {decision_reason}")
+        lines.append("")
+    if precision_mode:
+        lines.append(
+            "Precision mode **on** — each block runs only its recommended subset."
+        )
+    elif skip_all_suites and not any(block["force_full"] for block in blocks):
+        lines.append("**All suites skipped**: the changes recommend no test.")
+    elif skip_all_suites:
+        lines.append(
+            "**All regular suites skipped**; safety-gated diffusion suites run "
+            "in full."
+        )
+    else:
+        lines.append("Precision mode **off** — both blocks run in full.")
+    lines.append("")
+    lines.append(
+        "Gating: key path runs with `run-ci`; extra needs "
+        "`run-ci` + `run-ci-npu-extra`."
+    )
+    if full_run_paths:
         lines.append("")
         lines.append(
-            f"Recommended **{len(raw_entries)}** test cases "
-            f"({len(recommended)} unique files); "
-            f"{len(unknown_recommended)} are not run by this workflow."
+            "**Full run forced — pipeline configuration changed** "
+            "(not judgeable from coverage):"
         )
+        lines.append("")
+        lines.extend(f"- `{p}`" for p in full_run_paths)
     lines.append("")
-    lines.append("| Suite | Registered | Bucketed | Action |")
-    lines.append("|---|---|---|---|")
-    for suite, files in buckets.items():
-        if suite in force_full:
-            action = "run full suite (safety gate)"
-        elif precision_mode and not files and not suite_pool_sizes[suite]:
-            action = "skipped (suite registers no test)"
-        elif skip_all_suites or (precision_mode and not files):
-            action = "skipped (no recommended test)"
-        elif precision_mode and files:
-            action = "run subset"
-        else:
-            action = "run full suite"
-        lines.append(
-            f"| {suite} | {suite_pool_sizes[suite]} | {len(files)} | {action} |"
-        )
+    lines.append(
+        f"Recommended **{len(raw_entries)}** test cases "
+        f"({len(recommended)} unique files); "
+        f"not run by this workflow: {len(unknown_recommended)}."
+    )
+    lines.append("")
+    lines.append("| Suite | Block | Registered | Bucketed | Action |")
+    lines.append("|---|---|---|---|---|")
+    for block in blocks:
+        name = block["name"]
+        for suite, files in block["buckets"].items():
+            pool = block["pool_sizes"][suite]
+            if suite in block["force_full"]:
+                action = "run full suite (safety gate)"
+            elif not precision_mode:
+                action = "run full suite"
+            elif not files and not pool:
+                action = "skipped (suite registers no test)"
+            elif not files:
+                action = "skipped (no recommended test)"
+            else:
+                action = "run subset"
+            bucketed = len(files) if precision_mode else "—"
+            lines.append(f"| {suite} | {name} | {pool} | {bucketed} | {action} |")
     if baseline_gaps:
         lines.append("")
         lines.append("**Full suite forced — baseline gaps**")
@@ -507,20 +518,30 @@ def write_github_summary(
         lines.append("```")
         lines.append("")
         lines.append(
-            "Recommended but not registered in any suite this block runs "
-            "(it may belong to the other block, another pipeline, or be a "
-            "deleted file). Running this block's full suites would not run "
-            "it either."
+            "Recommended but not registered in any PR suite "
+            "(it may belong to another pipeline or be a deleted file)."
         )
         lines.append("</details>")
-    if any(buckets.values()):
+    if precision_mode and any(
+        files for block in blocks for files in block["buckets"].values()
+    ):
         lines.append("")
         lines.append("<details><summary>Bucketed tests per suite</summary>")
         lines.append("")
-        for suite, files in buckets.items():
-            lines.append(f"**{suite} ({len(files)})**")
+        for block in blocks:
+            nonempty = {
+                suite: files
+                for suite, files in block["buckets"].items()
+                if files
+            }
+            if not nonempty:
+                continue
+            lines.append(f"**{block['name']}**")
             lines.append("")
-            lines.extend(f"- {f}" for f in files)
+            for suite, files in nonempty.items():
+                lines.append(f"- `{suite}`: {len(files)} file(s)")
+                for f in files:
+                    lines.append(f"  - {f}")
             lines.append("")
         lines.append("</details>")
     for target in target_files:
@@ -888,25 +909,20 @@ def main():
             targets,
             raw_entries,
             recommended,
-            key_buckets,
-            key_pool_sizes,
-            set(),
-            {},
-            precision_mode,
-            skip_all_suites,
-            decision=decision,
-            decision_reason=decision_reason,
-            full_run_paths=full_run_paths,
-            unknown_recommended=unknown_recommended,
-            section_title="Recommended tests from coverage (key-path block)",
-        )
-        write_github_summary(
-            targets,
-            raw_entries,
-            recommended,
-            extra_buckets,
-            extra_pool_sizes,
-            force_full_extra,
+            [
+                {
+                    "name": "key path",
+                    "buckets": key_buckets,
+                    "pool_sizes": key_pool_sizes,
+                    "force_full": set(),
+                },
+                {
+                    "name": "extra",
+                    "buckets": extra_buckets,
+                    "pool_sizes": extra_pool_sizes,
+                    "force_full": force_full_extra,
+                },
+            ],
             baseline_gaps,
             precision_mode,
             skip_all_suites,
@@ -914,8 +930,6 @@ def main():
             decision_reason=decision_reason,
             full_run_paths=full_run_paths,
             unknown_recommended=unknown_recommended,
-            section_title="Recommended tests from coverage (extra block)",
-            show_decision=False,
         )
 
 
