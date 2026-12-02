@@ -1,7 +1,10 @@
 """Unit tests for XPU ARC all-reduce graph capture guard — no GPU required."""
 
 import os
+import sys
+import types
 import unittest
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -112,6 +115,123 @@ class TestArcAllReduceGuard(CustomTestCase):
             # ContextVar was reset cleanly
             record_arc_allreduce(group, small)
             mock_ar.assert_not_called()
+
+
+def _import_xpu_piecewise_backend():
+    """Import xpu_piecewise_backend, stubbing weak_ref_tensor on CPU-only hosts."""
+    try:
+        from sglang.srt.compilation import xpu_piecewise_backend
+    except (ImportError, NotImplementedError):
+        stub = types.ModuleType(
+            "sglang.srt.model_executor.runner_backend_utils.weak_ref_tensor"
+        )
+        stub.weak_ref_tensors = lambda x: x
+        sys.modules[stub.__name__] = stub
+        from sglang.srt.compilation import xpu_piecewise_backend
+    return xpu_piecewise_backend
+
+
+class TestXPUPiecewiseBackendArcGuardOrdering(CustomTestCase):
+    """Regression: padding must flush while the captured output is still alive.
+
+    On the last piecewise graph the output is weak-referenced inside the
+    capture, which returns its block to the graph pool. If the ARC guard
+    flushed after that, its dummy buffer could reuse the block and the graph
+    would zero ``entry.output`` on every replay.
+    """
+
+    def _capture(self, is_last_graph: bool):
+        mod = _import_xpu_piecewise_backend()
+        from sglang.srt.compilation.cuda_piecewise_backend import ConcreteSizeEntry
+
+        events = []
+        group = MagicMock()
+        output = torch.ones(4)
+
+        def runnable(*args):
+            events.append("runnable")
+            record_arc_allreduce(
+                group, MagicMock(is_xpu=True, nbytes=8192, device=output.device)
+            )
+            return output
+
+        def fake_weak_ref(x):
+            events.append("weak_ref")
+            return x
+
+        def fake_all_reduce(tensor, group=None):
+            events.append("pad_all_reduce")
+
+        @contextmanager
+        def fake_graph(**kwargs):
+            events.append("graph_enter")
+            yield
+            events.append("graph_exit")
+
+        backend = object.__new__(mod.XPUPiecewiseBackend)
+        backend.first_run_finished = True
+        backend.sym_shape_indices = [0]
+        backend.is_first_graph = True
+        backend.is_last_graph = is_last_graph
+        backend.graph_pool = None
+        backend.compile_config = MagicMock()
+        backend.compile_config.get_enable_debug_mode.return_value = False
+        backend.concrete_size_entries = {
+            4: ConcreteSizeEntry(
+                runtime_shape=4,
+                need_to_compile=False,
+                use_cudagraph=True,
+                runnable=runnable,
+                num_finished_warmup=1,
+            )
+        }
+
+        with (
+            patch.dict(os.environ, {"CCL_SYCL_ALLREDUCE_ARC": "1"}),
+            patch("torch.distributed.all_reduce", side_effect=fake_all_reduce),
+            patch.object(mod, "weak_ref_tensors", side_effect=fake_weak_ref),
+            patch.object(mod, "get_pcg_capture_stream", return_value=object()),
+            patch.object(mod, "is_in_torch_compile_warmup", return_value=False),
+            patch.object(torch.xpu, "graph", fake_graph, create=True),
+            patch.object(torch.xpu, "XPUGraph", MagicMock(), create=True),
+        ):
+            result = backend(4)
+
+        self.assertIs(result, output)
+        return events
+
+    def test_last_graph_flushes_padding_before_weak_ref(self):
+        events = self._capture(is_last_graph=True)
+        # N=1 -> 3 dummy all-reduces, all recorded inside the capture and
+        # before the output is weak-referenced.
+        self.assertEqual(
+            events,
+            [
+                "graph_enter",
+                "runnable",
+                "pad_all_reduce",
+                "pad_all_reduce",
+                "pad_all_reduce",
+                "weak_ref",
+                "graph_exit",
+                "weak_ref",
+            ],
+        )
+
+    def test_non_last_graph_flushes_padding_inside_capture(self):
+        events = self._capture(is_last_graph=False)
+        self.assertEqual(
+            events,
+            [
+                "graph_enter",
+                "runnable",
+                "pad_all_reduce",
+                "pad_all_reduce",
+                "pad_all_reduce",
+                "graph_exit",
+                "weak_ref",
+            ],
+        )
 
 
 if __name__ == "__main__":

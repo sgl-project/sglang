@@ -90,13 +90,16 @@ class XPUPiecewiseBackend(CUDAPiecewiseBackend):
                     stack.enter_context(patch("gc.collect", lambda: None))
                     stack.enter_context(patch("torch.xpu.empty_cache", lambda: None))
 
-                with (
-                    torch.xpu.graph(
-                        xpu_graph=xpugraph, pool=self.graph_pool, stream=stream
-                    ),
-                    arc_allreduce_graph_capture(),
+                with torch.xpu.graph(
+                    xpu_graph=xpugraph, pool=self.graph_pool, stream=stream
                 ):
-                    output = entry.runnable(*args)
+                    # Exit the ARC guard (which may allocate and all-reduce a
+                    # dummy buffer from the graph pool) while `output` is still
+                    # strongly referenced. Weak-referencing first would release
+                    # its pool block, letting the dummy buffer alias it and
+                    # zero `entry.output` on every replay.
+                    with arc_allreduce_graph_capture():
+                        output = entry.runnable(*args)
                     if self.is_last_graph:
                         output = weak_ref_tensors(output)
 
