@@ -112,11 +112,11 @@ from sglang.srt.function_call.utils import (
     without_schema_identifiers,
 )
 from sglang.srt.hf_transformers.mistral_utils import (
-    attach_mistral_common_image_urls,
-    check_mistral_common_reasoning_effort,
     is_mistral_common_tokenizer,
-    mistral_common_default_reasoning_effort,
-    to_mistral_common_response_format,
+    mistral_template_renders_null_effort,
+    normalize_mistral_reasoning_effort,
+    prepare_mistral_common_template_inputs,
+    uses_mistral_common_image_placeholders,
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.models.unlimited_ocr_v2_support.chat import ChatDocSplitter
@@ -1214,7 +1214,9 @@ class OpenAIServingChat(OpenAIServingBase):
             and processed_messages.prompt_ids
             and (
                 not has_media
-                or self._uses_mistral_image_placeholders(
+                or uses_mistral_common_image_placeholders(
+                    uses_mistral_common=self._uses_mistral_common_tokenizer,
+                    lossy_round_trip=self._prompt_text_round_trip_is_lossy,
                     image_data=processed_messages.image_data,
                     video_data=processed_messages.video_data,
                     audio_data=processed_messages.audio_data,
@@ -1230,19 +1232,6 @@ class OpenAIServingChat(OpenAIServingBase):
         if isinstance(processed_messages.prompt_ids, str):
             return "text", processed_messages.prompt_ids
         return "input_ids", processed_messages.prompt_ids
-
-    def _uses_mistral_image_placeholders(
-        self, *, image_data, video_data, audio_data
-    ) -> bool:
-        # mistral-common places images and frames them with control tokens that a
-        # text round trip loses; it renders one [IMG] per image for the processor.
-        return bool(
-            self._prompt_text_round_trip_is_lossy
-            and self._uses_mistral_common_tokenizer
-            and image_data
-            and not video_data
-            and not audio_data
-        )
 
     def _can_reuse_text_only_prompt_ids(
         self, processed_messages: MessageProcessingResult, is_multimodal: bool
@@ -1295,7 +1284,11 @@ class OpenAIServingChat(OpenAIServingBase):
             reasoning_effort = (
                 request.chat_template_kwargs.pop("reasoning_effort", None)
                 if request.chat_template_kwargs
-                and not self._template_renders_null_effort(request)
+                and not mistral_template_renders_null_effort(
+                    request,
+                    uses_mistral_common=self._uses_mistral_common_tokenizer,
+                    reasoning_config=self.template_manager.reasoning_config,
+                )
                 else None
             )
 
@@ -2042,19 +2035,14 @@ class OpenAIServingChat(OpenAIServingBase):
         normalize_hunyuan_reasoning_effort(
             request, self.reasoning_parser, self.template_manager.reasoning_config
         )
-        if self._uses_mistral_common_tokenizer:
-            self._resolve_mistral_common_reasoning_effort(request, *requested_efforts)
-        default_effort = self._mistral_default_reasoning_effort()
-        if default_effort is not None and not self._template_renders_null_effort(
-            request
-        ):
-            ctk = request.chat_template_kwargs or {}
-            # A null kwargs effort would override the field at render time; the
-            # field or the default it falls back to is what the template sees.
-            if "reasoning_effort" in ctk and ctk["reasoning_effort"] is None:
-                del ctk["reasoning_effort"]
-            if request.reasoning_effort is None:
-                request.reasoning_effort = default_effort
+        normalize_mistral_reasoning_effort(
+            request,
+            requested_efforts=requested_efforts,
+            uses_mistral_common=self._uses_mistral_common_tokenizer,
+            tokenizer=self.tokenizer_manager.tokenizer,
+            reasoning_config=self.template_manager.reasoning_config,
+            default_chat_template_kwargs=self.default_chat_template_kwargs,
+        )
 
     @property
     def native_tool_loading(self) -> bool:
@@ -2250,23 +2238,26 @@ class OpenAIServingChat(OpenAIServingBase):
                         openai_compatible_messages, request
                     )
                 )
-            uses_image_placeholders = self._uses_mistral_image_placeholders(
-                image_data=image_data, video_data=video_data, audio_data=audio_data
-            )
-            if uses_image_placeholders:
-                attach_mistral_common_image_urls(openai_compatible_messages, image_data)
-
             extra_template_kwargs = {}
             if request.reasoning_effort is not None:
                 extra_template_kwargs["reasoning_effort"] = request.reasoning_effort
             if request.chat_template_kwargs:
                 extra_template_kwargs.update(request.chat_template_kwargs)
-            if self._uses_mistral_common_tokenizer:
-                response_format = to_mistral_common_response_format(
-                    request.response_format
-                )
-                if response_format is not None:
-                    extra_template_kwargs["response_format"] = response_format
+            uses_image_placeholders = uses_mistral_common_image_placeholders(
+                uses_mistral_common=self._uses_mistral_common_tokenizer,
+                lossy_round_trip=self._prompt_text_round_trip_is_lossy,
+                image_data=image_data,
+                video_data=video_data,
+                audio_data=audio_data,
+            )
+            prepare_mistral_common_template_inputs(
+                openai_compatible_messages,
+                extra_template_kwargs,
+                uses_mistral_common=self._uses_mistral_common_tokenizer,
+                uses_image_placeholders=uses_image_placeholders,
+                image_data=image_data,
+                response_format=request.response_format,
+            )
 
             rc = self.template_manager.reasoning_config
             if rc is not None and rc.effort_kwarg is not None:
@@ -3581,57 +3572,6 @@ class OpenAIServingChat(OpenAIServingBase):
                 tool_calls = getattr(msg, "tool_calls", None)
                 idx += len(list(tool_calls)) if tool_calls is not None else 0  # noqa
         return idx
-
-    def _resolve_mistral_common_reasoning_effort(
-        self,
-        request: ChatCompletionRequest,
-        field_effort: Any,
-        template_effort: Any,
-    ) -> None:
-        if (
-            field_effort is not None
-            and template_effort is not None
-            and field_effort != template_effort
-        ):
-            raise ValueError(
-                f"reasoning_effort={field_effort} conflicts with "
-                f"chat_template_kwargs.reasoning_effort={template_effort}."
-            )
-        default_effort = (self.default_chat_template_kwargs or {}).get(
-            "reasoning_effort"
-        )
-        effort = (
-            field_effort
-            if field_effort is not None
-            else template_effort
-            if template_effort is not None
-            else default_effort
-        )
-        check_mistral_common_reasoning_effort(effort)
-        request.reasoning_effort = effort
-        if request.chat_template_kwargs:
-            request.chat_template_kwargs.pop("reasoning_effort", None)
-
-    def _mistral_default_reasoning_effort(self) -> str | None:
-        if self._uses_mistral_common_tokenizer:
-            return mistral_common_default_reasoning_effort(
-                self.tokenizer_manager.tokenizer
-            )
-        config = self.template_manager.reasoning_config
-        return config.default_effort if config is not None else None
-
-    def _template_renders_null_effort(self, request: ChatCompletionRequest) -> bool:
-        config = self.template_manager.reasoning_config
-        ctk = request.chat_template_kwargs or {}
-        return (
-            request.reasoning_effort is None
-            and not self._uses_mistral_common_tokenizer
-            and config is not None
-            and config.default_effort is not None
-            and not config.default_effort_covers_null
-            and "reasoning_effort" in ctk
-            and ctk["reasoning_effort"] is None
-        )
 
     def _patch_reasoning_skip_special_tokens(
         self, request: ChatCompletionRequest

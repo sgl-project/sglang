@@ -934,6 +934,114 @@ def mistral_common_default_reasoning_effort(tokenizer) -> Optional[str]:
     return default if isinstance(default, str) else None
 
 
+def mistral_template_renders_null_effort(
+    request: Any,
+    *,
+    uses_mistral_common: bool,
+    reasoning_config: Any,
+) -> bool:
+    ctk = request.chat_template_kwargs or {}
+    return (
+        request.reasoning_effort is None
+        and not uses_mistral_common
+        and reasoning_config is not None
+        and reasoning_config.default_effort is not None
+        and not reasoning_config.default_effort_covers_null
+        and "reasoning_effort" in ctk
+        and ctk["reasoning_effort"] is None
+    )
+
+
+def normalize_mistral_reasoning_effort(
+    request: Any,
+    *,
+    requested_efforts: tuple[Any, Any],
+    uses_mistral_common: bool,
+    tokenizer: Any,
+    reasoning_config: Any,
+    default_chat_template_kwargs: Optional[dict[str, Any]],
+) -> None:
+    if uses_mistral_common:
+        field_effort, template_effort = requested_efforts
+        if (
+            field_effort is not None
+            and template_effort is not None
+            and field_effort != template_effort
+        ):
+            raise ValueError(
+                f"reasoning_effort={field_effort} conflicts with "
+                f"chat_template_kwargs.reasoning_effort={template_effort}."
+            )
+        default_kwarg_effort = (default_chat_template_kwargs or {}).get(
+            "reasoning_effort"
+        )
+        effort = (
+            field_effort
+            if field_effort is not None
+            else template_effort
+            if template_effort is not None
+            else default_kwarg_effort
+        )
+        check_mistral_common_reasoning_effort(effort)
+        request.reasoning_effort = effort
+        if request.chat_template_kwargs:
+            request.chat_template_kwargs.pop("reasoning_effort", None)
+
+    default_effort = (
+        mistral_common_default_reasoning_effort(tokenizer)
+        if uses_mistral_common
+        else (reasoning_config.default_effort if reasoning_config is not None else None)
+    )
+    if default_effort is not None and not mistral_template_renders_null_effort(
+        request,
+        uses_mistral_common=uses_mistral_common,
+        reasoning_config=reasoning_config,
+    ):
+        ctk = request.chat_template_kwargs or {}
+        # A null kwargs effort would override the field at render time; the
+        # field or the default it falls back to is what the template sees.
+        if "reasoning_effort" in ctk and ctk["reasoning_effort"] is None:
+            del ctk["reasoning_effort"]
+        if request.reasoning_effort is None:
+            request.reasoning_effort = default_effort
+
+
+def uses_mistral_common_image_placeholders(
+    *,
+    uses_mistral_common: bool,
+    lossy_round_trip: bool,
+    image_data: Any,
+    video_data: Any,
+    audio_data: Any,
+) -> bool:
+    # mistral-common places images and frames them with control tokens that a
+    # text round trip loses; it renders one [IMG] per image for the processor.
+    return bool(
+        lossy_round_trip
+        and uses_mistral_common
+        and image_data
+        and not video_data
+        and not audio_data
+    )
+
+
+def prepare_mistral_common_template_inputs(
+    messages: Any,
+    extra_template_kwargs: dict[str, Any],
+    *,
+    uses_mistral_common: bool,
+    uses_image_placeholders: bool,
+    image_data: Any,
+    response_format: Any,
+) -> None:
+    if uses_image_placeholders:
+        attach_mistral_common_image_urls(messages, image_data)
+    if uses_mistral_common:
+        mistral_response_format = to_mistral_common_response_format(response_format)
+        if mistral_response_format is not None:
+            extra_template_kwargs["response_format"] = mistral_response_format
+
+
 def attach_mistral_common_image_urls(messages: list[dict], image_data: list) -> None:
     images = iter(image_data)
     for message in messages:

@@ -13,6 +13,9 @@ from sglang.srt.entrypoints.openai.protocol import (
 )
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+from sglang.srt.hf_transformers.mistral_utils import (
+    uses_mistral_common_image_placeholders,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +123,9 @@ class OpenAIServingTokenize(OpenAIServingBase):
         )
 
         prompt_ids = processed_messages.prompt_ids
-        uses_image_placeholders = self.chat_serving._uses_mistral_image_placeholders(
+        uses_image_placeholders = uses_mistral_common_image_placeholders(
+            uses_mistral_common=self.chat_serving._uses_mistral_common_tokenizer,
+            lossy_round_trip=self.chat_serving._prompt_text_round_trip_is_lossy,
             image_data=processed_messages.image_data,
             video_data=processed_messages.video_data,
             audio_data=processed_messages.audio_data,
