@@ -2394,7 +2394,7 @@ class Scheduler(
             )
         )
 
-    def _resolve_pending_results(self) -> Dict[Req, List[int]]:
+    def _verify_barrier(self) -> Dict[Req, List[int]]:
         """Verify barrier (spec-v2 overlap): over the results still in the queue,
         advance the grammar FSM, so the verify's bitmask sees the previous
         batch's committed tokens, and return the tokens each custom logit
@@ -5646,9 +5646,7 @@ class Scheduler(
                             # batch's committed tokens: the grammar bitmask and the
                             # custom logit processors' row prefixes read them.
                             if batch.spec_algorithm.supports_verify_barrier():
-                                fwd_kwargs["verify_barrier"] = (
-                                    self._resolve_pending_results
-                                )
+                                fwd_kwargs["verify_barrier"] = self._verify_barrier
 
                         if input_ids_from_graph:
                             fwd_kwargs["input_ids_from_graph"] = True

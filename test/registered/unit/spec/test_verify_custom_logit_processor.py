@@ -246,7 +246,7 @@ class TestPendingOutputTokens(CustomTestCase):
         scheduler = SimpleNamespace(
             result_queue=[("b1", 1), ("b2", 2)], batch_result_processor=processor
         )
-        self.assertEqual(Scheduler._resolve_pending_results(scheduler), {req: [1, 2]})
+        self.assertEqual(Scheduler._verify_barrier(scheduler), {req: [1, 2]})
         self.assertEqual(
             calls, [("fsm", 1), ("pending", 1), ("fsm", 2), ("pending", 2)]
         )
