@@ -601,5 +601,6 @@ POSITIONAL_FIELD_ORDER = (
     "_speculative_moe_runner_backend_explicitly_set",
     "speculative_dfly_block_size",
     "allowed_local_media_paths",
+    "disable_mamba_decode_tracking",
 )
 # fmt: on
