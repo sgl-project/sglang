@@ -46,6 +46,8 @@ from sglang.srt.disaggregation.common.utils import (
     TransferKVChunk,
     bind_thread_to_device,
     build_dcp_token_transfer_plan,
+    dcp_dual_peer_mode,
+    dcp_dual_peer_registrants,
     group_concurrent_contiguous,
     pack_int_lists,
     run_on_device,
@@ -216,6 +218,13 @@ class KVArgsRegisterInfo:
     # Decode with a radix cache reuses draft KV beyond the sliding window;
     # a decode that does not say otherwise gets every draft page.
     dst_needs_full_draft_kv: bool = True
+    # Set by the prefill at registration, not sent on the wire: under a DCP
+    # s -> n relayout a prefill rank sends one decode rank its token rows,
+    # its state and aux, or both (CommonKVManager._dcp_dual_peer_roles), and
+    # expects that many decode ranks per request; None without the relayout.
+    dcp_sends_kv: bool = True
+    dcp_sends_state: bool = True
+    dcp_dual_peer_fan_in: Optional[int] = None
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -376,6 +385,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    # Prefill DCP s -> decode DCP n relayout with separate KV and state peers.
+    supports_dcp_dual_peer = True
 
     def __init__(
         self,
@@ -1117,6 +1128,67 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             session_id=mooncake_session_id, bases=bases
         )
         return PeerBuffers(remote=remote, keys=keys)
+
+    def _assign_dcp_dual_peer_roles(self, info: KVArgsRegisterInfo) -> None:
+        info.dcp_sends_kv, info.dcp_sends_state = self._dcp_dual_peer_roles(
+            dst_attn_tp_size=info.dst_attn_tp_size,
+            dst_dcp_size=info.dst_dcp_size,
+            dst_tp_rank=info.dst_tp_rank,
+            dst_dcp_rank=info.dst_dcp_rank,
+        )
+        if not dcp_dual_peer_mode(self.dcp_size, info.dst_dcp_size):
+            return
+        self._check_dcp_dual_peer_registration(info.dst_draft_rows_dcp_collapsed)
+        info.dcp_dual_peer_fan_in = len(
+            dcp_dual_peer_registrants(
+                src_attn_tp_size=self.attn_tp_size,
+                src_dcp_size=self.dcp_size,
+                dst_attn_tp_size=info.dst_attn_tp_size,
+                dst_dcp_size=info.dst_dcp_size,
+                src_tp_rank=self.kv_args.engine_rank % self.attn_tp_size,
+            )
+        )
+        logger.info(
+            "PD DCP dual-peer relayout: prefill rank %d (DCP%d) registers decode "
+            "rank %d (TP%d/DCP%d): sends_kv=%s sends_state=%s",
+            self.kv_args.engine_rank,
+            self.dcp_size,
+            info.dst_tp_rank,
+            info.dst_attn_tp_size,
+            info.dst_dcp_size,
+            info.dcp_sends_kv,
+            info.dcp_sends_state,
+        )
+
+    def _reject_decode_without_dcp_dual_peer(
+        self, mooncake_session_id: str, required_dst_info_num: int
+    ) -> None:
+        """Reject a DCP s -> n decode that does not register with both of its
+        prefill peers, as for a layout mismatch: it would take its state from
+        one rank and its KV from none. Such a decode predates the relayout, or
+        its bootstrap registry dropped the prefill's ``attn_dcp_size``."""
+        with self.session_lock:
+            if mooncake_session_id in self.state_layout_rejections:
+                return
+            info = self.decode_kv_args_table.get(mooncake_session_id)
+            if info is None or info.dcp_dual_peer_fan_in in (
+                None,
+                required_dst_info_num,
+            ):
+                return
+            mismatch = (
+                f"PD DCP {self.dcp_size} -> {info.dst_dcp_size} relayout expects "
+                f"{info.dcp_dual_peer_fan_in} decode ranks per request on this "
+                f"prefill rank, but the decode registered "
+                f"{required_dst_info_num}; the decode or its bootstrap server may "
+                "predate the relayout"
+            )
+            self.state_layout_rejections[mooncake_session_id] = mismatch
+        logger.error(
+            "Rejecting transfers to decode session %s: %s",
+            mooncake_session_id,
+            mismatch,
+        )
 
     def _kv_layout_mismatch(self, info: KVArgsRegisterInfo) -> Optional[str]:
         """Reject a decode peer whose KV page stride differs from ours.
@@ -1860,6 +1932,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_attn_tp_size: Optional[int] = None,
         draft_rows_collapsed: bool = False,
         dsa_index_k: Optional[_DcpIndexK] = None,
+        src_dcp_size: int = 1,
+        src_dcp_rank: int = 0,
     ) -> int:
         if num_kv_tokens is None:
             raise ValueError("PD DCP transfer requires num_kv_tokens")
@@ -1905,6 +1979,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             decode_prefix_len=decode_prefix_len,
             num_kv_tokens=num_kv_tokens,
             draft_rows_collapsed=draft_rows_collapsed,
+            src_dcp_size=src_dcp_size,
+            src_dcp_rank=src_dcp_rank,
         )
         if plan.empty():
             return 0
@@ -3506,6 +3582,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             target_rank_registration_info
                         )
+                        # DCP s -> n: token rows come from the DCP owner, state
+                        # and aux from the TP head-shard owner.
+                        skip_kv = skip_kv or (
+                            is_dcp_transfer
+                            and not target_rank_registration_info.dcp_sends_kv
+                        )
                         if (
                             len(kv_chunk.prefill_kv_indices) == 0
                             or not self.kv_args.kv_data_ptrs
@@ -3545,6 +3627,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 dsa_index_k=self.dsa_index_k_dcp_entries(
                                     target_rank_registration_info
                                 ),
+                                src_dcp_size=self.dcp_size,
+                                src_dcp_rank=self.dcp_rank,
                             )
                         elif (
                             self.is_mla_backend
@@ -3649,6 +3733,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 or self._is_request_peer(
                                     target_rank_registration_info.dst_tp_rank
                                 )
+                            ) and (
+                                not is_dcp_transfer
+                                or target_rank_registration_info.dcp_sends_state
                             )
                             if (
                                 kv_chunk.state_indices
@@ -3897,6 +3984,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         decode_kv_args.dst_dcp_size,
                         decode_kv_args.dst_dcp_rank,
                     )
+                    self._assign_dcp_dual_peer_roles(decode_kv_args)
                     if decode_kv_args.requires_dcp_relayout:
                         num_entries = len(self.kv_args.kv_item_lens)
                         num_draft = self.kv_args.num_draft_entries
@@ -3931,6 +4019,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         self._reject_decode_without_fan_in(
                             mooncake_session_id, required_dst_info_num
                         )
+                    self._reject_decode_without_dcp_dual_peer(
+                        mooncake_session_id, required_dst_info_num
+                    )
                     room = int(room)
                     if room not in self.transfer_infos:
                         self.transfer_infos[room] = {}

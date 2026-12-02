@@ -1051,6 +1051,7 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
     def _resolve(prefill_tp, decode_tp, dst_rank):
         decode = object.__new__(CommonKVManager)
         decode.attn_tp_size = decode_tp
+        decode.dcp_size = 1
         decode.kv_args = SimpleNamespace(engine_rank=dst_rank)
         decode.is_mla_backend = decode.is_hybrid_mla_backend = False
         decode.attn_cp_size, decode.attn_cp_rank = 1, 0
@@ -1060,6 +1061,7 @@ class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
         info = SimpleNamespace(
             attn_tp_size=prefill_tp,
             attn_cp_size=1,
+            attn_dcp_size=1,
             pp_size=1,
             enable_kv_cache_sharding=True,
         )
@@ -1654,6 +1656,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
     def _source_ranks(prefill_tp, decode_tp, dst_rank):
         decode = object.__new__(CommonKVManager)
         decode.attn_tp_size = decode_tp
+        decode.dcp_size = 1
         decode.kv_args = SimpleNamespace(engine_rank=dst_rank)
         decode.is_mla_backend = decode.is_hybrid_mla_backend = False
         decode.attn_cp_size, decode.attn_cp_rank = 1, 0
@@ -1661,6 +1664,7 @@ class TestHeteroTpSwaStateTransfer(CustomTestCase):
         info = SimpleNamespace(
             attn_tp_size=prefill_tp,
             attn_cp_size=1,
+            attn_dcp_size=1,
             pp_size=1,
             enable_kv_cache_sharding=False,
         )
