@@ -121,20 +121,19 @@ class _Arch22ExpertWeights(NamedTuple):
 def _arch22_expert_views(
     stacked: torch.Tensor, *, packed_int4: bool
 ) -> list[torch.Tensor]:
-    """Give each expert its own NZ descriptor over the batched allocation."""
+    """Give each expert an NZ descriptor over a packed, contiguous allocation."""
     import torch_npu
 
     num_experts, k, n = stacked.shape
     storage_bytes = torch_npu.get_storage_size(stacked) * stacked.element_size()
     if (
         not stacked.numel()
-        or not stacked.is_contiguous()
         or stacked.storage_offset()
         or storage_bytes < stacked.nbytes
         or storage_bytes > stacked.untyped_storage().nbytes()
         or storage_bytes % num_experts
     ):
-        raise ValueError("arch22 MegaMoE requires a contiguous batched NZ allocation")
+        raise ValueError("Invalid batched NZ storage for arch22 MegaMoE experts")
     expert_bytes = storage_bytes // num_experts
     base_ptr = stacked.data_ptr()
     device = stacked.device
@@ -186,7 +185,11 @@ def prepare_mega_moe_arch22_weights(
     import torch_npu
 
     weight = getattr(layer, f"{prefix}_weight")
-    source = weight.data if transposed else weight.data.transpose(1, 2).contiguous()
+    source = weight.data if transposed else weight.data.transpose(1, 2)
+    source = source.contiguous()
+    if source.storage_offset() or source.untyped_storage().nbytes() > source.nbytes:
+        # Give a contiguous slice its own storage before casting the expert batch.
+        source = source.clone()
     stacked = torch_npu.npu_format_cast(source, int(NPUACLFormat.ACL_FORMAT_FRACTAL_NZ))
     name = f"_mega_moe_{prefix}_weights"
     prepared = getattr(layer, name, None)
