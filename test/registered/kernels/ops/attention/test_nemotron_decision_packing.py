@@ -40,10 +40,14 @@ class TestPackedDecisionAttention(CustomTestCase):
                 )
                 module = "sglang.srt.models.nemotron_decision."
                 with (
-                    patch(module + "Ministral3Model", return_value=model),
-                    patch(module + "NemotronDecisionModel", return_value=model),
+                    patch(module + "Ministral3Model", return_value=model) as ordinary,
+                    patch(
+                        module + "NemotronDecisionModel", return_value=model
+                    ) as packed,
                 ):
                     NemotronForDecision._init_model(None, config)
+                packed.assert_called_once()
+                ordinary.assert_not_called()
                 self.assertEqual(attention.attn.attn_type, AttentionType.ENCODER_ONLY)
                 self.assertEqual(attention.max_position_embeddings, 16384)
 

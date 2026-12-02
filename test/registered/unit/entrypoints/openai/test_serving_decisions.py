@@ -531,6 +531,7 @@ class TestSystemOne(unittest.IsolatedAsyncioTestCase):
             model_type="ministral3",
             mask_token_id=tokenizer.convert_tokens_to_ids("<SPECIAL_100>"),
         )
+        manager.model_config.dtype = torch.bfloat16
         manager.model_config.nemotron_decision_config = {
             "labels": {"choice": ["A", "B"], "score": ["A", "B"], "noul": ["A", "B"]},
             "temperature": {},

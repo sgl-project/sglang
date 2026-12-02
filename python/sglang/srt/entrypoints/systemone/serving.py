@@ -35,6 +35,7 @@ from sglang.srt.entrypoints.systemone.joint_schema import (
 )
 from sglang.srt.entrypoints.systemone.kev import encode_kev
 from sglang.srt.entrypoints.systemone.protocol import (
+    NemotronDecisionRequest,
     SystemOneChoiceAnswer,
     SystemOneChoiceQuestion,
     SystemOneNoulAnswer,
@@ -81,15 +82,23 @@ class SystemOneServing(OpenAIServingDecisions):
         return "systemone-"
 
     def _validate_request(self, request: SystemOneRequest) -> Optional[str]:
+        error = self._validate_read_kwargs(request.read_kwargs)
+        if error is not None:
+            return error
         if self.joint_head_config is not None or self.pointer_head is not None:
             return self._validate_joint_schema_request(request)
         if self.question_encoder is not None:
             error = self.question_encoder.validate_request(request)
             if error is not None:
                 return error
-            if request.packing is not None:
-                return "Packing is selected by decision_attention_layout in the checkpoint or server model override, not by a request field."
-            if request.long_mode not in (None, "full"):
+            if (
+                isinstance(request, NemotronDecisionRequest)
+                and request.packing is not None
+            ):
+                return "Use read_kwargs.decision_attention_layout to select packing."
+            if isinstance(
+                request, NemotronDecisionRequest
+            ) and request.long_mode not in (None, "full"):
                 return "This model reads the full prompt; compaction is not supported."
         return (
             self._validate_server(request.model)
@@ -447,6 +456,7 @@ class SystemOneServing(OpenAIServingDecisions):
         _, _, result = await self._score(
             adapted_request=adapted_request,
             raw_request=raw_request,
+            read_kwargs=request.read_kwargs,
             temperature=(
                 1.0
                 if self.decision_config is None

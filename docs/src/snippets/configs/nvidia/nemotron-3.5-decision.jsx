@@ -1,9 +1,9 @@
 export const config = {
   modelName: "NVIDIA Nemotron 3.5 Decision 8B",
-  supportedHardware: ["h100", "b200", "gb300", "rtx-pro-6000", "a100", "dgx-spark"],
+  supportedHardware: ["h100", "b200", "gb300", "rtxpro6000", "a100", "dgx-spark"],
   hardware: [
     { id: "a100", label: "A100", vram: "80GB", vendor: "nvidia" },
-    { id: "rtx-pro-6000", label: "RTX PRO 6000 Blackwell Server Edition", vram: "96GB", vendor: "blackwell" },
+    { id: "rtxpro6000", label: "RTX PRO 6000 Blackwell Server Edition", vram: "96GB", vendor: "blackwell" },
   ],
   variants: [{ id: "default", label: "8B", subtitle: "1 GPU" }],
   quantizations: [{ id: "bf16", label: "BF16" }],
@@ -27,7 +27,7 @@ export const config = {
     h100: "lmsysorg/sglang:dev",
     b200: "lmsysorg/sglang:dev",
     gb300: "lmsysorg/sglang:dev",
-    "rtx-pro-6000": "lmsysorg/sglang:dev",
+    rtxpro6000: "lmsysorg/sglang:dev",
     a100: "lmsysorg/sglang:dev",
     "dgx-spark": "lmsysorg/sglang:dev",
   },
@@ -56,7 +56,7 @@ export const config = {
       flags: ["--model-path {{MODEL_NAME}}", "--host {{HOST_IP}}", "--port {{PORT}}"],
     },
     {
-      match: { hw: "rtx-pro-6000", variant: "default", quant: "bf16", strategy: "balanced", nodes: "single" },
+      match: { hw: "rtxpro6000", variant: "default", quant: "bf16", strategy: "balanced", nodes: "single" },
       verified: true,
       env: [],
       flags: ["--model-path {{MODEL_NAME}}", "--host {{HOST_IP}}", "--port {{PORT}}"],

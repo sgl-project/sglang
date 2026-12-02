@@ -6,14 +6,32 @@ import json
 import math
 from pathlib import Path
 
+import torch
 from transformers import PretrainedConfig
 from transformers.utils import cached_file
 
 PACKED_ATTENTION_LAYOUT = "state_sees_no_questions"
 
 
+def resolved_architecture(architectures) -> str | None:
+    if not architectures:
+        return None
+    if isinstance(architectures, str):
+        return architectures
+    from sglang.srt.models.registry import ModelRegistry
+
+    supported = ModelRegistry.get_supported_archs()
+    for arch in architectures:
+        if arch in supported:
+            return arch
+    return architectures[0]
+
+
 def is_nemotron_decision(config: PretrainedConfig) -> bool:
-    return "NemotronForDecision" in (config.architectures or [])
+    architectures = config.architectures or []
+    if "NemotronForDecision" not in architectures:
+        return False
+    return resolved_architecture(architectures) == "NemotronForDecision"
 
 
 def nemotron_decision_attention_layout(config: PretrainedConfig) -> str:
@@ -32,6 +50,16 @@ def nemotron_decision_attention_layout(config: PretrainedConfig) -> str:
     return layout
 
 
+def nemotron_decision_packing_error(
+    config: PretrainedConfig, dtype: torch.dtype
+) -> str | None:
+    if vars(config).get("state_end_token_id") is None:
+        return "Packed reads require state_end_token_id in the checkpoint"
+    if dtype not in (torch.float16, torch.bfloat16):
+        return "Packed decision reads require float16 or bfloat16 activations"
+    return None
+
+
 def load_nemotron_decision_config(model_path: str, revision: str | None) -> dict:
     config_path = cached_file(model_path, "decision.json", revision=revision)
     template_path = cached_file(
@@ -41,9 +69,16 @@ def load_nemotron_decision_config(model_path: str, revision: str | None) -> dict
     config["chat_template"] = Path(template_path).read_text()
     if config.get("noul_options", ["false", "true"]) != ["false", "true"]:
         raise ValueError("Nemotron Decision requires noul_options in false, true order")
-    for name in ("max_questions", "max_input_tokens", "max_candidates_per_read"):
+    for name in ("max_questions", "max_input_tokens"):
         if type(config[name]) is not int or config[name] < 1:
             raise ValueError(f"decision.json {name} must be a positive integer")
+    if (
+        type(config["max_candidates_per_read"]) is not int
+        or config["max_candidates_per_read"] < 2
+    ):
+        raise ValueError(
+            "decision.json max_candidates_per_read must be an integer >= 2"
+        )
     for kind in ("choice", "score", "noul"):
         labels = config["labels"][kind]
         if (

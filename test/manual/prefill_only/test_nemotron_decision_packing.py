@@ -1,6 +1,7 @@
 """Compare packed Decision reads and adapter routing with an explicit masked reference."""
 
 import gc
+import json
 import math
 import os
 import runpy
@@ -247,7 +248,7 @@ class TestNemotronDecisionPacking(CustomTestCase):
         cls.cases = make_packed_fixtures(model_path, directory)
         gc.collect()
         torch.cuda.empty_cache()
-        cls.url = DEFAULT_URL_FOR_TEST
+        cls.url = os.environ.get("NEMOTRON_DECISION_TEST_URL", DEFAULT_URL_FOR_TEST)
         server = popen_launch_server(
             model_path,
             cls.url,
@@ -255,7 +256,13 @@ class TestNemotronDecisionPacking(CustomTestCase):
             other_args=(["--revision", REVISION] if REVISION else [])
             + [
                 "--json-model-override-args",
-                '{"decision_attention_layout":"state_sees_no_questions"}',
+                json.dumps(
+                    {
+                        "decision_attention_layout": os.environ.get(
+                            "NEMOTRON_DECISION_TEST_LAYOUT", "state_sees_own_question"
+                        )
+                    }
+                ),
                 # Fix the GPU batch shape for exact API/native score comparisons.
                 "--max-running-requests",
                 "1",
@@ -274,7 +281,7 @@ class TestNemotronDecisionPacking(CustomTestCase):
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
         ).raise_for_status()
 
-    def check_case(self, case, route, return_prompt_token_ids=False):
+    def check_case(self, case, route, return_prompt_token_ids=False, packed=True):
         payload = case["payload"]
         if route == "/v1/decisions":
             questions = []
@@ -298,30 +305,68 @@ class TestNemotronDecisionPacking(CustomTestCase):
                 input=payload["state"],
                 questions=questions,
             )
+        payload = {
+            **payload,
+            "read_kwargs": {
+                "decision_attention_layout": "state_sees_no_questions"
+                if packed
+                else "state_sees_own_question"
+            },
+        }
         if return_prompt_token_ids:
             payload = {**payload, "return_prompt_token_ids": True}
         response = requests.post(self.url + route, json=payload, timeout=120)
         response.raise_for_status()
         data = response.json()
         self.assertEqual(set(data["answers"]), set(case["probabilities"]))
-        native = requests.post(
-            self.url + "/generate",
-            json=dict(
-                input_ids=case["native_input_ids"],
-                decision_layout=case["layout"],
-                token_indices_to_pool=case["slots"],
-                lora_path=case["adapter_name"],
-                token_ids_logprob=sorted(
-                    {token for labels in case["labels"].values() for token in labels}
-                ),
-                sampling_params={"max_new_tokens": 0},
-                return_logprob=True,
-                logprob_start_len=0,
+        native_payload = dict(
+            lora_path=case["adapter_name"],
+            token_ids_logprob=sorted(
+                {token for labels in case["labels"].values() for token in labels}
             ),
-            timeout=120,
+            sampling_params={"max_new_tokens": 0},
+            return_logprob=True,
+            logprob_start_len=0,
         )
-        native.raise_for_status()
-        rows = native.json()["meta_info"]["input_token_ids_logprobs"]
+        if packed:
+            native = requests.post(
+                self.url + "/generate",
+                json=dict(
+                    native_payload,
+                    input_ids=case["native_input_ids"],
+                    decision_layout=case["layout"],
+                    token_indices_to_pool=case["slots"],
+                ),
+                timeout=120,
+            )
+            native.raise_for_status()
+            rows = native.json()["meta_info"]["input_token_ids_logprobs"]
+            expected_usage = case["prompt_tokens"]
+        else:
+            rows, expected_usage = [], 0
+            shared = case["layout"][0]
+            offset = shared
+            for (name, labels), length in zip(
+                case["labels"].items(), case["layout"][1:]
+            ):
+                ids = (
+                    case["native_input_ids"][:shared]
+                    + case["native_input_ids"][offset : offset + length]
+                )
+                native = requests.post(
+                    self.url + "/generate",
+                    json=dict(
+                        native_payload,
+                        input_ids=ids,
+                        logprob_start_len=-1,
+                        token_ids_logprob=labels,
+                    ),
+                    timeout=120,
+                )
+                native.raise_for_status()
+                rows.extend(native.json()["meta_info"]["output_token_ids_logprobs"])
+                offset += length
+                expected_usage += len(ids)
         native_scores = dict(zip(case["probabilities"], rows))
         for name, expected in case["probabilities"].items():
             answer = data["answers"][name]
@@ -336,20 +381,80 @@ class TestNemotronDecisionPacking(CustomTestCase):
             logprobs = [row[token] for token in case["labels"][name]]
             temperature = self.metadata.get("temperature", {}).get(kind, 1.0)
             weights = [math.exp((v - max(logprobs)) / temperature) for v in logprobs]
-            total = math.fsum(weights)
+            total = (
+                sum(weights)
+                if not packed and temperature == 1.0
+                else math.fsum(weights)
+            )
             native_probabilities = dict(zip(expected, [v / total for v in weights]))
             if route == "/v1/systemone" and kind == "noul":
                 self.assertEqual(answer["noul"], native_probabilities["yes"])
             else:
                 self.assertEqual(actual, native_probabilities)
-            self.assertEqual(
-                max(actual, key=actual.get), max(expected, key=expected.get)
-            )
+            if packed:
+                self.assertEqual(
+                    max(actual, key=actual.get), max(expected, key=expected.get)
+                )
             mass_key = "x_label_mass" if route == "/v1/systemone" else "label_mass"
             self.assertEqual(answer[mass_key], label_mass(logprobs))
         token_key = "input_tokens" if route == "/v1/systemone" else "prompt_tokens"
-        self.assertEqual(data["usage"][token_key], case["prompt_tokens"])
+        self.assertEqual(data["usage"][token_key], expected_usage)
         return data
+
+    def test_request_layout_defaults_and_errors_on_both_apis(self):
+        default = os.environ.get(
+            "NEMOTRON_DECISION_TEST_LAYOUT", "state_sees_own_question"
+        )
+        for route, payload in (
+            (
+                "/v1/systemone",
+                dict(
+                    model="decision-test",
+                    state={"city": "Paris"},
+                    questions={
+                        "q": dict(type="noul", instructions="Is this city in France?")
+                    },
+                ),
+            ),
+            (
+                "/v1/decisions",
+                dict(
+                    model="decision-test",
+                    input={"city": "Paris"},
+                    questions=[
+                        dict(id="q", type="yes_no", question="Is this city in France?")
+                    ],
+                ),
+            ),
+        ):
+
+            def send(**extra):
+                return requests.post(
+                    self.url + route, json={**payload, **extra}, timeout=120
+                )
+
+            expected = send(read_kwargs={"decision_attention_layout": default})
+            expected.raise_for_status()
+            for extra in ({}, {"read_kwargs": {}}, {"read_kwargs": None}):
+                response = send(**extra)
+                response.raise_for_status()
+                for key in ("answers", "usage"):
+                    self.assertEqual(response.json()[key], expected.json()[key])
+            for options in (
+                {"layout": "state_sees_no_questions"},
+                {"decision_attention_layout": "state_sees_own_questions"},
+                {"decision_attention_layout": "state_sees_all_questions"},
+                {"decision_attention_layout": True},
+                {"decision_attention_layout": ["state_sees_no_questions"]},
+            ):
+                response = send(read_kwargs=options)
+                self.assertEqual(response.status_code, 400, response.text)
+            send(
+                read_kwargs={"decision_attention_layout": "state_sees_own_question"}
+            ).raise_for_status()
+            send(
+                read_kwargs={"decision_attention_layout": "state_sees_no_questions"}
+            ).raise_for_status()
 
     def test_packed_masks_and_adapter_readouts_match_reference_under_concurrency(self):
         red = next(
@@ -371,9 +476,13 @@ class TestNemotronDecisionPacking(CustomTestCase):
         for route in ("/v1/systemone", "/v1/decisions"):
             for case in self.cases:
                 self.check_case(case, route)
+                self.check_case(case, route, packed=False)
             with ThreadPoolExecutor(4) as pool:
                 list(
-                    pool.map(lambda case: self.check_case(case, route), self.cases * 2)
+                    pool.map(
+                        lambda pair: self.check_case(pair[0], route, packed=pair[1]),
+                        [(case, mode) for case in self.cases for mode in (True, False)],
+                    )
                 )
             invalid = {
                 **self.cases[0],

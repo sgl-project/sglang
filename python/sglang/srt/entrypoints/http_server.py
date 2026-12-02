@@ -18,6 +18,7 @@ This file implements HTTP APIs for the inference engine via fastapi.
 """
 
 import asyncio
+import copy
 import dataclasses
 import errno
 import inspect
@@ -32,6 +33,7 @@ import threading
 import time
 import traceback
 import uuid
+import weakref
 from contextlib import asynccontextmanager
 from functools import partial
 from http import HTTPStatus
@@ -393,7 +395,12 @@ async def lifespan(fast_api_app: FastAPI):
 
     # Initialize System One compatible decision handler
     fast_api_app.state.systemone_serving = SystemOneServing(
-        fast_api_app.state.openai_serving_chat
+        fast_api_app.state.openai_serving_chat,
+        question_encoder=fast_api_app.state.openai_serving_decisions.question_encoder,
+    )
+    configure_decision_openapi_schemas(
+        fast_api_app,
+        fast_api_app.state.systemone_serving.question_encoder is not None,
     )
 
     # Launch tool server
@@ -2209,6 +2216,45 @@ async def anthropic_v1_count_tokens(
     return await raw_request.app.state.anthropic_serving.handle_count_tokens(
         request, raw_request
     )
+
+
+_BASE_DECISION_OPENAPI: weakref.WeakKeyDictionary[FastAPI, Any] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def configure_decision_openapi_schemas(fast_api_app: FastAPI, native: bool) -> None:
+    base_openapi = _BASE_DECISION_OPENAPI.setdefault(fast_api_app, fast_api_app.openapi)
+    fast_api_app.openapi_schema = None
+    if not native:
+        fast_api_app.openapi = base_openapi
+        return
+
+    def _nemotron_decision_openapi():
+        if fast_api_app.openapi_schema is not None:
+            return fast_api_app.openapi_schema
+        schema = copy.deepcopy(base_openapi())
+        components = schema.setdefault("components", {}).setdefault("schemas", {})
+        paths = schema.get("paths", {})
+        for route_path, model_cls in (
+            ("/v1/systemone", NemotronDecisionRequest),
+            ("/v1/decisions", NemotronDecisionsRequest),
+        ):
+            post = paths.get(route_path, {}).get("post")
+            if not post or "requestBody" not in post:
+                continue
+            model_schema = model_cls.model_json_schema(
+                ref_template="#/components/schemas/{model}"
+            )
+            components.update(model_schema.pop("$defs", {}))
+            components[model_cls.__name__] = model_schema
+            post["requestBody"]["content"]["application/json"]["schema"] = {
+                "$ref": f"#/components/schemas/{model_cls.__name__}"
+            }
+        fast_api_app.openapi_schema = schema
+        return schema
+
+    fast_api_app.openapi = _nemotron_decision_openapi
 
 
 def _validate_decision_body(body, request_type):

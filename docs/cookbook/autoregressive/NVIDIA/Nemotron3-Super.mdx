@@ -2,6 +2,7 @@
 title: NVIDIA Nemotron3-Super
 metatags:
     description: "Deploy NVIDIA Nemotron3-Super with SGLang - 120B hybrid MoE model (12B active) with 1M context window optimized for multi-agent systems and tool use."
+modalities: [text]
 ---
 
 import { Nemotron3SuperDeployment } from '/src/snippets/autoregressive/nemotron3-super-deployment.jsx';

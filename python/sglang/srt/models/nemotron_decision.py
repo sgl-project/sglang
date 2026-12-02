@@ -5,7 +5,6 @@
 import torch
 
 from sglang.srt.configs.nemotron_decision import (
-    PACKED_ATTENTION_LAYOUT,
     nemotron_decision_attention_layout,
 )
 from sglang.srt.environ import envs
@@ -131,7 +130,9 @@ class NemotronForDecision(Ministral3ForCausalLM):
         if config.is_causal or config.sliding_window is not None:
             raise ValueError("Nemotron Decision requires full bidirectional attention")
         model_class = Ministral3Model
-        if nemotron_decision_attention_layout(config) == PACKED_ATTENTION_LAYOUT:
+        nemotron_decision_attention_layout(config)
+        # Prepare packing independently of the default requested layout.
+        if vars(config).get("state_end_token_id") is not None:
             model_class = NemotronDecisionModel
         model = model_class(config=config, quant_config=quant_config, prefix=prefix)
         for layer in model.layers[model.start_layer : model.end_layer]:

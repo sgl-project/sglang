@@ -53,6 +53,7 @@ _PARSER_TOGGLE_MODES = (
 )
 # Answer text of a finished reply, rendered only to see what precedes an answer.
 _REPLY_SENTINEL = "DECISION_ANSWER"
+_UNSET = object()
 
 
 class QuestionView(msgspec.Struct, frozen=True):
@@ -74,7 +75,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
     # Named in setup refusals, so each decision route reports itself.
     route = "/v1/decisions"
 
-    def __init__(self, chat_serving: OpenAIServingChat):
+    def __init__(self, chat_serving: OpenAIServingChat, question_encoder: Any = _UNSET):
         super().__init__(chat_serving.tokenizer_manager)
         # Render the way the chat route does, and refuse where it renders differently.
         self.template_manager = chat_serving.template_manager
@@ -85,10 +86,14 @@ class OpenAIServingDecisions(OpenAIServingBase):
         self.joint_head_config = self.tokenizer_manager.model_config.joint_head_config
         self.pointer_head = self.tokenizer_manager.model_config.pointer_head
         tokenizer = self.tokenizer_manager.tokenizer
-        self.question_encoder = create_decision_encoder(
-            self.tokenizer_manager.model_config,
-            tokenizer,
-            self.tokenizer_manager.max_req_input_len,
+        self.question_encoder = (
+            create_decision_encoder(
+                self.tokenizer_manager.model_config,
+                tokenizer,
+                self.tokenizer_manager.max_req_input_len,
+            )
+            if question_encoder is _UNSET
+            else question_encoder
         )
         self.prompt_format_version = (
             PROMPT_FORMAT_VERSION
@@ -140,6 +145,9 @@ class OpenAIServingDecisions(OpenAIServingBase):
         return "decision-"
 
     def _validate_request(self, request: DecisionRequest) -> Optional[str]:
+        error = self._validate_read_kwargs(request.read_kwargs)
+        if error is not None:
+            return error
         error = self._validate_server(request.model) or self._validate_images(
             request.images
         )
@@ -157,8 +165,9 @@ class OpenAIServingDecisions(OpenAIServingBase):
         # Token IDs alone cannot replay the packed attention mask.
         if (
             self.question_encoder is not None
-            and self.question_encoder.packed
             and request.return_prompt_token_ids
+            and self.question_encoder.resolve_attention_layout(request.read_kwargs)
+            == "state_sees_no_questions"
         ):
             return "return_prompt_token_ids cannot replay shared attention through /v1/score"
         version = request.prompt_format_version
@@ -168,6 +177,15 @@ class OpenAIServingDecisions(OpenAIServingBase):
                 f"uses version {self.prompt_format_version}"
             )
         return self._validate_reasoning(request.chat_template_kwargs)
+
+    def _validate_read_kwargs(self, read_kwargs) -> Optional[str]:
+        if self.question_encoder is None:
+            return "This model does not support read_kwargs" if read_kwargs else None
+        try:
+            self.question_encoder.resolve_attention_layout(read_kwargs)
+        except ValueError as e:
+            return str(e)
+        return None
 
     def _validate_server(self, model: str) -> Optional[str]:
         """Refuse servers this route cannot render faithfully."""
@@ -425,35 +443,32 @@ class OpenAIServingDecisions(OpenAIServingBase):
         raw_request: Request,
         temperature: float = 1.0,
         lora_path: Optional[str] = None,
+        read_kwargs: Optional[Dict[str, Any]] = None,
     ):
         """Encode and score the questions."""
         prompts, label_token_ids, image_data = await _encode_all(adapted_request)
-        adapter = {"lora_path": lora_path} if lora_path is not None else {}
-        if self.question_encoder is not None and self.question_encoder.packed:
-            from sglang.srt.entrypoints.systemone.nemotron_packing import (
-                score_packed_decisions,
+        if self.question_encoder is None:
+            adapter = {"lora_path": lora_path} if lora_path is not None else {}
+            result = await self.tokenizer_manager.score_prompts(
+                prompts=prompts,
+                label_token_ids=label_token_ids,
+                apply_softmax=True,
+                request=raw_request,
+                temperature=temperature,
+                return_token_logprobs=True,
+                image_data=image_data if any(image_data) else None,
+                **adapter,
             )
-
-            result = await score_packed_decisions(
-                self.tokenizer_manager,
-                self.question_encoder,
-                prompts,
-                label_token_ids,
-                raw_request,
-                self.question_encoder.packing_prefix(prompts[0]),
+        else:
+            result = await self.question_encoder.score(
+                manager=self.tokenizer_manager,
+                prompts=prompts,
+                label_token_ids=label_token_ids,
+                request=raw_request,
+                read_kwargs=read_kwargs,
+                temperature=temperature,
                 lora_path=lora_path,
             )
-            return prompts, label_token_ids, result
-        result = await self.tokenizer_manager.score_prompts(
-            prompts=prompts,
-            label_token_ids=label_token_ids,
-            apply_softmax=True,
-            request=raw_request,
-            temperature=temperature,
-            return_token_logprobs=True,
-            image_data=image_data if any(image_data) else None,
-            **adapter,
-        )
         return prompts, label_token_ids, result
 
     async def _handle_non_streaming_request(
@@ -471,6 +486,7 @@ class OpenAIServingDecisions(OpenAIServingBase):
         prompts, label_token_ids, result = await self._score(
             adapted_request=adapted_request,
             raw_request=raw_request,
+            read_kwargs=request.read_kwargs,
             temperature=request.temperature if self.question_encoder is None else 1.0,
             **({"lora_path": adapter} if adapter is not None else {}),
         )

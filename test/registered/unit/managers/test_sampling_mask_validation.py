@@ -25,7 +25,7 @@ class TestSamplingMaskValidation(CustomTestCase):
         self.addCleanup(override.restore)
         self.manager = TokenizerManager.__new__(TokenizerManager)
         self.manager.is_single_token_read = False
-        self.manager.is_packed_decision = False
+        self.manager.can_pack_decision = False
         self.manager.max_req_len = 128
         self.manager.max_req_input_len = 122
         self.manager.num_reserved_tokens = 0
@@ -106,11 +106,17 @@ class TestSamplingMaskValidation(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "requires Nemotron"):
             self.manager._validate_one_request(request(), ids)
         self.manager.is_single_token_read = True
-        with self.assertRaisesRegex(ValueError, "state_sees_no_questions"):
+        with self.assertRaisesRegex(
+            ValueError, "does not support packed decision_layout"
+        ):
             self.manager._validate_one_request(request(), ids)
-        self.manager.is_packed_decision = True
+        self.manager.can_pack_decision = True
         self.manager._validate_one_request(request(), ids)
         for updates, error in (
+            (
+                {"input_ids": None, "input_embeds": [[0.1, 0.2]] * len(ids)},
+                "requires input token IDs",
+            ),
             ({"decision_layout": [2, 2, 1]}, "decision_layout"),
             ({"decision_layout": [True, 2, 3]}, "decision_layout"),
             ({"decision_layout": [1, 1, 2, 2]}, "decision_layout"),
