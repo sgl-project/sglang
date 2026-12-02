@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.kernels.ops.kvcache import hicache_direct
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyBufferInfo,
@@ -1986,6 +1987,57 @@ class TestMambaXpuBackupDispatch(CustomTestCase):
         draft = _mamba_state(layers=1, slots=self.SLOTS)
         _, sources = self._backup((draft,), chunk_bytes=1)
         self.assertEqual([tuple(s.shape[:2]) for s in sources], [(3, 1)] * 6)
+
+
+class TestHiCacheDirectKernelCtaCap(CustomTestCase):
+    """The page_row JIT module is keyed on its grid cap: the cap that compiles it at startup
+    must be the one every copy launches with, or the first copy builds a second module mid-serving."""
+
+    def _kernel_and_quotas(self):
+        quotas = []
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                unittest.mock.patch.object(
+                    hicache_direct,
+                    "_unavailable_reason",
+                    lambda page_bytes, *, block_quota: quotas.append(block_quota),
+                )
+            )
+            stack.enter_context(
+                unittest.mock.patch.object(
+                    hicache_direct, "prepare_page_ids", lambda *a, **k: None
+                )
+            )
+            stack.enter_context(
+                unittest.mock.patch.object(
+                    hicache_direct,
+                    "transfer_page_rows",
+                    lambda *a, block_quota, **k: quotas.append(block_quota),
+                )
+            )
+            kernel = hicache_direct.HiCacheDirectKernel(
+                pool_name="kv",
+                unsupported=None,
+                host_pool=torch.zeros((4, 2, 128), dtype=torch.uint8),
+                device_layers=[torch.zeros(512, dtype=torch.uint8) for _ in range(2)],
+                page_size=1,
+            )
+            kernel.copy(torch.arange(2), torch.arange(2), load=False)
+        return quotas
+
+    def test_cap_reaches_warmup_and_every_copy(self):
+        with envs.SGLANG_HICACHE_DIRECT_KERNEL_CTA_CAP.override(16):
+            self.assertEqual(self._kernel_and_quotas(), [16, 16])
+
+    def test_unset_cap_keeps_the_full_grid(self):
+        with envs.SGLANG_HICACHE_DIRECT_KERNEL_CTA_CAP.override(None):
+            envs.SGLANG_HICACHE_DIRECT_KERNEL_CTA_CAP.clear()
+            self.assertEqual(self._kernel_and_quotas(), [1024, 1024])
+
+    def test_cap_below_one_is_rejected(self):
+        with envs.SGLANG_HICACHE_DIRECT_KERNEL_CTA_CAP.override(0):
+            with self.assertRaisesRegex(ValueError, "CTA_CAP must be >= 1"):
+                self._kernel_and_quotas()
 
 
 if __name__ == "__main__":

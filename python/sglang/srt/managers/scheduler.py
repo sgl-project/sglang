@@ -103,6 +103,9 @@ from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
 )
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.kv_events import uses_dynamo_format
+from sglang.srt.disaggregation.late_dp_placement import (
+    maybe_create_decode_late_placement,
+)
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
@@ -565,6 +568,7 @@ class Scheduler(
         # Parse args
         self.server_args = server_args
         self.nccl_port = port_args.nccl_port
+        self.decode_placement_ipc_name = port_args.decode_placement_ipc_name
         self.schedule_policy = get_schedule().schedule_policy
         self.enable_priority_scheduling = get_schedule().enable_priority_scheduling
         self.abort_on_priority_when_disabled = (
@@ -1768,6 +1772,9 @@ class Scheduler(
                 num_reserved_decode_tokens=get_disagg().num_reserved_decode_tokens,
                 transfer_backend=self.transfer_backend,
                 draft_kv_ring=draft_kv_ring,
+                late_placement=maybe_create_decode_late_placement(
+                    self.decode_placement_ipc_name
+                ),
             )
 
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
@@ -3443,6 +3450,7 @@ class Scheduler(
                 disagg_mode=self.disaggregation_mode,
                 routed_dp_rank=recv_req.routed_dp_rank,
                 disagg_prefill_dp_rank=recv_req.disagg_prefill_dp_rank,
+                decode_late_placed=recv_req.decode_late_placed,
                 kv_hints=recv_req.kv_hints,
                 vocab_size=self.model_config.token_id_vocab_size,
                 priority=recv_req.priority,

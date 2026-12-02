@@ -875,6 +875,9 @@ class Envs:
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
+    # PD decode with DP attention and a deferred allocation policy: bind each request's
+    # DP rank at prefill readiness (disaggregation/late_dp_placement.py).
+    SGLANG_DISAGG_DECODE_LATE_DP_PLACEMENT = EnvBool(False)
     SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL = EnvInt(120)
     # Deferred decode-side KV release: on abort, hold an in-flight request's KV
     # pages/slot until the prefill acks the transfer drained, or the timeout
@@ -947,6 +950,9 @@ class Envs:
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE = EnvInt(None)
     SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM = EnvBool(False)
+    # Max CTAs of one direct_kernel page_row copy; 1024 fills any GPU. On GB300 the copy is
+    # C2C-bound from 8 CTAs up, so more only take SMs from forwards (16 measured best).
+    SGLANG_HICACHE_DIRECT_KERNEL_CTA_CAP = EnvInt(1024)
     # Per-node --hicache-size from measured host headroom, e.g. "760:185,735:180":
     # GiB threshold -> GB per rank, highest match wins, else --hicache-size.
     SGLANG_HICACHE_SIZE_BY_HEADROOM = EnvStr(None)
@@ -1928,6 +1934,10 @@ class Envs:
     # Stock top-1 EAGLE draft extend under CUDA graphs: the graph writes the top-1 proposal and the
     # DSA seed rows of the selected positions, instead of eager argmax / ones / gather after replay.
     SGLANG_OPT_SPEC_DRAFT_EXTEND_TOP1_IN_GRAPH = EnvBool(False)
+    # Sampled top-k-1 chain verify at acceptance thresholds 1: one top-p target sample per
+    # verify row from a deterministic cluster kernel, drawn alike on every attention-TP rank
+    # (no broadcast), then the fused chain acceptance (speculative/chain_topp_sampling.py).
+    SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING = EnvBool(False)
     # DP attention, vocabulary-parallel LM head: the logits path gathers every DP group's hidden
     # rows by multimem stores of one writer rank per group into a TP-group symmetric buffer,
     # instead of an all-reduce of a zero-filled buffer (NCCL ring past world 16); bit-identical.

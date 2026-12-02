@@ -22,12 +22,14 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import msgspec.structs
+import zmq
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.disaggregation.late_dp_placement import LatePlacementBroker
 from sglang.srt.managers import io_struct
 from sglang.srt.managers.data_parallel_controller import (
     DataParallelController,
@@ -38,6 +40,7 @@ from sglang.srt.managers.data_parallel_controller import (
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
+    DecodePlacementReq,
     TokenizedGenerateReqInput,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
@@ -861,6 +864,60 @@ class TestDPAttentionAbortRoute(CustomTestCase):
 
                 self.assertEqual(first[1] + second[1], [gen, abort])
                 self.assertEqual((first[0] + second[0]).count(abort), 1)
+
+
+class TestDecodeLateDpPlacementRoute(CustomTestCase):
+    def test_handed_back_request_and_its_transit_abort_reach_the_placed_rank(self):
+        """Under late DP placement the router's rank only registers the request.
+        Its hand-back is placed on the least-loaded rank, and a client abort that
+        was broadcast while the request moved between ranks follows it there."""
+        ctl = _make_controller(num_dp_ranks=3)
+        ctl.control_message_step = 1
+        ctl.refresh_load_budget_on_dispatch = False
+        ctl.refresh_load_budget = MagicMock()
+        ctl.dispatching = ctl.round_robin_scheduler
+        ctl.late_placement = LatePlacementBroker(3)
+        ctl.late_placement.update_loads(
+            [
+                _load(dp_rank=r, timestamp=1.0, num_running_reqs=n)
+                for r, n in ((0, 4), (1, 2), (2, 1))
+            ]
+        )
+        ctl.init_dispatcher()
+        gen = TokenizedGenerateReqInput(
+            rid="r",
+            routed_dp_rank=0,
+            input_text="",
+            input_ids=[1],
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(),
+            return_logprob=False,
+            logprob_start_len=0,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            bootstrap_room=7,
+        )
+        ctl._request_dispatcher(gen)
+        ctl._request_dispatcher(AbortReq(rid="r"))
+        hand_back = DecodePlacementReq(rid="r", bootstrap_room=7, home_dp_rank=0)
+        ctl.recv_from_decode_ranks = MagicMock()
+        ctl.recv_from_decode_ranks.recv_pyobj.side_effect = [hand_back, zmq.ZMQError()]
+        ctl.handle_placement_msgs()
+
+        sent = [[c.args[0] for c in w.send_pyobj.call_args_list] for w in ctl.workers]
+        self.assertEqual(
+            [type(m).__name__ for m in sent[0]],
+            ["TokenizedGenerateReqInput", "AbortReq"],
+        )
+        self.assertEqual([type(m).__name__ for m in sent[1]], ["AbortReq"])
+        placed, abort = sent[2][1:]
+        self.assertIsInstance(sent[2][0], AbortReq)  # the broadcast, before placement
+        self.assertTrue(placed.decode_late_placed)
+        self.assertIsNone(placed.routed_dp_rank)
+        self.assertEqual(abort.rid, "r")
 
 
 if __name__ == "__main__":

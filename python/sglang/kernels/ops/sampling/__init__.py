@@ -83,6 +83,15 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="sampling.verify_topp_chain",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.sampling.verify_topp_chain:verify_topp_chain_sample",
+        # Thread-block clusters and distributed shared memory.
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))}),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="sampling.accumulate_penalty_counts",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.sampling.penalty_counts:accumulate_penalty_counts",

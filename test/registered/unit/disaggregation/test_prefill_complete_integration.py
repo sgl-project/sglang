@@ -28,6 +28,7 @@ from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.disaggregation.decode_readiness import DecodeReadinessPacer
 from sglang.srt.disaggregation.fake.conn import FakeKVSender
+from sglang.srt.disaggregation.late_dp_placement import HandedBackRooms
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
@@ -305,7 +306,13 @@ class TestAllocationIntegration(CustomTestCase):
         return MooncakeKVSender(self.prefill, "prefill:8998", room)
 
     def receiver(
-        self, room=1, policy="prefill_complete", stages=None, decode=None, replicas=1
+        self,
+        room=1,
+        policy="prefill_complete",
+        stages=None,
+        decode=None,
+        replicas=1,
+        skip_bootstrap=False,
     ):
         """replicas: decode attention-TP ranks that each receive the room's KV."""
         stages = stages or [self.prefill]
@@ -342,8 +349,183 @@ class TestAllocationIntegration(CustomTestCase):
 
         receiver._connect_to_bootstrap_server = Mock(side_effect=connect)
         with patch.object(receiver, "_setup_bootstrap_infos"):
-            receiver.init(0)
+            receiver.init(0, skip_bootstrap=skip_bootstrap)
         return receiver
+
+    def hand_back(self, receiver, room):
+        """What a decode rank does at readiness under late DP placement."""
+        mgr = receiver.kv_mgr
+        if mgr.handed_back_rooms is None:
+            mgr.handed_back_rooms = HandedBackRooms()
+        mgr.handed_back_rooms.add(room=room, rid=f"rid-{room}")
+        receiver.abort_notified = True
+        receiver.clear()
+
+    def decode_group(self, first_port, size=4):
+        """The decode managers of one DP group of attention TP `size`."""
+        group = [self.manager("decode", first_port + i) for i in range(size)]
+        for mgr in group:
+            self.endpoints[("decode", mgr.rank_port)] = mgr
+        return group
+
+    def ready_group(self, room, group):
+        sender = self.sender(room)
+        home = [self.receiver(room, decode=mgr, replicas=len(group)) for mgr in group]
+        self.flush()
+        sender.signal_decode_readiness()
+        self.flush()
+        for receiver in home:
+            self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+        return sender, home
+
+    def test_late_placement_moves_an_attention_tp_group(self):
+        """MID: every attention-TP rank of the home group registered the room. All four
+        hand it back without an ABORT (one would make prefill cancel the room), all four
+        ranks of the placed group skip BOOTSTRAP (a fifth endpoint would be rejected),
+        and the transfer's Success reaches the placed group."""
+        home_group, placed_group = self.decode_group(10), self.decode_group(20)
+        _, home = self.ready_group(1, home_group)
+        for receiver in home:
+            self.hand_back(receiver, 1)
+        self.assertEqual(list(self.wire), [])
+        placed = [
+            self.receiver(1, decode=mgr, replicas=4, skip_bootstrap=True)
+            for mgr in placed_group
+        ]
+        self.assertEqual(list(self.wire), [])
+        self.assertFalse(self.prefill.deferred_bootstrap.rooms[1].failed)
+        self.prefill.transfer_infos[1] = {
+            f"s{mgr.rank_port}": SimpleNamespace(
+                is_dummy=False, endpoint=mgr.local_ip, dst_port=mgr.rank_port
+            )
+            for mgr in placed_group
+        }
+        self.prefill.conclude_transfer(bootstrap_room=1, status=KVPoll.Success)
+        self.flush()
+        self.assertEqual([r.poll() for r in placed], [KVPoll.Success] * 4)
+
+    def test_failure_after_group_hand_back_reaches_the_right_ranks(self):
+        """Before the placed group's destinations land, a bootstrap failure is only
+        sent to the home group's registered endpoints, whose tombstones keep it for the
+        controller (the forward is the placed group's only notice); after they land, a
+        transfer failure reaches the placed group itself."""
+        for destinations_landed in (False, True):
+            with self.subTest(destinations_landed=destinations_landed):
+                room = 2 if destinations_landed else 1
+                base = 30 if destinations_landed else 10
+                home_group = self.decode_group(base)
+                placed_group = self.decode_group(base + 10)
+                _, home = self.ready_group(room, home_group)
+                for receiver in home:
+                    self.hand_back(receiver, room)
+                placed = [
+                    self.receiver(room, decode=mgr, replicas=4, skip_bootstrap=True)
+                    for mgr in placed_group
+                ]
+                if destinations_landed:
+                    self.prefill.transfer_infos[room] = {
+                        f"s{mgr.rank_port}": SimpleNamespace(
+                            is_dummy=False,
+                            endpoint=mgr.local_ip,
+                            dst_port=mgr.rank_port,
+                        )
+                        for mgr in placed_group
+                    }
+                    self.prefill.conclude_failure(
+                        bootstrap_room=room, failure_reason="transfer broke"
+                    )
+                else:
+                    self.prefill.update_status(room, KVPoll.Failed)
+                self.flush()
+                if destinations_landed:
+                    self.assertEqual([r.poll() for r in placed], [KVPoll.Failed] * 4)
+                else:
+                    kept = [m.handed_back_rooms.take_failures() for m in home_group]
+                    self.assertEqual(
+                        kept, [[(room, f"rid-{room}", "Prefill bootstrap failed")]] * 4
+                    )
+                    self.assertEqual(
+                        [r.poll() for r in placed], [KVPoll.WaitingForInput] * 4
+                    )
+
+    def test_late_placement_moves_the_room_without_a_second_bootstrap(self):
+        """A room handed back at readiness and placed on another decode rank (or
+        the same one) reserves at once without a BOOTSTRAP, which prefill would
+        fail for a second endpoint; prefill keeps the room, and the transfer's
+        Success reaches the rank whose destination it received."""
+        placed_rank = self.manager("decode", 3)
+        self.endpoints[("decode", 3)] = placed_rank
+        for room, target in ((1, placed_rank), (2, self.decode)):
+            with self.subTest(same_rank=target is self.decode):
+                sender, home = self.sender(room), self.receiver(room)
+                self.flush()
+                sender.signal_decode_readiness()
+                self.flush()
+                self.assertEqual(home.poll(), KVPoll.WaitingForInput)
+                self.hand_back(home, room)
+                self.assertEqual(list(self.wire), [])  # no ABORT
+                placed = self.receiver(room, decode=target, skip_bootstrap=True)
+                self.assertEqual(list(self.wire), [])  # no BOOTSTRAP
+                self.assertEqual(placed.poll(), KVPoll.WaitingForInput)
+                self.assertFalse(self.prefill.deferred_bootstrap.rooms[room].failed)
+                self.prefill.transfer_infos[room] = {
+                    "placed": SimpleNamespace(
+                        is_dummy=False,
+                        endpoint=target.local_ip,
+                        dst_port=target.rank_port,
+                    )
+                }
+                self.prefill.conclude_transfer(
+                    bootstrap_room=room, status=KVPoll.Success
+                )
+                self.flush()
+                self.assertEqual(placed.poll(), KVPoll.Success)
+
+    def test_handshake_spans_the_hand_back_hop(self):
+        """just_in_time's handshake runs from the readiness message to the placed
+        rank's destination, so the hand-back hop is in the estimate and the pacer
+        signals that much earlier; the room stays keyed to the home endpoint."""
+        placed_rank = self.manager("decode", 3)
+        self.endpoints[("decode", 3)] = placed_rank
+        now = [0.0]
+        with patch(
+            "sglang.srt.disaggregation.common.bootstrap.time.monotonic",
+            side_effect=lambda: now[0],
+        ):
+            sender, home = self.sender(), self.receiver()
+            self.flush()
+            now[0] = 10.0
+            sender.signal_decode_readiness()
+            self.flush()
+            self.hand_back(home, 1)
+            now[0] = 10.5
+            self.receiver(1, decode=placed_rank, skip_bootstrap=True)
+            self.prefill.update_status(1, KVPoll.WaitingForInput)
+            self.assertEqual(
+                sender.decode_handshake(),
+                DecodeHandshake(endpoints=(DECODE,), seconds=0.5, registered_at=0.0),
+            )
+
+    def test_bootstrap_failure_after_hand_back_is_kept_for_forwarding(self):
+        """Prefill still reports a bootstrap failure of a handed-back room to the
+        home rank's endpoint; the home rank keeps it for the DP controller, while a
+        late readiness from another PP stage is no failure."""
+        sender, home = self.sender(), self.receiver()
+        self.flush()
+        sender.signal_decode_readiness()
+        self.flush()
+        self.hand_back(home, 1)
+        self.decode.apply_prefill_status(
+            bootstrap_room=1, status=KVPoll.WaitingForInput, prefill_rank=1
+        )
+        self.assertEqual(self.decode.handed_back_rooms.take_failures(), [])
+        self.prefill.update_status(1, KVPoll.Failed)
+        self.flush()
+        self.assertEqual(
+            self.decode.handed_back_rooms.take_failures(),
+            [(1, "rid-1", "Prefill bootstrap failed")],
+        )
+        self.assertNotIn(1, self.decode.request_status)
 
     def test_receiver_hides_allocatable_status_until_source_finishes(self):
         sender, receiver = self.sender(), self.receiver()

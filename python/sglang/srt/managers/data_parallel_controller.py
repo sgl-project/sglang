@@ -29,6 +29,10 @@ import psutil
 import setproctitle
 import zmq
 
+from sglang.srt.disaggregation.late_dp_placement import (
+    LatePlacementBroker,
+    late_dp_placement_inactive_reason,
+)
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_rank_to_dp_rank,
@@ -43,6 +47,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenizedEmbeddingReqInput,
     BatchTokenizedGenerateReqInput,
     BlockReqInput,
+    DecodePlacementReq,
     ElasticScaleUpdateReq,
     ProfileReq,
     TokenizedEmbeddingReqInput,
@@ -159,6 +164,10 @@ class DPBudget:
 class DataParallelController:
     """A controller that dispatches requests to multiple data parallel workers."""
 
+    # Decode late DP placement (maybe_init_late_placement); None when off.
+    late_placement: LatePlacementBroker | None = None
+    recv_from_decode_ranks: zmq.Socket | None = None
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -228,6 +237,7 @@ class DataParallelController:
             caller="DataParallelController",
         )
         self._last_refresh_time = 0.0
+        self.maybe_init_late_placement(port_args)
 
         # To protect changing env vars to set CUDA_VISIBLE_DEVICES.
         self.env_lock = threading.Lock()
@@ -267,6 +277,56 @@ class DataParallelController:
 
         if get_observability().enable_metrics:
             start_cpu_monitor_thread("data_parallel_controller")
+
+    def maybe_init_late_placement(self, port_args: PortArgs) -> None:
+        """Decode only: place each request at prefill readiness, see
+        disaggregation/late_dp_placement.py."""
+        if not envs.SGLANG_DISAGG_DECODE_LATE_DP_PLACEMENT.get():
+            return
+        reason = late_dp_placement_inactive_reason()
+        if reason is not None:
+            logger.warning(
+                "SGLANG_DISAGG_DECODE_LATE_DP_PLACEMENT: set but inactive (%s)", reason
+            )
+            return
+        if get_parallel().node_rank != 0:
+            return
+        self.late_placement = LatePlacementBroker(get_parallel().num_dp_ranks)
+        self.recv_from_decode_ranks = get_zmq_socket(
+            self.context, zmq.PULL, port_args.decode_placement_ipc_name, True
+        )
+        logger.info(
+            "SGLANG_DISAGG_DECODE_LATE_DP_PLACEMENT: decode DP rank chosen at prefill "
+            "readiness by fewest running + placed requests over %d ranks; "
+            "routed_dp_rank only picks the rank that registers the request",
+            get_parallel().num_dp_ranks,
+        )
+
+    def handle_abort(self, req: AbortReq) -> None:
+        if self.late_placement is not None:
+            self.late_placement.note_abort(req)
+        self.send_to_all_workers(req)
+
+    def handle_placement_msgs(self) -> None:
+        while True:
+            try:
+                msg = sock_recv(self.recv_from_decode_ranks, flags=zmq.NOBLOCK)
+            except zmq.ZMQError:
+                break
+            assert isinstance(msg, DecodePlacementReq), type(msg)
+            self.refresh_load_budget()
+            self._send_placements(
+                self.late_placement.on_placement_msg(msg, self._active_workers)
+            )
+        if self.late_placement.has_held():
+            # Held requests wait for a rank below its cap; fresh snapshots free slots.
+            self.refresh_load_budget()
+            self._send_placements(self.late_placement.drain(self._active_workers))
+        self.late_placement.maybe_log_stats()
+
+    def _send_placements(self, actions) -> None:
+        for action in actions:
+            sock_send(self.workers[action.rank], action.obj)
 
     def send_to_all_workers(self, obj):
         for i, worker in enumerate(self.workers):
@@ -349,7 +409,10 @@ class DataParallelController:
         if now - self._last_refresh_time < 0.02:
             return
         self._last_refresh_time = now
-        self.dp_budget.update_budget(self.load_snapshot_reader.read_all())
+        loads = self.load_snapshot_reader.read_all()
+        self.dp_budget.update_budget(loads)
+        if self.late_placement is not None:
+            self.late_placement.update_loads(loads)
 
     def dispatching_with_trace(self, req: Req, refresh_load_budget: bool = True):
         is_health_check = is_health_check_generate_req(req)
@@ -370,6 +433,10 @@ class DataParallelController:
             self.dispatch_health_check(req)
         else:
             self.dispatching(req)
+            if self.late_placement is not None and isinstance(
+                req, TokenizedGenerateReqInput
+            ):
+                self.late_placement.remember(req)
         req.time_stats = time_stats
         req.time_stats.set_dp_dispatch_finish_time()
 
@@ -399,7 +466,7 @@ class DataParallelController:
                 (ProfileReq, self.send_to_all_workers),
                 # A scheduler ignores an abort for a rid it has not received yet,
                 # so every DP rank gets the abort on the socket its requests use.
-                (AbortReq, self.send_to_all_workers),
+                (AbortReq, self.handle_abort),
                 (ActiveRanksOutput, self.update_active_ranks),
                 (
                     ElasticScaleUpdateReq,
@@ -925,6 +992,8 @@ class DataParallelController:
                 except zmq.ZMQError:
                     break
                 self._request_dispatcher(recv_req)
+            if self.recv_from_decode_ranks is not None:
+                self.handle_placement_msgs()
 
 
 def run_scheduler_process_with_init_pipe(run_scheduler_process_func: Callable, pipe):
