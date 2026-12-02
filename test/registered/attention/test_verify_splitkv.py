@@ -30,11 +30,19 @@ from sglang.kernels.ops.attention.verify_splitkv import (
     can_handle,
     verify_splitkv_fwd,
 )
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.srt.utils import get_device
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cuda_ci,
+    register_xpu_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_xpu_ci(est_time=80, suite="extra-test-1-gpu-xpu")
+
+DEVICE = get_device()
 
 # Split-KV accumulates the prefix in parallel splits and merges via log-sum-exp;
 # it differs from the single-pass extend kernel only by reduction order. On-GPU
@@ -94,7 +102,9 @@ def _build_verify_inputs(
     )
 
 
-@unittest.skipIf(not torch.cuda.is_available(), "GPU required")
+@unittest.skipIf(
+    not (torch.cuda.is_available() or torch.xpu.is_available()), "GPU required"
+)
 class TestVerifySplitKV(CustomTestCase):
     def _run_parity(
         self,
@@ -111,7 +121,7 @@ class TestVerifySplitKV(CustomTestCase):
         kv_buffer_dtype=None,
         poisoned_n_splits=None,
     ):
-        device = "cuda"
+        device = DEVICE
         q, k, v, kb, vb, qo, kvp, kvi, mle = _build_verify_inputs(
             prefix_lens,
             l_ext,
@@ -235,7 +245,7 @@ class TestVerifySplitKV(CustomTestCase):
         # Centre the sink logits on the prefix log-sum-exp (~log(prefix_len) for
         # these random inputs) so the sink term ranges from negligible to dominant.
         lse = math.log(max(prefix_lens))
-        sinks = lse + 2.0 * torch.randn(h_q, device="cuda")
+        sinks = lse + 2.0 * torch.randn(h_q, device=DEVICE)
         return sinks.to(torch.bfloat16)
 
     def test_numerics_with_sinks(self):
@@ -283,7 +293,7 @@ class TestVerifySplitKV(CustomTestCase):
     #  the tree custom_mask; see verify_splitkv.can_handle docstring.)
     def _inputs(self):
         return _build_verify_inputs(
-            [512, 512], 4, 16, 2, 256, 256, torch.bfloat16, "cuda"
+            [512, 512], 4, 16, 2, 256, 256, torch.bfloat16, DEVICE
         )
 
     def test_fallback_non_causal(self):
@@ -296,9 +306,9 @@ class TestVerifySplitKV(CustomTestCase):
         # One sink per local query head is served; any other shape falls back.
         q, k, v, kb, vb, qo, kvp, kvi, mle = self._inputs()
         args = (q, k, v, kb, vb, qo, kvp, kvi, None, True, None, mle)
-        self.assertTrue(can_handle(*args, sinks=torch.zeros(16, device="cuda")))
-        self.assertFalse(can_handle(*args, sinks=torch.zeros(8, device="cuda")))
-        self.assertFalse(can_handle(*args, sinks=torch.zeros(1, 16, device="cuda")))
+        self.assertTrue(can_handle(*args, sinks=torch.zeros(16, device=DEVICE)))
+        self.assertFalse(can_handle(*args, sinks=torch.zeros(8, device=DEVICE)))
+        self.assertFalse(can_handle(*args, sinks=torch.zeros(1, 16, device=DEVICE)))
 
     def test_fallback_exotic_features(self):
         q, k, v, kb, vb, qo, kvp, kvi, mle = self._inputs()
@@ -338,7 +348,7 @@ class TestVerifySplitKV(CustomTestCase):
         # kernel is built for -- it GPU-faults on that shape. can_handle() must
         # reject it so the backend falls back to extend_attention_fwd.
         q, k, v, kb, vb, qo, kvp, kvi, mle = _build_verify_inputs(
-            [512, 512], 4, 16, 1, 576, 512, torch.bfloat16, "cuda"
+            [512, 512], 4, 16, 1, 576, 512, torch.bfloat16, DEVICE
         )
         self.assertEqual(q.shape[2], 576)
         self.assertEqual(v.shape[2], 512)
