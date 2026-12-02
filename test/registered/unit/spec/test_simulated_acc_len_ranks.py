@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative import dflash_worker_v2 as dflash_mod
 from sglang.srt.speculative.dspark_components.dspark_verify import TargetVerifyExecutor
 from sglang.srt.speculative.spec_utils import simulated_acc_len_generator
@@ -19,13 +20,16 @@ def _dspark_draw(monkeypatch):
     executor = TargetVerifyExecutor.__new__(TargetVerifyExecutor)
     executor.gamma = 5
     executor._simulate_acc_len = 3.5
-    executor._simulated_correct_len = torch.zeros((1,), dtype=torch.int64)
+    executor._simulated_num_correct_drafts = torch.zeros((1,), dtype=torch.int64)
     executor._simulated_acc_len_rng = simulated_acc_len_generator(17)
     executor.verify_epilogue = None
 
     def draw():
         executor.begin_simulated_step()
-        return executor._simulated_correct_len.item(), executor._simulated_bonus_seed
+        return (
+            executor._simulated_num_correct_drafts.item(),
+            executor._simulated_bonus_seed,
+        )
 
     return draw
 
@@ -45,11 +49,11 @@ def _dflash_draw(monkeypatch):
             worker,
             candidates=torch.tensor([[9, 1, 2, 3]]),
             next_token_logits=torch.zeros(1, 4, 8),
-            sampling_info=SimpleNamespace(is_all_greedy=True),
+            sampling_info=SimpleNamespace(facts=SamplingFacts(all_greedy=True)),
             draft_input=object(),
             prefix_lens=torch.tensor([3]),
             bs=1,
-        )[1].item()
+        ).accept_lens.item()
 
     return draw
 

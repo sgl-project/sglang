@@ -7,33 +7,22 @@ covered by the operator-library tests.
 
 from __future__ import annotations
 
-import sys
-import types
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 
-# Loaded before the torch_npu mock below: importing transformers runs
-# accelerate's find_spec("torch_npu"), which fails on a mock without __spec__.
-import sglang.srt.hf_transformers  # noqa: F401
+from sglang.test.ascend.test_ascend_utils import maybe_stub_modules
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=9, suite="extra-a-test-npu")
 
 # Avoid importing the real extensions on CPU.  ``layers.dcp`` performs optional
 # kernel discovery during import, so temporarily force the platform probe to
 # report CPU while loading the modules under test.
-sys.modules.setdefault("sgl_kernel_npu", types.ModuleType("sgl_kernel_npu"))
-_sgl_operators = types.ModuleType("sgl_kernel_npu.operators")
-_sgl_attention = types.ModuleType("sgl_kernel_npu.operators.attention")
-# dsa_dcp imports the public operator at module load; the real function needs
-# the NPU extension, so the tests patch this placeholder per case.
-_sgl_attention.sparse_flash_attention = None
-sys.modules.setdefault("sgl_kernel_npu.operators", _sgl_operators)
-sys.modules.setdefault("sgl_kernel_npu.operators.attention", _sgl_attention)
-sys.modules.setdefault("torch_npu", MagicMock(name="torch_npu"))
+maybe_stub_modules("torch_npu", "sgl_kernel_npu")
 import sglang.srt.utils as _utils  # noqa: E402
 from sglang.srt.utils import device as _device_utils  # noqa: E402
 
@@ -87,7 +76,7 @@ class _FakeGroup:
             output.copy_(input_tensor)
 
 
-class TestNpuDcpLengths(unittest.TestCase):
+class TestNpuDcpLengths(CustomTestCase):
     PAGE_SIZE = 4
 
     def test_owner_counts_cover_every_position(self):
@@ -167,7 +156,7 @@ class TestNpuDcpLengths(unittest.TestCase):
         self.assertTrue(torch.equal(got, expected))
 
 
-class TestNpuDcpSparseIndexRemap(unittest.TestCase):
+class TestNpuDcpSparseIndexRemap(CustomTestCase):
     PAGE_SIZE = 4
 
     def test_rank_zero_compacts_valid_entries_stably(self):
@@ -234,7 +223,7 @@ class TestNpuDcpSparseIndexRemap(unittest.TestCase):
         )
 
 
-class TestNpuDcpSparseAttentionContract(unittest.TestCase):
+class TestNpuDcpSparseAttentionContract(CustomTestCase):
     def setUp(self):
         self.calls = []
 
@@ -434,7 +423,7 @@ class TestNpuDcpSparseAttentionContract(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
 
-class TestNpuDcpBufferAndLseHelpers(unittest.TestCase):
+class TestNpuDcpBufferAndLseHelpers(CustomTestCase):
     def test_retraction_indices_map_target_kv_to_rank_local_slots(self):
         pool = SimpleNamespace(dcp_size=4, dcp_rank=2, page_size=2)
         indices = torch.tensor([0, 1, 4, 5, 6, 7, 12, 13], dtype=torch.int64)
@@ -466,12 +455,15 @@ class TestNpuDcpBufferAndLseHelpers(unittest.TestCase):
         pool.v_buffer = [torch.empty(4, 8, 1, 1)]
         pool.dcp_size = 4
         pool.is_draft_worker = False
-        pool.dsa_kv_cache_store_fp8 = False
+        pool.dsa_kv_cache_store_c8 = False
         pool.index_head_dim = 2
         pool.page_size = 8
         pool.index_page_size = 8
         pool.index_k_buffer = [torch.empty(4, 8, 1, 2)]
         pool.index_k_scale_buffer = [torch.empty(4, 8, 1)]
+        pool.start_layer = 0
+        pool.layer_num = 1
+        pool.indexer_layer_ids = (0,)
 
         ptrs, lens, item_lens = pool.get_contiguous_buf_infos()
         buffers = (
@@ -511,8 +503,9 @@ class TestNpuDcpBufferAndLseHelpers(unittest.TestCase):
             updates.append((len(lses), len(outputs)))
             return outputs[0], lses[0]
 
-        fake_torch_npu = types.SimpleNamespace(npu_attention_update=fake_update)
-        with patch.dict(sys.modules, {"torch_npu": fake_torch_npu}):
+        with patch(
+            "sglang.srt.layers.dcp.comm.attention_update", fake_update, create=True
+        ):
             got = cp_lse_ag_out_rs_mla_npu(out, lse, group)
         self.assertEqual(updates, [(2, 2)])
         self.assertEqual(group.calls[0][0], group.calls[0][1])
