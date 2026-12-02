@@ -65,6 +65,7 @@ class SageAttentionImpl(AttentionImpl):
         self.causal = causal
         self.softmax_scale = softmax_scale
         self.dropout = extra_impl_args.get("dropout_p", 0.0)
+        self.prepared_backend = extra_impl_args.get("prepared_backend", "nccl")
         self.quantize_before_a2a = extra_impl_args.get("quantize_before_a2a", False)
         if type(self.quantize_before_a2a) is not bool:
             raise ValueError("sage_attn quantize_before_a2a must be a boolean")

@@ -275,6 +275,10 @@ def prepared_subblock_sage_attention_forward(
         used_sequence=used,
         attention=attention,
         transport=transport,
+        backend=impl.schedule.prepared_backend,
     )
-    logger.info_once("MiniMax H3 prepared Sage QKV + CAKE SSA active: input a2a=nccl")
+    logger.info_once(
+        "MiniMax H3 prepared Sage QKV + CAKE SSA active: "
+        f"prepared_backend={impl.schedule.prepared_backend}"
+    )
     return result

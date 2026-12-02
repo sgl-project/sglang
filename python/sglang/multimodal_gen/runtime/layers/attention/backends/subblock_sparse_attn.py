@@ -419,12 +419,14 @@ class SubBlockSparseSchedule(msgspec.Struct, frozen=True):
     compute_mode: str
     quantize_before_a2a: bool = False
     dense_compute_mode: str = "auto"
+    prepared_backend: str = "nccl"
 
     @classmethod
     def from_server_args(cls) -> SubBlockSparseSchedule:
         from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 
         config = get_global_server_args().attention_backend_config or {}
+        prepared_backend = config.get("prepared_backend", "nccl")
         compute_mode = str(config.get("compute_mode", DEFAULT_COMPUTE_MODE))
         dense_compute_mode = config.get("dense_compute_mode", "auto")
         if dense_compute_mode not in ("auto", "bf16", "sage_fp8"):
@@ -460,6 +462,7 @@ class SubBlockSparseSchedule(msgspec.Struct, frozen=True):
             compute_mode=compute_mode,
             quantize_before_a2a=quantize_before_a2a,
             dense_compute_mode=dense_compute_mode,
+            prepared_backend=prepared_backend,
         )
         if not 0.0 <= schedule.sparsity < 1.0:
             raise ValueError(
@@ -572,6 +575,7 @@ class SubBlockSparseAttentionImpl(AttentionImpl):
                 prefix=f"{self.prefix}.dense",
                 packed_trailing_padding=True,
                 quantize_before_a2a=self.schedule.quantize_before_a2a,
+                prepared_backend=self.schedule.prepared_backend,
             )
         from sglang.multimodal_gen.runtime.layers.attention.selector import (
             get_attn_backend,
