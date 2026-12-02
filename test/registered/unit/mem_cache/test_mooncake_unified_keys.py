@@ -486,6 +486,7 @@ class TestMooncakeUnifiedLinker(CustomTestCase):
                     **STORE_CONFIG,
                     "load_mode": load_mode,
                     "linker_load_layer_group": 2,
+                    "linker_staging_mb": 1,
                 },
             )
         self.addCleanup(linker.close)
@@ -501,8 +502,9 @@ class TestMooncakeUnifiedLinker(CustomTestCase):
         self.assertTrue(linker.load("request", [transfer]))
         return linker.finish_layer_wise_loading(linker.start_layer_wise_loading())
 
-    # A two-page split-head transfer needs two batches with this range budget.
-    @patch.object(mooncake_direct_linker, "_MAX_BATCH_RANGES", 64)
+    # One object per read caps staging at one page of two head groups, so a
+    # two-page transfer stages twice in every direction.
+    @patch.object(mooncake_direct_linker, "MAX_RANGES_PER_READ", 2)
     def test_linker_and_hicache_exchange_canonical_page_bytes(self):
         for mla, head_partition, tp_size in (
             (False, 2, 2),
@@ -579,6 +581,82 @@ class TestMooncakeUnifiedLinker(CustomTestCase):
         self.assertEqual(linker.lookup("request", [transfer]), [1])
         cluster.objects[last_key] = expected[last_key][:-16]
         self.assertFalse(self._load(linker, transfer))
+
+    def test_staged_linker_moves_one_range_per_object(self):
+        """With two head groups per rank, every store call carries one range
+        per object: whole objects for offload and prefetch, one layer group of
+        each object for layer-wise loads."""
+        for load_mode in ("prefetch", "layer_wise"):
+            with self.subTest(load_mode=load_mode):
+                cluster = _FakeCluster()
+                linker, _ = self._make_linker(
+                    cluster, mla=False, load_mode=load_mode, head_partition=2
+                )
+                self.assertIsNotNone(linker.staging)
+                keys = ["p0", "p1"]
+                logical = _logical_pages(False, count=len(keys))
+                for rank in range(2):
+                    host = _Rank(
+                        cluster,
+                        mla=False,
+                        tp_rank=rank,
+                        tp_size=2,
+                        head_partition=2,
+                        layer_partition=None,
+                        model_name=storage_model_name(
+                            "org/model", HostKVCache, torch.bfloat16
+                        ),
+                    )
+                    host.fill_from(logical, host_pages=[1, 2])
+                    host.store.batch_set_v1(keys, _page_indices([1, 2]))
+                calls = []
+
+                def recorder(name, method):
+                    def record(*args):
+                        calls.append((name, args[2]))
+                        return method(*args)
+
+                    return record
+
+                store = linker.storage.store
+                for name in (
+                    "batch_put_from",
+                    "batch_put_from_multi_buffers",
+                    "batch_get_into",
+                    "batch_get_into_multi_buffers",
+                    "batch_get_into_multi_buffer_ranges",
+                ):
+                    setattr(store, name, recorder(name, getattr(store, name)))
+                transfer = PoolTransfer(
+                    name=PoolName.KV, keys=keys, device_indices=_page_indices([2, 0])
+                )
+                self.assertTrue(self._load(linker, transfer))
+                expected = {
+                    key: cluster.objects.pop(key) for key in _chunk_keys(cluster)
+                }
+                self.assertTrue(linker.offload([transfer]))
+                linker.offload_queue.join()
+                self.assertTrue(linker.pop_completed_offload())
+                self.assertEqual(
+                    {key: cluster.objects[key] for key in _chunk_keys(cluster)},
+                    expected,
+                )
+                layout = linker.staging.layout
+                if load_mode == "prefetch":
+                    get = ("batch_get_into", layout.head_group_bytes)
+                else:
+                    get = (
+                        "batch_get_into_multi_buffer_ranges",
+                        (2 * layout.layer_bytes,),
+                    )
+                self.assertEqual(
+                    {
+                        (name, tuple(size) if isinstance(size, list) else size)
+                        for name, sizes in calls
+                        for size in sizes
+                    },
+                    {get, ("batch_put_from", layout.head_group_bytes)},
+                )
 
 
 if __name__ == "__main__":

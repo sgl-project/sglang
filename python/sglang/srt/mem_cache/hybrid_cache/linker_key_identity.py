@@ -28,6 +28,9 @@ class LinkerStorageLayout(msgspec.Struct, frozen=True):
     # Unified key suffixes per pool; None selects the rank-suffix keys.
     suffixes: dict[PoolName, list[str]] | None
     entries: dict[PoolName, DevicePoolEntry]
+    # KV head groups this rank stores per page, each as its own object. Above
+    # one, an object's bytes are not contiguous in the token-major pool.
+    head_group_num: int = 1
 
 
 def _canonical_entry(
@@ -65,41 +68,6 @@ def _canonical_entry(
             tp_replicated=entry.tp_replicated,
         ),
         pool.head_num,
-    )
-
-
-def _head_group_entry(entry: DevicePoolEntry, head_group_num: int) -> DevicePoolEntry:
-    """Expose each token's contiguous head slice as a page-strided buffer."""
-    page_size = entry.page_size
-    buffers = entry.components[0]
-    num_heads = buffers[0].size(1)
-    heads_per_group = num_heads // head_group_num
-    # Each object is ordered by layer, K/V, then token. Selecting a token's
-    # position within every page keeps these views affine in the page index.
-    components = [
-        [
-            buffer[token::page_size, head : head + heads_per_group, :]
-            for buffer in buffers
-            for token in range(page_size)
-        ]
-        for head in range(0, num_heads, heads_per_group)
-    ]
-    ranges_per_layer = 2 * page_size
-    return DevicePoolEntry(
-        name=entry.name,
-        indices_from_pool=entry.indices_from_pool,
-        device_pool=entry.device_pool,
-        components=components,
-        layer_mapping={
-            layer: tuple(
-                range(layer * ranges_per_layer, (layer + 1) * ranges_per_layer)
-            )
-            for layer in entry.layer_mapping
-        },
-        page_size=page_size,
-        rows_are_pages=True,
-        packed=False,
-        tp_replicated=entry.tp_replicated,
     )
 
 
@@ -155,8 +123,9 @@ def build_linker_storage_layout(
     # HiCache's page_unified kernels move a token's head-group row in 16-byte units.
     if entry.kv_buffer[0][0].nbytes // plan.head_group_num % 16:
         raise ValueError("Page-unified head-group rows must be 16-byte multiples.")
-    if plan.head_group_num > 1:
-        entry = _head_group_entry(entry, plan.head_group_num)
     return LinkerStorageLayout(
-        model_name, {PoolName.KV: plan.suffixes}, {PoolName.KV: entry}
+        model_name,
+        {PoolName.KV: plan.suffixes},
+        {PoolName.KV: entry},
+        plan.head_group_num,
     )

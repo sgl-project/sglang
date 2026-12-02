@@ -10,7 +10,7 @@ import torch
 import sglang.srt.mem_cache.unified_cache.unified_cache_linker as unified_cache_linker
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.linker_key_identity import (
-    _head_group_entry,
+    LinkerStorageLayout,
 )
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import DevicePoolEntry
 from sglang.srt.mem_cache.storage.umbp import umbp_direct_linker
@@ -100,8 +100,30 @@ class TestPackedDraftRanges(CustomTestCase):
             _ordered_layers(entry)
 
 
-class TestUnifiedHeadGroups(CustomTestCase):
-    def test_head_group_offload_and_layer_wise_restore(self):
+class TestUnifiedKeys(CustomTestCase):
+    def test_mori_rejects_several_head_groups_per_rank(self):
+        layout = LinkerStorageLayout(
+            "org/model", {PoolName.KV: ["H0", "H1"]}, {}, head_group_num=2
+        )
+        params = SimpleNamespace(
+            page_size=2,
+            token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: None),
+            tp_cache_group=None,
+        )
+        with (
+            mock.patch.object(
+                umbp_direct_linker,
+                "resolve_hybrid_device_pool_group",
+                return_value=SimpleNamespace(rank_replicated=False),
+            ),
+            mock.patch.object(
+                umbp_direct_linker, "build_linker_storage_layout", return_value=layout
+            ),
+            self.assertRaisesRegex(ValueError, "one KV head group per rank"),
+        ):
+            UMBPDirectLinker(None, params, components=set())
+
+    def test_unified_offload_and_layer_wise_restore(self):
         buffers = [
             torch.arange(12 * 4 * 8, dtype=torch.int16).reshape(12, 4, 8) + 1000 * i
             for i in range(6)
@@ -139,29 +161,29 @@ class TestUnifiedHeadGroups(CustomTestCase):
                     ctypes.memmove(ptr, objects[key][offset : offset + length], length)
             return [True] * len(keys)
 
-        grouped_entry = _head_group_entry(entry, 2)
         linker = UMBPDirectLinker.__new__(UMBPDirectLinker)
         linker.storage = UMBPStore.__new__(UMBPStore)
         linker.storage.config_prefix = "tenant_model"
         linker.storage.kv_rank_suffix = "unused"
-        linker.storage.linker_pool_suffixes = {PoolName.KV: ["H0", "H1"]}
+        linker.storage.linker_pool_suffixes = {PoolName.KV: ["H0"]}
         linker.storage.client = SimpleNamespace(
             batch_put_ranges_from_ptr=put,
             batch_get_ranges_into_ptr=get,
             batch_exists=lambda keys: [key in objects for key in keys],
         )
-        linker.pools = linker.storage.registered_pools = {PoolName.KV: grouped_entry}
-        linker.pool_layers = {PoolName.KV: _ordered_layers(grouped_entry)}
+        linker.pools = linker.storage.registered_pools = {PoolName.KV: entry}
+        linker.pool_layers = {PoolName.KV: _ordered_layers(entry)}
         linker.layer_group = 2
         linker.num_layers = 3
         linker._async_offload_index_snapshot = False
         linker._stats = {"offload": 0, "offload_batches": 0}
-        self.enterContext(mock.patch.object(umbp_direct_linker, "RANGES_PER_CALL", 12))
+        # A packed page carries six ranges, so each call holds one object.
+        self.enterContext(mock.patch.object(umbp_direct_linker, "RANGES_PER_CALL", 6))
         range_meta = self.enterContext(
             mock.patch.object(
-                grouped_entry,
+                entry,
                 "get_prepared_layers_range_meta",
-                wraps=grouped_entry.get_prepared_layers_range_meta,
+                wraps=entry.get_prepared_layers_range_meta,
             )
         )
         linker.layer_done_counter = unified_cache_linker.LayerWiseLoadCounter(3)
@@ -175,18 +197,10 @@ class TestUnifiedHeadGroups(CustomTestCase):
         self.assertTrue(linker._run_offload([([offload], ready)]))
         self.assertEqual(linker._page_exists(["a", "b"], offload), [True, True])
         for page, start in (("a", 6), ("b", 2)):
-            for group in range(2):
-                expected = (
-                    torch.stack(
-                        [
-                            b[start : start + 2, group * 2 : group * 2 + 2]
-                            for b in buffers
-                        ]
-                    )
-                    .numpy()
-                    .tobytes()
-                )
-                self.assertEqual(objects[f"tenant_model_{page}_H{group}"], expected)
+            expected = torch.stack([b[start : start + 2] for b in buffers])
+            self.assertEqual(
+                objects[f"tenant_model_{page}_H0"], expected.numpy().tobytes()
+            )
 
         load = PoolTransfer(name=PoolName.KV, keys=["a", "b"], host_indices=dest_slots)
         linker._run_layer_wise_batch(
@@ -195,9 +209,10 @@ class TestUnifiedHeadGroups(CustomTestCase):
         self.assertTrue(linker.finish_layer_wise_loading(counter_index))
         for buffer in buffers:
             torch.testing.assert_close(buffer[dest_slots], buffer[source_slots])
+        # Ranges are built once per plan and layer group, then split by call.
         self.assertEqual(
             [call.args[0] for call in range_meta.call_args_list],
-            [[3], [1], [4], [2], [4], [2]],
+            [[6, 2], [8, 4], [8, 4]],
         )
 
 

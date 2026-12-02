@@ -4,11 +4,9 @@ import hashlib
 import logging
 import threading
 import time
-from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import deepcopy
 from dataclasses import replace
-from itertools import chain
 from queue import Empty, Queue
 
 import numpy as np
@@ -27,6 +25,10 @@ from sglang.srt.mem_cache.hybrid_cache.linker_key_identity import (
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     resolve_hybrid_device_pool_group,
 )
+from sglang.srt.mem_cache.hybrid_cache.linker_staging import (
+    DEFAULT_STAGING_MB,
+    LinkerPageStaging,
+)
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
 )
@@ -43,7 +45,6 @@ device_module = get_device_module()
 DEFAULT_LOAD_LAYER_GROUP = 8
 DEFAULT_LOAD_THREADS = 4
 MAX_RANGES_PER_READ = 4096
-_MAX_BATCH_RANGES = 256 * 1024
 
 
 def _storage_suffix(
@@ -126,6 +127,9 @@ def _storage_sharing(
 
 
 class MooncakeDirectLinker(UnifiedCacheLinker):
+    # Set when this rank's KV objects are several head groups per page.
+    staging: LinkerPageStaging | None = None
+
     def __init__(
         self,
         server_args,
@@ -166,6 +170,29 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             1, int(extra_config.get("linker_load_threads", DEFAULT_LOAD_THREADS))
         )
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
+        # A rank holding several head groups moves pages through GPU staging:
+        # one range per object instead of one per (layer, K/V, token).
+        if layout.head_group_num > 1:
+            layer_wise = self.load_mode == "layer_wise"
+            staging_mb = float(
+                extra_config.get("linker_staging_mb", DEFAULT_STAGING_MB)
+            )
+            self.staging = LinkerPageStaging(
+                self.pools[PoolName.KV],
+                layout.head_group_num,
+                num_layers=self.num_layers,
+                region_bytes=int(staging_mb * (1 << 20)),
+                load_slots=self.load_threads if layer_wise else 1,
+                load_layers=self.load_layer_group if layer_wise else self.num_layers,
+                max_objects=MAX_RANGES_PER_READ,
+            )
+            logger.info(
+                "Mooncake direct linker staging: head_groups=%d, %.1f MiB, "
+                "offload_pages=%d",
+                layout.head_group_num,
+                self.staging.buffer.nbytes / (1 << 20),
+                self.staging.offload_pages,
+            )
         # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
         # `dp_rank`. Aligning the storage-config producers changes persisted
         # storage keys, so it waits for a storage-key format change.
@@ -191,7 +218,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         else:
             self.storage = storage
         self.storage.mem_pool_host = self.pool_group
-        self.storage.registered_pools = self.pools
+        # Staged transfers read and write only the staging buffer.
+        self.storage.registered_pools = (
+            self.pools
+            if self.staging is None
+            else {PoolName.KV: self.staging.offload_entry}
+        )
         self.storage.linker_pool_suffixes = layout.suffixes
         # A page-interleaved page has one owner rank, and a load may place it
         # on another CP rank than the one that offloaded it.
@@ -282,7 +314,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
 
     def register_buffers(self) -> None:
         seen = set()
-        for pool in self.pools.values():
+        for pool in self.storage.registered_pools.values():
             for buffer in pool.get_hybrid_pool_buffer():
                 storage = buffer.untyped_storage()
                 allocation = (int(storage.data_ptr()), int(storage.nbytes()))
@@ -345,11 +377,15 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return future
 
     def load_all_layers(self, transfers: list[PoolTransfer]) -> bool:
-        for transfer in chain.from_iterable(self._transfer_batches(transfers)):
+        for transfer in transfers:
             keys, multiplier = self.storage._get_hybrid_page_component_keys(
                 list(transfer.keys), transfer
             )
             keys = self.storage._tag_keys(keys)
+            if self.staging is not None:
+                if not self._load_staged_pages(transfer, keys):
+                    return False
+                continue
             ptrs, sizes = self.storage._build_pool_buffer_meta(
                 self.pools[transfer.name],
                 transfer.host_indices,
@@ -363,32 +399,24 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 return False
         return True
 
-    def _transfer_batches(
-        self, transfers: list[PoolTransfer]
-    ) -> Iterator[list[PoolTransfer]]:
-        # Bound pointer metadata for split-head pages before building it.
-        batch = []
-        for transfer in transfers:
-            entry = self.pools[transfer.name]
-            if entry.packed:
-                batch.append(transfer)
-                continue
-            step = max(1, _MAX_BATCH_RANGES // len(entry.kv_buffer))
-            for start in range(0, len(transfer.keys), step):
-                if start:
-                    yield batch
-                    batch = []
-                end = start + step
-                batch.append(
-                    replace(
-                        transfer,
-                        keys=transfer.keys[start:end],
-                        host_indices=transfer.host_indices[
-                            start * entry.page_size : end * entry.page_size
-                        ],
-                    )
+    def _load_staged_pages(self, transfer: PoolTransfer, keys: list[str]) -> bool:
+        """Read whole objects into staging a slot at a time and scatter them."""
+        staging = self.staging
+        groups = staging.layout.head_group_num
+        starts = self.pools[transfer.name].prepare_locations(transfer.host_indices)
+        layers = range(self.num_layers)
+        step = staging.slot_pages(self.num_layers)
+        with staging.load_slot(self.num_layers) as (view, stream):
+            for start in range(0, len(starts), step):
+                chunk = starts[start : start + step]
+                ptrs, sizes = staging.object_ranges(view, len(chunk))
+                received = self.storage._get_batch_zero_copy_impl(
+                    keys[start * groups : (start + len(chunk)) * groups], ptrs, sizes
                 )
-        yield batch
+                if list(received) != sizes:
+                    return False
+                staging.scatter(view, chunk, layers, stream)
+        return True
 
     def cancel_queued_load(self, rid: str) -> bool:
         return self.pending_loads.pop(rid, None) is not None
@@ -529,8 +557,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 name: (keys, np.asarray(locations, dtype=np.int64))
                 for name, (keys, locations) in batches.items()
             }
-            # Build packed range metadata ahead of reads to avoid contending
-            # with the I/O threads for the GIL.
+            # Range building needs only the locations. Its Python contends with
+            # the I/O threads for the GIL, so finish it before any read starts.
             groups = [
                 range(start, min(start + self.load_layer_group, self.num_layers))
                 for start in range(0, self.num_layers, self.load_layer_group)
@@ -539,7 +567,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 [
                     read
                     for name, (keys, locations) in batches.items()
-                    if self.pools[name].packed
+                    if self.staging is None
                     for read in self._range_get_reads(name, keys, locations, group)
                 ]
                 for group in groups
@@ -567,18 +595,17 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         self.load_io_executor.submit(self._range_get, *read)
                     )
                 for name, (keys, locations) in batches.items():
-                    # Build split-head metadata inside the worker to bound the
-                    # number of live pointer ranges across all layer groups.
-                    entry = self.pools[name]
-                    if entry.packed:
+                    if self.staging is None:
                         continue
-                    objects = entry.objects_per_page
-                    step = max(1, _MAX_BATCH_RANGES // len(entry.kv_buffer))
+                    # Each task reads one slot of pages for this layer group,
+                    # then scatters them into the pool.
+                    objects = self.staging.layout.head_group_num
+                    step = self.staging.slot_pages(self.load_layer_group)
                     for start in range(0, len(locations), step):
                         end = start + step
                         group_futures.append(
                             self.load_io_executor.submit(
-                                self._load_split_layer_group,
+                                self._load_staged_layer_group,
                                 name,
                                 keys[start * objects : end * objects],
                                 locations[start:end],
@@ -608,11 +635,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     self.layer_done_counter.fail(counter_index, error)
                     logger.exception("Mooncake layer-wise load session cleanup failed")
 
-    def _load_split_layer_group(
+    def _load_staged_layer_group(
         self, name: PoolName, keys: list[str], locations: np.ndarray, group: range
     ) -> None:
-        for read in self._range_get_reads(name, keys, locations, group):
-            self._range_get(*read)
+        with self.staging.load_slot(len(group)) as (view, stream):
+            ptrs, sizes, offsets = self.staging.read_ranges(view, len(locations), group)
+            self._range_get(name, keys, ptrs, sizes, offsets)
+            self.staging.scatter(view, locations, group, stream)
 
     def _complete_groups(
         self,
@@ -751,12 +780,20 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 )
                 # A shard rank may own none of the pages; it still ACKs in order.
                 expanded = [transfer for transfer in expanded if transfer.keys]
-                success = True
-                for batch in self._transfer_batches(expanded) if expanded else ():
-                    results = self.storage.batch_set_v2(batch, extra_info)
-                    if not all(all(pool_results) for pool_results in results.values()):
-                        success = False
-                        break
+                if self.staging is None:
+                    results = (
+                        self.storage.batch_set_v2(expanded, extra_info)
+                        if expanded
+                        else {}
+                    )
+                    success = all(
+                        all(pool_results) for pool_results in results.values()
+                    )
+                else:
+                    success = all(
+                        self._offload_staged(transfer, extra_info)
+                        for transfer in expanded
+                    )
                 if success:
                     self.stats["offload"] += 1
                     if self.stats["offload"] == 1:
@@ -767,6 +804,25 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 self.offload_results.put(False)
             finally:
                 self.offload_queue.task_done()
+
+    def _offload_staged(self, transfer: PoolTransfer, extra_info) -> bool:
+        """Repack pages a staging region at a time; put one range per object."""
+        staging = self.staging
+        starts = self.pools[transfer.name].prepare_locations(transfer.host_indices)
+        pages = torch.tensor(starts, dtype=torch.int64) // self.page_size
+        step = staging.offload_pages
+        for start in range(0, len(pages), step):
+            chunk = pages[start : start + step]
+            staging.gather(chunk)
+            staged = replace(
+                transfer,
+                keys=transfer.keys[start : start + step],
+                host_indices=staging.token_slots(len(chunk)),
+            )
+            results = self.storage.batch_set_v2([staged], extra_info)
+            if not all(all(pool_results) for pool_results in results.values()):
+                return False
+        return True
 
     def num_completed_offloads(self) -> int:
         return self.offload_results.qsize()

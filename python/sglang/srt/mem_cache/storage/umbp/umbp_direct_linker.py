@@ -180,6 +180,15 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         )
         rank_replicated = self.pool_group.rank_replicated
         layout = build_linker_storage_layout(kvcache, self.pool_group, params=params)
+        if layout.head_group_num > 1:
+            # Several head groups per page would mean a range per token; only
+            # the Mooncake linker repacks them through GPU staging.
+            raise ValueError(
+                "The Mori linker needs one KV head group per rank under "
+                f"--kv-storage-key-scheme unified, but this rank holds "
+                f"{layout.head_group_num}. Set --kv-storage-head-partition to "
+                "the rank's KV head count, or use the Mooncake linker."
+            )
         self.pools = layout.entries
         self.num_layers = self.pool_group.num_layers
         if self.num_layers <= 0:
@@ -670,32 +679,20 @@ class UMBPDirectLinker(UnifiedCacheLinker):
 
     def _range_calls(self, plan: _PoolRangePlan, layers: list[int]):
         """Yield (first object, keys, ptrs, sizes, offsets) for each RPC in page order."""
-        entry = self.pools[plan.name]
-        per_page = plan.entries_per_page
-        pages = max(1, len(plan.locations))
-        if not entry.packed:
-            # Head groups emit a range per token; bound pages before building them.
-            mapped = [entry.layer_mapping.get(layer, ()) for layer in layers]
-            ranges = per_page * sum(
-                1 if isinstance(indices, int) else len(indices) for indices in mapped
+        ptrs, sizes, offsets = self.pools[plan.name].get_prepared_layers_range_meta(
+            plan.locations, layers
+        )
+        # An object's ranges must tile it exactly, so a call never splits one.
+        step = self._entries_per_call(sizes)
+        for start in range(0, len(plan.keys), step):
+            end = start + step
+            yield (
+                start,
+                plan.keys[start:end],
+                ptrs[start:end],
+                sizes[start:end],
+                offsets[start:end],
             )
-            pages = max(1, RANGES_PER_CALL // ranges)
-        for first in range(0, len(plan.locations), pages):
-            ptrs, sizes, offsets = entry.get_prepared_layers_range_meta(
-                plan.locations[first : first + pages], layers
-            )
-            keys = plan.keys[first * per_page : (first + pages) * per_page]
-            # An object's ranges must tile it exactly, so a call never splits one.
-            step = self._entries_per_call(sizes)
-            for start in range(0, len(keys), step):
-                end = start + step
-                yield (
-                    first * per_page + start,
-                    keys[start:end],
-                    ptrs[start:end],
-                    sizes[start:end],
-                    offsets[start:end],
-                )
 
     def _run_layer_wise_batch(
         self, counter_index: int, plans: list[_PoolRangePlan], ready: TransferReady
