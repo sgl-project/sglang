@@ -1512,18 +1512,18 @@ def get_physical_cpus_by_numa_or_block():
     n_blocks = len({block for _, _, _, _, block in cpu_info})
     use_block = n_blocks > n_nodes
     physical_by_group = defaultdict(dict)
+    cpus_allowed = set(psutil.Process().cpu_affinity())
 
     for cpu, core, socket_id, node, block in cpu_info:
         group = block if use_block else node
+        core_to_cpu = physical_by_group[group]
         key = (core, socket_id)
-        if key not in physical_by_group[group]:
-            # Pick the first CPU seen for that physical core.
-            physical_by_group[group][key] = cpu
+        if cpu in cpus_allowed and key not in core_to_cpu:
+            # Pick the first allowed thread for that physical core.
+            core_to_cpu[key] = cpu
 
-    # Retrieves CPUs that the current process is allowed to run on
-    cpus_allowed_list = psutil.Process().cpu_affinity()
     return {
-        group: set(core_to_cpu.values()).intersection(cpus_allowed_list)
+        group: set(core_to_cpu.values())
         for group, core_to_cpu in physical_by_group.items()
     }
 
