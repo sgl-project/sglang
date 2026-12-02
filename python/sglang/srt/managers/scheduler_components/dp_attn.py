@@ -585,11 +585,19 @@ def _local_decode_graph_max_seq_len(
     return max(req.seqlen for req in local_batch.reqs) + 2 * step_width
 
 
-def _local_draft_all_greedy(local_batch: Optional[ScheduleBatch]) -> int:
+def _local_draft_all_greedy(
+    local_batch: Optional[ScheduleBatch], spec_algorithm: SpeculativeAlgorithm
+) -> int:
     """Whether every request of this rank's batch is greedy; a rank without requests does
     not vote, so the gathered minimum is the busy ranks' agreement. Read from the
-    requests: `sampling_info.facts` is only refreshed at launch, after this sync."""
-    if local_batch is None:
+    requests: `sampling_info.facts` is only refreshed at launch, after this sync.
+    Only the EAGLE draft graphs under rejection sampling read the vote; otherwise every
+    rank votes 1 without scanning."""
+    if (
+        local_batch is None
+        or spec_algorithm.is_none()
+        or not get_spec().speculative_use_rejection_sampling
+    ):
         return 1
     # top_k 1 is greedy (SamplingParams maps temperature 0 to it), as SamplingFacts.
     return int(all(req.sampling_params.top_k <= 1 for req in local_batch.reqs))
@@ -806,7 +814,9 @@ def prepare_mlp_sync_batch_raw(
         decode_graph_max_seq_len=_local_decode_graph_max_seq_len(
             local_batch, model_runner.spec_algorithm
         ),
-        draft_all_greedy=_local_draft_all_greedy(local_batch),
+        draft_all_greedy=_local_draft_all_greedy(
+            local_batch, model_runner.spec_algorithm
+        ),
     )
 
     if num_dp_ranks == 1:

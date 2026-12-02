@@ -270,11 +270,31 @@ class TestMLPSyncDecodeBound(CustomTestCase):
                 sampling_info=SimpleNamespace(facts=SimpleNamespace(all_greedy=True)),
             )
 
-        self.assertEqual(local(batch(1, 1)), 1)
-        self.assertEqual(local(batch(1, 1 << 30)), 0)
-        # A rank without requests does not vote.
-        self.assertEqual(local(batch()), 1)
-        self.assertEqual(local(None), 1)
+        eagle = SpeculativeAlgorithm.EAGLE
+
+        def spec(rejection_sampling):
+            return patch.object(
+                dp_attn,
+                "get_spec",
+                return_value=SimpleNamespace(
+                    speculative_use_rejection_sampling=rejection_sampling
+                ),
+            )
+
+        with spec(True):
+            self.assertEqual(local(batch(1, 1), eagle), 1)
+            self.assertEqual(local(batch(1, 1 << 30), eagle), 0)
+            # A rank without requests does not vote.
+            self.assertEqual(local(batch(), eagle), 1)
+            self.assertEqual(local(None, eagle), 1)
+        # No draft graph reads the vote: no scan (these requests carry no params).
+        unscannable = SimpleNamespace(reqs=[SimpleNamespace()])
+        with spec(False):
+            self.assertEqual(local(unscannable, eagle), 1)
+        with patch.object(
+            dp_attn, "get_spec", side_effect=AssertionError("spec read without spec")
+        ):
+            self.assertEqual(local(unscannable, SpeculativeAlgorithm.NONE), 1)
 
     def test_update_gather_batch_puts_the_bound_on_the_batch(self):
         info = self._info(1234)
