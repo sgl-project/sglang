@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""HTTP-controlled RL weight synchronization using SGLang (NCCL or CUDA IPC).
-
-Inspired by vLLM examples/rl/rlhf_http_{nccl,ipc}.py. See README.md.
-"""
+"""HTTP-controlled RL weight synchronization using SGLang (NCCL or CUDA IPC)."""
 
 import argparse
 import concurrent.futures

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SGLang runtime counterparts of vLLM examples/rl; see README.md."""
+"""SGLang runtime examples for RL workflows."""
 
 import argparse
 import asyncio

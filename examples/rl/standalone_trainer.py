@@ -169,7 +169,7 @@ def main(transport):
             )
             store.set_timeout(timeout)
             # Same PyTorch rendezvous naming as SGLang's custom group helper.
-            # Private PyTorch API: tested with the pinned runtime in README.md.
+            # Private PyTorch API: verify compatibility when upgrading PyTorch.
             group, _ = _new_process_group_helper(
                 world,
                 rank,
