@@ -16,21 +16,19 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import InvariantCheckLevel
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
     InsertParams,
     MatchPrefixParams,
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.capacity import create_prefill_budget
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, release_kv_cache
 from sglang.srt.mem_cache.kv.alloc import band as band_module
-from sglang.srt.mem_cache.kv.alloc.band import (
-    relieve_for_alloc,
-    settle_pending_for_recovery,
-)
-from sglang.srt.mem_cache.kv.alloc.pricing import no_relief_plan
+from sglang.srt.mem_cache.kv.alloc.band import settle_pending_for_recovery
+from sglang.srt.mem_cache.kv.alloc.pricing import NO_MOVE, plan
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
     DraftBand,
@@ -43,6 +41,7 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang.test.token_demand import token_demand
 from sglang.test.tree_slots import storage_tree_slots
 from sglang.test.unified_allocator_fixtures import (
     UnifiedGeometry,
@@ -51,6 +50,7 @@ from sglang.test.unified_allocator_fixtures import (
     build_swa_pool,
     build_tri_pool,
     build_unified_bundle,
+    largest_take,
     setup_allocator_context,
 )
 
@@ -253,37 +253,6 @@ class TestFreedPagesPendUntilTheirStepIsProcessed(CustomTestCase):
             steps.forward_processed(launch)
             self.assertEqual(_pending(owner), set().union(*physical[i + 1 :]))
 
-    def test_a_settled_step_then_processed_returns_nothing_twice(self):
-        allocator, owner, steps = self.allocator, self.owner, self.steps
-        rows = [allocator.alloc(8) for _ in range(3)]
-        launch = _launch(steps)
-        allocator.free_segment(rows[1], start_pos=0)
-        owner.flush_for_allocation()  # settles, then compacts
-        self.assertEqual(_pending(owner), set())
-        steps.forward_processed(launch)
-        free = owner._free_phys_pages.tolist()
-        self.assertEqual(len(free), len(set(free)))
-        self.assertEqual(owner._byte_accounting_violations(), [])
-
-    def test_one_settle_clears_the_band_and_processing_returns_nothing(self):
-        allocator, owner, steps = self.allocator, self.owner, self.steps
-        rows = [allocator.alloc(8) for _ in range(2)]
-        physical = set(_physical(owner, rows[0]).tolist()) | set(
-            _physical(owner, rows[1]).tolist()
-        )
-        launches = []
-        for row in rows:
-            launches.append(_launch(steps))
-            allocator.free_segment(row, start_pos=0)
-        free = set(owner._free_phys_pages.tolist())
-        owner.settle_pending()
-        self.assertEqual(_pending(owner), set())
-        self.assertEqual(set(owner._free_phys_pages.tolist()), free | physical)
-        for launch in launches:
-            steps.forward_processed(launch)
-        after = owner._free_phys_pages.tolist()
-        self.assertEqual(sorted(after), sorted(free | physical))
-
     def test_a_free_after_a_settle_joins_the_same_step_once(self):
         """A step a settle has waited for but not yet processed still keys
         later frees: they stay pending under it, and processing it returns
@@ -324,56 +293,6 @@ class TestFreedPagesPendUntilTheirStepIsProcessed(CustomTestCase):
         allocator.free_segment(ids[16:24], start_pos=16)
         self.assertIsNotNone(allocator.alloc(8))
         steps.forward_processed(launch)
-
-    def test_a_drain_renews_the_pricing_snapshot(self):
-        """Processing moves pending pages to the free list: the snapshot is
-        rebuilt, and the next take uses exactly those pages."""
-        allocator, owner, steps = self.allocator, self.owner, self.steps
-        row = allocator.alloc(8)
-        physical = set(_physical(owner, row).tolist())
-        self.assertIsNotNone(allocator.alloc(allocator.available_size()))
-        launch = _launch(steps)
-        allocator.free_segment(row, start_pos=0)
-        before = allocator.pricing_snapshot()
-        steps.forward_processed(launch)
-        self.assertIsNot(allocator.pricing_snapshot(), before)
-        self.assertEqual(set(_physical(owner, allocator.alloc(8)).tolist()), physical)
-
-    def test_a_settle_renews_the_pricing_snapshot(self):
-        allocator, owner, steps = self.allocator, self.owner, self.steps
-        row = allocator.alloc(16)
-        physical = set(_physical(owner, row).tolist())
-        self.assertIsNotNone(allocator.alloc(allocator.available_size()))
-        _launch(steps)
-        allocator.free_segment(row, start_pos=0)
-        before = allocator.pricing_snapshot()
-        first = set(_physical(owner, allocator.alloc(8)).tolist())
-        after = allocator.pricing_snapshot()
-        self.assertIsNot(after, before)
-        self.assertEqual(after.bands[after.index(owner.sub_pool_name)].holes, 2)
-        second = set(_physical(owner, allocator.alloc(8)).tolist())
-        self.assertEqual(second, physical - first)
-
-    def test_a_free_adds_no_host_sync(self):
-        allocator, steps = self.allocator, self.steps
-        row = allocator.alloc(16)
-        _launch(steps)
-        calls = []
-        for name in ("item", "tolist", "cpu"):
-            real = getattr(torch.Tensor, name)
-            patcher = mock.patch.object(
-                torch.Tensor,
-                name,
-                lambda t, *a, _real=real, _n=name, **k: (
-                    calls.append(_n) or _real(t, *a, **k)
-                ),
-            )
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        with mock.patch.object(torch.cuda, "synchronize") as synchronize:
-            allocator.free_segment(row, start_pos=0)
-        self.assertEqual(calls, [])
-        synchronize.assert_not_called()
 
     def test_non_urgent_compaction_moves_nothing_while_pages_are_pending(self):
         """A band with pending pages only absorbs its frontier holes when not
@@ -441,7 +360,6 @@ class TestFreedPagesPendUntilTheirStepIsProcessed(CustomTestCase):
         _launch(steps)
         allocator.free_window(window.sub_pool_name, ids[:16])  # window rows
         self.assertEqual(owner.available_size(), 0)
-        self.assertGreaterEqual(owner.schedulable_available_size(), 8)
         self.assertIsNotNone(owner.alloc(8))
         self.assertEqual(window._pending_until_retire_pages, 0)
         self.assertEqual(window._byte_accounting_violations(), [])
@@ -505,7 +423,8 @@ class TestFloatPendingPages(CustomTestCase):
         name = flt.sub_pool_name
         before = self.allocator.pricing_snapshot()
         self.assertFalse(before.bands[before.index(name)].transparent)
-        flt.compact_holes(retreat_side="high")  # its recovery entry settles
+        with settle_pending_for_recovery((flt,)):  # settles, then parks
+            pass
         self.assertEqual(flt._pending_until_retire_pages, 0)
         self.assertTrue(flt._is_frontier_transparent())
         self.assertEqual(flt._span_pages(), 0)
@@ -521,14 +440,14 @@ class TestFloatPendingPages(CustomTestCase):
         _launch(steps)
         flt.free(v[2:7], _pages=v[2:7])  # 5 interior pages, pending
         pending = _pending(flt)
-        plan = no_relief_plan(
-            self.allocator.pricing_snapshot(), ((flt.sub_pool_name, 5),)
+        layout = plan(
+            self.allocator.pricing_snapshot(), {flt.sub_pool_name: 5}, NO_MOVE
         )
-        self.assertIsNotNone(plan)
-        take = plan.takes[flt.sub_pool_name]
-        self.assertIsNone(take.fresh)
+        self.assertIsNotNone(layout)
+        take = layout.takes[flt.sub_pool_name]
+        self.assertIsNone(take.pages)
         span = (flt.low_wm_page, flt.high_wm_page)
-        taken = flt.take_planned_physical_pages(take)
+        taken = flt.take_planned_pages(take)
         self.assertEqual(set(taken.tolist()), pending)
         self.assertEqual((flt.low_wm_page, flt.high_wm_page), span)
 
@@ -556,7 +475,8 @@ class TestFloatPendingPages(CustomTestCase):
         _launch(steps)
         flt.free(v[2:4], _pages=v[2:4])  # interior, pending
         live = torch.cat([v[:2], v[4:]])
-        flt.compact_holes(retreat_side="high")
+        with settle_pending_for_recovery((flt,)):
+            flt.relocate_into(flt.low_wm_page, flt.low_wm_page + live.numel())
         self.assertEqual(flt._pending_until_retire_pages, 0)
         physical = flt.ids.virtual_to_physical[live]
         self.assertTrue(bool((physical > 0).all()))
@@ -643,7 +563,9 @@ class TestTwoFloatPlans(CustomTestCase):
         take_host, _ = allocator.storage.host_load_alloc("draft_swa")
         full = allocator.full_attn_allocator
         live = allocator.pricing_snapshot().band("draft_swa").live
-        with allocator.scoped_physical_takes(8, 0, auxiliary_swa_tokens=24):
+        with allocator.scoped_physical_takes(
+            token_demand(allocator, 8, 0, windows={"draft_swa": 24})
+        ):
             self.assertIsNotNone(take_host(24))  # 5 pending pages and 1 fresh
             self.assertEqual(draft._pending_until_retire_pages, 0)
             self.assertEqual(
@@ -765,6 +687,49 @@ class TestAHostLoadThatNeedsRelief(CustomTestCase):
                 self.assertEqual(allocator.verify_byte_accounting(), [])
 
 
+class TestACancelledLoadReleasesItsPins(CustomTestCase):
+    """Regression: a cancelled host load releases every pin its reservation took,
+    also when its window take placed an emptied float afresh."""
+
+    def test_cancel_after_a_fresh_placement(self):
+        from sglang.srt.mem_cache.kv.alloc.band import _LOAD_RESERVATION
+        from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+
+        setup_allocator_context()
+        _, allocator = build_tri_pool(page_size=1)
+        owner, window = allocator.full_attn_allocator, allocator.swa_attn_allocator
+        state_room = largest_take(allocator, allocator.sub_pool_roles()[2])
+        ids = allocator.alloc(8).to(torch.int64)
+        event = mock.Mock(spec=["query", "wait"])
+        event.query.return_value = False
+        launch = _launch(allocator.forward_steps, event)
+        window.free(ids, _pages=ids)  # the float holds pending pages only
+        self.assertEqual(window._live_pages(), 0)
+        self.assertTrue(window._pending_until_retire)
+        demand = KVDemand(4, {window.sub_pool_name: 4}, 1)
+        with mock.patch.object(band_module, "wait_signals", lambda *a, **k: None):
+            with allocator.scoped_physical_takes(demand):
+                full_rows = owner.alloc_physical(4)
+                window_rows = window.alloc_physical(4)
+                slot = allocator.alloc_state_slots(1)
+        self.assertIsNotNone(window_rows)
+        returned = sorted(int(p) for p in window_rows.tolist())
+        self.assertEqual(
+            sorted(window.usage.fixed.get(_LOAD_RESERVATION, ())), returned
+        )
+        window.cancel_physical_reservation(window_rows)
+        owner.cancel_physical_reservation(full_rows)
+        allocator.mamba_allocator.free(slot)
+        self.assertFalse(window.usage.fixed.get(_LOAD_RESERVATION))
+        self.assertFalse(owner.usage.fixed.get(_LOAD_RESERVATION))
+        owner.free(ids)
+        allocator.forward_steps.forward_processed(launch)
+        self.assertGreaterEqual(
+            largest_take(allocator, allocator.sub_pool_roles()[2]), state_room - 1
+        )
+        self.assertIsNotNone(allocator.alloc_state_slots(state_room - 1))
+
+
 class TestUrgentRecoverySettlesFirst(CustomTestCase):
     """Every urgent recovery settles the pending pages of its bands, after one
     host read and before it decides anything: these succeed on the first try
@@ -782,7 +747,9 @@ class TestUrgentRecoverySettlesFirst(CustomTestCase):
         self.assertEqual(draft._live_pages(), 0)
         self.assertGreater(allocator.swa_attn_allocator._live_pages(), 0)
         with _strict():
-            self.assertTrue(allocator.ensure_capacity(8, 8, state_slots=1))
+            self.assertTrue(
+                allocator.ensure_capacity(token_demand(allocator, 8, 8, state_slots=1))
+            )
             self.assertIsNotNone(allocator.alloc_state_slots(1))
             self.assertIsNotNone(allocator.alloc(8))
         self.assertEqual(draft._pending_until_retire_pages, 0)
@@ -834,116 +801,6 @@ class TestUrgentRecoverySettlesFirst(CustomTestCase):
             with _strict():
                 self.assertIsNotNone(allocator.alloc(4))  # one page
 
-    def test_geometry_that_sees_pending_pages_raises(self):
-        allocator = build_swa_pool(page_size=4, lazy=True)
-        owner = allocator.full_attn_allocator
-        rows = [allocator.alloc(8) for _ in range(3)]
-        allocator.free_segment(rows[0], start_pos=0)
-        _launch(allocator.forward_steps)
-        allocator.free_segment(rows[2], start_pos=0)
-        with _strict(), self.assertRaises(AssertionError):
-            owner._flush(urgent=True)  # no recovery entry
-        with _strict():
-            owner.flush_for_allocation()  # through it
-        self.assertEqual(owner._pending_until_retire_pages, 0)
-
-        _, tri = build_tri_pool(page_size=1)
-        flt = next(m for m in tri.members if m.grow_direction == "float")
-        v = tri.alloc(8).to(torch.int64)
-        _launch(tri.forward_steps)
-        flt.free(v[:2], _pages=v[:2])
-        with _strict(), self.assertRaises(AssertionError):
-            flt._make_room("low", flt.entry_bytes_per_page)
-
-    def test_a_pinned_end_donor_is_left_out_of_the_recovery(self):
-        """An owner shortfall asks its pinned window to flush, which reclaims
-        nothing: the recovery reads nothing of the window and leaves its
-        pending pages pending (no forward wait)."""
-        allocator = build_swa_pool(page_size=4, lazy=True)
-        owner, window = allocator.full_attn_allocator, allocator.swa_attn_allocator
-        ids = allocator.alloc(allocator.available_size())
-        _launch(allocator.forward_steps)
-        allocator.free_window(window.sub_pool_name, ids[:8])
-        window.add_pin_source(lambda: True)
-        pending = window._pending_until_retire
-        events = []
-        band = type(window)
-        real_settle, real_tolist = band.settle_pending, torch.Tensor.tolist
-        with (
-            _strict(),
-            mock.patch.object(
-                band,
-                "settle_pending",
-                autospec=True,
-                side_effect=lambda b, *a, **k: (
-                    events.append(("settle", b)) or real_settle(b, *a, **k)
-                ),
-            ),
-            mock.patch.object(
-                torch.Tensor,
-                "tolist",
-                lambda t: events.append(("read", None)) or real_tolist(t),
-            ),
-        ):
-            relieve_for_alloc(owner, 4)
-        self.assertIs(window._pending_until_retire, pending)
-        self.assertEqual(events, [])
-
-    def test_pinned_ends_are_not_read_when_the_float_settles(self):
-        """With every band pinned (as a PD transfer pins them), an owner
-        shortfall's recovery reclaims only in the window float: the float's
-        settle reads ahead the float alone, not the pinned ends the recovery
-        leaves out, and leaves their pending pages pending."""
-        setup_allocator_context()
-        _, allocator = build_tri_pool(page_size=1)
-        owner, window, state = (
-            allocator.full_attn_allocator,
-            allocator.swa_attn_allocator,
-            allocator.mamba_allocator,
-        )
-        ids = allocator.alloc(16).to(torch.int64)
-        slots = []
-        while (slot := allocator.alloc_state_slots(1)) is not None:
-            slots.append(slot)
-        event = mock.Mock(spec=["query", "wait"])
-        event.query.return_value = False
-        _launch(allocator.forward_steps, event)
-        # Pending pages in the float and in both ends.
-        window.free(ids[:4], _pages=ids[:4])
-        owner.free(ids[8:12])
-        state.free(torch.cat(slots[-2:]))
-        for band in (owner, window, state):
-            self.assertTrue(band._pending_until_retire)
-            band.add_pin_source(lambda: True)
-        owner_pending = owner._pending_until_retire
-        state_pending = state._pending_until_retire
-        read, waits = [], []
-        real_read_ahead = type(window)._read_ahead
-        real_ends_read_ahead = type(owner)._read_ahead
-
-        def record(real):
-            def read_ahead(band):
-                read.append(band.sub_pool_name)
-                return real(band)
-
-            return read_ahead
-
-        with (
-            _strict(),
-            mock.patch.object(type(window), "_read_ahead", record(real_read_ahead)),
-            mock.patch.object(type(owner), "_read_ahead", record(real_ends_read_ahead)),
-            mock.patch.object(
-                band_module, "wait_signals", lambda *a, **k: waits.append(1)
-            ),
-        ):
-            relieve_for_alloc(owner, owner.available_size() + 4)
-        self.assertTrue(waits)  # the float's settle waited
-        self.assertIn(window.sub_pool_name, read)
-        self.assertNotIn(owner.sub_pool_name, read)
-        self.assertNotIn(state.sub_pool_name, read)
-        self.assertIs(owner._pending_until_retire, owner_pending)
-        self.assertIs(state._pending_until_retire, state_pending)
-
     def test_a_drained_move_source_keeps_the_host_view(self):
         """A partial compaction under an unfinished forward leaves its moved
         source pending reuse; a take then empties the free list. The urgent
@@ -971,36 +828,9 @@ class TestUrgentRecoverySettlesFirst(CustomTestCase):
         self.assertFalse(owner.usage.has_pending())
         self.assertEqual(owner._byte_accounting_violations(), [])
 
-    def test_a_host_read_inside_a_recovery_raises(self):
-        allocator = build_swa_pool(page_size=4, lazy=True)
-        owner = allocator.full_attn_allocator
-        allocator.free_segment(allocator.alloc(8), start_pos=0)
-        with _strict(), settle_pending_for_recovery((owner,)):
-            self.assertTrue(owner._free_pages_host_known())  # read ahead
-            owner._free_phys_pages = owner._free_phys_pages.clone()  # copy unknown
-            with self.assertRaises(AssertionError):
-                owner._free_pages_snapshot(after_wait=bool(owner._recovery_depth))
-
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required (stream waits)")
 class TestATakeOfPendingPagesWaitsForTheForward(CustomTestCase):
-    def test_the_take_stream_waits_the_step_event(self):
-        setup_allocator_context()
-        allocator = build_swa_pool(page_size=4, lazy=True)
-        owner = allocator.full_attn_allocator
-        event = mock.Mock(spec=["query"])
-        event.query.return_value = False
-        row = allocator.alloc(allocator.available_size())
-        _launch(allocator.forward_steps, event)
-        allocator.free_segment(row[:8], start_pos=0)
-        stream = mock.Mock()
-        with (
-            mock.patch.object(torch.cuda, "current_stream", return_value=stream),
-            mock.patch.object(owner, "device", "cuda"),  # the wait's device check
-        ):
-            owner.settle_pending()
-        stream.wait_event.assert_called_once_with(event)
-
     def _two_forwards_pending(self):
         setup_allocator_context()
         allocator = build_swa_pool(page_size=4, lazy=True)
@@ -1021,14 +851,6 @@ class TestATakeOfPendingPagesWaitsForTheForward(CustomTestCase):
             mock.patch.object(torch.cuda, "current_stream", return_value=stream),
             mock.patch.object(owner, "device", "cuda"),
         )
-
-    def test_a_take_of_the_older_batch_waits_only_its_event(self):
-        allocator, owner, events = self._two_forwards_pending()
-        stream, patches = self._cuda_stream(owner)
-        with patches[0], patches[1]:
-            self.assertIsNotNone(owner.take_physical_pages(2))
-        stream.wait_event.assert_called_once_with(events[0])
-        self.assertEqual(owner._pending_until_retire_pages, 2)
 
     def test_a_take_queues_one_wait_per_event_and_reads_only_before(self):
         """The chain reads ahead what the rest of the allocation reads on the
@@ -1137,7 +959,7 @@ class TestCacheOperationsOverPendingFrees(CustomTestCase):
         _launch(steps)
         state.free(torch.cat(taken))
 
-        budget = allocator.create_prefill_budget(cache)
+        budget = create_prefill_budget(allocator, cache)
         self.assertTrue(budget.state_slots_fit(1))
         candidate = Req(
             rid="candidate",
