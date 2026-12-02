@@ -805,6 +805,24 @@ def _u2f(k):
 
 
 @triton.jit
+def _load_scaled_u(
+    logits, row, s_idx, inv_t, vocab_size: tl.constexpr, BLOCK_SIZE: tl.constexpr
+):
+    offs = s_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    in_b = offs < vocab_size
+    v = (
+        tl.load(logits + row * vocab_size + offs, mask=in_b, other=-float("inf")).to(
+            tl.float32
+        )
+        * inv_t
+    )
+    ok = in_b & (v == v) & (v > -float("inf"))
+    sc = tl.where(ok, tl.where(v == 0.0, 0.0, v), -float("inf"))
+    uv = tl.where(ok, _f2u(sc).to(tl.uint32).to(tl.int64), tl.full((), 0, tl.int64))
+    return offs, ok, sc, uv
+
+
+@triton.jit
 def _watermark_pivot_stats_kernel(
     logits,
     eligible,
@@ -822,20 +840,13 @@ def _watermark_pivot_stats_kernel(
     out_off = row * num_splits + split
     if tl.load(eligible + row) != 0:
         cfg_row = row // ROWS_PER_CONFIG
-        offs = split * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        in_bounds = offs < vocab_size
-        vals = tl.load(
-            logits + row * vocab_size + offs, mask=in_bounds, other=-float("inf")
-        ).to(tl.float32)
         temp = tl.load(temperatures + cfg_row).to(tl.float32)
         inv_t = tl.where(temp > 0.0, 1.0 / temp, 1.0)
-        scaled = vals * inv_t
-        valid = in_bounds & (scaled == scaled) & (scaled > -float("inf"))
-        s_clean = tl.where(valid, tl.where(scaled == 0.0, 0.0, scaled), -float("inf"))
-        smax = tl.max(s_clean, axis=0)
+        _, ok, sc, _ = _load_scaled_u(logits, row, split, inv_t, vocab_size, BLOCK_SIZE)
+        smax = tl.max(sc, axis=0)
         smax_safe = tl.where(smax > -float("inf"), smax, 0.0)
         smax_u = tl.where(smax > -float("inf"), _f2u(smax), tl.full((), 0, tl.uint32))
-        sexp = tl.sum(tl.where(valid, tl.exp(s_clean - smax_safe), 0.0), axis=0)
+        sexp = tl.sum(tl.where(ok, tl.exp(sc - smax_safe), 0.0), axis=0)
         tl.store(split_max + out_off, smax)
         tl.store(split_max_u + out_off, smax_u.to(tl.int32))
         tl.store(split_sum_exp + out_off, sexp)
@@ -892,25 +903,28 @@ def _watermark_pivot_search_kernel(
         )
         has_valid = (row_max > -float("inf")) & (row_z > 0.0)
         if APPLY_ENTROPY_GATE:
-            p_max = 1.0 / tl.where(row_z > 0.0, row_z, 1.0)
-            has_valid = has_valid & (p_max <= max_probability)
+            has_valid = has_valid & (
+                (1.0 / tl.where(row_z > 0.0, row_z, 1.0)) <= max_probability
+            )
         if has_valid:
             temp = tl.load(temperatures + cfg_row).to(tl.float32)
             inv_t = tl.where(temp > 0.0, 1.0 / temp, 1.0)
-            if HAS_TOP_K:
-                raw_k = tl.load(top_ks + cfg_row).to(tl.int32)
-                eff_k = tl.where(raw_k <= 0, vocab_size, tl.minimum(raw_k, vocab_size))
-            else:
-                eff_k = tl.full((), vocab_size, tl.int32)
-            if HAS_TOP_P:
-                top_p = tl.load(top_ps + cfg_row).to(tl.float32)
-            else:
-                top_p = tl.full((), 1.0, tl.float32)
-            if HAS_MIN_P:
-                min_p = tl.load(min_ps + cfg_row).to(tl.float32)
-            else:
-                min_p = tl.full((), 0.0, tl.float32)
-
+            raw_k = (
+                tl.load(top_ks + cfg_row).to(tl.int32)
+                if HAS_TOP_K
+                else tl.full((), vocab_size, tl.int32)
+            )
+            eff_k = tl.where(raw_k <= 0, vocab_size, tl.minimum(raw_k, vocab_size))
+            top_p = (
+                tl.load(top_ps + cfg_row).to(tl.float32)
+                if HAS_TOP_P
+                else tl.full((), 1.0, tl.float32)
+            )
+            min_p = (
+                tl.load(min_ps + cfg_row).to(tl.float32)
+                if HAS_MIN_P
+                else tl.full((), 0.0, tl.float32)
+            )
             min_p_t = tl.where(
                 min_p > 0.0,
                 row_max + tl.log(tl.where(min_p > 0.0, min_p, 1.0)),
@@ -929,15 +943,13 @@ def _watermark_pivot_search_kernel(
             hi_u = (
                 _f2u(tl.where(row_max == 0.0, 0.0, row_max)).to(tl.uint32).to(tl.int64)
             )
-
             tau_u = base_u
             max_tie = tl.full((), vocab_size, tl.int32)
-            need_search = (eff_k < vocab_size) | (top_p < 1.0)
-            if need_search:
+
+            if (eff_k < vocab_size) | (top_p < 1.0):
                 p_lim = top_p * row_z
                 lo = tl.maximum(base_u - 1, 0)
                 hi = hi_u
-                # Check if all tokens >= base_u already fit within (top_k, top_p).
                 c_lo = tl.full((), 0, tl.int32)
                 m_lo = tl.full((), 0.0, tl.float32)
                 for s_idx in range(num_splits):
@@ -947,52 +959,26 @@ def _watermark_pivot_search_kernel(
                         .to(tl.int64)
                     )
                     if smax_u_i > lo:
-                        offs = s_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-                        in_b = offs < vocab_size
-                        v = (
-                            tl.load(
-                                logits + row * vocab_size + offs,
-                                mask=in_b,
-                                other=-float("inf"),
-                            ).to(tl.float32)
-                            * inv_t
-                        )
-                        ok = in_b & (v == v) & (v > -float("inf"))
-                        sc = tl.where(ok, tl.where(v == 0.0, 0.0, v), -float("inf"))
-                        uv = tl.where(
-                            ok,
-                            _f2u(sc).to(tl.uint32).to(tl.int64),
-                            tl.full((), 0, tl.int64),
+                        _, ok, sc, uv = _load_scaled_u(
+                            logits, row, s_idx, inv_t, vocab_size, BLOCK_SIZE
                         )
                         ab = ok & (uv > lo)
                         c_lo += tl.sum(ab.to(tl.int32), axis=0)
                         m_lo += tl.sum(tl.where(ab, tl.exp(sc - row_max), 0.0), axis=0)
                 if not ((c_lo < eff_k) & (m_lo <= p_lim)):
-                    # 8-way (7-pivot) search: invariant too_high(hi)=True, too_high(lo)=False.
-                    for _ in range(11):
+                    # 4-way (3-pivot) search: invariant too_high(hi)=True, too_high(lo)=False.
+                    for _ in range(16):
                         if hi - lo > 1:
                             span = hi - lo
-                            p1 = lo + (span * 1) // 8
-                            p2 = lo + (span * 2) // 8
-                            p3 = lo + (span * 3) // 8
-                            p4 = lo + (span * 4) // 8
-                            p5 = lo + (span * 5) // 8
-                            p6 = lo + (span * 6) // 8
-                            p7 = lo + (span * 7) // 8
+                            p1 = lo + span // 4
+                            p2 = lo + span // 2
+                            p3 = lo + (span * 3) // 4
                             c1 = tl.full((), 0, tl.int32)
                             c2 = tl.full((), 0, tl.int32)
                             c3 = tl.full((), 0, tl.int32)
-                            c4 = tl.full((), 0, tl.int32)
-                            c5 = tl.full((), 0, tl.int32)
-                            c6 = tl.full((), 0, tl.int32)
-                            c7 = tl.full((), 0, tl.int32)
                             m1 = tl.full((), 0.0, tl.float32)
                             m2 = tl.full((), 0.0, tl.float32)
                             m3 = tl.full((), 0.0, tl.float32)
-                            m4 = tl.full((), 0.0, tl.float32)
-                            m5 = tl.full((), 0.0, tl.float32)
-                            m6 = tl.full((), 0.0, tl.float32)
-                            m7 = tl.full((), 0.0, tl.float32)
                             for s_idx in range(num_splits):
                                 smax_u_i = (
                                     tl.load(split_max_u + row * num_splits + s_idx)
@@ -1000,67 +986,34 @@ def _watermark_pivot_search_kernel(
                                     .to(tl.int64)
                                 )
                                 if smax_u_i > lo:
-                                    offs = s_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-                                    in_b = offs < vocab_size
-                                    v = (
-                                        tl.load(
-                                            logits + row * vocab_size + offs,
-                                            mask=in_b,
-                                            other=-float("inf"),
-                                        ).to(tl.float32)
-                                        * inv_t
-                                    )
-                                    ok = in_b & (v == v) & (v > -float("inf"))
-                                    sc = tl.where(
-                                        ok, tl.where(v == 0.0, 0.0, v), -float("inf")
-                                    )
-                                    uv = tl.where(
-                                        ok,
-                                        _f2u(sc).to(tl.uint32).to(tl.int64),
-                                        tl.full((), 0, tl.int64),
+                                    _, ok, sc, uv = _load_scaled_u(
+                                        logits,
+                                        row,
+                                        s_idx,
+                                        inv_t,
+                                        vocab_size,
+                                        BLOCK_SIZE,
                                     )
                                     ev = tl.where(
                                         ok & (uv > lo), tl.exp(sc - row_max), 0.0
                                     )
-                                    a1 = ok & (uv > p1)
-                                    a2 = ok & (uv > p2)
-                                    a3 = ok & (uv > p3)
-                                    a4 = ok & (uv > p4)
-                                    a5 = ok & (uv > p5)
-                                    a6 = ok & (uv > p6)
-                                    a7 = ok & (uv > p7)
+                                    a1, a2, a3 = (
+                                        ok & (uv > p1),
+                                        ok & (uv > p2),
+                                        ok & (uv > p3),
+                                    )
                                     c1 += tl.sum(a1.to(tl.int32), axis=0)
                                     c2 += tl.sum(a2.to(tl.int32), axis=0)
                                     c3 += tl.sum(a3.to(tl.int32), axis=0)
-                                    c4 += tl.sum(a4.to(tl.int32), axis=0)
-                                    c5 += tl.sum(a5.to(tl.int32), axis=0)
-                                    c6 += tl.sum(a6.to(tl.int32), axis=0)
-                                    c7 += tl.sum(a7.to(tl.int32), axis=0)
                                     m1 += tl.sum(tl.where(a1, ev, 0.0), axis=0)
                                     m2 += tl.sum(tl.where(a2, ev, 0.0), axis=0)
                                     m3 += tl.sum(tl.where(a3, ev, 0.0), axis=0)
-                                    m4 += tl.sum(tl.where(a4, ev, 0.0), axis=0)
-                                    m5 += tl.sum(tl.where(a5, ev, 0.0), axis=0)
-                                    m6 += tl.sum(tl.where(a6, ev, 0.0), axis=0)
-                                    m7 += tl.sum(tl.where(a7, ev, 0.0), axis=0)
                             th1 = (c1 < eff_k) & (m1 <= p_lim)
                             th2 = (c2 < eff_k) & (m2 <= p_lim)
                             th3 = (c3 < eff_k) & (m3 <= p_lim)
-                            th4 = (c4 < eff_k) & (m4 <= p_lim)
-                            th5 = (c5 < eff_k) & (m5 <= p_lim)
-                            th6 = (c6 < eff_k) & (m6 <= p_lim)
-                            th7 = (c7 < eff_k) & (m7 <= p_lim)
                             lo = tl.where(th1, lo, p1)
                             lo = tl.where(th2, lo, p2)
                             lo = tl.where(th3, lo, p3)
-                            lo = tl.where(th4, lo, p4)
-                            lo = tl.where(th5, lo, p5)
-                            lo = tl.where(th6, lo, p6)
-                            lo = tl.where(th7, lo, p7)
-                            hi = tl.where(th7, p7, hi)
-                            hi = tl.where(th6, p6, hi)
-                            hi = tl.where(th5, p5, hi)
-                            hi = tl.where(th4, p4, hi)
                             hi = tl.where(th3, p3, hi)
                             hi = tl.where(th2, p2, hi)
                             hi = tl.where(th1, p1, hi)
@@ -1076,44 +1029,25 @@ def _watermark_pivot_search_kernel(
                                 .to(tl.int64)
                             )
                             if smax_u_i >= hi:
-                                offs = s_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-                                in_b = offs < vocab_size
-                                v = (
-                                    tl.load(
-                                        logits + row * vocab_size + offs,
-                                        mask=in_b,
-                                        other=-float("inf"),
-                                    ).to(tl.float32)
-                                    * inv_t
+                                _, ok, sc, uv = _load_scaled_u(
+                                    logits, row, s_idx, inv_t, vocab_size, BLOCK_SIZE
                                 )
-                                ok = in_b & (v == v) & (v > -float("inf"))
-                                sc = tl.where(
-                                    ok, tl.where(v == 0.0, 0.0, v), -float("inf")
-                                )
-                                uv = tl.where(
-                                    ok,
-                                    _f2u(sc).to(tl.uint32).to(tl.int64),
-                                    tl.full((), 0, tl.int64),
-                                )
-                                st = ok & (uv > hi)
-                                eq = ok & (uv == hi)
+                                st, eq = ok & (uv > hi), ok & (uv == hi)
                                 c_s += tl.sum(st.to(tl.int32), axis=0)
                                 m_s += tl.sum(
                                     tl.where(st, tl.exp(sc - row_max), 0.0), axis=0
                                 )
                                 e_t += tl.sum(eq.to(tl.int32), axis=0)
-                        k_rem = eff_k - c_s
                         p_tie = tl.exp(_u2f(hi.to(tl.uint32)) - row_max)
                         ratio = tl.minimum(
-                            (p_lim - m_s) / tl.maximum(p_tie, 1e-38),
-                            float(vocab_size),
+                            (p_lim - m_s) / tl.maximum(p_tie, 1e-38), float(vocab_size)
                         )
                         p_rem = tl.where(
                             top_p >= 1.0,
                             vocab_size,
                             tl.floor(tl.maximum(ratio, 0.0)).to(tl.int32) + 1,
                         )
-                        rem = tl.minimum(k_rem, p_rem)
+                        rem = tl.minimum(eff_k - c_s, p_rem)
                         if rem <= 0:
                             max_tie = tl.full((), -1, tl.int32)
                         elif rem < e_t:
@@ -1126,33 +1060,21 @@ def _watermark_pivot_search_kernel(
                                     .to(tl.int64)
                                 )
                                 if (smax_u_i >= hi) & (seen < rem):
-                                    offs = s_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-                                    in_b = offs < vocab_size
-                                    v = (
-                                        tl.load(
-                                            logits + row * vocab_size + offs,
-                                            mask=in_b,
-                                            other=-float("inf"),
-                                        ).to(tl.float32)
-                                        * inv_t
-                                    )
-                                    ok = in_b & (v == v) & (v > -float("inf"))
-                                    sc = tl.where(
-                                        ok, tl.where(v == 0.0, 0.0, v), -float("inf")
-                                    )
-                                    uv = tl.where(
-                                        ok,
-                                        _f2u(sc).to(tl.uint32).to(tl.int64),
-                                        tl.full((), 0, tl.int64),
+                                    offs, ok, _, uv = _load_scaled_u(
+                                        logits,
+                                        row,
+                                        s_idx,
+                                        inv_t,
+                                        vocab_size,
+                                        BLOCK_SIZE,
                                     )
                                     eq = ok & (uv == hi)
                                     cnt = tl.sum(eq.to(tl.int32), axis=0)
                                     if seen + cnt >= rem:
-                                        need = rem - seen
                                         cs = tl.cumsum(eq.to(tl.int32), axis=0)
                                         found = tl.min(
                                             tl.where(
-                                                eq & (cs == need),
+                                                eq & (cs == (rem - seen)),
                                                 offs.to(tl.int32),
                                                 vocab_size,
                                             ),
@@ -1196,28 +1118,20 @@ def _watermark_pivot_select_kernel(
     out_off = row * num_splits + split
     if tl.load(active + row) != 0:
         cfg_row = row // ROWS_PER_CONFIG
-        offs = split * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        in_bounds = offs < vocab_size
-        vals = tl.load(
-            logits + row * vocab_size + offs, mask=in_bounds, other=-float("inf")
-        ).to(tl.float32)
         temp = tl.load(temperatures + cfg_row).to(tl.float32)
         inv_t = tl.where(temp > 0.0, 1.0 / temp, 1.0)
-        scaled = vals * inv_t
-        valid = in_bounds & (scaled == scaled) & (scaled > -float("inf"))
-        s_clean = tl.where(valid, tl.where(scaled == 0.0, 0.0, scaled), -float("inf"))
-        uv = tl.where(
-            valid, _f2u(s_clean).to(tl.uint32).to(tl.int64), tl.full((), 0, tl.int64)
+        offs, valid, sc, uv = _load_scaled_u(
+            logits, row, split, inv_t, vocab_size, BLOCK_SIZE
         )
+        in_bounds = offs < vocab_size
         tau_u = tl.load(tau_u_ptr + row).to(tl.uint32).to(tl.int64)
         max_tie = tl.load(max_tie_ptr + row).to(tl.int32)
         row_max = tl.load(row_max_ptr + row).to(tl.float32)
         is_cand = (
             valid
-            & (tl.exp(s_clean - row_max) > 0.0)
+            & (tl.exp(sc - row_max) > 0.0)
             & ((uv > tau_u) | ((uv == tau_u) & (offs.to(tl.int32) <= max_tie)))
         )
-
         key = tl.load(keys + cfg_row).to(tl.uint64)
         ctx_hash = tl.load(context_hashes + row).to(tl.uint32)
         if DUAL_KEY:
@@ -1234,16 +1148,13 @@ def _watermark_pivot_select_kernel(
                 mixing_thresholds + cfg_row
             ).to(tl.uint64)
             key = tl.where(use_a, key, key_b)
-
         pref = tl.full((), 0, tl.uint32)
         pref = murmur3_mix(pref, (key & 0xFFFFFFFF).to(tl.uint32)).to(tl.uint32)
         pref = murmur3_mix(pref, ((key >> 32) & 0xFFFFFFFF).to(tl.uint32)).to(tl.uint32)
         pref = murmur3_mix(pref, ctx_hash).to(tl.uint32)
         hashed = fmix32(murmur3_mix(pref, offs.to(tl.uint32)) ^ 16)
         scores = tl.where(
-            is_cand,
-            s_clean - tl.log(-_log_uniform_from_hash(hashed)),
-            -float("inf"),
+            is_cand, sc - tl.log(-_log_uniform_from_hash(hashed)), -float("inf")
         )
         local_score = tl.max(scores, axis=0)
         local_tok = tl.min(
