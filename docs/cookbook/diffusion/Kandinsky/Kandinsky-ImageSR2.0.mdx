@@ -1,0 +1,178 @@
+---
+title: Kandinsky ImageSR 2.0
+description: "Restore and upscale an image at x1, x2 or x4 with native SGLang inference."
+---
+
+import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+import { Deployment } from '/src/snippets/_deployment.jsx';
+import { config } from '/src/snippets/configs/Kandinsky/kandinsky-imagesr.jsx';
+
+<DiffusionModelTags tags={["image editing", "super-resolution", "prompt-free", "one step"]} />
+
+## 1. Quick start
+
+Use Linux with NVIDIA CUDA and a source checkout containing this implementation.
+Follow the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installation),
+then install from the repository root.
+
+```bash Install
+uv pip install -e "python[diffusion]" --prerelease=allow
+```
+
+The resident recipe has been tested on one H100 with PyTorch SDPA. HTTP requests
+were verified at all three scales. The layerwise-offload
+HTTP recipe remains unverified.
+
+<Deployment config={config} />
+
+The request uploads one local image. Decode `data[0].b64_json` to save the RGB
+PNG, or use the [Python client example](#4-http-edits).
+
+## 2. Model capabilities
+
+The native SGLang pipeline loads the public
+[`kandinskylab/Kandinsky-ImageSR-2.0`](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0)
+checkpoint directly. It restores a single image without a text prompt. Use x1
+to keep the original size or x2 and x4 to increase both dimensions. The output
+uses RGB and follows the orientation-corrected input dimensions.
+
+The model applies one latent correction per 1024-pixel output tile and blends
+the results across 25% overlap. Creativity selects a calibrated timestep for
+the chosen scale. Higher levels give the model more freedom to change detail.
+The pipeline converts the input to RGB and discards alpha.
+
+| Control | Values | Default |
+| --- | --- | --- |
+| `upscale_factor` | `1`, `2`, `4` | `4` |
+| `creativity` | Integer from `0` to `8` | `4` |
+| `one_step_t` | A timestep baked into the checkpoint | Calibrated by scale and creativity |
+| `num_inference_steps` | `1` | `1` |
+| `n` / `num_outputs_per_prompt` | `1` | `1` |
+
+`creativity` and `one_step_t` are mutually exclusive. A raw timestep must
+match a baked timestep within `1e-6`. By default the pipeline derives the
+output dimensions from the input and scale. If you supply `size` (`WIDTHxHEIGHT`)
+over HTTP or set `width` or `height` offline, the values must match those dimensions.
+
+## 3. Offline usage
+
+```bash Generate at x4 with creativity 4
+sglang generate \
+  --model-path kandinskylab/Kandinsky-ImageSR-2.0 \
+  --num-gpus 1 --performance-mode speed \
+  --attention-backend torch_sdpa --warmup-mode off \
+  --image-path input.png \
+  --seed 8888 --save-output --output-path imagesr-output
+```
+
+To change ImageSR settings in the CLI, save the numeric options as top-level keys
+in a YAML or JSON file and pass it to `--config`. For x2 with creativity 3, save
+the following as `imagesr.yaml`.
+
+```yaml imagesr.yaml
+upscale_factor: 2
+creativity: 3
+```
+
+```bash Generate with a config file
+sglang generate \
+  --model-path kandinskylab/Kandinsky-ImageSR-2.0 --config imagesr.yaml \
+  --num-gpus 1 --performance-mode speed \
+  --attention-backend torch_sdpa --warmup-mode off \
+  --image-path input.png \
+  --seed 8888 --save-output --output-path imagesr-output
+```
+
+<Accordion title="Python API">
+```python Generate
+from sglang.multimodal_gen import DiffGenerator
+
+
+def main() -> None:
+    generator = DiffGenerator.from_pretrained(
+        model_path="kandinskylab/Kandinsky-ImageSR-2.0",
+        num_gpus=1,
+        performance_mode="speed",
+        attention_backend="torch_sdpa",
+        warmup_mode="off",
+    )
+    try:
+        result = generator.generate(
+            sampling_params_kwargs={
+                "image_path": "input.png",
+                "upscale_factor": 2,
+                "creativity": 4,
+                "seed": 8888,
+                "save_output": True,
+                "output_path": "imagesr-output",
+            }
+        )
+        print(result.output_file_path)
+    finally:
+        generator.shutdown()
+
+
+if __name__ == "__main__":
+    main()
+```
+</Accordion>
+
+## 4. HTTP edits
+
+Send a multipart POST to `/v1/images/edits` with a non-empty `prompt`. The
+endpoint requires this field. ImageSR ignores the text and uses the input image
+and ImageSR settings to generate the result.
+
+```python Save the PNG
+import base64
+from pathlib import Path
+
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:30000/v1", api_key="unused")
+with open("input.png", "rb") as source:
+    result = client.images.edit(
+        model="kandinskylab/Kandinsky-ImageSR-2.0",
+        image=source,
+        prompt="Restore and upscale the image",
+        response_format="b64_json",
+        extra_body={"upscale_factor": 4, "creativity": 4, "seed": 8888},
+    )
+Path("output.png").write_bytes(base64.b64decode(result.data[0].b64_json))
+```
+
+## 5. Memory and parallelism
+
+Use `--layerwise-offload-components all` to stream the transformer and VAE
+layers when GPU memory is limited. Offload uses host RAM and adds transfers
+during encode, correction, and decode.
+
+`--vae-tiling true` sets the VAE sample tile size to 512 pixels and the latent
+tile size to 64. This reduces VAE activation memory and can change output
+pixels. The server rejects combining this option with `spatial_shard` VAE
+decoding. The outer 1024-pixel ImageSR tiling stays in place.
+
+When using tensor parallelism and Ulysses, their degrees must multiply to a
+divisor of the DiT's 20 attention heads.
+
+For two GPUs, replace `--num-gpus 1` with `--num-gpus 2 --tp-size 2` for
+tensor parallelism, or `--num-gpus 2 --ulysses-degree 2` for Ulysses.
+On four GPUs, use `--num-gpus 4 --tp-size 2 --ulysses-degree 2` to combine them.
+
+To shard VAE decoding in the two-GPU Ulysses setup, add
+`--vae-config.use-parallel-decode true --vae-config.parallel-decode-mode spatial_shard`.
+Keep internal VAE tiling disabled for this mode.
+
+Changing the parallel configuration, VAE tiling, or PyTorch/CUDA versions can
+change output pixels. A fixed seed does not guarantee identical pixels across
+these configurations.
+
+## 6. Checkpoint and request limits
+
+Use the original ImageSR repository ID above. The separate
+`Kandinsky-ImageSR-2.0-Diffusers` repository has a different component layout.
+
+One request accepts one image and produces one image. Masked edits, extra
+Real-ESRGAN upscaling (`enable_upscaling`), CFG parallelism, live text
+conditioning, quantized checkpoints and disaggregated deployment are outside
+this model's supported contract.
