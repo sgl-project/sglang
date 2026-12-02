@@ -14,6 +14,7 @@ limitations under the License.
 """
 
 
+import itertools
 import logging
 import threading
 import time
@@ -269,6 +270,7 @@ class StorageOperation:
         # hash_value is truncated to the hit boundary; the tail is the
         # absence signal that invalidates buffer-mode existence beliefs.
         self.all_hash_values: Optional[List[str]] = None
+        self.backup_id: Optional[int] = None
         # Prefetch-outcome accounting, set at enqueue by the tree cache.
         self.stats_requested_tokens = 0
         # Absolute token offset at which this storage-prefetched span starts.
@@ -397,8 +399,10 @@ class HiCacheController:
         enable_storage_metrics: bool = False,
         host_memory_mode: str = "cache",
         kv_storage: Optional[KVStorage] = None,
+        loaded_model_revision: Optional[str] = None,
     ):
         self.tp_group = tp_group
+        self.loaded_model_revision = loaded_model_revision
         self.host_memory_mode = host_memory_mode
         # A unified pool's storage: copies are recorded on it, so a page move
         # waits for the copies that touch its pages.
@@ -791,6 +795,7 @@ class HiCacheController:
             kv_sharded_store=kv_sharded_store,
         )
         self.storage_backend_type = storage_backend
+        self._backup_sequence = itertools.count()
         from sglang.srt.mem_cache.utils import get_hash_str
 
         self.get_hash_str = get_hash_str
@@ -1076,6 +1081,7 @@ class HiCacheController:
             logical_page_size=self.page_size if dcp_size > 1 else None,
             kv_sharded_store=kv_sharded_store,
             storage_writer_override=storage_writer_override,
+            model_revision=getattr(self, "loaded_model_revision", None),
         )
 
     def _build_unified_plan(
@@ -1770,6 +1776,12 @@ class HiCacheController:
         operation = StorageOperation(
             host_indices, token_ids, hash_value=hash_value, prefix_keys=prefix_keys
         )
+        return self._enqueue_storage_backup(operation)
+
+    def _enqueue_storage_backup(self, operation: StorageOperation) -> int:
+        # TP ranks enqueue backups in lockstep. The generic operation ID also
+        # counts rank-local prefetches, so it cannot identify a shared write.
+        operation.backup_id = next(self._backup_sequence)
         self.backup_queue.put(operation)
         return operation.id
 
@@ -1815,7 +1827,9 @@ class HiCacheController:
             ]
             # Set one batch token, and record if success.
             # todo: allow partial success
-            extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
+            extra_info = HiCacheStorageExtraInfo(
+                prefix_keys=prefix_keys, backup_id=operation.backup_id
+            )
             success = self.page_set_func(batch_hashes, batch_host_indices, extra_info)
             if not success:
                 logger.warning(

@@ -62,6 +62,7 @@ class HiCacheStorageConfig:
     kv_sharded_store: bool = False
     # Page-interleaved storage elects writers according to page placement.
     storage_writer_override: Optional[bool] = None
+    model_revision: Optional[str] = None
 
     def __post_init__(self):
         if self.dcp_size < 1 or not 0 <= self.dcp_rank < self.dcp_size:
@@ -143,6 +144,8 @@ class HiCacheStorageExtraInfo:
     #       KV pool's write (with its sidecars) or an all-pages pool's write
     #       beside a logical KV carries it; trailing-window writes carry none.
     extra_info: Optional[dict] = None
+    # Stable across all batches of a backup and its TP peers.
+    backup_id: Optional[int] = None
 
 
 class PoolName(str, Enum):

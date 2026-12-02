@@ -410,6 +410,7 @@ class HybridCacheController(BaseHiCacheController):
         enable_storage_metrics: bool = False,
         host_memory_mode: str = "cache",
         kv_storage: Optional[KVStorage] = None,
+        loaded_model_revision: Optional[str] = None,
     ):
         startup_storage_backend = storage_backend
         self.is_kv_sharded = isinstance(
@@ -450,6 +451,7 @@ class HybridCacheController(BaseHiCacheController):
             enable_storage_metrics=enable_storage_metrics,
             host_memory_mode=host_memory_mode,
             kv_storage=kv_storage,
+            loaded_model_revision=loaded_model_revision,
         )
         # Hybrid transfer IDs span every component pool, including holes for
         # uncached layers that the anchor pool alone cannot describe.
@@ -1756,8 +1758,7 @@ class HybridCacheController(BaseHiCacheController):
             pool_transfers=extra_pools,
             kv_event_metadata=kv_event_metadata,
         )
-        self.backup_queue.put(operation)
-        return operation.id
+        return self._enqueue_storage_backup(operation)
 
     def _storage_hit_query(self, operation) -> tuple[list[str], int]:
         hash_value = get_storage_hash_str(
@@ -2120,6 +2121,7 @@ class HybridCacheController(BaseHiCacheController):
             extra_info = HiCacheStorageExtraInfo(
                 prefix_keys=prefix_keys,
                 extra_info=_storage_write_extra(operation),
+                backup_id=operation.backup_id,
             )
             success = self.page_set_func(batch_hashes, batch_host_indices, extra_info)
             if not success:

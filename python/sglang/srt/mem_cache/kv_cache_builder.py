@@ -514,6 +514,7 @@ def build_kv_cache(
         effective_chunked_prefill_size = None
 
     params = CacheInitParams(
+        loaded_model_revision=getattr(model_config.hf_config, "_commit_hash", None),
         disable=disable_radix_cache,
         req_to_token_pool=req_to_token_pool,
         token_to_kv_pool_allocator=token_to_kv_pool_allocator,
