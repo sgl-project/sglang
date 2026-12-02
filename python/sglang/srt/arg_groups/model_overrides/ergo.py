@@ -3,10 +3,11 @@
 import importlib.util
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    is_attention_backend_not_set,
     register_dspark_dp_a2a_backends,
     resolving_view,
 )
@@ -68,6 +69,34 @@ def _apply_ergo_env_defaults() -> None:
         logger.info(f"ErgoForCausalLM environment defaults: {' '.join(applied)}")
 
 
+def _ergo_rocm_overrides(cfg: Any, quantization: Optional[str]) -> dict:
+    """ROCm: the experts run on the Triton MoE runner (MXFP4 weights x BF16
+    activations, per-route rows), expert parallelism all-reduces their outputs
+    (--moe-a2a-backend none), and attention runs on the Triton backend over the
+    hybrid sliding-window pool."""
+    overrides = {}
+    if quantization not in (None, "mxfp4"):
+        raise ValueError(
+            "Ergo on ROCm supports BF16 or MXFP4 experts; got "
+            f"--quantization {quantization!r}."
+        )
+    if cfg.moe_runner_backend == "auto":
+        overrides["moe_runner_backend"] = "triton"
+    elif cfg.moe_runner_backend != "triton":
+        raise ValueError(
+            "Ergo on ROCm requires --moe-runner-backend triton (or auto); got "
+            f"{cfg.moe_runner_backend!r}."
+        )
+    if cfg.moe_a2a_backend != "none":
+        raise ValueError(
+            "Ergo on ROCm requires --moe-a2a-backend none (all-reduce expert "
+            f"parallelism); got {cfg.moe_a2a_backend!r}."
+        )
+    if is_attention_backend_not_set(cfg):
+        overrides["attention_backend"] = "triton"
+    return overrides
+
+
 @_register_for("ErgoForCausalLM")
 def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
     """The CONTROL-token protocol has one reasoning and one tool-call format."""
@@ -103,6 +132,9 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
     # instead of the flag.
     checkpoint_quantization = get_quantization_config(hf_config)
     quantization = cfg.quantization or checkpoint_quantization
+    if get_platform().is_hip:
+        overrides.update(_ergo_rocm_overrides(cfg, quantization))
+        return _ergo_draft_overrides(cfg, overrides)
     # Ergo's experts are non-gated and normalized per route before a token's
     # routes are summed: the DeepGEMM and FlashInfer Prims-TS runners return
     # those routes, and with expert parallelism DeepEP v2 (DeepGEMM only) carries
@@ -178,6 +210,10 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
                 "requires --moe-a2a-backend none (all-reduce EP); DeepEP v2 runs "
                 "--moe-runner-backend deep_gemm only."
             )
+    return _ergo_draft_overrides(cfg, overrides)
+
+
+def _ergo_draft_overrides(cfg: Any, overrides: dict) -> dict:
     # Only the target's experts are quantized; by now a draft has inherited
     # --quantization unless the user chose one for it.
     if not cfg._speculative_draft_quantization_explicitly_set:
