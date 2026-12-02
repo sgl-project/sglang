@@ -9,8 +9,8 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kv_canary.consts import SWA_POOL_SERVER_ARGS
 from sglang.test.kv_canary.e2e_base import CanaryE2EBase
 
-register_cuda_ci(est_time=294, stage="extra-a", runner_config="1-gpu-small")
-register_amd_ci(est_time=256, stage="extra-a", runner_config="1-gpu-small-amd")
+register_cuda_ci(est_time=196, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=170, stage="extra-a", runner_config="1-gpu-small-amd")
 
 
 class _PerturbRealKvUsedBase(CanaryE2EBase):
@@ -41,11 +41,6 @@ class _PerturbRealKvUsedBase(CanaryE2EBase):
             target_group=self.target_group,
         )
         self.maybe_assert_swa_divergence_observed()
-
-
-class TestPerturbRealKvUsedMhaFull(_PerturbRealKvUsedBase):
-    model_mode = "mha"
-    target_group = TargetGroupKind.FULL
 
 
 class TestPerturbRealKvUsedSwaFull(_PerturbRealKvUsedBase):

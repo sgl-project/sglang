@@ -11,14 +11,18 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.disaggregation.decode_hicache_mixin import DecodeHiCachePreallocMixin
+from sglang.srt.disaggregation.decode_hicache_mixin import (
+    DecodeHiCachePreallocMixin,
+    DecodePrefixMatch,
+)
 from sglang.srt.disaggregation.kv_events import (
     BlockRemoved,
     BlockStored,
     StorageMedium,
 )
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     CacheRequestOutcome,
@@ -89,7 +93,7 @@ from sglang.test.tree_slots import FAMILY_OF, window_evictable
 def _window_hit(req):
     """The one window's ``Req.window_host_hit_lengths`` entry, read off a
     stand-in request."""
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
     return max(Req.window_host_hit_lengths.fget(req).values(), default=0)
 
@@ -1174,6 +1178,53 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         )
         cache.sanity_check()
 
+    def test_buffer_only_child_of_a_split_in_flight_node_is_written(self):
+        storage_dir = self._make_storage_dir()
+        cache, allocator, req_to_token_pool = self._build_buffer_hicache_fixture(
+            storage_dir
+        )
+        pipeline = cache.buffer_pipeline
+        controller = cache.cache_controller
+        ps = self.cfg.page_size
+
+        seq = self._buffer_swa_seq(min_pages=4)
+        self._insert(cache, allocator, req_to_token_pool, seq)
+        leaf = match_prefix(cache, seq).last_device_node
+        chain = self._path_chain(cache, leaf)
+        write_backup(cache, leaf)
+        pipeline.flush_pending_writes()
+        for ack in controller.ack_write_queue:
+            ack.finish_event.synchronize()
+        # D2H done: the chain's storage writes are submitted, their acks not drained.
+        cache.writing_check(finish_count=len(controller.ack_write_queue))
+        self.assertTrue(pipeline.ongoing_backup)
+
+        end = len(seq)
+        for node in reversed(chain):
+            node_len = node_key_length(cache, node)
+            if node_len >= 2 * ps:
+                break
+            end -= node_len
+        else:
+            self.fail("no node of two pages to split")
+        child_seq = seq[: end - node_len + ps] + self._make_seq(9000, 2)
+        self._insert(cache, allocator, req_to_token_pool, child_seq)
+        child = match_prefix(cache, child_seq).last_device_node
+        # The split head is a new node; its pages ride the original node's write.
+        self.assertNotIn(node_parent(cache, child), chain)
+
+        write_backup(cache, child)
+        self.assertIn(child, pipeline.inflight_backup_node_ids)
+        self._drain_buffer_writes(cache)
+        child_hashes = self._all_page_hashes(cache, child)
+        self.assertEqual(
+            self._storage_exists_count(
+                cache, child_hashes, aux_storage_key_transfers(cache, child)
+            ),
+            len(child_hashes),
+        )
+        cache.sanity_check()
+
     @requires(
         lambda cfg: cfg.components == (ComponentType.FULL,),
         "only FULL-only caches split the leaf at the prompt",
@@ -1757,7 +1808,11 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         "one FULL page_size=4 fixture covers namespace routing",
     )
     def test_buffer_only_cache_salt_uses_the_request_namespace(self):
+        for entrypoint in ("prefill", "decode"):
+            with self.subTest(entrypoint=entrypoint):
+                self._check_buffer_prefetch_namespace(entrypoint)
 
+    def _check_buffer_prefetch_namespace(self, entrypoint):
         storage_dir = self._make_storage_dir()
 
         extra_key = "adapter-a"
@@ -1768,7 +1823,11 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         )
 
         # A root anchor has no namespace; probe and prefetch must use the request's.
-        cons, _, _ = self._build_buffer_hicache_fixture(storage_dir)
+        cons, _, cons_rtp = build_fixture(
+            self.cfg, enable_kv_cache_events=True, dynamo_kv_event_format=True
+        )
+        self._init_buffer_hicache(cons, storage_dir)
+        cons.take_events()
         self.assertEqual(
             cons.query_storage_hit_length(
                 cons.root_node_handle(),
@@ -1778,16 +1837,30 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
             ),
             len(seq),
         )
-        root_req = CacheRequestHandle("salted-root-prefetch", 0)
-        cons.prefetch_from_storage(
-            root_req,
-            cons.root_node_handle(),
-            array("q", seq),
-            None,
-            None,
-            extra_key=extra_key,
-            cache_salt=cache_salt,
-        )
+        req = self._make_req(cons_rtp)
+        req.origin_input_ids = array("q", seq + [100001])
+        req.extra_key = extra_key
+        req.cache_salt = cache_salt
+        req._user_cache_salt = "client-a"
+        root_req = req.cache_request_handle
+        if entrypoint == "prefill":
+            scheduler = SimpleNamespace(
+                enable_unified_cache_external_linker=False,
+                enable_hicache_storage=True,
+                tree_cache=cons,
+            )
+            Scheduler._prefetch_kvcache(scheduler, req, storage_hit_end=len(seq))
+        else:
+            match = DecodePrefixMatch(
+                prefix_indices=torch.empty(0, dtype=torch.int64),
+                l2_host_hit_length=0,
+                l3_storage_hit_length=len(seq),
+                last_device_node=cons.root_node_handle(),
+                last_host_node=cons.root_node_handle(),
+            )
+            DecodeHiCachePreallocMixin._start_hicache_prefetch(
+                SimpleNamespace(tree_cache=cons), req, match
+            )
         self._pump_hicache_until(
             cons,
             lambda: (
@@ -1798,6 +1871,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         )
         held = cons.buffer_pipeline.staged_prefetches[root_req]
         self.assertEqual((held.extra_key, held.cache_salt), (extra_key, cache_salt))
+        self.assertEqual(held.request_cache_salt, "client-a")
         self.assertNotIn(root_req, cons.buffer_pipeline.anchor_locks)
         loaded = self._consume_staged_prefetch(
             cons,
@@ -1810,6 +1884,9 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         self.assertEqual(
             cons.match_prefix(MatchPrefixParams(key=key)).device_prefix_len, len(seq)
         )
+        stored = [e for e in cons.take_events() if isinstance(e, BlockStored)]
+        self.assertTrue(stored)
+        self.assertTrue(all(e.request_cache_salt == "client-a" for e in stored))
         for miss in (
             RadixKey(array("q", seq)),
             RadixKey(array("q", seq), extra_key=extra_key, cache_salt="tenant-b"),

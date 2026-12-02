@@ -368,6 +368,12 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
         ):
             buf = _mega_moe_buffer(module)
             buffers[id(buf)] = buf
+        elif callable(getattr(module, "mega_moe_buffer", None)) and (
+            is_mega_moe_experts_ready(module.experts)
+        ):
+            # A model-owned MoE block that sizes its own buffer.
+            buf = module.mega_moe_buffer()
+            buffers[id(buf)] = buf
     if buffers:
         logger.info(
             "MegaMoE symmetric buffers resident before KV cache sizing: "

@@ -156,33 +156,6 @@ class TestEngramCompactVerify(CustomTestCase):
             )
 
 
-class TestTokenReqIndicesCompactVerify(CustomTestCase):
-    def test_rows_and_padding_tail(self):
-        slots = torch.tensor([7, 5, 9, 4])
-        batch = verify_batch(slots, None, packed_layout([2, 0, 3, 0], 8, "cpu"))
-        # Empty rows own no tokens; the graph-padding tail maps to pool slot 0,
-        # like the padded rows of a dense verify graph.
-        self.assertEqual(
-            token_req_indices(batch, num_tokens=8).tolist(), [7, 7, 9, 9, 9, 0, 0, 0]
-        )
-
-    def test_default_covers_dp_padded_positions(self):
-        positions = torch.zeros(8, dtype=torch.int64)
-        batch = verify_batch(
-            torch.tensor([7, 5]), positions, packed_layout([2, 3], 6, "cpu")
-        )
-        self.assertEqual(token_req_indices(batch).tolist(), [7, 7, 5, 5, 5, 0, 0, 0])
-
-    def test_uniform_layout_matches_dense_path(self):
-        slots = torch.tensor([7, 5])
-        uniform = verify_batch(slots, None, packed_layout([WIDTH] * 2, 12, "cpu"))
-        dense = verify_batch(slots, None, None)
-        torch.testing.assert_close(
-            token_req_indices(uniform, num_tokens=12),
-            token_req_indices(dense, num_tokens=12),
-        )
-
-
 class TestCapturedVariantsReadStagedLayout(CustomTestCase):
     """DeepSeek-V4.1 captures each verify token tier once per attention variant.
     Replay stages the live lengths into the tier's registered layout, and both

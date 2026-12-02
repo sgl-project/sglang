@@ -51,6 +51,7 @@ from sglang.srt.utils import is_npu
 
 if is_npu():
     import torch_npu
+    from sgl_kernel_npu.operators import quant as npu_quant_ops
 
 # Routing and MC2 use different quant-mode enums.
 _MC2_QUANT_MODE = {
@@ -187,11 +188,10 @@ class AscendOpsDispatcher(BaseDispatcher):
             if not (
                 parallel.tp_size == parallel.moe_ep_size
                 and self.num_local_experts * self.ep_size == self.num_experts
-                and not moe_runner_config.num_fused_shared_experts
             ):
                 raise ValueError(
-                    "NPU AllGather requires TP=EP, contiguous expert placement "
-                    "and no fused shared experts"
+                    "NPU AllGather requires TP=EP and contiguous expert "
+                    "placement (per-rank fused shared slots included)"
                 )
 
     def _init_fused_op(self, config: MoeRunnerConfig) -> None:
@@ -614,7 +614,7 @@ class AscendOpsDispatcher(BaseDispatcher):
         scales = None
         if quant_mode == MXFP8_QUANT_MODE:
             if hidden_states.shape[0] > 0:
-                hidden_states, scales = torch_npu.npu_dynamic_mx_quant(
+                hidden_states, scales = npu_quant_ops.dynamic_mx_quant(
                     hidden_states, dst_type=torch.float8_e4m3fn
                 )
                 scales = normalize_mxfp_scale(scales).view(torch.uint8)

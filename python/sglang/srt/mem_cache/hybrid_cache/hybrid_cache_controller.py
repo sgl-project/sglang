@@ -1386,6 +1386,7 @@ class HybridCacheController(BaseHiCacheController):
                 array("q", prefetch_key.token_ids),
                 extra_key=prefetch_key.extra_key,
                 cache_salt=prefetch_key.cache_salt,
+                request_cache_salt=prefetch_key.request_cache_salt,
                 is_bigram=prefetch_key.is_bigram,
             ),
             last_hash=last_hash,
@@ -1700,12 +1701,7 @@ class HybridCacheController(BaseHiCacheController):
             operation.query_pool_hit_pages = {}
             return hash_value, kv_hit_pages * self.page_size
 
-        # Carry caller_id/caller_role + the exported span ids (when present)
-        # plus request_id to the storage backend.
-        extra_info = HiCacheStorageExtraInfo(
-            prefix_keys=operation.prefix_keys.copy() if operation.prefix_keys else None,
-            extra_info=_storage_read_extra(operation),
-        )
+        extra_info = self._storage_read_extra_info(operation)
         if operation.pool_transfers:
             hit_result = self.storage_backend.batch_exists_v2(
                 hash_value, operation.pool_transfers, extra_info
@@ -1735,6 +1731,15 @@ class HybridCacheController(BaseHiCacheController):
         return (
             hash_value[:kv_hit_pages],
             kv_hit_pages * self.page_size,
+        )
+
+    @staticmethod
+    def _storage_read_extra_info(operation) -> HiCacheStorageExtraInfo:
+        # Carry caller_id/caller_role + the exported span ids (when present)
+        # plus request_id to the storage backend.
+        return HiCacheStorageExtraInfo(
+            prefix_keys=operation.prefix_keys.copy() if operation.prefix_keys else None,
+            extra_info=_storage_read_extra(operation),
         )
 
     def _sync_prefetch_hit_query(self, operation, storage_hit_count: int) -> int:
@@ -1790,7 +1795,23 @@ class HybridCacheController(BaseHiCacheController):
         if len(hits) == 1:
             return storage_hit_count
         restorable = reduced[: len(hits)]
-        return max(i for i, ok in enumerate(restorable) if ok) * self.page_size
+        agreed_pages = max(i for i, ok in enumerate(restorable) if ok)
+        self._lease_agreed_prefix(operation=operation, pages=agreed_pages)
+        return agreed_pages * self.page_size
+
+    def _lease_agreed_prefix(self, *, operation, pages: int) -> None:
+        """Re-query an agreed prefix shorter than this rank's longest hit, which its query did not lease."""
+        local = operation.pool_storage_result.restorable_prefix_pages
+        if pages == 0 or not local or pages >= max(local):
+            return
+        try:
+            self.storage_backend.batch_exists_v2(
+                keys=operation.all_hash_values[:pages],
+                pool_transfers=operation.pool_transfers,
+                extra_info=self._storage_read_extra_info(operation),
+            )
+        except Exception:
+            logger.warning("HiCache storage lease query failed", exc_info=True)
 
     def _move_pool_indices(
         self, host_pool, host_indices, device_indices, *, write_back_jit: bool
@@ -2113,9 +2134,14 @@ class HybridCacheController(BaseHiCacheController):
         if transfer.name == PoolName.MAMBA:
             return True
 
-        # Mooncake gives MHA draft and draft-SWA objects rank-specific keys.
-        # MLA/DeepSeek-V4 draft pools remain TP0-only.
-        if self.storage_backend_type == "mooncake" and transfer.name in (
+        # Mooncake (and a backend that says so) gives MHA draft and draft-SWA
+        # objects rank-specific keys. MLA/DeepSeek-V4 draft pools remain
+        # TP0-only.
+        rank_keyed = (
+            self.storage_backend_type == "mooncake"
+            or self.storage_backend.rank_keyed_mha_drafts is True
+        )
+        if rank_keyed and transfer.name in (
             PoolName.DRAFT,
             PoolName.DRAFT_SWA,
         ):

@@ -26,8 +26,9 @@ from sglang.srt.layers.logits_processor import (
     TokenCustomizedInfo,
 )
 from sglang.srt.managers.auxiliary_output import CommittedTokens
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -202,11 +203,14 @@ class SchedulerBatchResultProcessor:
                 req.time_stats.set_quick_finish_time()
                 self.request_retirer.release(req, checkpoint=True)
 
-        # Running requests send the prefill token with their first decode output.
+        # With "first_decode", running requests send the prefill token with their
+        # first decode output instead (--disaggregation-decode-first-token-stream).
         # Note: Logprobs should be handled on the prefill engine.
-        self.output_streamer.stream_output(
-            [req for req in batch.reqs if req.finished()], batch.return_logprob
-        )
+        if get_disagg().disaggregation_decode_first_token_stream == "admission":
+            stream_reqs = batch.reqs
+        else:
+            stream_reqs = [req for req in batch.reqs if req.finished()]
+        self.output_streamer.stream_output(stream_reqs, batch.return_logprob)
         if use_free_group:
             self.token_to_kv_pool_allocator.free_group_end()
 
@@ -1740,7 +1744,9 @@ class SchedulerBatchResultProcessor:
                 think_end_ids = request_think_end_ids
             if not think_end_ids:
                 return
-        req.update_reasoning_tokens(next_token_id, think_end_ids)
+        req.update_reasoning_tokens(
+            next_token_id, think_end_ids, self.model_config.think_end_lookahead_id
+        )
 
     def _mamba_prefix_cache_update(
         self,
@@ -1921,3 +1927,25 @@ class SchedulerBatchResultProcessor:
                 release_positions=(1 - track_idx,),
             ),
         )
+
+
+class NoDecodeTrackingResultProcessor(SchedulerBatchResultProcessor):
+    """Preserve the prompt checkpoint while processing decode results."""
+
+    __slots__ = ()
+
+    def _mamba_prefix_cache_update(
+        self,
+        req: Req,
+        batch: ScheduleBatch,
+        result: GenerationBatchResult,
+        i: int,
+        known_boundary: bool = False,
+    ) -> None:
+        pass
+
+
+def get_batch_result_processor_class() -> type[SchedulerBatchResultProcessor]:
+    if get_exec().mamba.disable_mamba_decode_tracking:
+        return NoDecodeTrackingResultProcessor
+    return SchedulerBatchResultProcessor
