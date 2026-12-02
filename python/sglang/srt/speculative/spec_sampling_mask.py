@@ -101,12 +101,13 @@ class SpeculativeSamplingMaskCapture(msgspec.Struct):
         accept_lens: torch.Tensor,
     ) -> SamplingMaskOutput:
         batch_indices = self.batch_indices
-        output_tokens = accept_tokens.index_select(0, batch_indices).clone()
-        num_accept_tokens = accept_lens.index_select(0, batch_indices).clone()
+        # index_select owns its storage even when verify buffers are reused.
+        output_tokens = accept_tokens.index_select(0, batch_indices)
+        num_accept_tokens = accept_lens.index_select(0, batch_indices)
         greedy_mask = (
             None
             if self.greedy_mask is None
-            else self.greedy_mask.index_select(0, batch_indices).clone()
+            else self.greedy_mask.index_select(0, batch_indices)
         )
 
         support_logprobs = None
