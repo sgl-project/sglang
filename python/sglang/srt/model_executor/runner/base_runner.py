@@ -116,7 +116,10 @@ def _resolve_flashinfer_allreduce_prefill_token_budget(
         return base_max_token_num
 
     if disagg_mode != "prefill" and schedule.enable_mixed_chunk:
-        return max(base_max_token_num, chunk + decode_headroom)
+        # PrefillAdder already deducts running mixed-decode rows from the chunk
+        # budget (and mixed steps degrade decode rows to 1 token each), so size
+        # by the max of chunk and decode_headroom rather than summing them.
+        return max(base_max_token_num, chunk, decode_headroom)
     return max(base_max_token_num, chunk)
 
 

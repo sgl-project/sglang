@@ -541,6 +541,41 @@ def _probe_cumem_create_sequence(cuda_driver, allocation_sizes, prop) -> bool:
             cuda_driver.cuMemRelease(handle)
 
 
+def _compute_workspace_allocation_sizes(
+    *,
+    cuda_driver,
+    prop,
+    world_size: int,
+    max_token_num: int,
+    hidden_dim: int,
+    dtype: torch.dtype,
+    backend: str,
+    use_symm_device_memory: bool = True,
+    use_oneshot: Optional[bool] = None,
+) -> list[int]:
+    resolved_backend = _normalize_fusion_backend(backend)
+    if resolved_backend == "mnnvl":
+        return _flashinfer_mnnvl_workspace_allocation_sizes(
+            cuda_driver,
+            prop,
+            world_size,
+            max_token_num,
+            hidden_dim,
+            dtype,
+            use_symm_device_memory=use_symm_device_memory,
+            use_oneshot=use_oneshot,
+        )
+    return _flashinfer_trtllm_workspace_allocation_sizes(
+        cuda_driver,
+        prop,
+        world_size,
+        max_token_num,
+        hidden_dim,
+        dtype,
+        use_symm_device_memory=use_symm_device_memory,
+    )
+
+
 def _preflight_check_workspace_memory(
     world_size: int,
     max_token_num: int,
@@ -550,6 +585,10 @@ def _preflight_check_workspace_memory(
     use_symm_device_memory: bool = True,
     backend: str = "trtllm",
     use_oneshot: Optional[bool] = None,
+    extra_specs: Optional[
+        list[tuple[int, int, int, torch.dtype, str, Optional[bool]]]
+    ] = None,
+    extra_cpu_groups: Optional[list[Optional["torch.distributed.ProcessGroup"]]] = None,
 ) -> bool:
     """Collectively decide whether to enter FlashInfer workspace creation.
 
@@ -559,46 +598,62 @@ def _preflight_check_workspace_memory(
     Probe the same handle type and allocation sequence first, then vote on a
     CPU group so all ranks proceed or skip together.
 
+    When ``extra_specs`` is provided (e.g. distinct MoE and attention fusion
+    groups), all workspaces' allocations are probed simultaneously before any
+    workspace is committed, and the vote runs across all participating CPU
+    groups.
+
     Under Confidential Computing FlashInfer allocates torch symmetric memory
     instead and CC blocks the cuMemCreate probe, so the probe checks free device
     memory; the vote still runs.
     """
     import torch.distributed as dist
 
-    group = cpu_group
-    if group is None:
+    vote_groups = []
+    if cpu_group is not None:
+        vote_groups.append(cpu_group)
+    if extra_cpu_groups:
+        for extra_group in extra_cpu_groups:
+            if extra_group is not None and all(
+                extra_group is not existing for existing in vote_groups
+            ):
+                vote_groups.append(extra_group)
+    if not vote_groups:
         tp_group = get_parallel().tp_group
         if tp_group.world_size <= 1:
             return True
-        group = tp_group.cpu_group
+        vote_groups.append(tp_group.cpu_group)
 
     allocation_sizes = []
     try:
-        resolved_backend = _normalize_fusion_backend(backend)
+        specs = [
+            (world_size, max_token_num, hidden_dim, dtype, backend, use_oneshot),
+            *(extra_specs or ()),
+        ]
         cuda_driver = prop = None
         if use_symm_device_memory:
             cuda_driver = get_cuda_driver_bindings()
             prop = _make_flashinfer_workspace_allocation_prop(cuda_driver)
-        if resolved_backend == "mnnvl":
-            allocation_sizes = _flashinfer_mnnvl_workspace_allocation_sizes(
-                cuda_driver,
-                prop,
-                world_size,
-                max_token_num,
-                hidden_dim,
-                dtype,
-                use_symm_device_memory=use_symm_device_memory,
-                use_oneshot=use_oneshot,
-            )
-        else:
-            allocation_sizes = _flashinfer_trtllm_workspace_allocation_sizes(
-                cuda_driver,
-                prop,
-                world_size,
-                max_token_num,
-                hidden_dim,
-                dtype,
-                use_symm_device_memory=use_symm_device_memory,
+        for (
+            spec_ws,
+            spec_tokens,
+            spec_hidden,
+            spec_dtype,
+            spec_backend,
+            spec_oneshot,
+        ) in specs:
+            allocation_sizes.extend(
+                _compute_workspace_allocation_sizes(
+                    cuda_driver=cuda_driver,
+                    prop=prop,
+                    world_size=spec_ws,
+                    max_token_num=spec_tokens,
+                    hidden_dim=spec_hidden,
+                    dtype=spec_dtype,
+                    backend=spec_backend,
+                    use_symm_device_memory=use_symm_device_memory,
+                    use_oneshot=spec_oneshot,
+                )
             )
         if use_symm_device_memory:
             local_ok = _probe_cumem_create_sequence(cuda_driver, allocation_sizes, prop)
@@ -613,12 +668,13 @@ def _preflight_check_workspace_memory(
         local_ok = False
 
     flag = torch.tensor([1 if local_ok else 0], dtype=torch.int32)
-    dist.all_reduce(flag, op=dist.ReduceOp.BAND, group=group)
+    for vote_group in vote_groups:
+        dist.all_reduce(flag, op=dist.ReduceOp.BAND, group=vote_group)
 
     logger.debug(
         "FlashInfer workspace preflight [rank %s]: probe=%.2f GB, "
         "local_probe=%s, vote=%s",
-        dist.get_rank(group=group),
+        dist.get_rank(group=vote_groups[0]),
         sum(allocation_sizes) / 1e9,
         "OK" if local_ok else "FAIL",
         "PROCEED" if flag.item() == 1 else "SKIP",
@@ -1193,6 +1249,7 @@ def ensure_workspace_initialized(
     use_oneshot: Optional[bool] = None,
     use_attn_tp_group: bool = True,
     fallback_max_token_num: Optional[int] = None,
+    allow_resize: bool = True,
 ):
     """Ensure workspace is initialized."""
     if _flashinfer_allreduce_unavailable or uses_cutedsl_ar_fusion():
@@ -1232,8 +1289,9 @@ def ensure_workspace_initialized(
     if owner is not None and owner.group != group_key:
         owner = None
 
+    existing_role = buffers.get(role_key)
     if owner is None:
-        role_mgr = buffers.get(role_key)
+        role_mgr = existing_role
         other_mgr = buffers.get(other_key)
         if (
             isinstance(role_mgr, FlashInferWorkspaceManager)
@@ -1243,23 +1301,57 @@ def ensure_workspace_initialized(
         ):
             owner = role_mgr
         else:
+            if (
+                not allow_resize
+                and existing_role is not None
+                and existing_role.initialized
+                and existing_role.group != group_key
+            ):
+                # Do not allocate a new workspace or rebind the role slot from
+                # a runtime fused op when another group's workspace is already
+                # live (e.g. a draft worker under a narrowed draft_tp_context).
+                return False
             # Create a fresh owner for this group so an already-initialized
             # manager belonging to another group or shared with the other role
             # is never mutated or destroyed (protecting captured CUDA graphs).
             owner = FlashInferWorkspaceManager()
 
-    if (
-        not owner.initialized
-        or owner.world_size != world_size
-        or owner.rank != rank
-        or owner.group != group_key
-        or not owner.is_buffer_size_sufficient(
-            token_num=token_num,
-            hidden_dim=hidden_dim,
-            dtype=effective_dtype,
-            use_oneshot=use_oneshot,
-        )
+    same_binding = (
+        owner.initialized
+        and owner.world_size == world_size
+        and owner.rank == rank
+        and owner.group == group_key
+    )
+    if not same_binding or not owner.is_buffer_size_sufficient(
+        token_num=token_num,
+        hidden_dim=hidden_dim,
+        dtype=effective_dtype,
+        use_oneshot=use_oneshot,
     ):
+        if same_binding and not allow_resize:
+            # Never destroy and reallocate an already-initialized workspace
+            # from a runtime fused op (e.g. a standalone draft with a wider
+            # hidden state after target CUDA graphs were captured): graph
+            # replay holds raw pointers to the live workspace. Fall back for
+            # this shape instead.
+            logger.debug(
+                "Skipping FlashInfer workspace resize for already-initialized "
+                "group (requested token_num=%d, hidden_dim=%d, dtype=%s; "
+                "live max_token_num=%s, hidden_dim=%s, dtype=%s).",
+                token_num,
+                hidden_dim,
+                effective_dtype,
+                owner.max_token_num,
+                owner.hidden_dim,
+                owner.dtype,
+            )
+            return False
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            logger.debug(
+                "Skipping FlashInfer workspace initialization during CUDA "
+                "graph capture."
+            )
+            return False
         owner.initialize(
             world_size=world_size,
             rank=rank,
@@ -1376,6 +1468,7 @@ def flashinfer_allreduce_residual_rmsnorm(
         token_num=input_tensor.shape[0],
         use_oneshot=use_oneshot,
         use_attn_tp_group=use_attn_tp_group,
+        allow_resize=False,
     ):
         logger.debug("FlashInfer workspace not available")
         return None, None
@@ -1543,7 +1636,12 @@ def pre_initialize_workspaces(
     (broadcasts, barriers) inside the graph capture context, which can
     deadlock with custom_all_reduce.register_graph_buffers.
     """
+    global _flashinfer_allreduce_unavailable
     if _flashinfer_allreduce_unavailable or _flashinfer_comm is None:
+        return
+
+    backend = resolve_flashinfer_allreduce_fusion_backend()
+    if backend is None:
         return
 
     attn_ws, attn_rank, attn_coord = resolve_fusion_group(use_attn_tp_group=True)
@@ -1554,17 +1652,20 @@ def pre_initialize_workspaces(
         and attn_coord.device_group is moe_coord.device_group
         and attn_coord.cpu_group is moe_coord.cpu_group
     )
+    effective_dtype = dtype or torch.bfloat16
 
-    def _init_group(use_attn_tp_group: bool, ws: int, coord) -> bool:
-        if ws <= 1:
-            return False
+    def _plan_group(ws: int, coord) -> tuple[int, str]:
+        group_nnodes = _resolve_group_nnodes(ws, coord.cpu_group)
+        group_backend = _normalize_fusion_backend(
+            backend, is_multi_node=(group_nnodes > 1)
+        )
         group_max_token_num = max_token_num
         if prefill_token_budget is not None:
-            group_nnodes = _resolve_group_nnodes(ws, coord.cpu_group)
             group_max_token_num = resolve_flashinfer_allreduce_max_token_num(
                 base_max_token_num=max_token_num,
                 hidden_dim=hidden_dim,
                 dtype=dtype,
+                backend=group_backend,
                 world_size=ws,
                 nnodes=group_nnodes,
                 prefill_token_budget=prefill_token_budget,
@@ -1572,6 +1673,37 @@ def pre_initialize_workspaces(
         group_max_token_num = _sync_max_token_num_across_group(
             group_max_token_num, coord.cpu_group
         )
+        return group_max_token_num, group_backend
+
+    def _group_needs_alloc(ws: int, rank: int, coord, target_tokens: int) -> bool:
+        if ws <= 1:
+            return False
+        group_key = (coord.device_group, coord.cpu_group)
+        group_registry = get_resources().buffers.get(_GROUP_WORKSPACES_BUFFER_KEY)
+        owner = (
+            group_registry.get(_group_registry_key(group_key))
+            if isinstance(group_registry, dict)
+            else None
+        )
+        return not (
+            owner is not None
+            and owner.initialized
+            and owner.world_size == ws
+            and owner.rank == rank
+            and owner.group == group_key
+            and owner.is_buffer_size_sufficient(
+                token_num=target_tokens,
+                hidden_dim=hidden_dim,
+                dtype=effective_dtype,
+                use_oneshot=use_oneshot,
+            )
+        )
+
+    def _init_group(
+        use_attn_tp_group: bool, ws: int, coord, group_max_token_num: int
+    ) -> bool:
+        if ws <= 1:
+            return False
         fallback = max_token_num if group_max_token_num > max_token_num else None
         return ensure_workspace_initialized(
             max_token_num=group_max_token_num,
@@ -1587,7 +1719,10 @@ def pre_initialize_workspaces(
         # allocate one group-keyed workspace and expose a distinct non-owning
         # view on the MoE slot to halve MNNVL symmetric-memory overhead without
         # mutable aliasing between role slots.
-        if not _init_group(True, attn_ws, attn_coord):
+        if attn_ws <= 1:
+            return
+        attn_target, _ = _plan_group(attn_ws, attn_coord)
+        if not _init_group(True, attn_ws, attn_coord, attn_target):
             return
         _bind_shared_role_slot(
             use_attn_tp_group=False,
@@ -1595,11 +1730,95 @@ def pre_initialize_workspaces(
         )
         return
 
+    moe_target, moe_backend = (
+        _plan_group(moe_ws, moe_coord) if moe_ws > 1 else (max_token_num, backend)
+    )
+    attn_target, attn_backend = (
+        _plan_group(attn_ws, attn_coord) if attn_ws > 1 else (max_token_num, backend)
+    )
+
+    moe_needs_alloc = _group_needs_alloc(moe_ws, moe_rank, moe_coord, moe_target)
+    attn_needs_alloc = _group_needs_alloc(attn_ws, attn_rank, attn_coord, attn_target)
+    if moe_needs_alloc and attn_needs_alloc:
+        # Budget both distinct groups simultaneously before committing either
+        # workspace so an enlarged MoE allocation cannot starve the base
+        # attention decode workspace (which would disable fusion globally while
+        # leaving the MoE workspace resident).
+        use_symm_device_memory = not is_confidential_compute()
+        enlarged = moe_target > max_token_num or attn_target > max_token_num
+        enlarged_both_ok = False
+        if enlarged:
+            enlarged_both_ok = _preflight_check_workspace_memory(
+                world_size=moe_ws,
+                max_token_num=moe_target,
+                hidden_dim=hidden_dim,
+                dtype=effective_dtype,
+                cpu_group=moe_coord.cpu_group,
+                use_symm_device_memory=use_symm_device_memory,
+                backend=moe_backend,
+                use_oneshot=use_oneshot,
+                extra_specs=[
+                    (
+                        attn_ws,
+                        attn_target,
+                        hidden_dim,
+                        effective_dtype,
+                        attn_backend,
+                        use_oneshot,
+                    )
+                ],
+                extra_cpu_groups=[attn_coord.cpu_group],
+            )
+            if not enlarged_both_ok:
+                logger.warning(
+                    "FlashInfer joint workspace preflight failed for enlarged "
+                    "MoE (ws=%d, max_token_num=%d) + Attention (ws=%d, "
+                    "max_token_num=%d); falling back both groups to base "
+                    "max_token_num=%d so decode allreduce fusion remains "
+                    "available.",
+                    moe_ws,
+                    moe_target,
+                    attn_ws,
+                    attn_target,
+                    max_token_num,
+                )
+                moe_target = max_token_num
+                attn_target = max_token_num
+        if not enlarged_both_ok:
+            base_both_ok = _preflight_check_workspace_memory(
+                world_size=moe_ws,
+                max_token_num=max_token_num,
+                hidden_dim=hidden_dim,
+                dtype=effective_dtype,
+                cpu_group=moe_coord.cpu_group,
+                use_symm_device_memory=use_symm_device_memory,
+                backend=moe_backend,
+                use_oneshot=use_oneshot,
+                extra_specs=[
+                    (
+                        attn_ws,
+                        max_token_num,
+                        hidden_dim,
+                        effective_dtype,
+                        attn_backend,
+                        use_oneshot,
+                    )
+                ],
+                extra_cpu_groups=[attn_coord.cpu_group],
+            )
+            if not base_both_ok:
+                _flashinfer_allreduce_unavailable = True
+                _sync_allreduce_unavailable_across_tp()
+                return
+
     # Initialize MoE workspace
-    _init_group(False, moe_ws, moe_coord)
+    _init_group(False, moe_ws, moe_coord, moe_target)
 
     # Initialize attention workspace
-    _init_group(True, attn_ws, attn_coord)
+    _init_group(True, attn_ws, attn_coord, attn_target)
+
+    if _flashinfer_allreduce_unavailable:
+        cleanup_flashinfer_workspace()
 
 
 def cleanup_flashinfer_workspace():
