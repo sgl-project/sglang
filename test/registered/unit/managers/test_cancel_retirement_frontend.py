@@ -314,8 +314,11 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         class NoValueScans(dict):
             @property
             def values(self):
-                raise AssertionError("abort must not scan all wait-owned states")
+                raise AssertionError("abort must not scan wait-owned states")
 
+        self.tm._cancel_retirement_abort_mark_ids = NoValueScans(
+            self.tm._cancel_retirement_abort_mark_ids
+        )
         self.tm._cancel_retirement_abort_marks = NoValueScans(
             self.tm._cancel_retirement_abort_marks
         )
@@ -330,10 +333,31 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.tm._cancel_retirement_abort_mark_ids["current-wait"] = (
             state.request_instance_id
         )
+        self.tm._cancel_retirement_wait_instance_ids[state.request_instance_id] = (
+            "current-wait"
+        )
         self.tm.abort_request(state.obj.rid)
         self.assertIs(
             self.tm._cancel_retirement_deferred_aborts[state.request_instance_id],
             state,
+        )
+        self.assertEqual(
+            self.tm._cancel_retirement_wait_instance_ids[state.request_instance_id],
+            "current-wait",
+        )
+
+        self._receipt(
+            CancellationRetirementReq(
+                rid=state.obj.rid,
+                cancellation_id="current-wait",
+                request_instance_id=state.request_instance_id,
+            )
+        )
+        self.assertNotIn(
+            state.request_instance_id, self.tm._cancel_retirement_deferred_aborts
+        )
+        self.assertNotIn(
+            state.request_instance_id, self.tm._cancel_retirement_wait_instance_ids
         )
 
         state.request_instance_id = None
@@ -356,6 +380,20 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
         await self._no_request()
 
+        self.assertIs(
+            self.tm._cancel_retirement_deferred_aborts[state.request_instance_id],
+            state,
+        )
+        self._receipt(control)
+        await asyncio.sleep(0)
+        self.assertNotIn(
+            state.request_instance_id, self.tm._cancel_retirement_deferred_aborts
+        )
+        self.assertNotIn(
+            state.request_instance_id, self.tm._cancel_retirement_abort_mark_ids
+        )
+        await self._no_request()
+
     async def test_unknown_capacity_restores_plain_abort_for_same_instance(self):
         """A full scheduler table must not leave an aborted client running."""
         state = self._state()
@@ -373,6 +411,12 @@ class TestCancelRetirementFrontend(unittest.IsolatedAsyncioTestCase, CustomTestC
         self.assertEqual(replayed.rid, state.obj.rid)
         self.tm.metrics_collector.observe_one_aborted_request.assert_called_once()
         self.assertFalse(self.tm._cancel_retirement_abort_mark_ids)
+        self.assertNotIn(
+            state.request_instance_id, self.tm._cancel_retirement_abort_mark_ids
+        )
+        self.assertNotIn(
+            state.request_instance_id, self.tm._cancel_retirement_deferred_aborts
+        )
 
     async def test_static_support_is_snapshotted_at_startup(self):
         with patch.object(
