@@ -112,7 +112,11 @@ class TestBCGTPGraphCapture(CustomTestCase):
             should_custom_ar=MagicMock(return_value=True),
             custom_all_reduce=MagicMock(return_value=output),
         )
-        group = SimpleNamespace(world_size=2, srt_custom_allreduce=custom_ar)
+        group = SimpleNamespace(
+            world_size=2,
+            srt_custom_allreduce=custom_ar,
+            pcie_ipc_comm=None,
+        )
         input_ = SimpleNamespace(is_cpu=False)
 
         result = GroupCoordinator.all_reduce(group, input_)

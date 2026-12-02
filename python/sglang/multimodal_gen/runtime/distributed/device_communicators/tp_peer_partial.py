@@ -111,7 +111,11 @@ class TpPeerPartials:
         self.inited = True
 
     def ready(self, tp_group) -> bool:
-        if not envs.SGLANG_DIFFUSION_TP_PEER_PARTIALS or self.failed:
+        if (
+            not envs.SGLANG_DIFFUSION_TP_PEER_PARTIALS
+            or tp_group.pcie_ipc_comm is not None
+            or self.failed
+        ):
             return False
         if torch.compiler.is_compiling() or not current_platform.is_cuda():
             return False

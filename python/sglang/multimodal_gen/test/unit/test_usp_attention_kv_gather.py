@@ -1,17 +1,19 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 import torch.nn.functional as F
 
 from sglang.multimodal_gen.runtime.layers.attention.layer import (
+    _AUTO_PACK_KV_B1_MAX_BYTES,
     UlyssesAttention,
     UlyssesAttention_VSA,
     USPAttention,
     _count_active_replicated_modes,
     _kv_gather_unsupported_reason,
     _resolve_sp_attention_mode,
+    _should_pack_kv_gather,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.test.test_utils import CustomTestCase
@@ -371,6 +373,109 @@ class TestReplicatedModeCountCompile(CustomTestCase):
         )
         actual = compiled(torch.ones(3))
         torch.testing.assert_close(actual, torch.full((3,), 2.0))
+
+
+class TestPackedKVGather(CustomTestCase):
+    def test_auto_pack_policy_guards_b1_zero_copy_and_ag_limit(self):
+        cap, limit = _AUTO_PACK_KV_B1_MAX_BYTES, 64 << 20
+        at_cap = torch.empty(1, cap // 1024, 8, 64, dtype=torch.bfloat16, device="meta")
+        over_cap = torch.empty(1, 1024, 16, 64, dtype=torch.bfloat16, device="meta")
+        large_b2 = torch.empty(2, 1024, 16, 64, dtype=torch.bfloat16, device="meta")
+        bad_v = torch.empty(1, cap // 1024, 8, 32, dtype=torch.bfloat16, device="meta")
+        cases = (
+            ("disabled", at_cap, at_cap, None, False),
+            ("b1_at_cap", at_cap, at_cap, limit, True),
+            ("b1_over_zero_copy_cap", over_cap, over_cap, limit, False),
+            ("b2_large", large_b2, large_b2, limit, True),
+            ("pair_exceeds_ag_limit", at_cap, at_cap, cap, False),
+            ("shape_mismatch", at_cap, bad_v, limit, False),
+        )
+        for label, k, v, ag_ws_bytes, want in cases:
+            comm = (
+                None
+                if ag_ws_bytes is None
+                else SimpleNamespace(ag_workspace_bytes=ag_ws_bytes)
+            )
+            with (
+                self.subTest(case=label),
+                patch.multiple(
+                    _LAYER,
+                    model_parallel_is_initialized=lambda: True,
+                    get_sp_group=lambda c=comm: SimpleNamespace(pcie_ipc_comm=c),
+                ),
+            ):
+                self.assertIs(_should_pack_kv_gather(k, v), want)
+
+    def test_packed_kv_gather_matches_unpacked_across_entry_points(self):
+        torch.manual_seed(0)
+        head_dim = 8
+        q, k, v = torch.randn(2, 6, 4, 3 * head_dim, dtype=torch.bfloat16).chunk(
+            3, dim=-1
+        )
+        kp, vp = (
+            torch.randn(2, 2, 4, head_dim, dtype=torch.bfloat16) for _ in range(2)
+        )
+        self.assertFalse(k.is_contiguous())
+
+        sdpa = _SdpaAttention(head_dim**-0.5)
+
+        def _checked_forward(q_, k_, v_, ctx):
+            self.assertTrue(k_.is_contiguous() and v_.is_contiguous())
+            return sdpa.forward(q_, k_, v_, ctx)
+
+        usp = _make_attention(head_dim)
+        usp.attn_impl = SimpleNamespace(forward=_checked_forward)
+        ulysses = UlyssesAttention.__new__(UlyssesAttention)
+        ulysses.attn_impl = usp.attn_impl
+        sp_off = SimpleNamespace(pcie_ipc_comm=None)
+        sp_on = SimpleNamespace(
+            pcie_ipc_comm=SimpleNamespace(ag_workspace_bytes=4 << 20)
+        )
+
+        def _run_with(sp_group, fn):
+            def _ag(t, dim=0):
+                if sp_group is sp_on:
+                    self.assertTrue(t.is_contiguous())
+                return torch.cat([t, t + 0.25], dim=dim).contiguous()
+
+            ag = MagicMock(side_effect=_ag)
+            with patch.multiple(
+                _LAYER,
+                get_forward_context=lambda: SimpleNamespace(attn_metadata=None),
+                get_sequence_parallel_world_size=lambda: 2,
+                model_parallel_is_initialized=lambda: True,
+                get_sp_group=lambda: sp_group,
+                sequence_model_parallel_all_gather=ag,
+            ):
+                return fn(), ag.call_count
+
+        # Same attention instance adapts when active SP group swaps (e.g. _CFG_SP).
+        cases = (
+            (
+                "usp_prefix",
+                lambda: usp._forward_with_kv_gather(q, k, v, None, None, None, 2, 0, 0),
+            ),
+            (
+                "usp_suffix",
+                lambda: usp._forward_with_kv_gather(q, k, v, None, None, None, 0, 2, 0),
+            ),
+            (
+                "usp_split_prefix",
+                lambda: usp.forward_with_replicated_kv_prefix(q, kp, vp, k, v),
+            ),
+            (
+                "ulysses",
+                lambda: ulysses._forward_with_kv_gather(
+                    q, k, v, None, None, None, None, None
+                )[0],
+            ),
+        )
+        for label, fn in cases:
+            with self.subTest(path=label):
+                out_ref, calls_ref = _run_with(sp_off, fn)
+                out_packed, calls_packed = _run_with(sp_on, fn)
+                self.assertEqual((calls_ref, calls_packed), (2, 1))
+                self.assertTrue(torch.equal(out_packed, out_ref))
 
 
 if __name__ == "__main__":

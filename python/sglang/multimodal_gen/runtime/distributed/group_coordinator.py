@@ -24,6 +24,10 @@ from torch.distributed import Backend, ProcessGroup
 from sglang.multimodal_gen.runtime.distributed.device_communicators.base_device_communicator import (
     DeviceCommunicatorBase,
 )
+from sglang.multimodal_gen.runtime.distributed.device_communicators.flashinfer_pcie_ipc import (
+    PcieIpcCommunicator,
+    maybe_create_pcie_ipc_comm,
+)
 from sglang.multimodal_gen.runtime.distributed.utils import all_gather_single
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
@@ -86,6 +90,24 @@ _groups: dict[str, Callable[[], "GroupCoordinator | None"]] = {}
 @register_custom_op(out_shape="tensor")
 def diffusion_all_reduce(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
     return _groups[group_name]()._all_reduce_out_of_place(tensor)
+
+
+@register_custom_op(mutates_args=["output"])
+def diffusion_all_gather_into_tensor(
+    output: torch.Tensor, input_: torch.Tensor, group_name: str
+) -> None:
+    _groups[group_name]()._all_gather_into_tensor(output, input_)
+
+
+def _try_custom_all_reduce(
+    group: "GroupCoordinator", input_: torch.Tensor
+) -> torch.Tensor | None:
+    if group.pcie_ipc_comm is not None:
+        return group.pcie_ipc_comm.all_reduce(input_)
+    custom_ar = group.srt_custom_allreduce
+    if not custom_ar.disabled and custom_ar.should_custom_ar(input_):
+        return custom_ar.custom_all_reduce(input_)
+    return None
 
 
 def _split_tensor_dict(
@@ -185,6 +207,8 @@ class GroupCoordinator:
     cpu_group: ProcessGroup  # group for CPU communication
     device_group: ProcessGroup  # group for device communication
     device_communicator: DeviceCommunicatorBase  # all_to_all_4D communicator
+    srt_custom_allreduce: Any = None
+    pcie_ipc_comm: PcieIpcCommunicator | None = None
 
     def __init__(
         self,
@@ -194,6 +218,7 @@ class GroupCoordinator:
         use_device_communicator: bool = True,
         use_srt_custom_allreduce: bool = False,
         use_message_queue_broadcaster: bool = False,
+        use_pcie_ipc_comm: bool = False,
         group_name: str | None = None,
     ):
         self.unique_name = _get_unique_name(group_name)
@@ -254,9 +279,21 @@ class GroupCoordinator:
             )
 
         self.mq_broadcaster = None
+        self.pcie_ipc_comm = None
+        if use_pcie_ipc_comm and self.world_size > 1:
+            self.pcie_ipc_comm = maybe_create_pcie_ipc_comm(
+                group=self.device_group,
+                cpu_group=self.cpu_group,
+                device=self.device,
+                ranks=self.ranks,
+                unique_name=self.unique_name,
+                global_world_size=global_world_size,
+            )
+
         self.srt_custom_allreduce = None
         if (
-            use_srt_custom_allreduce
+            self.pcie_ipc_comm is None
+            and use_srt_custom_allreduce
             and current_platform.is_cuda_alike()
             and self.world_size > 1
         ):
@@ -400,57 +437,51 @@ class GroupCoordinator:
         # Bypass the function if we are using only 1 GPU.
         if self.world_size == 1:
             return input_
-        elif (
-            torch.compiler.is_compiling()
-            and self.srt_custom_allreduce is not None
+        if (
+            (self.pcie_ipc_comm is not None or self.srt_custom_allreduce is not None)
             and not async_op
             # Compare by identity: Dynamo before torch 2.14 cannot trace
             # RedOpType.__eq__ and breaks the graph on `==`.
             and op is torch.distributed.ReduceOp.SUM
             and not input_.is_cpu
         ):
-            return diffusion_all_reduce(input_, group_name=self.unique_name)
+            if torch.compiler.is_compiling():
+                return diffusion_all_reduce(input_, group_name=self.unique_name)
+            output = _try_custom_all_reduce(self, input_)
+            if output is not None:
+                return output
+        if (
+            current_platform.is_cpu()
+            and not async_op
+            and self.shm_handle is not None
+            and is_shm_available(input_.dtype, self.world_size, len(self.ranks))
+            and op is torch.distributed.ReduceOp.SUM
+        ):
+            # for CPU platform, intra-node case we could speedup with shared memory based comm ops
+            torch.ops.sgl_kernel.shm_allreduce(
+                input_, int(torch.distributed.ReduceOp.SUM), self.shm_handle
+            )
         else:
-            custom_ar = self.srt_custom_allreduce
-            if (
-                not async_op
-                and custom_ar is not None
-                and op is torch.distributed.ReduceOp.SUM
-                and not input_.is_cpu
-                and not custom_ar.disabled
-                and custom_ar.should_custom_ar(input_)
-            ):
-                output = custom_ar.custom_all_reduce(input_)
-                if output is not None:
-                    return output
-            if (
-                current_platform.is_cpu()
-                and not async_op
-                and self.shm_handle is not None
-                and is_shm_available(input_.dtype, self.world_size, len(self.ranks))
-                and op is torch.distributed.ReduceOp.SUM
-            ):
-                # for CPU platform, intra-node case we could speedup with shared memory based comm ops
-                torch.ops.sgl_kernel.shm_allreduce(
-                    input_, int(torch.distributed.ReduceOp.SUM), self.shm_handle
-                )
-            else:
-                torch.distributed.all_reduce(
-                    input_, op=op, group=self.device_group, async_op=async_op
-                )
+            torch.distributed.all_reduce(
+                input_, op=op, group=self.device_group, async_op=async_op
+            )
 
         return input_
 
     def _all_reduce_out_of_place(self, input_: torch.Tensor) -> torch.Tensor:
         """Sum over the group into a new tensor; the input is left untouched."""
-        custom_ar = self.srt_custom_allreduce
-        if not custom_ar.disabled and custom_ar.should_custom_ar(input_):
-            output = custom_ar.custom_all_reduce(input_)
-            if output is not None:
-                return output
+        output = _try_custom_all_reduce(self, input_)
+        if output is not None:
+            return output
         output = input_.clone()
         torch.distributed.all_reduce(output, group=self.device_group)
         return output
+
+    def _all_gather_into_tensor(
+        self, output_tensor: torch.Tensor, input_: torch.Tensor
+    ) -> None:
+        if not self.pcie_ipc_comm.all_gather_into_tensor(output_tensor, input_):
+            all_gather_single(output_tensor, input_, group=self.device_group)
 
     def all_gather(
         self, input_: torch.Tensor, dim: int = 0, separate_tensors: bool = False
@@ -489,7 +520,14 @@ class GroupCoordinator:
         # Fallback.
         if not input_.is_contiguous():
             input_ = input_.contiguous()
-        all_gather_single(output_tensor, input_, group=self.device_group)
+        if self.pcie_ipc_comm is None or input_.is_cpu:
+            all_gather_single(output_tensor, input_, group=self.device_group)
+        elif torch.compiler.is_compiling():
+            diffusion_all_gather_into_tensor(
+                output_tensor, input_, group_name=self.unique_name
+            )
+        else:
+            self._all_gather_into_tensor(output_tensor, input_)
 
         if dim != 0:
             input_size[0] //= world_size
@@ -880,6 +918,11 @@ class GroupCoordinator:
         return tensor
 
     def destroy(self) -> None:
+        # FlashInfer PCIe-IPC workspaces run group barriers during teardown,
+        # so release them while device_group and cpu_group are still alive.
+        if self.pcie_ipc_comm is not None:
+            self.pcie_ipc_comm.destroy()
+            self.pcie_ipc_comm = None
         if self.device_group is not None:
             torch.distributed.destroy_process_group(self.device_group)
             self.device_group = None
@@ -901,6 +944,7 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
         group_ranks: List[List[int]],
         local_rank: int,
         torch_distributed_backend: Union[str, Backend],
+        use_pcie_ipc_comm: bool = False,
         group_name: str | None = None,
         **kwargs,
     ):
@@ -908,6 +952,7 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
             group_ranks=group_ranks,
             local_rank=local_rank,
             torch_distributed_backend=torch_distributed_backend,
+            use_pcie_ipc_comm=use_pcie_ipc_comm,
             group_name=group_name,
         )
         ulysses_group = kwargs.get("ulysses_group", None)
