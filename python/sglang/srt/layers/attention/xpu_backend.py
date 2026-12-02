@@ -408,9 +408,7 @@ class XPUAttentionBackend(AttentionBackend):
             num_kv_splits=-1,
         )
 
-        workspace_decode_size = flash_mla_decode_get_workspace_size(
-            **workspace_kwargs
-        )
+        workspace_decode_size = flash_mla_decode_get_workspace_size(**workspace_kwargs)
         if (
             not hasattr(self, "workspace_decode")
             or self.workspace_decode.numel() < workspace_decode_size
