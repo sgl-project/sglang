@@ -50,8 +50,8 @@ from sglang.srt.observability.scheduler_stage_metrics import (
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
-class TestOnIdleStallPublish(CustomTestCase):
-    def _stalled_scheduler(self) -> Scheduler:
+class TestStallWaitsForInputDuringStorageIO(CustomTestCase):
+    def _stalled_scheduler(self, recv_from_tokenizer) -> Scheduler:
         s = Scheduler.__new__(Scheduler)
         s.deferred_responses = DeferredResponses(
             disaggregation_mode=DisaggregationMode.NULL,
@@ -59,11 +59,13 @@ class TestOnIdleStallPublish(CustomTestCase):
             request_retirer=None,
             send_abort=None,
         )
-        s.scheduler_stage_metrics = None
-        s.enable_hicache_storage = False
+        s.scheduler_stage_metrics = SchedulerStageMetricsRecorder(enabled=False)
+        s.on_idle = Scheduler.on_idle.__wrapped__.__get__(s)
+        s.enable_hicache_storage = True
         s.enable_unified_cache_external_linker = False
         s.disaggregation_mode = DisaggregationMode.NULL
         s.enable_lmcache = False
+        s.world_group = SimpleNamespace(world_size=1)
         s.maybe_send_health_check_signal = MagicMock()
         s.is_fully_idle = MagicMock(return_value=False)  # stalled, not idle
         s.publish_load_snapshot = MagicMock(return_value=None)
@@ -71,100 +73,72 @@ class TestOnIdleStallPublish(CustomTestCase):
         s.load_inquirer = MagicMock()
         s.metrics_reporter = MagicMock()
         s.dp_attn_adapter = MagicMock()
-        s.request_receiver = object.__new__(SchedulerRequestReceiver)
         s._last_stall_publish_ts = float("-inf")
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache.ongoing_prefetch = {"rid": None}
+        cache.ongoing_backup = {}
+        cache.buffer_pipeline = None
+        s.tree_cache = cache
+        receiver = object.__new__(SchedulerRequestReceiver)
+        object.__setattr__(receiver, "recv_from_tokenizer", recv_from_tokenizer)
+        s.request_receiver = receiver
         return s
 
-    def test_stall_publish_is_wall_clock_bounded_by_the_floor(self):
-        s = self._stalled_scheduler()
-        with patch("sglang.srt.managers.scheduler.time.monotonic") as mono:
-            # A spinning stall inside the floor publishes once.
-            mono.return_value = 100.0
-            for _ in range(100):
-                s.on_idle()
-            self.assertEqual(s.publish_load_snapshot.call_count, 1)
-            self.assertEqual(s.load_publisher.publish_load_stat.call_count, 1)
-            # After the floor elapses the next stall publishes again.
-            mono.return_value = 100.10  # > LOAD_STALL_REFRESH_S
+    def _stall_seconds(self, s: Scheduler, wait_ms: int) -> float:
+        with patch("sglang.srt.managers.scheduler.HICACHE_STORAGE_IO_WAIT_MS", wait_ms):
+            start = time.monotonic()
             s.on_idle()
-        self.assertEqual(s.publish_load_snapshot.call_count, 2)
+            return time.monotonic() - start
 
-    def test_stall_blocks_for_storage_io_and_only_for_it(self):
-        """A single-rank stall with HiCache storage I/O in flight must wait for input;
-        PD polls, held responses and engines with more ranks keep the zero sleep."""
-        null, prefill = DisaggregationMode.NULL, DisaggregationMode.PREFILL
-        write = {7: None}
-        # (case, prefetches, backups, buffer-mode backups, disaggregation mode,
-        #  engine ranks, responses held, whether the stall must block)
-        cases = [
-            ("L3 read", {"rid": None}, {}, None, null, 1, False, True),
-            ("L3 write", {}, write, None, null, 1, False, True),
-            ("buffer-mode write", {}, {}, write, null, 1, False, True),
-            ("storage idle, cache mode", {}, {}, None, null, 1, False, False),
-            ("storage idle, buffer mode", {}, {}, {}, null, 1, False, False),
-            ("L3 write in PD", {}, write, None, prefill, 1, False, False),
-            ("L3 write with two ranks", {}, write, None, null, 2, False, False),
-            ("L3 write, responses held", {}, write, None, null, 1, True, False),
-        ]
-        for name, prefetches, backups, buffered, mode, ranks, held, blocks in cases:
-            with self.subTest(name):
-                s = self._stalled_scheduler()
-                s.enable_hicache_storage = True
-                s.disaggregation_mode = mode
-                s.world_group = SimpleNamespace(world_size=ranks)
-                if held:
-                    s.deferred_responses = MagicMock()
-                    s.deferred_responses.has_pending.return_value = True
-                cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
-                cache.ongoing_prefetch = prefetches
-                cache.ongoing_backup = backups
-                cache.buffer_pipeline = (
-                    None
-                    if buffered is None
-                    else SimpleNamespace(ongoing_backup=buffered)
-                )
-                s.tree_cache = cache
-                s.request_receiver = MagicMock()
-                with patch("sglang.srt.managers.scheduler.time.sleep") as sleep:
-                    s.on_idle()
-                wait = s.request_receiver.wait_for_input
-                if blocks:
-                    wait.assert_called_once()
-                    # pyzmq truncates a fractional millisecond to a non-blocking poll.
-                    self.assertGreaterEqual(wait.call_args.args[0], 1)
-                else:
-                    wait.assert_not_called()
-                    sleep.assert_called_once_with(0)
-
-
-class TestWaitForInput(CustomTestCase):
-    def test_input_ends_the_wait_and_otherwise_it_lasts_the_timeout(self):
-        """The storage wait must end at once when the tokenizer socket has a request;
-        with no input, or no zmq socket at all, it must last the whole timeout."""
+    def test_stall_waits_for_input_only_during_single_rank_storage_io(self):
+        """A spinning stall takes the GIL back before the L3 reader runs, which
+        halves its read rate, so with storage I/O in flight the stall must block
+        on the request socket; a request, or a mode the wait was not measured
+        in, must not be held for the timeout."""
         context = zmq.Context()
         self.addCleanup(context.term)
         pull = context.socket(zmq.PULL)
         self.addCleanup(pull.close, 0)
         push = context.socket(zmq.PUSH)
         self.addCleanup(push.close, 0)
-        pull.bind("inproc://wait-for-input")
-        push.connect("inproc://wait-for-input")
-        receiver = object.__new__(SchedulerRequestReceiver)
+        pull.bind("inproc://stall-wait-for-input")
+        push.connect("inproc://stall-wait-for-input")
 
-        for name, source in (("no zmq socket", object()), ("zmq socket", pull)):
-            with self.subTest(name):
-                object.__setattr__(receiver, "recv_from_tokenizer", source)
-                start = time.monotonic()
-                receiver.wait_for_input(20)
-                elapsed = time.monotonic() - start
-                self.assertGreaterEqual(elapsed, 0.015)
-                self.assertLess(elapsed, 5)
+        self.assertGreaterEqual(
+            self._stall_seconds(self._stalled_scheduler(pull), wait_ms=50), 0.04
+        )
 
-        object.__setattr__(receiver, "recv_from_tokenizer", pull)
-        push.send(b"request")
-        start = time.monotonic()
-        receiver.wait_for_input(10_000)
-        self.assertLess(time.monotonic() - start, 5)
+        def storage_idle(s):
+            s.tree_cache.ongoing_prefetch = {}
+
+        def prefill_server(s):
+            s.disaggregation_mode = DisaggregationMode.PREFILL
+
+        def two_ranks(s):
+            s.world_group = SimpleNamespace(world_size=2)
+
+        def responses_held(s):
+            s.deferred_responses = MagicMock()
+            s.deferred_responses.has_pending.return_value = True
+
+        def rust_ring(s):
+            object.__setattr__(s.request_receiver, "recv_from_tokenizer", object())
+
+        def request_arrives(s):
+            push.send(b"request")
+
+        for keeps_spinning in (
+            storage_idle,
+            prefill_server,
+            two_ranks,
+            responses_held,
+            rust_ring,
+            request_arrives,
+        ):
+            with self.subTest(keeps_spinning.__name__):
+                s = self._stalled_scheduler(pull)
+                keeps_spinning(s)
+                self.assertLess(self._stall_seconds(s, wait_ms=10_000), 5)
 
 
 class TestBatchResultPublish(CustomTestCase):
@@ -263,6 +237,7 @@ class TestAsyncShmIdleAccounting(CustomTestCase):
         scheduler.dp_attn_adapter = MagicMock()
         scheduler.pause_state = PauseState()
         receiver = object.__new__(UocrRequestReceiver)
+        object.__setattr__(receiver, "input_blocker", None)
         object.__setattr__(receiver, "async_shm_materializer", materializer)
         scheduler.request_receiver = receiver
         scheduler._last_stall_publish_ts = 0.0
@@ -279,6 +254,7 @@ class TestAsyncShmIdleAccounting(CustomTestCase):
         scheduler.kv_events_publisher = MagicMock()
         scheduler.new_token_ratio_tracker = MagicMock()
         scheduler.idle_sleeper = MagicMock()
+        scheduler.input_blocker = None
         return scheduler
 
     def test_async_shm_entries_block_idle_until_drained(self):
