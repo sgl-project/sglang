@@ -630,7 +630,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             enable_overlap=enable_overlap,
             return_logprob=return_logprob,
             has_grammar=any(req.grammar for req in reqs),
-            device=req_to_token_pool.device,
+            device=token_to_kv_pool_allocator.get_kvcache().device,
             spec_algorithm=spec_algorithm,
             return_hidden_states=return_hidden_states_mode.need_capture(),
             return_hidden_states_mode=return_hidden_states_mode,
