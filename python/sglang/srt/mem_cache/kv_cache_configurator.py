@@ -2472,8 +2472,8 @@ class KVCacheConfigurator:
             and self.kv_cache_dtype == torch.int8
             and dsa_cp_layer_shard_rank is not None
         ):
-            # The layer-split pool allocates its indexer cache in the main KV
-            # store dtype; the INT8 record keeps a BF16 indexer.
+            # The layer-split pool uses FP32 indexer scales for packed KV;
+            # the INT8 indexer requires FP16 scales.
             raise ValueError(
                 "--kv-cache-dtype int8 is not supported with "
                 "--enable-dsa-cache-layer-split. Disable the layer split or use "
@@ -3630,7 +3630,8 @@ class KVCacheConfigurator:
         wherever it is supported: a GDN hybrid model verifying a linear draft
         chain with the Triton verify kernel on CUDA or ROCm. Everything else
         (tree verify, KDA, ReplaySSM, unified memory, ragged verify, FlashInfer
-        verify, other platforms) keeps the full-state snapshots.
+        verify, the AMD monokernel, other platforms) keeps the full-state
+        snapshots.
         """
         if self.hybrid_gdn_config is None or self.spec_algorithm.is_none():
             return False
@@ -3651,6 +3652,9 @@ class KVCacheConfigurator:
             and not get_memory().enable_unified_memory
             # The verify reshapes the batch to a fixed draft width.
             and read_ragged_verify_mode() is RaggedVerifyMode.STATIC
+            # sgl-amd-mono's GDN verify writes per-step snapshots into
+            # intermediate_ssm, which the tuple verify does not allocate.
+            and not get_exec().kernel.enable_amd_monokernel
         )
 
     def _spec_intermediate_bytes(
