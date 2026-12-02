@@ -6,6 +6,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_flashinfer_available
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -331,8 +332,8 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
         fixture = self._flashinfer_fixture()
         backend = fixture.backend
         backend.init_cuda_graph_state(4, 128)
-        backend._prepare_cuda_graph_metadata(4, 128, ForwardMode.DLLM_EXTEND, None)
-        wrapper = backend.forward_metadata.ragged_wrappers[0]
+        layer = fixture.actual_module.attn
+        layer.attn_type = AttentionType.ENCODER_ONLY
         torch.manual_seed(2026)
         q = torch.randn(128, 4, 128, device="cuda", dtype=torch.bfloat16)
         k = torch.randn(128, 2, 128, device="cuda", dtype=torch.bfloat16)
@@ -382,16 +383,22 @@ class TestFlashInferDenseAttentionBackendCorrectness(CustomTestCase):
             backend.init_forward_metadata_out_graph(
                 batch, in_capture=batch_size not in graphs
             )
+            return batch
+
+        def forward(batch):
+            tokens = batch.batch_size * 32
+            return backend.forward_extend(
+                q[:tokens], k[:tokens], v[:tokens], layer, batch, save_kv_cache=False
+            ).view(tokens, 4, 128)
 
         for batch_size in (4, 2, 1):
-            plan(batch_size)
-            tokens = batch_size * 32
+            batch = plan(batch_size)
             for _ in range(3):
-                wrapper.run(q[:tokens], k[:tokens], v[:tokens])
+                forward(batch)
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                outputs[batch_size] = wrapper.run(q[:tokens], k[:tokens], v[:tokens])
+                outputs[batch_size] = forward(batch)
             graphs[batch_size] = graph
         for batch_size in (4, 1, 2, 4):
             with self.subTest(batch_size=batch_size):
