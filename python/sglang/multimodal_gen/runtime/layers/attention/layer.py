@@ -2483,10 +2483,12 @@ def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
     ):
         return True
 
+    # On Ascend NPU, torch_npu's SDPA spawns an internal sub-stream that does
+    # not join back to the capture stream (CANN error 107025), so TORCH_SDPA
+    # keeps the eager graph break while native AscendFAImpl captures in-graph.
     if (
         current_platform.is_npu()
-        and attn_layer.backend
-        in (AttentionBackendEnum.FA, AttentionBackendEnum.TORCH_SDPA)
+        and attn_layer.backend == AttentionBackendEnum.FA
         and not isinstance(attn_layer, UlyssesAttention_VSA)
     ):
         supports_capture = getattr(
