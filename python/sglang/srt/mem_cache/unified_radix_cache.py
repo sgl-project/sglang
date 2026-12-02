@@ -4585,19 +4585,22 @@ class UnifiedRadixCache(BasePrefixCache):
         Every rank calls it in the same sync step. It gathers this DP
         replica's attention groups to the rank that publishes KV events (CP
         first, then TP among CP rank 0); a rank that is not a group's root
-        drops out after sending. Shards send compact page rows, and the
-        publisher publishes its own shard's identities.
+        drops out after sending. Other shards send compact page rows; the
+        publisher keeps its own events, whose identities it publishes.
         """
         self._storage_events_drained_at = time.monotonic()
         backend = self.cache_controller.storage_backend
         reducer = self._storage_event_reducer
         events = backend.take_kv_events()
-        # Replicas of a shard are out of range; they send nothing. One shard has
-        # no other to compare identity digests with.
+        publishes = self.tree_core.kv_events.enabled
+        # The publisher, group rank 0 of every gather, reduces its own shard
+        # from its events, and replicas of a shard are out of range: both send
+        # nothing.
+        # One shard has no other to compare identity digests with.
         digests = reducer.shard_count > 1
         batches = (
             {backend.kv_event_shard: page_rows(events, digests=digests)}
-            if backend.kv_event_shard < reducer.shard_count
+            if not publishes and backend.kv_event_shard < reducer.shard_count
             else {}
         )
         for group in self._storage_event_gather_groups():
@@ -4613,7 +4616,7 @@ class UnifiedRadixCache(BasePrefixCache):
             batches = {
                 shard: rows for batch in gathered for shard, rows in batch.items()
             }
-        if not self.tree_core.kv_events.enabled:
+        if not publishes:
             return
         for event in reducer.update(
             batches, local_shard=backend.kv_event_shard, local_events=events

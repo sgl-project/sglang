@@ -1965,21 +1965,8 @@ def test_backup_and_prefetch_storage_identities_match_across_tree_cores(
         assert list(backup) == storage_keys
         for prefix_pages in range(4):
             split = 2 * prefix_pages
-            prefetch = core.kv_events.prefetch_storage_metadata(
-                RadixKey(
-                    tokens[split:],
-                    extra_key=extra_key,
-                    cache_salt=salt,
-                    is_bigram=is_eagle,
-                ),
-                tokens[:split].tolist(),
-                storage_keys[prefix_pages - 1] if prefix_pages else None,
-            )
-            assert prefetch == {
-                page: backup[page] for page in storage_keys[prefix_pages:]
-            }
             # As the controller builds it, from the hit query's storage keys.
-            assert prefetch == core.kv_events.prefetch_storage_metadata(
+            prefetch = core.kv_events.prefetch_storage_metadata(
                 RadixKey(
                     tokens[split:],
                     extra_key=extra_key,
@@ -1990,6 +1977,9 @@ def test_backup_and_prefetch_storage_identities_match_across_tree_cores(
                 storage_keys[prefix_pages - 1] if prefix_pages else None,
                 storage_keys=storage_keys[prefix_pages:],
             )
+            assert prefetch == {
+                page: backup[page] for page in storage_keys[prefix_pages:]
+            }
         assert core.take_events() == []
         backups[backend] = backup
     assert backups["rust"] == backups["python"]

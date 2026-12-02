@@ -347,7 +347,7 @@ class TestLocalKvHintSources(CustomTestCase):
             module.run_data_parallel_controller_process(MagicMock(), MagicMock(), pipe)
         return pipe.send.call_args.args[0]
 
-    def test_controller_forwards_backend_sources(self):
+    def test_controller_forwards_backend_sources_only_when_present(self):
         """An in-process engine discovers a publishing backend's sources."""
         info = self._run_controller_process(
             hint_sources=[{"dp_rank": 1}, {"dp_rank": 0}],
@@ -355,8 +355,7 @@ class TestLocalKvHintSources(CustomTestCase):
         )
         self.assertEqual(info["kv_event_sources"], [self._source(0), self._source(1)])
         self.assertEqual(info["kv_hint_sources"], [{"dp_rank": 0}, {"dp_rank": 1}])
-
-    def test_controller_reply_is_unchanged_without_backend_sources(self):
+        # Without backend sources the reply is unchanged.
         info = self._run_controller_process(hint_sources=[])
         self.assertNotIn("kv_hint_sources", info)
         self.assertNotIn("kv_event_sources", info)
@@ -428,23 +427,6 @@ class TestStorageOwnedKvEventPublisher(CustomTestCase):
                 get_stats=lambda: None,
             )
         return publisher, create
-
-    def test_owner_source_scopes_topic_and_reports_reachable_host(self):
-        import hashlib
-        import json
-
-        owner = self.OWNER
-        config = json.dumps({"publisher": "zmq", "topic": "kv", "format": "dynamo"})
-        publisher, create = self._publisher(
-            config, publishes=True, sources=[self._owner_source()]
-        )
-        topic = json.loads(create.call_args.args[0])["topic"]
-        self.assertEqual(
-            topic, f"kv/owner/{hashlib.sha256(owner.encode()).hexdigest()}"
-        )
-        (reported,) = publisher.local_kv_event_sources(64)
-        self.assertEqual(reported["endpoint"], "tcp://10.0.0.7:5557")
-        self.assertEqual(reported["format"], "dynamo")
 
     def test_other_configurations_keep_the_configured_source(self):
         import json

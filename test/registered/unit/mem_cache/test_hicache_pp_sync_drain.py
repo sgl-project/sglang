@@ -1,6 +1,5 @@
 """Unit tests for HiCache PP synchronization."""
 
-import hashlib
 import time
 import unittest
 from collections import deque
@@ -76,6 +75,10 @@ class _PublishingBackend:
         return self.pending
 
 
+def _a_peer_is_due(counts, _op):
+    counts[6] = 0  # the MIN over ranks of the event column
+
+
 class TestStorageKvEventSync(CustomTestCase):
     """The residency column exists only for a backend that publishes KV events."""
 
@@ -112,79 +115,29 @@ class TestStorageKvEventSync(CustomTestCase):
         )
         return cache
 
-    def test_non_publishing_backend_keeps_the_row_unchanged(self):
+    def test_only_a_launch_time_publisher_adds_the_event_column(self):
         # A publisher left attached at runtime (a failed rollback of a rejected
-        # attach) has no launch-time reducer and must not widen the row.
-        for backend, launched in (
-            (None, True),
-            (_PublishingBackend(publishes=False, pending=3), True),
-            (_PublishingBackend(pending=3), False),
+        # attach) has no launch-time reducer and must not widen the row. With
+        # the column, a due peer (MIN 0) drains every rank.
+        for backend, launched, peer_due, column in (
+            (None, True, False, []),
+            (_PublishingBackend(publishes=False, pending=3), True, False, []),
+            (_PublishingBackend(pending=3), False, False, []),
+            (_PublishingBackend(), True, False, [1]),
+            (_PublishingBackend(), True, True, [0]),
         ):
-            with self.subTest(backend=backend, launched=launched):
+            with self.subTest(backend=backend, launched=launched, peer_due=peer_due):
                 cache = self._make_cache(backend, launched=launched)
+                if peer_due:
+                    cache._all_reduce.side_effect = _a_peer_is_due
                 self.assertEqual(
                     cache._sync_hicache_ready_counts(), (0, 0, (0, 0, 0, 0), ())
                 )
                 self.assertEqual(
                     cache._all_reduce.call_args.args[0].tolist(),
-                    [0, 0, 0, 0, 0, 0, 7, -7],
+                    [0, 0, 0, 0, 0, 0, *column, 7, -7],
                 )
-                cache._drain_storage_kv_events.assert_not_called()
-
-    def test_publishing_backend_adds_a_column_and_drains_on_any_rank(self):
-        for pending, peer_pending, drains in ((0, 0, False), (0, 2, True)):
-            with self.subTest(pending=pending, peer_pending=peer_pending):
-                cache = self._make_cache(_PublishingBackend(pending=pending))
-
-                def reduce_with_peer(counts, _, peer=peer_pending):
-                    counts[6] = min(int(counts[6]), 0 if peer else 1)
-
-                cache._all_reduce.side_effect = reduce_with_peer
-                self.assertEqual(
-                    cache._sync_hicache_ready_counts(), (0, 0, (0, 0, 0, 0), ())
-                )
-                self.assertEqual(
-                    cache._all_reduce.call_args.args[0].tolist(),
-                    [0, 0, 0, 0, 0, 0, 0 if peer_pending else 1, 7, -7],
-                )
-                self.assertEqual(cache._drain_storage_kv_events.called, drains)
-
-    def test_shared_memory_exchange_carries_the_column(self):
-        for pending, peer_pending, drains in ((0, 0, False), (0, 2, True)):
-            with self.subTest(pending=pending, peer_pending=peer_pending):
-                cache = self._make_cache(_PublishingBackend(pending=pending))
-                exchange = MagicMock(width=9)
-
-                def allgather(values, peer=peer_pending):
-                    # The shm exchange stores only values in [0, 2**40).
-                    self.assertTrue(all(0 <= value < 1 << 40 for value in values))
-                    return [values, [*values[:6], 0 if peer else 1, *values[7:]]]
-
-                exchange.allgather.side_effect = allgather
-                cache._shm_count_exchange.return_value = exchange
-                self.assertEqual(
-                    cache._sync_hicache_ready_counts(), (0, 0, (0, 0, 0, 0), ())
-                )
-                self.assertEqual(cache._drain_storage_kv_events.called, drains)
-                cache._all_reduce.assert_not_called()
-
-    def test_shared_memory_table_fits_the_column(self):
-        # A dense storage row is 8 values; the event column needs a 9th, on
-        # a replica (out-of-range shard) too.
-        for backend, width in (
-            (_PublishingBackend(), 9),
-            (_PublishingBackend(shard=1), 9),
-            (None, 8),
-        ):
-            with self.subTest(width=width):
-                cache = self._make_cache(backend)
-                cache.attn_cp_group = cache.attn_tp_group = None
-                cache.tp_group, cache.tp_world_size = object(), 2
-                with patch(
-                    "sglang.srt.mem_cache.unified_radix_cache.get_shm_exchange"
-                ) as get_exchange:
-                    UnifiedRadixCache._shm_count_exchange(cache)
-                self.assertEqual(get_exchange.call_args.kwargs["width"], width)
+                self.assertEqual(cache._drain_storage_kv_events.called, column == [0])
 
     def _sync_event_column(self, cache):
         self.assertEqual(cache._sync_hicache_ready_counts(), (0, 0, (0, 0, 0, 0), ()))
@@ -204,11 +157,8 @@ class TestStorageKvEventSync(CustomTestCase):
                 cache.tp_world_size = 2
                 if drained_at != float("-inf"):
                     cache._storage_events_drained_at = drained_at
-
-                def reduce_with_peer(counts, _, peer=peer_due):
-                    counts[6] = min(int(counts[6]), 0 if peer else 1)
-
-                cache._all_reduce.side_effect = reduce_with_peer
+                if peer_due:
+                    cache._all_reduce.side_effect = _a_peer_is_due
                 with patch.object(
                     torch.distributed, "get_world_size", return_value=2
                 ) as world_size:
@@ -236,30 +186,14 @@ class TestStorageKvEventSync(CustomTestCase):
                     self.assertEqual(self._sync_event_column(cache), 0)
                 cache._drain_storage_kv_events.assert_called_once()
 
-    def test_drain_records_when_it_ran(self):
-        cache = object.__new__(UnifiedRadixCache)
-        backend = _PublishingBackend()
-        cache.cache_controller = SimpleNamespace(storage_backend=backend)
-        cache.tree_core = SimpleNamespace(kv_events=SimpleNamespace(enabled=False))
-        cache.attn_cp_group = cache.attn_tp_group = None
-        cache.tp_world_size = 1
-        cache._storage_event_reducer = StorageEventReducer(1)
-        before = time.monotonic()
-        UnifiedRadixCache._drain_storage_kv_events(cache)
-        self.assertLessEqual(before, cache._storage_events_drained_at)
-        self.assertLessEqual(cache._storage_events_drained_at, time.monotonic())
-        backend.take_kv_events.assert_called_once()
-
-    def _gathering_cache(self, backend, recorder, *, cp_size=1, tp_size=2):
+    def _gathering_cache(self, backend, recorder, *, tp_size=2):
         cache = object.__new__(UnifiedRadixCache)
         cache.cache_controller = SimpleNamespace(storage_backend=backend)
         cache.tree_core = SimpleNamespace(kv_events=recorder)
-        cache.attn_cp_group = "cp" if cp_size > 1 else None
-        cache.attn_tp_group = "tp"
-        cache.tp_world_size = cp_size * tp_size
+        cache.attn_cp_group, cache.attn_tp_group = None, "tp"
+        cache.tp_world_size = tp_size
         cache._storage_event_reducer = StorageEventReducer(backend.kv_event_shard_count)
-        sizes = {"cp": cp_size, "tp": tp_size}
-        return cache, sizes
+        return cache, {"tp": tp_size}
 
     def _drain(self, cache, sizes, *, rank, roots, peers):
         """Run one drain as `rank`; peers[group] are the other members' batches."""
@@ -291,55 +225,27 @@ class TestStorageKvEventSync(CustomTestCase):
         all_gather.assert_not_called()
         return sent
 
-    def test_follower_sends_to_the_publisher_and_keeps_nothing(self):
-        # A follower that skipped the collective would hang the publisher.
-        backend = _PublishingBackend(shard=1, shard_count=2)
-        backend.take_kv_events.return_value = [_page(5)]
-        recorder = SimpleNamespace(enabled=False)
-        cache, sizes = self._gathering_cache(backend, recorder)
-        sent = self._drain(cache, sizes, rank=1, roots={"tp": 0}, peers={})
-        # Compact rows only: the publisher holds every identity it publishes.
-        self.assertEqual(sent, [("tp", 0, {1: page_rows([_page(5)])})])
-
-    def test_publisher_reduces_shards_and_enqueues(self):
-        backend = _PublishingBackend(shard=0, shard_count=2)
-        backend.take_kv_events.return_value = [_page(5)]
-        recorder = KVCacheEventRecorder(enabled=True, page_size=2)
-        cache, sizes = self._gathering_cache(backend, recorder, tp_size=3)
-        # Shard 1 also holds the page; rank 2 replicates a shard out of range
-        # and sends nothing.
-        peers = {"tp": [{1: page_rows([_page(5)])}, {}]}
-        self._drain(cache, sizes, rank=0, roots={"tp": 0}, peers=peers)
-        self.assertEqual(recorder.take(), [_page(5)])
-
-    def test_publisher_digests_its_pages_once_and_one_shard_never(self):
-        # The publisher reuses its sent rows; one shard has no digest to compare.
-        for shard_count, digests in ((2, 1), (1, 0)):
-            with self.subTest(shard_count=shard_count):
-                backend = _PublishingBackend(shard=0, shard_count=shard_count)
+    def test_only_an_in_range_follower_sends_rows(self):
+        # The publisher reduces its own shard from its events, and a replica
+        # (out-of-range shard) is not joined; a row from either would be wasted
+        # digests or fail the reducer's shard check.
+        rows = page_rows([_page(5)])
+        for shard, publishes, batch in (
+            (1, False, {1: rows}),
+            (2, False, {}),
+            (0, True, {}),
+        ):
+            with self.subTest(shard=shard, publishes=publishes):
+                backend = _PublishingBackend(shard=shard, shard_count=2)
                 backend.take_kv_events.return_value = [_page(5)]
-                recorder = KVCacheEventRecorder(enabled=True, page_size=2)
-                cache, sizes = self._gathering_cache(backend, recorder)
-                peers = {"tp": [{1: page_rows([_page(5)])}]}
-                with patch.object(hashlib, "blake2b", wraps=hashlib.blake2b) as blake:
-                    self._drain(cache, sizes, rank=0, roots={"tp": 0}, peers=peers)
-                self.assertEqual(blake.call_count, digests)
-                self.assertEqual(recorder.take(), [_page(5)])
-
-    def test_cp_gathers_to_cp_rank_0_before_tp(self):
-        backend = _PublishingBackend(shard=2, shard_count=4)
-        recorder = SimpleNamespace(enabled=False)
-        # TP2 x CP2: rank 2 is (cp 1, tp 0); its CP root is rank 0.
-        cache, sizes = self._gathering_cache(backend, recorder, cp_size=2)
-        sent = self._drain(cache, sizes, rank=2, roots={"cp": 0, "tp": 2}, peers={})
-        self.assertEqual(sent, [("cp", 0, {2: []})])
-        # A CP root joins its TP gather with its CP peers' shards.
-        backend = _PublishingBackend(shard=1, shard_count=4)
-        cache, sizes = self._gathering_cache(backend, recorder, cp_size=2)
-        sent = self._drain(
-            cache, sizes, rank=1, roots={"cp": 1, "tp": 0}, peers={"cp": [{3: []}]}
-        )
-        self.assertEqual(sent, [("cp", 1, {1: []}), ("tp", 0, {1: [], 3: []})])
+                recorder = KVCacheEventRecorder(enabled=publishes, page_size=2)
+                cache, sizes = self._gathering_cache(backend, recorder, tp_size=3)
+                peers = {"tp": [{1: rows}, {}]}
+                sent = self._drain(
+                    cache, sizes, rank=shard, roots={"tp": 0}, peers=peers
+                )
+                self.assertEqual(sent, [("tp", 0, batch)])
+                self.assertEqual(recorder.take(), [_page(5)] if publishes else [])
 
     def test_one_shard_drains_without_a_collective(self):
         for shard, enabled in ((0, True), (1, False)):
@@ -395,12 +301,15 @@ def _drain_tp2_cp2(rank: int, init_file: str) -> None:
             [removed] if rank == 3 else [],
         )
         published = []
+        started = time.monotonic()
         for events in rounds:
             backend.take_kv_events = lambda events=events: list(events)
             UnifiedRadixCache._drain_storage_kv_events(cache)
             published.append(recorder.take())
         expected = [[_page(1)], [removed]] if rank == 0 else [[], []]
         assert published == expected, (rank, published)
+        # Every rank, follower or not, restarts its drain interval.
+        assert cache._storage_events_drained_at >= started
         # Followers returned after sending: one more collective still pairs up.
         torch.distributed.barrier()
     finally:

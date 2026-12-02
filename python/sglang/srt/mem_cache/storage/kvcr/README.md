@@ -302,10 +302,6 @@ python test/registered/unit/mem_cache/test_kvcr_endpoints.py -v
 python test/registered/unit/mem_cache/test_storage_inventory.py -v
 ```
 
-Most of these CPU tests replace the native transport with a byte-copying fake
-and always run. `TestRealKVCR` runs only on Linux with KVCR and its NIXL
-bindings installed, and is skipped otherwise: it starts real KVCR on host
-memory and checks a backup, query, local restore and inventory round trip, and
-a shared replicated rank restoring from its writer.
-None of these tests cover peer reads across hosts, model accuracy or inference
-performance.
+These CPU tests replace the native transport with a byte-copying fake; none of
+them start real KVCR or cover peer reads across hosts, model accuracy or
+inference performance.

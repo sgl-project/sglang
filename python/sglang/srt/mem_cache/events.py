@@ -40,7 +40,6 @@ from sglang.srt.mem_cache.utils import (
     compute_node_event_hash_values,
     compute_node_hash_values,
     get_event_hash_str,
-    get_storage_hash_str,
     hash_str_to_int64,
 )
 
@@ -541,16 +540,17 @@ class KVCacheEventRecorder:
         matched_prefix_tokens: Optional[list[int]],
         last_hash: Optional[str],
         *,
-        storage_keys: Optional[list[str]] = None,
+        storage_keys: list[str],
     ) -> dict:
         """Describe the pages a prefetch of ``key`` may read.
 
         Un-namespaced spans extend ``last_hash`` directly, as the controller
-        keys its reads, and reuse ``storage_keys`` (the hit query's keys for
-        ``key``) when given; only namespaced spans replay and verify the
-        prefix, and are empty when it does not reproduce ``last_hash``. Either
-        way only the span's own pages are built. The backend still proves
-        actual residency before it publishes a page.
+        keys its reads, with ``storage_keys`` (the hit query's keys for
+        ``key``) as their page keys. Namespaced spans derive their own keys:
+        they replay and verify the prefix, ignore ``storage_keys``, and are
+        empty when the prefix does not reproduce ``last_hash``. Either way
+        only the span's own pages are built. The backend still proves actual
+        residency before it publishes a page.
         """
         if key.extra_key is None and key.cache_salt is None:
             # Un-namespaced event IDs are the storage chain itself, so a page's
@@ -558,10 +558,6 @@ class KVCacheEventRecorder:
             prefix = matched_prefix_tokens or ()
             if len(prefix) % self.page_size or (last_hash is None) != (not prefix):
                 return {}
-            if storage_keys is None:
-                storage_keys = get_storage_hash_str(
-                    key, last_hash, page_size=self.page_size
-                )
             return self.storage_metadata(
                 _continuing_span(key, hash_value=storage_keys, parent_hash=last_hash)
             )

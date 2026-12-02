@@ -71,8 +71,7 @@ class TestLocalKvEventSource(CustomTestCase):
                 self._assert_event_received(publisher, source)
 
     def test_wildcard_bind_reports_the_advertised_host(self):
-        with zmq.Context.instance().socket(zmq.PUB) as probe:
-            port = probe.bind_to_random_port("tcp://127.0.0.1")
+        port = get_free_port()
         publisher = self._publisher(endpoint=f"tcp://*:{port}")
         self.assertEqual(
             publisher.describe_local_source(64, advertise_host="10.1.2.3")["endpoint"],
@@ -152,7 +151,9 @@ class TestBlockStoredWireFormat(CustomTestCase):
             AllBlocksCleared(),
         ]
         owned = [
-            self._owned_store(),
+            msgspec.structs.replace(
+                self._event(), medium=StorageMedium.CPU, ownership="kvcr"
+            ),
             BlockRemoved(
                 block_hashes=[123], medium=StorageMedium.CPU, ownership="kvcr"
             ),
@@ -168,12 +169,6 @@ class TestBlockStoredWireFormat(CustomTestCase):
             [getattr(event, "ownership", None) for event in batch.events],
             [None, None, None, "kvcr", "kvcr"],
         )
-
-    def _owned_store(self):
-        event = self._event()
-        event.medium = StorageMedium.CPU
-        event.ownership = "kvcr"
-        return event
 
 
 class TestNamespacedBlockHash(CustomTestCase):

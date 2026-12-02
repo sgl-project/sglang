@@ -41,17 +41,16 @@ class StorageEventReducer:
     """Join per-shard backend residency into one page-level event stream.
 
     A page is stored once every shard in ``range(shard_count)`` holds it and
-    removed as soon as any shard drops it. Shards report page_rows(), with
-    digests only when there is more than one shard; the publisher's own shard
-    also passes the events its rows came from, single-page
+    removed as soon as any shard drops it. The other shards report
+    page_rows(), with digests only when there is more than one shard; the
+    publisher passes its own shard's events, single-page
     BlockStored/BlockRemoved as HiCacheStorage.take_kv_events describes, whose
     identities are published. The stores of one update are ordered parent
     before child.
 
     Fails closed: an event it cannot use is dropped, and a page whose shards
-    disagree on its identity digest, or that the publisher's rows store
-    without an event, is withheld (and removed if it was published) until
-    every shard has dropped it. Each cause is logged once,
+    disagree on its identity digest is withheld (and removed if it was
+    published) until every shard has dropped it. Each cause is logged once,
     not raised, since this runs on the scheduler thread; only cyclic prefix
     metadata, which no tree can produce, raises.
     """
@@ -74,25 +73,33 @@ class StorageEventReducer:
     def update(
         self, rows_by_shard: dict[int, list], *, local_shard: int, local_events: list
     ) -> list:
-        # Fixed by the topology, so these are bugs, not runtime conditions.
+        rows_by_shard = {
+            **rows_by_shard,
+            local_shard: page_rows(local_events, digests=self.shard_count > 1),
+        }
+        # Fixed by the topology, so this is a bug, not a runtime condition.
         if set(rows_by_shard) != set(range(self.shard_count)):
             raise ValueError("Storage inventory does not cover every attention shard")
-        if local_shard not in rows_by_shard:
-            raise ValueError("The storage inventory publisher has no shard")
         local_stores = {
             event.block_hashes[0]: event
             for event in local_events
             if isinstance(event, BlockStored) and len(event.block_hashes) == 1
         }
-        touched = set()
+        # Arrival order; the walk below puts the stores parent first.
+        touched = {}
         for shard, rows in rows_by_shard.items():
             for row in rows:
                 if row is None:
                     self._warn("Unsupported storage inventory event")
                     continue
                 block_hash, is_stored, digest = row
-                touched.add(block_hash)
-                resident = self._resident.setdefault(block_hash, set())
+                resident = self._resident.get(block_hash)
+                if resident is None:
+                    if not is_stored:
+                        # Held by no shard, so never published.
+                        continue
+                    resident = self._resident[block_hash] = set()
+                touched[block_hash] = resident
                 if not is_stored:
                     resident.discard(shard)
                     continue
@@ -100,17 +107,10 @@ class StorageEventReducer:
                     self._warn("Attention shards disagree on page metadata")
                     self._conflicted.add(block_hash)
                 if shard == local_shard:
-                    if block_hash in local_stores:
-                        self._metadata.setdefault(block_hash, local_stores[block_hash])
-                    else:
-                        self._warn(
-                            "The publisher's rows store a page it has no event for"
-                        )
-                        self._conflicted.add(block_hash)
+                    self._metadata.setdefault(block_hash, local_stores[block_hash])
                 resident.add(shard)
         result = []
-        for block_hash in sorted(touched):
-            resident = self._resident[block_hash]
+        for block_hash, resident in touched.items():
             ready = (
                 len(resident) == self.shard_count and block_hash not in self._conflicted
             )

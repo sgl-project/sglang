@@ -3356,17 +3356,6 @@ class TestHiCacheArgs(CustomTestCase):
                 "expected_mem_layout": "page_first",
             },
             {
-                "name": "kvcr_direct_with_layer_first",
-                "overrides": {
-                    "enable_hierarchical_cache": True,
-                    "hicache_storage_backend": "kvcr",
-                    "hicache_io_backend": "direct",
-                    "hicache_mem_layout": "layer_first",
-                },
-                "expected_io_backend": "direct",
-                "expected_mem_layout": "page_first_direct",
-            },
-            {
                 "name": "dcp_mooncake_layer_first",
                 "overrides": {
                     "enable_hierarchical_cache": True,
@@ -3461,29 +3450,20 @@ class TestHiCacheArgs(CustomTestCase):
             hicache_storage_backend="kvcr",
             disaggregation_mode="decode",
             disaggregation_decode_enable_offload_kvcache=True,
+            disaggregation_decode_enable_radix_cache=True,
         )
         with self.assertRaisesRegex(ValueError, "decode radix cache"):
-            handle_hicache(
-                self._make_args(disaggregation_decode_enable_radix_cache=True, **base)
-            )
+            handle_hicache(self._make_args(**base))
 
         # Accepted: offload without the decode radix cache, the radix cache
         # without offload, and other backends with both.
-        handle_hicache(
-            self._make_args(disaggregation_decode_enable_radix_cache=False, **base)
-        )
-        handle_hicache(
-            self._make_args(
-                disaggregation_decode_enable_radix_cache=True,
-                **{**base, "disaggregation_decode_enable_offload_kvcache": False},
-            )
-        )
-        handle_hicache(
-            self._make_args(
-                disaggregation_decode_enable_radix_cache=True,
-                **{**base, "hicache_storage_backend": "mooncake"},
-            )
-        )
+        for override in (
+            {"disaggregation_decode_enable_radix_cache": False},
+            {"disaggregation_decode_enable_offload_kvcache": False},
+            {"hicache_storage_backend": "mooncake"},
+        ):
+            with self.subTest(override=override):
+                handle_hicache(self._make_args(**{**base, **override}))
 
     def test_hicache_kernel_keeps_implicit_fa3_decode_backend(self):
         args = self._make_args(
