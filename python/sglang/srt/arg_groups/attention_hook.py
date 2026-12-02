@@ -34,6 +34,7 @@ from sglang.srt.arg_groups.overrides import (
     run_post_process_pass,
 )
 from sglang.srt.arg_groups.platform_hook import (
+    handle_mlu_attention_backend_compatibility,
     handle_sail_attention_backend_compatibility,
 )
 from sglang.srt.configs.model_config import uses_kda_attention
@@ -122,6 +123,7 @@ def handle_attention_backend_compatibility(server_args: Any):
     # Split-backend override + default fill.
     run_post_process_pass(server_args, _attention_backend_default)
 
+    handle_mlu_attention_backend_compatibility(server_args)
     handle_sail_attention_backend_compatibility(server_args)
 
     # Torch native and flex attention backends
@@ -340,6 +342,13 @@ def handle_linear_attn_backend(server_args: Any):
         logger.info(
             "FlashKDA is prefill-only; using triton for KDA decode "
             "(FlashKDA stays on prefill)."
+        )
+
+    # FlyDSL also shares the choice list but has only a GDN prefill kernel.
+    if decode == "flydsl" or cfg.linear_attn_verify_backend == "flydsl":
+        raise ValueError(
+            "FlyDSL supports linear-attention prefill only. Use "
+            "--linear-attn-prefill-backend flydsl and keep decode/verify on triton."
         )
 
     if (
@@ -622,6 +631,18 @@ def handle_deterministic_inference(server_args: Any):
                 server_args,
                 "_handle_deterministic_inference",
                 enable_aiter_allreduce_fusion=False,
+            )
+
+        # A mixed batch runs its decode tokens through the prefill (extend) kernels,
+        # so a decode step's result would depend on whether a prefill shares the batch.
+        if cfg.enable_mixed_chunk:
+            logger.warning(
+                "Disable --enable-mixed-chunk because deterministic inference is enabled."
+            )
+            declare_resolution(
+                server_args,
+                "_handle_deterministic_inference",
+                enable_mixed_chunk=False,
             )
 
         # Moved to the resolution pipeline (arg_groups/overrides.py:

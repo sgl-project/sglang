@@ -1,6 +1,5 @@
 import functools
 import logging
-import os
 import sys
 from enum import IntEnum
 from typing import TYPE_CHECKING, Callable, Optional
@@ -26,15 +25,50 @@ indexer_weight_stream = None
 gva_is_inited = False
 
 
-@functools.lru_cache(maxsize=1)
-def is_npu_arch35() -> bool:
-    """Whether the runtime is on NPU architecture 35."""
+def is_npu_op_supported(operator: Callable) -> bool:
+    """Check whether the default implementation is registered on this NPU."""
+    from sgl_kernel_npu.operators.utils.registry import (
+        UnsupportedGenerationError,
+        get_impl,
+    )
+
+    try:
+        get_impl(operator, "auto")
+    except UnsupportedGenerationError:
+        return False
+    return True
+
+
+def _is_npu_arch(arch: int) -> bool:
     if not is_npu():
         return False
 
-    import acl
+    try:
+        import acl
 
-    return acl.rt.get_device_info(0, 601) == (3510, 0)
+        arch_id, ret = acl.rt.get_device_info(0, 601)
+    except Exception:
+        pass
+    else:
+        if ret == 0:
+            return arch_id == arch
+
+    # The kernel registry also recognizes SoC families when ACL lacks attribute 601.
+    from sgl_kernel_npu.operators.utils.generation import get_hardware
+
+    return get_hardware().arch_id == arch
+
+
+@functools.lru_cache(maxsize=1)
+def is_npu_arch22() -> bool:
+    """Whether the runtime is on NPU architecture 22 (Atlas A2/A3)."""
+    return _is_npu_arch(2201)
+
+
+@functools.lru_cache(maxsize=1)
+def is_npu_arch35() -> bool:
+    """Whether the runtime is on NPU architecture 35."""
+    return _is_npu_arch(3510)
 
 
 # SoC version reported by Ascend 950 (Atlas A5) devices; later aclnn-only
@@ -213,10 +247,8 @@ def set_default_server_args(args: "ServerArgs"):
         )
         from sglang.srt.configs.model_config import is_deepseek_v4
 
-        # Only DSV4 and MLA have migrated to AIV transfers so far;
-        # all remaining paths will migrate soon.
+        # DSV4 and MLA require their own host layouts; other models use direct pages.
         if is_deepseek_v4(model_config_of(args).hf_config):
-            os.environ.setdefault("SGLANG_HICACHE_HOST_MEM_BACKEND", "acl")
             declare_resolution(
                 args,
                 "set_default_server_args",
@@ -227,7 +259,6 @@ def set_default_server_args(args: "ServerArgs"):
                 ),
             )
         elif use_mla_backend(args):
-            os.environ.setdefault("SGLANG_HICACHE_HOST_MEM_BACKEND", "acl")
             declare_resolution(
                 args,
                 "set_default_server_args",
@@ -245,6 +276,41 @@ def set_default_server_args(args: "ServerArgs"):
             )
 
 
+def _patch_npu_seed_trace_rules():
+    """Keep aliased CUDA/NPU seed functions consistent with Dynamo's RNG rules."""
+    try:
+        from torch._dynamo import trace_rules
+        from torch._dynamo.variables import (
+            SkipFunctionVariable,
+            TorchInGraphFunctionVariable,
+        )
+        from torch_npu.dynamo.trace_rule import (
+            torch_non_c_binding_in_graph_functions_npu as npu_rules,
+        )
+    except ImportError:
+        # Older torch_npu releases do not register aliases through this rule map.
+        return
+
+    changed = False
+    for name in ("manual_seed", "manual_seed_all"):
+        npu_name = f"torch.npu.random.{name}"
+        if npu_rules.get(npu_name) is TorchInGraphFunctionVariable and any(
+            trace_rules.manual_torch_name_rule_map.get(f"{prefix}.{name}")
+            is SkipFunctionVariable
+            and getattr(module, name) is getattr(torch.npu.random, name)
+            for prefix, module in (
+                ("torch.cuda", torch.cuda),
+                ("torch.cuda.random", torch.cuda.random),
+            )
+        ):
+            # CUDA's top-level and random entries may alias different functions.
+            # Patch the source dict to also cover lazy NPU rule registration.
+            npu_rules[npu_name] = SkipFunctionVariable
+            changed = True
+    if changed:
+        trace_rules.clear_lru_cache()
+
+
 @_call_once
 def init_npu_backend():
     """
@@ -260,10 +326,23 @@ def init_npu_backend():
 
     import torch_npu
 
+    def register_dsv41_vendor_ops():
+        if is_npu_arch35():
+            try:
+                import cann_ops_transformer  # noqa: F401
+            except ImportError as e:
+                logger.warning("DeepSeek-V4.1 A5 operator extension unavailable: %s", e)
+
+    # The A3 bundle registers overlapping Torch schemas (e.g. sparse_flash_mla).
+    # Don't register them again through the standalone CANN wheel.
+    torch_npu.npu._lazy_call(register_dsv41_vendor_ops)
+
     # These imports lead to unpredictable behavior in diffusion models
     # and a significant reduction in performance.
     if "sglang.multimodal_gen" not in sys.modules:
         from torch_npu.contrib import transfer_to_npu  # noqa: F401
+
+        _patch_npu_seed_trace_rules()
 
         # Re-mock torch.cuda.is_available cuz transfer_to_npu mocks it True
         torch.cuda.is_available = lambda: False
@@ -353,7 +432,9 @@ def npu_format_cast(
     # _is_nz_aligned ND fallback — the FP4 matmul strictly requires NZ, so a
     # silent ND fallback would corrupt results.
     if customize_dtype is not None or input_dtype is not None:
-        return torch.ops.npu.npu_format_cast(
+        from sgl_kernel_npu.operators.data_move import format_cast
+
+        return format_cast(
             tensor,
             int(acl_format),
             customize_dtype=customize_dtype,
@@ -372,7 +453,9 @@ def npu_format_cast(
         )
         return tensor
 
-    return torch.ops.npu.npu_format_cast(tensor, acl_format.value)
+    from sgl_kernel_npu.operators.data_move import format_cast
+
+    return format_cast(tensor, acl_format.value)
 
 
 def get_indexer_weight_stream():
