@@ -239,9 +239,6 @@ class BaseKVSender(ABC):
         """Optional page-aligned limit for one scheduler KV send."""
         return None
 
-    def should_send_kv_chunk(self, num_pages: int, last_chunk: bool) -> bool:
-        return num_pages > 0
-
     @abstractmethod
     def get_transfer_metric(self) -> KVTransferMetric:
         """Return backend-specific transfer metrics for this sender."""
