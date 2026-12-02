@@ -7,7 +7,7 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for GLM-5.3 on the Ascend NPU. For environment setup, model weight download, feature configuration, and deployment instructions, etc., see the [GLM-5.3 Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3).
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; with pipeline parallelism, `--tp-size` multiplied by `--pp-size` is the die count times the card count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count for that role (the Cards column sums both roles); with pipeline parallelism, `--tp-size` multiplied by `--pp-size` is the total die count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
 </Note>
 
 ### Low Latency
@@ -196,7 +196,6 @@ done
 # Before running, replace the following placeholders:
 #   <your prefill ip>: prefill node IP address
 #   <your decode ip1>: first decode node IP address (decode may have distributed nodes)
-#   /path/to/model-weights: the MODEL_PATH the workers were launched with
 # ============================================================
 
 sgl-router \
@@ -212,9 +211,9 @@ sgl-router \
 
 #### Benchmark
 
-We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
-`--gsp-system-prompt-len 117965` = `round(131072 * 0.9)` is the shared prefix portion.
-`--gsp-question-len 13107` = `round(131072 * (1 - 0.9))` is the unique per-request suffix.
+The measured run used AISBench's prefix-cache mode (`repeat_rate = 0.9`, `--dp 32` client parallelism); the command below is the equivalent `bench_serving` `generated-shared-prefix` reproduction with a 90% shared prefix:
+`--gsp-system-prompt-len 117964` = `int(131072 * 0.9)` is the shared prefix portion.
+`--gsp-question-len 13107` = `int(131072 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
@@ -225,7 +224,7 @@ python -m sglang.benchmark.serving \
     --port 6688 \
     --gsp-num-groups 1 \
     --gsp-prompts-per-group 256 \
-    --gsp-system-prompt-len 117965 \
+    --gsp-system-prompt-len 117964 \
     --gsp-question-len 13107 \
     --gsp-output-len 1024 \
     --max-concurrency 64 \

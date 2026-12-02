@@ -7,28 +7,28 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for MiMo-V2.5-Pro on the Ascend NPU.
 
-On the 950PR/DT Series, each card is a single die, so `--tp-size` equals the card count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the 950PR/DT Series, each card is a single die, so `--tp-size` equals the card count for that role (the Cards column sums both roles); see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
 </Note>
 
 ### Low Latency
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | TTFT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| MiMo-V2.5-Pro | 950PR/DT Series | 16 | PD Disaggregation | 16k+1k | 20ms | - | BF16 | [Optimal Configuration](#mimo-v2-5-pro-w4a8-1p1d-16p-950prdt-series-in16k-out1k-20ms) |
+| MiMo-V2.5-Pro | 950PR/DT Series | 16 | PD Disaggregation | 16k+1k | 20ms | - | MXFP4 | [Optimal Configuration](#mimo-v2-5-pro-mxfp4-1p1d-16p-950prdt-series-in16k-out1k-20ms) |
 
 ### High Throughput
 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | TTFT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| MiMo-V2.5-Pro | 950PR/DT Series | 16 | PD Disaggregation | 16k+1 | - | 1s | BF16 | [Optimal Configuration](#mimo-v2-5-pro-w4a8-1p1d-16p-950prdt-series-in16k-out1-1s) |
-| MiMo-V2.5-Pro | 950PR/DT Series | 16 | PD Disaggregation | 16k+1 | - | 3s | BF16 | [Optimal Configuration](#mimo-v2-5-pro-w4a8-1p1d-16p-950prdt-series-in16k-out1-3s) |
-| MiMo-V2.5-Pro | 950PR/DT Series | 16 | PD Disaggregation | 16k+1 | - | 5s | BF16 | [Optimal Configuration](#mimo-v2-5-pro-w4a8-1p1d-16p-950prdt-series-in16k-out1-5s) |
+| MiMo-V2.5-Pro | 950PR/DT Series | 16 | PD Disaggregation | 16k+1 | - | 1s | MXFP4 | [Optimal Configuration](#mimo-v2-5-pro-mxfp4-1p1d-16p-950prdt-series-in16k-out1-1s) |
+| MiMo-V2.5-Pro | 950PR/DT Series | 16 | PD Disaggregation | 16k+1 | - | 3s | MXFP4 | [Optimal Configuration](#mimo-v2-5-pro-mxfp4-1p1d-16p-950prdt-series-in16k-out1-3s) |
+| MiMo-V2.5-Pro | 950PR/DT Series | 16 | PD Disaggregation | 16k+1 | - | 5s | MXFP4 | [Optimal Configuration](#mimo-v2-5-pro-mxfp4-1p1d-16p-950prdt-series-in16k-out1-5s) |
 
 ## Optimal Configuration
 
 <a id="pd-disaggregation" title="Referenced by external docs. Verify before removing."></a>
 
-### MiMo-V2.5-Pro W4A8 1P1D 16P 950PR/DT Series IN16K OUT1 1s
+### MiMo-V2.5-Pro MXFP4 1P1D 16P 950PR/DT Series IN16K OUT1 1s
 
 **Model**: MiMo-V2.5-Pro
 
@@ -38,7 +38,7 @@ On the 950PR/DT Series, each card is a single die, so `--tp-size` equals the car
 
 **Deploy Mode**: PD Disaggregation
 
-**Quantization**: BF16
+**Quantization**: MXFP4
 
 **Dataset**: 16k+1
 
@@ -209,7 +209,7 @@ python -m sglang.benchmark.serving \
     --request-rate 0.3
 ```
 
-### MiMo-V2.5-Pro W4A8 1P1D 16P 950PR/DT Series IN16K OUT1 3s
+### MiMo-V2.5-Pro MXFP4 1P1D 16P 950PR/DT Series IN16K OUT1 3s
 
 **Model**: MiMo-V2.5-Pro
 
@@ -219,7 +219,7 @@ python -m sglang.benchmark.serving \
 
 **Deploy Mode**: PD Disaggregation
 
-**Quantization**: BF16
+**Quantization**: MXFP4
 
 **Dataset**: 16k+1
 
@@ -390,7 +390,7 @@ python -m sglang.benchmark.serving \
     --request-rate 1.1
 ```
 
-### MiMo-V2.5-Pro W4A8 1P1D 16P 950PR/DT Series IN16K OUT1 5s
+### MiMo-V2.5-Pro MXFP4 1P1D 16P 950PR/DT Series IN16K OUT1 5s
 
 **Model**: MiMo-V2.5-Pro
 
@@ -400,7 +400,7 @@ python -m sglang.benchmark.serving \
 
 **Deploy Mode**: PD Disaggregation
 
-**Quantization**: BF16
+**Quantization**: MXFP4
 
 **Dataset**: 16k+1
 
@@ -571,7 +571,7 @@ python -m sglang.benchmark.serving \
     --request-rate 1.25
 ```
 
-### MiMo-V2.5-Pro W4A8 1P1D 16P 950PR/DT Series IN16K OUT1K 20ms
+### MiMo-V2.5-Pro MXFP4 1P1D 16P 950PR/DT Series IN16K OUT1K 20ms
 
 **Model**: MiMo-V2.5-Pro
 
@@ -581,7 +581,7 @@ python -m sglang.benchmark.serving \
 
 **Deploy Mode**: PD Disaggregation
 
-**Quantization**: BF16
+**Quantization**: MXFP4
 
 **Dataset**: 16k+1k
 

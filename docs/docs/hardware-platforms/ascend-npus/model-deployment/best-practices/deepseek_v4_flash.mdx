@@ -7,7 +7,7 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for DeepSeek-V4-Flash on the Ascend NPU. For environment setup, model weight download, feature configuration, and deployment instructions, etc., see the [DeepSeek-V4-Flash Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4_flash).
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count for that role (the Cards column sums both roles); see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
 </Note>
 
 ### Low Latency
@@ -15,7 +15,7 @@ On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; 
 | Model | Hardware | Cards | Deploy Mode | Dataset | TPOT | TTFT | Quantization | Configuration |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | DeepSeek-V4-Flash | A3 Series Products | 16 | PD Disaggregation | 128k+1k (90% prefix cache hit rate) | 20ms | 7s | W8A8 INT8 | [Optimal Configuration](#deepseek-v4-flash-w8a8-1p1d-16p-in128k-out1k-prefix90-20ms) |
-| DeepSeek-V4-Flash | A3 Series Products | 16 | PD Disaggregation | 128k+1k (90% prefix cache hit rate) | 20ms | 7s | W8A8 INT8 | [Optimal Configuration](#deepseek-v4-flash-w8a8-1p1d-16p-in128k-out1k-prefix90-off-cp-20ms) |
+| DeepSeek-V4-Flash | A3 Series Products | 16 | PD Disaggregation (CP off) | 128k+1k (90% prefix cache hit rate) | 20ms | 7s | W8A8 INT8 | [Optimal Configuration](#deepseek-v4-flash-w8a8-1p1d-16p-in128k-out1k-prefix90-off-cp-20ms) |
 
 ### High Throughput
 
@@ -24,8 +24,6 @@ On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; 
 | DeepSeek-V4-Flash | A3 Series Products | 8 | PD Mixed | 8k+1k | 50ms | - | W8A8 INT8 | [Optimal Configuration](#deepseek-v4-flash-w8a8-8p-in8k-out1k-50ms) |
 
 ## Optimal Configuration
-
-<a id="pd-disaggregation" title="Referenced by external docs. Verify before removing."></a>
 
 <a id="single-node-pd-mixed" title="Referenced by external docs. Verify before removing."></a>
 
@@ -51,11 +49,11 @@ On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; 
 # ============================================================
 # Before running, update the following variables:
 #   MODEL_PATH: path to the model weights directory
-#   DRAFT_MODEL_PATH: path to the draft model weights directory
+#   DRAFT_MODEL_PATH: path to the draft model weights directory (same as MODEL_PATH for DSPARK self-speculation)
 # ============================================================
 
 MODEL_PATH=/path/to/model-weights
-DRAFT_MODEL_PATH=/path/to/draft-model-weights
+DRAFT_MODEL_PATH=$MODEL_PATH
 
 echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
 sysctl -w vm.swappiness=0
@@ -76,7 +74,6 @@ source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bi
 export DEEPEP_HCCL_BUFFSIZE=2500
 export DEEPEP_HYBRID_DEPLOYMENT=1
 export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
-export FORCE_DRAFT_MODEL_NON_QUANT=1
 export GLOO_SOCKET_IFNAME=lo
 export HCCL_OP_EXPANSION_MODE=AIV
 export HCCL_SOCKET_IFNAME=lo
@@ -149,6 +146,8 @@ python -m sglang.benchmark.serving \
     --request-rate inf
 ```
 
+<a id="pd-disaggregation" title="Referenced by external docs. Verify before removing."></a>
+
 ### DeepSeek-V4-Flash W8A8 1P1D 16P IN128K OUT1K PREFIX90 20ms
 
 **Model**: DeepSeek-V4-Flash
@@ -176,6 +175,7 @@ python -m sglang.benchmark.serving \
 #   D_IP: decode node IP address
 #   ASCEND_MF_STORE_URL: prefill node IP with port
 #   MODEL_PATH: path to the model weights directory
+#   DRAFT_MODEL_PATH: path to the draft model weights directory (same as MODEL_PATH for DSPARK self-speculation)
 #   HCCL_SOCKET_IFNAME: network interface name for HCCL
 #   GLOO_SOCKET_IFNAME: network interface name for Gloo
 # ============================================================
@@ -199,7 +199,6 @@ source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bi
 
 export DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ=1
 export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
-export FORCE_DRAFT_MODEL_NON_QUANT=1
 export HCCL_OP_EXPANSION_MODE=AIV
 export INF_NAN_MODE_FORCE_DISABLE=1
 export PYTHONUNBUFFERED=1
@@ -210,8 +209,6 @@ export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=1800
 export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=1800
 export SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX=1
 export SGLANG_DSPARK_ENABLE_MULTI_STREAM=0
-export SGLANG_DSPARK_QUANT_AUDIT=1
-export SGLANG_DSPARK_QUANT_AUDIT_STRICT=0
 export SGLANG_DSV4_FP4_EXPERTS=False
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_OPT_BF16_FP32_GEMM_ALGO=torch
@@ -224,7 +221,6 @@ export SGLANG_OPT_USE_TILELANG_MHC_PRE=False
 export SGLANG_RAGGED_VERIFY_MODE=static
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
-export USE_NPU_MOE_GATING_TOP_K=1
 
 P_IP=('<your prefill ip>')
 D_IP=('<your decode ip>')
@@ -232,6 +228,7 @@ D_IP=('<your decode ip>')
 export ASCEND_MF_STORE_URL="tcp://<your prefill ip>:24670"
 
 MODEL_PATH=/path/to/model-weights
+DRAFT_MODEL_PATH=$MODEL_PATH
 
 LOCAL_HOST1=`hostname -I|awk -F " " '{print$1}'`
 LOCAL_HOST2=`hostname -I|awk -F " " '{print$2}'`
@@ -289,6 +286,12 @@ do
         --json-model-override-args '{"use_index_cache":true,"index_topk_freq":2}' \
         --expert-distribution-recorder-mode stat \
         --expert-distribution-recorder-buffer-size 512 \
+        --speculative-algorithm DSPARK \
+        --speculative-draft-model-path $DRAFT_MODEL_PATH \
+        --speculative-draft-model-quantization modelslim \
+        --speculative-draft-attention-backend ascend \
+        --speculative-num-draft-tokens 6 \
+        --speculative-dspark-block-size 5 \
         --disaggregation-transfer-backend ascend
         break
     fi
@@ -306,7 +309,6 @@ do
         export GLOO_SOCKET_IFNAME=<network-interface>
         export HCCL_BUFFSIZE=200
         export HCCL_SOCKET_IFNAME=<network-interface>
-        export SGLANG_NPU_SPLIT_SHARED_EXPERT_OVERLAP=1
         export SGLANG_NPU_USE_MULTI_STREAM=1
 
         python3 -m sglang.launch_server \
@@ -335,6 +337,12 @@ do
         --cuda-graph-bs-decode 1 2 3 4 6 7 8 10 \
         --json-model-override-args '{"use_index_cache":true,"index_topk_freq":2}' \
         --tokenizer-worker-num 16 \
+        --speculative-algorithm DSPARK \
+        --speculative-draft-model-path $DRAFT_MODEL_PATH \
+        --speculative-draft-model-quantization modelslim \
+        --speculative-draft-attention-backend ascend \
+        --speculative-num-draft-tokens 6 \
+        --speculative-dspark-block-size 5 \
         --disaggregation-transfer-backend ascend
         break
     fi
@@ -361,9 +369,9 @@ sgl-router \
 
 #### Benchmark
 
-We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
-`--gsp-system-prompt-len 117965` = `round(131072 * 0.9)` is the shared prefix portion.
-`--gsp-question-len 13107` = `round(131072 * (1 - 0.9))` is the unique per-request suffix.
+The measured run used AISBench's prefix-cache mode (`repeat_rate = 0.9`, `--dp 16` client parallelism); the command below is the equivalent `bench_serving` `generated-shared-prefix` reproduction with a 90% shared prefix:
+`--gsp-system-prompt-len 117964` = `int(131072 * 0.9)` is the shared prefix portion.
+`--gsp-question-len 13107` = `int(131072 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
@@ -374,7 +382,7 @@ python -m sglang.benchmark.serving \
     --port 6688 \
     --gsp-num-groups 1 \
     --gsp-prompts-per-group 90 \
-    --gsp-system-prompt-len 117965 \
+    --gsp-system-prompt-len 117964 \
     --gsp-question-len 13107 \
     --gsp-output-len 1024 \
     --max-concurrency 54 \
@@ -390,7 +398,7 @@ python -m sglang.benchmark.serving \
 
 **Cards**: 16
 
-**Deploy Mode**: PD Disaggregation
+**Deploy Mode**: PD Disaggregation (CP off)
 
 **Quantization**: W8A8 INT8
 
@@ -409,6 +417,7 @@ python -m sglang.benchmark.serving \
 #   D_IP: decode node IP address
 #   ASCEND_MF_STORE_URL: prefill node IP with port
 #   MODEL_PATH: path to the model weights directory
+#   DRAFT_MODEL_PATH: path to the draft model weights directory (same as MODEL_PATH for DSPARK self-speculation)
 #   HCCL_SOCKET_IFNAME: network interface name for HCCL
 #   GLOO_SOCKET_IFNAME: network interface name for Gloo
 # ============================================================
@@ -432,7 +441,6 @@ source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bi
 
 export DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ=1
 export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
-export FORCE_DRAFT_MODEL_NON_QUANT=1
 export HCCL_OP_EXPANSION_MODE=AIV
 export INF_NAN_MODE_FORCE_DISABLE=1
 export PYTHONUNBUFFERED=1
@@ -443,8 +451,6 @@ export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=1800
 export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=1800
 export SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX=1
 export SGLANG_DSPARK_ENABLE_MULTI_STREAM=0
-export SGLANG_DSPARK_QUANT_AUDIT=1
-export SGLANG_DSPARK_QUANT_AUDIT_STRICT=0
 export SGLANG_DSV4_FP4_EXPERTS=False
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_OPT_BF16_FP32_GEMM_ALGO=torch
@@ -457,7 +463,6 @@ export SGLANG_OPT_USE_TILELANG_MHC_PRE=False
 export SGLANG_RAGGED_VERIFY_MODE=static
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
-export USE_NPU_MOE_GATING_TOP_K=1
 
 P_IP=('<your prefill ip>')
 D_IP=('<your decode ip>')
@@ -465,6 +470,7 @@ D_IP=('<your decode ip>')
 export ASCEND_MF_STORE_URL="tcp://<your prefill ip>:24670"
 
 MODEL_PATH=/path/to/model-weights
+DRAFT_MODEL_PATH=$MODEL_PATH
 
 LOCAL_HOST1=`hostname -I|awk -F " " '{print$1}'`
 LOCAL_HOST2=`hostname -I|awk -F " " '{print$2}'`
@@ -520,6 +526,12 @@ do
         --json-model-override-args '{"use_index_cache":true,"index_topk_freq":2}' \
         --expert-distribution-recorder-mode stat \
         --expert-distribution-recorder-buffer-size 512 \
+        --speculative-algorithm DSPARK \
+        --speculative-draft-model-path $DRAFT_MODEL_PATH \
+        --speculative-draft-model-quantization modelslim \
+        --speculative-draft-attention-backend ascend \
+        --speculative-num-draft-tokens 6 \
+        --speculative-dspark-block-size 5 \
         --disaggregation-transfer-backend ascend
         break
     fi
@@ -537,7 +549,6 @@ do
         export GLOO_SOCKET_IFNAME=<network-interface>
         export HCCL_BUFFSIZE=200
         export HCCL_SOCKET_IFNAME=<network-interface>
-        export SGLANG_NPU_SPLIT_SHARED_EXPERT_OVERLAP=1
         export SGLANG_NPU_USE_MULTI_STREAM=1
 
         python3 -m sglang.launch_server \
@@ -566,6 +577,12 @@ do
         --cuda-graph-bs-decode 1 2 3 4 6 7 8 10 \
         --json-model-override-args '{"use_index_cache":true,"index_topk_freq":2}' \
         --tokenizer-worker-num 16 \
+        --speculative-algorithm DSPARK \
+        --speculative-draft-model-path $DRAFT_MODEL_PATH \
+        --speculative-draft-model-quantization modelslim \
+        --speculative-draft-attention-backend ascend \
+        --speculative-num-draft-tokens 6 \
+        --speculative-dspark-block-size 5 \
         --disaggregation-transfer-backend ascend
         break
     fi
@@ -592,9 +609,9 @@ sgl-router \
 
 #### Benchmark
 
-We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
-`--gsp-system-prompt-len 117965` = `round(131072 * 0.9)` is the shared prefix portion.
-`--gsp-question-len 13107` = `round(131072 * (1 - 0.9))` is the unique per-request suffix.
+The measured run used AISBench's prefix-cache mode (`repeat_rate = 0.9`, `--dp 16` client parallelism); the command below is the equivalent `bench_serving` `generated-shared-prefix` reproduction with a 90% shared prefix:
+`--gsp-system-prompt-len 117964` = `int(131072 * 0.9)` is the shared prefix portion.
+`--gsp-question-len 13107` = `int(131072 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
@@ -605,7 +622,7 @@ python -m sglang.benchmark.serving \
     --port 6688 \
     --gsp-num-groups 1 \
     --gsp-prompts-per-group 90 \
-    --gsp-system-prompt-len 117965 \
+    --gsp-system-prompt-len 117964 \
     --gsp-question-len 13107 \
     --gsp-output-len 1024 \
     --max-concurrency 54 \

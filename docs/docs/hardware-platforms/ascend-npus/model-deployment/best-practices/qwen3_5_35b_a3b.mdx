@@ -72,7 +72,6 @@ export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=128
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
-export TEST_FIV_BACKEND_TRITON=1
 
 python3 -m sglang.launch_server \
     --model-path $MODEL_PATH \

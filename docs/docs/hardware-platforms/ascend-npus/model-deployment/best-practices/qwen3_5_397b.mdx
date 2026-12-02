@@ -336,8 +336,8 @@ python3 -m sglang.launch_server \
 #### Benchmark
 
 We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
-`--gsp-system-prompt-len 117965` = `round(131072 * 0.9)` is the shared prefix portion.
-`--gsp-question-len 13107` = `round(131072 * (1 - 0.9))` is the unique per-request suffix.
+`--gsp-system-prompt-len 117964` = `int(131072 * 0.9)` is the shared prefix portion.
+`--gsp-question-len 13107` = `int(131072 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
@@ -348,12 +348,13 @@ python -m sglang.benchmark.serving \
     --port 6688 \
     --gsp-num-groups 1 \
     --gsp-prompts-per-group 40 \
-    --gsp-system-prompt-len 117965 \
+    --gsp-system-prompt-len 117964 \
     --gsp-question-len 13107 \
     --gsp-output-len 1024 \
     --max-concurrency 40 \
     --num-prompts 40 \
-    --request-rate inf
+    --request-rate inf \
+    --seed 1
 ```
 
 ### Qwen3.5-397B-A17B W4A8 8P IN16K OUT1K 20ms
@@ -1110,8 +1111,8 @@ python3 -m sglang.launch_server \
 #### Benchmark
 
 We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
-`--gsp-system-prompt-len 58982` = `round(65536 * 0.9)` is the shared prefix portion.
-`--gsp-question-len 6554` = `round(65536 * (1 - 0.9))` is the unique per-request suffix.
+`--gsp-system-prompt-len 58982` = `int(65536 * 0.9)` is the shared prefix portion.
+`--gsp-question-len 6553` = `int(65536 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
@@ -1123,9 +1124,10 @@ python -m sglang.benchmark.serving \
     --gsp-num-groups 1 \
     --gsp-prompts-per-group 96 \
     --gsp-system-prompt-len 58982 \
-    --gsp-question-len 6554 \
+    --gsp-question-len 6553 \
     --gsp-output-len 1024 \
     --max-concurrency 96 \
     --num-prompts 96 \
-    --request-rate inf
+    --request-rate inf \
+    --seed 1
 ```

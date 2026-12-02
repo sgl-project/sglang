@@ -7,7 +7,7 @@ metatags:
 <Note>
 This page focuses on optimal configuration and benchmark results for GLM-5.2 on the Ascend NPU. For environment setup, model weight download, feature configuration, and deployment instructions, etc., see the [GLM-5.2 Model Tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_2).
 
-On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; with pipeline parallelism, `--tp-size` multiplied by `--pp-size` is the die count times the card count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
+On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count for that role (the Cards column sums both roles); with pipeline parallelism, `--tp-size` multiplied by `--pp-size` is the total die count; see [Ascend NPU Reference](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware) for details.
 </Note>
 
 ### High Throughput
@@ -91,7 +91,6 @@ do
     then
         echo "${P_IP[$i]}"
         export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
-        export DEEP_USE_ALLTOALL_MODE=1
         export GLOO_SOCKET_IFNAME=<network-interface>
         export HCCL_BUFFSIZE=128
         export HCCL_SOCKET_IFNAME=<network-interface>
@@ -148,7 +147,6 @@ do
         export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=40
         export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
         export SGLANG_NPU_USE_MULTI_STREAM=1
-        export SGLANG_SPEC_ENABLE_OVERLAP_REFLOW=1
         export TASK_QUEUE_ENABLE=0
 
         python3 -m sglang.launch_server \
@@ -191,7 +189,6 @@ done
 # Before running, replace the following placeholders:
 #   <your prefill ip1>, <your prefill ip2>, <your prefill ip3>: prefill node IP addresses
 #   <your decode ip>: decode node IP address
-#   /path/to/model-weights: the MODEL_PATH the workers were launched with
 # ============================================================
 
 sgl-router \

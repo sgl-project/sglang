@@ -74,12 +74,10 @@ export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=32
 export SGLANG_NPU_USE_MULTI_STREAM=0
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
-export TEST_FIV_BACKEND_TRITON=1
 
 python3 -m sglang.launch_server \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
-    --port 8964 \
     --attention-backend ascend \
     --device npu \
     --tp-size 8 \

@@ -42,14 +42,14 @@ On the A3 Series, each card has 2 dies, so `--tp-size` is twice the card count; 
 # ============================================================
 # Before running, update the following variables:
 #   MODEL_PATH: path to the model weights directory
-#   DRAFT_MODEL_PATH: path to the draft model weights directory
+#   DRAFT_MODEL_PATH: path to the draft model weights directory (same as MODEL_PATH for DSPARK self-speculation)
 #   NODE_IPS: IP addresses of each node in the cluster
 #   HCCL_SOCKET_IFNAME: network interface name for HCCL
 #   GLOO_SOCKET_IFNAME: network interface name for Gloo
 # ============================================================
 
 MODEL_PATH=/path/to/model-weights
-DRAFT_MODEL_PATH=/path/to/draft-model-weights
+DRAFT_MODEL_PATH=$MODEL_PATH
 
 NODE_IPS=('<your node1 ip>' '<your node2 ip>')
 
@@ -73,7 +73,6 @@ export ACL_DEVICE_SYNC_TIMEOUT=60
 export DEEPEP_HCCL_BUFFSIZE=2000
 export DEEPEP_HYBRID_DEPLOYMENT=1
 export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
-export FORCE_DRAFT_MODEL_NON_QUANT=1
 export GLOO_SOCKET_IFNAME=<network-interface>
 export HCCL_CONNECT_TIMEOUT=300
 export HCCL_EXEC_TIMEOUT=300
@@ -82,8 +81,6 @@ export HCCL_SOCKET_IFNAME=<network-interface>
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=128
 export SGLANG_DSPARK_ENABLE_MULTI_STREAM=0
-export SGLANG_DSPARK_QUANT_AUDIT=1
-export SGLANG_DSPARK_QUANT_AUDIT_STRICT=0
 export SGLANG_DSV4_FP4_EXPERTS=False
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_NPU_USE_MULTI_STREAM=1
@@ -152,8 +149,8 @@ done
 #### Benchmark
 
 We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
-`--gsp-system-prompt-len 117965` = `round(131072 * 0.9)` is the shared prefix portion.
-`--gsp-question-len 13107` = `round(131072 * (1 - 0.9))` is the unique per-request suffix.
+`--gsp-system-prompt-len 117964` = `int(131072 * 0.9)` is the shared prefix portion.
+`--gsp-question-len 13107` = `int(131072 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
@@ -164,10 +161,12 @@ python -m sglang.benchmark.serving \
     --port 6688 \
     --gsp-num-groups 1 \
     --gsp-prompts-per-group 32 \
-    --gsp-system-prompt-len 117965 \
+    --gsp-system-prompt-len 117964 \
     --gsp-question-len 13107 \
     --gsp-output-len 1024 \
     --max-concurrency 8 \
     --num-prompts 32 \
-    --request-rate inf
+    --request-rate inf \
+    --seed 42 \
+    --warmup-requests 16
 ```

@@ -413,8 +413,8 @@ python3 -m sglang.launch_server \
 #### Benchmark
 
 We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
-`--gsp-system-prompt-len 115200` = `round(128000 * 0.9)` is the shared prefix portion.
-`--gsp-question-len 12800` = `round(128000 * (1 - 0.9))` is the unique per-request suffix.
+`--gsp-system-prompt-len 115200` = `int(128000 * 0.9)` is the shared prefix portion.
+`--gsp-question-len 12799` = `int(128000 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
@@ -426,11 +426,12 @@ python -m sglang.benchmark.serving \
     --gsp-num-groups 1 \
     --gsp-prompts-per-group 412 \
     --gsp-system-prompt-len 115200 \
-    --gsp-question-len 12800 \
+    --gsp-question-len 12799 \
     --gsp-output-len 1000 \
     --max-concurrency 103 \
     --num-prompts 412 \
-    --request-rate inf
+    --request-rate inf \
+    --seed 1
 ```
 
 ### Qwen3.6-35B-A3B 1P IN3K5 OUT1K5 50ms
@@ -712,8 +713,8 @@ python3 -m sglang.launch_server \
 #### Benchmark
 
 We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
-`--gsp-system-prompt-len 58982` = `round(65536 * 0.9)` is the shared prefix portion.
-`--gsp-question-len 6554` = `round(65536 * (1 - 0.9))` is the unique per-request suffix.
+`--gsp-system-prompt-len 58982` = `int(65536 * 0.9)` is the shared prefix portion.
+`--gsp-question-len 6553` = `int(65536 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
@@ -725,11 +726,12 @@ python -m sglang.benchmark.serving \
     --gsp-num-groups 1 \
     --gsp-prompts-per-group 40 \
     --gsp-system-prompt-len 58982 \
-    --gsp-question-len 6554 \
+    --gsp-question-len 6553 \
     --gsp-output-len 1024 \
     --max-concurrency 40 \
     --num-prompts 40 \
-    --request-rate inf
+    --request-rate inf \
+    --seed 1
 ```
 
 ### Qwen3.6-35B-A3B 2P IN984K OUT1K 40.91ms

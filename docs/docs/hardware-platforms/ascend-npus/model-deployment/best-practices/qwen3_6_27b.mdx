@@ -313,8 +313,8 @@ python3 -m sglang.launch_server \
 #### Benchmark
 
 We tested it based on the `generated-shared-prefix` dataset with 90% cache hit (`repeat_rate = 0.9`):
-`--gsp-system-prompt-len 57600` = `round(64000 * 0.9)` is the shared prefix portion.
-`--gsp-question-len 6400` = `round(64000 * (1 - 0.9))` is the unique per-request suffix.
+`--gsp-system-prompt-len 57600` = `int(64000 * 0.9)` is the shared prefix portion.
+`--gsp-question-len 6399` = `int(64000 * (1 - 0.9))` is the unique per-request suffix.
 `--gsp-num-groups 1` keeps all requests in one prefix group for maximum cache reuse.
 
 ```bash Command
@@ -326,11 +326,13 @@ python -m sglang.benchmark.serving \
     --gsp-num-groups 1 \
     --gsp-prompts-per-group 20 \
     --gsp-system-prompt-len 57600 \
-    --gsp-question-len 6400 \
+    --gsp-question-len 6399 \
     --gsp-output-len 1000 \
     --max-concurrency 20 \
     --num-prompts 20 \
-    --request-rate inf
+    --request-rate inf \
+    --seed 1 \
+    --warmup-requests 1
 ```
 
 ### Qwen3.6-27B W8A8 1P IN3K5 OUT1K5 50ms
