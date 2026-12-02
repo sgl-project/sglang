@@ -1986,6 +1986,30 @@ class PrefillAdder:
                 else self.page_size
             )
             target_len = target_len // align * align
+        if _IS_HIP and PREFILL_TILE_BUDGET > 0 and len(self.can_run_list) > 1:
+            # Cap replacement length so the combined batch stays within the HIP tile budget.
+            other_lens = [
+                len(r.fill_ids) - r.prefix_len
+                for r in self.can_run_list
+                if r is not req
+            ]
+            metric_key = self._tile_admission_metric_key()
+            align = (
+                math.lcm(self.page_size, self.mamba_chunk_grid)
+                if self.mamba_chunk_grid > 1
+                else self.page_size
+            )
+            while target_len > old_len:
+                metrics = estimate_prefill_extend_tile_metrics(
+                    [*other_lens, int(target_len)],
+                    block_m=self.prefill_tile_block_m,
+                )
+                if int(metrics.get(metric_key) or 0) <= PREFILL_TILE_BUDGET:
+                    break
+                next_len = (target_len - 1) // align * align
+                if next_len <= old_len:
+                    return False
+                target_len = next_len
         if target_len <= old_len:
             return False
         extra = target_len - old_len

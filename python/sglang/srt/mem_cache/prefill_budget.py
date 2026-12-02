@@ -1233,11 +1233,15 @@ class ChainPrefillBudget(PrefillBudget):
     def reclaim_chunk_capacity(self, max_extra: int) -> int:
         if self.windows or max_extra <= 0:
             return 0
+        # current_offset already carries this continuation's rounding page;
+        # pass extra_tokens=-self.page_size so _chunk_cap prices only the
+        # additional FULL pages shifted into this pass.
         return self._chunk_cap(
             max_chunk_tokens=max_extra,
             chunk_limit=max_extra,
             host_hit_lengths=None,
             state_slots=0,
+            extra_tokens=-self.page_size,
             now=True,
         )
 

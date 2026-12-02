@@ -103,6 +103,9 @@ class _LimitsAdder(_Adder):
         self.can_run_list.append(req)
         return req if self.chunk_continues else None
 
+    def reclaim_chunked_req(self, req):
+        return False
+
 
 class _BatchBuilt(Exception):
     pass
