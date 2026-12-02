@@ -390,3 +390,78 @@ HIP mHC boundary.
 
 Mega-mHC replaces the fused HIP mHC boundary on prefill steps only. Decode and
 verify steps keep the fused boundary, with or without `--enable-amd-monokernel`.
+
+### 3.8 Single-node PD disaggregation on MI355X
+
+For high-concurrency, long-context agentic serving, run two TP2 prefill workers and one TP4 decode worker on an eight-GPU MI355X host. Each worker uses attention DP and MoE EP across its own GPUs. HiCache runs on prefill at a host-to-device KV ratio of 1.5. The router keeps each conversation on the same prefill worker and assigns new sessions round robin.
+
+Use a ROCm 10 SGLang build that includes the [Engram GTT allocator](https://github.com/sgl-project/sglang/pull/54588), the [SGLang AMD GEM pool](https://github.com/sgl-project/sglang/pull/50938), and the [matching Mooncake allocator](https://github.com/kvcache-ai/Mooncake/pull/5584). The host needs enough GTT and DRAM for the Engram tables and HiCache pools. Expose the ROCm and RDMA devices to the container and use `--cap-add IPC_LOCK` and `--ulimit memlock=-1`. Keep the three workers in a shared host PID namespace.
+
+In the worker shell, set `MODEL_PATH` to the local DeepSeek-V4.1-Flash checkpoint and `PD_IB_DEVICE` to the RDMA interface visible in the container. Run the following commands in that shell.
+
+```bash
+export MODEL_PATH=/models/DeepSeek-V4.1-Flash
+export PD_IB_DEVICE=ionic_2
+MODEL_ID=deepseek-ai/DeepSeek-V4.1-Flash
+
+export HSA_NO_SCRATCH_RECLAIM=1 HSA_USERPTR_FOR_PAGED_MEM=0 SGLANG_ENGRAM_HOST_GTT=1
+export MC_GID_INDEX=1 MC_MAX_MR_SIZE=1073741824 MC_IB_TIMEOUT=18
+export MC_RDMA_NOTIFY_ENABLED=0 MC_DISABLE_HIP=1 MC_HIP_KFD_PIN_FIX=0
+export MOONCAKE_DISABLE_HIP_DMABUF=0 SGLANG_MOONCAKE_CUSTOM_MEM_POOL=AMD_GEM
+export SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK=1
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=3600 SGLANG_DISAGGREGATION_WAITING_TIMEOUT=3600
+export SGLANG_DEFAULT_THINKING=1 SGLANG_DSV41_REASONING_EFFORT=high
+export SGLANG_TIMEOUT_KEEP_ALIVE=900
+export SGLANG_USE_AITER=1 TRITON_HIP_USE_ASYNC_COPY=0 ROCM_QUICK_REDUCE_QUANTIZATION=INT8
+export SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL=true SGLANG_HIP_FP4_INDEXER_ROWGROUP=1
+export TORCH_BLAS_PREFER_HIPBLASLT=1 GPU_MAX_HW_QUEUES=5 SGLANG_SHARED_EXPERT_TP1=1
+export SGLANG_DP_SHARED_EXPERT_LOCAL=1 SGLANG_DP_USE_GATHERV=1 SGLANG_DP_USE_REDUCE_SCATTER=1
+export SGLANG_AITER_CAPTURE_COPY_IN=1 SGLANG_HIP_DSV41_INDEX_K_PAGE8=1
+
+common=(
+  --model-path "$MODEL_PATH" --served-model-name "$MODEL_ID" --host 0.0.0.0
+  --trust-remote-code --speculative-algorithm DSPARK --speculative-dspark-block-size 5
+  --enforce-shared-experts-fusion --fp8-gemm-backend aiter --cuda-graph-backend-prefill disabled
+  --reasoning-parser auto --tool-call-parser auto --tokenizer-backend fastokens --tokenizer-worker-num 2
+  --image-processor-backend pil --watchdog-timeout 3600 --enable-metrics
+  --engram-config '{"placement":"cpu"}' --enable-decoder-swa-bounded-replay
+  --disaggregation-transfer-backend mooncake --disaggregation-ib-device "$PD_IB_DEVICE"
+  --enable-dp-lm-head --enable-dp-attention-local-control-broadcast
+  --load-balance-method follow_bootstrap_room
+)
+
+launch_prefill() {
+  ROCR_VISIBLE_DEVICES="$1" python3 -m sglang.launch_server "${common[@]}" \
+    --disaggregation-mode prefill --port "$2" --nccl-port "$3" \
+    --disaggregation-bootstrap-port "$4" --engine-info-bootstrap-port "$5" \
+    --kv-events-config "{\"publisher\":\"zmq\",\"topic\":\"kv-events\",\"endpoint\":\"tcp://*:$6\"}" \
+    --load-publish-endpoint auto \
+    --tensor-parallel-size 2 --attn-dp-size 2 --expert-parallel-size 2 \
+    --mem-fraction-static 0.85 --chunked-prefill-size 32768 --swa-prefix-tails 2048 \
+    --schedule-policy shortest-prefill-first --max-running-requests 512 \
+    --cuda-graph-max-bs-decode 128 --enable-hierarchical-cache --hicache-ratio 1.5
+}
+
+launch_prefill 0,1 6100 17500 28998 26789 5557 &
+launch_prefill 2,3 6300 17700 29000 26791 5561 &
+ROCR_VISIBLE_DEVICES=4,5,6,7 python3 -m sglang.launch_server "${common[@]}" \
+  --disaggregation-mode decode --port 6200 --nccl-port 17600 \
+  --engine-info-bootstrap-port 26790 \
+  --tensor-parallel-size 4 --attn-dp-size 4 --expert-parallel-size 4 \
+  --mem-fraction-static 0.84 --swa-prefix-tails 0 --max-running-requests 1024 \
+  --cuda-graph-max-bs-decode 256 &
+wait
+```
+
+Once all three worker `/health` endpoints are ready, start the Rust router in another shell using the same checkpoint path. Send a stable `X-SMG-Routing-Key` for every turn of a conversation.
+
+```bash
+export MODEL_PATH=/models/DeepSeek-V4.1-Flash
+SGLANG_DEFAULT_THINKING=1 SGLANG_DSV41_REASONING_EFFORT=high \
+sgl-router --host 0.0.0.0 --port 8000 \
+  --model-id deepseek-ai/DeepSeek-V4.1-Flash --tokenizer-path "$MODEL_PATH/tokenizer.json" \
+  --worker-urls http://127.0.0.1:6100 http://127.0.0.1:6300 http://127.0.0.1:6200 \
+  --policy sticky --sticky-fallback-policy round_robin --sticky-idle-secs 3600 \
+  --routing-key-header x-smg-routing-key --decode-policy power_of_two --dp-aware \
+  --request-timeout-secs 14400 --stream-idle-timeout-secs 14400 --stale-request-timeout-secs 14400
+```
