@@ -3820,7 +3820,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ) -> None:
         room = notification.room
         if room_active:
-            self.update_status(room, KVPoll.Failed)
+            self._mark_aborted_by_decode(room)
 
         ack_target = notification.deferred_ack_target()
         if ack_target is None:
@@ -3839,7 +3839,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ) -> None:
         room = notification.room
         if room_active:
-            self.update_status(room, KVPoll.Failed)
+            self._mark_aborted_by_decode(room)
             logger.debug(
                 "Received abort notification for room %s, marked as Failed", room
             )
