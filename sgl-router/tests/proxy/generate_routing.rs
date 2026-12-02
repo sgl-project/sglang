@@ -170,6 +170,98 @@ async fn pd_generate_prepends_prompt_routed_experts() {
 }
 
 #[tokio::test]
+async fn pd_generate_routed_experts_follow_final_output() {
+    let prompt_rows: Vec<u8> = (0_i32..10).flat_map(i32::to_le_bytes).collect();
+    let prefill = MockWorker::start_returning_error(
+        StatusCode::OK,
+        json!({"meta_info": {
+            "prompt_tokens": 5, "completion_tokens": 1,
+            "routed_experts": BASE64_STANDARD.encode(&prompt_rows)
+        }}),
+    )
+    .await;
+    for (reason, completion, output_ids, generated) in [
+        ("abort", 3, vec![6, 7, 8], vec![10_i32, 11, 12, 13]),
+        ("abort", 0, vec![], vec![]),
+        ("length", 0, vec![], vec![]),
+    ] {
+        let decode_rows: Vec<u8> = generated.into_iter().flat_map(i32::to_le_bytes).collect();
+        let decode = MockWorker::start_returning_error(
+            StatusCode::OK,
+            json!({
+                "output_ids": output_ids, "meta_info": {
+                    "prompt_tokens": 5, "completion_tokens": completion,
+                    "finish_reason": {"type": reason},
+                    "routed_experts": BASE64_STANDARD.encode(&decode_rows)
+                }
+            }),
+        )
+        .await;
+        let app = radix_router(
+            &[
+                (&prefill, WorkerMode::Prefill),
+                (&decode, WorkerMode::Decode),
+            ],
+            HashTree::new(),
+        );
+        let res = send(
+            &app,
+            "POST",
+            &json!({"input_ids": [1, 2, 3, 4, 5],
+                "sampling_params": {"max_new_tokens": completion}, "return_routed_experts": true
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
+        let rows = BASE64_STANDARD
+            .decode(response["meta_info"]["routed_experts"].as_str().unwrap())
+            .unwrap();
+        let expected = if reason == "abort" && completion == 0 {
+            vec![]
+        } else if completion == 0 {
+            prompt_rows[..32].to_vec()
+        } else {
+            [&prompt_rows[..], &decode_rows[..]].concat()
+        };
+        assert_eq!(rows, expected);
+        if reason != "abort" || completion > 0 {
+            assert_eq!(rows.len() / 8, 5 + completion - 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn pd_generate_decode_rejection_does_not_wait_for_metadata() {
+    let prefill = MockWorker::start_hanging(std::time::Duration::from_secs(10)).await;
+    let error = json!({"error": "duplicate rid"});
+    let decode = MockWorker::start_returning_error(StatusCode::BAD_REQUEST, error.clone()).await;
+    let app = radix_router(
+        &[
+            (&prefill, WorkerMode::Prefill),
+            (&decode, WorkerMode::Decode),
+        ],
+        HashTree::new(),
+    );
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        send(
+            &app,
+            "POST",
+            &json!({
+                "input_ids": [1, 2, 3], "rid": "duplicate", "return_routed_experts": true,
+                "return_logprob": true
+            }),
+        ),
+    )
+    .await
+    .expect("decode rejection must precede the five-second prefill timeout");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let response: Value = serde_json::from_slice(&collect_body(res.into_body()).await).unwrap();
+    assert_eq!(response, error);
+}
+
+#[tokio::test]
 async fn pd_generate_merges_routed_experts_for_each_sample() {
     let sample =
         |rows: &[u8]| json!({"meta_info": {"routed_experts": BASE64_STANDARD.encode(rows)}});
