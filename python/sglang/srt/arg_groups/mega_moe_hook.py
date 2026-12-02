@@ -18,7 +18,7 @@ from sglang.srt.runtime_context import (
     get_platform,
     num_dp_ranks_of,
 )
-from sglang.srt.utils.common import ceil_align, parse_connector_type
+from sglang.srt.utils.common import ceil_align, ceil_div, parse_connector_type
 
 logger = logging.getLogger(__name__)
 
@@ -178,15 +178,19 @@ def validate_flydsl_decode_capacity(server_args: ServerArgs) -> None:
 
 def validate_flydsl_prefill_capacity(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
-    # Under prefill CP the gate counts each CP rank's local rows; not bounded here.
-    if cfg.disaggregation_mode == "decode" or cfg.enable_prefill_cp:
-        return
-    if cfg.chunked_prefill_size is None or cfg.chunked_prefill_size <= 0:
-        raise ValueError(
-            "MegaMoE on ROCm requires chunked prefill to be enabled. Set "
-            "--chunked-prefill-size to a positive value."
-        )
-    prefill_tokens = cfg.chunked_prefill_size
+    prefill_tokens = 0
+    if cfg.disaggregation_mode != "decode":
+        if cfg.chunked_prefill_size is None or cfg.chunked_prefill_size <= 0:
+            raise ValueError(
+                "MegaMoE on ROCm requires chunked prefill to be enabled. Set "
+                "--chunked-prefill-size to a positive value."
+            )
+        prefill_tokens = cfg.chunked_prefill_size
+        if cfg.enable_prefill_cp:
+            # The gate counts the rows of one CP rank's interleave shard, which
+            # is padded to a multiple of the CP size.
+            cp_size = cfg.attn_cp_size
+            prefill_tokens = ceil_align(ceil_div(prefill_tokens, cp_size), cp_size)
     graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
     if graph is not None and graph.backend != Backend.DISABLED:
         # Prefill graph capture and replay skip the per-batch MegaMoE gate.
@@ -198,8 +202,9 @@ def validate_flydsl_prefill_capacity(server_args: ServerArgs) -> None:
             "MegaMoE on ROCm cannot run a prefill forward larger than "
             "SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR x attention TP size = "
             f"{mtpr} x {attn_tp_size} = {mtpr * attn_tp_size} tokens, but "
-            "--chunked-prefill-size or a prefill CUDA graph size allows "
-            f"{prefill_tokens}. Lower them or raise the env var."
+            "--chunked-prefill-size (per CP rank under prefill CP) or a prefill "
+            f"CUDA graph size allows {prefill_tokens}. Lower them or raise the "
+            "env var."
         )
 
 

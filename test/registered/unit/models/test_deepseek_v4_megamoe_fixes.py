@@ -105,11 +105,11 @@ def startup(monkeypatch):
     monkeypatch.setenv("SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR", "8192")
     monkeypatch.setattr(hook, "get_platform", lambda: SimpleNamespace(is_hip=True))
 
-    def run(chunk, dp=1, graph=Backend.DISABLED, graph_max_bs=None):
+    def run(chunk, dp=1, cp=1, mode="null", graph=Backend.DISABLED, graph_max_bs=None):
         cfg = SimpleNamespace(
             moe_a2a_backend="megamoe",
-            disaggregation_mode="null",
-            enable_prefill_cp=False,
+            disaggregation_mode=mode,
+            enable_prefill_cp=cp > 1,
             chunked_prefill_size=chunk,
             cuda_graph_config=SimpleNamespace(
                 prefill=SimpleNamespace(
@@ -118,7 +118,7 @@ def startup(monkeypatch):
             ),
             tp_size=4,
             attn_dp_size=dp,
-            attn_cp_size=1,
+            attn_cp_size=cp,
             ep_size=4,
             moe_dp_size=1,
             dcp_size=1,
@@ -135,6 +135,10 @@ def startup(monkeypatch):
         dict(chunk=32768),  # 8192 per attention TP rank = MTPR
         dict(chunk=16384, dp=2),  # per DP rank, attention TP 2
         dict(chunk=16384, graph_max_bs=65536),  # graphs off: not captured
+        dict(chunk=16384, cp=4),  # 4096 rows per CP rank
+        dict(chunk=32768, cp=4),  # 8192 rows per CP rank = MTPR
+        dict(chunk=65536, mode="decode"),  # a decode worker runs no chunk
+        dict(chunk=65536, mode="decode", graph=Backend.BREAKABLE, graph_max_bs=32768),
     ],
 )
 def test_startup_accepts_prefill_within_mtpr_per_rank(startup, kwargs):
@@ -150,6 +154,11 @@ def test_startup_accepts_prefill_within_mtpr_per_rank(startup, kwargs):
         dict(chunk=16385, dp=2),
         # Capture: the gate is always true, so MegaMoE gets 8193 rows per rank.
         dict(chunk=16384, graph=Backend.BREAKABLE, graph_max_bs=32769),
+        # Prefill CP: the gate counts the rows of one CP rank's shard.
+        dict(chunk=65536, cp=4),
+        dict(chunk=32769, cp=4),
+        # A decode worker with an explicit prefill graph backend still captures.
+        dict(chunk=16384, mode="decode", graph=Backend.BREAKABLE, graph_max_bs=32769),
     ],
 )
 def test_startup_rejects_prefill_above_mtpr_per_rank(startup, kwargs):
