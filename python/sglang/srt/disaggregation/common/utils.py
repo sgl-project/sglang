@@ -176,6 +176,94 @@ class DCPTokenTransferPlan:
         )
 
 
+def dcp_dual_peer_mode(src_dcp_size: int, dst_dcp_size: int) -> bool:
+    """Whether a DCP-sharded prefill feeds a wider DCP decode (s -> n, s | n).
+
+    Under token-interleaved DCP, token t lives on rank t % dcp. A decode rank r
+    of DCP n then finds its MLA latent KV and DSA index-K rows on prefill DCP
+    rank r % s, while its head-sharded linear-attention (KDA/Mamba) state is a
+    slice of prefill TP rank r // (n / s). The two coincide only for some ranks,
+    so each decode rank pulls from two prefill peers ("dual peer").
+    """
+    return (
+        src_dcp_size > 1
+        and dst_dcp_size > src_dcp_size
+        and dst_dcp_size % src_dcp_size == 0
+    )
+
+
+def dcp_dual_peer_ranks(
+    *,
+    src_attn_tp_size: int,
+    src_dcp_size: int,
+    dst_attn_tp_size: int,
+    dst_dcp_size: int,
+    dst_tp_rank: int,
+    dst_dcp_rank: int,
+) -> Tuple[int, int]:
+    """(KV peer, state peer): the prefill attention-TP ranks one decode rank
+    pulls its DCP-owned KV and its TP-sharded state from.
+
+    Both sides must run DCP over their whole attention-TP group (dcp == attn
+    TP), so a DCP rank is an attention-TP rank on each side.
+    """
+    if not dcp_dual_peer_mode(src_dcp_size, dst_dcp_size):
+        raise ValueError(
+            f"PD DCP dual-peer relayout needs s | n with 1 < s < n, got "
+            f"{src_dcp_size} -> {dst_dcp_size}"
+        )
+    if src_dcp_size != src_attn_tp_size or dst_dcp_size != dst_attn_tp_size:
+        raise ValueError(
+            "PD DCP dual-peer relayout needs DCP over the whole attention-TP "
+            f"group on both sides, got prefill tp={src_attn_tp_size} "
+            f"dcp={src_dcp_size}, decode tp={dst_attn_tp_size} dcp={dst_dcp_size}"
+        )
+    local_tp_rank = dst_tp_rank % dst_attn_tp_size
+    if dst_dcp_rank != local_tp_rank:
+        raise ValueError(
+            "PD DCP dual-peer relayout needs decode DCP rank == attention-TP "
+            f"rank, got dcp_rank={dst_dcp_rank}, tp_rank={local_tp_rank}"
+        )
+    kv_peer = dst_dcp_rank % src_dcp_size
+    state_peer = local_tp_rank // (dst_attn_tp_size // src_attn_tp_size)
+    return kv_peer, state_peer
+
+
+def dcp_dual_peer_registrants(
+    *,
+    src_attn_tp_size: int,
+    src_dcp_size: int,
+    dst_attn_tp_size: int,
+    dst_dcp_size: int,
+    src_tp_rank: int,
+) -> List[int]:
+    """Decode attention-TP ranks that register with prefill rank
+    ``src_tp_rank`` for one request: its KV takers plus its state takers."""
+    return [
+        r
+        for r in range(dst_attn_tp_size)
+        if src_tp_rank
+        in dcp_dual_peer_ranks(
+            src_attn_tp_size=src_attn_tp_size,
+            src_dcp_size=src_dcp_size,
+            dst_attn_tp_size=dst_attn_tp_size,
+            dst_dcp_size=dst_dcp_size,
+            dst_tp_rank=r,
+            dst_dcp_rank=r,
+        )
+    ]
+
+
+def _dcp_local_token_count(
+    num_tokens: int, src_dcp_size: int, src_dcp_rank: int
+) -> int:
+    """Tokens of a run of ``num_tokens`` starting at a multiple of
+    ``src_dcp_size`` that DCP rank ``src_dcp_rank`` owns (t % s == rank)."""
+    if num_tokens <= src_dcp_rank:
+        return 0
+    return (num_tokens - src_dcp_rank + src_dcp_size - 1) // src_dcp_size
+
+
 def build_dcp_token_transfer_plan(
     src_page_indices: npt.NDArray[np.int32],
     dst_page_indices: npt.NDArray[np.int32],
@@ -187,7 +275,48 @@ def build_dcp_token_transfer_plan(
     decode_prefix_len: int = 0,
     num_kv_tokens: Optional[int] = None,
     draft_rows_collapsed: bool = False,
+    src_dcp_size: int = 1,
+    src_dcp_rank: int = 0,
 ) -> DCPTokenTransferPlan:
+    """Token rows one decode DCP rank takes from one prefill rank.
+
+    ``src_page_indices`` are this prefill rank's pages of the chunk, each
+    ``physical_page_size`` of its local tokens. With a DCP-s prefill
+    (``src_dcp_size`` > 1) the local stream holds global tokens t with
+    t % s == src_dcp_rank, starting at a multiple of s, and ``num_kv_tokens``
+    counts global tokens. Decode rank r (r % s == src_dcp_rank) takes every
+    (n / s)-th local token from local offset r // s, which is the DCP-1 plan
+    over the local stream with DCP n / s and rank r // s.
+    """
+    if src_dcp_size > 1:
+        if dcp_size % src_dcp_size != 0 or dcp_size <= src_dcp_size:
+            raise ValueError(
+                f"PD DCP relayout needs s | n with s < n, got {src_dcp_size} -> "
+                f"{dcp_size}"
+            )
+        if dcp_rank % src_dcp_size != src_dcp_rank:
+            raise ValueError(
+                f"Decode DCP rank {dcp_rank} owns no tokens of prefill DCP rank "
+                f"{src_dcp_rank} (DCP {src_dcp_size} -> {dcp_size})"
+            )
+        if decode_prefix_len % (physical_page_size * dcp_size) != 0:
+            raise ValueError(
+                "PD DCP transfer requires decode_prefix_len to align to the virtual "
+                f"DCP page size ({physical_page_size * dcp_size}), got "
+                f"{decode_prefix_len}"
+            )
+        if num_kv_tokens is not None:
+            num_kv_tokens = _dcp_local_token_count(
+                num_kv_tokens, src_dcp_size, src_dcp_rank
+            )
+        # Draft rows here are only correct when they follow the target's DCP
+        # split (collapsed); the prefill rejects other draft layouts at
+        # registration (CommonKVManager._check_dcp_dual_peer_registration).
+        dcp_size, dcp_rank, decode_prefix_len = (
+            dcp_size // src_dcp_size,
+            dcp_rank // src_dcp_size,
+            decode_prefix_len // src_dcp_size,
+        )
     src_pages = np.asarray(src_page_indices, dtype=np.int64)
     dst_pages = np.asarray(dst_page_indices, dtype=np.int64)
     virtual_page_size = physical_page_size * dcp_size

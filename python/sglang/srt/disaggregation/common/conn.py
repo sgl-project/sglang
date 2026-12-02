@@ -42,6 +42,11 @@ from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
     DeferredBootstrap,
 )
+from sglang.srt.disaggregation.common.utils import (
+    dcp_dual_peer_mode,
+    dcp_dual_peer_ranks,
+    dcp_dual_peer_registrants,
+)
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
@@ -149,6 +154,9 @@ class PrefillServerInfo:
     # Each prefill shard-group rank owns a subset of logical KV pages.
     enable_kv_cache_sharding: bool = False
     stores_to_linker: bool = False
+    # Decode context-parallel size of the prefill's attention; 1 when the
+    # prefill predates the field or runs without DCP.
+    attn_dcp_size: int = 1
 
     # PD true-retraction rebootstrap: the prefill's HTTP API port. The decode
     # already knows the prefill host (the bootstrap_addr host), so it can POST
@@ -163,9 +171,13 @@ class PrefillServerInfo:
     target_pp_ranks: Optional[List[int]] = None
     required_dst_info_num: Optional[int] = None
     required_prefill_response_num: Optional[int] = None
+    # DCP s -> n relayout (see dcp_dual_peer_mode): the number of decode ranks
+    # each target prefill TP rank waits for, by that rank; None otherwise.
+    required_dst_info_nums: Optional[Dict[int, int]] = None
 
     def __post_init__(self):
         self.attn_tp_size = int(self.attn_tp_size)
+        self.attn_dcp_size = int(self.attn_dcp_size or 1)
         self.attn_cp_size = int(self.attn_cp_size)
         self.dp_size = int(self.dp_size)
         self.pp_size = int(self.pp_size)
@@ -314,6 +326,9 @@ class SendRecord:
 
 class CommonKVManager(BaseKVManager):
     defer_decode_allocation: bool = False
+    # Whether the backend's sender honours the dual-peer roles of
+    # _dcp_dual_peer_roles and the source-DCP relayout (DCP s -> n, s > 1).
+    supports_dcp_dual_peer: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
     _status_lock = threading.Lock()
@@ -665,9 +680,66 @@ class CommonKVManager(BaseKVManager):
         ):
             return True
 
+        if (
+            self.supports_dcp_dual_peer
+            and dcp_dual_peer_mode(self.dcp_size, dst_dcp_size)
+            and (self.is_mla_backend or self.is_hybrid_mla_backend)
+        ):
+            # DCP s -> n (s | n): this rank's local token stream is relaid onto
+            # the n / s decode ranks r with r % s == self.dcp_rank; the rest of
+            # its registrants only take TP-sharded state from it.
+            if self.dcp_size != self.attn_tp_size:
+                raise RuntimeError(
+                    "PD DCP s -> n relayout needs the prefill DCP to span its "
+                    f"attention TP group, got dcp={self.dcp_size} "
+                    f"attn_tp={self.attn_tp_size}"
+                )
+            return True
+
         raise RuntimeError(
             f"Unsupported PD DCP topology: {self.dcp_size} -> {dst_dcp_size}"
         )
+
+    def _dcp_dual_peer_roles(
+        self,
+        *,
+        dst_attn_tp_size: int,
+        dst_dcp_size: int,
+        dst_tp_rank: int,
+        dst_dcp_rank: int,
+    ) -> Tuple[bool, bool]:
+        """(sends KV, sends state + aux) to one decode rank.
+
+        Both are True except under a DCP s -> n dual-peer relayout, where this
+        prefill rank sends the MLA latent / DSA index-K rows only to the decode
+        ranks whose tokens it owns, and the linear-attention state, replicated
+        request state (draft ring, request rows) and aux only to the decode
+        ranks whose TP head shard it holds.
+        """
+        if not dcp_dual_peer_mode(self.dcp_size, dst_dcp_size):
+            return True, True
+        kv_peer, state_peer = dcp_dual_peer_ranks(
+            src_attn_tp_size=self.attn_tp_size,
+            src_dcp_size=self.dcp_size,
+            dst_attn_tp_size=dst_attn_tp_size,
+            dst_dcp_size=dst_dcp_size,
+            dst_tp_rank=dst_tp_rank,
+            dst_dcp_rank=dst_dcp_rank,
+        )
+        local_tp_rank = self.kv_args.engine_rank % self.attn_tp_size
+        return kv_peer == local_tp_rank, state_peer == local_tp_rank
+
+    def _check_dcp_dual_peer_registration(
+        self, dst_draft_rows_dcp_collapsed: bool
+    ) -> None:
+        """Reject the dual-peer layouts this relayout does not cover."""
+        num_draft = self.kv_args.num_draft_entries
+        if num_draft and not dst_draft_rows_dcp_collapsed:
+            raise RuntimeError(
+                "PD DCP s -> n relayout supports draft KV entries only when the "
+                "decode draft rows follow the target DCP split; use the DFLASH "
+                f"draft KV ring (got {num_draft} replicated draft entries)"
+            )
 
     def prepare_dcp_token_item_lens(
         self,
@@ -718,7 +790,9 @@ class CommonKVManager(BaseKVManager):
         from sglang.srt.disaggregation.common.dcp_pack import init_dcp_pack_buffers
 
         max_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
-        max_tokens = ceil_align(max_tokens, self.kv_args.page_size)
+        # Transfer segments are this many tokens, so keep them on whole
+        # allocator pages, which a DCP prefill widens to page_size * dcp.
+        max_tokens = ceil_align(max_tokens, self.kv_args.page_size * self.dcp_size)
         self._dcp_pack_buffers = init_dcp_pack_buffers(
             self._register_staging_memory,
             self.kv_args,
@@ -1782,11 +1856,73 @@ class CommonKVManager(BaseKVManager):
         logger.debug(f"Prefill parallel info for [{bootstrap_addr}]: {info}")
         return True
 
+    def _resolve_dcp_dual_peer_mapping(
+        self, info: PrefillServerInfo
+    ) -> Tuple[int, Dict[int, int]]:
+        """Decode side of a DCP s -> n relayout: this rank's state peer, and
+        its KV peer and state peer each mapped to the number of decode ranks
+        that register with that prefill rank.
+
+        The token rows (MLA latent, DSA index-K) of this rank sit on prefill
+        DCP rank dcp_rank % s, its KDA/Mamba head slice on prefill TP rank
+        tp_rank // (n / s). It registers with both, each sends its part, and
+        the request completes when both report.
+        """
+        if not self.supports_dcp_dual_peer:
+            raise RuntimeError(
+                f"Unsupported PD DCP topology for {type(self).__name__}: "
+                f"{info.attn_dcp_size} -> {self.dcp_size}"
+            )
+        if self.attn_tp_size % info.attn_tp_size != 0:
+            raise RuntimeError(
+                "PD DCP s -> n relayout needs the decode attention TP to be a "
+                f"multiple of the prefill's, got prefill={info.attn_tp_size} "
+                f"decode={self.attn_tp_size}"
+            )
+        peer_args = dict(
+            src_attn_tp_size=info.attn_tp_size,
+            src_dcp_size=info.attn_dcp_size,
+            dst_attn_tp_size=self.attn_tp_size,
+            dst_dcp_size=self.dcp_size,
+        )
+        kv_peer, state_peer = dcp_dual_peer_ranks(
+            **peer_args,
+            dst_tp_rank=self.kv_args.engine_rank,
+            dst_dcp_rank=self.dcp_rank,
+        )
+        dst_info_nums = {
+            peer: len(dcp_dual_peer_registrants(**peer_args, src_tp_rank=peer))
+            for peer in (kv_peer, state_peer)
+        }
+        logger.info(
+            "PD DCP dual-peer relayout: prefill TP%d/DCP%d -> decode TP%d/DCP%d; "
+            "decode rank %d (dcp %d) takes KV from prefill rank %d and state "
+            "from prefill rank %d (registrants per peer: %s)",
+            info.attn_tp_size,
+            info.attn_dcp_size,
+            self.attn_tp_size,
+            self.dcp_size,
+            self.kv_args.engine_rank,
+            self.dcp_rank,
+            kv_peer,
+            state_peer,
+            dst_info_nums,
+        )
+        return state_peer, dst_info_nums
+
     def _resolve_rank_mapping(self, info: PrefillServerInfo) -> None:
         """Compute TP/CP/PP rank mapping and store on the PrefillServerInfo object.
         Deterministic for a given (bootstrap_addr, decode engine) pair."""
+        info.required_dst_info_nums = None
         # TP rank mapping
-        if info.attn_cp_size == 1 and info.enable_kv_cache_sharding:
+        if dcp_dual_peer_mode(info.attn_dcp_size, self.dcp_size):
+            target_tp_rank, info.required_dst_info_nums = (
+                self._resolve_dcp_dual_peer_mapping(info)
+            )
+            target_tp_ranks = sorted(info.required_dst_info_nums)
+            required_dst_info_num = info.required_dst_info_nums[target_tp_rank]
+            required_prefill_response_num = len(target_tp_ranks)
+        elif info.attn_cp_size == 1 and info.enable_kv_cache_sharding:
             # KV pages striped over the registered TP ranks (MLA attn-TP, or CP-TP
             # group sharing's CP ranks): pull from all (None marks every real sender).
             assert self.attn_tp_size == info.attn_tp_size, (
@@ -1951,6 +2087,9 @@ class CommonKVManager(BaseKVManager):
             "enable_dsa_cache_layer_split": get_parallel().enable_dsa_cache_layer_split,
             "enable_kv_cache_sharding": get_parallel().enable_kv_cache_sharding,
             "stores_to_linker": get_memory().enable_unified_cache_external_linker,
+            # DCP width of this prefill's attention; a wider-DCP decode pairs
+            # its ranks with two prefill peers (dcp_dual_peer_ranks).
+            "attn_dcp_size": self.dcp_size,
             # Self-register the HTTP API port so the decode can derive the PD
             # retract rebootstrap /generate URL from bootstrap info instead of a
             # router-injected pd_rebootstrap_prefill_url.
@@ -2905,6 +3044,8 @@ class CommonKVReceiver(BaseKVReceiver):
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
     _lifecycle_lock = nullcontext()
+    # Fan-in of each prefill peer under a DCP s -> n relayout; None otherwise.
+    required_dst_info_nums: Optional[Dict[int, int]] = None
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -2969,6 +3110,8 @@ class CommonKVReceiver(BaseKVReceiver):
             )
         elif policy == "prefill_complete" and info.attn_cp_size != 1:
             reason = "prefill_complete requires peer attention CP1"
+        elif policy == "prefill_complete" and info.required_dst_info_nums is not None:
+            reason = "prefill_complete does not support a DCP s -> n relayout"
         elif policy == "prefill_complete" and info.required_prefill_response_num != (
             len(info.target_tp_ranks) * len(info.target_pp_ranks)
         ):
@@ -2987,6 +3130,7 @@ class CommonKVReceiver(BaseKVReceiver):
         self.target_cp_ranks = self.prefill_info.target_cp_ranks
         self.target_pp_ranks = self.prefill_info.target_pp_ranks
         self.required_dst_info_num = self.prefill_info.required_dst_info_num
+        self.required_dst_info_nums = self.prefill_info.required_dst_info_nums
         self.required_prefill_response_num = (
             self.prefill_info.required_prefill_response_num
         )
@@ -3074,7 +3218,12 @@ class CommonKVReceiver(BaseKVReceiver):
                             target_pp_rank,
                         )
                         if bootstrap_info is not None:
-                            if self.kv_mgr.is_mla_backend:
+                            if self.required_dst_info_nums is not None:
+                                # DCP s -> n: both peers send real parts, and
+                                # send_metadata needs each peer's fan-in.
+                                bootstrap_info["target_tp_rank"] = target_tp_rank
+                                bootstrap_info["is_dummy"] = False
+                            elif self.kv_mgr.is_mla_backend:
                                 # For MLA: target_tp_rank is the selected real rank, others are dummy ranks
                                 bootstrap_info["is_dummy"] = not bool(
                                     target_tp_rank == self.target_tp_rank
@@ -3307,9 +3456,14 @@ class CommonKVReceiver(BaseKVReceiver):
             )
 
         for bootstrap_info in self.bootstrap_infos:
+            required_dst_info_num = self.required_dst_info_num
+            if self.required_dst_info_nums is not None:
+                required_dst_info_num = self.required_dst_info_nums[
+                    bootstrap_info["target_tp_rank"]
+                ]
             message = self.kv_mgr.build_receiver_metadata_message(
                 bootstrap_room=self.bootstrap_room,
-                required_dst_info_num=self.required_dst_info_num,
+                required_dst_info_num=required_dst_info_num,
                 kv_indices=kv_indices,
                 aux_index=aux_index,
                 state_indices=state_indices,
@@ -3469,6 +3623,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         self.pp_size = None
         self.attn_tp_size = None
         self.attn_cp_size = None
+        self.attn_dcp_size: Optional[int] = None
         self.dp_size = None
         self.page_size = None
         self.kv_cache_dtype: Optional[str] = None
@@ -3611,6 +3766,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         if self.attn_cp_size is None:
             self.attn_cp_size = attn_cp_size
 
+        if self.attn_dcp_size is None:
+            self.attn_dcp_size = int(data.get("attn_dcp_size", 1))
+
         if self.dp_size is None:
             self.dp_size = attn_dp_size if system_dp_size == 1 else system_dp_size
 
@@ -3721,6 +3879,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 stores_to_linker=bool(self.stores_to_linker),
                 prefill_http_port=self.prefill_http_port,
                 decode_allocation_policy=self.decode_allocation_policy,
+                attn_dcp_size=self.attn_dcp_size,
             )
             payload = dataclasses.asdict(info)
             if info.dsv41_spec_layout is None:
