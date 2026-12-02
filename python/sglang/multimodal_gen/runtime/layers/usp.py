@@ -698,16 +698,19 @@ def ulysses_exchange_qkv_norm_rope(
     if batch_size == 1:
         # Rank j's rows arrive at offset j * rows, so this view is sequence-major.
         packed = packed.view(1, world_size * rows, h_local, 3 * head_size)
-    else:
-        packed = (
-            packed.view(world_size, batch_size, s_local, h_local, 3 * head_size)
-            .permute(1, 0, 2, 3, 4)
-            .contiguous()
-            .view(batch_size, world_size * s_local, h_local, 3 * head_size)
-        )
-    q, k, v = packed.split(head_size, dim=-1)
-    # Copy out before the staging buffer is recycled by the next collective.
-    return q.contiguous(), k.contiguous(), v.contiguous()
+        q, k, v = packed.split(head_size, dim=-1)
+        # Copy out before the staging buffer is recycled by the next collective.
+        return q.contiguous(), k.contiguous(), v.contiguous()
+    permuted = packed.view(
+        world_size, batch_size, s_local, h_local, 3 * head_size
+    ).permute(1, 0, 2, 3, 4)
+    q, k, v = permuted.split(head_size, dim=-1)
+    # Copy out before the staging buffer is recycled by the next collective;
+    # each copy also does the batch-major reorder.
+    return tuple(
+        t.contiguous().view(batch_size, world_size * s_local, h_local, head_size)
+        for t in (q, k, v)
+    )
 
 
 def _usp_input_all_to_all_varlen(
