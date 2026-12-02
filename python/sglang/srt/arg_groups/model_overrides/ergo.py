@@ -65,6 +65,14 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
                 "(default) or none (all-reduce EP); "
                 f"got {cfg.moe_a2a_backend!r}."
             )
+        if (
+            cfg.moe_runner_backend == "flashinfer_mxfp4"
+            and overrides.get("moe_a2a_backend", cfg.moe_a2a_backend) != "none"
+        ):
+            raise ValueError(
+                "Ergo with --moe-runner-backend flashinfer_mxfp4 and --ep-size > 1 "
+                "requires --moe-a2a-backend none (all-reduce EP)."
+            )
     # Only the target's experts are quantized; by now a draft has inherited
     # --quantization unless the user chose one for it.
     if not cfg._speculative_draft_quantization_explicitly_set:
