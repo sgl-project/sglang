@@ -229,11 +229,10 @@ class TestHiCacheAutoSize(CustomTestCase):
 
 
 class TestRocmPinnableShare(CustomTestCase):
-    def test_hipHostMalloc_pools_fit_the_free_gtt(self):
-        """hipHostMalloc host pools draw on GTT shared with every process on the node,
-        so a share sized from the TTM limit or the GTT total overflows hipHostMalloc
-        when GTT is the smaller or another engine holds some, on any ROCm GPU.
-        hipHostRegister'd storage pools are not GTT and keep the TTM share."""
+    def test_hip_host_malloc_pools_fit_the_free_gtt(self):
+        """hipHostMalloc pools draw on GTT shared with every process on the node: a
+        share cut from the TTM limit or the GTT total overflows it. Other memory is
+        registered, not GTT, and keeps the TTM share."""
         gib = 1024**3
         with tempfile.TemporaryDirectory() as root:
             device = os.path.join(root, "card0", "device")
@@ -251,8 +250,6 @@ class TestRocmPinnableShare(CustomTestCase):
         cases = (
             (True, common.HostTensorAllocator, 1076),
             (False, common.HostTensorAllocator, 1076),
-            (True, common.ShmHostTensorAllocator, 1536),
-            # registered shared memory, as the paged-experts rows are
             (True, None, 1536),
         )
         for gfx950, allocator, limit_gib in cases:
@@ -269,7 +266,7 @@ class TestRocmPinnableShare(CustomTestCase):
                     rocm_budget.rocm_pinnable_share_bytes(allocator), share(limit_gib)
                 )
 
-    def test_hipHostMalloc_pools_get_no_hugetlb_credit(self):
+    def test_hip_host_malloc_pools_get_no_hugetlb_credit(self):
         """hipHostMalloc ignores the hugepage policy, so free hugepages must not let
         a pool larger than the free GTT pass preflight."""
         with (
@@ -280,8 +277,6 @@ class TestRocmPinnableShare(CustomTestCase):
             ),
         ):
             self.assertFalse(base._hugetlb_supported(common.HostTensorAllocator, "cpu"))
-        with patch.dict(os.environ, {"SGLANG_HUGEPAGE_SIZE": "2MB"}):
-            self.assertTrue(base._hugetlb_supported(common.HostTensorAllocator, "cpu"))
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ import time
 import weakref
 from collections import defaultdict
 from functools import lru_cache
-from typing import Callable, Union
+from typing import Callable, Optional, Union
 
 import torch
 
@@ -488,16 +488,15 @@ def _log_hip_owned_host_pool() -> None:
 
 
 def hip_host_memory_is_gtt(
-    allocator: Union[HostTensorAllocator, type[HostTensorAllocator], None],
+    allocator: Optional[Union[HostTensorAllocator, type[HostTensorAllocator]]],
 ) -> bool:
     """Whether host memory pinned through ``allocator`` (an instance or its class)
     is hipHostMalloc'd GTT memory, which HSA_USERPTR_FOR_PAGED_MEM=0 selects on ROCm."""
-    # Storage allocators and allocator-less callers own their backing (shm fds,
-    # registered buffers), which hipHostRegister pins as USERPTR whatever the variable.
     allocator_cls = allocator if isinstance(allocator, type) else type(allocator)
     return (
         _is_hip
         and os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0"
+        # Any other caller owns its backing (shm fds, registered buffers): USERPTR.
         and allocator_cls is HostTensorAllocator
     )
 

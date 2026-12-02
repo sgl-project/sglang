@@ -27,22 +27,21 @@ ROCM_PINNED_RESERVE_BYTES: int = 4 * (1024**3)
 
 
 def rocm_pinnable_share_bytes(
-    allocator: Union[HostTensorAllocator, type[HostTensorAllocator], None] = None,
+    allocator: Optional[Union[HostTensorAllocator, type[HostTensorAllocator]]],
 ) -> Optional[int]:
-    """A local rank's share of the host memory the amdgpu driver can pin through
-    ``allocator``, past which hipHostMalloc fails while RAM is still free: on gfx950
-    the TTM page limit (half of RAM by default), and the free GTT when the memory
-    is hipHostMalloc'd. None when neither applies or is visible."""
+    """A local rank's share of the host memory the amdgpu driver pins through
+    ``allocator``: the TTM page limit on gfx950 (half of RAM by default) and the
+    free GTT when the memory is hipHostMalloc'd. None when neither is visible."""
     limits = []
     if is_gfx95_supported():
         limits.append(_ttm_limit_bytes())
     if hip_host_memory_is_gtt(allocator):
         limits.append(_gtt_free_bytes())
-    limits = [limit for limit in limits if limit is not None]
-    if not limits:
+    visible_limits = [limit for limit in limits if limit is not None]
+    if not visible_limits:
         return None
     ranks = base.ranks_per_host()
-    return (min(limits) - ROCM_PINNED_RESERVE_BYTES * ranks) // ranks
+    return (min(visible_limits) - ROCM_PINNED_RESERVE_BYTES * ranks) // ranks
 
 
 def _ttm_limit_bytes() -> Optional[int]:
@@ -68,8 +67,9 @@ def _gtt_free_bytes(sysfs_root: Path = Path("/sys/class/drm")) -> Optional[int]:
 
 
 def clamp_plain_budget(
+    *,
     plain: int,
-    allocator: Union[HostTensorAllocator, type[HostTensorAllocator], None] = None,
+    allocator: Optional[Union[HostTensorAllocator, type[HostTensorAllocator]]],
 ) -> int:
     """A rank's plain host budget, bounded by its pinnable share where visible."""
     pinnable = rocm_pinnable_share_bytes(allocator)
