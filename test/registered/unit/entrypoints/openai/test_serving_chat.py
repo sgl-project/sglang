@@ -4924,6 +4924,42 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
         payload = json.loads(bytes(handle("/v1/chat/completions").body))
         self.assertNotIn("error", payload)
 
+    def test_separate_reasoning_rejects_an_unknown_parser_as_a_client_error(self):
+        """Bug regression: /separate_reasoning answered HTTP 500 for an unknown
+        reasoning_parser; like /parse_function_call it must answer 400."""
+        from types import SimpleNamespace
+
+        from fastapi import HTTPException
+
+        from sglang.srt.entrypoints.http_server import separate_reasoning_request
+        from sglang.srt.managers.io_struct import SeparateReasoningReqInput
+
+        _use_chat_encoding(self.chat, None)
+        request = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(openai_serving_chat=self.chat))
+        )
+        state = SimpleNamespace(tokenizer_manager=SimpleNamespace(tokenizer=None))
+
+        def separate(parser):
+            obj = SeparateReasoningReqInput(
+                text="<think>plan</think>answer", reasoning_parser=parser
+            )
+            with patch(
+                "sglang.srt.entrypoints.http_server.get_global_state",
+                return_value=state,
+            ):
+                return get_or_create_event_loop().run_until_complete(
+                    separate_reasoning_request(obj, request)
+                )
+
+        with self.assertRaises(HTTPException) as ctx:
+            separate("no-such-parser")
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("no-such-parser", ctx.exception.detail)
+
+        payload = json.loads(bytes(separate("qwen3").body))
+        self.assertEqual(payload, {"reasoning_text": "plan", "text": "answer"})
+
     def test_internal_content_without_a_byte_decoder_is_a_client_error(self):
         self.tm.tokenizer.model = None
         self.tm.tokenizer.tokenizer = None
