@@ -1645,6 +1645,8 @@ def extend_attention_fwd_unified(
     score_mod=None,
     aux_tensors=None,
     lse=None,
+    *,
+    block_n: Optional[int] = None,
 ):
     """
     Unified 1-stage extend attention for deterministic inference.
@@ -1669,6 +1671,7 @@ def extend_attention_fwd_unified(
         window_start_pos: Absolute position of first key in sliding window [batch_size]
                          (None if sliding window not used)
         xai_temperature_len: XAI temperature length
+        block_n: Optional override for the KV tile size
     """
     Lq, Lv = q.shape[-1], v_buffer.shape[-1]
 
@@ -1676,6 +1679,8 @@ def extend_attention_fwd_unified(
     BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = (
         _get_block_sizes_for_extend_attention(Lq, Lv)
     )
+    if block_n is not None:
+        BLOCK_N = block_n
     if _is_gfx95 and Lq <= 128 and Lv <= 128 and BLOCK_N == 64:
         # gfx950, head_dim <= 128: each workgroup streams the whole prefix, so a 256-row query tile
         # cuts the KV bytes read per query row 4x. BLOCK_N, and so the reduction order, is unchanged:

@@ -1,6 +1,8 @@
 import itertools
 import random
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 import torch.nn.functional as F
@@ -20,7 +22,9 @@ from sglang.kernels.ops.attention.extend_attention import (
 from sglang.kernels.ops.attention.prefill_attention import (
     context_attention_fwd,
 )
-from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
+from sglang.srt.layers.attention import triton_backend
+from sglang.srt.layers.attention.triton_backend import TritonAttnBackend, WindowRail
+from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import get_device
 from sglang.srt.utils.common import temp_set_env
@@ -1344,6 +1348,80 @@ class TestTritonAttention(CustomTestCase):
                     B, N_CTX, H_Q, H_KV, D
                 )
 
+    def test_single_chain_verify_matches_single_split_grouped_decode(self):
+        if not torch.cuda.is_available() or torch.version.hip is not None:
+            raise unittest.SkipTest("Requires NVIDIA CUDA")
+
+        width, heads, kv_heads, dim, max_splits = 5, 16, 8, 128, 8
+
+        def offsets(*values):
+            return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+        for seed, length in ((0, 113), (1, 241), (2, 160), (3, 35)):
+            # Match the input stream from the issue's reproductions; seed=3 spans the 32-key boundary.
+            rng = torch.Generator(device="cpu").manual_seed(seed)
+            rows = 260 if seed else length
+            q, k, v = [
+                torch.randn(rows, h, dim, generator=rng)[:length].bfloat16().cuda()
+                for h in (heads, kv_heads, kv_heads)
+            ]
+            kv_indptr = offsets(0, length)
+            slots = torch.arange(length, dtype=torch.int32, device="cuda")
+            prefix = length - width
+            partial = torch.empty(
+                (1, heads, max_splits, dim), dtype=torch.float32, device="cuda"
+            )
+            lse = torch.empty(
+                (1, heads, max_splits), dtype=torch.float32, device="cuda"
+            )
+            # Use BF16 inputs for both output dtypes to check rounding separately.
+            for dtype, bits in (
+                (torch.bfloat16, torch.int16),
+                (torch.float32, torch.int32),
+            ):
+                with self.subTest(seed=seed, length=length, dtype=dtype):
+                    verified = torch.empty_like(q[-width:], dtype=dtype)
+                    extend_attention_fwd_unified(
+                        q[-width:],
+                        verified,
+                        k,
+                        v,
+                        1.0,
+                        1.0,
+                        offsets(0, width),
+                        kv_indptr,
+                        slots,
+                        offsets(prefix),
+                        width,
+                        custom_mask=None,
+                        is_causal=True,
+                        block_n=32,
+                    )
+                    decoded = torch.empty_like(q[:1], dtype=dtype)
+                    for row in range(width):
+                        row_len = prefix + row + 1
+                        decode_attention_fwd(
+                            q[prefix + row : row_len],
+                            k,
+                            v,
+                            decoded,
+                            offsets(0, row_len),
+                            slots[:row_len],
+                            partial,
+                            lse,
+                            offsets(1),
+                            max_splits,
+                            dim**-0.5,
+                            1.0,
+                            1.0,
+                            enable_lean=False,
+                            stop_at_request_splits=True,
+                        )
+                        mismatches = (
+                            decoded[0].view(bits) != verified[row].view(bits)
+                        ).sum()
+                        self.assertEqual(mismatches.item(), 0)
+
     def test_extend_attention_unified_gfx950_tile_bitwise(self):
         """Deterministic mode relies on the gfx950 unified-kernel tile keeping the reduction
         order: its output must equal the default tile's output bit for bit."""
@@ -1708,6 +1786,92 @@ class TestTritonAttention(CustomTestCase):
                 )
                 tol = 3e-2 if dtype == torch.bfloat16 else 4e-3
                 torch.testing.assert_close(o.float(), expected, atol=tol, rtol=tol)
+
+
+class TestTritonVerifyDecodeParityRouting(CustomTestCase):
+    def test_unified_verify_routing(self):
+        slots = torch.arange(2, dtype=torch.int32)
+        indptr = torch.tensor([0, 2], dtype=torch.int32)
+        mask = torch.ones(4, dtype=torch.bool)
+        mask_indptr = torch.tensor([0, mask.numel()], dtype=torch.int64)
+        cases = {
+            "eligible": {},
+            "disabled": {"enabled": False},
+            "tree": {"topk": 2},
+            "mha": {"kv_heads": 2},
+            "windowed": {"window": 1},
+            "noncausal": {"causal": False},
+            "mla": {"v_dim": 32},
+            "extend": {"mode": ForwardMode.EXTEND},
+            "page_size": {"page_size": 64},
+            "non_cuda": {"cuda": False},
+        }
+        for name, settings in cases.items():
+            with self.subTest(name=name):
+                backend = TritonAttnBackend.__new__(TritonAttnBackend)
+                backend.deterministic_verify_decode_parity = settings.get(
+                    "enabled", True
+                )
+                backend.topk = settings.get("topk", 1)
+                backend.page_size = settings.get("page_size", 16)
+                backend.window_write_sub_pools = ()
+                router = Mock()
+                router.route.return_value = SimpleNamespace(sub_pool="full")
+                backend.token_to_kv_pool = SimpleNamespace(layer_router=router)
+                backend.forward_metadata = SimpleNamespace(
+                    kv_indptr=indptr,
+                    kv_indices=slots,
+                    qo_indptr=indptr,
+                    max_extend_len=2,
+                    custom_mask=mask,
+                    mask_indptr=mask_indptr,
+                    custom_mask_sliding_layers_only=False,
+                    windows={"full": WindowRail(kv_indptr=indptr, kv_indices=slots)},
+                )
+                backend.build_unified_kv_indices = Mock(
+                    return_value=(indptr, slots, torch.tensor([2], dtype=torch.int32))
+                )
+                backend.extend_attention_fwd_unified = Mock()
+                layer = SimpleNamespace(
+                    layer_id=0,
+                    attn_type=AttentionType.DECODER,
+                    tp_q_head_num=2,
+                    tp_k_head_num=settings.get("kv_heads", 1),
+                    qk_head_dim=64,
+                    v_head_dim=settings.get("v_dim", 64),
+                    sliding_window_size=settings.get("window", -1),
+                    k_scale=None,
+                    v_scale=None,
+                    scaling=64**-0.5,
+                    xai_temperature_len=-1,
+                )
+                batch = SimpleNamespace(
+                    batch_size=1,
+                    forward_mode=settings.get("mode", ForwardMode.TARGET_VERIFY),
+                    out_cache_loc=slots,
+                    extend_prefix_lens=torch.tensor([2], dtype=torch.int32),
+                    extend_seq_lens=torch.tensor([2], dtype=torch.int32),
+                    extend_start_loc=torch.tensor([0], dtype=torch.int32),
+                )
+                q = torch.empty(2, 2, layer.qk_head_dim)
+                o = torch.empty(2, 2, layer.v_head_dim)
+                with patch.object(
+                    triton_backend, "_is_cuda", settings.get("cuda", True)
+                ):
+                    backend._forward_extend_unified(
+                        q, o, layer, batch, settings.get("causal", True), 0.0, None
+                    )
+                backend.extend_attention_fwd_unified.assert_called_once()
+                sent = backend.extend_attention_fwd_unified.call_args.kwargs
+                if name == "eligible":
+                    self.assertEqual(sent["block_n"], 32)
+                    self.assertIsNone(sent["custom_mask"])
+                    self.assertIsNone(sent["mask_indptr"])
+                    self.assertTrue(sent["is_causal"])
+                else:
+                    self.assertIsNone(sent["block_n"])
+                    self.assertIs(sent["custom_mask"], mask)
+                    self.assertIs(sent["mask_indptr"], mask_indptr)
 
 
 if __name__ == "__main__":

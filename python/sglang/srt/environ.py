@@ -1582,6 +1582,9 @@ class Envs:
     # torch.compile backend for CPU graphs (defaults to "inductor"; "eager" or "aot_eager" for debugging)
     SGLANG_CPU_GRAPH_COMPILE_BACKEND = EnvStr("inductor")
     SGLANG_TRITON_DECODE_SPLIT_TILE_SIZE = EnvInt(256)
+    # Match the grouped decode KV tile for deterministic single-chain verification.
+    # Bitwise decode parity is scoped to a single KV split.
+    SGLANG_TRITON_DETERMINISTIC_VERIFY_DECODE_PARITY = EnvBool(False)
 
     # ===================================================================
     # Expert parallel load balancing

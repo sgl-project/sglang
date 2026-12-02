@@ -406,6 +406,10 @@ class TritonAttnBackend(AttentionBackend):
         self.enable_deterministic = (
             get_exec().deterministic.enable_deterministic_inference
         )
+        self.deterministic_verify_decode_parity = (
+            self.enable_deterministic
+            and envs.SGLANG_TRITON_DETERMINISTIC_VERIFY_DECODE_PARITY.get()
+        )
 
         if self.enable_deterministic:
             # Fixed split tile size for batch invariance
@@ -2551,6 +2555,22 @@ class TritonAttnBackend(AttentionBackend):
             v_descale = 1.0
 
         custom_mask, mask_indptr = self._custom_mask_for_layer(layer)
+        block_n = None
+        if (
+            _is_cuda
+            and causal
+            and sliding_window_size == -1
+            and self.deterministic_verify_decode_parity
+            and forward_batch.forward_mode.is_target_verify()
+            and self.topk == 1
+            and layer.tp_q_head_num > layer.tp_k_head_num
+            and layer.qk_head_dim == layer.v_head_dim
+            and 32 % self.page_size == 0
+        ):
+            # Match single-split grouped decode and use the chain's causal mask.
+            block_n = 32
+            custom_mask = None
+            mask_indptr = None
         if _is_hip:
             aux_tensors = _hip.unified_window_aux(aux_tensors, sliding_window_size)
 
@@ -2580,6 +2600,7 @@ class TritonAttnBackend(AttentionBackend):
             score_mod=score_mod,
             aux_tensors=aux_tensors,
             lse=lse,
+            block_n=block_n,
         )
 
         return o
