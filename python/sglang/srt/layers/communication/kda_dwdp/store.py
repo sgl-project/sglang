@@ -207,7 +207,7 @@ class ShardStore:
                 }
         self.check_loaded()
         # A peer must not pull this shard before its host-to-device copies land.
-        torch.get_device_module(self.device).synchronize(self.device)
+        torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
 
     def _build_ops(self, u: int) -> list:

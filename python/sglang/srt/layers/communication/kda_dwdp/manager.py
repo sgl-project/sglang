@@ -210,7 +210,7 @@ class KdaDwdp:
             group=groups[my_group],
             group_rank=group_rank,
             group_size=group_size,
-            device=tp_group.device,
+            device=torch.device("cuda", torch.cuda.current_device()),
             dummy_load=dummy_load,
         )
         self.shared = (
