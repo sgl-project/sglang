@@ -208,6 +208,32 @@ class TestSamplingBarrier(CustomTestCase):
         )
         self.assertEqual(computed, [[[1, 2], [5]], [[7]], [[3], [9]]])
 
+    def test_the_target_worker_holds_the_barrier_under_overlap_for_its_algorithms(
+        self,
+    ):
+        for enable_overlap, name, bound in [
+            (True, "EAGLE", True),
+            (False, "EAGLE", False),
+            (True, "NGRAM", False),
+        ]:
+            scheduler = object.__new__(Scheduler)
+            scheduler.server_args = scheduler.nccl_port = None
+            scheduler.enable_overlap = enable_overlap
+            scheduler.spec_algorithm = SpeculativeAlgorithm.from_string(name)
+            with (
+                patch(
+                    "sglang.srt.managers.scheduler.get_device",
+                    return_value=SimpleNamespace(gpu_id=0),
+                ),
+                patch("sglang.srt.managers.scheduler.use_mlx", return_value=False),
+                patch("sglang.srt.managers.tp_worker.TpModelWorker") as worker,
+            ):
+                scheduler.init_tp_model_worker()
+            self.assertEqual(
+                worker.call_args.kwargs["sampling_barrier"],
+                scheduler._sampling_barrier if bound else None,
+            )
+
 
 class TestCustomLogitProcessorSync(CustomTestCase):
     def test_sync_without_the_barrier_for_a_first_row_only_processor_or_mixed(self):

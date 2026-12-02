@@ -1126,6 +1126,12 @@ class Scheduler(
             server_args=self.server_args,
             gpu_id=get_device().gpu_id,
             nccl_port=self.nccl_port,
+            sampling_barrier=(
+                self._sampling_barrier
+                if self.enable_overlap
+                and self.spec_algorithm.supports_sampling_barrier()
+                else None
+            ),
         )
 
         # FIXME: move tp worker's init logic outside of the scheduler.
@@ -5702,8 +5708,6 @@ class Scheduler(
                             fwd_kwargs["on_publish"] = partial(
                                 self.future_map.publish, future_indices
                             )
-                            if batch.spec_algorithm.supports_sampling_barrier():
-                                fwd_kwargs["sampling_barrier"] = self._sampling_barrier
 
                         if input_ids_from_graph:
                             fwd_kwargs["input_ids_from_graph"] = True

@@ -766,9 +766,7 @@ class UnoWorkerV2(BaseSpecWorker):
         self,
         batch: ScheduleBatch,
         on_publish=None,
-        sampling_barrier=None,
     ) -> GenerationBatchResult:
-        del sampling_barrier
         self._validate_batch(batch)
 
         if batch.forward_mode == ForwardMode.EXTEND:
