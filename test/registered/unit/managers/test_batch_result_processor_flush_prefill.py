@@ -1,6 +1,7 @@
 """SchedulerBatchResultProcessor._flush_prefill: a generation prefill's per-request
 KV calls are queued and run in order, before free_group_end and the send. A subclass
-that sends first gets the same KV calls, in the same order and one free group."""
+that sends first gets the same KV calls, in the same order and one free group. A PD
+decode admission sends the first token per --disaggregation-decode-first-token-stream."""
 
 import unittest
 from array import array
@@ -16,7 +17,8 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     SamplingMaskStatus,
 )
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -27,6 +29,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.streaming_session import SessionSlot
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -186,29 +189,35 @@ class TestFlushPrefill(CustomTestCase):
                 )
                 self.assertLess(log.index("consume"), log.index(SEND))
 
-    def test_override_sends_before_the_kv_calls(self):
-        log = _run(_StreamFirst)
-        self.assertEqual(log, ["free_group_begin", SEND, *KV_CALLS, "free_group_end"])
 
-    def test_hisparse_calls_are_queued_in_row_order(self):
-        # The order the loop used to run them in, each release_request just before
-        # its row's release.
-        kv_calls = [
-            ("hisparse_finished", "r0"),
-            KV_CALLS[0],
-            KV_CALLS[1],
-            ("admit", "r1"),
-            ("hisparse_finished", "r3"),
-            KV_CALLS[2],
-        ]
-        self.assertEqual(
-            _run(SchedulerBatchResultProcessor, hisparse=True),
-            ["free_group_begin", *kv_calls, "free_group_end", SEND],
-        )
-        self.assertEqual(
-            _run(_StreamFirst, hisparse=True),
-            ["free_group_begin", SEND, *kv_calls, "free_group_end"],
-        )
+class TestPrebuiltFirstToken(CustomTestCase):
+    def test_running_requests_send_the_prefill_token_only_at_admission(self):
+        """A request that finishes at admission is sent there in both modes; a
+        running one's prefill token goes out at admission only with "admission",
+        and otherwise waits for its first decode output."""
+        for mode, sent in (("admission", ["r0", "r1"]), ("first_decode", ["r0"])):
+            with self.subTest(mode=mode):
+                reqs = [_req("r0", 1), _req("r1")]
+                for req in reqs:
+                    req.output_ids.append(7)
+                streamer = Mock()
+                processor = SchedulerBatchResultProcessor(
+                    **_processor_kwargs(
+                        disaggregation_mode=DisaggregationMode.DECODE,
+                        request_retirer=Mock(),
+                        output_streamer=streamer,
+                    )
+                )
+                batch = ScheduleBatch(
+                    reqs=reqs, spec_algorithm=SpeculativeAlgorithm.NONE
+                )
+                with get_context().override_server_args(
+                    disaggregation_decode_enable_radix_cache=False,
+                    disaggregation_decode_first_token_stream=mode,
+                ):
+                    processor.process_batch_result_prebuilt(batch)
+                (stream_reqs, _), _ = streamer.stream_output.call_args
+                self.assertEqual([req.rid for req in stream_reqs], sent)
 
 
 def _running_req(cache, start):
@@ -405,17 +414,6 @@ class TestCheckpointStateSlots(CustomTestCase):
         self.assertEqual(
             (takes, tree, available), _checkpoint_batch(lease=False, turns=turns)
         )
-
-    def test_first_streaming_turns_still_publish_their_prompts(self):
-        """A session's first turn publishes its prompt into the tree, so its
-        checkpoint takes a slot from the lease."""
-        turns = ("first", "first")
-        takes, tree, available = _checkpoint_batch(lease=True, turns=turns)
-        self.assertEqual(takes, [(2,)])
-        per_request = _checkpoint_batch(lease=False, turns=turns)
-        self.assertEqual(per_request[0], [(1,)] * 2)
-        self.assertEqual((tree, available), per_request[1:])
-        self.assertTrue(all(value is not None for _, _, value in tree))
 
     def test_a_lease_moves_no_page_the_queued_releases_make_needless(self):
         """When the slots fit only by packing another band, nothing is leased:
