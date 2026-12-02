@@ -2844,6 +2844,42 @@ class TestPortArgs(unittest.TestCase):
         self._assert_endpoint_ports_checked(port_args, wait_port_available)
 
     @patch("sglang.srt.server_args.wait_port_available")
+    def test_dp_attention_port_group_upper_bound(self, _):
+        for join_mode, http_port, dist_init_port, expected_base in (
+            (None, 65302, None, 65528),
+            (None, 65303, None, 65071),
+            (None, 30000, 65529, 65530),
+            (None, 30000, 65530, 65523),
+            ("scale", 65297, 25000, 65530),
+            ("scale", 65298, 25000, 65065),
+            ("recover", 65297, 25000, 65530),
+            ("recover", 65298, 25000, 65065),
+        ):
+            with (
+                self.subTest(join_mode=join_mode, http_port=http_port),
+                envs.SGLANG_RUST_SERVER.override(False),
+            ):
+                server_args = ServerArgs(
+                    model_path="dummy",
+                    port=http_port,
+                    attn_dp_size=1 if join_mode else 2,
+                    nnodes=1 if dist_init_port is None else 2,
+                    dist_init_addr=(
+                        None if dist_init_port is None else f"127.0.0.1:{dist_init_port}"
+                    ),
+                    ep_join_mode=join_mode,
+                    ep_join_rank_offset=2 if join_mode else 0,
+                )
+                port_args = PortArgs.init_new(server_args)
+                self.assertEqual(
+                    port_args.tokenizer_ipc_name, f"tcp://127.0.0.1:{expected_base}"
+                )
+                self.assertEqual(
+                    port_args.load_collector_ipc_name,
+                    f"tcp://127.0.0.1:{expected_base + 5}",
+                )
+
+    @patch("sglang.srt.server_args.wait_port_available")
     def test_init_new_with_dp_rank(self, wait_port_available):
         # The Python server's DataParallelController hands rank 2 its port in
         # worker_ports, already bound. Rust-server mode has none, so it derives

@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Callable, Iterator, List, Optional, Sequence, 
 
 import msgspec
 import torch
-
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.utils import get_global_tcp_store
 from sglang.srt.runtime_context import (
@@ -1393,8 +1392,6 @@ def maybe_rebalance_after_rank_fault(*, eplb_manager: EPLBManager) -> bool:
     # Not mid-resize: is_active_equal_last's sync can hang on a departing/arriving peer.
     if elastic_ep_state is None or ElasticEPStateManager.is_scale_pending():
         return False
-    # Polled on the host, not inside the combine, so replayed decode graphs reach it.
-    ElasticEPStateManager.poll_faults()
     if elastic_ep_state.is_active_equal_last():
         return False
     elastic_ep_state.snapshot_active_to_last()
@@ -1414,6 +1411,9 @@ def maybe_rebalance_after_rank_fault(*, eplb_manager: EPLBManager) -> bool:
             next(gen)
         except StopIteration:
             break
+    if not elastic_ep_state.has_scaled:
+        # Post-scale EPLB already synchronizes each chunk over the live cohort.
+        get_parallel().world_group.barrier()
     return True
 
 

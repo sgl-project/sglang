@@ -95,6 +95,8 @@
   "/v1/decisions": "normal",
   "/v1/detokenize": "normal",
   "/v1/embeddings": "normal",
+  "/v1/fault_tolerance/apply": "admin_optional",
+  "/v1/fault_tolerance/status": "admin_optional",
   "/v1/images/edits": "normal",
   "/v1/images/generations": "normal",
   "/v1/images/{image_id}/content": "normal",

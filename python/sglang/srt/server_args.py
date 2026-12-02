@@ -846,6 +846,21 @@ class PortArgs:
     instance_id: str = ""
 
     @staticmethod
+    def dp_attention_port_base(
+        reference_port: int, num_derived_ports: int, *, from_http_port: bool = False
+    ) -> int:
+        """Choose a DP-attention port range relative to the HTTP or dist-init port."""
+        if from_http_port:
+            port_base = reference_port + ZMQ_TCP_PORT_DELTA
+            fallback_port_base = reference_port - ZMQ_TCP_PORT_DELTA
+        else:
+            port_base = reference_port + 1
+            fallback_port_base = reference_port - num_derived_ports - 1
+        if port_base + num_derived_ports - 1 > 65535:
+            return fallback_port_base
+        return port_base
+
+    @staticmethod
     def init_new(
         server_args: ServerArgs,
         dp_rank: int | None = None,
@@ -900,9 +915,9 @@ class PortArgs:
         else:
             # DP attention. Use TCP + port to handle both single-node and multi-node.
             if server_args.nnodes == 1 and server_args.dist_init_addr is None:
-                derived_port = server_args.port + ZMQ_TCP_PORT_DELTA
-                if derived_port > 65535:
-                    derived_port = server_args.port - ZMQ_TCP_PORT_DELTA
+                derived_port = PortArgs.dp_attention_port_base(
+                    server_args.port, 1, from_http_port=True
+                )
                 na = NetworkAddress("127.0.0.1", derived_port)
             else:
                 na = NetworkAddress.parse(server_args.dist_init_addr)
@@ -911,23 +926,21 @@ class PortArgs:
             dist_init_port = na.port
 
             # Reserve port_base+0..NUM_DERIVED_PORTS-1 (6 fixed ports + one
-            # rust-path slot per DP rank); derive from server_args only (never dp_rank) so
-            # every init_new call agrees, decrementing below dist_init_port on
-            # overflow.
+            # rust-path slot per DP rank). Derive the same range for every DP rank.
             is_rust_server = envs.SGLANG_RUST_SERVER.get()
             NUM_DERIVED_PORTS = 6 if not is_rust_server else 6 + num_dp_ranks_of(cfg)
-            is_joiner = ep_joiner_of(resolving_view(server_args))
-            is_offset_joiner = ep_offset_joiner_of(resolving_view(server_args))
+            is_joiner = ep_joiner_of(cfg)
+            is_offset_joiner = ep_offset_joiner_of(cfg)
             # An offset-0 recover joiner takes node 0's ports, which it only connects to.
             reuses_primary_ports = is_joiner and not is_offset_joiner
             if is_offset_joiner:
-                port_base = server_args.port + ZMQ_TCP_PORT_DELTA
-                if port_base + NUM_DERIVED_PORTS > 65535:
-                    port_base = server_args.port - ZMQ_TCP_PORT_DELTA
-            elif dist_init_port + NUM_DERIVED_PORTS > 65535:
-                port_base = dist_init_port - NUM_DERIVED_PORTS - 1
+                port_base = PortArgs.dp_attention_port_base(
+                    server_args.port, NUM_DERIVED_PORTS, from_http_port=True
+                )
             else:
-                port_base = dist_init_port + 1
+                port_base = PortArgs.dp_attention_port_base(
+                    dist_init_port, NUM_DERIVED_PORTS
+                )
 
             detokenizer_port = port_base + 1
             # port_base + 2 is unused; the slot stays so the ports below keep their offsets.

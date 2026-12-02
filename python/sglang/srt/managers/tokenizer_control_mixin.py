@@ -241,25 +241,31 @@ class TokenizerControlMixin:
     ):
         """``keep_scale_fan_out``: leave scale_elastic_ep wide, as it still needs the
         retirees' acks while every other control call stops waiting on them."""
+        live_senders = (
+            self.fault_tolerance.routed_dp_ranks(worker_count)
+            if self.fault_tolerance is not None
+            else range(worker_count)
+        )
+        live_count = len(live_senders)
         primary_group_control = (
             get_parallel().attn_dp_enabled and not is_control_broadcast_local()
         )
         if primary_group_control:
             control_fan_out = (
-                worker_count + get_parallel().tp_size - 1
+                live_count + get_parallel().tp_size - 1
             ) // get_parallel().tp_size
         else:
-            control_fan_out = worker_count
+            control_fan_out = live_count
 
         for spec in _COMMUNICATOR_SPECS:
             if keep_scale_fan_out and spec[0] == "scale_elastic_ep":
                 continue
             getattr(self, f"{spec[0]}_communicator").set_fan_out(
-                worker_count, live_senders=worker_count
+                live_count, live_senders=live_senders
             )
 
         self.get_internal_state_communicator.set_fan_out(
-            control_fan_out, live_senders=worker_count
+            control_fan_out, live_senders=live_senders
         )
 
     async def add_external_corpus(

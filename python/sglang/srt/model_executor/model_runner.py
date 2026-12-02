@@ -24,7 +24,6 @@ from typing import Callable, List, Optional, Union
 
 import torch
 import torch.distributed as dist
-
 from sglang.srt.beam_search.trie_output_head import configure_model_trie_output_heads
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.load_config import (
@@ -53,6 +52,7 @@ from sglang.srt.elastic_ep.elastic_ep import (
     join_faulted_rank_process_groups,
     join_process_groups,
     join_scale_process_group,
+    live_cohort_size,
     maybe_rebalance_after_rank_fault,
     mooncake_world_settle_probe,
     register_recover_cohort,
@@ -100,6 +100,7 @@ from sglang.srt.eplb.expert_location import (
     set_global_expert_location_metadata,
 )
 from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
+from sglang.srt.fault_tolerance.utils import is_fault_tolerance_enabled
 from sglang.srt.kernel_plugins.amd.binding import (
     install_monokernel_forward,
 )
@@ -2467,6 +2468,54 @@ class ModelRunner:
                 target_size,
             )
 
+    def shrink_elastic_ep_after_rank_loss(self) -> Optional[int]:
+        """Apply the narrower EP layout after fault EPLB has moved the weights."""
+        state = ElasticEPStateManager.instance()
+        if not state.has_scaled:
+            return None
+
+        old_size = state.effective_ep_size
+        # WORLD keeps stable rank slots. Only the inactive suffix is removed.
+        new_size = 1 + max(
+            rank
+            for rank, active in enumerate(state.active_ranks_cpu.tolist())
+            if active
+        )
+        world_size = dist.get_world_size()
+        if new_size > world_size:
+            raise RuntimeError(
+                f"Elastic EP shrink needs WORLD width {new_size}, got {world_size}."
+            )
+        if new_size == old_size:
+            state.scale_phase = "serving_shrunk"
+            return None
+
+        ep_rank = self._elastic_global_rank()
+        shrink_expert_metadata(
+            model_config=self.model_config,
+            from_ep_size=old_size,
+            effective_size=new_size,
+            moe_ep_rank=ep_rank,
+            reload_relabelled=self._reload_relabelled_expert_weights,
+        )
+        reuse_graphs = get_exec().moe.elastic_ep_reuse_cuda_graph
+        if reuse_graphs:
+            from sglang.srt.layers.moe.token_dispatcher.nixl import NixlEPBuffer
+
+            NixlEPBuffer.on_retire(list(range(new_size, old_size)))
+        ElasticEPStateManager.on_scale(old_size, new_size)
+        self._apply_dp_size(new_size, ep_rank)
+        state.effective_ep_size = new_size
+        state.scale_phase = "serving_shrunk"
+        self._elastic_scale_ready_barrier(
+            target_size=live_cohort_size(), log_tag="SURVIVOR"
+        )
+        self.maybe_init_lplb_solvers()
+        self._reinit_expert_distribution_recorder(keep_gatherers=reuse_graphs)
+        self._rearm_eplb_after_elastic_scale()
+        self._elastic_pending_graph_recapture |= not reuse_graphs
+        return new_size
+
     def _finalize_scale_up(
         self,
         ranks_to_join: list[int],
@@ -2766,9 +2815,36 @@ class ModelRunner:
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
+        state = ElasticEPStateManager.instance()
+        if not ElasticEPStateManager.is_scale_pending():
+            # Poll after the forward so replayed graphs reach the detector too.
+            ElasticEPStateManager.poll_faults()
+        if (
+            is_fault_tolerance_enabled()
+            and get_exec().features.fault_tolerance_on_error_strategy == "pause"
+            and bool(
+                (state.last_active_ranks.bool() & ~state.active_ranks.bool()).any()
+            )
+        ):
+            raise RuntimeError("Elastic EP membership loss detected before EPLB")
         if maybe_rebalance_after_rank_fault(eplb_manager=self.eplb_manager):
             output = self._forward_raw(forward_batch, pp_proxy_tensors)
         return output
+
+    def update_fault_tolerance_active_ranks(
+        self, active_mask: Optional[list[bool]] = None
+    ) -> None:
+        """Restore the last rank mask or write the candidate for FT scale-down."""
+        state = ElasticEPStateManager.instance()
+        active_ranks = state.last_active_ranks
+        if active_mask is not None:
+            active_ranks = torch.as_tensor(
+                active_mask,
+                dtype=state.active_ranks.dtype,
+                device=state.active_ranks.device,
+            )
+        state.active_ranks.copy_(active_ranks)
+        state.active_ranks_cpu.copy_(active_ranks.detach().cpu())
 
     def update_model_fields(
         self,

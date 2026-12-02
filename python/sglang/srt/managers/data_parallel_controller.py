@@ -23,12 +23,12 @@ import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
+from http import HTTPStatus
 from multiprocessing.connection import Connection, wait
 
 import psutil
 import setproctitle
 import zmq
-
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_rank_to_dp_rank,
@@ -36,6 +36,8 @@ from sglang.srt.elastic_ep.topology import (
     validate_matching_attention_topology,
 )
 from sglang.srt.environ import envs
+from sglang.srt.fault_tolerance.dpc_watchdog import DPCFaultToleranceWatchdog
+from sglang.srt.fault_tolerance.utils import is_fault_tolerance_enabled
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -45,7 +47,9 @@ from sglang.srt.managers.io_struct import (
     BlockReqInput,
     ElasticDrainClearReq,
     ElasticScaleUpdateReq,
+    FaultToleranceCommandReqInput,
     ProfileReq,
+    RouteUpdateAckOutput,
     ScaleElasticEPReqInput,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
@@ -162,6 +166,16 @@ class DPBudget:
         return target_rank
 
 
+def _primary_dp_attention_address() -> NetworkAddress:
+    parallel = get_parallel()
+    dist_addr = NetworkAddress.parse(parallel.dist_init_addr)
+    num_derived_ports = (
+        6 + parallel.num_dp_ranks if envs.SGLANG_RUST_SERVER.get() else 6
+    )
+    port = PortArgs.dp_attention_port_base(dist_addr.port, num_derived_ports)
+    return NetworkAddress(dist_addr.host, port)
+
+
 class DataParallelController:
     """A controller that dispatches requests to multiple data parallel workers."""
 
@@ -190,9 +204,13 @@ class DataParallelController:
             self.recv_from_tokenizer = get_zmq_socket(
                 self.context, zmq.PULL, port_args.scheduler_input_ipc_name, False
             )
-            # Lets an unroutable request be aborted back to its client.
+        if get_parallel().node_rank == 0 or is_fault_tolerance_enabled():
+            ft_tokenizer_endpoint = port_args.tokenizer_ipc_name
+            if is_fault_tolerance_enabled() and get_exec().moe.is_ep_joiner:
+                # Joiners use private ports, but FT reports go to the primary.
+                ft_tokenizer_endpoint = _primary_dp_attention_address().to_tcp()
             self.send_to_tokenizer = get_zmq_socket(
-                self.context, zmq.PUSH, port_args.tokenizer_ipc_name, False
+                self.context, zmq.PUSH, ft_tokenizer_endpoint, False
             )
 
         # Dispatch method
@@ -248,6 +266,8 @@ class DataParallelController:
         # Launch data parallel workers
         self.scheduler_procs = []
         self.local_kv_hint_sources = []
+        self.scheduler_process_dp_ranks: list[int] = []
+        self.scheduler_process_global_ranks: list[int] = []
         self.workers: list[zmq.Socket | None] = [None] * self.max_dp_size
         self.status: list[bool] = list(self.dp_active)
         self._active_workers: list[int] = list(range(self.launch_dp_size))
@@ -269,6 +289,19 @@ class DataParallelController:
             self.launch_dp_schedulers(server_args, port_args)
             self.control_message_step = 1
 
+        self._scheduler_watchdog = None
+        if is_fault_tolerance_enabled() and self.scheduler_procs:
+            self._scheduler_watchdog = DPCFaultToleranceWatchdog(
+                context=self.context,
+                tokenizer_endpoint=ft_tokenizer_endpoint,
+                # Global scheduler slots distinguish elastic joiners that reuse
+                # a launch-local node_rank.
+                first_global_rank=min(self.scheduler_process_global_ranks),
+                processes=self.scheduler_procs,
+                process_dp_ranks=self.scheduler_process_dp_ranks,
+            )
+            self._scheduler_watchdog.start()
+
         self.init_dispatcher()
 
         self.soft_watchdog = Watchdog.create(
@@ -282,16 +315,15 @@ class DataParallelController:
             start_cpu_monitor_thread("data_parallel_controller")
 
     def _send_to_worker(self, slot: int, obj) -> None:
-        if slot not in self._draining_slots:
+        if slot not in self._draining_slots and not is_fault_tolerance_enabled():
             sock_send(self.workers[slot], obj)
             return
-        # A retiree exits before the DPC learns it left, and a blocking send to its
-        # peerless PUSH socket would wedge this loop. A live peer never refuses
-        # (SNDHWM=0), so only a departed retiree's message is dropped.
+        # A worker can leave before the DPC learns it left. With SNDHWM=0, a
+        # nonblocking send still queues to connected workers.
         try:
             sock_send(self.workers[slot], obj, flags=zmq.NOBLOCK)
         except zmq.Again:
-            logger.debug("[DPC] retiring slot %d has left; dropped %s", slot, type(obj))
+            logger.debug("[DPC] slot %d has no peer; dropped %s", slot, type(obj))
 
     def send_to_all_workers(self, obj):
         for i, worker in enumerate(self.workers):
@@ -302,6 +334,15 @@ class DataParallelController:
         for i in self._active_workers[:: self.control_message_step]:
             if self.workers[i] is not None:
                 self._send_to_worker(i, obj)
+
+    def send_to_target_workers(self, obj, targets: list[int]):
+        for rank in targets:
+            if self.workers[rank] is None:
+                raise ValueError(f"DP rank {rank} has no scheduler socket")
+            self._send_to_worker(rank, obj)
+
+    def send_fault_tolerance_command(self, obj: FaultToleranceCommandReqInput):
+        self.send_to_target_workers(obj, obj.target_ranks)
 
     def update_active_ranks(self, ranks: ActiveRanksOutput):
         if len(ranks.status) != self.max_dp_size:
@@ -317,6 +358,13 @@ class DataParallelController:
             self.dp_active[i] and bool(ranks.status[i]) for i in range(self.max_dp_size)
         ]
         self._refresh_active_workers()
+        if (
+            ranks.request_id is not None
+            and get_exec().moe.elastic_ep_backend is not None
+            and is_fault_tolerance_enabled()
+        ):
+            ack = RouteUpdateAckOutput(request_id=ranks.request_id)
+            sock_send(self.send_to_tokenizer, ack)
 
     def add_elastic_workers(self, slot_offset: int, slot_count: int):
         """Activate a range of pre-bound worker slots."""
@@ -429,6 +477,8 @@ class DataParallelController:
         req.time_stats = wrap_as_pickle(time_stats)
         if is_health_check:
             self.dispatch_health_check(req)
+        elif not self._active_workers and is_fault_tolerance_enabled():
+            self._reject_req(req, "no active DP rank")
         else:
             self.dispatching(req)
         req.time_stats = time_stats
@@ -473,6 +523,7 @@ class DataParallelController:
                 (ElasticScaleUpdateReq, self._dispatch_elastic_scale_update),
                 (ElasticDrainClearReq, lambda _: self._draining_slots.clear()),
                 (ScaleElasticEPReqInput, self._dispatch_elastic_scale_request),
+                (FaultToleranceCommandReqInput, self.send_fault_tolerance_command),
             ]
         )
         self._request_dispatcher.add_fallback_fn(self.send_control_message)
@@ -788,15 +839,11 @@ class DataParallelController:
                         server_args, dp_rank, worker_ports
                     )
                     if get_exec().moe.is_ep_offset_joiner:
-                        primary_addr = NetworkAddress.parse(
-                            get_parallel().dist_init_addr
-                        )
-                        primary_port_base = primary_addr.port + 1
-                        rank_port_args.tokenizer_ipc_name = NetworkAddress(
-                            primary_addr.host, primary_port_base
-                        ).to_tcp()
+                        # Joiner outputs return through the primary tokenizer.
+                        primary_addr = _primary_dp_attention_address()
+                        rank_port_args.tokenizer_ipc_name = primary_addr.to_tcp()
                         rank_port_args.detokenizer_ipc_name = NetworkAddress(
-                            primary_addr.host, primary_port_base + 1
+                            primary_addr.host, primary_addr.port + 1
                         ).to_tcp()
                     # Data parallelism reuses the tensor parallelism group,
                     # so all dp ranks should use the same nccl port.
@@ -856,6 +903,9 @@ class DataParallelController:
                         ):
                             proc.start()
                         self.scheduler_procs.append(proc)
+                if is_fault_tolerance_enabled():
+                    self.scheduler_process_dp_ranks.append(display_dp_rank)
+                    self.scheduler_process_global_ranks.append(display_tp_rank)
                 scheduler_pipe_readers.append(reader)
 
         # Wait for model to finish loading
@@ -944,6 +994,22 @@ class DataParallelController:
             sock_send(self.workers[rank], req)
             return True
         return False
+
+    def _reject_req(self, req: Req, message: str):
+        logger.warning("Rejecting DP request %s: %s", getattr(req, "rid", ""), message)
+        if self.send_to_tokenizer is not None:
+            sock_send(
+                self.send_to_tokenizer,
+                AbortReq(
+                    rid=req.rid,
+                    abort_message=message,
+                    finished_reason={
+                        "type": "abort",
+                        "message": message,
+                        "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
+                    },
+                ),
+            )
 
     def round_robin_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):

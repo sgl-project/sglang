@@ -57,7 +57,6 @@ import uvloop
 import zmq
 import zmq.asyncio
 from fastapi import BackgroundTasks
-
 from sglang.srt.beam_search.output import (
     build_beam_search_out,
     try_build_beam_search_out_dict,
@@ -72,6 +71,9 @@ from sglang.srt.elastic_ep.topology import (
     physical_ep_size_to_dp_size,
 )
 from sglang.srt.environ import envs
+from sglang.srt.fault_tolerance.manager import FaultToleranceManager
+from sglang.srt.fault_tolerance.protocol import FaultToleranceApplyRequest
+from sglang.srt.fault_tolerance.utils import is_fault_tolerance_enabled
 from sglang.srt.hf_transformers import (
     get_processor,
     get_tokenizer,
@@ -108,6 +110,7 @@ from sglang.srt.managers.io_struct import (
     ElasticScaleUpdateReq,
     EmbeddingReqInput,
     EncoderDispatchErrorReq,
+    FaultToleranceDPExitOutput,
     FreezeGCReq,
     GenerateReqInput,
     HealthCheckOutput,
@@ -701,6 +704,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.server_args = server_args
         assert_published(server_args, role="tokenizer")
         self.startup_time: Optional[Dict[str, Any]] = None
+        self.fault_tolerance: Optional[FaultToleranceManager] = None
         parallel = get_parallel()
         self.elastic_worker_count = parallel.num_dp_ranks
         self.attn_replica_size = attn_replica_size()
@@ -734,6 +738,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Init running status
         self.init_running_status()
+
+        # Init fault tolerance state. Disabled FT keeps this as None.
+        self.init_fault_tolerance()
 
         # Init logging and dumping
         self.init_request_logging_and_dumping()
@@ -859,6 +866,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def init_ipc_channels(self, port_args: PortArgs):
         context = zmq.asyncio.Context(2)
+        self._zmq_context = context
         self.recv_from_detokenizer = get_zmq_socket(
             context, zmq.PULL, port_args.tokenizer_ipc_name, True
         )
@@ -916,6 +924,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def is_ready(self) -> bool:
         """Return whether this server should receive new requests."""
         return not self.is_pause and self.is_healthy()
+
+    def init_fault_tolerance(self):
+        if not is_fault_tolerance_enabled():
+            return
+
+        # Scheduler commands reuse the primary DPC and its scheduler connections.
+        # Per-node DPC control only stops locally owned scheduler processes.
+        self.fault_tolerance = FaultToleranceManager(
+            send_to_scheduler=self._async_dispatch_to_scheduler,
+            on_scale_down_committed=self._commit_ft_scale_down,
+        )
 
     def init_request_logging_and_dumping(self):
         # TODO: Refactor and organize the log export code.
@@ -1088,10 +1107,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # Same skip-detokenizer forwarding case as above.
                 (ConfigureLoggingReq, lambda x: None),
                 (ActiveRanksOutput, self.update_active_ranks),
+                (FaultToleranceDPExitOutput, self.update_ft_dp_exit),
                 (ElasticScaleUpdateReq, self.forward_elastic_scale_update),
                 (PauseContinueBroadcastReq, self._handle_pause_continue_broadcast),
             ]
         )
+        if self.fault_tolerance is not None:
+            self._result_dispatcher += self.fault_tolerance.init_request_dispatcher()
         self.init_communicators()
 
         self.sampling_params_class = SamplingParams
@@ -1118,6 +1140,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
 
         self._validate_routed_dp_rank(obj)
+        if self.fault_tolerance is not None:
+            routed_dp_rank = (
+                obj.routed_dp_rank if isinstance(obj, GenerateReqInput) else None
+            )
+            if error := self.fault_tolerance.admission_error(routed_dp_rank):
+                raise fastapi.HTTPException(status_code=503, detail=error)
 
         self._init_req_state(obj, request)
         request_states = {
@@ -2312,7 +2340,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Check an explicit DP pin against the width that is live right now."""
         if not isinstance(obj, GenerateReqInput) or obj.routed_dp_rank is None:
             return
-        num_dp_ranks = self.elastic_worker_count
+        num_dp_ranks = (
+            self.fault_tolerance.state.dp_size
+            if self.fault_tolerance is not None
+            else self.elastic_worker_count
+        )
         if num_dp_ranks <= 1 and obj.routed_dp_rank == 0:
             logger.debug(
                 f"routed_dp_rank={obj.routed_dp_rank} is ignored because num_dp_ranks={num_dp_ranks}"
@@ -2946,6 +2978,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             await asyncio.sleep(1.0)
 
     async def continue_generation(self, obj: ContinueGenerationReqInput):
+        ft = self.fault_tolerance
+        if ft is not None and ft.is_paused_or_recovering():
+            raise fastapi.HTTPException(
+                status_code=409, detail="Fault tolerance recovery is required."
+            )
         if self.tokenizer_ipc_name is not None:
             await self._pause_continue_through_router(obj)
             return
@@ -2981,6 +3018,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if self._pause_continue_future and not self._pause_continue_future.done():
             self._pause_continue_future.set_result(True)
             self._pause_continue_future = None
+
+    def fault_tolerance_status(self):
+        if self.fault_tolerance is None:
+            return 503, {"message": "fault_tolerance_disabled"}
+        return self.fault_tolerance.status()
+
+    def fault_tolerance_apply(self, obj: FaultToleranceApplyRequest):
+        if self.fault_tolerance is None:
+            return 503, {"message": "fault_tolerance_disabled"}
+        return self.fault_tolerance.submit(obj)
 
     async def update_weights_from_disk(
         self,
@@ -3149,6 +3196,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             loop.create_task(print_exception_wrapper(self.handle_loop))
         )
         self.event_loop = loop
+        if self.fault_tolerance is not None:
+            self.fault_tolerance.bind_event_loop(loop)
 
         # We only add signal handler when the tokenizer manager is in the main thread
         # due to the CPython limitation.
@@ -4333,7 +4382,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         state.event.set()
 
     def update_active_ranks(self, ranks: ActiveRanksOutput):
+        if self.fault_tolerance is not None:
+            ranks = self.fault_tolerance.observe_active_ranks(ranks)
+            if ranks is None:
+                return
+            self.update_control_communicator_fan_out(self.elastic_worker_count)
         self._dispatch_to_scheduler(ranks)
+
+    def _commit_ft_scale_down(self) -> None:
+        self.update_control_communicator_fan_out(self.elastic_worker_count)
 
     def forward_elastic_scale_update(self, msg: ElasticScaleUpdateReq):
         if not msg.success:
@@ -4373,10 +4430,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._open_elastic_shrink_gate()
             return
 
-        self._dispatch_to_scheduler(msg)
-        self.elastic_worker_count = physical_ep_size_to_dp_size(
+        worker_count = physical_ep_size_to_dp_size(
             msg.effective_ep_size, self.attn_replica_size
         )
+        if self.fault_tolerance is not None:
+            if msg.slot_count:
+                self.fault_tolerance.observe_elastic_scale(msg)
+            elif msg.direction == "shrink":
+                # Only the tail changes the slot width. FT updates control
+                # membership after the DPC acknowledges the route mask.
+                msg.slot_offset = worker_count
+                msg.slot_count = self.elastic_worker_count - worker_count
+                self._dispatch_to_scheduler(msg)
+                self.elastic_worker_count = worker_count
+                return
+        self._dispatch_to_scheduler(msg)
+        self.elastic_worker_count = worker_count
         if self.elastic_pending_stages:
             # Intermediate stage: keep pending_ep_size and the shrink gate as they are.
             self.update_control_communicator_fan_out(self.elastic_worker_count)
@@ -4607,6 +4676,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             pending_ep_size=final,
             scale_phase=responses[0].scale_phase,
         )
+
+    def update_ft_dp_exit(self, event: FaultToleranceDPExitOutput):
+        if self.fault_tolerance is not None:
+            active_ranks = self.fault_tolerance.observe_dp_exit(event)
+            if active_ranks is not None:
+                self.update_control_communicator_fan_out(self.elastic_worker_count)
+                self._dispatch_to_scheduler(active_ranks)
 
     def _handle_open_session_req_output(self, recv_obj):
         future = self.session_futures.get(recv_obj.session_id)
