@@ -31,6 +31,9 @@ from sglang.srt.hardware_backend.npu.attention.dcp_metadata import (
 from sglang.srt.hardware_backend.npu.attention.dsa_dcp import (
     forward_dcp_sparse_attention,
 )
+from sglang.srt.hardware_backend.npu.attention.dsa_index_k import (
+    plan_index_k_prefill_gather,
+)
 from sglang.srt.hardware_backend.npu.attention.mla_cache import (
     build_mla_prefix_token_indices,
     gather_mla_cache_tokens,
@@ -157,6 +160,7 @@ class ForwardMetadata:
     dcp_spec_seq_lens_cpu_int: Optional[torch.Tensor] = None
     dcp_spec_seq_lens: Optional[torch.Tensor] = None
     dcp_spec_block_tables: Optional[torch.Tensor] = None
+    index_k_prefill_gather_plan: Optional[tuple[torch.Tensor, torch.Tensor]] = None
 
     # swa attention mask for graph mode decode
     swa_mask: Optional[torch.Tensor] = None
@@ -912,6 +916,19 @@ class AscendAttnBackend(AttentionBackend):
                         device=self.device, dtype=torch.int32
                     )
                 )
+                if forward_batch.forward_mode.is_extend_without_speculative():
+                    pool = getattr(
+                        self.token_to_kv_pool, "full_kv_pool", self.token_to_kv_pool
+                    )
+                    if getattr(pool, "shard_index_k", False):
+                        self.forward_metadata.index_k_prefill_gather_plan = (
+                            plan_index_k_prefill_gather(
+                                self.forward_metadata.dcp_block_tables,
+                                forward_batch.seq_lens_cpu,
+                                pool.index_page_size,
+                                self.dcp_size,
+                            )
+                        )
             dcp_metadata = forward_batch.attn_dcp_metadata
             # Here, not in the model's prepare: deciding needs the forward mode
             # and extend_seq_lens_cpu, which prepare is not given. Dense MLA
