@@ -193,6 +193,59 @@ def prepare_fp8_layer_for_marlin(
         layer.bias = torch.nn.Parameter(layer.bias.detach(), requires_grad=False)
 
 
+def prepare_moe_fp8_layer_for_marlin(
+    layer: torch.nn.Module, weight_block_size: list[int], scale_dtype: torch.dtype
+) -> None:
+    """Repack block-quantized FP8 experts for W8A16 Marlin MoE.
+
+    Takes float8_e4m3fn ``w13_weight`` [E, 2N, K] and ``w2_weight`` [E, K, N]
+    with float32 ``*_weight_scale_inv`` [E, ceil(n / block_n), k / block_k].
+    Each block scale becomes a group-``block_k`` scale on every output channel
+    of its block, in ``scale_dtype`` (the activation dtype) with the FP8
+    exponent bias folded in, as for dense FP8 Marlin. Gate/up rows keep their
+    [gate; up] order.
+    """
+    block_n, block_k = weight_block_size
+
+    def repack(
+        weight: torch.Tensor, scale_inv: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        num_experts, size_n, size_k = weight.shape
+        if weight.dtype != torch.float8_e4m3fn:
+            raise ValueError(f"FP8 Marlin MoE needs float8_e4m3fn, got {weight.dtype}")
+        if size_k % block_k or size_n % 64:
+            raise ValueError(
+                f"FP8 Marlin MoE needs k % {block_k} == 0 and n % 64 == 0, "
+                f"got [n, k] = [{size_n}, {size_k}]"
+            )
+        scales = torch.empty(
+            (num_experts, size_k // block_k, size_n),
+            dtype=scale_dtype,
+            device=weight.device,
+        )
+        for e in range(num_experts):
+            # [ceil(n / block_n), k / block_k] -> [k / block_k, n]
+            group_scales = scale_inv[e].T.repeat_interleave(block_n, dim=1)
+            scales[e] = fp8_fused_exponent_bias_into_scales(
+                marlin_permute_scales(
+                    s=group_scales[:, :size_n].to(scale_dtype),
+                    size_k=size_k,
+                    size_n=size_n,
+                    group_size=block_k,
+                )
+            )
+        return _repack_moe_fp8_weight_for_marlin(weight), scales
+
+    w13, w13_scale = repack(layer.w13_weight.data, layer.w13_weight_scale_inv.data)
+    w2, w2_scale = repack(layer.w2_weight.data, layer.w2_weight_scale_inv.data)
+    layer.w13_weight = torch.nn.Parameter(w13, requires_grad=False)
+    layer.w2_weight = torch.nn.Parameter(w2, requires_grad=False)
+    layer.w13_weight_scale = torch.nn.Parameter(w13_scale, requires_grad=False)
+    layer.w2_weight_scale = torch.nn.Parameter(w2_scale, requires_grad=False)
+    del layer.w13_weight_scale_inv
+    del layer.w2_weight_scale_inv
+
+
 def pack_fp8_to_int32(
     fp8_tensor: torch.Tensor, size_k_first: bool = True
 ) -> torch.Tensor:
@@ -208,3 +261,88 @@ def pack_fp8_to_int32(
     # with `.view(torch.int32)`, it become (N, K // 4)
     int32_tensor = fp8_tensor.view(torch.int32)
     return int32_tensor.T.contiguous() if size_k_first else int32_tensor
+
+
+def _repack_moe_fp8_weight_for_marlin(weight: torch.Tensor) -> torch.Tensor:
+    """Repack E4M3 experts [E, n, k] into Marlin's 8-bit layout [E, k / 16, 4n]."""
+    num_experts, size_n, size_k = weight.shape
+    perm = torch.empty(0, dtype=torch.int32, device=weight.device)
+    output = torch.empty(
+        (num_experts, size_k // 16, size_n * 4),
+        dtype=torch.int32,
+        device=weight.device,
+    )
+    for i, expert in enumerate(weight):
+        output[i] = gptq_marlin_repack(
+            b_q_weight=pack_fp8_to_int32(expert, size_k_first=False).T.contiguous(),
+            perm=perm,
+            size_k=size_k,
+            size_n=size_n,
+            num_bits=8,
+        )
+    return output
+
+
+def prepare_moe_mxfp8_layer_for_marlin(layer: torch.nn.Module) -> None:
+    """Repack canonical E4M3 experts and unswizzled group-32 E8M0 scales.
+
+    Gate/up rows remain in [gate; up] order. Unlike ordinary FP8 Marlin,
+    E8M0 scales retain their exponent bytes rather than absorbing an FP8 bias.
+    """
+    from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+        _permute_moe_fp4_scales_for_marlin,
+        mxfp4_marlin_process_scales,
+    )
+
+    w13 = layer.w13_weight.data
+    w2 = layer.w2_weight.data
+    num_experts, w13_size_n, hidden_size = w13.shape
+    intermediate_size = w13_size_n // 2
+    if w13.dtype != torch.float8_e4m3fn or w2.dtype != torch.float8_e4m3fn:
+        raise ValueError(
+            f"MXFP8 Marlin needs float8_e4m3fn experts, got {w13.dtype} and {w2.dtype}"
+        )
+    if w2.shape != (num_experts, hidden_size, intermediate_size):
+        raise ValueError(
+            f"MXFP8 Marlin w2 shape {tuple(w2.shape)} does not match "
+            f"w13 shape {tuple(w13.shape)}"
+        )
+    if hidden_size % 128 or intermediate_size % 64:
+        raise ValueError(
+            "MXFP8 Marlin needs hidden_size % 128 == 0 and intermediate_size % 64 "
+            f"== 0, got {hidden_size} and {intermediate_size}"
+        )
+
+    def permute_scales(scales: torch.Tensor, size_n: int, size_k: int) -> torch.Tensor:
+        if scales.shape != (num_experts, size_n, size_k // 32):
+            raise ValueError(
+                f"MXFP8 Marlin scale shape {tuple(scales.shape)} does not match "
+                f"[{num_experts}, {size_n}, {size_k // 32}]"
+            )
+        if scales.dtype not in (torch.uint8, torch.float8_e8m0fnu):
+            raise ValueError(f"MXFP8 Marlin needs E8M0 scale bytes, got {scales.dtype}")
+        # BF16 represents E8M0 exactly and supports the shared scale permutation.
+        scales = scales.view(torch.float8_e8m0fnu).to(torch.bfloat16)
+        return _permute_moe_fp4_scales_for_marlin(
+            scales,
+            num_experts=num_experts,
+            size_n=size_n,
+            size_k=size_k,
+            group_size=32,
+            process_scales=mxfp4_marlin_process_scales,
+        )
+
+    w13_scale = permute_scales(layer.w13_weight_scale_inv.data, w13_size_n, hidden_size)
+    w2_scale = permute_scales(
+        layer.w2_weight_scale_inv.data, hidden_size, intermediate_size
+    )
+    layer.w13_weight = torch.nn.Parameter(
+        _repack_moe_fp8_weight_for_marlin(w13), requires_grad=False
+    )
+    layer.w2_weight = torch.nn.Parameter(
+        _repack_moe_fp8_weight_for_marlin(w2), requires_grad=False
+    )
+    layer.w13_weight_scale = torch.nn.Parameter(w13_scale, requires_grad=False)
+    layer.w2_weight_scale = torch.nn.Parameter(w2_scale, requires_grad=False)
+    del layer.w13_weight_scale_inv
+    del layer.w2_weight_scale_inv

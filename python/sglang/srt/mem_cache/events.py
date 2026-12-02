@@ -24,6 +24,8 @@ import logging
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Iterable, Optional
 
+import msgspec
+
 from sglang.srt.disaggregation.kv_events import (
     AllBlocksCleared,
     BlockRemoved,
@@ -253,6 +255,20 @@ def mm_routing_spans(token_ids, block_size: int, num_blocks: int):
     return per_block if any_span else None
 
 
+def event_namespace_seed(
+    extra_key: Optional[str],
+    cache_salt: Optional[str],
+    dynamo_format: bool,
+    lora_names: KvEventLoraNames,
+) -> Optional[bytes]:
+    if dynamo_format:
+        return kv_event_namespace_seed(extra_key=extra_key, cache_salt=cache_salt)
+    return kv_event_namespace_seed(
+        extra_key=extra_key if lora_names.get(extra_key) is not None else None,
+        cache_salt=None,
+    )
+
+
 class KVCacheEventRecorder:
     """Collects KV placement events for one cache.
 
@@ -297,6 +313,7 @@ class KVCacheEventRecorder:
                     and tail.lora_id == event.lora_id
                     and tail.block_size == event.block_size
                     and tail.cache_salt == event.cache_salt
+                    and tail.request_cache_salt == event.request_cache_salt
                     and tail.session_id == event.session_id
                     and tail.lora_name == event.lora_name
                     and tail.block_hashes
@@ -343,19 +360,15 @@ class KVCacheEventRecorder:
             return None
         return hash_str_to_int64(parent_hash_values[-1])
 
-    def _namespace_seed(self, node: Any) -> Optional[bytes]:
-        if not self.dynamo_format:
-            return kv_event_namespace_seed(
-                extra_key=(
-                    node.key.extra_key
-                    if self.lora_names.get(node.key.extra_key) is not None
-                    else None
-                ),
-                cache_salt=None,
-            )
-        return kv_event_namespace_seed(
-            extra_key=node.key.extra_key, cache_salt=node.key.cache_salt
+    def namespace_seed(
+        self, extra_key: Optional[str], cache_salt: Optional[str]
+    ) -> Optional[bytes]:
+        return event_namespace_seed(
+            extra_key, cache_salt, self.dynamo_format, self.lora_names
         )
+
+    def _namespace_seed(self, node: Any) -> Optional[bytes]:
+        return self.namespace_seed(node.key.extra_key, node.key.cache_salt)
 
     def record_store(
         self, node: Any, medium=None, *, session_id: Optional[str] = None
@@ -379,6 +392,11 @@ class KVCacheEventRecorder:
             self.lora_names.resolve(node.key.extra_key)
             if self.dynamo_format
             else self.lora_names.get(node.key.extra_key)
+        )
+        request_cache_salt = (
+            node.key.request_cache_salt
+            if self.dynamo_format and node.key.request_cache_salt != node.key.cache_salt
+            else msgspec.UNSET
         )
 
         page_index = 0
@@ -409,6 +427,7 @@ class KVCacheEventRecorder:
                     lora_id=None,
                     medium=medium,
                     cache_salt=node.key.cache_salt,
+                    request_cache_salt=request_cache_salt,
                     session_id=session_id,
                     lora_name=lora_name,
                     mm_routing_spans=(

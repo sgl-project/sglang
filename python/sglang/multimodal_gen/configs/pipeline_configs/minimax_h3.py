@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits.minimax_h3 import MiniMaxH3DiTConfig
 from sglang.multimodal_gen.configs.models.encoders.minimax_h3_qwen3vl import (
     MiniMaxH3Qwen3VLConfig,
@@ -39,6 +40,13 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
     # generic TI2V image resize would both duplicate that work and overwrite
     # the already-resolved target canvas.
     skip_input_image_preprocess: bool = True
+    # How fl2va keyframes reach the target canvas: "stretch" resizes the first
+    # keyframe directly (followers cover-crop); "source_crop" center-crops
+    # every keyframe to the canvas aspect at source resolution, then resizes.
+    keyframe_fit: str = "stretch"
+    # Cut the decoded soundtrack to the video's duration. The audio latents
+    # cover whole hops, so the raw waveform runs a few hundred samples long.
+    trim_audio_to_video: bool = False
     native_only_components: tuple[str, ...] = (
         "text_encoder",
         "transformer",
@@ -89,9 +97,20 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
             dit_layerwise_offload_modes=("auto", "memory"),
             keep_resident_min_available_gb=120,
             keep_resident_components=("dit", "text_encoder", "vae"),
+            # --model-variant fl2va+ref2va loads a second DiT of the same size
+            dit_weight_gb=61.73,
             auto_enable_cfg_parallel=False,
             supports_cfg_parallel=False,
         )
+
+    def extra_dit_components(self, server_args) -> tuple[str, ...]:
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.task_profiles import (
+            MINIMAX_H3_DUAL_VARIANT,
+        )
+
+        variant = str(server_args.model_variant or "").strip().lower()
+        # the Ref2VA DiT of a fl2va+ref2va server
+        return ("transformer_2",) if variant == MINIMAX_H3_DUAL_VARIANT else ()
 
     @staticmethod
     def _server_arg_value(value):
@@ -119,6 +138,18 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
             return attention_backend
         attention_backend = self._server_arg_value(attention_backend)
         return AttentionBackendEnum[str(attention_backend).strip().upper()]
+
+    def ulysses_exchange_over_cuda_ipc(self, server_args) -> bool:
+        # dense attention pipelines its exchange over the copy-engine transport;
+        # a sparse backend's plain exchange picks its transport per call
+        from sglang.multimodal_gen.runtime.layers.attention.layer import (
+            PIPELINED_ATTENTION_BACKENDS,
+        )
+
+        return envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS not in (0, 1) and (
+            self.resolve_transformer_attention_backend(server_args)
+            in (None, *PIPELINED_ATTENTION_BACKENDS)
+        )
 
     def uses_subblock_attention(self, server_args) -> bool:
         """Return whether H3 must build SubBlock-only request metadata."""
@@ -379,6 +410,10 @@ class FastH3PipelineConfig(MiniMaxH3PipelineConfig):
             'Use quality="exact", or the default "lossless".'
         )
 
+    def extra_dit_components(self, server_args) -> tuple[str, ...]:
+        # one partition; validate_server_args rejects --model-variant
+        return ()
+
     def validate_server_args(self, server_args) -> None:
         if server_args.model_variant is not None:
             raise ValueError(
@@ -445,6 +480,11 @@ class FastH3OmniPipelineConfig(FastH3PipelineConfig):
 class PikaH3FlexPipelineConfig(MiniMaxH3PipelineConfig):
     """Pika H3 Flex: base MiniMax-H3 with Pika's six-step LoRA adapters."""
 
+    # Pika's reference pipeline center-crops keyframes before resizing.
+    keyframe_fit: str = "source_crop"
+    # Pika's reference audio decode step trims to the video's duration.
+    trim_audio_to_video: bool = True
+
     def validate_server_args(self, server_args) -> None:
         # A BF16 merge rounds away about a third of the adapters' update (by
         # norm, under auto's 50% cutoff), so keep them unmerged like the
@@ -461,10 +501,23 @@ class PikaH3FlexPipelineConfig(MiniMaxH3PipelineConfig):
         )
 
 
+@dataclass
+class PiH3PipelineConfig(MiniMaxH3PipelineConfig):
+    """pi-H3: pi-Flow adapters of the AdaLN-pruned MiniMax-H3."""
+
+    def validate_quality_deployment(self, server_args) -> None:
+        raise ValueError(
+            'quality="high" is audited only for the base MiniMax-H3 50-step '
+            "4xH200 deployment; pi-H3 has no audited high-quality deployment. "
+            'Use quality="exact", or the default "lossless".'
+        )
+
+
 __all__ = [
     "FastH3OmniPipelineConfig",
     "FastH3PipelineConfig",
     "MiniMaxH3PipelineConfig",
+    "PiH3PipelineConfig",
     "PikaH3FlexPipelineConfig",
 ]
 
@@ -474,6 +527,7 @@ def register():
         FastH3OmniSamplingParams,
         FastH3SamplingParams,
         MiniMaxH3SamplingParams,
+        PiH3SamplingParams,
         PikaH3FlexSamplingParams,
     )
     from sglang.multimodal_gen.registry import register_configs
@@ -528,6 +582,18 @@ def register():
         model_detectors=[
             lambda model_id: (
                 "pikah3flex" in model_id.lower().replace("-", "").replace("_", "")
+            )
+        ],
+    )
+    register_configs(
+        sampling_param_cls=PiH3SamplingParams,
+        pipeline_config_cls=PiH3PipelineConfig,
+        hf_model_paths=[
+            "Lakonik/pi-H3",
+        ],
+        model_detectors=[
+            lambda model_id: (
+                "pih3" in model_id.lower().replace("-", "").replace("_", "")
             )
         ],
     )
