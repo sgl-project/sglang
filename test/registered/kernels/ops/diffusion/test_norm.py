@@ -92,6 +92,23 @@ def _gn_silu_reference(x, weight, bias, num_groups, eps=EPS):
     return F.silu(F.group_norm(x, num_groups, weight=weight, bias=bias, eps=eps))
 
 
+def _stable_gn_silu_reference(x, weight, bias, num_groups, eps=EPS):
+    """Centered fp64 GroupNorm + SiLU.
+
+    ``F.group_norm`` with fp32 affine params is itself off by ~1e-2 on constant
+    and large-offset inputs, so it cannot gate those cases.
+    """
+    xf = x.double()
+    n, channels = xf.shape[:2]
+    grouped = xf.reshape(n, num_groups, -1)
+    mean = grouped.mean(dim=-1, keepdim=True)
+    var = (grouped - mean).square().mean(dim=-1, keepdim=True).clamp_min(0)
+    y = ((grouped - mean) * torch.rsqrt(var + eps)).reshape_as(xf)
+    view = (1, channels) + (1,) * (xf.ndim - 2)
+    y = y * weight.double().view(view) + bias.double().view(view)
+    return F.silu(y).to(x.dtype)
+
+
 @torch.no_grad()
 @pytest.mark.parametrize("shape,num_groups", GN_CASES)
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -123,6 +140,46 @@ def test_triton_group_norm_silu_large_tile_bf16():
     torch.testing.assert_close(
         triton_group_norm_silu(x, weight, bias, num_groups=num_groups),
         _gn_silu_reference(x, weight, bias, num_groups),
+        atol=atol,
+        rtol=rtol,
+    )
+
+
+@torch.no_grad()
+@pytest.mark.parametrize(
+    "shape,num_groups,kind",
+    [
+        ((1, 1, 17), 1, "constant"),
+        ((1, 1, 65), 1, "constant"),
+        ((1, 1, 127), 1, "constant"),
+        ((1, 1, 256), 1, "shifted"),
+        ((2, 8, 17), 4, "shifted"),
+        ((1, 1, 1 << 18), 1, "constant"),
+        ((1, 1, 1 << 18), 1, "shifted"),
+    ],
+)
+def test_triton_group_norm_silu_constant_and_large_offset(shape, num_groups, kind):
+    # group_size >= 2**18 takes the chunked stats path; smaller shapes take
+    # the single kernel. Both used to NaN or drift by O(1) here.
+    channels = shape[1]
+    if kind == "constant":
+        x = torch.full(shape, 12345.6, device=DEVICE, dtype=torch.float32)
+    else:
+        numel = 1
+        for dim in shape:
+            numel *= dim
+        x = (10000.0 + 0.01 * torch.sin(torch.arange(numel, device=DEVICE))).reshape(
+            shape
+        )
+    weight = torch.randn(channels, device=DEVICE, dtype=torch.float32)
+    bias = torch.randn(channels, device=DEVICE, dtype=torch.float32)
+
+    actual = triton_group_norm_silu(x, weight, bias, num_groups=num_groups)
+    assert torch.isfinite(actual).all()
+    atol, rtol = _tol(torch.float32)
+    torch.testing.assert_close(
+        actual,
+        _stable_gn_silu_reference(x, weight, bias, num_groups),
         atol=atol,
         rtol=rtol,
     )
