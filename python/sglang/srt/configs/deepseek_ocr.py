@@ -550,7 +550,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
             image_shapes.append((img_w, img_h))
 
             # Both official processors threshold on their own crop size (640 for
-            # OCR-1, 768 for OCR-2), which is what `image_size` holds here.
+            # OCR-1, 768 for OCR-2), which is what `image_size` defaults to.
             if img_w <= image_size and img_h <= image_size:
                 crop_ratio = [1, 1]
             else:
