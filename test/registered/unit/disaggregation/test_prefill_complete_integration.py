@@ -231,7 +231,9 @@ class TestAllocationIntegration(CustomTestCase):
     def test_encoder_failure_before_sender_wakes_decode_in_either_order(self):
         enter_scope(self, get_parallel().override(pp_rank=0))
         override = get_context().override_server_args(
-            language_only=True, encoder_transfer_backend="zmq_to_scheduler"
+            disaggregation_decode_allocation_policy="prefill_complete",
+            language_only=True,
+            encoder_transfer_backend="zmq_to_scheduler",
         )
         override.install()
         self.addCleanup(override.restore)
@@ -1514,7 +1516,7 @@ class TestAllocationIntegration(CustomTestCase):
         room while the worker is still reading its status."""
         from sglang.srt.disaggregation.common.conn import KVTransferError
 
-        sender, receiver = self.sender(), self.receiver()
+        sender, _receiver = self.sender(), self.receiver()
         self.flush()
         sender.mark_prefill_complete()
         self.flush()

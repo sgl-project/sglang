@@ -269,13 +269,15 @@ class SchedulerRequestReceiver:
                 else:
                     status_code = HTTPStatus(int(error_code))
                 prepare_abort(req, error_msg, status_code=status_code)
-                self.request_retirer.retire_unadmitted(req)
-                if (
-                    self.notify_encoder_failure is not None
-                    and req.bootstrap_host not in (None, FAKE_BOOTSTRAP_HOST)
-                    and req.bootstrap_room is not None
-                ):
-                    self.notify_encoder_failure(req.bootstrap_room)
+                try:
+                    self.request_retirer.retire_unadmitted(req)
+                finally:
+                    if (
+                        self.notify_encoder_failure is not None
+                        and req.bootstrap_host not in (None, FAKE_BOOTSTRAP_HOST)
+                        and req.bootstrap_room is not None
+                    ):
+                        self.notify_encoder_failure(req.bootstrap_room)
         return recv_reqs
 
     def _finalize_shm_features(self, recv_reqs: Optional[List]) -> None:

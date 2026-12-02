@@ -7,7 +7,6 @@ from concurrent.futures import ThreadPoolExecutor
 import openai
 import requests
 
-from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kits.mmmu_vlm_kit import MMMUMixin
 from sglang.test.server_fixtures.disaggregation_fixture import (
@@ -19,6 +18,7 @@ from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     admin_post,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 from sglang.test.vlm_utils import (
     IMAGE_MAN_IRONING_URL,
@@ -147,7 +147,7 @@ class TestEPDDisaggregationKimiVL(PDDisaggregationServerBase):
         finally:
             if cls.process_encode:
                 try:
-                    kill_process_tree(cls.process_encode.pid)
+                    terminate_and_kill_process_tree(cls.process_encode)
                 except Exception as e:
                     print(f"Error killing encode process: {e}")
 
@@ -413,7 +413,7 @@ class TestEPDDisaggregationMultiEncoders(MMMUMixin, PDDisaggregationServerBase):
         ]:
             if process:
                 try:
-                    kill_process_tree(process.pid)
+                    terminate_and_kill_process_tree(process)
                 except Exception as e:
                     print(f"Error killing process: {e}")
 
