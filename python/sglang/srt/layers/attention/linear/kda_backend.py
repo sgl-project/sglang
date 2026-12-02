@@ -577,6 +577,13 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 dtype=torch.int32,
                 device=model_runner.device,
             )
+        from sglang.kernels.ops.attention.linear.kda_replayssm_fold_sm103 import (
+            is_kda_fold_sm103_enabled,
+            prepare_kda_fold_sm103,
+        )
+
+        if is_kda_fold_sm103_enabled() and torch.cuda.is_available():
+            prepare_kda_fold_sm103(model_runner.device)
 
     @staticmethod
     def _can_fuse_accept_state(verify_backend) -> bool:

@@ -1566,6 +1566,9 @@ class Envs:
     SGLANG_FLASHINFER_AUTOTUNE_EXTEND = EnvBool(False)
     # Opt-in BF16 GEMM dispatch for measured Cosmos3 GEN shapes on RTX PRO 6000.
     SGLANG_OPT_COSMOS3_SM120_GEMM = EnvBool(False)
+    # Opt-in SM103 CUDA KDA ReplaySSM exact fold kernel (default off).
+    SGLANG_OPT_KDA_FOLD_SM103 = EnvBool(False)
+    SGLANG_OPT_KDA_FOLD_SM103_VARIANT = EnvInt(4)
     SGLANG_ENABLE_FLUX3_PRIMS_TS_AUTOTUNE = EnvBool(False)
     SGLANG_OPT_FLUX3_PRIMS_TS_TUNING_BUCKETS = EnvTuple(tuple())
     SGLANG_USE_SAGE_ATTENTION_IMPL = EnvStr("")
