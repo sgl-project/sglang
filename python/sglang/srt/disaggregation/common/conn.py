@@ -153,8 +153,8 @@ class PrefillServerInfo:
     state_wire: Optional[List[List[Optional[str]]]] = None
     # Each pipeline stage's entries, by stage, when the stages differ.
     state_wires: Optional[List[Optional[List[List[Optional[str]]]]]] = None
-    # Non-checksum metadata buffer item sizes; None from a prefill that
-    # predates this field.
+    # Non-checksum metadata buffer item sizes when prefill exchanges them;
+    # None when it does not or predates this field.
     aux_item_lens: Optional[List[int]] = None
     decode_allocation_policy: str = "early"
     # Each prefill shard-group rank owns a subset of logical KV pages.
@@ -919,10 +919,6 @@ class CommonKVManager(BaseKVManager):
     ) -> None:
         if not self.exchange_aux_item_lens and dst_aux_item_lens is None:
             return
-        # Backends call this per chunk; a peer with our exact layout passes.
-        same_layout = dst_aux_item_lens == self.kv_args.aux_item_lens
-        if same_layout and len(dst_aux_ptrs) == len(dst_aux_item_lens):
-            return
 
         src_ptrs = self.kv_args.aux_data_ptrs
         src_item_lens = self.kv_args.aux_item_lens
@@ -947,42 +943,6 @@ class CommonKVManager(BaseKVManager):
                 "and compatible metadata buffers."
             )
 
-    def _required_aux_item_lens(self) -> List[int]:
-        lens = list(self.kv_args.aux_item_lens)
-        if get_disagg().disaggregation_enable_kv_checksum and lens:
-            return lens[:-1]
-        return lens
-
-    def validate_prefill_aux_buffers(
-        self, src_aux_item_lens: Optional[List[int]]
-    ) -> None:
-        if not self.exchange_aux_item_lens and src_aux_item_lens is None:
-            return
-
-        dst_item_lens = self._required_aux_item_lens()
-        slots = MetadataBuffers.CUSTOMIZED_INFO_SLOTS
-        if not (
-            src_aux_item_lens is not None
-            and len(src_aux_item_lens) == len(dst_item_lens)
-            and (
-                not self.customized_info_enabled
-                or (
-                    len(src_aux_item_lens) >= slots.stop
-                    and src_aux_item_lens[slots] == dst_item_lens[slots]
-                )
-            )
-            and all(src <= dst for src, dst in zip(src_aux_item_lens, dst_item_lens))
-        ):
-            raise ValueError(
-                "Disaggregation metadata buffer layout mismatch: "
-                f"prefill has item sizes {src_aux_item_lens}, "
-                f"decode has item sizes {dst_item_lens}. "
-                "Both servers must run a build that reports metadata buffer sizes, "
-                "with the same SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES, a decode "
-                "--disaggregation-max-top-logprobs-num at least prefill's, and "
-                "compatible metadata buffers."
-            )
-
     def _aux_rows_match(
         self, src_item_lens: List[int], dst_item_lens: List[int]
     ) -> bool:
@@ -998,6 +958,34 @@ class CommonKVManager(BaseKVManager):
             src <= dst if i == hidden_states_index else src == dst
             for i, (src, dst) in enumerate(zip(src_item_lens, dst_item_lens))
         )
+
+    def _required_aux_item_lens(self) -> List[int]:
+        lens = list(self.kv_args.aux_item_lens)
+        if get_disagg().disaggregation_enable_kv_checksum and lens:
+            return lens[:-1]
+        return lens
+
+    def validate_prefill_aux_buffers(
+        self, src_aux_item_lens: Optional[List[int]]
+    ) -> None:
+        if not self.exchange_aux_item_lens and src_aux_item_lens is None:
+            return
+
+        dst_item_lens = self._required_aux_item_lens()
+        if not (
+            src_aux_item_lens is not None
+            and len(src_aux_item_lens) == len(dst_item_lens)
+            and self._aux_rows_match(src_aux_item_lens, dst_item_lens)
+        ):
+            raise ValueError(
+                "Disaggregation metadata buffer layout mismatch: "
+                f"prefill has item sizes {src_aux_item_lens}, "
+                f"decode has item sizes {dst_item_lens}. "
+                "Both servers must run a build that reports metadata buffer sizes, "
+                "with the same SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES, "
+                "--disaggregation-max-top-logprobs-num and --sampling-mask-max-tokens, "
+                "and compatible metadata buffers."
+            )
 
     def update_status(self, bootstrap_room: int, status: KVPoll):
         # Bootstrap thread and scheduler thread can both open the same room.
@@ -2067,9 +2055,8 @@ class CommonKVManager(BaseKVManager):
         wire = state_wire(self.kv_args)
         if wire:
             payload["state_wire"] = wire
-        # Sent even at the default layout, so a decode with longer rows can
-        # tell a same-build prefill from one that predates the field.
-        payload["aux_item_lens"] = self._required_aux_item_lens()
+        if self.exchange_aux_item_lens:
+            payload["aux_item_lens"] = self._required_aux_item_lens()
 
         if envs.SGLANG_RUST_SERVER.get() and self.attn_dp_size > 1:
             topology_rows = get_parallel().world_group.all_gather_object(payload)

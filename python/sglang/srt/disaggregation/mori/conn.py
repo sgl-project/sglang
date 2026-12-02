@@ -1497,7 +1497,8 @@ class MoriKVManager(CommonKVManager):
 
         peer = self._peers[peer_info.engine_key]
         copies = []
-        # validate_aux_buffers admits a decode whose rows are longer than ours.
+        # validate_aux_buffers admits a decode whose hidden-states row is longer
+        # than ours.
         dst_item_lens = peer_info.dst_aux_item_lens or self.kv_args.aux_item_lens
         for i in range(len(self._local_keys.aux)):
             item_len = self.kv_args.aux_item_lens[i]
@@ -2117,10 +2118,12 @@ class MoriKVManager(CommonKVManager):
             dcp_rank,
             packed_state_layer_ids,
             packed_kv_layer_ids,
-            # Sent at every layout so a prefill can tell a same-build decode
-            # from one that predates the frame (which sends it empty).
-            struct.pack(
-                f"<{len(self.kv_args.aux_item_lens)}Q", *self.kv_args.aux_item_lens
+            (
+                struct.pack(
+                    f"<{len(self.kv_args.aux_item_lens)}Q", *self.kv_args.aux_item_lens
+                )
+                if self.exchange_aux_item_lens
+                else b""
             ),
         ]
 

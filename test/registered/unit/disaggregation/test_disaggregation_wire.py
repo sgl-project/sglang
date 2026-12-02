@@ -956,7 +956,7 @@ class TestDisaggregationWire(unittest.TestCase):
             state_types=None,
         )
         for exchange, checksum, expected_aux in (
-            (False, False, [8, 64, 128, 64, 64]),
+            (False, False, None),
             (True, False, [8, 64, 128, 64, 64]),
             (True, True, [8, 64, 128, 64]),
         ):
@@ -972,7 +972,10 @@ class TestDisaggregationWire(unittest.TestCase):
             ):
                 reg_mgr.register_to_bootstrap()
             sent = put_mock.call_args.kwargs["json"]
-            self.assertEqual(sent["aux_item_lens"], expected_aux)
+            if expected_aux is None:
+                self.assertNotIn("aux_item_lens", sent)
+            else:
+                self.assertEqual(sent["aux_item_lens"], expected_aux)
 
         def init_receiver(
             *,
@@ -1025,15 +1028,24 @@ class TestDisaggregationWire(unittest.TestCase):
                 receiver.init(0)
             return receiver, mgr, setup
 
+        hidden_states = MetadataBuffers.hidden_states_buffer_index(False, False)
         for name, kwargs, accepted in (
             (
-                "older prefill missing aux_item_lens",
+                "prefill sends no aux_item_lens",
                 {"prefill_aux": None, "decode_aux": [8, 64, 128, 64]},
                 False,
             ),
             (
-                "default prefill, decode with longer rows",
+                "decode with a longer row",
                 {"prefill_aux": [8, 64, 128, 64], "decode_aux": [8, 64, 256, 64]},
+                False,
+            ),
+            (
+                "decode with a longer hidden-states row",
+                {
+                    "prefill_aux": [64] * hidden_states + [64, 64],
+                    "decode_aux": [64] * hidden_states + [128, 64],
+                },
                 True,
             ),
             (
@@ -1046,10 +1058,10 @@ class TestDisaggregationWire(unittest.TestCase):
                 False,
             ),
             (
-                "decode longer row with decode checksum",
+                "decode checksum buffer is not compared",
                 {
                     "prefill_aux": [8, 64, 128, 64],
-                    "decode_aux": [8, 64, 256, 64, 64],
+                    "decode_aux": [8, 64, 128, 64, 64],
                     "decode_checksum": True,
                 },
                 True,

@@ -4225,10 +4225,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             session_id.encode("ascii"),
             packed_kv_data_ptrs,
             packed_aux_data_ptrs,
-            # Sent at every layout so a prefill can tell a same-build decode
-            # from one that predates the frame (which sends it empty).
-            struct.pack(
-                f"{len(self.kv_args.aux_item_lens)}Q", *self.kv_args.aux_item_lens
+            # Always sent, empty unless exchange_aux_item_lens.
+            (
+                struct.pack(
+                    f"{len(self.kv_args.aux_item_lens)}Q", *self.kv_args.aux_item_lens
+                )
+                if self.exchange_aux_item_lens
+                else b""
             ),
             packed_state_data_ptrs,
             dst_tp_rank,

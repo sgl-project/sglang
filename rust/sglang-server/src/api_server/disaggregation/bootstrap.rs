@@ -53,8 +53,7 @@ struct PrefillServerInfo {
     /// Each stage's state entries, by stage, when the stages differ.
     #[serde(skip_serializing_if = "Option::is_none")]
     state_wires: Option<Vec<Option<serde_json::Value>>>,
-    /// Non-checksum metadata buffer item sizes; absent from a prefill that
-    /// predates the field.
+    /// Non-checksum metadata buffer item sizes when prefill exchanges them.
     #[serde(skip_serializing_if = "Option::is_none")]
     aux_item_lens: Option<Vec<i64>>,
     follow_bootstrap_room: bool,
