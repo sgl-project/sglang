@@ -20,13 +20,16 @@ def _dspark_draw(monkeypatch):
     executor = TargetVerifyExecutor.__new__(TargetVerifyExecutor)
     executor.gamma = 5
     executor._simulate_acc_len = 3.5
-    executor._simulated_correct_len = torch.zeros((1,), dtype=torch.int64)
+    executor._simulated_num_correct_drafts = torch.zeros((1,), dtype=torch.int64)
     executor._simulated_acc_len_rng = simulated_acc_len_generator(17)
     executor.verify_epilogue = None
 
     def draw():
         executor.begin_simulated_step()
-        return executor._simulated_correct_len.item(), executor._simulated_bonus_seed
+        return (
+            executor._simulated_num_correct_drafts.item(),
+            executor._simulated_bonus_seed,
+        )
 
     return draw
 
@@ -50,7 +53,7 @@ def _dflash_draw(monkeypatch):
             draft_input=object(),
             prefix_lens=torch.tensor([3]),
             bs=1,
-        )[1].item()
+        ).accept_lens.item()
 
     return draw
 
