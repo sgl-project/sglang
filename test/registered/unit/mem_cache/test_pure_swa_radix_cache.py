@@ -136,6 +136,7 @@ class TestPureSWARadixCache(CustomTestCase):
             full_untruncated_fill_ids=token_ids,
             extra_key=None,
             cache_salt=None,
+            _user_cache_salt=None,
             last_node=cache.root_node,
             lock=None,
             priority=0,
@@ -184,7 +185,7 @@ class TestPureSWARadixCache(CustomTestCase):
             need_sort=False,
         )
         pool = ReqToTokenPool(
-            size=2, max_context_len=size, device="cpu", enable_memory_saver=False
+            size=2, row_width=size, device="cpu", enable_memory_saver=False
         )
         kv_storage_of(pool, allocator).bind_window_retention(window, None)
         cache = PureSWARadixCache(
@@ -204,6 +205,7 @@ class TestPureSWARadixCache(CustomTestCase):
             full_untruncated_fill_ids=token_ids,
             extra_key=None,
             cache_salt=None,
+            _user_cache_salt=None,
             last_node=cache.root_node,
             lock=None,
             priority=0,
