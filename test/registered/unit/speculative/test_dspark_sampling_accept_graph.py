@@ -93,7 +93,7 @@ def _eager_reference(io, sampler, bs, rejection_noise=None):
         verify_num_draft_tokens=STRIDE,
         rejection_noise=rejection_noise,
     )
-    return dspark_verify.build_accept_outs(
+    return dspark_verify.build_block_accept(
         correct_len=correct_len,
         bonus=bonus,
         cap_trim_lens=trim,
@@ -123,7 +123,13 @@ def _graph(epi, sampler, monkeypatch, rejection_noise=None):
     )
 
 
-_FIELDS = ("correct_len", "bonus", "commit_lens", "new_seq_lens", "out_tokens")
+_FIELDS = (
+    "num_correct_drafts",
+    "bonus_tokens",
+    "accept_lens",
+    "new_seq_lens",
+    "tokens",
+)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
