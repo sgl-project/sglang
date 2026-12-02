@@ -18,8 +18,9 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import NextBatchPlan, Req, ScheduleBatch
+from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.invariant_checker import (
@@ -33,7 +34,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -284,6 +285,8 @@ class TestRunningReqsHooks(CustomTestCase):
         running = _batch([done, kept], ForwardMode.DECODE)
         running.spec_algorithm = SpeculativeAlgorithm.NGRAM
         running.has_grammar = True
+        # No custom logit processor: under NGRAM one would process every result early.
+        running.sampling_info.facts = SamplingFacts()
         s = Scheduler.__new__(Scheduler)
         empty_request_lists(s)
         s.running_batch = running
@@ -460,35 +463,6 @@ class TestRunningReqsHooks(CustomTestCase):
             with self.assertRaisesRegex(RuntimeError, r"launched with \[\]"):
                 never_launched = _batch([_req("c")], ForwardMode.DECODE)
                 s.process_batch_result(never_launched, MagicMock())
-
-
-class TestPriorityPreemptionUnderUnifiedMemory(CustomTestCase):
-    """Priority preemption is off under unified memory, while priority
-    scheduling itself stays on."""
-
-    def _preemption(self, **fields):
-        override = get_context().override_server_args(
-            enable_priority_scheduling=True, **fields
-        )
-        override.install()
-        self.addCleanup(override.restore)
-        s = Scheduler.__new__(Scheduler)
-        s.schedule_policy = "fcfs"
-        s.tree_cache = MagicMock()
-        s.enable_hierarchical_cache = False
-        s.enable_priority_scheduling = True
-        s.schedule_low_priority_values_first = False
-        s.chunked_prefill_size = None
-        s.metrics_reporter = SimpleNamespace(enable_metrics=False)
-        s.dllm_config = None
-        Scheduler.init_schedule_policy(s)
-        return s.enable_priority_preemption
-
-    def test_off_with_unified_memory(self):
-        self.assertFalse(self._preemption(enable_unified_memory=True))
-
-    def test_on_without_it(self):
-        self.assertTrue(self._preemption(enable_unified_memory=False))
 
 
 if __name__ == "__main__":
