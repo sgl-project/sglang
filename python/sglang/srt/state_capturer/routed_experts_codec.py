@@ -114,24 +114,6 @@ def decode_routed_experts(payload: str) -> np.ndarray:
     return _swap_leading_axes(layer_major)
 
 
-def merge_routed_experts(prefill: str, decode: str) -> str:
-    """Merge PD-disaggregated ``zstd`` payloads: the prompt's rows from the prefill
-    server, the rest from the decode server, whose payload spans the whole sequence.
-    A decode payload with no more rows than the prompt leaves the prefill rows."""
-    prefill_rows = decode_routed_experts(prefill)
-    decode_rows = decode_routed_experts(decode)
-    if (
-        decode_rows.dtype != prefill_rows.dtype
-        or decode_rows.shape[1:] != prefill_rows.shape[1:]
-    ):
-        raise ValueError(
-            f"cannot merge routed experts {prefill_rows.dtype}{prefill_rows.shape} "
-            f"with {decode_rows.dtype}{decode_rows.shape}"
-        )
-    merged = np.concatenate([prefill_rows, decode_rows[len(prefill_rows) :]])
-    return RoutedExpertsEncoder().encode(merged)
-
-
 def _swap_leading_axes(arr: np.ndarray) -> np.ndarray:
     """C-contiguous ``[a, b, topk]`` -> new contiguous ``[b, a, topk]``.
 
