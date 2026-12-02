@@ -150,9 +150,7 @@ class SchedulerWeightUpdaterManager:
     def __post_init__(self) -> None:
         self.tp_cpu_group = get_parallel().tp_group.cpu_group
 
-    def _sync_startup_rejections_from_store(
-        self, roles: Set[str]
-    ) -> None:
+    def _sync_startup_rejections_from_store(self, roles: Set[str]) -> None:
         if not self._use_rejection_store:
             return
         store = get_global_tcp_store()
