@@ -48,6 +48,14 @@ class MoriHandle(Handle):
         self.transfer_status = transfer_status
 
 
+class MoriPostError(RuntimeError):
+    """write_all() raised after posting `handles`; they may still be in flight."""
+
+    def __init__(self, message: str, handles: List[MoriHandle]):
+        super().__init__(message)
+        self.handles = handles
+
+
 class _ConvertedRanges(threading.local):
     # The ranges array this thread last converted for batch_write, a copy of its
     # values to catch an in-place change, and the converted lists.
@@ -183,14 +191,21 @@ class MoriTransport(Transport):
         per copy."""
         uids = [self._engine.allocate_transfer_uid() for _ in copies]
         lists = [self._batch_lists(c.ranges) for c in copies]
-        statuses = self._engine.batch_write(
-            [self._registrations[c.src] for c in copies],
-            [src_offsets for src_offsets, _, _ in lists],
-            [remote.descs[c.dst] for c in copies],
-            [dst_offsets for _, dst_offsets, _ in lists],
-            [lengths for _, _, lengths in lists],
-            uids,
-        )
+        # IOEngine.batch_write() drops the statuses of posted copies when it raises.
+        statuses = [TransferStatus() for _ in copies]
+        try:
+            self._engine._engine.BatchWrite(
+                [self._registrations[c.src] for c in copies],
+                [src_offsets for src_offsets, _, _ in lists],
+                [remote.descs[c.dst] for c in copies],
+                [dst_offsets for _, dst_offsets, _ in lists],
+                [lengths for _, _, lengths in lists],
+                statuses,
+                uids,
+            )
+        except Exception as exc:
+            posted = [MoriHandle(status) for status in statuses if not status.Init()]
+            raise MoriPostError(message=str(exc), handles=posted) from exc
         return [MoriHandle(status) for status in statuses]
 
     def _batch_lists(self, ranges: np.ndarray) -> List[List[int]]:
