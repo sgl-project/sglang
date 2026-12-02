@@ -180,12 +180,18 @@ def _max_buffer_rows() -> int:
     return int(schedule.max_prefill_tokens or 0)
 
 
-def _create_buffer(
-    name: str, width: int, dtype: torch.dtype, group_name: str
-) -> _Buffer:
-    """One symmetric buffer, rendezvoused once. ``empty_strided_p2p`` skips the
-    caching allocator, so this is right for a persistent buffer only."""
+# Cached in place of a buffer whose rendezvous got no multicast mapping on some
+# rank, so the collective rendezvous is attempted once per name, not per call.
+_NO_MULTICAST = object()
+
+
+def _create_buffer(name: str, width: int, dtype: torch.dtype, group_name: str):
+    """One symmetric buffer, rendezvoused once, or ``_NO_MULTICAST``.
+    ``empty_strided_p2p`` skips the caching allocator, so this is right for a
+    persistent buffer only. Collective over ``group_name``."""
+    import torch.distributed as dist
     from torch._C._distributed_c10d import _SymmetricMemory
+    from torch.distributed.distributed_c10d import _resolve_process_group
 
     max_rows = _max_buffer_rows()
     # outside inference mode on purpose: created inside it the buffer would be an
@@ -200,7 +206,24 @@ def _create_buffer(
             group_name,
         ).view(max_rows, width)
     handle = _SymmetricMemory.rendezvous(region)
-    assert handle is not None and handle.multicast_ptr != 0
+    # torch maps the buffer without a multicast address when the driver refuses the
+    # binding (e.g. CUDA_ERROR_OUT_OF_MEMORY from cuMulticastBindMem); every rank
+    # must take the same branch, so vote on it
+    mapped = handle is not None and handle.multicast_ptr != 0
+    group = _resolve_process_group(group_name)
+    votes: List[object] = [None] * dist.get_world_size(group=group)
+    dist.all_gather_object(votes, mapped, group=group)
+    if not all(votes):
+        logger.warning(
+            "K3 symm buffer %r: no multicast mapping on every rank (%s); its callers "
+            "take their non-multicast path (%d rows x %d, %.1f MB released).",
+            name,
+            "".join("1" if v else "0" for v in votes),
+            max_rows,
+            width,
+            region.numel() * region.element_size() / (1024 * 1024),
+        )
+        return _NO_MULTICAST
     buf = _Buffer(
         region=region,
         base=int(region.data_ptr()),
@@ -238,15 +261,26 @@ def symm_buffer(
     over; a caller reducing over another group (SP-MoE's attention TP group) passes
     its own. Each name belongs to one group, so the name alone identifies it.
     """
+    buf = _get_buffer(name, width, dtype, group_name)
+    if buf is None:
+        raise RuntimeError(f"K3 symm buffer {name!r} has no multicast mapping")
+    assert 0 < rows <= buf.max_rows and width == buf.width and dtype == buf.region.dtype
+    return buf.region[:rows]
+
+
+def _get_buffer(
+    name: str, width: int, dtype: torch.dtype, group_name: Optional[str]
+) -> Optional[_Buffer]:
+    """The named buffer, created on first use (collective), or None when its
+    rendezvous got no multicast mapping."""
     if group_name is None:
         from sglang.srt.runtime_context import get_parallel
 
         group_name = get_parallel().tp_group.cpu_group.group_name
-    buf: _Buffer = ctx.get_buffer(
+    buf = ctx.get_buffer(
         f"k3_symm:{name}", lambda: _create_buffer(name, width, dtype, group_name)
     )
-    assert 0 < rows <= buf.max_rows and width == buf.width and dtype == buf.region.dtype
-    return buf.region[:rows]
+    return None if buf is _NO_MULTICAST else buf
 
 
 def find_mc_ptr(x: torch.Tensor) -> Optional[int]:
@@ -296,10 +330,15 @@ def extend_rows(x: torch.Tensor, rows: int) -> Optional[torch.Tensor]:
 def try_symm_buffer(
     name: str, rows: int, width: int, dtype: torch.dtype
 ) -> Optional[torch.Tensor]:
-    """TP-group :func:`symm_buffer`, or None when ``rows`` exceeds its reserved rows."""
-    if rows > _max_buffer_rows():
+    """TP-group :func:`symm_buffer`, or None, for the caller's non-multicast path,
+    when ``rows`` exceeds its reserved rows, the name was created with another width
+    or dtype, or its rendezvous got no multicast mapping."""
+    if not 0 < rows <= _max_buffer_rows():
         return None
-    return symm_buffer(name, rows, width, dtype)
+    buf = _get_buffer(name, width, dtype, None)
+    if buf is None or width != buf.width or dtype != buf.region.dtype:
+        return None
+    return buf.region[:rows]
 
 
 def all_reduce(
