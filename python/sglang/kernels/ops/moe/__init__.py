@@ -503,3 +503,14 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
         )
     )
 del _name
+
+register_kernel(
+    KernelSpec(
+        op="moe.ergo_router_gemv",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.ergo_router_gemv:router_gemv",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))}
+        ),
+    )
+)

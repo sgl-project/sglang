@@ -567,19 +567,9 @@ sgl-eval run gsm8k \\
     const cap = (n) => `SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK=${n}`;
     const megaWarn = "MegaMoE requires the full-stack image (lmsysorg/sglang:ergo) until the Python backend lands.";
 
-    const nvCoreEnv = [
-      "SGLANG_ERGO_FUSE_QK_NORM=1",
-      "SGLANG_ERGO_FUSE_QK_NORM_ROPE_KV=1",
-      "SGLANG_ERGO_FUSE_ROUTE_PAD_MASK=1",
-      "SGLANG_DSPARK_OVERLAP_COMMIT_PROJ=1",
-    ];
-
     const vrCommonEnv = [
-      ...nvCoreEnv,
       "SGLANG_OPT_SPEC_VERIFY_FAST_PROBS=1",
-      "SGLANG_OPT_ERGO_ROUTER_GEMV=1",
       "SGLANG_OPT_ERGO_VR_GEMM_TABLE=1",
-      "SGLANG_OPT_ERGO_FUSE_FFN_OUT_NORMS=1",
     ];
 
     const vrLowLatencyEnv = mnnvl([
@@ -616,7 +606,7 @@ sgl-eval run gsm8k \\
         match: { hw: "gb300", quant: "mxfp4", strategy: "low-latency" },
         nnodes: 2,
         verificationStatus: "in-progress",
-        env: mnnvl([cap(2048), ...nvCoreEnv]),
+        env: mnnvl([cap(2048)]),
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2", "--deepep-v2-mode hybrid"]),
       },
       {
@@ -624,7 +614,7 @@ sgl-eval run gsm8k \\
         nnodes: 2,
         verificationStatus: "in-progress",
         warn: megaWarn,
-        env: mnnvl(nvCoreEnv),
+        env: mnnvl(),
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"]),
       },
       {
@@ -638,7 +628,7 @@ sgl-eval run gsm8k \\
         match: { hw: "gb300", quant: "mxfp8", strategy: "low-latency" },
         nnodes: 2,
         verificationStatus: "in-progress",
-        env: mnnvl([cap(2048), ...nvCoreEnv]),
+        env: mnnvl([cap(2048)]),
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2", "--deepep-v2-mode hybrid"]),
       },
       {
@@ -646,7 +636,7 @@ sgl-eval run gsm8k \\
         nnodes: 2,
         verificationStatus: "in-progress",
         warn: megaWarn,
-        env: mnnvl(nvCoreEnv),
+        env: mnnvl(),
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"]),
       },
       {
@@ -703,7 +693,7 @@ sgl-eval run gsm8k \\
         match: { hw: "b300", quant: "mxfp4", strategy: "low-latency" },
         nnodes: 1,
         verificationStatus: "unverified",
-        env: [cap(2048), ...nvCoreEnv],
+        env: [cap(2048)],
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2"]),
       },
       {
@@ -711,7 +701,7 @@ sgl-eval run gsm8k \\
         nnodes: 1,
         verificationStatus: "unverified",
         warn: megaWarn,
-        env: nvCoreEnv,
+        env: [],
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"]),
       },
       {
@@ -725,7 +715,7 @@ sgl-eval run gsm8k \\
         match: { hw: "b300", quant: "mxfp8", strategy: "low-latency" },
         nnodes: 1,
         verificationStatus: "unverified",
-        env: [cap(2048), ...nvCoreEnv],
+        env: [cap(2048)],
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2"]),
       },
       {
@@ -733,7 +723,7 @@ sgl-eval run gsm8k \\
         nnodes: 1,
         verificationStatus: "unverified",
         warn: megaWarn,
-        env: nvCoreEnv,
+        env: [],
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"]),
       },
       {
@@ -755,7 +745,7 @@ sgl-eval run gsm8k \\
         match: { hw: "gb200", quant: "mxfp4", strategy: "low-latency" },
         nnodes: 2,
         verificationStatus: "unverified",
-        env: mnnvl([cap(2048), ...nvCoreEnv]),
+        env: mnnvl([cap(2048)]),
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2", "--deepep-v2-mode hybrid"]),
       },
       {
@@ -763,7 +753,7 @@ sgl-eval run gsm8k \\
         nnodes: 2,
         verificationStatus: "unverified",
         warn: megaWarn,
-        env: mnnvl(nvCoreEnv),
+        env: mnnvl(),
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"]),
       },
       {
@@ -778,7 +768,7 @@ sgl-eval run gsm8k \\
         nnodes: 2,
         verificationStatus: "unverified",
         warn: "MXFP8 weights take ~137 GiB per GPU at TP8 on 192 GB HBM; enable FP8 KV cache or HiCache L2 for long-context concurrency.",
-        env: mnnvl([cap(2048), ...nvCoreEnv]),
+        env: mnnvl([cap(2048)]),
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2", "--deepep-v2-mode hybrid"], "0.80"),
       },
       {
@@ -786,7 +776,7 @@ sgl-eval run gsm8k \\
         nnodes: 2,
         verificationStatus: "unverified",
         warn: "MXFP8 weights take ~137 GiB per GPU at TP8 on 192 GB HBM; enable FP8 KV cache or HiCache L2 for long-context concurrency.",
-        env: mnnvl(nvCoreEnv),
+        env: mnnvl(),
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"], "0.80"),
       },
       {
@@ -809,7 +799,7 @@ sgl-eval run gsm8k \\
         match: { hw: "b200", quant: "mxfp4", strategy: "low-latency" },
         nnodes: 1,
         verificationStatus: "unverified",
-        env: [cap(2048), ...nvCoreEnv],
+        env: [cap(2048)],
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2"]),
       },
       {
@@ -817,7 +807,7 @@ sgl-eval run gsm8k \\
         nnodes: 1,
         verificationStatus: "unverified",
         warn: megaWarn,
-        env: nvCoreEnv,
+        env: [],
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"]),
       },
       {
@@ -832,7 +822,7 @@ sgl-eval run gsm8k \\
         nnodes: 1,
         verificationStatus: "unverified",
         warn: "MXFP8 weights take ~137 GiB per GPU at TP8 on 192 GB HBM; enable FP8 KV cache or HiCache L2 for long-context concurrency.",
-        env: [cap(2048), ...nvCoreEnv],
+        env: [cap(2048)],
         flags: tpFlags(8, ["--moe-runner-backend deep_gemm", "--moe-a2a-backend deepep_v2"], "0.80"),
       },
       {
@@ -840,7 +830,7 @@ sgl-eval run gsm8k \\
         nnodes: 1,
         verificationStatus: "unverified",
         warn: "MXFP8 weights take ~137 GiB per GPU at TP8 on 192 GB HBM; enable FP8 KV cache or HiCache L2 for long-context concurrency.",
-        env: nvCoreEnv,
+        env: [],
         flags: tpFlags(8, ["--moe-a2a-backend megamoe"], "0.80"),
       },
       {

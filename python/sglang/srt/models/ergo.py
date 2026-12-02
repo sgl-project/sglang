@@ -2,27 +2,50 @@
 from __future__ import annotations
 
 import copy
+import logging
 import re
-from typing import Iterable
+from typing import Iterable, Optional
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.activation.activation import relu2
 from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
-from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_norm
-from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
+from sglang.kernels.ops.layernorm.ergo_norm_residual import (
+    ergo_moe_out_norm_residual_norm,
+    ergo_norm_residual_norm,
+)
+from sglang.kernels.ops.layernorm.fused_rmsnorm import (
+    fused_qk_rmsnorm_from_qkv,
+    fused_qk_rmsnorm_rope_kv_from_qkv,
+    fused_rmsnorm,
+)
 from sglang.kernels.ops.moe import ep_moe_kernels as _ep
 from sglang.kernels.ops.moe.ergo import pack_shared_routed
+from sglang.kernels.ops.moe.ergo_router_gemv import router_gemv, router_gemv_covered
 from sglang.srt.configs.ergo import ErgoConfig
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
+from sglang.srt.layers.aux_hidden_states import AuxHiddenStates, pack_aux_hidden_states
+from sglang.srt.layers.communication.ergo_seq_parallel import (
+    MultimemPlane,
+    get_multimem_plane,
+)
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.moe.ergo_persistent_experts import (
+    ErgoPersistentExpertsWeights,
+    ergo_persistent_experts_supported,
+    forward_ergo_persistent_experts,
+    init_ergo_persistent_experts_runtime,
+)
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.token_dispatcher.base import (
     CombineInput,
@@ -35,16 +58,207 @@ from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import mxfp8_group_quantize
-from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod, Mxfp4OnlineMoEMethod
+from sglang.srt.layers.quantization.mxfp4 import (
+    Mxfp4Config,
+    Mxfp4MoEMethod,
+    Mxfp4OnlineMoEMethod,
+)
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedLinearMethod,
+    precompile_splitk_tactics,
+    register_bf16_splitk_tactics,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
-from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
+    is_in_tc_piecewise_cuda_graph,
+)
 from sglang.srt.runtime_context import get_forward, get_parallel
+
+logger = logging.getLogger(__name__)
+
+
+def _router_logits(
+    hidden_states: torch.Tensor, gate_kernel: torch.Tensor
+) -> torch.Tensor:
+    if (
+        hidden_states.is_cuda
+        and not torch.version.hip
+        and torch.cuda.get_device_capability(hidden_states.device)
+        in ((10, 0), (10, 3), (10, 7))
+        and hidden_states.ndim == gate_kernel.ndim == 2
+        and hidden_states.shape[1] == gate_kernel.shape[1]
+        and gate_kernel.device == hidden_states.device
+        and gate_kernel.is_contiguous()
+        and hidden_states.dtype == torch.bfloat16
+        and gate_kernel.dtype == torch.bfloat16
+        and router_gemv_covered(*hidden_states.shape, gate_kernel.shape[0])
+        and hidden_states.data_ptr() % 32 == 0
+        and gate_kernel.data_ptr() % 32 == 0
+    ):
+        return router_gemv(hidden_states.contiguous(), gate_kernel)
+    return linear_bf16_fp32(hidden_states, gate_kernel)
+
+
+_VR_SPLITK_CLUSTER = {
+    **{
+        (m, 1024, 8192): t
+        for m, t in [(5, (64, 8, 8, 10)), (10, (64, 8, 4, 11))]
+        + [(m, (64, 16, 4, 10)) for m in (15, 20, 25, 30)]
+    },
+    **{
+        (m, 1280, 8192): t
+        for m, t in [(4, (64, 8, 8, 10)), (5, (64, 8, 8, 10)), (8, (64, 8, 8, 10))]
+        + [(m, (64, 16, 8, 12)) for m in (10, 12)]
+        + [(m, (64, 16, 4, 10)) for m in (15, 16, 20, 24, 25, 28, 30, 32)]
+    },
+    **{
+        (m, 4096, 8192): t
+        for m, t in [(5, (128, 8, 4, 9)), (10, (128, 16, 4, 8))]
+        + [(m, (64, 32, 2, 13)) for m in (15, 20, 25, 30)]
+    },
+}
+_VR_SPLITK_WARP = {
+    (5, 8192, 4096): (16, 8, 128, 8, 1),
+    (10, 8192, 4096): (16, 16, 128, 6, 1),
+}
+
+
+def _register_vr_gemm_table() -> bool:
+    if not (envs.SGLANG_OPT_ERGO_VR_GEMM_TABLE.get() and current_arch().is_sm(10, 7)):
+        return False
+    register_bf16_splitk_tactics(cluster=_VR_SPLITK_CLUSTER, warp=_VR_SPLITK_WARP)
+    return True
+
+
+class _SeqShard:
+    def __init__(
+        self,
+        num_tokens: int,
+        group,
+        *,
+        hidden_size: int,
+        multimem: Optional[MultimemPlane] = None,
+    ) -> None:
+        self.group = group
+        self.num_tokens = num_tokens
+        self.rows = -(-num_tokens // group.world_size)
+        self.padded_tokens = self.rows * group.world_size
+        self.first_row = group.rank_in_group * self.rows
+        self.num_real_rows = min(max(num_tokens - self.first_row, 0), self.rows)
+        self.hidden_size = hidden_size
+        self.multimem = (
+            multimem
+            if multimem is not None and multimem.fits(self.padded_tokens, hidden_size)
+            else None
+        )
+
+    def shard(self, full: torch.Tensor) -> torch.Tensor:
+        return self.pad_rows(full[self.first_row : self.first_row + self.num_real_rows])
+
+    def pad_rows(self, local: torch.Tensor) -> torch.Tensor:
+        if local.shape[0] == self.rows:
+            return local
+        padded = local.new_zeros((self.rows, *local.shape[1:]))
+        padded[: local.shape[0]] = local
+        return padded
+
+    def pad(self, full: torch.Tensor) -> torch.Tensor:
+        if full.shape[0] == self.padded_tokens:
+            return full
+        padded = full.new_empty((self.padded_tokens, *full.shape[1:]))
+        padded[: full.shape[0]] = full
+        padded[full.shape[0] :].zero_()
+        return padded
+
+    def gather(self, local: torch.Tensor) -> torch.Tensor:
+        if (
+            self.multimem is not None
+            and local.dtype == torch.bfloat16
+            and local.shape[-1] == self.hidden_size
+        ):
+            return self.multimem.all_gather(local)
+        return layernorm_sp.all_gather_token_rows(local, group=self.group)
+
+    def row_parallel(
+        self, linear: _lin.RowParallelLinear, x: torch.Tensor
+    ) -> torch.Tensor:
+        if not (
+            self.multimem is not None
+            and x.dtype == torch.bfloat16
+            and linear.output_size == self.hidden_size
+            and isinstance(linear.quant_method, UnquantizedLinearMethod)
+        ):
+            output, _ = linear(self.pad(x), skip_all_reduce=True)
+            return self.reduce_scatter(output)
+        partial = self.multimem.partial_rows(self.padded_tokens)
+        linear(x, skip_all_reduce=True, output_tensor=partial[: x.shape[0]])
+        partial[x.shape[0] :].zero_()
+        return self.multimem.reduce_scatter(partial)
+
+    def reduce_scatter(self, partial: torch.Tensor) -> torch.Tensor:
+        if partial.shape[0] not in (self.num_tokens, self.padded_tokens):
+            raise ValueError(
+                f"Expected {self.num_tokens} or {self.padded_tokens} partial rows, "
+                f"got {partial.shape[0]}"
+            )
+        return layernorm_sp.reduce_scatter_token_rows(
+            self.pad(partial), group=self.group
+        )
+
+    def gather_outputs(
+        self, hidden_states: torch.Tensor, aux_hidden_states: list[torch.Tensor]
+    ) -> tuple[torch.Tensor, Optional[AuxHiddenStates]]:
+        hidden_states = layernorm_sp.all_gather_token_rows(
+            hidden_states, group=self.group
+        )[: self.num_tokens]
+        if not aux_hidden_states:
+            return hidden_states, None
+        packed = layernorm_sp.all_gather_token_rows(
+            pack_aux_hidden_states(aux_hidden_states), group=self.group
+        )
+        return hidden_states, packed[: self.num_tokens]
+
+
+def _prefill_seq_shard(
+    forward_batch: ForwardBatch,
+    num_tokens: int,
+    hidden_size: int,
+    *,
+    enabled: Optional[bool] = None,
+    min_tokens: Optional[int] = None,
+) -> Optional[_SeqShard]:
+    if enabled is None:
+        enabled = envs.SGLANG_ERGO_PREFILL_SEQ_PARALLEL.get()
+    if min_tokens is None:
+        min_tokens = max(1, envs.SGLANG_ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS.get())
+    if (
+        not enabled
+        or torch.version.hip
+        or not torch.cuda.is_available()
+        or forward_batch.forward_mode != ForwardMode.EXTEND
+        or num_tokens < min_tokens
+        or get_parallel().attn_tp_size == 1
+        or is_dp_attention_enabled()
+        or torch.cuda.is_current_stream_capturing()
+        or is_in_breakable_cuda_graph()
+        or is_in_tc_piecewise_cuda_graph()
+    ):
+        return None
+    return _SeqShard(
+        num_tokens,
+        get_parallel().attn_tp_group,
+        hidden_size=hidden_size,
+        multimem=get_multimem_plane(hidden_size),
+    )
 
 
 class ErgoModel(nn.Module):
@@ -61,19 +275,66 @@ class ErgoModel(nn.Module):
             for i in range(c.num_hidden_layers)
         )
         self.norm = ErgoRMSNorm(c.hidden_size, c.rms_norm_eps)
+        self._prefill_seq_parallel = envs.SGLANG_ERGO_PREFILL_SEQ_PARALLEL.get()
+        self._prefill_seq_parallel_min_tokens = max(
+            1, envs.SGLANG_ERGO_PREFILL_SEQ_PARALLEL_MIN_TOKENS.get()
+        )
+        self._prefill_seq_parallel_logged = False
+        if self._prefill_seq_parallel and not is_dp_attention_enabled():
+            get_multimem_plane(c.hidden_size)
         self.aux_capture_layer_ids: tuple[int, ...] = ()
 
     @torch.no_grad()
-    def forward(self, input_ids, positions, forward_batch, input_embeds=None):
-        x = self.tok_embeddings(input_ids) if input_embeds is None else input_embeds
-        res = x.float()
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, Optional[AuxHiddenStates]]:
+        res = (
+            self.tok_embeddings(input_ids) if input_embeds is None else input_embeds
+        ).float()
+        seq_shard = (
+            _prefill_seq_shard(
+                forward_batch,
+                res.shape[0],
+                res.shape[1],
+                enabled=True,
+                min_tokens=self._prefill_seq_parallel_min_tokens,
+            )
+            if self._prefill_seq_parallel
+            else None
+        )
+        if seq_shard is not None:
+            if not self._prefill_seq_parallel_logged:
+                self._prefill_seq_parallel_logged = True
+                if seq_shard.group.rank_in_group == 0:
+                    logger.info(
+                        "Ergo prefill sequence parallelism on: %d tokens -> %d rows per "
+                        "rank (min %d tokens, multimem collectives %s)",
+                        res.shape[0],
+                        seq_shard.rows,
+                        self._prefill_seq_parallel_min_tokens,
+                        seq_shard.multimem is not None,
+                    )
+            res = seq_shard.shard(res)
         hidden = self.layers[0].attention_norm(res).to(self.compute_dtype)
         next_norms = [layer.attention_norm for layer in self.layers[1:]] + [self.norm]
         aux = []
         for lid, layer in enumerate(self.layers):
-            res, hidden = layer(res, hidden, next_norms[lid], positions, forward_batch)
+            res, hidden = layer(
+                res,
+                hidden,
+                next_norms[lid],
+                positions,
+                forward_batch,
+                seq_shard=seq_shard,
+            )
             if lid in self.aux_capture_layer_ids:
                 aux.append(res.to(self.compute_dtype))
+        if seq_shard is not None:
+            return seq_shard.gather_outputs(hidden, aux)
         return hidden, aux or None
 
 
@@ -85,6 +346,17 @@ class ErgoForCausalLM(nn.Module):
         o_kw = {"prefix": pfx, "use_attn_tp_group": dp_lm}
         self.output = _vpe.ParallelLMHead(config.vocab_size, config.hidden_size, **o_kw)
         self.logits_processor, self._weights_loaded = LogitsProcessor(config), False
+        self.vr_gemm_table = _register_vr_gemm_table()
+
+    def precompile_kernels_after_loading(self) -> None:
+        if self.vr_gemm_table and precompile_splitk_tactics(
+            keys={**_VR_SPLITK_CLUSTER, **_VR_SPLITK_WARP}
+        ):
+            logger.info(
+                "Ergo VR200 BF16 GEMM table on (SGLANG_OPT_ERGO_VR_GEMM_TABLE): "
+                "%d split-K tactics precompiled",
+                len(_VR_SPLITK_CLUSTER) + len(_VR_SPLITK_WARP),
+            )
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -114,6 +386,13 @@ class ErgoForCausalLM(nn.Module):
                     raise ValueError(
                         f"Duplicate Ergo experts {name}: {sorted(dup)[:8]}"
                     )
+                pe = getattr(mod, "persistent_experts", None)
+                if pe is not None:
+                    pe.load_slab(
+                        leaf_name=leaf,
+                        experts=weight,
+                        first_expert_id=first_id,
+                    )
                 seen.update(_load_experts(mod, leaf, weight, first_id))
             else:
                 _load_checkpoint_weight(mod, leaf, weight)
@@ -132,9 +411,22 @@ class ErgoForCausalLM(nn.Module):
         self.post_load_weights()
 
     def post_load_weights(self) -> None:
+        persistent_layers = []
         for module in self.modules():
             if isinstance(module, ErgoResidual):
                 module.refresh_coefficients()
+            elif isinstance(module, ErgoMoEFeedForward):
+                if module.persistent_experts is not None:
+                    persistent_layers.append(module)
+        if persistent_layers:
+            for module in persistent_layers:
+                module.persistent_experts.finalize(
+                    output_norm_scale=module.expert_output_norm.scale.data
+                )
+            init_ergo_persistent_experts_runtime(
+                group=get_parallel().attn_tp_group,
+                ep_rank=get_parallel().moe_ep_rank,
+            )
         self._weights_loaded = True
 
     get_input_embeddings = lambda self: self.model.tok_embeddings
@@ -165,11 +457,53 @@ class ErgoBlock(nn.Module):
         self.post_ffn_norm = ErgoRMSNorm(h, eps)
         self.post_ffn_residual = ErgoResidual(h)
 
-    def forward(self, res, x, next_norm, pos, fb):
-        an, ar = self.post_attention_norm, self.post_attention_residual
-        res, ffn_in = _blend(self.attention(x, pos, fb), res, an, ar, self.ffn_norm)
-        fn, fr = self.post_ffn_norm, self.post_ffn_residual
-        return _blend(self.feed_forward(ffn_in, fb), res, fn, fr, next_norm)
+    def forward(
+        self,
+        res: torch.Tensor,
+        x: torch.Tensor,
+        next_norm: ErgoRMSNorm,
+        pos: torch.Tensor,
+        fb: ForwardBatch,
+        seq_shard: Optional[_SeqShard] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        a = self.attention(x, pos, fb, seq_shard=seq_shard)
+        res, ffn_in = _blend(
+            a,
+            res,
+            self.post_attention_norm,
+            self.post_attention_residual,
+            self.ffn_norm,
+        )
+        if (
+            ffn_in.is_cuda
+            and not torch.version.hip
+            and ffn_in.dtype in (torch.bfloat16, torch.float16)
+            and seq_shard is None
+            and isinstance(self.feed_forward, ErgoMoEFeedForward)
+            and ffn_in.shape[0] > 0
+        ):
+            shared, routed = self.feed_forward.forward_parts(ffn_in, fb)
+            if shared.dtype == routed.dtype == ffn_in.dtype:
+                return ergo_moe_out_norm_residual_norm(
+                    shared,
+                    routed,
+                    res,
+                    shared_norm_weight=self.feed_forward.shared_expert_output_norm.scale,
+                    branch_norm_weight=self.post_ffn_norm.weight,
+                    branch_coefficient=self.post_ffn_residual.branch_coefficient,
+                    residual_coefficient=self.post_ffn_residual.residual_coefficient,
+                    next_norm_weight=next_norm.weight,
+                    eps=self.post_ffn_norm.eps,
+                )
+            f = fused_rmsnorm(
+                shared,
+                self.feed_forward.shared_expert_output_norm.scale,
+                self.feed_forward.rms_norm_eps,
+                residual=routed,
+            ).to(ffn_in.dtype)
+        else:
+            f = self.feed_forward(ffn_in, fb, seq_shard=seq_shard)
+        return _blend(f, res, self.post_ffn_norm, self.post_ffn_residual, next_norm)
 
 
 class ErgoAttention(nn.Module):
@@ -195,17 +529,138 @@ class ErgoAttention(nn.Module):
         a_kw["prefix"] = add_prefix("attn", prefix)
         self.attn = RadixAttention(q.num_heads, hd, hd**-0.5 * g_scale, **a_kw)
 
-    def forward(self, hidden_states, positions, forward_batch) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        seq_shard: Optional[_SeqShard] = None,
+    ) -> torch.Tensor:
+        if seq_shard is not None:
+            hidden_states = seq_shard.gather(hidden_states)[: seq_shard.num_tokens]
         # Idle DP ranks run empty batches, which RoPE cannot reshape.
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.wqkv(hidden_states)
-        qs, kvs = self.wqkv.q_proj_shard_size, self.wqkv.kv_proj_shard_size
-        q, k, v = qkv.split([qs, kvs, kvs], dim=-1)
-        q, k = self._norm_heads(q, self.q_norm), self._norm_heads(k, self.k_norm)
+        q_size = self.wqkv.q_proj_shard_size
+        kv_size = self.wqkv.kv_proj_shard_size
+        if self._can_fuse_qk(qkv):
+            q = self._norm_rope_store_kv(qkv, positions, forward_batch)
+            if q is not None:
+                attention_output = self.attn(
+                    q, None, None, forward_batch, save_kv_cache=False
+                )
+                if seq_shard is not None:
+                    return seq_shard.row_parallel(self.wo, attention_output)
+                output, _ = self.wo(attention_output)
+                return output
+            q, k = fused_qk_rmsnorm_from_qkv(
+                qkv,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.q_norm.eps,
+                q_size=q_size,
+                k_size=kv_size,
+                head_dim=self.head_dim,
+            )
+            v = qkv[:, q_size + kv_size :]
+        else:
+            q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
+            q = self._norm_heads(q, self.q_norm)
+            k = self._norm_heads(k, self.k_norm)
         if self.rotary_emb is not None:
             q, k = self.rotary_emb(positions, q, k)
-        return self.wo(self.attn(q, k, v, forward_batch))[0]
+        attention_output = self.attn(q, k, v, forward_batch)
+        if seq_shard is not None:
+            return seq_shard.row_parallel(self.wo, attention_output)
+        output, _ = self.wo(attention_output)
+        return output
+
+    def _can_fuse_qk(self, qkv: torch.Tensor) -> bool:
+        return (
+            qkv.is_cuda
+            and not torch.version.hip
+            and qkv.ndim == 2
+            and qkv.stride(1) == 1
+            and qkv.dtype in (torch.bfloat16, torch.float16)
+            and self.head_dim in (64, 128, 256)
+            and qkv.shape[1]
+            == self.wqkv.q_proj_shard_size + 2 * self.wqkv.kv_proj_shard_size
+            and all(
+                norm.weight.shape == (self.head_dim,)
+                and norm.weight.is_contiguous()
+                and norm.weight.device == qkv.device
+                for norm in (self.q_norm, self.k_norm)
+            )
+            and self.q_norm.weight.dtype == self.k_norm.weight.dtype
+        )
+
+    def _norm_rope_store_kv(
+        self, qkv: torch.Tensor, positions: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        if (
+            not self._can_fuse_qk(qkv)
+            or torch.cuda.get_device_capability(qkv.device)[0] < 9
+        ):
+            return None
+        rope = self.rotary_emb
+        if rope is not None and not (
+            type(rope) is RotaryEmbedding
+            and not rope.is_neox_style
+            and not rope.use_fallback_kernel
+            and rope.rotary_dim == self.head_dim
+            and rope.cos_sin_cache.dtype == torch.float32
+            and rope.cos_sin_cache.is_contiguous()
+            and rope.cos_sin_cache.shape[1:] == (self.head_dim,)
+            and rope.cos_sin_cache.device == qkv.device
+            and positions.shape == (qkv.shape[0],)
+            and positions.dtype in (torch.int32, torch.int64)
+            and positions.is_contiguous()
+            and positions.device == qkv.device
+            and not rope._force_native
+        ):
+            return None
+        fused_kv_write_target = getattr(
+            get_attn_backend(), "fused_kv_write_target", None
+        )
+        target = (
+            fused_kv_write_target(self.attn, forward_batch)
+            if fused_kv_write_target is not None
+            else None
+        )
+        if target is None or not (
+            target.cache_loc.shape == (qkv.shape[0],)
+            and target.cache_loc.is_contiguous()
+            and target.cache_loc.dtype in (torch.int32, torch.int64)
+            and all(
+                t.device == qkv.device
+                for t in (
+                    target.k_cache,
+                    target.v_cache,
+                    target.cache_loc,
+                    target.k_scale,
+                    target.v_scale,
+                )
+            )
+        ):
+            return None
+        return fused_qk_rmsnorm_rope_kv_from_qkv(
+            qkv,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            self.q_norm.eps,
+            q_size=self.wqkv.q_proj_shard_size,
+            k_size=self.wqkv.kv_proj_shard_size,
+            head_dim=self.head_dim,
+            k_cache=target.k_cache,
+            v_cache=target.v_cache,
+            cache_loc=target.cache_loc,
+            k_scale=target.k_scale,
+            v_scale=target.v_scale,
+            positions=positions if rope is not None else None,
+            cos_sin_cache=rope.cos_sin_cache if rope is not None else None,
+            quantize_q=target.quantize_q,
+        )
 
     def _norm_heads(self, heads: torch.Tensor, norm: ErgoRMSNorm) -> torch.Tensor:
         rows = heads.contiguous().view(-1, self.head_dim)
@@ -227,11 +682,25 @@ class ErgoDenseFeedForward(nn.Module):
         dn = {"prefix": add_prefix("down", prefix), "use_dp_attention_reduce": True}
         self.down, self._gated = _lin.RowParallelLinear(d, h, **dn, **kw), gated
 
-    def forward(self, hidden_states, forward_batch) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        seq_shard: Optional[_SeqShard] = None,
+    ) -> torch.Tensor:
+        if seq_shard is not None:
+            hidden_states = seq_shard.gather(hidden_states)
         if self._gated:
-            up, gate = self.up_gate(hidden_states)[0].chunk(2, dim=-1)
-            return self.down(up * F.silu(gate))[0]
-        return self.down(relu2(self.up(hidden_states)[0], fast_math=False))[0]
+            up_gate, _ = self.up_gate(hidden_states)
+            up, gate = up_gate.chunk(2, dim=-1)
+            act = up * F.silu(gate)
+        else:
+            up, _ = self.up(hidden_states)
+            act = relu2(up, fast_math=False)
+        if seq_shard is not None:
+            return seq_shard.row_parallel(self.down, act)
+        output, _ = self.down(act)
+        return output
 
 
 class ErgoMoEFeedForward(nn.Module):
@@ -277,6 +746,24 @@ class ErgoMoEFeedForward(nn.Module):
         ex |= {"activation": "relu2", "is_gated": False, "inplace": False}
         self.experts = FusedMoE(**ex, no_combine=True, no_combine_rows=True)
         self.expert_output_norm = ErgoNormScale((ne, h))
+        self.routed_scaling_factor = c.moe_routed_scaling_factor
+        self.persistent_experts: Optional[ErgoPersistentExpertsWeights] = None
+        if (
+            self.allreduce_ep
+            and isinstance(qcfg, Mxfp4Config)
+            and qcfg.is_checkpoint_mxfp4_serialized
+            and ergo_persistent_experts_supported(
+                hidden_size=h,
+                intermediate_size=c.moe_intermediate_size,
+                num_experts=ne,
+                top_k=c.num_experts_per_tok,
+                ep_size=p.moe_ep_size,
+            )
+        ):
+            self.persistent_experts = ErgoPersistentExpertsWeights(
+                rank=p.moe_ep_rank,
+                windows=envs.SGLANG_OPT_ERGO_PERSISTENT_EXPERTS_WINDOWS.get(),
+            )
         sh_tp = p.enable_shared_experts_attn_tp and self.attn_tp_size > 1
         self.shard_shared_expert = sh_tp
         si = c.shared_intermediate_size
@@ -286,13 +773,41 @@ class ErgoMoEFeedForward(nn.Module):
         )
         d_kw = {"prefix": pf("shared_down_proj"), "use_dp_attention_reduce": sh_tp}
         self.shared_down_proj = _lin.RowParallelLinear(si, h, **d_kw, **s_kw)
+        replicate = (
+            sh_tp
+            and envs.SGLANG_ERGO_PREFILL_SEQ_PARALLEL.get()
+            and envs.SGLANG_ERGO_PREFILL_REPLICATED_SHARED_EXPERT.get()
+        )
+        dtype = self.shared_up_proj.weight.dtype
+        self.register_buffer(
+            "prefill_shared_up",
+            torch.empty(si, h, dtype=dtype) if replicate else None,
+            persistent=False,
+        )
+        self.register_buffer(
+            "prefill_shared_down",
+            torch.empty(h, si, dtype=dtype) if replicate else None,
+            persistent=False,
+        )
         self.shared_expert_output_norm = ErgoNormScale((h,))
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        seq_shard: Optional[_SeqShard] = None,
     ) -> torch.Tensor:
+        if seq_shard is not None:
+            return self._seq_parallel_forward(hidden_states, seq_shard)
+        shared, routed = self.forward_parts(hidden_states, forward_batch)
+        shared_normed = _rms_norm_rows_(
+            shared, self.shared_expert_output_norm.scale, self.rms_norm_eps
+        )
+        return (routed.float() + shared_normed.float()).to(hidden_states.dtype)
+
+    def forward_parts(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         # Preserve prefill reduction order and avoid doubling large messages.
         combine_shared = self.shard_shared_expert and (
             forward_batch.forward_mode.is_decode_or_idle()
@@ -302,7 +817,21 @@ class ErgoMoEFeedForward(nn.Module):
         shared, _ = self.shared_down_proj(
             relu2(shared, fast_math=False), skip_all_reduce=combine_shared
         )
-        if self.allreduce_ep:
+        if self.allreduce_ep and self._use_persistent_experts(
+            hidden_states, forward_batch
+        ):
+            routed, shared_sum = forward_ergo_persistent_experts(
+                weights=self.persistent_experts,
+                hidden_states=hidden_states,
+                router_logits=self.compute_router_logits(hidden_states),
+                router_bias=self.router_bias,
+                shared_partial=shared if combine_shared else None,
+                routed_scaling_factor=self.routed_scaling_factor,
+                eps=self.rms_norm_eps,
+            )
+            if combine_shared:
+                shared = shared_sum
+        elif self.allreduce_ep:
             routed = self._routed_experts(hidden_states)
             shared, routed = self._reduce_allreduce_ep(
                 shared, routed, combine_shared=combine_shared
@@ -330,10 +859,52 @@ class ErgoMoEFeedForward(nn.Module):
                 first_token=first_token,
                 combine_shared=combine_shared,
             )
-        shared_normed = _rms_norm_rows_(
-            shared, self.shared_expert_output_norm.scale, self.rms_norm_eps
+        return shared, routed
+
+    def _use_persistent_experts(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+    ) -> bool:
+        if self.persistent_experts is None or not 1 <= hidden_states.shape[0] <= 8:
+            return False
+        mode = forward_batch.forward_mode
+        return mode.is_decode() or mode.is_target_verify()
+
+    def _seq_parallel_forward(
+        self, hidden_states: torch.Tensor, seq_shard: _SeqShard
+    ) -> torch.Tensor:
+        replicated_shared = self.prefill_shared_up is not None
+        all_rows = (
+            seq_shard.gather(hidden_states)
+            if (self.shard_shared_expert and not replicated_shared) or self.allreduce_ep
+            else None
         )
-        return (routed.float() + shared_normed.float()).to(hidden_states.dtype)
+        if replicated_shared:
+            shared = F.linear(
+                relu2(F.linear(hidden_states, self.prefill_shared_up), fast_math=False),
+                self.prefill_shared_down,
+            )
+        elif self.shard_shared_expert:
+            shared, _ = self.shared_up_proj(all_rows)
+            shared = seq_shard.row_parallel(
+                self.shared_down_proj, relu2(shared, fast_math=False)
+            )
+        else:
+            shared, _ = self.shared_up_proj(hidden_states)
+            shared, _ = self.shared_down_proj(relu2(shared, fast_math=False))
+        if self.allreduce_ep:
+            routed = seq_shard.reduce_scatter(
+                self._routed_experts(all_rows[: seq_shard.num_tokens])
+            )
+        else:
+            routed = seq_shard.pad_rows(
+                self._routed_experts(hidden_states[: seq_shard.num_real_rows])
+            )
+        return fused_rmsnorm(
+            shared,
+            self.shared_expert_output_norm.scale,
+            self.rms_norm_eps,
+            residual=routed,
+        ).to(hidden_states.dtype)
 
     def _allreduce_packed_shared_routed(
         self,
@@ -413,7 +984,7 @@ class ErgoMoEFeedForward(nn.Module):
             routed.copy_(self._run_routed_experts(hidden_states))
 
     def compute_router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return linear_bf16_fp32(hidden_states, self.gate_kernel)
+        return _router_logits(hidden_states, self.gate_kernel)
 
     def _run_routed_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
         router_logits = self.compute_router_logits(hidden_states)
@@ -590,6 +1161,13 @@ def _load_checkpoint_weight(mod: nn.Module, leaf: str, weight: torch.Tensor) -> 
     elif leaf in ("shared_up_proj", "shared_down_proj"):
         lin = getattr(mod, leaf)
         lin.weight_loader(lin.weight, weight.t())
+        replicated = (
+            mod.prefill_shared_up
+            if leaf == "shared_up_proj"
+            else mod.prefill_shared_down
+        )
+        if replicated is not None:
+            replicated.copy_(weight.t())
     elif leaf == "gate_kernel":
         mod.gate_kernel.data.copy_(weight.t().to(torch.bfloat16))
     else:
