@@ -2,7 +2,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from sglang.srt.arg_groups.moe_hook import handle_a2a_moe
+from sglang.srt.arg_groups import moe_hook
+from sglang.srt.arg_groups.model_override_base import resolved_view
+from sglang.srt.arg_groups.moe_hook import handle_a2a_moe, validate_mscclpp_model
+from sglang.srt.arg_groups.overrides import _a2a_fusion_adjustments
 from sglang.srt.layers.moe import utils as moe_utils
 from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.server_args import ServerArgs
@@ -111,4 +114,85 @@ def test_handle_a2a_moe_rejects_mscclpp_batch_overlap(overlap_flag) -> None:
         ValueError,
         match=r"--enable-two-batch-overlap.*--enable-single-batch-overlap",
     ):
+        handle_a2a_moe(server_args)
+
+
+def _patch_architectures(monkeypatch, architectures) -> None:
+    monkeypatch.setattr(
+        moe_hook,
+        "model_config_of",
+        lambda server_args: SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=architectures)
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "Qwen3MoeForCausalLM",
+        "Qwen2MoeForCausalLM",
+        "DeepseekV2ForCausalLM",
+        "DeepseekV3ForCausalLM",
+    ],
+)
+def test_validate_mscclpp_model_accepts_validated_architectures(
+    monkeypatch, architecture
+) -> None:
+    _patch_architectures(monkeypatch, [architecture])
+
+    validate_mscclpp_model(server_args=None)
+
+
+@pytest.mark.parametrize(
+    "architectures",
+    [["Glm4MoeForCausalLM"], ["MixtralForCausalLM"], []],
+)
+def test_validate_mscclpp_model_rejects_unvalidated_architectures(
+    monkeypatch, architectures
+) -> None:
+    _patch_architectures(monkeypatch, architectures)
+
+    with pytest.raises(ValueError, match=r"MSCCL\+\+ MoE A2A is not validated"):
+        validate_mscclpp_model(server_args=None)
+
+
+def test_handle_a2a_moe_rejects_unvalidated_mscclpp_model(monkeypatch) -> None:
+    _patch_architectures(monkeypatch, ["Glm4MoeForCausalLM"])
+    server_args = ServerArgs(model_path="dummy", moe_a2a_backend="mscclpp")
+
+    with pytest.raises(
+        ValueError,
+        match=r"MSCCL\+\+ MoE A2A is not validated.*Glm4MoeForCausalLM",
+    ):
+        handle_a2a_moe(server_args)
+
+
+def test_mscclpp_fusion_adjustments_disable_shared_experts_fusion() -> None:
+    view = SimpleNamespace(
+        moe_a2a_backend="mscclpp",
+        enable_waterfill=False,
+        disable_shared_experts_fusion=False,
+    )
+
+    assert _a2a_fusion_adjustments(view) == {"disable_shared_experts_fusion": True}
+
+
+def test_handle_a2a_moe_disables_mscclpp_shared_experts_fusion(monkeypatch) -> None:
+    _patch_architectures(monkeypatch, ["DeepseekV3ForCausalLM"])
+    server_args = ServerArgs(model_path="dummy", moe_a2a_backend="mscclpp")
+
+    handle_a2a_moe(server_args)
+
+    assert resolved_view(server_args).disable_shared_experts_fusion is True
+
+
+def test_handle_a2a_moe_rejects_mscclpp_enforced_shared_experts_fusion() -> None:
+    server_args = ServerArgs(
+        model_path="dummy",
+        moe_a2a_backend="mscclpp",
+        enforce_shared_experts_fusion=True,
+    )
+
+    with pytest.raises(ValueError, match=r"--enforce-shared-experts-fusion"):
         handle_a2a_moe(server_args)
