@@ -101,6 +101,7 @@ class KVArena:
         self.backed_after_capture = backed_after_capture
         self._sink = sink_bytes
         self._vmm_owner = None
+        self.custom_mem_pool = None
         self.page_parts = {}
 
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -151,6 +152,9 @@ class KVArena:
                     self.raw = torch.empty(
                         total_bytes, dtype=torch.uint8, device=device
                     )
+                self.custom_mem_pool = (
+                    custom_mem_pool if enable_custom_mem_pool else None
+                )
                 self.accessible_bytes = total_bytes
         self._initialize(self.raw[: self.accessible_bytes])
 
