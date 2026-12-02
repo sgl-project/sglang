@@ -7,7 +7,11 @@ import json
 import math
 import re
 
-from sglang.srt.configs.nemotron_decision import is_nemotron_decision
+from sglang.srt.configs.nemotron_decision import (
+    PACKED_ATTENTION_LAYOUT,
+    is_nemotron_decision,
+    nemotron_decision_attention_layout,
+)
 from sglang.srt.entrypoints.openai.protocol import (
     DecisionChoiceQuestion,
     DecisionScoreQuestion,
@@ -20,6 +24,7 @@ class NemotronDecisionEncoder:
     prompt_format_version = 2
 
     def __init__(self, *, config, metadata, tokenizer, max_prompt_tokens):
+        self.default_attention_layout = nemotron_decision_attention_layout(config)
         self.tokenizer = tokenizer
         self.metadata = metadata
         self.mask_token_id = config.mask_token_id
@@ -73,6 +78,23 @@ class NemotronDecisionEncoder:
             self._check_prompt(
                 self._encode_content(dict(state=None, question="", options=[]))
             )
+
+    def resolve_attention_layout(self, read_kwargs):
+        options = read_kwargs or {}
+        allowed_keys = {"decision_attention_layout"}
+        unknown = options.keys() - allowed_keys
+        if unknown:
+            raise ValueError(f"unsupported read_kwargs: {sorted(unknown)}")
+        layout = options.get("decision_attention_layout", self.default_attention_layout)
+        if layout not in ("state_sees_own_question", PACKED_ATTENTION_LAYOUT):
+            raise ValueError(
+                "read_kwargs.decision_attention_layout must be "
+                "'state_sees_own_question' or 'state_sees_no_questions', "
+                f"got {layout!r}"
+            )
+        if layout == PACKED_ATTENTION_LAYOUT:
+            raise ValueError("This server does not support packed decision reads")
+        return layout
 
     def validate_request(self, request):
         if len(request.questions) > self.metadata["max_questions"]:

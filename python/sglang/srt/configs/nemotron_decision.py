@@ -9,6 +9,8 @@ from pathlib import Path
 from transformers import PretrainedConfig
 from transformers.utils import cached_file
 
+PACKED_ATTENTION_LAYOUT = "state_sees_no_questions"
+
 
 def resolved_architecture(architectures) -> str | None:
     if not architectures:

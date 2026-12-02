@@ -106,6 +106,10 @@ class SystemOneRequest(BaseModel):
     # SGLang extension, for chat templates whose reasoning toggle needs a kwarg.
     chat_template_kwargs: Dict[str, Any] = Field(default_factory=dict)
 
+    read_kwargs: Optional[Dict[str, Any]] = Field(
+        default=None, description="Model-specific options for decision reads."
+    )
+
     # /v1/decisions fields, which would change the answers if honored or ignored.
     # Declared only to refuse them by name, and hidden from the schema.
     temperature: SkipJsonSchema[Any] = None

@@ -82,6 +82,9 @@ class SystemOneServing(OpenAIServingDecisions):
         return "systemone-"
 
     def _validate_request(self, request: SystemOneRequest) -> Optional[str]:
+        error = self._validate_read_kwargs(request.read_kwargs)
+        if error is not None:
+            return error
         if self.joint_head_config is not None or self.pointer_head is not None:
             return self._validate_joint_schema_request(request)
         if self.question_encoder is not None:
@@ -92,7 +95,7 @@ class SystemOneServing(OpenAIServingDecisions):
                 isinstance(request, NemotronDecisionRequest)
                 and request.packing is not None
             ):
-                return "Packing is selected by decision_attention_layout in the checkpoint or server model override, not by a request field."
+                return "Use read_kwargs.decision_attention_layout to select packing."
             if isinstance(
                 request, NemotronDecisionRequest
             ) and request.long_mode not in (None, "full"):

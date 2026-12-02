@@ -75,7 +75,7 @@ Nemotron Decision supports a strict subset of SGLang's serving features because 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Attention layout and packing</td>
-      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Defaults to <code>decision_attention_layout="state_sees_own_question"</code> (one read per question). This server rejects request-level <code>packing</code>, <code>state_sees_all_questions</code>, and <code>state_sees_no_questions</code> (even when <code>state_end_token_id</code> is configured). Shared-state packing via <code>state_sees_no_questions</code> is added separately in <a href="https://github.com/sgl-project/sglang/pull/51732">#51732</a>, requires <code>state_end_token_id</code>, and can shift probabilities.</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Requests select the layout through <code>read_kwargs.decision_attention_layout</code>. Omitted options use the checkpoint/server default, or <code>state_sees_own_question</code> if none is set. Packed reads (<code>state_sees_no_questions</code>) need <a href="https://github.com/sgl-project/sglang/pull/51732">#51732</a>. Unknown options and unsupported layouts return HTTP 400.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Hardware and quantization</td>

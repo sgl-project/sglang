@@ -72,9 +72,12 @@ available KV capacity can impose a smaller limit. Longer inputs are rejected
 without truncation or compaction.
 
 For Nemotron Decision, `config.json` supplies `state_end_token_id` for the prompt
-separator and `decision_attention_layout` for the server's attention pattern.
-`state_sees_own_question` is the default; `state_sees_all_questions` is unsupported.
-
+separator and `decision_attention_layout` for the default layout. Requests on
+either API may override the layout through `read_kwargs.decision_attention_layout`.
+Omitted or empty options use the server default, or `state_sees_own_question`
+when the checkpoint has no setting. Unknown options and unsupported layouts
+return HTTP 400. `state_sees_all_questions` is unsupported.
+Packed reads (`state_sees_no_questions`) need [shared-state packing support](https://github.com/sgl-project/sglang/pull/51732).
 
 Each question gets a separate complete read, including its state. Prefix caching
 and chunked prefill are disabled for this model because every input token must
@@ -226,6 +229,7 @@ Request fields:
 | `temperature` | number above 0, default 1 | Divides the label logits before the softmax over the labels. It does not change `label_mass`. |
 | `chat_template_kwargs` | object, default empty | Extra chat template arguments, applied after `--default-chat-template-kwargs`. The thinking toggle that the chat template or its reasoning parser names stays off in either case. |
 | `prompt_format_version` | integer, optional | Pins the prompt wording. A server that serves another version returns 400. |
+| `read_kwargs` | object, default null | Model-specific read options. Nemotron Decision accepts `decision_attention_layout`; other models reject nonempty options. |
 | `return_prompt_token_ids` | boolean, default false | Adds `prompt_token_ids` and `label_token_ids` to each text-only answer. Unsupported with images. |
 | `model` | string, optional | Echoed in the response, as `default` when omitted. It does not select a LoRA adapter, and the `base:adapter` form returns 400. |
 

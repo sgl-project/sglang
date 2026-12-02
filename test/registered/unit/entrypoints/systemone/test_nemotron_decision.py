@@ -277,6 +277,90 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             ):
                 nemotron_decision_attention_layout(self.config)
 
+    def test_read_kwargs_are_validated_on_both_apis(self):
+        from sglang.srt.entrypoints.openai.serving_decisions import (
+            OpenAIServingDecisions,
+        )
+        from sglang.srt.entrypoints.systemone.protocol import (
+            NemotronDecisionRequest,
+            NemotronDecisionsRequest,
+        )
+        from sglang.srt.entrypoints.systemone.serving import SystemOneServing
+
+        for cls, request in (
+            (
+                SystemOneServing,
+                NemotronDecisionRequest(
+                    model="test",
+                    state="Paris",
+                    questions={"q": {"type": "noul", "instructions": "In France?"}},
+                ),
+            ),
+            (
+                OpenAIServingDecisions,
+                NemotronDecisionsRequest(
+                    model="test",
+                    input="Paris",
+                    questions=[{"id": "q", "type": "yes_no", "question": "In France?"}],
+                ),
+            ),
+        ):
+            handler = object.__new__(cls)
+            handler.question_encoder = self.encoder
+            handler.joint_head_config = handler.pointer_head = (
+                handler.decision_config
+            ) = None
+            handler.prompt_format_version = self.encoder.prompt_format_version
+            handler._validate_server = lambda model: None
+            handler._validate_images = lambda images: None
+            for options in (
+                None,
+                {},
+                {"decision_attention_layout": "state_sees_own_question"},
+            ):
+                with self.subTest(api=cls.route, options=options):
+                    request.read_kwargs = options
+                    self.assertIsNone(handler._validate_request(request))
+            for options, message in (
+                ({"layout": "state_sees_own_question"}, "unsupported read_kwargs"),
+                (
+                    {
+                        "decision_attention_layout": "state_sees_own_question",
+                        "unexpected": True,
+                    },
+                    "unsupported read_kwargs",
+                ),
+                (
+                    {"decision_attention_layout": "state_sees_own_questions"},
+                    "decision_attention_layout",
+                ),
+                ({"decision_attention_layout": True}, "decision_attention_layout"),
+                (
+                    {"decision_attention_layout": ["state_sees_no_questions"]},
+                    "decision_attention_layout",
+                ),
+                (
+                    {"decision_attention_layout": "state_sees_no_questions"},
+                    "does not support packed",
+                ),
+            ):
+                with self.subTest(api=cls.route, options=options):
+                    request.read_kwargs = options
+                    self.assertIn(message, handler._validate_request(request))
+            handler.question_encoder = None
+            handler.template_manager = SimpleNamespace(reasoning_config=None)
+            handler.reasoning_toggle = None
+            for options in (None, {}):
+                with self.subTest(api=cls.route, generic=True, options=options):
+                    request.read_kwargs = options
+                    self.assertIsNone(handler._validate_request(request))
+            request.read_kwargs = {
+                "decision_attention_layout": "state_sees_own_question"
+            }
+            self.assertIn(
+                "does not support read_kwargs", handler._validate_request(request)
+            )
+
     def test_checkpoint_label_order_and_template_override_the_generic_chat_template(
         self,
     ):

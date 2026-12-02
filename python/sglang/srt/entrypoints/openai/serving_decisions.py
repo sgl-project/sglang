@@ -145,6 +145,9 @@ class OpenAIServingDecisions(OpenAIServingBase):
         return "decision-"
 
     def _validate_request(self, request: DecisionRequest) -> Optional[str]:
+        error = self._validate_read_kwargs(request.read_kwargs)
+        if error is not None:
+            return error
         error = self._validate_server(request.model) or self._validate_images(
             request.images
         )
@@ -166,6 +169,15 @@ class OpenAIServingDecisions(OpenAIServingBase):
                 f"uses version {self.prompt_format_version}"
             )
         return self._validate_reasoning(request.chat_template_kwargs)
+
+    def _validate_read_kwargs(self, read_kwargs) -> Optional[str]:
+        if self.question_encoder is None:
+            return "This model does not support read_kwargs" if read_kwargs else None
+        try:
+            self.question_encoder.resolve_attention_layout(read_kwargs)
+        except ValueError as e:
+            return str(e)
+        return None
 
     def _validate_server(self, model: str) -> Optional[str]:
         """Refuse servers this route cannot render faithfully."""
