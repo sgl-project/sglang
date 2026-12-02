@@ -5,7 +5,7 @@
 import logging
 from enum import Enum
 from functools import cached_property
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, FrozenSet, List, Optional, Tuple
 
 import torch
 from torch.nn.parameter import UninitializedParameter
@@ -1260,6 +1260,34 @@ class FusedMoE(torch.nn.Module):
                 shard_id=shard_id,
                 expert_id=local_expert_id,
             )
+
+    def stored_checkpoint_expert_ids(self) -> Optional[FrozenSet[int]]:
+        """Ids of the checkpoint's routed experts whose weights this rank stores,
+        or None if the loader must read all of them."""
+        params = list(self.parameters(recurse=False))
+        if not params or isinstance(self.quant_method, KTEPWrapperMethod):
+            return None
+        for param in params:
+            # A tensor that holds every expert, or a loader other than ours
+            # (paged experts keep a host table of every expert), needs them all.
+            if getattr(param, "_sglang_require_global_experts", False):
+                return None
+            if getattr(param, "weight_loader", None) != self.weight_loader:
+                return None
+        metadata = (
+            get_global_expert_location_metadata() if self.uses_expert_location else None
+        )
+        num_experts = (
+            metadata.num_logical_experts
+            if metadata is not None
+            else self._num_global_routed
+        )
+        return frozenset(
+            expert_id
+            for expert_id in range(num_experts)
+            if next(self._weight_loader_expert_ids(params[0], expert_id), None)
+            is not None
+        )
 
     def _weight_loader_expert_ids(self, param: torch.nn.Parameter, expert_id: int):
         """Resolve destinations before online loaders allocate a source tensor."""

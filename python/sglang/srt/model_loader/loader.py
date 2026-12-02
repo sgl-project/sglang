@@ -44,6 +44,10 @@ from sglang.srt.constants import GIB_BYTES
 from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_weights_iterator,
 )
+from sglang.srt.model_loader.local_experts import (
+    LocalExpertFilter,
+    local_expert_filter,
+)
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
@@ -385,6 +389,13 @@ class BaseModelLoader(ABC):
         raise NotImplementedError
 
 
+def _checked_local_experts(
+    weights: Iterable[Tuple[str, torch.Tensor]], tensor_filter: LocalExpertFilter
+) -> Generator[Tuple[str, torch.Tensor], None, None]:
+    yield from weights
+    tensor_filter.check_complete()
+
+
 def _validate_default_loader_extra_config(
     *, extra_config: dict, load_format: LoadFormat
 ) -> None:
@@ -393,7 +404,11 @@ def _validate_default_loader_extra_config(
         # options, so newer versions can add parameters without a SGLang update.
         return
 
-    allowed_keys = {"enable_multithread_load", "num_threads"}
+    allowed_keys = {"enable_multithread_load", "num_threads", "load_only_local_experts"}
+    if not isinstance(extra_config.get("load_only_local_experts", True), bool):
+        raise ValueError(
+            "load_only_local_experts in --model-loader-extra-config must be a boolean"
+        )
     if load_format in (
         LoadFormat.AUTO,
         LoadFormat.SAFETENSORS,
@@ -655,6 +670,7 @@ class DefaultModelLoader(BaseModelLoader):
         resolved_source: Optional[ResolvedSource] = None,
         startup_prefetch_started: bool = False,
         startup_prefetch_active: bool = False,
+        tensor_filter: Optional[LocalExpertFilter] = None,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
         extra_config = self.load_config.model_loader_extra_config
@@ -759,6 +775,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                     max_inflight_bytes=extra_config.get("max_inflight_bytes"),
+                    tensor_filter=tensor_filter,
                 )
             else:
                 if "max_inflight_bytes" in extra_config:
@@ -772,6 +789,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    tensor_filter=tensor_filter,
                 )
 
         else:
@@ -790,6 +808,9 @@ class DefaultModelLoader(BaseModelLoader):
             else:
                 weights_iterator = pt_weights_iterator(hf_weights_files)
 
+        if tensor_filter is not None:
+            weights_iterator = _checked_local_experts(weights_iterator, tensor_filter)
+
         if self.load_config.draft_model_idx is not None:
             return self._filter_mtp_weights(
                 weights_iterator, source.prefix, self.load_config.draft_model_idx
@@ -797,6 +818,16 @@ class DefaultModelLoader(BaseModelLoader):
 
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
+
+    def _local_expert_filter(self, model: nn.Module) -> Optional[LocalExpertFilter]:
+        """Skips other ranks' routed experts unless loading an MTP draft, whose
+        layer numbers are rewritten after the filter would see them."""
+        extra_config = self.load_config.model_loader_extra_config
+        if self.load_config.draft_model_idx is not None or not extra_config.get(
+            "load_only_local_experts", True
+        ):
+            return None
+        return local_expert_filter(model)
 
     @classmethod
     def _filter_mtp_weights(
@@ -825,13 +856,17 @@ class DefaultModelLoader(BaseModelLoader):
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
 
         primary_weights = DefaultModelLoader.Source.init_new(model_config, model)
-        yield from self._get_weights_iterator(primary_weights)
+        yield from self._get_weights_iterator(
+            primary_weights, tensor_filter=self._local_expert_filter(model)
+        )
 
         secondary_weights = cast(
             Iterable[DefaultModelLoader.Source], getattr(model, "secondary_weights", ())
         )
         for source in secondary_weights:
-            yield from self._get_weights_iterator(source)
+            yield from self._get_weights_iterator(
+                source, tensor_filter=self._local_expert_filter(model)
+            )
 
     def resolve_model_weights(
         self,
@@ -957,6 +992,7 @@ class DefaultModelLoader(BaseModelLoader):
                     resolved_source=resolved_source,
                     startup_prefetch_started=True,
                     startup_prefetch_active=startup_prefetch_active,
+                    tensor_filter=self._local_expert_filter(model),
                 )
 
         with set_default_torch_dtype(model_config.dtype):

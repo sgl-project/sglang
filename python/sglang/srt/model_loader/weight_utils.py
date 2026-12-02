@@ -1332,8 +1332,13 @@ def safetensors_weights_iterator(
     prefetch: bool = False,
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
+    tensor_filter: Optional[Callable[[str], bool]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
-    """Iterate over the weights in the model safetensor files."""
+    """Iterate over the weights in the model safetensor files.
+
+    ``tensor_filter`` names the tensors to read; the others are skipped unread
+    on the mmap path.
+    """
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
@@ -1355,11 +1360,13 @@ def safetensors_weights_iterator(
             with open(st_file, "rb") as f:
                 result = safetensors.torch.load(f.read())
                 for name in sorted(result.keys()):
-                    yield name, result[name]
+                    if tensor_filter is None or tensor_filter(name):
+                        yield name, result[name]
         else:
             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
                 for name in f.keys():
-                    yield name, f.get_tensor(name)
+                    if tensor_filter is None or tensor_filter(name):
+                        yield name, f.get_tensor(name)
         if drop_cache_after_load:
             _drop_file_cache_after_load(st_file)
     if prefetch_handle is not None:
@@ -1563,6 +1570,7 @@ def buffered_multi_thread_safetensors_weights_iterator(
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
     max_inflight_bytes: Optional[int] = None,
+    tensor_filter: Optional[Callable[[str], bool]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Multi-threaded safetensor loader with bounded memory via a sliding window.
 
@@ -1574,6 +1582,8 @@ def buffered_multi_thread_safetensors_weights_iterator(
     Peak RAM is a small multiple of max(cap, largest shard): the shard being
     yielded is not counted, and with ``disable_mmap`` a shard is held as
     bytes and then as tensors (measured 2-3x with ``disable_mmap``).
+    ``tensor_filter`` names the tensors to read; the others are skipped unread
+    on the mmap path.
     """
     prefetch_handle = None
     if prefetch and not disable_mmap:
@@ -1588,9 +1598,15 @@ def buffered_multi_thread_safetensors_weights_iterator(
         if disable_mmap:
             with open(st_file, "rb") as f:
                 result = safetensors.torch.load(f.read())
+            if tensor_filter is not None:
+                result = {k: v for k, v in result.items() if tensor_filter(k)}
         else:
             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                result = {k: f.get_tensor(k) for k in f.keys()}
+                result = {
+                    k: f.get_tensor(k)
+                    for k in f.keys()
+                    if tensor_filter is None or tensor_filter(k)
+                }
         return result
 
     # Sliding window: max_workers loading + 1 prefetched.
