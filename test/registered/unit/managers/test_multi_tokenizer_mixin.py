@@ -301,7 +301,7 @@ class TestMultiTokenizerMixin(CustomTestCase):
         """Output-store requests read these tensors after IPC and the per-worker split."""
         output = _make_batch_str_output()
         output.output_ids = [array("q", [1]), array("q", [2])]
-        routed = torch.tensor([[[3, 4]]], dtype=torch.int32)
+        routed = np.array([[[3, 4]]], dtype=np.int32)
         indexer = torch.zeros((1, 2, 3), dtype=torch.int32)
         output.routed_experts_raw = [routed, None]
         output.indexer_topk_raw = [None, indexer]
@@ -314,13 +314,13 @@ class TestMultiTokenizerMixin(CustomTestCase):
                 received = round_trip(output)
                 first = _handle_output_by_index(received, 0)
                 second = _handle_output_by_index(received, 1)
-                self.assertTrue(torch.equal(first.routed_experts_raw[0], routed))
+                np.testing.assert_array_equal(first.routed_experts_raw[0], routed)
                 self.assertEqual(first.indexer_topk_raw, [None])
                 self.assertEqual(second.routed_experts_raw, [None])
                 self.assertTrue(torch.equal(second.indexer_topk_raw[0], indexer))
                 grouped = _handle_output_by_indices(received, [1, 0])
                 self.assertEqual(grouped.routed_experts_raw[0], None)
-                self.assertTrue(torch.equal(grouped.routed_experts_raw[1], routed))
+                np.testing.assert_array_equal(grouped.routed_experts_raw[1], routed)
 
     def test_batch_str_output_without_weight_versions_stays_none(self):
         """An output from an older server without the field splits into None."""

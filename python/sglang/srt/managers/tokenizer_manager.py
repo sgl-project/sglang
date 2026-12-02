@@ -191,6 +191,7 @@ from sglang.srt.server_args import (
     PortArgs,
     ServerArgs,
 )
+from sglang.srt.state_capturer.routed_experts_codec import RoutedExpertsEncoder
 from sglang.srt.utils import (
     configure_gc_warning,
     freeze_gc,
@@ -422,10 +423,10 @@ def _slice_streaming_output_meta_info(
 
 def _replay_output_at(
     *,
-    raw: Optional[List[Optional[torch.Tensor]]],
-    encoded: Optional[List[Optional[Union[str, torch.Tensor]]]],
+    raw: Optional[List[Optional[Union[np.ndarray, torch.Tensor]]]],
+    encoded: Optional[List[Optional[Union[str, np.ndarray, torch.Tensor]]]],
     i: int,
-) -> Optional[Union[str, torch.Tensor]]:
+) -> Optional[Union[str, np.ndarray, torch.Tensor]]:
     if raw is not None:
         return raw[i]
     if encoded:
@@ -652,6 +653,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         # Init running status
         self.init_running_status()
+        self.init_routed_experts_encoder()
 
         # Init logging and dumping
         self.init_request_logging_and_dumping()
@@ -836,6 +838,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def is_ready(self) -> bool:
         """Return whether this server should receive new requests."""
         return not self.is_pause and self.is_healthy()
+
+    def init_routed_experts_encoder(self):
+        self.routed_experts_encoder = RoutedExpertsEncoder(
+            get_exec().features.routed_experts_encoding
+        )
 
     def init_request_logging_and_dumping(self):
         # TODO: Refactor and organize the log export code.
@@ -2915,9 +2922,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     i=i,
                 )
                 if routed_experts is not None and collector is not None:
-                    collector.routed_experts = routed_experts
+                    # Stored rows stay int32: readers pad them with -1 in place.
+                    collector.routed_experts = torch.from_numpy(
+                        routed_experts.astype(np.int32, copy=False)
+                    )
                 elif routed_experts is not None:
-                    meta_info["routed_experts"] = _encode_replay_output(routed_experts)
+                    # BatchStrOutput is pre-encoded by the detokenizer;
+                    # BatchTokenIDOutput (skip_tokenizer_init) bypasses it.
+                    if not isinstance(routed_experts, str):
+                        routed_experts = self.routed_experts_encoder.encode(
+                            routed_experts
+                        )
+                    meta_info["routed_experts"] = routed_experts
                 indexer_topk = _replay_output_at(
                     raw=recv_obj.indexer_topk_raw if is_str_output else None,
                     encoded=recv_obj.indexer_topk,

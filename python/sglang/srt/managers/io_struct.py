@@ -1739,12 +1739,12 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     # Hidden states
     output_hidden_states: OutputHiddenStates
 
-    # Per-request routed experts (input + output tokens), shape
-    # (token, layer, top_k). DetokenizerManager encodes to base64 into
-    # BatchStrOutput unless --output-store-backend is set (see routed_experts_raw);
-    # on the skip_tokenizer_init path the scheduler sends this straight to
-    # TokenizerManager, which encodes on demand.
-    routed_experts: Optional[List[Optional[torch.Tensor]]]
+    # Per-request routed experts (input + output tokens), numpy of shape
+    # (token, layer, top_k). DetokenizerManager encodes them (routed_experts_codec)
+    # into BatchStrOutput unless --output-store-backend is set (see
+    # routed_experts_raw); on the skip_tokenizer_init path the scheduler sends this
+    # straight to TokenizerManager, which encodes on demand.
+    routed_experts: Optional[List[Optional[np.ndarray]]]
 
     indexer_topk: Optional[List[Optional[torch.Tensor]]]
 
@@ -1904,7 +1904,7 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
 
     # Unencoded routed_experts / indexer_topk, sent instead of the base64 fields when
     # --output-store-backend is set; TokenizerManager encodes them per request.
-    routed_experts_raw: Optional[List[Optional[torch.Tensor]]] = None
+    routed_experts_raw: Optional[List[Optional[np.ndarray]]] = None
     indexer_topk_raw: Optional[List[Optional[torch.Tensor]]] = None
 
 
