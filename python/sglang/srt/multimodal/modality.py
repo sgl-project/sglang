@@ -7,8 +7,8 @@ class Modality(Enum):
     AUDIO = auto()
 
     def __reduce_ex__(self, protocol):
-        # Python 3.11+ protocol >= 4 defaults to getattr(Modality, name), which
-        # SafeUnpickler blocks (builtins.getattr); reconstruct by value instead.
+        # CPython 3.11.0-3.11.4's Enum.__reduce_ex__ serializes by name via
+        # builtins.getattr, which SafeUnpickler blocks; reconstruct by value.
         return type(self), (self.value,)
 
     @staticmethod
