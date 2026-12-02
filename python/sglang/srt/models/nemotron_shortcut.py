@@ -12,7 +12,8 @@
 # limitations under the License.
 """Nemotron Shortcut: the GDP / SDSA hybrid text stack and the Pixtral vision tower.
 
-Not served yet: the MTP head and TP/EP > 1.
+Tensor parallel shards GDP and attention by head and the experts by intermediate
+size; the SDSA indexer, the MoE router and latent projections are replicated.
 """
 
 from __future__ import annotations
@@ -33,8 +34,10 @@ from sglang.srt.configs.nemotron_shortcut import (
     GDP_LAYER_TYPES,
     MOE_LAYER_TYPES,
     gdp_conv_dim,
+    gdp_key_dim,
     gdp_value_dim,
 )
+from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -185,9 +188,12 @@ class NemotronShortcutGDPMixer(nn.Module):
     ):
         super().__init__()
         n = config.gdp_num_householder
-        self.num_heads = config.gdp_num_heads
-        self.value_dim = gdp_value_dim(config)
-        self.conv_dim = gdp_conv_dim(config)
+        tp_size = get_parallel().tp_size
+        # This rank's heads; every per-head block of in_proj and conv1d is
+        # sharded on its own (gdp_in_proj_blocks).
+        self.num_heads = config.gdp_num_heads // tp_size
+        self.value_dim = gdp_value_dim(config) // tp_size
+        self.conv_dim = gdp_conv_dim(config) // tp_size
         self.g_clamp_value = config.gdp_g_clamp_value
         # in_proj rows: [z, V_0..V_{n-1}, K_0..K_{n-1}, Q, b_0..b_{n-1}, a].
         self.split_sizes = [
@@ -198,7 +204,7 @@ class NemotronShortcutGDPMixer(nn.Module):
         ]
         self.in_proj = ColumnParallelLinear(
             input_size=config.hidden_size,
-            output_size=sum(self.split_sizes),
+            output_size=sum(rows for rows, _ in gdp_in_proj_blocks(config)),
             bias=False,
             quant_config=quant_config,
             prefix=add_prefix("in_proj", prefix),
@@ -210,12 +216,12 @@ class NemotronShortcutGDPMixer(nn.Module):
         self.norm = RMSNormGated(
             self.value_dim,
             eps=config.gdp_norm_eps,
-            group_size=self.value_dim // config.gdp_num_groups,
+            group_size=config.gdp_head_dim,
             norm_before_gate=False,
             activation="swish",
         )
         self.out_proj = RowParallelLinear(
-            input_size=self.value_dim,
+            input_size=gdp_value_dim(config),
             output_size=config.hidden_size,
             bias=False,
             quant_config=quant_config,
@@ -223,8 +229,8 @@ class NemotronShortcutGDPMixer(nn.Module):
         )
         self.attn = RadixLinearAttention(
             layer_id=layer_id,
-            num_q_heads=config.gdp_num_groups,
-            num_k_heads=config.gdp_num_groups,
+            num_q_heads=self.num_heads,
+            num_k_heads=self.num_heads,
             num_v_heads=self.num_heads,
             head_q_dim=config.gdp_key_head_dim,
             head_k_dim=config.gdp_key_head_dim,
@@ -257,6 +263,37 @@ class NemotronShortcutGDPMixer(nn.Module):
         return torch.minimum(a.float(), upper - self.dt_bias).to(a.dtype)
 
 
+def gdp_in_proj_blocks(config: PretrainedConfig) -> list[tuple[int, int]]:
+    """in_proj's full-size row blocks as (rows, num_householder): each
+    householder slot of a block is head-major and sharded on its own."""
+    n = config.gdp_num_householder
+    heads = config.gdp_num_heads
+    return [
+        (gdp_value_dim(config), 1),
+        (n * gdp_value_dim(config), n),
+        (n * gdp_key_dim(config), n),
+        (gdp_key_dim(config), 1),
+        (n * heads, n),
+        (heads, 1),
+    ]
+
+
+def shard_gdp_rows(
+    loaded_weight: torch.Tensor, blocks: list[tuple[int, int]], rank: int, size: int
+) -> torch.Tensor:
+    """This rank's heads from every householder slot of every block."""
+    shards = []
+    offset = 0
+    for rows, householder in blocks:
+        per_slot = rows // householder
+        shard = per_slot // size
+        for slot in range(householder):
+            start = offset + slot * per_slot + rank * shard
+            shards.append(loaded_weight[start : start + shard])
+        offset += rows
+    return torch.cat(shards, dim=0)
+
+
 class NemotronShortcutAttention(nn.Module):
     """NoPE attention: position information only enters the model through the
     GDP mixers."""
@@ -270,22 +307,24 @@ class NemotronShortcutAttention(nn.Module):
         use_sdsa: bool = True,
     ):
         super().__init__()
+        tp_size = get_parallel().tp_size
         self.head_dim = config.head_dim
-        self.num_heads = config.num_attention_heads
-        self.num_kv_heads = config.num_key_value_heads
+        # This rank's query heads; the one KV head is replicated.
+        self.num_heads = config.num_attention_heads // tp_size
+        self.num_kv_heads = max(1, config.num_key_value_heads // tp_size)
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
         self.qkv_proj = QKVParallelLinear(
             config.hidden_size,
             self.head_dim,
-            self.num_heads,
-            self.num_kv_heads,
+            config.num_attention_heads,
+            config.num_key_value_heads,
             bias=False,
             quant_config=quant_config,
             prefix=add_prefix("qkv_proj", prefix),
         )
         self.o_proj = RowParallelLinear(
-            input_size=self.q_size,
+            input_size=config.num_attention_heads * self.head_dim,
             output_size=config.hidden_size,
             bias=False,
             quant_config=quant_config,
@@ -458,6 +497,8 @@ class NemotronShortcutMoE(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("shared_experts", prefix),
         )
+        # Each rank's experts give a partial latent sum, reduced before fc2_norm.
+        self.reduce_routed = get_parallel().tp_size > 1
 
     def forward(
         self, routed_input: torch.Tensor, shared_input: torch.Tensor
@@ -469,6 +510,8 @@ class NemotronShortcutMoE(nn.Module):
         topk_output = self.topk(routed_input, router_logits)
         latent, _ = self.fc1_latent_proj(routed_input)
         routed = self.experts(latent, topk_output)
+        if self.reduce_routed:
+            routed = tensor_model_parallel_all_reduce(routed)
         out, _ = self.fc2_latent_proj(self.fc2_norm(routed))
         return out + self.shared_experts(shared_input)
 
@@ -676,9 +719,9 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         super().__init__()
         text_config = config.get_text_config()
         parallel = get_parallel()
-        if parallel.tp_size != 1 or parallel.moe_ep_size != 1:
+        if parallel.attn_tp_size != parallel.tp_size or parallel.moe_ep_size != 1:
             raise NotImplementedError(
-                "Nemotron Shortcut currently supports TP=1, EP=1 only."
+                "Nemotron Shortcut supports tensor parallel only (no DP attention, EP=1)."
             )
         self.config = config
         self.text_config = text_config
@@ -755,6 +798,7 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
             self.text_config.n_routed_experts
         )
         params_dict = dict(self.named_parameters())
+        head_sharded = gdp_head_sharded_params(self, self.text_config)
         loaded: set[str] = set()
         vision_tower_weights = []
         for name, loaded_weight in weights:
@@ -766,7 +810,12 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
                 )
                 continue
             load_nemotron_shortcut_weight(
-                params_dict, name, loaded_weight, loaded, expert_params_mapping
+                params_dict,
+                name,
+                loaded_weight,
+                loaded,
+                expert_params_mapping,
+                head_sharded=head_sharded,
             )
 
         if vision_tower_weights:
@@ -803,15 +852,55 @@ def nemotron_shortcut_expert_params_mapping(num_experts: int):
     )
 
 
+def gdp_head_sharded_params(
+    model: nn.Module, config: PretrainedConfig
+) -> dict[str, list[tuple[int, int]]]:
+    """GDP parameters loaded through shard_gdp_rows under TP, with their
+    full-size row blocks: in_proj and the block scales that follow its rows,
+    conv1d, and the per-head A_log, dt_bias and gated-norm weight."""
+    if get_parallel().tp_size == 1:
+        return {}
+    in_proj_blocks = gdp_in_proj_blocks(config)
+    heads = [(config.gdp_num_heads, 1)]
+    sharded = {}
+    for prefix, module in model.named_modules():
+        if not isinstance(module, NemotronShortcutGDPMixer):
+            continue
+        rows = module.in_proj.weight.shape[0]
+        for name, param in module.in_proj.named_parameters():
+            if param.dim() == 2 and param.shape[0] == rows:
+                sharded[f"{prefix}.in_proj.{name}"] = in_proj_blocks
+        sharded[f"{prefix}.conv1d.weight"] = in_proj_blocks[1:4]
+        sharded[f"{prefix}.A_log"] = heads
+        sharded[f"{prefix}.dt_bias"] = heads
+        sharded[f"{prefix}.norm.weight"] = [(gdp_value_dim(config), 1)]
+    return sharded
+
+
+def _fp8_linear_scale_name(params_dict, name: str) -> str:
+    """MXFP8 linear block scales: the checkpoint's weight_scale is
+    Fp8LinearMethod's weight_scale_inv."""
+    if name.endswith(".weight_scale") and name not in params_dict:
+        return name + "_inv"
+    return name
+
+
 def load_nemotron_shortcut_weight(
-    params_dict, name, loaded_weight, loaded, expert_params_mapping
+    params_dict,
+    name,
+    loaded_weight,
+    loaded,
+    expert_params_mapping,
+    head_sharded: Optional[dict[str, list[tuple[int, int]]]] = None,
 ) -> None:
     """Load one checkpoint tensor whose name already matches the module tree,
     stacking q/k/v into qkv_proj and routing per-expert tensors into FusedMoE."""
     if ".self_attn." in name and ".indexer." not in name:
         for param_name, weight_name, shard_id in _STACKED_QKV:
             if f".{weight_name}." in name:
-                mapped = name.replace(weight_name, param_name)
+                mapped = _fp8_linear_scale_name(
+                    params_dict, name.replace(weight_name, param_name)
+                )
                 param = params_dict[mapped]
                 param.weight_loader(param, loaded_weight, shard_id)
                 loaded.add(mapped)
@@ -842,9 +931,21 @@ def load_nemotron_shortcut_weight(
                 loaded.add(mapped)
                 return
         raise KeyError(f"Unmapped Nemotron Shortcut expert weight: {name}")
+    name = _fp8_linear_scale_name(params_dict, name)
     if name not in params_dict:
         raise KeyError(f"Unexpected Nemotron Shortcut checkpoint weight: {name}")
     param = params_dict[name]
+    if head_sharded and name in head_sharded:
+        param.data.copy_(
+            shard_gdp_rows(
+                loaded_weight,
+                head_sharded[name],
+                rank=get_parallel().tp_rank,
+                size=get_parallel().tp_size,
+            ).view(param.shape)
+        )
+        loaded.add(name)
+        return
     weight_loader = getattr(param, "weight_loader", default_weight_loader)
     weight_loader(param, loaded_weight)
     loaded.add(name)
