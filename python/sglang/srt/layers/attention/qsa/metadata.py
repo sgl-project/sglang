@@ -15,6 +15,7 @@ from sglang.srt.layers.attention.qsa.kernel import (
     gather_qsa_compressed_keys,
     qsa_fast_topk,
 )
+from sglang.srt.layers.attention.qsa.tp_shard import QSAPrefillTPLayout
 
 
 def build_qsa_row_ranges(
@@ -107,6 +108,7 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
     # Boundary-crossing groups for unaligned prefixes (e.g. ForwardMode.MIXED decode rows).
     mixed_ring_write_locs: Optional[torch.Tensor] = None
     mixed_ring_group_locs: Optional[torch.Tensor] = None
+    prefill_tp_layout: Optional[QSAPrefillTPLayout] = None
 
     def get_seqlens_int32(self) -> torch.Tensor:
         return self.sequence_lengths.to(torch.int32)

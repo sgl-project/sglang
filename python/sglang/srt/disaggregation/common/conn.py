@@ -2491,7 +2491,7 @@ class CommonKVSender(BaseKVSender):
         self._transfer_num_kv_indices = 0
         self._transfer_num_state_indices = 0
         self._transfer_start_time: Optional[float] = None
-        self._early_send_wait_event: Optional[object] = None
+        self._next_send_wait_event: Optional[object] = None
         self.trace_ctx = TraceNullContext()
         if self.kv_mgr.sender_trace_module and get_observability().enable_trace:
             self.trace_ctx = TraceReqContext(
@@ -2703,10 +2703,11 @@ class CommonKVSender(BaseKVSender):
         ):
             self._transfer_start_time = time.perf_counter()
 
-        # The early-send event belongs to exactly one chunk; the Mooncake, Mori
-        # and NIXL workers synchronize on it before reading source KV.
-        wait_event = self._early_send_wait_event
-        self._early_send_wait_event = None
+        # The wait event belongs to exactly one chunk, the next one sent; the
+        # Mooncake, Mori and NIXL workers synchronize on it before reading
+        # source KV.
+        wait_event = self._next_send_wait_event
+        self._next_send_wait_event = None
         self.kv_mgr.add_transfer_request(
             self.bootstrap_room,
             kv_indices,

@@ -2,6 +2,7 @@
 title: Ring-2.5-1T
 metatags:
     description: "Deploy Ring-2.5-1T with SGLang - world's first open-source 1T parameter reasoning model with hybrid linear attention, deep reasoning, and agentic tool calling capabilities."
+modalities: [text]
 ---
 
 ## 1. Model Introduction
