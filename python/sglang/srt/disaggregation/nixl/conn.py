@@ -503,6 +503,8 @@ class KVArgsRegisterInfo:
     dst_aux_item_lens: Optional[List[int]] = None
     dst_unified_layout: Optional[dict] = None
     unified_layout_error: Optional[str] = None
+    # validate_aux_buffers' refusal, checked once at registration.
+    aux_layout_error: Optional[str] = None
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -1813,9 +1815,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
                     assert req.agent_name in self.decode_kv_args_table
                     dst_info = self.decode_kv_args_table[req.agent_name]
-                    self.validate_aux_buffers(
-                        dst_info.dst_aux_ptrs, dst_info.dst_aux_item_lens
-                    )
+                    if dst_info.aux_layout_error:
+                        raise ValueError(dst_info.aux_layout_error)
                     if dst_info.unified_layout_error:
                         raise ValueError(dst_info.unified_layout_error)
                     decode_tp_size = dst_info.decode_tp_size
@@ -2266,6 +2267,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             self._validate_unified_peer(decode_kv_args)
         except ValueError as exc:
             decode_kv_args.unified_layout_error = str(exc)
+        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            try:
+                self.validate_aux_buffers(
+                    decode_kv_args.dst_aux_ptrs, decode_kv_args.dst_aux_item_lens
+                )
+            except ValueError as exc:
+                decode_kv_args.aux_layout_error = str(exc)
         # Publish the validation result with the peer, including rejected peers
         # whose requests must fail before any KV, state, or aux writes.
         self.decode_kv_args_table[agent_name] = decode_kv_args
@@ -3029,7 +3037,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         dst_aux_item_lens: Optional[List[int]],
         dst_aux_index: int,
     ) -> List[Handle]:
-        self.validate_aux_buffers(dst_aux_ptrs, dst_aux_item_lens)
         prefill_aux_item_lens = self.kv_args.aux_item_lens
         if dst_aux_item_lens is None:
             dst_aux_item_lens = prefill_aux_item_lens
@@ -3860,13 +3867,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             self.transport.agent_metadata,
             packed_kv_data_ptrs,
             packed_aux_data_ptrs,
-            # Always sent, empty unless exchange_aux_item_lens.
-            (
-                struct.pack(
-                    f"{len(self.kv_args.aux_item_lens)}Q", *self.kv_args.aux_item_lens
-                )
-                if self.exchange_aux_item_lens
-                else b""
+            # Sent at every layout so a prefill can tell a same-build decode
+            # from one that predates the frame (which sends it empty).
+            struct.pack(
+                f"{len(self.kv_args.aux_item_lens)}Q", *self.kv_args.aux_item_lens
             ),
             packed_state_data_ptrs,
             str(self.kv_args.gpu_id).encode("ascii"),

@@ -268,6 +268,7 @@ class TestNixlTransferWorker(CustomTestCase):
         mgr.decode_kv_args_table = {
             "agent": SimpleNamespace(
                 unified_layout_error=None,
+                aux_layout_error=None,
                 decode_tp_size=1,
                 dst_kv_ptrs=[0],
                 dst_aux_ptrs=[0],
@@ -414,21 +415,11 @@ class TestNixlTransferWorker(CustomTestCase):
         self.assertEqual(mgr.send_counts(36), (1, 1))
 
     def test_incompatible_aux_layout_fails_before_transfer_and_worker_continues(self):
-        context = get_context().override_server_args(
-            disaggregation_enable_kv_checksum=False
-        )
-        context.install()
-        self.addCleanup(context.restore)
         mgr = self._make_manager(21)
-        mgr.customized_info_enabled = True
-        mgr.exchange_aux_item_lens = True
         healthy = self._make_manager(22)
-        mgr.kv_args.aux_data_ptrs = [0] * 8
-        mgr.kv_args.aux_item_lens = [64] * 6 + [4096, 64]
-        for manager, capacity in ((mgr, 2048), (healthy, 4096)):
-            peer = manager.decode_kv_args_table["agent"]
-            peer.dst_aux_ptrs = [0] * 8
-            peer.dst_aux_item_lens = [64] * 6 + [capacity, 64]
+        mgr.decode_kv_args_table[
+            "agent"
+        ].aux_layout_error = "Disaggregation metadata buffer layout mismatch"
         healthy_req = healthy.transfer_infos[22]["agent"]
         healthy_req.agent_name = "healthy"
         mgr.transfer_infos[22] = {"healthy": healthy_req}
@@ -632,6 +623,7 @@ class TestNixlTransferWorker(CustomTestCase):
         mgr.decode_kv_args_table = {
             agent: SimpleNamespace(
                 unified_layout_error=None,
+                aux_layout_error=None,
                 decode_tp_size=len(agents),
                 dst_kv_ptrs=[0x3000 + i * 0x100],
                 dst_aux_ptrs=[0],
@@ -1070,27 +1062,6 @@ class TestNixlStaging(CustomTestCase):
                     ],
                 )
 
-    def test_send_aux_rejects_metadata_buffer_count_mismatch(self):
-        context = get_context().override_server_args(
-            disaggregation_enable_kv_checksum=False
-        )
-        context.install()
-        self.addCleanup(context.restore)
-        agent = StagingFakeAgent()
-        mgr = self._make_manager()
-        attach_nixl_transport(
-            mgr, agent, aux=[0x1000] * 8, peers=("peer",), peer_aux=[0x2000] * 9
-        )
-        mgr.customized_info_enabled = True
-        mgr.exchange_aux_item_lens = True
-        mgr.kv_args.aux_data_ptrs = [0x1000] * 8
-        mgr.kv_args.aux_item_lens = [64] * 8
-
-        with self.assertRaisesRegex(ValueError, "metadata buffer layout mismatch"):
-            mgr.send_aux("peer", 0, [0x2000] * 9, [64] * 8, 0)
-
-        self.assertEqual(agent.get_xfer_descs_calls, [])
-
 
 class TestNixlTransportWrites(CustomTestCase):
     def test_failed_registration_is_registered_again_on_retry(self):
@@ -1496,6 +1467,7 @@ class TestNixlUnifiedMemory(CustomTestCase):
             state_item_lens=[[128], [512]],
             aux_data_ptrs=[0x30000],
             aux_data_lens=[64],
+            aux_item_lens=[64],
         )
         mgr.transport = NixlTransport(agent=self.agent)
         mgr._local_keys = BufferKeys.for_buffers(
@@ -1513,7 +1485,9 @@ class TestNixlUnifiedMemory(CustomTestCase):
             dst_dcp_size=1,
             dst_dcp_rank=0,
             unified_layout_error=None,
+            aux_layout_error=None,
             dst_unified_layout=mgr._unified_wire_layout(),
+            dst_aux_item_lens=None,
             decode_tp_size=1,
             gpu_id=0,
             staging_base_ptr=0,
@@ -1553,6 +1527,7 @@ class TestNixlUnifiedMemory(CustomTestCase):
         mgr.requires_dcp_relayout = MagicMock(return_value=False)
         self.agent.add_remote_agent = MagicMock()
         mgr.disaggregation_mode = DisaggregationMode.PREFILL
+        mgr.exchange_aux_item_lens = mgr.customized_info_enabled = False
         mgr.check_peer_aux_buffer_count = MagicMock()
         mgr._prepare_payload_xfer = MagicMock()
         mgr._prepare_state_xfer = MagicMock()
@@ -1591,6 +1566,18 @@ class TestNixlUnifiedMemory(CustomTestCase):
                     self.agent.add_remote_agent.assert_not_called()
                     mgr._prepare_payload_xfer.assert_not_called()
                     mgr._prepare_state_xfer.assert_not_called()
+        # The aux layout is checked here once; transfers read the result.
+        config = get_context().override_server_args(
+            disaggregation_enable_kv_checksum=False
+        )
+        config.install()
+        self.addCleanup(config.restore)
+        peer = self._peer(mgr)
+        peer.agent_metadata, peer.dst_aux_ptrs = b"metadata", [0x30000]
+        peer.dst_aux_item_lens = [32]
+        mgr.decode_kv_args_table = {}
+        mgr._add_remote_peer(peer)
+        self.assertIn("metadata buffer layout mismatch", peer.aux_layout_error)
 
 
 if __name__ == "__main__":

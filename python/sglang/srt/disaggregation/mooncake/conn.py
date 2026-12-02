@@ -2642,9 +2642,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             logger.error(f"AUX_DATA length mismatch for bootstrap_room {room}")
             return
 
-        AuxDataCodec.deserialize_data_to_buffer(
-            self.kv_args, buffer_index, aux_index, data
-        )
+        try:
+            AuxDataCodec.deserialize_data_to_buffer(
+                self.kv_args, buffer_index, aux_index, data
+            )
+        except ValueError as exc:
+            logger.error(f"Dropped AUX_DATA for bootstrap_room {room}: {exc}")
+            # The row stays unwritten: fail the room, or the decode commits it.
+            if room in self.request_status:
+                self.record_failure(room, f"AUX_DATA rejected: {exc}")
+                self.update_status(room, KVPoll.Failed)
+            return
 
         logger.debug(
             f"Received AUX_DATA for bootstrap_room {room} with length:{len(data)}"
@@ -4170,13 +4178,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             session_id.encode("ascii"),
             packed_kv_data_ptrs,
             packed_aux_data_ptrs,
-            # Always sent, empty unless exchange_aux_item_lens.
-            (
-                struct.pack(
-                    f"{len(self.kv_args.aux_item_lens)}Q", *self.kv_args.aux_item_lens
-                )
-                if self.exchange_aux_item_lens
-                else b""
+            # Sent at every layout so a prefill can tell a same-build decode
+            # from one that predates the frame (which sends it empty).
+            struct.pack(
+                f"{len(self.kv_args.aux_item_lens)}Q", *self.kv_args.aux_item_lens
             ),
             packed_state_data_ptrs,
             dst_tp_rank,

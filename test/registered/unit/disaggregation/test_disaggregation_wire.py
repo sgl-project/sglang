@@ -1,7 +1,10 @@
+import asyncio
 import concurrent.futures
 import ctypes
 import dataclasses
+import json
 import os
+import struct
 import threading
 import unittest
 from collections import defaultdict, deque
@@ -12,7 +15,12 @@ import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
-from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVBootstrapServer,
+    CommonKVManager,
+    CommonKVReceiver,
+    PrefillServerInfo,
+)
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
 )
@@ -38,6 +46,7 @@ from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
+    _apply_metadata_gate,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     get_qsa_pending_state_indices,
@@ -69,6 +78,7 @@ from sglang.srt.speculative.eagle_disaggregation import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
+from sglang.test.mori_stub import mori_stub
 from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
 
@@ -876,6 +886,192 @@ class TestDisaggregationWire(unittest.TestCase):
                             ValueError, "metadata buffer layout mismatch"
                         ):
                             manager.validate_aux_buffers(dst_ptrs, peer_lens)
+
+    def test_decode_refuses_incompatible_prefill_aux_layout_at_init(self):
+        with patch.object(CommonKVBootstrapServer, "run"):
+            server = CommonKVBootstrapServer("127.0.0.1", 0)
+
+        def route_put(aux_item_lens, *, tp_size=2, tp_rank=0):
+            payload = {
+                "attn_tp_size": tp_size,
+                "attn_tp_rank": tp_rank,
+                "attn_cp_size": 1,
+                "attn_cp_rank": 0,
+                "attn_dp_size": 1,
+                "attn_dp_rank": 0,
+                "pp_size": 1,
+                "pp_rank": 0,
+                "system_dp_size": 1,
+                "system_dp_rank": 0,
+                "rank_ip": "127.0.0.1",
+                "rank_port": 1000 + tp_rank,
+                "page_size": 4,
+                "kv_cache_dtype": "bfloat16",
+            }
+            if aux_item_lens is not None:
+                payload["aux_item_lens"] = aux_item_lens
+
+            async def _json():
+                return payload
+
+            return asyncio.run(server._handle_route_put(SimpleNamespace(json=_json)))
+
+        prefill_lens = [8, 64, 128, 64]
+        self.assertEqual(route_put(prefill_lens, tp_rank=0).status, 200)
+        self.assertEqual(route_put([8, 64], tp_rank=1).status, 400)
+        self.assertEqual(route_put(prefill_lens, tp_rank=1).status, 200)
+        resp = asyncio.run(
+            server._handle_route_get(
+                SimpleNamespace(
+                    query={
+                        "prefill_dp_rank": "-1",
+                        "prefill_cp_rank": "-1",
+                        "target_tp_rank": "-1",
+                        "target_pp_rank": "-1",
+                    }
+                )
+            )
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(json.loads(resp.text)["aux_item_lens"], prefill_lens)
+
+        reg_mgr = object.__new__(CommonKVManager)
+        reg_mgr.dist_init_addr = None
+        reg_mgr.bootstrap_host = "127.0.0.1"
+        reg_mgr.bootstrap_port = 8998
+        reg_mgr.attn_tp_size = reg_mgr.attn_cp_size = reg_mgr.attn_dp_size = 1
+        reg_mgr.attn_tp_rank = reg_mgr.attn_cp_rank = reg_mgr.attn_dp_rank = 0
+        reg_mgr.pp_size = reg_mgr.system_dp_size = 1
+        reg_mgr.pp_rank = reg_mgr.system_dp_rank = 0
+        reg_mgr.local_ip = "127.0.0.1"
+        reg_mgr.rank_port = 1000
+        reg_mgr.kv_cache_dtype_str = "bfloat16"
+        reg_mgr.kv_layout = None
+        reg_mgr.dsv41_spec_layout = None
+        reg_mgr.spec_kv_layout = None
+        reg_mgr.kv_args = SimpleNamespace(
+            page_size=4,
+            aux_item_lens=[8, 64, 128, 64, 64],
+            state_types=None,
+        )
+        for exchange, checksum, expected_aux in (
+            (False, False, [8, 64, 128, 64, 64]),
+            (True, False, [8, 64, 128, 64, 64]),
+            (True, True, [8, 64, 128, 64]),
+        ):
+            reg_mgr.exchange_aux_item_lens = exchange
+            with (
+                get_context().override_server_args(
+                    disaggregation_enable_kv_checksum=checksum
+                ),
+                patch(
+                    "sglang.srt.disaggregation.common.conn.requests.put",
+                    return_value=SimpleNamespace(status_code=200),
+                ) as put_mock,
+            ):
+                reg_mgr.register_to_bootstrap()
+            sent = put_mock.call_args.kwargs["json"]
+            self.assertEqual(sent["aux_item_lens"], expected_aux)
+
+        def init_receiver(
+            *,
+            prefill_aux,
+            decode_aux,
+            decode_exchange=True,
+            decode_checksum=False,
+        ):
+            mgr = object.__new__(CommonKVManager)
+            mgr.exchange_aux_item_lens = decode_exchange
+            mgr.customized_info_enabled = False
+            mgr.kv_args = SimpleNamespace(aux_item_lens=decode_aux)
+            mgr.request_status = {}
+            mgr.failure_records = {}
+            mgr.failure_lock = threading.Lock()
+            mgr.deferred_bootstrap = None
+            mgr._deferred_ack_targets = {}
+            mgr._deferred_ack_poisoned_rooms = set()
+            mgr._staging_outstanding = {}
+            mgr.required_prefill_response_num_table = {}
+            mgr.addr_to_rooms_tracker = defaultdict(set)
+            mgr.prefill_response_tracker = defaultdict(set)
+            mgr.enable_staging = False
+            mgr.prefill_info_table = {
+                "prefill:8998": PrefillServerInfo(
+                    attn_tp_size=1,
+                    attn_cp_size=1,
+                    dp_size=1,
+                    pp_size=1,
+                    page_size=4,
+                    kv_cache_dtype="bfloat16",
+                    follow_bootstrap_room=True,
+                    aux_item_lens=prefill_aux,
+                    target_tp_rank=0,
+                    target_tp_ranks=[0],
+                    target_cp_ranks=[0],
+                    target_pp_ranks=[0],
+                    required_dst_info_num=1,
+                    required_prefill_response_num=1,
+                )
+            }
+            receiver = CommonKVReceiver(mgr, "prefill:8998", 11)
+            with (
+                get_context().override_server_args(
+                    disaggregation_enable_kv_checksum=decode_checksum,
+                    disaggregation_decode_allocation_policy="early",
+                ),
+                patch.object(receiver, "_setup_bootstrap_infos") as setup,
+            ):
+                receiver.init(0)
+            return receiver, mgr, setup
+
+        for name, kwargs, accepted in (
+            (
+                "older prefill missing aux_item_lens",
+                {"prefill_aux": None, "decode_aux": [8, 64, 128, 64]},
+                False,
+            ),
+            (
+                "default prefill, decode with longer rows",
+                {"prefill_aux": [8, 64, 128, 64], "decode_aux": [8, 64, 256, 64]},
+                True,
+            ),
+            (
+                "prefill extra buffer hidden by decode checksum",
+                {
+                    "prefill_aux": [8, 64, 128, 64, 64],
+                    "decode_aux": [8, 64, 128, 64, 64],
+                    "decode_checksum": True,
+                },
+                False,
+            ),
+            (
+                "decode longer row with decode checksum",
+                {
+                    "prefill_aux": [8, 64, 128, 64],
+                    "decode_aux": [8, 64, 256, 64, 64],
+                    "decode_checksum": True,
+                },
+                True,
+            ),
+            (
+                "neither exchanges",
+                {
+                    "prefill_aux": None,
+                    "decode_aux": [8, 64, 128, 64],
+                    "decode_exchange": False,
+                },
+                True,
+            ),
+        ):
+            with self.subTest(name=name):
+                receiver, mgr, setup = init_receiver(**kwargs)
+                if accepted:
+                    self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+                    setup.assert_called_once()
+                else:
+                    self.assertEqual(receiver.poll(), KVPoll.Failed)
+                    self.assertIn("layout mismatch", mgr.failure_records[11])
+                    setup.assert_not_called()
 
     def test_mooncake_aux_transfer_uses_destination_row_stride(self):
         source = np.arange(192, dtype=np.uint8).reshape(3, 64)
@@ -2827,6 +3023,83 @@ class TestAscendHybridLayerSplitMetadata(CustomTestCase):
         )
         with patch("sglang.srt.mem_cache.memory_pool._is_npu", True):
             self.assertEqual(pool.get_kv_layer_ids(), [])
+
+
+class TestMetadataGateDroppedAuxRow(CustomTestCase):
+    def test_gate_fails_a_room_whose_aux_row_was_dropped(self):
+        """A receiver that cached Success must not commit a dropped row once the
+        room marker lands."""
+        buffers = SimpleNamespace(bootstrap_room=torch.tensor([[9], [9], [0]]))
+        decode_reqs = [
+            SimpleNamespace(
+                req=SimpleNamespace(bootstrap_host="127.0.0.1"),
+                metadata_buffer_index=index,
+                kv_receiver=SimpleNamespace(dropped_aux_row=lambda d=dropped: d),
+            )
+            for index, dropped in enumerate((False, True, True))
+        ]
+        polls = [int(KVPoll.Success)] * 3
+        _apply_metadata_gate(polls, decode_reqs, buffers)
+        self.assertEqual(
+            polls,
+            [int(KVPoll.Success), int(KVPoll.Failed), int(KVPoll.Transferring)],
+        )
+
+
+class TestMoriDroppedAuxRow(CustomTestCase):
+    def test_dropped_row_fails_the_room_and_late_rows_keep_to_owned_slots(self):
+        """A dropped row fails its room and writes its marker at once, so the
+        metadata gate never waits on rows that may not come. A failed room's
+        later rows only keep its marker set, and a cleared room's rows never
+        land, as its slot may belong to another request by then."""
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            self.addCleanup(stub.stop)
+        from sglang.srt.disaggregation.mori.conn import MoriKVManager
+
+        config = get_context().override_server_args(
+            disaggregation_enable_kv_checksum=False
+        )
+        config.install()
+        self.addCleanup(config.restore)
+        rows, markers = (ctypes.c_uint64 * 3)(), (ctypes.c_uint64 * 3)()
+        manager = MoriKVManager.__new__(MoriKVManager)
+        manager.kv_args = SimpleNamespace(
+            aux_data_ptrs=[ctypes.addressof(rows), ctypes.addressof(markers)],
+            aux_item_lens=[8, 8],
+        )
+        manager.request_status = {
+            7: KVPoll.Success,
+            11: KVPoll.Success,
+            13: KVPoll.Failed,
+        }
+        manager.failure_records = {}
+        manager.failure_lock = threading.Lock()
+        manager._status_lock = threading.Lock()
+        manager.deferred_bootstrap = None
+
+        def receive(room, buffer_index, aux_index, data):
+            manager._handle_aux_data(
+                [
+                    MoriKVManager.AUX_DATA_HEADER,
+                    str(room).encode("ascii"),
+                    str(buffer_index).encode("ascii"),
+                    str(aux_index).encode("ascii"),
+                    struct.pack(">I", len(data)),
+                    data,
+                ]
+            )
+
+        receive(7, 0, 0, b"\x01" * 16)
+        self.assertEqual(manager.request_status[7], KVPoll.Failed)
+        # A trailing row of room 7 cannot clear the marker its drop wrote.
+        receive(7, 1, 0, struct.pack("Q", 0))
+        receive(11, 1, 1, struct.pack("Q", 11))
+        # Room 9 was cleared and slot 1 now belongs to room 11.
+        receive(9, 1, 1, struct.pack("Q", 9))
+        receive(13, 0, 2, struct.pack("Q", 5))
+        self.assertEqual((list(rows), list(markers)), ([0, 0, 0], [7, 11, 13]))
 
 
 if __name__ == "__main__":
