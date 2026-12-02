@@ -17,7 +17,6 @@ import os
 import tempfile
 import traceback
 import unittest
-from collections import namedtuple
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -224,36 +223,64 @@ class TestAutotuneCachePhases(CustomTestCase):
                     self.assertNotIn("draft_decode", tuner._file_configs)
 
 
-class TestAutotuneTacticPins(CustomTestCase):
-    """A pin is the only tactic left for its shape, for every runner and source."""
+class TestAutotuneDecodeProfileReplays(CustomTestCase):
+    """SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS applies to decode passes only."""
 
-    def test_pin_replaces_tuned_and_loaded_tactics_of_its_shape(self):
-        from flashinfer.autotuner import AutoTuner
+    def test_replays_passed_for_decode_and_skipped_for_prefill(self):
+        import contextlib
 
-        shape = "((8, 288), (288, 5120), (-1,))"
-        other = "((8, 1024), (1024, 5120), (-1,))"
-        key = lambda runner, s: f"('flashinfer::mxfp8_gemm', '{runner}', {s})"
-        tuner = AutoTuner.get()
-        tuner.clear_cache()
-        self.addCleanup(tuner.clear_cache)
-        cache_key = namedtuple("ProfilingCacheKey", "file_key")
-        tuned = cache_key(key("WarpRunner", shape))
-        kept = cache_key(key("WarpRunner", other))
-        tuner.profiling_cache[tuned] = ((16, 8), None)
-        tuner.profiling_cache[kept] = ((32, 8), None)
-        tuner._file_configs[key("GemmRunner", shape)] = ("GemmRunner", ((128, 128),))
-        with tempfile.TemporaryDirectory() as directory:
-            pins = Path(directory) / "pins.json"
-            pins.write_text(
-                json.dumps(
-                    {"_metadata": {}, key("GemmRunner", shape): ["GemmRunner", -1]}
-                )
-            )
-            self.assertEqual(autotune.apply_flashinfer_tactic_pins(tuner, pins), 1)
-        self.assertEqual(list(tuner.profiling_cache), [kept])
-        self.assertEqual(
-            tuner._file_configs, {key("GemmRunner", shape): ("GemmRunner", -1)}
+        import flashinfer.autotuner as fi_autotuner
+
+        seen = []
+
+        @contextlib.contextmanager
+        def fake_autotune(*args, **kwargs):
+            if "cuda_graph_profile_replays" in kwargs:
+                seen.append(kwargs["cuda_graph_profile_replays"])
+            yield
+
+        runner = SimpleNamespace(
+            device="cuda",
+            forward_stream=torch.cuda.Stream(),
+            is_draft_worker=False,
         )
+        with tempfile.TemporaryDirectory() as directory:
+            cache_path = Path(directory) / "tactics.json"
+            with (
+                patch.object(
+                    autotune,
+                    "uses_flashinfer_managed_autotune_cache",
+                    return_value=False,
+                ),
+                patch.object(
+                    autotune,
+                    "flashinfer_autotune_cache_path",
+                    return_value=cache_path,
+                ),
+                patch.object(
+                    autotune, "get_flashinfer_autotune_skip_ops", return_value=set()
+                ),
+                patch.object(
+                    autotune,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        moe=SimpleNamespace(moe_runner_backend="flashinfer_cutedsl")
+                    ),
+                ),
+                patch.object(fi_autotuner, "autotune", side_effect=fake_autotune),
+                autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(False),
+                autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_PROFILE_REPLAYS.override(20),
+                get_parallel().override(tp_group=SimpleNamespace(world_size=1)),
+            ):
+                with autotune.flashinfer_autotune_context(
+                    runner, run_lm_head=False, prefill_shapes=False
+                ):
+                    pass
+                with autotune.flashinfer_autotune_context(
+                    runner, run_lm_head=False, prefill_shapes=True
+                ):
+                    pass
+        self.assertEqual(seen, [20, None])
 
 
 if __name__ == "__main__":
