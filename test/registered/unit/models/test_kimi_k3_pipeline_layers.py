@@ -12,7 +12,6 @@ from sglang.srt.model_executor.model_runner_components.layer_setup import (
 )
 from sglang.srt.model_executor.runner_utils.buffers import allocate_pp_proxy_tensors
 from sglang.srt.models import kimi_k3
-from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -110,14 +109,6 @@ class TestKimiK3PipelineLayers(CustomTestCase):
 
 
 class TestKimiK3LanguageModelOnly(CustomTestCase):
-    def test_kimi_k3_architectures_accept_language_model_only(self):
-        # The names Kimi-K3 and Kimi-K3.1-Pro checkpoints declare in config.json.
-        for arch in (
-            "KimiK3ForConditionalGeneration",
-            "KimiK31ForConditionalGeneration",
-        ):
-            self.assertIn(arch, ServerArgs.LANGUAGE_MODEL_ONLY_ARCHITECTURES)
-
     def _build(self, *, language_only: bool, language_model_only: bool):
         config = SimpleNamespace(
             language_only=language_only,

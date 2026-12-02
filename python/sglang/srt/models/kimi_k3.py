@@ -4435,7 +4435,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
         # shard work across ranks image-wise via the DP runner.
         self.use_data_parallel = True
 
-        self._skip_vision = bool(config.language_only or config.language_model_only)
+        self._skip_vision = config.language_only or config.language_model_only
         if not self._skip_vision:
             self.vision_tower = KimiK3VisionTower(config.vision_config)
             self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
@@ -4563,15 +4563,8 @@ class KimiK3ForConditionalGeneration(nn.Module):
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         if self.vision_tower is None:
-            if self.config.language_only:
-                raise ValueError(
-                    "Kimi-K3 --language-only servers have no vision tower; "
-                    "image inputs need a reachable --encoder-urls encoder"
-                )
-            raise ValueError(
-                "Kimi-K3 --language-model-only servers have no vision tower "
-                "and do not accept image inputs"
-            )
+            # The tokenizer refuses images first; this only names a missed path.
+            raise ValueError("Kimi-K3 text-only servers have no vision tower")
         device = self.vision_tower.device
         target_dtype = self.vision_tower.patch_embed.proj.weight.dtype
         image_grid_thws = []
