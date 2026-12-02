@@ -28,7 +28,10 @@ from typing import Optional
 import torch
 
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
-from sglang.srt.configs.model_execution import draft_model_scope
+from sglang.srt.configs.model_execution import (
+    draft_model_scope,
+    in_draft_model_scope,
+)
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
@@ -279,6 +282,7 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
 
         return TRTLLMHAAttnBackend(self.draft_model_runner, skip_prefill=True)
 
+    @in_draft_model_scope
     def _bind_kv_context(self) -> None:
         draft_model = self.draft_model_runner.model
         if not hasattr(draft_model, "build_frozen_kv_mtp_context") or not hasattr(

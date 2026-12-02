@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import enum
+import functools
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Mapping, Optional
 
@@ -229,9 +230,12 @@ def draft_moe_backend_names() -> tuple[str, str]:
 
 
 def model_execution_config(role: ModelRole) -> Optional[ModelExecutionConfig]:
-    """The installed entry for ``role``, None if none was resolved."""
-    from sglang.srt.runtime_context import get_model
+    """The installed entry for ``role``, None if none was resolved (including
+    before anything was published)."""
+    from sglang.srt.runtime_context import get_context, get_model
 
+    if not get_context().is_config_namespace_published("model"):
+        return None
     return get_model().execution_configs.get(role)
 
 
@@ -269,3 +273,19 @@ def model_role_scope(role: ModelRole):
 def draft_model_scope():
     """``model_role_scope`` for the process's speculative draft."""
     return model_role_scope(ModelRole.DRAFT)
+
+
+def in_draft_model_scope(fn):
+    """Run ``fn`` in ``draft_model_scope()``.
+
+    For a function that only works on the speculative draft (it calls into the
+    draft model) and runs outside the draft runner's forward: a worker helper,
+    or a hook the target runner calls.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with draft_model_scope():
+            return fn(*args, **kwargs)
+
+    return wrapper
