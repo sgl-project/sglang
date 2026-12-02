@@ -60,6 +60,11 @@ from sglang.multimodal_gen.runtime.vla.pi05_ragged import (
     VLARaggedDenoiseRunner,
     ragged_attention_available,
 )
+from sglang.multimodal_gen.runtime.vla.pi05_rtc import (
+    Pi05RTCGuidance,
+    rtc_guidance_weight,
+    rtc_guided_velocity,
+)
 from sglang.multimodal_gen.runtime.vla.prefix_cache import (
     PrefixContext,
     VLADensePrefixCache,
@@ -1388,7 +1393,17 @@ class Pi05PolicyModel(nn.Module):
         num_steps: int,
         use_cuda_graph: bool = True,
         generator: torch.Generator | None = None,
+        rtc_guidance: Pi05RTCGuidance | None = None,
     ) -> torch.Tensor:
+        if rtc_guidance is not None:
+            # Guidance needs each step's velocity on the host process. Reject
+            # the paths that would otherwise drop it silently.
+            if observation.batch_size != 1:
+                raise ValueError("pi0.5 RTC guidance supports one observation")
+            if get_vla_split_group() is not None:
+                raise ValueError("pi0.5 RTC guidance does not support split VLA stages")
+            # Eager until the guided loop is validated against graph replay.
+            use_cuda_graph = False
         offload_action = self._offload_action_expert_between_requests()
         if offload_action:
             self._move_action_modules_to_device(self.device)
@@ -1399,6 +1414,10 @@ class Pi05PolicyModel(nn.Module):
             prefix_context,
             self.config.action_horizon,
         )
+        if rtc_guidance is not None and action_sp_enabled:
+            raise ValueError(
+                "pi0.5 RTC guidance does not support action sequence parallelism"
+            )
         if split is None or split.rank == split.action_root:
             x_t = noise
             if x_t is None:
@@ -1441,7 +1460,13 @@ class Pi05PolicyModel(nn.Module):
             dtype=torch.float32,
             device=self.device,
         )
-        for timestep_value in timesteps:
+        if rtc_guidance is not None:
+            rtc_target, rtc_weights = rtc_guidance.prepare(x_t)
+            # Same float32 schedule on the host, so guidance adds no device sync.
+            rtc_times = torch.linspace(
+                1.0, 1.0 / num_steps, num_steps, dtype=torch.float32
+            ).tolist()
+        for step, timestep_value in enumerate(timesteps):
             timestep = timestep_value.expand(observation.batch_size)
             velocity = self.denoise_step(
                 prefix_context,
@@ -1452,6 +1477,17 @@ class Pi05PolicyModel(nn.Module):
                 action_sp_enabled=action_sp_enabled,
                 denoise_layout=denoise_layout,
             )
+            if rtc_guidance is not None:
+                velocity = rtc_guided_velocity(
+                    x_t,
+                    velocity,
+                    rtc_times[step],
+                    rtc_target,
+                    rtc_weights,
+                    rtc_guidance_weight(
+                        rtc_times[step], rtc_guidance.max_guidance_weight
+                    ),
+                )
             x_t.add_(velocity, alpha=dt)
         if action_sp_enabled:
             x_t = sequence_model_parallel_all_gather(x_t.contiguous(), dim=1)
