@@ -1848,6 +1848,11 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>2048</code></td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Use FlashInfer's batch-invariant attention for deterministic inference on the flashinfer backend, instead of fixed-split FA2. Keeps the radix cache and unaligned prefill chunks; the split-tile settings above are not used. Requires a FlashInfer build with batch-invariant attention under CUDA graphs, a compute capability 10.x GPU, a bf16 model and KV cache, head dim 64/128/256, and plain causal attention; otherwise deterministic inference keeps the fixed-split path. With <code>--page-size</code> above 1 (a power of two up to 128), FlashInfer reads the KV pool in pages of that many tokens, which is faster than one index per token.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_TRITON_DECODE_SPLIT_TILE_SIZE</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Triton decode split-tile size for deterministic attention.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>256</code></td>

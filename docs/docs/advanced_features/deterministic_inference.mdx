@@ -69,6 +69,8 @@ The following table shows feature compatibility for deterministic inference acro
   </tbody>
 </table>
 
+With `SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION=1`, the FlashInfer backend uses FlashInfer's batch-invariant attention where the installed FlashInfer, the GPU, and the model support it, and then keeps the radix cache. See [Environment Variables](/docs/references/environment_variables).
+
 ## Usage
 
 ### Basic Usage
