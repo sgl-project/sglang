@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 PROMPT_TAIL_LEN = 5
 
 # A window of ids that decodes to no text (skipped special tokens, e.g. the
-# padding after the answer under ignore_eos) is committed once it is longer than
+# padding after the answer under ignore_eos) is compacted once it is longer than
 # this, so each step does not re-decode the whole run.
 EMPTY_TEXT_COMMIT_LEN = 16
 
@@ -225,18 +225,29 @@ class DetokenizeState(msgspec.Struct):
             # in a prior "�" recovery step; we skip it from this step's
             # emission so we don't double-send.
             pending = self.sent_offset - self.decoded_text_len
+            # The ids after read_offset add nothing to the text (not only an
+            # equal-length text: some tokenizers decode a partial character to
+            # one replacement char per byte).
             empty_run = (
-                not new_text
+                read_text == surr_text
                 and len(self.decode_ids) - self.surr_offset > EMPTY_TEXT_COMMIT_LEN
             )
-            if (new_text or empty_run) and not read_text.endswith("�"):
-                # Clean text, or a long run that decodes to no text: commit
-                # to decoded_text and advance offsets.
+            if new_text and not read_text.endswith("�"):
+                # Clean text: commit to decoded_text and advance offsets.
                 self.append_decoded_text(new_text)
                 self.surr_offset = self.read_offset
                 self.read_offset = len(self.decode_ids)
                 self.sent_offset = self.decoded_text_len
                 return new_text[pending:] if pending else new_text
+            elif empty_run and not read_text.endswith("�"):
+                # A long run that decodes to no text: drop its ids and keep
+                # the window before them, so the text that follows is still
+                # decoded after the same visible tokens (some tokenizers
+                # place spaces by the previous token) and the window stops
+                # growing with the run.
+                del self.decode_ids[self.read_offset :]
+                self.sent_offset = self.decoded_text_len
+                return ""
             else:
                 # Incomplete UTF-8: emit the printable prefix only; do not
                 # commit (token offsets stay so the next iteration retries

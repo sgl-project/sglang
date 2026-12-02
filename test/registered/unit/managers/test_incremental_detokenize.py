@@ -44,6 +44,24 @@ class _Tokenizer:
         return [self.decode(ids, **kwargs) for ids in ids_list]
 
 
+class _SpacedTokenizer:
+    """Skips special ids and puts a space between the visible words, so how a word
+    renders depends on whether a visible word comes before it in the window."""
+
+    is_fast = True
+    WORDS = {1: "alpha", 2: "beta", 3: "gamma"}
+
+    def decode(self, ids, skip_special_tokens, spaces_between_special_tokens):
+        return " ".join(
+            self.WORDS.get(t, f"<{t}>")
+            for t in ids
+            if not (skip_special_tokens and t >= SPECIAL)
+        )
+
+    def batch_decode(self, ids_list, **kwargs):
+        return [self.decode(ids, **kwargs) for ids in ids_list]
+
+
 def _header(prompt_tail_ids, *, skip_special_tokens=True, ipc="worker-a"):
     return DetokenizeHeader(
         prompt_tail_ids=array("q", prompt_tail_ids),
@@ -218,6 +236,39 @@ class TestDetokenizeState(CustomTestCase):
 
         self.assertEqual(texts, ["3."] + [""] * run + ["4.", "5."])
         self.assertLessEqual(max(windows), 2 * EMPTY_TEXT_COMMIT_LEN + 2)
+
+    def test_a_run_of_skipped_special_tokens_keeps_the_spacing_of_the_next_word(self):
+        """After a run is compacted, the next word is still decoded after the last
+        visible word, so a tokenizer that spaces words by context renders the same
+        text as without compaction, whatever the run length."""
+        for run in (
+            EMPTY_TEXT_COMMIT_LEN - 1,
+            EMPTY_TEXT_COMMIT_LEN,
+            EMPTY_TEXT_COMMIT_LEN + 1,
+            500,
+        ):
+            with self.subTest(run=run):
+                detok = _detokenizer()
+                detok.tokenizer = _SpacedTokenizer()
+                sent = {}
+                steps = [([1], _header([]), False)]
+                steps += [([SPECIAL], None, False)] * run
+                steps += [([2], None, False), ([3], None, True)]
+
+                texts, windows = [], []
+                for ids, header, finished in steps:
+                    out = detok.handle_batch_token_id_out(
+                        _output(sent, [("r", ids, header, finished)])
+                    )
+                    texts += out.output_strs
+                    s = detok.detokenize_state_table.get("r")
+                    if s is not None:
+                        windows.append(len(s.decode_ids) - s.surr_offset)
+
+                self.assertEqual(texts, ["alpha"] + [""] * run + [" beta", " gamma"])
+                # The last visible word, up to EMPTY_TEXT_COMMIT_LEN ids that
+                # decode to no text, and the newest id.
+                self.assertLessEqual(max(windows), EMPTY_TEXT_COMMIT_LEN + 2)
 
     def test_a_row_without_state_drops_only_its_text(self):
         """A row still in flight when its request was released (overlap scheduling)
