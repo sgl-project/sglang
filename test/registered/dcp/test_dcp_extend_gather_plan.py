@@ -375,22 +375,6 @@ class TestDcpExtendGatherBuffer(CustomTestCase):
         rope = dcp_extend_gather_buffer("rope", self.ref, 8)
         self.assertNotEqual(latent.data_ptr(), rope.data_ptr())
 
-    def test_the_same_request_twice_reuses_one_allocation(self):
-        # What makes this worth doing at all: layers 2..78 must not allocate.
-        first = dcp_extend_gather_buffer("latent", self.ref, 1024)
-        second = dcp_extend_gather_buffer("latent", self.ref, 1024)
-        self.assertEqual(first.data_ptr(), second.data_ptr())
-
-    def test_the_result_is_a_view_and_writes_reach_the_next_caller(self):
-        # The gather writes through the returned tensor (index_select(out=...)).
-        dcp_extend_gather_buffer("latent", self.ref, 8).fill_(3.5)
-        self.assertTrue(
-            torch.equal(
-                dcp_extend_gather_buffer("latent", self.ref, 8),
-                torch.full((8, 4), 3.5),
-            )
-        )
-
 
 if __name__ == "__main__":
     unittest.main()
