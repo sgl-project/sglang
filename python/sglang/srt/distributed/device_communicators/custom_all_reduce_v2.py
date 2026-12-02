@@ -571,12 +571,46 @@ class CustomAllReduceV2:
     def _register_graph_inputs(self) -> None:
         if not self._pending_graph_inputs:
             return
-        first_ptr = self._pending_graph_inputs[0][0]
-        if is_vmm_pointer(first_ptr):
+        is_vmm = [is_vmm_pointer(ptr) for ptr, _ in self._pending_graph_inputs]
+        if all(is_vmm):
             # calls back into get_graph_capture_bases / register_peer_mapped_inputs
             self._vmm_graph_input_manager.register_graph_inputs()
-        else:
+        elif not any(is_vmm):
             self._register_graph_inputs_ipc()
+        else:
+            # Mixed allocators in one capture, e.g. --enable-symm-mem puts some
+            # inputs in the VMM-backed symmetric pool and leaves the rest on
+            # cudaMalloc: cuMemRetainAllocationHandle rejects the cudaMalloc ones,
+            # and cudaIpcGetMemHandle rejects the VMM ones. Register each kind on
+            # its own path, then write all rows in capture order.
+            self._register_mixed_graph_inputs(is_vmm)
+
+    def _register_mixed_graph_inputs(self, is_vmm: List[bool]) -> None:
+        gathered: List[Optional[list]] = [None] * self.world_size
+        dist.all_gather_object(gathered, is_vmm, group=self.group)
+        assert all(g == is_vmm for g in gathered), (
+            "graph inputs differ in allocator kind across ranks"
+        )
+        pending = self._pending_graph_inputs
+        rows: List[Optional[List[int]]] = [None] * len(pending)
+        try:
+            for kind in (True, False):
+                index = [i for i, v in enumerate(is_vmm) if v is kind]
+                captured: List[List[int]] = []
+                # both paths finish in register_peer_mapped_inputs; collect instead
+                self.register_peer_mapped_inputs = captured.extend
+                self._pending_graph_inputs = [pending[i] for i in index]
+                if kind:
+                    self._vmm_graph_input_manager.register_graph_inputs()
+                else:
+                    self._register_graph_inputs_ipc()
+                assert len(captured) == len(index)
+                for i, row in zip(index, captured):
+                    rows[i] = row
+        finally:
+            del self.register_peer_mapped_inputs
+            self._pending_graph_inputs = pending
+        self.register_peer_mapped_inputs(rows)
 
     def _register_graph_inputs_ipc(self) -> None:
         """Register graph capture inputs via cudaIpc handles.
