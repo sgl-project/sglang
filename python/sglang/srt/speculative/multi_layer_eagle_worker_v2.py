@@ -1224,9 +1224,8 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                 )
             with _draft_moe_backends():
                 verify_input: EagleVerifyInput = self.draft_worker.draft(batch)
-            assert verify_input.is_verify_input()
-            batch.spec_info = verify_input
-            with _draft_moe_backends():
+                assert verify_input.is_verify_input()
+                batch.spec_info = verify_input
                 staged = self.draft_worker._draft_extend_plan_for_decode(batch)
             batch_output = self.verify(batch)
             # Publish before draft_extend so the fence is at verify-end.
