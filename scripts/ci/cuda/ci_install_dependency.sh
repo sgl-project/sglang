@@ -750,7 +750,8 @@ install_sglang_kernel() {
             exit 1
         fi
         echo "Installing sgl-kernel wheel: $KERNEL_WHL"
-        $PIP_CMD install "$KERNEL_WHL" --force-reinstall $PIP_INSTALL_SUFFIX
+        # Without --no-deps the reinstall swaps the cu134 torch for PyPI's CUDA 13.2 build.
+        $PIP_CMD install "$KERNEL_WHL" --force-reinstall --no-deps $PIP_INSTALL_SUFFIX
     else
         if [ "${CUSTOM_BUILD_SGL_KERNEL:-}" = "true" ] && [ ! -d "python/sglang/kernels/aot/dist" ]; then
             echo "ERROR: CUSTOM_BUILD_SGL_KERNEL=true but python/sglang/kernels/aot/dist not found."
@@ -778,7 +779,7 @@ install_sglang_kernel() {
     if installed_wheel_ok sgl-deep-gemm "${SGL_DEEP_GEMM_VERSION}"; then
         echo "sgl-deep-gemm==${SGL_DEEP_GEMM_VERSION} already installed, keeping it"
     else
-        $PIP_CMD install "sgl-deep-gemm==${SGL_DEEP_GEMM_VERSION}" --force-reinstall $PIP_INSTALL_SUFFIX
+        $PIP_CMD install "sgl-deep-gemm==${SGL_DEEP_GEMM_VERSION}" --force-reinstall --no-deps $PIP_INSTALL_SUFFIX
     fi
 
     mark_step_done "${FUNCNAME[0]}"
