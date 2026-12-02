@@ -620,12 +620,12 @@ def apply_custom_logit_processor(
         )
 
 
-def first_row_only_rows(
+def first_row_only_batch_indices(
     sampling_info: "SamplingBatchInfo",
 ) -> Optional[torch.Tensor]:
-    rows = [
+    batch_indices = [
         entry.rows
         for entry in sampling_info.custom_logit_processors
         if not entry.processor.supports_row_prefix
     ]
-    return torch.cat(rows) if rows else None
+    return torch.cat(batch_indices) if batch_indices else None
