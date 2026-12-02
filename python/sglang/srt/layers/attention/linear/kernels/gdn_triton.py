@@ -52,6 +52,7 @@ def _gdn_packed_decode(
     initial_state: torch.Tensor,
     out: torch.Tensor,
     ssm_state_indices: torch.Tensor,
+    beta_scale: float = 1.0,
 ) -> None:
     fused_recurrent_gated_delta_rule_packed_decode(
         mixed_qkv=mixed_qkv,
@@ -64,6 +65,7 @@ def _gdn_packed_decode(
         out=out,
         ssm_state_indices=ssm_state_indices,
         use_qk_l2norm_in_kernel=True,
+        beta_scale=beta_scale,
     )
 
 
@@ -87,7 +89,17 @@ class TritonGDNKernel(LinearAttnKernelBase):
     # The chunk kernel steps slots by the pool's stride(0) in int64.
     extend_honors_slot_pitch: bool = True
 
-    def __init__(self, *, round_beta_to_input_dtype: bool = False):
+    def __init__(
+        self,
+        *,
+        round_beta_to_input_dtype: bool = False,
+        beta_scale: float = 1.0,
+        round_beta_scaled_keys: bool = False,
+    ):
+        self._beta_scale = beta_scale
+        self._chunk_kwargs = (
+            {"round_beta_scaled_keys": True} if round_beta_scaled_keys else {}
+        )
         self._recurrent_kwargs = (
             {"round_beta_to_input_dtype": True} if round_beta_to_input_dtype else {}
         )
@@ -182,6 +194,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             initial_state=ssm_states,
             out=out,
             ssm_state_indices=cache_indices,
+            beta_scale=self._beta_scale,
         )
 
         # Convert [B, 1, HV, V] → [1, B, HV, V] to match existing output
@@ -294,6 +307,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             **track_args,
             **graph_table_args,
             **output_args,
+            **self._chunk_kwargs,
         )
 
     def target_verify(

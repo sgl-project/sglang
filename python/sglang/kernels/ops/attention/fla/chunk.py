@@ -51,12 +51,14 @@ def chunk_gated_delta_rule_fwd(
     output_indices: Optional[torch.Tensor] = None,
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
+    round_beta_scaled_keys: bool = False,
 ):
     g = chunk_local_cumsum(
         g, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
     )
 
     # fused kkt + solve_tril + recompute_w_u
+    intra_kwargs = {"round_beta_scaled_keys": True} if round_beta_scaled_keys else {}
     w, u, A = chunk_gated_delta_rule_fwd_intra(
         k=k,
         v=v,
@@ -64,6 +66,7 @@ def chunk_gated_delta_rule_fwd(
         beta=beta,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
+        **intra_kwargs,
     )
 
     h, v_new = chunk_gated_delta_rule_fwd_h(
@@ -131,6 +134,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         output_indices: Optional[torch.Tensor] = None,
         track_state: Optional[torch.Tensor] = None,
         track_chunk_idx: Optional[torch.Tensor] = None,
+        round_beta_scaled_keys: bool = False,
     ):
         q_orig = q
         k_orig = k
@@ -162,6 +166,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             output_indices=output_indices,
             track_state=track_state,
             track_chunk_idx=track_chunk_idx,
+            round_beta_scaled_keys=round_beta_scaled_keys,
         )
         return o.to(q.dtype), h
 
@@ -186,6 +191,7 @@ def chunk_gated_delta_rule(
     output_indices: Optional[torch.Tensor] = None,
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
+    round_beta_scaled_keys: bool = False,
 ):
     r"""
     Args:
@@ -343,6 +349,7 @@ def chunk_gated_delta_rule(
         output_indices,
         track_state,
         track_chunk_idx,
+        round_beta_scaled_keys,
     )
     if head_first:
         o = rearrange(o, "b t h ... -> b h t ...")
