@@ -556,7 +556,7 @@ def _modulate_scale_shift(
     ).to(dtype)
 
 
-def _apply_indexed_gate_npu_inplace(
+def _inplace_apply_indexed_gate_npu(
     other: torch.Tensor,
     gate: torch.Tensor,
     indices: torch.Tensor,
@@ -612,7 +612,7 @@ def _modulate_gate(
         and x.dtype == other.dtype == gate.dtype == dtype == _BF16_DTYPE
         and not torch.is_grad_enabled()
     ):
-        _apply_indexed_gate_npu_inplace(other, gate, indices, runs=runs)
+        _inplace_apply_indexed_gate_npu(other, gate, indices, runs=runs)
         return x.add_(other) if allow_inplace else other.add_(x)
     return (x + gate.index_select(0, indices) * other).to(dtype)
 
@@ -1065,21 +1065,24 @@ def _minimax_h3_collective_pipelined_attention(
     if groups < 0:
         groups = 2
     world_size, _ = get_ulysses_ctx()
-    is_npu_laser = (
+    # NPU LaserAttention enables 2-group HCCL/AICore overlap only on long
+    # sequences under lossless quality (on short sequences the extra launch
+    # outweighs the overlap gain).
+    npu_laser_pipeline_supported = (
         current_platform.is_npu()
         and attention._attention_backend_enum is AttentionBackendEnum.LASER_ATTN
         and q.shape[0] * world_size >= _NPU_LASER_PIPELINE_MIN_SEQ_LEN
         and MINIMAX_H3_NORM_MODULATE.is_enabled(attention)
         and not is_in_breakable_cuda_graph()
     )
+    backend_supported = (
+        attention._attention_backend_enum in _COLLECTIVE_PIPELINED_ATTENTION_BACKENDS
+        or npu_laser_pipeline_supported
+    )
     if (
         envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
         or groups in (0, 1)
-        or (
-            attention._attention_backend_enum
-            not in _COLLECTIVE_PIPELINED_ATTENTION_BACKENDS
-            and not is_npu_laser
-        )
+        or not backend_supported
         or q.shape[1] % (world_size * groups)
         or torch.compiler.is_compiling()
         or (not current_platform.is_npu() and torch.cuda.is_current_stream_capturing())
@@ -2447,14 +2450,10 @@ class MiniMaxH3DiTBlock(nn.Module):
                     inplace_residual=True,
                 )
             else:
-                import torch_npu
-
-                _apply_indexed_gate_npu_inplace(
+                _inplace_apply_indexed_gate_npu(
                     h, gate_msa, combined_indices, runs=combined_runs
                 )
-                normed_h, _, residual = torch_npu.npu_add_rms_norm(
-                    residual, h, self.norm2.weight, self.norm2.variance_epsilon
-                )
+                normed_h, residual = self.norm2(h, residual)
                 h = _modulate_scale_shift(
                     normed_h,
                     shift_mlp,
@@ -2466,8 +2465,8 @@ class MiniMaxH3DiTBlock(nn.Module):
             mlp_out = self.mlp(h)
             if (
                 next_norm1 is not None
+                and isinstance(next_norm1, RMSNorm)
                 and mlp_out.dtype == gate_mlp.dtype == _BF16_DTYPE
-                and hasattr(next_norm1, "variance_epsilon")
                 and next_norm1.weight is not None
                 and next_norm1.weight.device == residual.device
             ):
@@ -2495,17 +2494,10 @@ class MiniMaxH3DiTBlock(nn.Module):
                         inplace_residual=True,
                     )
                     return residual, next_msa, True
-                import torch_npu
-
-                _apply_indexed_gate_npu_inplace(
+                _inplace_apply_indexed_gate_npu(
                     mlp_out, gate_mlp, combined_indices, runs=combined_runs
                 )
-                next_normed, _, residual = torch_npu.npu_add_rms_norm(
-                    residual,
-                    mlp_out,
-                    next_norm1.weight,
-                    next_norm1.variance_epsilon,
-                )
+                next_normed, residual = next_norm1(mlp_out, residual)
                 return residual, next_normed, False
             gate_run_kwargs = (
                 {"runs": combined_runs} if combined_runs is not None else {}
@@ -2651,7 +2643,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             == shift.dtype
             == scale.dtype
             == _BF16_DTYPE
-            and hasattr(self.norm2, "variance_epsilon")
+            and isinstance(self.norm2, RMSNorm)
             and self.norm2.weight is not None
         )
 

@@ -457,17 +457,37 @@ def test_vit_decoder_disables_autocast_on_npu(tiny_image, monkeypatch):
 
 
 def test_npu_image_vae_conv2d_equiv_and_tile_tasks(tiny_image, monkeypatch):
-    has_npu = hasattr(torch, "npu") and torch.npu.is_available()
-    if has_npu:
-        device = torch.device("npu")
-        vae = tiny_image.to(device).eval()
-        x = torch.randn(2, 3, 1, 32, 32, device=device, dtype=torch.float32)
-        with torch.inference_mode():
-            y_fast = vae.encode(x)
-        with torch.enable_grad():
-            y_ref = vae.quant_conv(vae.encoder(x)).detach()
-        torch.testing.assert_close(y_fast, y_ref, rtol=1e-4, atol=1e-4)
+    from types import MethodType
 
+    from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_npu_opt import (
+        maybe_optimize_minimax_h3_vae_npu,
+    )
+    from sglang.multimodal_gen.runtime.platforms.npu import NPUPlatformBase
+
+    plain = torch.nn.Identity()
+    assert maybe_optimize_minimax_h3_vae_npu(plain) is plain
+
+    has_npu = hasattr(torch, "npu") and torch.npu.is_available()
+    device = torch.device("npu" if has_npu else "cpu")
+    vae = NPUPlatformBase.optimize_vae(tiny_image.to(device).eval())
+    # Re-installing must stay idempotent and rebind forwards without mutating weights.
+    assert maybe_optimize_minimax_h3_vae_npu(vae) is vae
+    assert isinstance(vae.quant_conv.forward, MethodType)
+    assert isinstance(vae.encoder.conv_in.forward, MethodType)
+
+    x = torch.randn(2, 3, 1, 32, 32, device=device, dtype=torch.float32)
+    with torch.inference_mode():
+        with patch.object(
+            torch.nn.functional, "conv2d", wraps=torch.nn.functional.conv2d
+        ) as conv2d_spy:
+            y_exact = vae.encode(x)
+            assert conv2d_spy.call_count == 0
+            with use_vae_fast_path(vae, True):
+                y_fast = vae.encode(x)
+            assert conv2d_spy.call_count > 0
+    torch.testing.assert_close(y_fast, y_exact, rtol=1e-4, atol=1e-4)
+
+    if has_npu:
         decode_calls = []
         encode_calls = []
 
@@ -506,10 +526,11 @@ def test_npu_image_vae_conv2d_equiv_and_tile_tasks(tiny_image, monkeypatch):
         )
 
         gn = TemporalIsolatedGroupNorm(num_groups=8, num_channels=32, eps=1e-6).eval()
-        x = torch.randn(2, 32, 1, 8, 8)
+        x_gn = torch.randn(2, 32, 1, 8, 8)
         with torch.inference_mode():
-            y_fast = gn(x)
-            y_ref = _split_time_from_batch(
-                torch.nn.GroupNorm.forward(gn, _merge_time_to_batch(x)), x.shape[0]
+            y_gn_fast = gn(x_gn)
+            y_gn_ref = _split_time_from_batch(
+                torch.nn.GroupNorm.forward(gn, _merge_time_to_batch(x_gn)),
+                x_gn.shape[0],
             )
-        torch.testing.assert_close(y_fast, y_ref, rtol=0, atol=0)
+        torch.testing.assert_close(y_gn_fast, y_gn_ref, rtol=0, atol=0)
