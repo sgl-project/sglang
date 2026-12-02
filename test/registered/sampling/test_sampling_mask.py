@@ -30,7 +30,7 @@ from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.sampling_pipeline import _adjust_after_watermark
 from sglang.srt.speculative import spec_sampling_mask
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.utils import is_hip, kill_process_tree
+from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import (
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
@@ -38,6 +38,7 @@ from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 
 register_cuda_ci(est_time=221, stage="extra-a", runner_config="2-gpu-large")
@@ -393,7 +394,8 @@ class SamplingMaskTestMixin:
 
     @classmethod
     def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
+        if hasattr(cls, "process") and cls.process:
+            terminate_and_kill_process_tree(cls.process)
 
     def _post_generate(
         self,
@@ -1030,8 +1032,7 @@ class TestDistributedSamplingMask(CustomTestCase):
             self.assertNotIn("output_token_sampling_mask", ordinary["meta_info"])
         finally:
             if process is not None:
-                kill_process_tree(process.pid)
-                process.wait(timeout=30)
+                terminate_and_kill_process_tree(process)
 
     def _generate(self, *, return_sampling_mask, return_logprob):
         payload = {
