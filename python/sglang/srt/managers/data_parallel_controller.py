@@ -16,6 +16,7 @@
 import faulthandler
 import logging
 import multiprocessing as mp
+import os
 import signal
 import threading
 import time
@@ -86,6 +87,7 @@ from sglang.srt.utils.log_utils import configure_logger
 from sglang.srt.utils.network import (
     NetworkAddress,
     bind_port,
+    get_free_port_below_ephemeral,
     get_zmq_socket,
     get_zmq_socket_on_host,
 )
@@ -96,6 +98,27 @@ from sglang.srt.utils.watchdog import Watchdog
 logger = logging.getLogger(__name__)
 
 SCHEDULER_PIDS_ARG = "scheduler_pids"
+
+_HCCL_PORT_MIN = 1024
+_HCCL_PORT_STRIDE = 128
+_HCCL_PORT_MAX = 65520 - _HCCL_PORT_STRIDE
+
+
+def _compute_npu_dp_hccl_base_port(
+    orig_hccl_base: str | None,
+    server_port: int | None,
+    dp_rank: int,
+) -> int:
+    """Assign a disjoint 128-port CANN HCCL_IF_BASE_PORT block per pure-DP replica."""
+    if orig_hccl_base and orig_hccl_base.isdigit():
+        root_base = int(orig_hccl_base)
+    else:
+        srv_port = int(server_port or 30000)
+        root_base = 30000 + ((srv_port % 1000) * 16)
+    candidate = root_base + int(dp_rank) * _HCCL_PORT_STRIDE
+    if _HCCL_PORT_MIN <= candidate <= _HCCL_PORT_MAX:
+        return candidate
+    return 20000 + ((candidate - 20000) % 44000)
 
 
 @dataclass(frozen=True)
@@ -487,7 +510,14 @@ class DataParallelController:
             tmp_port_args = PortArgs.init_new(server_args)
             tmp_port_args.tokenizer_ipc_name = port_args.tokenizer_ipc_name
             tmp_port_args.detokenizer_ipc_name = port_args.detokenizer_ipc_name
+            tmp_port_args.metrics_ipc_name = port_args.metrics_ipc_name
+            tmp_port_args.tokenizer_worker_ipc_name = (
+                port_args.tokenizer_worker_ipc_name
+            )
+            tmp_port_args.load_collector_ipc_name = port_args.load_collector_ipc_name
             tmp_port_args.instance_id = port_args.instance_id
+            if dp_rank > 0 and getattr(server_args, "nccl_port", None) is not None:
+                tmp_port_args.nccl_port = get_free_port_below_ephemeral()
 
             # This port is checked free in PortArgs.init_new.
             # We hold it first so that the next dp worker gets a different port
@@ -845,17 +875,39 @@ class DataParallelController:
                         _, reader = self.prelaunched_schedulers[pp_rank, tp_rank]
                         reader.send((scheduler_args, display_ranks))
                     else:
-                        reader, writer = mp.Pipe(duplex=False)
-                        proc = mp.Process(
-                            target=self.run_scheduler_process_func,
-                            args=(*scheduler_args, writer, *display_ranks),
+                        orig_hccl_base = os.environ.get("HCCL_IF_BASE_PORT")
+                        isolate_npu_hccl_port = (
+                            getattr(server_args, "device", None) == "npu"
+                            and not get_parallel().attn_dp_enabled
+                            and dp_rank is not None
+                            and get_parallel().num_dp_ranks > 1
                         )
-                        with (
-                            memory_saver_adapter.configure_subprocess(),
-                            numa_utils.configure_subprocess(server_args, gpu_id),
-                        ):
-                            proc.start()
-                        self.scheduler_procs.append(proc)
+                        if isolate_npu_hccl_port:
+                            os.environ["HCCL_IF_BASE_PORT"] = str(
+                                _compute_npu_dp_hccl_base_port(
+                                    orig_hccl_base,
+                                    getattr(server_args, "port", None),
+                                    dp_rank,
+                                )
+                            )
+                        try:
+                            reader, writer = mp.Pipe(duplex=False)
+                            proc = mp.Process(
+                                target=self.run_scheduler_process_func,
+                                args=(*scheduler_args, writer, *display_ranks),
+                            )
+                            with (
+                                memory_saver_adapter.configure_subprocess(),
+                                numa_utils.configure_subprocess(server_args, gpu_id),
+                            ):
+                                proc.start()
+                            self.scheduler_procs.append(proc)
+                        finally:
+                            if isolate_npu_hccl_port:
+                                if orig_hccl_base is None:
+                                    os.environ.pop("HCCL_IF_BASE_PORT", None)
+                                else:
+                                    os.environ["HCCL_IF_BASE_PORT"] = orig_hccl_base
                 scheduler_pipe_readers.append(reader)
 
         # Wait for model to finish loading

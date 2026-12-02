@@ -1798,7 +1798,8 @@ class PrefillAdder:
                 # take it unaligned to make progress.
 
         # A mid-chunk rank prefills this pass regardless of the delayer
-        # verdict, so report prefillable=True and ignore the result.
+        # verdict; signal local_force_extend=True so prefillable peer DP ranks
+        # piggyback onto this mandatory EXTEND step instead of idling.
         if self.prefill_delayer_single_pass is not None:
             self.prefill_delayer_single_pass.negotiate_should_allow_prefill(
                 local_prefillable=True,
@@ -1806,6 +1807,7 @@ class PrefillAdder:
                 max_prefill_bs=self.max_prefill_bs,
                 max_running_requests=self.max_running_requests,
                 waiting_queue_len=self.waiting_queue_len,
+                local_force_extend=True,
             )
 
         if self.chunked_req_limit is not None:

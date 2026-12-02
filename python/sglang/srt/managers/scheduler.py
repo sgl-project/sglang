@@ -1535,21 +1535,40 @@ class Scheduler(
         self._prefill_decode_interval_remaining -= 1
         return True
 
-    def _negotiate_prefill_delayer_while_deferring(self) -> None:
+    def _negotiate_prefill_delayer_while_deferring(
+        self, running_batch: Optional[ScheduleBatch] = None
+    ) -> None:
         # A DP peer below prefill_decode_interval_min_bs does not defer and runs
-        # the delayer's all-gather; join it with nothing to prefill.
+        # the delayer's all-gather; join it with nothing to prefill while still
+        # reporting this rank's active running batch size.
         if (
             not self.require_mlp_sync
             or self.prefill_decode_interval_min_bs == 0
             or self.prefill_delayer is None
         ):
             return
-        PrefillDelayerSinglePassExecutor(
+        executor = PrefillDelayerSinglePassExecutor(
             self.prefill_delayer, token_usage=0.0
-        ).finalize(actual_prefill_bs=0)
+        )
+        executor.negotiate_should_allow_prefill(
+            local_prefillable=False,
+            running_batch=running_batch.batch_size()
+            if running_batch is not None
+            else 0,
+            max_prefill_bs=getattr(self, "max_prefill_bs", 0),
+            max_running_requests=getattr(self, "max_running_requests", 0),
+            waiting_queue_len=len(getattr(self, "waiting_queue", ())),
+        )
+        executor.finalize(actual_prefill_bs=0)
 
     def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
-        if self.prefill_decode_interval == 0 or batch is None:
+        if self.prefill_decode_interval == 0:
+            return
+        if batch is None:
+            # Under DP attention, batch is None only when every DP rank had
+            # neither prefill nor decode work; clear any remaining defer count
+            # synchronously so chunked prefill does not spin on empty rounds.
+            self._prefill_decode_interval_remaining = 0
             return
 
         # DP attention synchronizes this flag across ranks. This keeps every
@@ -4554,7 +4573,7 @@ class Scheduler(
             new_batch = self.get_new_batch_dllm(running_batch, staged)
         elif self._should_defer_prefill(running_batch):
             new_batch = None
-            self._negotiate_prefill_delayer_while_deferring()
+            self._negotiate_prefill_delayer_while_deferring(running_batch)
         else:
             prefill_plan = self.get_new_batch_prefill(running_batch)
             new_batch = prefill_plan.batch_to_run

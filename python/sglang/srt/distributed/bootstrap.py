@@ -249,21 +249,38 @@ def _resolve_backend(*, device: str) -> str:
     return backend
 
 
+def _normalize_single_node_host(host: str) -> str:
+    if host in ("0.0.0.0", "*"):
+        return "127.0.0.1"
+    if host in ("::", "[::]", "0:0:0:0:0:0:0:0"):
+        return "::1"
+    return host
+
+
 def _resolve_dist_init_method(*, dist_port: int) -> str:
     # Allow external orchestrators to override the distributed
     # init method.  When set to "env://", torch uses MASTER_ADDR/MASTER_PORT
     # env-vars and an externally-created TCPStore, completely avoiding port
     # conflicts with intra-host collocation.
     dist_init_method_override = envs.SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.get()
+    parallel = get_parallel()
+    is_single_node_pure_dp = (
+        parallel.num_dp_ranks > 1
+        and not parallel.attn_dp_enabled
+        and parallel.nnodes == 1
+    )
     if dist_init_method_override:
         dist_init_method = dist_init_method_override
-    elif get_parallel().dist_init_addr:
-        na = NetworkAddress.parse(get_parallel().dist_init_addr)
-        dist_init_method = na.to_tcp()
+    elif parallel.dist_init_addr:
+        na = NetworkAddress.parse(parallel.dist_init_addr)
+        host = _normalize_single_node_host(na.host) if parallel.nnodes == 1 else na.host
+        port = dist_port if is_single_node_pure_dp else na.port
+        dist_init_method = NetworkAddress(host, port).to_tcp()
     else:
-        dist_init_method = NetworkAddress(
-            get_serving().host or "127.0.0.1", dist_port
-        ).to_tcp()
+        host = get_serving().host or "127.0.0.1"
+        if parallel.nnodes == 1:
+            host = _normalize_single_node_host(host)
+        dist_init_method = NetworkAddress(host, dist_port).to_tcp()
     return dist_init_method
 
 
