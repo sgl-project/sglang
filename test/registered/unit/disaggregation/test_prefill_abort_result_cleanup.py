@@ -38,7 +38,6 @@ class _Req(FakeReq):
         )
         self.metadata_buffer_index = 7 if allocated else -1
         self.pending_bootstrap = allocated
-        self.last_kv_send_issued = False
         self.disagg_kv_sender = Mock()
         self.to_finish = FINISH_ABORT() if allocated else None
         self.finished_reason = None if allocated else FINISH_ABORT()
@@ -80,7 +79,10 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.request_retirer = release_only_retirer(self.tree_cache)
         self.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
         self.send_kv = Mock()
-        self.disagg_prefill_bootstrap_queue = Mock()
+        self.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            init_sender=Mock(),
+            kv_manager=SimpleNamespace(_dcp_pack_max_tokens=None),
+        )
         self.output_streamer = Mock()
         self.metrics_reporter = SimpleNamespace(report_prefill_stats=Mock())
         self.maybe_send_health_check_signal = Mock()
@@ -227,6 +229,8 @@ class TestPrefillCompleteResult(CustomTestCase):
         scheduler.process_batch_result_disagg_prefill(batch, result)
         self.assertEqual(observed, [([11], [1.0, 2.0], [5, 6], True)])
         self.assertTrue(req.pending_bootstrap)
+        # The parked request's last send is issued here, not at a later poll.
+        scheduler.send_kv.assert_called_once_with(req)
 
     @patch(
         "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",

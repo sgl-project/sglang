@@ -34,6 +34,7 @@ class FakeReq(SimpleNamespace):
     # Req's exit_ledger fields.
     exit_via = None
     send_via = None
+    last_kv_send_issued = False
 
 
 def idle_penalty_state_pool() -> PenaltyStatePool:

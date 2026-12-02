@@ -1564,10 +1564,10 @@ class SchedulerDisaggregationPrefillMixin:
             if (
                 req.pending_bootstrap
                 and req.last_kv_send_issued
-                and poll
-                in (KVPoll.WaitingForInput, KVPoll.Transferring, KVPoll.Success)
+                and poll != KVPoll.Bootstrapping
             ):
-                # The request is handled below as a bootstrapped one.
+                # Its send is out: the request is handled below as one in
+                # transfer, a failure included.
                 self.finish_issued_bootstrap(req)
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
@@ -1735,10 +1735,7 @@ class SchedulerDisaggregationPrefillMixin:
         else:
             logger.warning(error_message)
         req.time_stats.trace_ctx.abort(abort_info={"reason": error_message})
-        if not isinstance(req.finished_reason, FINISH_ABORT):
-            prepare_abort(
-                req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR
-            )
+        prepare_abort(req, error_message, status_code=HTTPStatus.INTERNAL_SERVER_ERROR)
         self.release_prefill_sender(req, abort_sender=False)
         self.request_retirer.release(req, checkpoint=False)
         self.output_streamer.stream_output([req], req.return_logprob)
@@ -1767,9 +1764,15 @@ class SchedulerDisaggregationPrefillMixin:
             )
 
     def _can_hold_parked_kv_send(self: Scheduler) -> bool:
-        """PP resolves parked requests on a cross-stage poll, and unified memory
-        may move the rows a held send pins."""
-        return get_parallel().pp_size == 1 and not get_memory().enable_unified_memory
+        """PP resolves parked requests on a cross-stage poll, unified memory may
+        move the rows a held send pins, and a DCP relayout bounds each send by
+        the pack buffer, which only decode's transfer info tells."""
+        kv_manager = self.disagg_prefill_bootstrap_queue.kv_manager
+        return (
+            get_parallel().pp_size == 1
+            and not get_memory().enable_unified_memory
+            and kv_manager._dcp_pack_max_tokens is None
+        )
 
     def issue_last_kv_send(self: Scheduler, req: Req) -> None:
         """Send a parked request's KV at its prefill result; the KV manager holds
@@ -1781,8 +1784,8 @@ class SchedulerDisaggregationPrefillMixin:
         req.last_kv_send_issued = True
 
     def finish_issued_bootstrap(self: Scheduler, req: Req) -> None:
-        """The transfer info arrived and queued the issued send; only the
-        bookkeeping is left."""
+        """The room left Bootstrapping with the issued send queued, or failed;
+        only the bookkeeping is left."""
         req.time_stats.set_bootstrap_done_time()
         req.pending_bootstrap = False
 

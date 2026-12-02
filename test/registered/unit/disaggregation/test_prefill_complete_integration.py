@@ -416,7 +416,6 @@ class TestAllocationIntegration(CustomTestCase):
         self.addCleanup(override.restore)
         req = FakeReq(
             rid="retry",
-            last_kv_send_issued=False,
             cache_request_handle=CacheRequestHandle(rid="retry", attempt_id=0),
             prefill_attempt_count=1,
             output_ids=[42],
@@ -631,7 +630,6 @@ class TestAllocationIntegration(CustomTestCase):
             rid="parked",
             disagg_kv_sender=sender,
             pending_bootstrap=True,
-            last_kv_send_issued=False,
             prefill_attempt_count=1,
             skip_radix_cache_insert=False,
         )
@@ -688,7 +686,6 @@ class TestAllocationIntegration(CustomTestCase):
             rid="parked",
             disagg_kv_sender=sender,
             pending_bootstrap=True,
-            last_kv_send_issued=False,
             return_routed_experts=False,
             finished_reason=None,
             bootstrap_host=FAKE_BOOTSTRAP_HOST,

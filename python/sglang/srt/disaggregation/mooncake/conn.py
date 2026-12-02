@@ -4051,7 +4051,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _hold_send(self, kv_chunk: TransferKVChunk) -> bool:
         """Hold a send that arrives while its room is Bootstrapping, or while
         the room still holds earlier ones: only a parked request's last send
-        does."""
+        does. A held send counts as queued."""
         room = kv_chunk.room
         record = (self._send_records or {}).get(room)
         holding = record is not None and record.held is not None
@@ -4085,7 +4085,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if status == KVPoll.Bootstrapping:
                 return
             held, record.held = record.held, None
-            # clear() drops the status under this lock before the transfer info.
+            # A dummy rank concludes without transfer info.
             if status == KVPoll.Failed or room not in self.transfer_infos:
                 return
             for kv_chunk in held:

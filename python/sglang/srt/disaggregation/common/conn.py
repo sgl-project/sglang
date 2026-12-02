@@ -326,8 +326,8 @@ class CommonKVManager(BaseKVManager):
     # carries tagged messages prefix a tag frame and may append a reason:
     # ``[tag, room, status, prefill_rank, reason]``.
     kv_status_msg_tag: Optional[bytes] = None
-    # Each room's `SendRecord`, from its first queued send until the sender is
-    # cleared or the room starts a new lifecycle. Created on first use.
+    # Each room's `SendRecord`, from its first queued or held send until the
+    # sender is cleared or the room starts a new lifecycle. Created on first use.
     _send_records: Optional[Dict[int, SendRecord]] = None
     kv_status_msg_carries_reason: bool = False
     sender_trace_module: Optional[str] = None
