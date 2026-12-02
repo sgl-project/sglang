@@ -14,13 +14,13 @@ usage() {
 Usage: build_sgl_deepep.sh <python-version> <cuda-version> <deepep-source> [architecture]
 
   python-version:     3.11, 3.12, or 3.13
-  cuda-version:       13.0 or 13.4
+  cuda-version:       13.4
   deepep-source:      DeepEP checkout containing the sgl_deep_ep package
   architecture:       x86_64 or aarch64 (defaults to the current machine)
 
 Set SGL_DEEP_EP_VERSION to override the checked-in package version.
 Set TORCH_VERSION to override the PyTorch version the wheel is built against
-(defaults: 2.14.1 for CUDA 13.0, 2.15.0 for CUDA 13.4). The wheel requires
+(default: 2.15.0). The wheel requires
 exactly that torch version.
 
 EOF
@@ -49,10 +49,6 @@ case "${PYTHON_VERSION}" in
 esac
 
 case "${CUDA_VERSION}" in
-    13.0)
-        CUDA_TAG=cu130
-        DEFAULT_TORCH_VERSION=2.14.1
-        ;;
     13.4)
         CUDA_TAG=cu134
         DEFAULT_TORCH_VERSION=2.15.0
