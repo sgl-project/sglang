@@ -23,6 +23,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
 )
 from sglang.srt.disaggregation.common.staging_handler import DecodeStagingHandler
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import (
     KVArgsRegisterInfo as MooncakeKVArgsRegisterInfo,
 )
@@ -35,6 +36,7 @@ from sglang.srt.disaggregation.nixl.conn import (
 from sglang.srt.disaggregation.nixl.conn import (
     NixlKVManager,
 )
+from sglang.srt.runtime_context import get_context
 from sglang.test.mori_stub import mori_stub
 from sglang.test.test_utils import CustomTestCase
 
@@ -218,17 +220,64 @@ class TestReceiverControlMessages(CustomTestCase):
         receiver._connect_to_bootstrap_server = connect
         return receiver, sent
 
-    def test_mori_rdma_uses_registered_decode_stride(self):
-        receiver, _ = self._make_receiver("mori")
-        decode = receiver.kv_mgr
-        decode.kv_args.aux_item_lens = [128]
-        frames = decode.build_receiver_registration_message()
+    def _parse_mori_registration(self, frames):
         mori_conn = "sglang.srt.disaggregation.mori.conn"
         with (
             patch(f"{mori_conn}.EngineDesc.unpack", create=True),
             patch(f"{mori_conn}.MemoryDesc.unpack", create=True),
         ):
-            info = self.mori_registration_type.from_zmq(frames[1:])
+            return self.mori_registration_type.from_zmq(frames[1:])
+
+    def test_mori_validates_aux_layout_once_per_peer(self):
+        sender, _ = self._make_receiver("mori")
+        prefill = sender.kv_mgr
+        prefill.disaggregation_mode = DisaggregationMode.PREFILL
+        prefill.decode_kv_args_table = {}
+        prefill._peers = {}
+        prefill.transport.import_registration = Mock()
+        prefill.transfer_lock = threading.Lock()
+        prefill.request_status[17] = KVPoll.WaitingForInput
+        prefill.send_kvcache = Mock(return_value=[])
+        prefill.validate_aux_buffers = Mock(wraps=prefill.validate_aux_buffers)
+        indices = np.array([0], dtype=np.int32)
+
+        def register_peer(width):
+            receiver, _ = self._make_receiver("mori")
+            decode = receiver.kv_mgr
+            decode.kv_args.aux_item_lens = [width]
+            info = self._parse_mori_registration(
+                decode.build_receiver_registration_message()
+            )
+            prefill._add_remote_peer(info)
+            return SimpleNamespace(
+                engine_key=info.engine_key, is_dummy=False, dst_kv_indices=indices
+            )
+
+        with get_context().override_server_args(
+            disaggregation_enable_kv_checksum=False
+        ):
+            good = register_peer(64)
+            bad = register_peer(32)
+            self.assertEqual(prefill.validate_aux_buffers.call_count, 2)
+            prefill.transfer_infos = {17: {good.engine_key: good}}
+            for _ in range(2):
+                prefill._submit_kv_transfer(17, indices, slice(0, 1), False)
+            self.assertEqual(prefill.send_kvcache.call_count, 2)
+
+            prefill.transfer_infos[17][bad.engine_key] = bad
+            prefill.send_kvcache.reset_mock()
+            with self.assertRaisesRegex(ValueError, "metadata buffer layout mismatch"):
+                prefill._submit_kv_transfer(17, indices, slice(0, 1), False)
+            prefill.send_kvcache.assert_not_called()
+            self.assertEqual(prefill.validate_aux_buffers.call_count, 2)
+
+    def test_mori_rdma_uses_registered_decode_stride(self):
+        receiver, _ = self._make_receiver("mori")
+        decode = receiver.kv_mgr
+        decode.kv_args.aux_item_lens = [128]
+        info = self._parse_mori_registration(
+            decode.build_receiver_registration_message()
+        )
 
         sender, _ = self._make_receiver("mori")
         prefill = sender.kv_mgr
@@ -348,13 +397,8 @@ class TestReceiverControlMessages(CustomTestCase):
                 )
                 frames = sent[0][1]
                 if backend == "mori":
-                    mori_conn = "sglang.srt.disaggregation.mori.conn"
-                    with (
-                        patch(f"{mori_conn}.EngineDesc.unpack", create=True),
-                        patch(f"{mori_conn}.MemoryDesc.unpack", create=True),
-                    ):
-                        info = self.mori_registration_type.from_zmq(frames[1:])
-                        legacy = self.mori_registration_type.from_zmq(frames[1:-1])
+                    info = self._parse_mori_registration(frames)
+                    legacy = self._parse_mori_registration(frames[:-1])
                     self.assertEqual(info.dst_aux_item_lens, [64])
                     self.assertIsNone(legacy.dst_aux_item_lens)
                     self.assertEqual(info.dst_kv_layer_ids, [7])

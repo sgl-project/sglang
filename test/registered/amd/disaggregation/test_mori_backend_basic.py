@@ -73,12 +73,10 @@ class TestMoriDCP(unittest.TestCase):
                 )
             }
         }
-        manager.exchange_aux_item_lens = False
         manager.decode_kv_args_table = {
             "peer": SimpleNamespace(
                 requires_dcp_relayout=True,
-                dst_aux_mem_descs=[],
-                dst_aux_item_lens=None,
+                aux_layout_error=None,
             )
         }
         manager.update_status = Mock()

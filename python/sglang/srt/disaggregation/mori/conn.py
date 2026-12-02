@@ -213,6 +213,7 @@ class KVArgsRegisterInfo:
     requires_dcp_relayout: bool = False
     dcp_token_item_lens: Optional[List[int]] = None
     dst_aux_item_lens: Optional[List[int]] = None
+    aux_layout_error: Optional[str] = None
 
     @property
     def engine_key(self) -> str:
@@ -1067,6 +1068,12 @@ class MoriKVManager(CommonKVManager):
             self.check_peer_aux_buffer_count(
                 engine_key, len(register_info.dst_aux_mem_descs)
             )
+            try:
+                self.validate_aux_buffers(
+                    register_info.dst_aux_mem_descs, register_info.dst_aux_item_lens
+                )
+            except ValueError as exc:
+                register_info.aux_layout_error = str(exc)
         self.decode_kv_args_table[engine_key] = register_info
         logger.debug(
             "Registered decode peer %s (%s:%s)",
@@ -2017,9 +2024,8 @@ class MoriKVManager(CommonKVManager):
                     raise RuntimeError(
                         f"Peer info missing for engine {info.engine_key}"
                     )
-                self.validate_aux_buffers(
-                    peer_info.dst_aux_mem_descs, peer_info.dst_aux_item_lens
-                )
+                if peer_info.aux_layout_error is not None:
+                    raise ValueError(peer_info.aux_layout_error)
                 targets.append(TransferTarget(info=info, peer_info=peer_info))
 
         result_statuses: List[MoriHandle] = []
