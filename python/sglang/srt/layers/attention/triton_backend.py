@@ -2555,7 +2555,9 @@ class TritonAttnBackend(AttentionBackend):
             v_descale = 1.0
 
         custom_mask, mask_indptr = self._custom_mask_for_layer(layer)
+        block_m = None
         block_n = None
+        num_warps = None
         if (
             _is_cuda
             and causal
@@ -2568,7 +2570,9 @@ class TritonAttnBackend(AttentionBackend):
             and 32 % self.page_size == 0
         ):
             # Match single-split grouped decode and use the chain's causal mask.
+            block_m = 16
             block_n = 32
+            num_warps = 4
             custom_mask = None
             mask_indptr = None
         if _is_hip:
@@ -2600,7 +2604,9 @@ class TritonAttnBackend(AttentionBackend):
             score_mod=score_mod,
             aux_tensors=aux_tensors,
             lse=lse,
+            block_m=block_m,
             block_n=block_n,
+            num_warps=num_warps,
         )
 
         return o

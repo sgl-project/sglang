@@ -1646,7 +1646,9 @@ def extend_attention_fwd_unified(
     aux_tensors=None,
     lse=None,
     *,
+    block_m: Optional[int] = None,
     block_n: Optional[int] = None,
+    num_warps: Optional[int] = None,
 ):
     """
     Unified 1-stage extend attention for deterministic inference.
@@ -1671,12 +1673,14 @@ def extend_attention_fwd_unified(
         window_start_pos: Absolute position of first key in sliding window [batch_size]
                          (None if sliding window not used)
         xai_temperature_len: XAI temperature length
+        block_m: Optional override for the query tile size
         block_n: Optional override for the KV tile size
+        num_warps: Optional override for the launch warp count
     """
     Lq, Lv = q.shape[-1], v_buffer.shape[-1]
 
     # Get block sizes and configuration
-    BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps = (
+    BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, default_num_warps = (
         _get_block_sizes_for_extend_attention(Lq, Lv)
     )
     if block_n is not None:
@@ -1686,7 +1690,10 @@ def extend_attention_fwd_unified(
         # cuts the KV bytes read per query row 4x. BLOCK_N, and so the reduction order, is unchanged:
         # outputs are bitwise identical. Measured on MI350X (head_dim 128 and 64, 8k-token chunks after
         # 0-56k-token prefixes): 2.0-2.6x kernel speed.
-        BLOCK_M, num_warps = 256, 8
+        BLOCK_M, default_num_warps = 256, 8
+    if block_m is not None:
+        BLOCK_M = block_m
+    kernel_num_warps = default_num_warps if num_warps is None else num_warps
 
     sm_scale = sm_scale or 1.0 / (Lq**0.5)
     batch_size, head_num = qo_indptr.shape[0] - 1, q.shape[1]
@@ -1773,7 +1780,7 @@ def extend_attention_fwd_unified(
         stride_lse_bs=lse.stride(0) if lse is not None else 0,
         stride_lse_h=lse.stride(1) if lse is not None else 0,
         STORE_LSE=lse is not None,
-        num_warps=num_warps,
+        num_warps=kernel_num_warps,
         num_stages=num_stages,
         **extra_kargs,
     )

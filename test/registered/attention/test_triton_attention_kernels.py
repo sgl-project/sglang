@@ -1352,12 +1352,19 @@ class TestTritonAttention(CustomTestCase):
         if not torch.cuda.is_available() or torch.version.hip is not None:
             raise unittest.SkipTest("Requires NVIDIA CUDA")
 
-        width, heads, kv_heads, dim, max_splits = 5, 16, 8, 128, 8
+        width, heads, kv_heads, max_splits = 5, 16, 8, 8
 
         def offsets(*values):
             return torch.tensor(values, dtype=torch.int32, device="cuda")
 
-        for seed, length in ((0, 113), (1, 241), (2, 160), (3, 35)):
+        for seed, length, dim in (
+            (0, 113, 128),
+            (1, 241, 128),
+            (2, 160, 128),
+            (3, 35, 128),
+            (3, 35, 64),
+            (3, 35, 256),
+        ):
             # Match the input stream from the issue's reproductions; seed=3 spans the 32-key boundary.
             rng = torch.Generator(device="cpu").manual_seed(seed)
             rows = 260 if seed else length
@@ -1379,7 +1386,7 @@ class TestTritonAttention(CustomTestCase):
                 (torch.bfloat16, torch.int16),
                 (torch.float32, torch.int32),
             ):
-                with self.subTest(seed=seed, length=length, dtype=dtype):
+                with self.subTest(seed=seed, length=length, head_dim=dim, dtype=dtype):
                     verified = torch.empty_like(q[-width:], dtype=dtype)
                     extend_attention_fwd_unified(
                         q[-width:],
@@ -1395,7 +1402,9 @@ class TestTritonAttention(CustomTestCase):
                         width,
                         custom_mask=None,
                         is_causal=True,
+                        block_m=16,
                         block_n=32,
+                        num_warps=4,
                     )
                     decoded = torch.empty_like(q[:1], dtype=dtype)
                     for row in range(width):
@@ -1864,12 +1873,16 @@ class TestTritonVerifyDecodeParityRouting(CustomTestCase):
                 backend.extend_attention_fwd_unified.assert_called_once()
                 sent = backend.extend_attention_fwd_unified.call_args.kwargs
                 if name == "eligible":
+                    self.assertEqual(sent["block_m"], 16)
                     self.assertEqual(sent["block_n"], 32)
+                    self.assertEqual(sent["num_warps"], 4)
                     self.assertIsNone(sent["custom_mask"])
                     self.assertIsNone(sent["mask_indptr"])
-                    self.assertTrue(sent["is_causal"])
+                    self.assertIs(sent["is_causal"], True)
                 else:
+                    self.assertIsNone(sent["block_m"])
                     self.assertIsNone(sent["block_n"])
+                    self.assertIsNone(sent["num_warps"])
                     self.assertIs(sent["custom_mask"], mask)
                     self.assertIs(sent["mask_indptr"], mask_indptr)
 
