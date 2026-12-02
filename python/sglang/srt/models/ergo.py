@@ -23,6 +23,7 @@ from sglang.kernels.ops.moe.ep_moe_kernels import (
     expert_rmsnorm_weighted_sum,
 )
 from sglang.srt.configs.ergo import ErgoConfig
+from sglang.srt.environ import envs
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStates
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.linear import (
@@ -33,6 +34,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+from sglang.srt.layers.moe.host_backed_experts import host_backed_like
 from sglang.srt.layers.moe.token_dispatcher.base import (
     CombineInput,
     DispatchOutput,
@@ -41,11 +43,11 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2CombineInput
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
-from sglang.srt.layers.moe.utils import get_moe_runner_backend
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import mxfp8_group_quantize
-from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEMethod
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
@@ -67,6 +69,11 @@ class ErgoModel(nn.Module):
         super().__init__()
         self.config = config
         self.compute_dtype = torch.get_default_dtype()
+        if config.num_experts:
+            for layer_id in range(config.num_dense_blocks, config.num_hidden_layers):
+                if _keeps_experts_in_host_memory(config, layer_id):
+                    _validate_host_backed_experts(quant_config, layer_id=layer_id)
+                    break
         self.tok_embeddings = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
@@ -470,6 +477,9 @@ class ErgoMoEFeedForward(nn.Module):
         num_local_experts = num_experts // get_parallel().moe_ep_size
         self.first_local_expert_id = get_parallel().moe_ep_rank * num_local_experts
         self.end_local_expert_id = self.first_local_expert_id + num_local_experts
+        keep_experts_in_host = _keeps_experts_in_host_memory(config, layer_id)
+        if keep_experts_in_host:
+            _validate_host_backed_experts(quant_config, layer_id=layer_id)
 
         # Held in bf16 (lossless for bf16-rounded router weights); routed in fp32.
         self.gate_kernel = nn.Parameter(
@@ -506,6 +516,20 @@ class ErgoMoEFeedForward(nn.Module):
             inplace=False,
             no_combine=True,
         )
+        self.host_expert_weights: dict[str, torch.Tensor] = {}
+        if keep_experts_in_host:
+            ep_rank = get_parallel().moe_ep_rank
+            for leaf_name, param in (
+                ("up_proj", self.experts.w13_weight),
+                ("down_proj", self.experts.w2_weight),
+            ):
+                param.data, self.host_expert_weights[leaf_name] = host_backed_like(
+                    param.data,
+                    context=f"rank={ep_rank}, layer={layer_id}, stack={leaf_name}",
+                )
+            self.experts._has_host_backed_weights = True
+            # Release the original GPU stacks before allocating the next layer.
+            torch.cuda.empty_cache()
         self.expert_output_norm = ErgoNormScale((num_experts, hidden_size))
         # Sharded along the intermediate dim, the attention TP group reduces the
         # output before it is normalized; otherwise every rank holds it whole.
@@ -708,6 +732,52 @@ def _make_feed_forward(
     )
 
 
+def _keeps_experts_in_host_memory(config: ErgoConfig, layer_id: int) -> bool:
+    num_gpu_layers = envs.SGLANG_ERGO_GPU_EXPERT_LAYERS.get()
+    if num_gpu_layers is None:
+        return False
+    if num_gpu_layers < 0:
+        raise ValueError(
+            f"Host-backed Ergo experts (rank={get_parallel().moe_ep_rank}, "
+            f"layer={layer_id}): SGLANG_ERGO_GPU_EXPERT_LAYERS must be "
+            f"nonnegative; got {num_gpu_layers}."
+        )
+    return layer_id - config.num_dense_blocks >= num_gpu_layers
+
+
+def _validate_host_backed_experts(
+    quant_config: Optional[QuantizationConfig], *, layer_id: int
+) -> None:
+    context = f"Host-backed Ergo experts (rank={get_parallel().moe_ep_rank}, layer={layer_id})"
+    backend = get_moe_runner_backend()
+    if not backend.is_deep_gemm():
+        raise ValueError(
+            f"{context} require --moe-runner-backend deep_gemm so post-load "
+            f"hooks preserve host weight pointers; got {backend.value!r}."
+        )
+    a2a_backend = get_moe_a2a_backend()
+    if a2a_backend.is_megamoe() or a2a_backend.is_flashinfer_megamoe():
+        raise ValueError(
+            f"{context} do not support --moe-a2a-backend {a2a_backend.value!r}."
+        )
+    if quant_config is None:
+        return
+    if isinstance(quant_config, Fp8Config) and quant_config.use_mxfp8:
+        return
+    if isinstance(quant_config, Mxfp4Config):
+        if quant_config.is_checkpoint_mxfp4_serialized:
+            return
+        raise ValueError(
+            f"{context} do not support online MXFP4 quantization, which repacks "
+            "weights onto GPU after loading; use a static pre-quantized MXFP4 "
+            "checkpoint with DeepGEMM instead."
+        )
+    raise ValueError(
+        f"{context} only support BF16, MXFP8, and static MXFP4 checkpoints "
+        f"under DeepGEMM; got {type(quant_config).__name__}."
+    )
+
+
 def _quantizes_experts_on_load(quant_config: Optional[QuantizationConfig]) -> bool:
     """Online MXFP8 under DeepGEMM takes canonical FP8 data and UE8M0 scales
     written slab by slab in `_load_experts` (avoids holding BF16 experts alongside
@@ -859,7 +929,7 @@ def _load_experts(
     Other ranks' experts are never read, which matters for memory-mapped
     checkpoints."""
     param = _expert_stack_params(module)[leaf_name]
-    stack = param.data
+    stack = module.host_expert_weights.get(leaf_name, param.data)
     if not module.quantize_experts_on_load and experts.dtype != param.dtype:
         raise ValueError(
             f"Ergo expert stack {leaf_name} is {experts.dtype}, expected {param.dtype}"
