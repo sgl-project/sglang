@@ -46,6 +46,7 @@ python -m sglang.launch_server \
     --model-path Qwen/Qwen3-8B \
     --tp 8 \
     --load-format dummy \
+    --port 19730 \
     --checkpoint-engine-wait-weights-before-ready
 ```
 
@@ -246,8 +247,8 @@ torchrun --nproc-per-node 8 \
 - `--update-method`: Weight update method (`broadcast`, `p2p`, or `all`)
 - `--checkpoint-path`: Path to model checkpoint directory
 - `--inference-parallel-size`: Number of inference parallel processes
-- `--endpoint`: SGLang server endpoint (default: `http://localhost:19730`)
-- `--admin-api-key`: The server's admin key, required by `/update_weights_from_ipc` (default: `SGLANG_ADMIN_API_KEY`; `examples/checkpoint_engine/update.py` has no default)
+- `--endpoint`: SGLang server endpoint (default: `http://localhost:19730`). The server itself listens on port 30000 unless `--port` is set, so either launch it with `--port 19730` or pass `--endpoint http://<host>:<port>` here.
+- `--admin-api-key`: The server's admin key, required by `/update_weights_from_ipc` (default: `SGLANG_ADMIN_API_KEY`)
 - `--checkpoint-name`: Name for the checkpoint (default: `my-checkpoint-iter-0`)
 - `--save-metas-file`: File to save checkpoint metadata
 - `--load-metas-file`: File to load checkpoint metadata from

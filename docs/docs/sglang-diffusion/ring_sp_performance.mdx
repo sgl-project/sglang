@@ -103,6 +103,7 @@ exchange explicitly:
 sglang serve \
   --model-path Qwen/Qwen-Image \
   --num-gpus 4 \
+  --sp-degree 4 \
   --kv-gather-degree 4 \
   --port 8898
 ```
@@ -118,6 +119,7 @@ sglang serve \
   --model-path Qwen/Qwen-Image \
   --num-gpus 4 \
   --tp-size 2 \
+  --sp-degree 2 \
   --kv-gather-degree 2 \
   --port 8898
 ```
@@ -179,6 +181,7 @@ sglang serve \
   --model-path Lightricks/LTX-2.3 \
   --num-gpus 2 \
   --use-fsdp-inference true \
+  --sp-degree 2 \
   --kv-gather-degree 2 \
   --port 8898
 ```
