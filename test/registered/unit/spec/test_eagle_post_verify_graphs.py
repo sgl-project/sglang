@@ -60,6 +60,7 @@ def _target_worker():
         model_runner=SimpleNamespace(watermark=None),
         random_seed=11,
         device="cpu",
+        sampling_barrier=None,
     )
 
 
@@ -151,9 +152,9 @@ def _round(bs, generator, vocab=VOCAB):
         req_pool_indices=torch.randperm(bs, device="cuda", generator=generator),
         sampling_info=SimpleNamespace(
             facts=SamplingFacts(all_greedy=True),
-            step_penalties=None,
+            penalties=None,
             logit_bias=None,
-            sampling_seed=None,
+            sampling_seeds=None,
             watermark=None,
             temperatures=None,
             top_ks=None,

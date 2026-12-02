@@ -1559,7 +1559,7 @@ mod tests {
             let framed =
                 frame_decode_batch_cols(&bytes(&batch["header"]), &[&bytes(&batch["data"])]);
             let mut events = Vec::new();
-            assert!(for_each_chunk(&framed[1..], |event| events.push(event)).ok);
+            assert!(for_each_chunk(&framed.slice(1..), |event| events.push(event)).ok);
             for event in events {
                 let rid = event.rid.as_str().to_owned();
                 // Never flushed, so the directory is not written.
