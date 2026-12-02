@@ -278,22 +278,18 @@ def custom_all_reduce_rmsnorm(
     weight: torch.Tensor,
     eps: float,
     algo: AllReduceAlgo = AllReduceAlgo.TWO_SHOT_PUSH,
-    partials: torch.Tensor | None = None,
+    block_barrier: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """``residual_out = all_reduce(input) + residual``;
     ``output = rmsnorm(residual_out) * weight``, over the push plane with
     ``algo`` (1shot_push or 2shot_push).
 
-    1shot_push needs ``partials``: a rank-local int64 buffer of at least
-    ``rows * ceil(hidden * itemsize / 16 / 32)`` entries, owned by the caller
-    and used only by this kernel on ``comm``. It needs no initialisation.
+    ``block_barrier`` makes 1shot_push sum a row's squares across the block
+    with ``__syncthreads()`` instead of without a barrier.
 
     :returns: ``(output, residual_out)``
     """
     assert algo.is_push(), algo
-    if partials is None:
-        assert algo == AllReduceAlgo.TWO_SHOT_PUSH, "1shot_push needs partials"
-        partials = torch.empty(0, dtype=torch.int64, device=input.device)
     module = get_all_reduce_rmsnorm_module(input.dtype, comm.world_size)
     output = torch.empty_like(input)
     residual_out = torch.empty_like(residual)
@@ -304,9 +300,9 @@ def custom_all_reduce_rmsnorm(
         weight,
         output,
         residual_out,
-        partials,
         eps,
         algo.algo_name,
+        block_barrier,
     )
     return output, residual_out
 
