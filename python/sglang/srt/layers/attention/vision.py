@@ -83,8 +83,6 @@ if _is_musa:
         return flash_attn_varlen_func(*args, **kwargs)
 
 
-if _is_npu:
-    import torch_npu
 if _is_xpu:
     from sgl_kernel.flash_attn import flash_attn_varlen_func
 
