@@ -1,9 +1,9 @@
-"""The fast-image-processor device comes from the processor's own ServerArgs.
+"""Where fast visual preprocessing runs.
 
-Regression: the device decision read the published global ServerArgs, so every
-processor answered with one process-wide device. The encode-server DP workers
-each drive their own GPU, which no process-global value can express — the
-device has to come from what the worker was handed.
+The device comes from the processor's own ServerArgs (regression: it once read
+the published global ServerArgs, so every processor answered with one
+process-wide device, which the encode-server DP workers cannot express), and
+`--mm-preprocessing-device` ranks over the platform default.
 """
 
 import asyncio
@@ -12,8 +12,10 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from transformers import PreTrainedTokenizerFast
+import torch
+from transformers import BaseImageProcessor, PreTrainedTokenizerFast
 
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
 from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
@@ -51,7 +53,15 @@ class _StubProcessor(BaseMultimodalProcessor):
         raise NotImplementedError
 
 
-def _make(**fields):
+class _CpuVideoProcessor(_StubProcessor):
+    video_preprocessing_device = "cpu"
+
+
+class _FastImageProcessor(BaseImageProcessor):
+    pass
+
+
+def _make(cls=_StubProcessor, **fields):
     """Both surfaces, because the device decision reads both.
 
     `base_gpu_id` is the instance's own -- two engines in one process keep
@@ -61,9 +71,23 @@ def _make(**fields):
     """
     server_args = ServerArgs(model_path="dummy", **fields)
     publish(server_args, role="tokenizer")
-    processor = _StubProcessor.__new__(_StubProcessor)
+    processor = cls.__new__(cls)
     processor.server_args = server_args
     return processor
+
+
+def _gpu_platform():
+    return patch.multiple(
+        PLACEMENT,
+        _is_cpu=False,
+        _is_xpu=False,
+        _is_npu=False,
+        platforms=SimpleNamespace(
+            current_platform=SimpleNamespace(
+                is_cuda_alike=lambda: True, device_type="cuda"
+            )
+        ),
+    )
 
 
 class TestFastImageProcessorDevice(CustomTestCase):
@@ -89,6 +113,148 @@ class TestFastImageProcessorDevice(CustomTestCase):
     def test_rl_on_policy_target_forces_cpu(self):
         processor = _make(base_gpu_id=3, rl_on_policy_target="fsdp")
         self.assertEqual(self._device(processor), "cpu")
+
+    def test_explicit_setting_ranks_over_the_platform(self):
+        for setting, platform, expected in (
+            ("cpu", {}, "cpu"),
+            ("cpu", {"_is_xpu": True}, "cpu"),
+            ("cuda", {}, "cuda:3"),
+            ("auto", {"_is_xpu": True}, "xpu"),
+        ):
+            with self.subTest(setting=setting, platform=platform):
+                processor = _make(base_gpu_id=3, mm_preprocessing_device=setting)
+                self.assertEqual(self._device(processor, **platform), expected)
+
+    def test_invalid_setting_is_rejected(self):
+        from sglang.srt.arg_groups.validation_hook import (
+            validate_mm_preprocessing_device,
+        )
+
+        for bad in ("cpuu", "gpu", ""):
+            with self.subTest(setting=bad):
+                cfg = SimpleNamespace(mm_preprocessing_device=bad, device="cuda")
+                with self.assertRaisesRegex(ValueError, "mm-preprocessing-device"):
+                    validate_mm_preprocessing_device(cfg)
+        with self.assertRaisesRegex(ValueError, "requires --device=cuda"):
+            validate_mm_preprocessing_device(
+                SimpleNamespace(mm_preprocessing_device="cuda", device="cpu")
+            )
+
+    def test_setting_changes_the_artifact_fingerprint(self):
+        """Artifacts preprocessed on CPU and GPU may differ numerically, so a
+        cache must not serve one for the other."""
+        from sglang.srt.multimodal.cache.identity import build_processor_fingerprint
+
+        fingerprints = []
+        for setting in ("auto", "cpu", "auto"):
+            processor = _make(mm_preprocessing_device=setting)
+            processor._processor = _Processor()
+            # A model without GPU decode can still preprocess on CPU or GPU.
+            processor.gpu_image_decode = False
+            processor.image_processor_backend = "torchvision"
+            processor._feature_transport = MultimodalFeatureTransport(
+                "cpu", base_gpu_id=0, skip_mm_pool=True
+            )
+            processor.image_config = {}
+            processor.video_config = {}
+            processor.audio_config = {}
+            fingerprints.append(
+                build_processor_fingerprint(
+                    processor, SimpleNamespace(to_dict=lambda: {"model_type": "vlm"})
+                )
+            )
+        self.assertNotEqual(fingerprints[0], fingerprints[1])
+        self.assertEqual(fingerprints[0], fingerprints[2])
+
+    def test_ernie_follows_the_setting_and_the_worker_gpu(self):
+        """ERNIE passed a hardcoded `cuda`, ignoring both CPU placement and
+        the worker's own GPU ordinal."""
+        from sglang.srt.multimodal.processors.ernie45_vl import (
+            Ernie4_5_VLImageProcessor,
+        )
+
+        calls = []
+        pixels = torch.arange(24, dtype=torch.float32).reshape(2, 12)
+
+        class Processor:
+            image_processor = _FastImageProcessor()
+
+            def __call__(self, **kwargs):
+                calls.append(kwargs.get("device"))
+                return {"images": pixels.clone(), "grid_thw": torch.tensor([[1, 1, 2]])}
+
+        for setting, expected in (("cpu", "cpu"), ("auto", "cuda:3")):
+            with self.subTest(setting=setting):
+                processor = _make(
+                    Ernie4_5_VLImageProcessor,
+                    base_gpu_id=3,
+                    mm_preprocessing_device=setting,
+                )
+                processor._processor = Processor()
+                processor._tokenizer = None
+                processor.disable_fast_image_processor = False
+                processor.image_config = {}
+                processor._feature_transport = MultimodalFeatureTransport(
+                    "cpu", base_gpu_id=3, skip_mm_pool=True
+                )
+                processor.FEATURE_NAMES = ["pixel_values", "pixel_values_videos"]
+                processor.image_processor = SimpleNamespace(
+                    image_mean=[0.5] * 3, image_std=[0.25] * 3, rescale_factor=1 / 255
+                )
+                processor.hf_config = SimpleNamespace(
+                    dtype=torch.float32, vision_config=SimpleNamespace(patch_size=2)
+                )
+                with _gpu_platform():
+                    result = processor.process_mm_data("t", images=["image"])
+                self.assertEqual(calls[-1], expected)
+                torch.testing.assert_close(
+                    result["pixel_values"], (pixels / 255 - 0.5) / 0.25
+                )
+
+
+class TestPreprocessingCompetesWithTheScheduler(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+
+    def test_worker_count_follows_the_setting(self):
+        """CPU preprocessing does not contend for the serving GPU, so it keeps
+        the second worker that the GPU path gives up."""
+        for setting, competes, workers in (
+            ("auto", True, 1),
+            ("cuda", True, 1),
+            ("cpu", False, 2),
+        ):
+            with self.subTest(setting=setting):
+                processor = _make(base_gpu_id=0, mm_preprocessing_device=setting)
+                processor.disable_fast_image_processor = False
+                processor._processor = SimpleNamespace(
+                    image_processor=_FastImageProcessor()
+                )
+                with _gpu_platform():
+                    self.assertEqual(
+                        processor._preprocessing_competes_with_the_scheduler(),
+                        competes,
+                    )
+                    self.assertEqual(
+                        processor._resolve_auto_mm_processor_worker_num(), workers
+                    )
+
+
+class TestGpuImageDecode(CustomTestCase):
+    def test_load_single_item_uses_the_given_decode_mode(self):
+        image = SimpleNamespace(mode="RGB", load=lambda: None)
+        with patch(
+            "sglang.srt.multimodal.multimodal_processor_mixin.load_image",
+            return_value=(image, None),
+        ) as load_image:
+            _StubProcessor._load_single_item(
+                "data", Modality.IMAGE, gpu_image_decode=False
+            )
+            _StubProcessor._load_single_item("data", Modality.IMAGE)
+        self.assertEqual(
+            [call.args[1] for call in load_image.call_args_list], [False, True]
+        )
 
 
 class TestTokenSpaceDevices(CustomTestCase):
@@ -215,15 +381,7 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
 
-    def _processor(self, *, transport="cpu", precompute_hash=False):
-        processor = _make(base_gpu_id=0)
-        processor._feature_transport = MultimodalFeatureTransport(
-            transport, base_gpu_id=0, skip_mm_pool=True
-        )
-        processor.precompute_hash_before_cpu_transfer = precompute_hash
-        return processor
-
-    def test_processor_call_uses_private_pool_until_cpu_copy_finishes(self):
+    def _events(self, cls=_StubProcessor, *, images=None, videos=None, **fields):
         class ImageProcessor:
             pass
 
@@ -242,7 +400,11 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
                 return {"pixel_values": feature}
 
         events = []
-        processor = self._processor()
+        processor = _make(cls, base_gpu_id=0, **fields)
+        processor._feature_transport = MultimodalFeatureTransport(
+            "cpu", base_gpu_id=0, skip_mm_pool=True
+        )
+        processor.precompute_hash_before_cpu_transfer = False
         processor._processor = Processor()
         processor._tokenizer = processor._processor.tokenizer
         processor._tokenizer_auto_adds_specials = False
@@ -260,29 +422,34 @@ class TestFastImageProcessorMemoryPool(CustomTestCase):
                 events.append("exit")
 
         with (
-            patch.multiple(
-                PLACEMENT,
-                _is_cpu=False,
-                _is_xpu=False,
-                _is_npu=False,
-                platforms=SimpleNamespace(
-                    current_platform=SimpleNamespace(
-                        is_cuda_alike=lambda: True,
-                        device_type="cuda",
-                    )
-                ),
-            ),
+            _gpu_platform(),
             patch(f"{BASE}.BaseImageProcessor", ImageProcessor),
             patch(f"{BASE}.torch.cuda.device", return_value=nullcontext()),
             patch(f"{BASE}.torch.cuda.MemPool", return_value="pool"),
             patch(f"{BASE}.torch.cuda.use_mem_pool", return_value=PoolContext()),
             patch(f"{BASE}.torch.Tensor", Feature),
         ):
-            processor.process_mm_data("test", images=["image"])
+            processor.process_mm_data("test", images=images, videos=videos)
+        return events
 
+    def test_processor_call_uses_private_pool_until_cpu_copy_finishes(self):
         self.assertEqual(
-            events,
+            self._events(images=["image"]),
             ["enter", ("call", "cuda:0"), ("copy", "cpu"), "exit"],
+        )
+
+    def test_cpu_setting_reaches_the_call_and_skips_the_pool(self):
+        self.assertEqual(
+            self._events(images=["image"], mm_preprocessing_device="cpu"),
+            [("call", "cpu"), ("copy", "cpu")],
+        )
+
+    def test_cpu_video_override_does_not_enter_a_cuda_pool(self):
+        """The pool followed the image default, so a call that a model moved
+        to CPU for video still opened a private pool on the serving GPU."""
+        self.assertEqual(
+            self._events(_CpuVideoProcessor, videos=["video"]),
+            [("call", "cpu"), ("copy", "cpu")],
         )
 
 

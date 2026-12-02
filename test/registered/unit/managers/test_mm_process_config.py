@@ -37,6 +37,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
         mm_processor_worker_num=0,
         mm_io_worker_num=0,
         image_processor=None,
+        mm_preprocessing_device="auto",
     ):
         """Create a BaseMultimodalProcessor via the real __init__ with mocked deps."""
         from sglang.srt.multimodal.processors.base_processor import (
@@ -52,6 +53,7 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
             tokenizer_worker_num=1,
             trust_mm_content_hashes=False,
             media_url_max_file_size_mb=64,
+            mm_preprocessing_device=mm_preprocessing_device,
         )
         override.install()
         self.addCleanup(override.restore)
@@ -125,6 +127,21 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
             )
         self.assertEqual(proc.mm_processor_worker_num, 1)
         self.assertIsNone(proc.mm_processor_executor)
+
+    def test_cpu_preprocessing_decodes_on_cpu_and_keeps_two_workers(self):
+        """nvJPEG would allocate on the GPU that CPU preprocessing keeps free,
+        and CPU work no longer contends with the scheduler for that GPU."""
+        from transformers import BaseImageProcessor
+
+        with self._patch_platform(cuda_alike=True, device_type="cuda"):
+            proc = self._make_processor(
+                {},
+                image_processor=MagicMock(spec=BaseImageProcessor),
+                mm_preprocessing_device="cpu",
+            )
+        self.assertTrue(type(proc).gpu_image_decode)
+        self.assertIs(proc.gpu_image_decode, False)
+        self.assertEqual(proc.mm_processor_worker_num, 2)
 
 
 class TestStreamOrderedMmFeaturePool(CustomTestCase):
