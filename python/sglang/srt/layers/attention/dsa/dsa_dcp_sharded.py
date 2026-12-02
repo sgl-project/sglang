@@ -260,6 +260,8 @@ class DcpTopKMerge:
         page_table: torch.Tensor,
         out_slots: torch.Tensor,
         span: int,
+        *,
+        out_len: Optional[torch.Tensor] = None,
     ) -> None:
         dcp_topk_merge(
             candidates,
@@ -275,6 +277,7 @@ class DcpTopKMerge:
             dcp_rank=self.dcp_rank,
             span=span,
             cand_k=self.cand_k,
+            out_len=out_len,
         )
 
 
@@ -517,6 +520,13 @@ def dcp_local_topk(
     if _FUSED_TOPK is not None and 0 < rows and _FUSED_TOPK.usable(rows):
         slots = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
         return _FUSED_TOPK(logits, local_lens, global_lens, page_table, slots, out_len)
+    merge = _TOPK_MERGE
+    if rows and merge is not None and merge.usable(rows):
+        slots = torch.empty((rows, topk), dtype=torch.int32, device=logits.device)
+        candidates = _local_candidates(logits, local_lens, topk)
+        span = page_size * get_parallel().attn_dcp_size
+        merge(candidates, global_lens.int(), page_table, slots, span, out_len=out_len)
+        return slots
     slots = dcp_global_topk(
         logits, local_lens, global_lens, page_table, topk, page_size, plan
     )

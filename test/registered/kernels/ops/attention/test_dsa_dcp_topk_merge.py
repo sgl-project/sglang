@@ -80,7 +80,7 @@ def _rows(kind: str, seed: int) -> list[torch.Tensor]:
         x[torch.randperm(x.numel(), generator=g)[:1000]] = 1.0
         return [x]
     if kind == "short":
-        lengths = [1, 3, 7, 9, 300, 2047, 2048, 2049, 2055, 3000, 5000]
+        lengths = [0, 1, 3, 7, 9, 300, 2047, 2048, 2049, 2055, 3000, 5000]
         return [torch.randn(n, generator=g) for n in lengths]
     raise ValueError(kind)
 
@@ -130,6 +130,10 @@ class _Case:
             .to(device)
         )
 
+        if kind == "short":
+            self.page_table[1::3, ::2] = -1
+            self.page_table[2, 0] = 0
+
         self.expect, self.expect_local = [], []
         for i, x in enumerate(glob):
             local_pos = torch.arange(x.numel())[rank::world]
@@ -149,6 +153,8 @@ class _Case:
             (self.rows, TOPK, 2), dtype=torch.int32, device=device
         )
         self.out = torch.empty((self.rows, TOPK), dtype=torch.int32, device=device)
+        self.out_local = torch.empty_like(self.out)
+        self.out_len = torch.empty((self.rows,), dtype=torch.int32, device=device)
 
     def run(self, merge: DcpTopKMerge, world: int, rank: int, span: int) -> None:
         topk_transform_candidates_v2(
@@ -159,9 +165,11 @@ class _Case:
             dcp_rank=rank,
             deterministic=True,
         )
-        merge(self.candidates, self.global_lens, self.page_table, self.out, span)
+        inputs = (self.candidates, self.global_lens, self.page_table)
+        merge(*inputs, self.out, span)
+        merge(*inputs, self.out_local, span, out_len=self.out_len)
 
-    def failures(self, rank: int) -> list[str]:
+    def failures(self, rank: int, world: int) -> list[str]:
         bad = []
         for i in range(self.rows):
             got_local = self.candidates[i, :, 1]
@@ -172,6 +180,16 @@ class _Case:
                 bad.append(f"rank {rank} row {i}: merged slots differ")
             if not bool((self.out[i, n:] == -1).all()):
                 bad.append(f"rank {rank} row {i}: padding is not -1")
+            wide = self.out[i]
+            keep = (wide >= 0) & (wide % world == rank)
+            expected_local = wide[keep] // world
+            count = expected_local.numel()
+            if not torch.equal(self.out_local[i, :count], expected_local):
+                bad.append(f"rank {rank} row {i}: localized slots differ")
+            if self.out_len[i].item() != count:
+                bad.append(f"rank {rank} row {i}: localized length differs")
+            if not bool((self.out_local[i, count:] == -1).all()):
+                bad.append(f"rank {rank} row {i}: localized padding is not -1")
         return bad
 
 
@@ -193,7 +211,7 @@ def test_dcp_topk_merge(kind: str) -> None:
     for case in cases:
         case.run(merge, world, rank, span)
         torch.cuda.synchronize()
-        bad = case.failures(rank)
+        bad = case.failures(rank, world)
         assert _all_ranks_ok(not bad), bad or "failed on another rank"
         fell_back = merge.fallback[: case.rows].tolist()
         if kind.startswith("periodic"):
@@ -209,7 +227,7 @@ def test_dcp_topk_merge(kind: str) -> None:
         for _ in range(REPLAYS_PER_CHECK):
             graph.replay()
         torch.cuda.synchronize()
-        bad = [msg for case in cases for msg in case.failures(rank)]
+        bad = [msg for case in cases for msg in case.failures(rank, world)]
         assert _all_ranks_ok(not bad), bad or "failed on another rank"
 
 
