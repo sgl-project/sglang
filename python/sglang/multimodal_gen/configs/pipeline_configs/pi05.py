@@ -71,7 +71,7 @@ class Pi05PipelineConfig(PipelineConfig):
     parallel_layout_version: str = "pi05-split-prefix-action-v1"
 
     skip_unused_lm_head: bool = True
-    # Online W8A8 INT8 projections (sm80+), applied after BF16 weights load; lossy.
+    # Online W8A8 INT8 projections (SM8x or SM90), applied after BF16 weights load; lossy.
     # Components: "paligemma", "action_expert", "vision", "projector". Empty keeps BF16.
     int8_components: list[str] = field(default_factory=list)
     materialize_dtype: str = "bf16"

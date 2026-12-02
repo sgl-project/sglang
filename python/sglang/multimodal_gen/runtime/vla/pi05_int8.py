@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Online W8A8 INT8 projections for Pi0.5 on sm80+ (Ampere has no FP8 tensor cores).
+"""Online W8A8 INT8 projections for Pi0.5 on SM8x and SM90.
 
 Weights are quantized symmetrically per output channel after the BF16 checkpoint is loaded; activations are
 quantized per token at runtime. Both scales are applied in the INT8 GEMM epilogue, so no calibration data or
@@ -20,7 +20,7 @@ def int8_supported(device: torch.device) -> bool:
     return (
         device.type == "cuda"
         and torch.version.cuda is not None
-        and torch.cuda.get_device_capability(device) >= (8, 0)
+        and (8, 0) <= torch.cuda.get_device_capability(device) <= (9, 0)
     )
 
 

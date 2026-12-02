@@ -20,6 +20,7 @@ from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
     INT8_COMPONENTS,
     Pi05Int8Linear,
+    int8_supported,
     quantize_projections_int8,
 )
 from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import (
@@ -31,7 +32,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
 
 def tiny_core():
@@ -83,8 +84,8 @@ def tiny_core():
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0),
-    "needs sm80+",
+    torch.cuda.is_available() and int8_supported(torch.device("cuda")),
+    "needs the BF16-output INT8 kernel on SM8x or SM90",
 )
 class TestPi05Int8CUDA(CustomTestCase):
     @classmethod

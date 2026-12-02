@@ -252,11 +252,16 @@ class Pi05PolicyModel(nn.Module):
     ) -> list[str]:
         if not config.int8_components:
             return []
+        from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
+            int8_supported,
+            quantize_projections_int8,
+        )
+
         if self._fp8_projection_names:
             raise ValueError(
                 "Pi0.5 INT8 cannot be combined with a ModelOpt FP8 checkpoint"
             )
-        if not self._supports_resident_quantization(
+        if not int8_supported(device) or not self._supports_resident_quantization(
             config=config,
             device=device,
             dtype=dtype,
@@ -264,11 +269,8 @@ class Pi05PolicyModel(nn.Module):
             min_capability=(8, 0),
         ):
             raise ValueError(
-                "Pi0.5 INT8 requires single-GPU resident BF16 inference on sm80+"
+                "Pi0.5 INT8 requires single-GPU resident BF16 inference on SM8x or SM90"
             )
-        from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
-            quantize_projections_int8,
-        )
 
         names = quantize_projections_int8(self.core_model, config.int8_components)
         torch.cuda.empty_cache()
