@@ -209,7 +209,7 @@ def _ragged_verify_window_kernel(
         mask=mask,
         other=0,
     )
-    # Avoid BiSheng's i1/i8 predicate mismatch when selecting int64 tokens.
+    # Avoid i1/i8 predicate mismatch when selecting int64 tokens.
     is_anchor = (within == 0).to(tl.int64)
     verify_id = is_anchor * anchor.to(tl.int64) + (1 - is_anchor) * draft.to(tl.int64)
     tl.store(positions_ptr + offs, tl.where(valid, prefix + within, 0), mask=mask)

@@ -1962,7 +1962,41 @@ class LowRatioCompressAscendBackendMixin:
     # (ori 544B, cmp 320B).
 
     @staticmethod
+    def _dsv41_ragged_live_mask(
+        layout,
+        *,
+        num_tokens: int,
+        raw_bs: int,
+        out_cache_loc: torch.Tensor,
+        device: torch.device,
+        is_idle: bool = False,
+        live_seq_lens: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if is_idle or raw_bs <= 0 or num_tokens <= 0:
+            return torch.zeros(num_tokens, dtype=torch.bool, device=device)
+
+        request_rows = ragged_verify_token_rows(layout, num_tokens).to(device=device)
+        raw_out_loc = out_cache_loc.reshape(-1)
+        if raw_out_loc.numel() == num_tokens:
+            out_loc = raw_out_loc
+        else:
+            out_loc = raw_out_loc.new_zeros(num_tokens)
+            if raw_out_loc.numel() > 0:
+                m = min(int(raw_out_loc.numel()), num_tokens)
+                out_loc[:m] = raw_out_loc[:m]
+
+        mask = (request_rows < int(raw_bs)) & (out_loc.to(device=device) > 0)
+        if live_seq_lens is not None:
+            per_req = live_seq_lens.reshape(-1).to(device=device) > 0
+            if per_req.numel() == 0:
+                return torch.zeros(num_tokens, dtype=torch.bool, device=device)
+            safe_rows = request_rows.clamp(min=0, max=per_req.numel() - 1)
+            mask = mask & per_req[safe_rows]
+        return mask
+
+    @classmethod
     def _dsv41_live_row_mask(
+        cls,
         forward_batch: ForwardBatch,
         t: int,
         final_kv_lens_cpu: Optional[torch.Tensor] = None,
@@ -1981,28 +2015,22 @@ class LowRatioCompressAscendBackendMixin:
         seq_lens = getattr(forward_batch, "seq_lens", None)
         if seq_lens is None:
             return None
-
         seq_lens = seq_lens.reshape(-1)
         n = int(seq_lens.numel())
         mode = getattr(forward_batch, "forward_mode", None)
         layout = getattr(forward_batch, "ragged_verify_layout", None)
 
         if layout is not None and mode is not None and mode.is_target_verify():
-            raw_num_requests = int(layout.bs)
-
-            if raw_num_requests == 0:
-                return torch.zeros(t, dtype=torch.bool, device=seq_lens.device)
-
-            request_rows = ragged_verify_token_rows(layout, t).to(
-                device=seq_lens.device
-            )  # (num_token, )
-
-            valid_request = request_rows < raw_num_requests
-
-            out_loc = forward_batch.out_cache_loc.reshape(-1)
-            valid_cache_loc = out_loc > 0
-
-            return valid_request & valid_cache_loc
+            actual_mode = getattr(forward_batch, "actual_forward_mode", None)
+            return cls._dsv41_ragged_live_mask(
+                layout,
+                num_tokens=t,
+                raw_bs=int(layout.bs),
+                out_cache_loc=forward_batch.out_cache_loc,
+                device=seq_lens.device,
+                is_idle=actual_mode is not None and actual_mode.is_idle(),
+                live_seq_lens=seq_lens,
+            )
 
         if n == t:
             return seq_lens > 0
@@ -3028,10 +3056,9 @@ class DeepseekV4AscendAttnBackend(
     def _validate_spec_support(self, spec_algorithm) -> None:
         """The gate for every speculative-decoding constraint of this backend.
 
-        DeepSeek-V4.1 (ratios 1/2) runs DSpark on the STATIC verify layout only.
-        Its low-ratio rows assume the STATIC request-major rectangle, so another
-        spec algorithm, or a ragged mode (CAP_ACCEPT / COMPACT), would scatter
-        this step's compressed rows to stale slots; both are rejected at startup.
+        DeepSeek-V4.1 (ratios 1/2) supports DSpark with STATIC and COMPACT verify
+        layouts on Ascend A3 and A5. Other speculative algorithms and verify
+        modes (including CAP_ACCEPT) are rejected at startup.
         The generation is read from ``_dsv4_is_v41_model`` rather than the ratio
         list, which a draft worker empties.
 
@@ -3727,17 +3754,19 @@ class DeepseekV4AscendAttnBackend(
             else 1
         )
         ragged_layout = self._dspark_ragged_verify_layout(forward_batch)
+        raw_ragged_layout = (
+            forward_batch.ragged_verify_layout if ragged_layout is not None else None
+        )
         verify_lens = None
-        verify_lens_cpu = None
         effective_verify_lens_cpu = None
-        if ragged_layout is not None:
-            verify_lens = ragged_layout.verify_lens.to(device=device, dtype=torch.int32)
-            # Correctness-first host mirror for compressor position planning.
-            # The graph-owned Q indptr remains device-side and is refreshed
-            # without reallocating. This mirror can later be replaced by an
-            # NPU metadata kernel without changing the captured interface.
 
-            verify_lens_cpu = verify_lens if mirrorless else verify_lens.cpu()
+        def _unpadded_device_verify_lens() -> torch.Tensor:
+            out = torch.zeros(bs, dtype=torch.int32, device=device)
+            raw_v = raw_ragged_layout.verify_lens.to(device=device, dtype=torch.int32)
+            n_real = min(raw_bs, int(raw_v.numel()))
+            if n_real > 0:
+                out[:n_real] = raw_v[:n_real]
+            return out
 
         is_idle_replay = runtime_mode.is_idle()
         if mirrorless:
@@ -3752,9 +3781,11 @@ class DeepseekV4AscendAttnBackend(
                 live_seq_lens_cpu = torch.zeros_like(raw_seq_lens)
                 live_seq_lens_cpu[:raw_bs] = raw_seq_lens[:raw_bs]
                 if ragged_layout is not None:
-                    effective_verify_lens_cpu = verify_lens_cpu.clone()
-                    effective_verify_lens_cpu[raw_bs:].zero_()
-                    final_seq_lens_cpu = live_seq_lens_cpu + effective_verify_lens_cpu
+                    verify_lens = _unpadded_device_verify_lens()
+                    effective_verify_lens_cpu = verify_lens
+                    final_seq_lens_cpu = live_seq_lens_cpu + verify_lens.to(
+                        live_seq_lens_cpu.dtype
+                    )
                 else:
                     final_seq_lens_cpu = live_seq_lens_cpu + int(tokens_per_bs)
             else:
@@ -3804,14 +3835,24 @@ class DeepseekV4AscendAttnBackend(
                             )
 
                     if ragged_layout is not None:
+                        final_seq_lens_cpu = raw_seq_lens_cpu.clone()
+                        final_seq_lens_cpu[raw_bs:].zero_()
+                        if explicit_live_cpu is not None:
+                            effective_verify_lens_cpu = (
+                                final_seq_lens_cpu - live_seq_lens_cpu
+                            ).clamp(min=0)
+                            verify_lens = effective_verify_lens_cpu.to(
+                                device=device, dtype=torch.int32
+                            )
+                        else:
+                            verify_lens = _unpadded_device_verify_lens()
+                            effective_verify_lens_cpu = verify_lens.cpu()
+                            live_seq_lens_cpu = (
+                                final_seq_lens_cpu - effective_verify_lens_cpu
+                            ).clamp(min=0)
                         # Query rows beyond raw_bs are graph-tier ghosts. Keep their
                         # Q indptr geometry intact, but do not allocate/write target
                         # compressor state for them.
-                        effective_verify_lens_cpu = verify_lens_cpu.clone()
-                        effective_verify_lens_cpu[raw_bs:].zero_()
-                        final_seq_lens_cpu = (
-                            live_seq_lens_cpu + effective_verify_lens_cpu
-                        )
                 else:
                     # EAGLE and the other uniform verify callers keep
                     # seq_lens_cpu at the committed/live prefix length.
@@ -3942,27 +3983,15 @@ class DeepseekV4AscendAttnBackend(
             if ctx.graph_mode.is_target_verify():
                 layout = ctx.ragged_layout
                 if layout is not None:
-                    if ctx.is_idle_replay or ctx.raw_bs == 0:
-                        mask = torch.zeros_like(mask_buf)
-                    else:
-                        n = int(layout.graph_num_tokens)
-                        request_rows = ragged_verify_token_rows(layout, n)
-                        valid_request = request_rows < int(ctx.raw_bs)
-                        safe_request_rows = request_rows.clamp(max=int(ctx.bs) - 1)
-                        per_req = ctx.live_seq_lens[: ctx.bs] > 0
-
-                        raw_out_loc = ctx.forward_batch.out_cache_loc.reshape(-1)
-                        if raw_out_loc.numel() == n:
-                            out_loc = raw_out_loc
-                        else:
-                            out_loc = raw_out_loc.new_zeros(n)
-                            if raw_out_loc.numel() > 0:
-                                m = min(int(raw_out_loc.numel()), n)
-                                out_loc[:m] = raw_out_loc[:m]
-
-                        mask = (
-                            valid_request & per_req[safe_request_rows] & (out_loc > 0)
-                        )
+                    mask = self._dsv41_ragged_live_mask(
+                        layout,
+                        num_tokens=int(layout.graph_num_tokens),
+                        raw_bs=int(ctx.raw_bs),
+                        out_cache_loc=ctx.forward_batch.out_cache_loc,
+                        device=ctx.device,
+                        is_idle=ctx.is_idle_replay,
+                        live_seq_lens=ctx.live_seq_lens[: ctx.bs],
+                    )
 
                 else:
                     per_req = ctx.final_seq_lens_cpu.reshape(-1)[: ctx.bs].to(
