@@ -767,8 +767,8 @@ pub(super) fn completion_logprobs(extras: Option<&ChunkExtras>, include_input: b
         );
         append_top_logprobs(
             &mut result,
-            &extras.in_top_val,
-            &extras.in_top_idx,
+            |j| extras.in_top_val.get(j),
+            |j| extras.in_top_idx.get(j),
             &extras.in_top_lens,
             &extras.in_top_txt,
         );
@@ -781,8 +781,8 @@ pub(super) fn completion_logprobs(extras: Option<&ChunkExtras>, include_input: b
     );
     append_top_logprobs(
         &mut result,
-        &extras.out_top_val,
-        &extras.out_top_idx,
+        |j| extras.out_top_val.get(j).copied(),
+        |j| extras.out_top_idx.get(j).copied(),
         &extras.out_top_lens,
         &extras.out_top_txt,
     );
@@ -806,10 +806,11 @@ fn append_selected_logprobs(result: &mut Logprobs, values: &[f32], ids: &[i32], 
     }
 }
 
+/// `value(j)` and `id(j)` read entry `j` of the ragged rows `lens` describes.
 fn append_top_logprobs(
     result: &mut Logprobs,
-    values: &[f32],
-    ids: &[i32],
+    value: impl Fn(usize) -> Option<f32>,
+    id: impl Fn(usize) -> Option<i32>,
     lens: &[u32],
     texts: &[String],
 ) {
@@ -822,7 +823,7 @@ fn append_top_logprobs(
         }
         let mut top = BTreeMap::new();
         for index in offset..offset.saturating_add(len) {
-            let (Some(&value), Some(&id)) = (values.get(index), ids.get(index)) else {
+            let (Some(value), Some(id)) = (value(index), id(index)) else {
                 continue;
             };
             top.insert(
