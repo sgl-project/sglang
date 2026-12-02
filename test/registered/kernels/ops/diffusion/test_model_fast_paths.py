@@ -1545,6 +1545,30 @@ def test_qwen_vae_decoder_install_is_gated_and_close() -> None:
 
 
 @torch.no_grad()
+def test_flux2_decoder_conv_keeps_hooks_and_gradients():
+    from diffusers.models.resnet import ResnetBlock2D
+
+    gate = vae_opt.VaeFastPathGate()
+    block = ResnetBlock2D(in_channels=32, out_channels=64, temb_channels=None)
+    block = block.to("cuda", torch.bfloat16, memory_format=torch.channels_last).eval()
+    vae_opt._install_norm_silu(block, ResnetBlock2D, gate, vectorize_conv_bias=True)
+    conv = block.conv1
+    x = torch.randn(1, 32, 13, 17, device="cuda", dtype=torch.bfloat16).contiguous(
+        memory_format=torch.channels_last
+    )
+    original = nn.Conv2d.forward(conv, x)
+    assert torch.equal(conv(x), original)
+    gate.enabled = True
+    reference = F.conv2d(x, conv.weight, padding=1) + conv.bias.view(1, -1, 1, 1)
+    with conv.register_forward_hook(lambda module, args, output: output.neg()):
+        assert torch.equal(conv(x), reference.neg())
+    with torch.enable_grad():
+        grad_input = torch.autograd.grad(conv(x.requires_grad_()).sum(), x)[0]
+        reference_grad = torch.autograd.grad(nn.Conv2d.forward(conv, x).sum(), x)[0]
+        assert torch.equal(grad_input, reference_grad)
+
+
+@torch.no_grad()
 def test_flux2_vae_fast_path():
     torch.manual_seed(0)
     gate = vae_opt.VaeFastPathGate()
