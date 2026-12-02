@@ -1753,6 +1753,53 @@ class ServingChatTestCase(CustomTestCase):
 
         self.assertTrue(processed.require_reasoning)
 
+    def test_gpt_oss_forced_tool_call_grammar_covers_the_analysis_channel(self):
+        """With --reasoning-parser gpt-oss, a required or named tool call must
+        still be reachable after the analysis channel, not only the <|call|> stop."""
+        self.template_manager.reasoning_config = ReasoningToggleConfig(
+            special_case="always"
+        )
+        self.chat.is_gpt_oss = True
+        self.chat.reasoning_parser = "gpt-oss"
+        self.chat.tool_call_parser = "gpt-oss"
+        self.chat._reasoning_detector = ReasoningParser(
+            model_type="gpt-oss", stream_reasoning=False
+        ).detector
+        call = (
+            "<|channel|>commentary to=functions.get_weather<|constrain|>json"
+            '<|message|>{"city": "Paris"}<|call|>'
+        )
+        named = {"type": "function", "function": {"name": "get_weather"}}
+        for tool_choice in ("required", named):
+            with self.subTest(tool_choice=tool_choice):
+                adapted, _ = self._convert_rendered_as(
+                    "<|start|>assistant",
+                    tools=[_WEATHER_TOOL],
+                    tool_choice=tool_choice,
+                )
+                params = adapted.sampling_params
+                self.assertTrue(
+                    get_request_reasoning_in_grammar(params.get("custom_params"))
+                )
+                grammar = Grammar.from_structural_tag(params["structural_tag"])
+                analysis = "<|channel|>analysis<|message|>Plan<|end|>"
+                self.assertTrue(
+                    _is_grammar_accept_string(
+                        grammar, analysis + "<|start|>assistant" + call
+                    )
+                )
+                self.assertTrue(_is_grammar_accept_string(grammar, call))
+
+        # tool_choice=auto installs no forced-call grammar to start early.
+        adapted, _ = self._convert_rendered_as(
+            "<|start|>assistant", tools=[_WEATHER_TOOL]
+        )
+        self.assertFalse(
+            get_request_reasoning_in_grammar(
+                adapted.sampling_params.get("custom_params")
+            )
+        )
+
     def test_default_chat_template_kwargs_overridden_per_request(self):
         self.template_manager.chat_template_name = None
         self.template_manager.jinja_template_content_format = "string"

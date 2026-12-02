@@ -2632,6 +2632,9 @@ class MessageProcessingResult:
         Callable[[], Optional[ToolCallConstraint]]
     ] = None
     uses_response_template: bool = False
+    # The tool-call structural tag also describes the reasoning, so the
+    # grammar applies from the first token instead of after reasoning ends.
+    tool_call_reasoning_in_grammar: bool = False
 
 
 class ToolCallProcessingResult(NamedTuple):

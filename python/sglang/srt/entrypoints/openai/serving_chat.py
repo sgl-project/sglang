@@ -82,6 +82,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolCallProcessingResult,
     ToolChoice,
     TopLogprob,
+    convert_json_schema_to_str,
 )
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
 from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
@@ -1286,6 +1287,15 @@ class OpenAIServingChat(OpenAIServingBase):
         set_request_reasoning_end_token_ids(
             sampling_params, processed_messages.reasoning_end_token_ids
         )
+        tool_call_constraint = processed_messages.tool_call_constraint
+        # Only when the tool-call tag was installed, not dropped for another
+        # output constraint.
+        if processed_messages.tool_call_reasoning_in_grammar:
+            tool_tag = convert_json_schema_to_str(
+                tool_call_constraint[1].model_dump(by_alias=True)
+            )
+            if sampling_params.get("structural_tag") == tool_tag:
+                set_request_reasoning_in_grammar(sampling_params, True)
 
         # Handle single vs multiple requests
         if request.input_ids is not None or self._can_reuse_text_only_prompt_ids(
@@ -1764,6 +1774,13 @@ class OpenAIServingChat(OpenAIServingBase):
         # when --reasoning-parser is configured, so builtin xgrammar
         # tags must describe only the post-reasoning tool-call suffix.
         xgrammar_reasoning = thinking_mode and (self.reasoning_parser is None)
+        # Exception: xgrammar's post-reasoning harmony tag cannot start with
+        # `<|start|>assistant`, so after `<|end|>` a forced call can only stop
+        # on `<|call|>`. The gpt-oss tag must own the analysis channel instead.
+        harmony_tag_reasoning = (
+            self.is_gpt_oss and thinking_mode and self.reasoning_parser is not None
+        )
+        tool_call_reasoning_in_grammar = False
         tool_call_constraint = None
         template_tool_parser = None
 
@@ -1818,7 +1835,12 @@ class OpenAIServingChat(OpenAIServingBase):
                 tool_call_constraint = parser.get_structure_constraint(
                     request.tool_choice,
                     parallel_tool_calls=request.parallel_tool_calls,
-                    thinking_mode=xgrammar_reasoning,
+                    thinking_mode=xgrammar_reasoning or harmony_tag_reasoning,
+                )
+                tool_call_reasoning_in_grammar = (
+                    harmony_tag_reasoning
+                    and tool_call_constraint is not None
+                    and tool_call_constraint[0] == "structural_tag"
                 )
                 if (
                     tool_call_constraint is not None
@@ -1920,6 +1942,7 @@ class OpenAIServingChat(OpenAIServingBase):
             configure_response_template_request(request)
             result.uses_response_template = True
         result.tool_call_constraint = tool_call_constraint
+        result.tool_call_reasoning_in_grammar = tool_call_reasoning_in_grammar
         result.require_reasoning = thinking_mode
         if template_tool_parser is not None and result.uses_response_template:
             self._record_template_tool_call_grammar(
