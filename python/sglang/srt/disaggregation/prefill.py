@@ -24,8 +24,9 @@ import logging
 import time
 from array import array
 from collections import deque
+from contextlib import contextmanager
 from http import HTTPStatus
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Callable, Iterator, List, Optional
 
 import numpy as np
 import torch
@@ -136,6 +137,15 @@ logger = logging.getLogger(__name__)
 # threads reliably win the GIL even when the input socket is empty, and far
 # below the duration of any prefill forward, so it adds no visible latency.
 PREFILL_INPUT_POLL_INTERVAL_S = 0.0001
+
+# Pacing of the normal loop's transfer polls while a forward runs; each pass runs
+# a few CPU collectives. Picked so a finished transfer retires within about 1 ms
+# at a small CPU and GIL cost next to a prefill forward; not tuned further.
+PREFILL_TRANSFER_POLL_INTERVAL_S = 0.001
+
+# While the normal loop launches a forward with transfers in flight, every Nth
+# decoder layer polls them. Arbitrary; a few polls per launch are enough.
+PREFILL_TRANSFER_POLL_LAYER_STRIDE = 8
 
 _is_npu = is_npu()
 
@@ -271,6 +281,69 @@ def _send_waiter(scheduler) -> NetworkTransferWaiter:
     return NetworkTransferWaiter(
         _send_done, (scheduler.attn_tp_cpu_group,), heartbeat=scheduler.feed_watchdog
     )
+
+
+def _decoder_layers(model: torch.nn.Module) -> Optional[torch.nn.ModuleList]:
+    # Model classes differ: a causal LM keeps its decoder stack at
+    # `model.layers`, a multimodal wrapper at `language_model.model.layers`.
+    for owner in (model, getattr(model, "language_model", None)):
+        layers = getattr(getattr(owner, "model", None), "layers", None)
+        if isinstance(layers, torch.nn.ModuleList):
+            return layers
+    return None
+
+
+class _LaunchTimeTransferPolls:
+    """Poll in-flight KV transfers from every Nth decoder layer while the normal
+    loop launches a forward.
+
+    An eager prefill forward keeps the scheduler thread launching kernels for
+    most of its wall time, so a transfer that finishes then would otherwise wait
+    for the launch to return. Every rank of a shard runs the same layers in the
+    same order and activates the polls from the same transfer queue, so the
+    polls' collectives stay rank-synchronous.
+    """
+
+    def __init__(self, *, poll: Callable[[], object]) -> None:
+        self._poll = poll
+        self._active = False
+        self._handles: Optional[list] = None
+
+    def install(self, *, model: torch.nn.Module) -> None:
+        if self._handles is not None:
+            return
+        layers = _decoder_layers(model)
+        stride = PREFILL_TRANSFER_POLL_LAYER_STRIDE
+        self._handles = [
+            layer.register_forward_pre_hook(self._hook)
+            for index, layer in enumerate(layers if layers is not None else ())
+            if index % stride == stride - 1
+        ]
+        logger.info(
+            "PD prefill: polling KV transfers at %d decoder layers while a forward "
+            "launches",
+            len(self._handles),
+        )
+
+    @contextmanager
+    def launching(self, *, transfers_in_flight: bool) -> Iterator[None]:
+        self._active = transfers_in_flight
+        try:
+            yield
+        finally:
+            self._active = False
+
+    def remove(self) -> None:
+        for handle in self._handles or ():
+            handle.remove()
+        self._handles = None
+
+    def _hook(self, module, args) -> None:
+        if not self._active:
+            return
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return
+        self._poll()
 
 
 class PrefillBootstrapQueue:
@@ -952,45 +1025,160 @@ class SchedulerDisaggregationPrefillMixin:
 
     @torch.no_grad()
     def event_loop_normal_disagg_prefill(self: Scheduler) -> None:
-        """A normal scheduler loop for prefill worker in disaggregation mode."""
-        while True:
-            if self.gracefully_exit:
-                break
-            self.increment_scheduler_iterations()
+        """A normal scheduler loop for prefill worker in disaggregation mode.
 
-            # Receive requests
-            self.ingest_requests()
-            if self.pause_state.paused:
-                self._record_scheduler_state_for_paused_engine()
-                continue
-            self.disagg_prefill_bootstrap_queue.move_bootstrapped(self.waiting_queue)
+        Finished KV transfers retire while a forward is launched and while it
+        runs, not only after it, so a request's prefill response goes out as soon
+        as its KV reaches the decode side.
+        """
+        forward_done_status = torch.empty(1, dtype=torch.int32, device="cpu")
+        launch_polls = _LaunchTimeTransferPolls(poll=self.stream_transferred_outputs)
+        try:
+            while True:
+                if self.gracefully_exit:
+                    break
+                self.increment_scheduler_iterations()
 
-            # Get the next batch to run
-            plan = self.get_next_disagg_prefill_batch_to_run(
-                running_batch=self.running_batch, last_batch=self.last_batch
+                # Receive requests
+                self.ingest_requests()
+                if self.pause_state.paused:
+                    self._record_scheduler_state_for_paused_engine()
+                    continue
+                self.disagg_prefill_bootstrap_queue.move_bootstrapped(
+                    self.waiting_queue
+                )
+
+                # Get the next batch to run
+                plan = self.get_next_disagg_prefill_batch_to_run(
+                    running_batch=self.running_batch, last_batch=self.last_batch
+                )
+                self.running_batch = plan.running_batch
+                batch = plan.batch_to_run
+                batch = self.ngram_embedding_manager.prepare_for_forward(
+                    batch, chunked_req=self.chunked_req
+                )
+                self.cur_batch_for_debug = batch
+
+                # Launch the current batch
+                if batch:
+                    if self.enable_staging:
+                        self.maybe_prefetch_staging_for_batch(batch)
+                    # The queue is identical on a shard's ranks, so all of them
+                    # poll at the same layers or none does.
+                    transfers_in_flight = bool(self.disagg_prefill_transfer_queue)
+                    if transfers_in_flight:
+                        launch_polls.install(model=self.tp_worker.model_runner.model)
+                    with launch_polls.launching(
+                        transfers_in_flight=transfers_in_flight
+                    ):
+                        result = self.run_batch(batch)
+                    self._retire_transfers_during_forward(result, forward_done_status)
+                    self.process_batch_result(batch, result)
+                else:
+                    self._sched_idled = True
+                    self.on_idle()
+
+                self.process_disagg_prefill_transfer_queue()
+
+                # Update last_batch
+                self.last_batch = batch
+                self.invariant_checker.run(CheckPhase.BUSY, batch)
+        finally:
+            # A PD role switch leaves this loop and may enter it again.
+            launch_polls.remove()
+
+    def stream_transferred_outputs(self: Scheduler) -> List[Req]:
+        """Finish and stream requests whose transfer succeeded on every rank.
+
+        Runs while a forward is launched, so it frees nothing: the request keeps
+        its pages, metadata buffer and queue slot until the transfer queue's
+        next poll retires it in this step, which then skips its output.
+        """
+        queue = list(self.disagg_prefill_transfer_queue)
+        if not queue:
+            return []
+        polls = poll_and_all_reduce_attn_cp_tp_group(
+            [req.disagg_kv_sender for req in queue],
+            self.attn_cp_cpu_group,
+            self.attn_tp_cpu_group,
+        )
+        done = [
+            req
+            for req, poll in zip(queue, polls)
+            if poll == KVPoll.Success
+            and not req.pending_bootstrap
+            and not req.disagg_output_streamed
+            and not isinstance(req.finished_reason, FINISH_ABORT)
+            # These attach per-request outputs at retirement.
+            and not req.return_logprob
+            and not req.return_routed_experts
+            # Its sampled token finishes it at retirement.
+            and not answered_by_prefill(
+                req,
+                disaggregation_mode=self.disaggregation_mode,
+                transfer_backend=self.transfer_backend,
             )
-            self.running_batch = plan.running_batch
-            batch = plan.batch_to_run
-            batch = self.ngram_embedding_manager.prepare_for_forward(
-                batch, chunked_req=self.chunked_req
-            )
-            self.cur_batch_for_debug = batch
+        ]
+        if not done:
+            return []
+        for req in done:
+            req.finish_outside_step(FINISH_LENGTH(length=0))
+            req.time_stats.set_prefill_kv_transfer_finish_time()
+            req.time_stats.set_completion_time()
+            req.disagg_output_streamed = True
+        # Streaming fills a missing finished_len, which the release reads for the
+        # KV range it frees; the release must see the value from before it.
+        lens_before = [req.finished_len for req in done]
+        try:
+            self.output_streamer.stream_output(done, False, None)
+        finally:
+            for req, finished_len in zip(done, lens_before):
+                req.finished_len = finished_len
+        return done
 
-            # Launch the current batch
-            if batch:
-                if self.enable_staging:
-                    self.maybe_prefetch_staging_for_batch(batch)
-                result = self.run_batch(batch)
-                self.process_batch_result(batch, result)
-            else:
-                self._sched_idled = True
-                self.on_idle()
+    def _forward_done_event(
+        self: Scheduler, result: GenerationBatchResult
+    ) -> Optional[object]:
+        """The event the result processing waits on, or one marking the forward.
 
+        None when the result is not submitted yet (delayed sampling).
+        """
+        if result.delay_sample_func is not None:
+            return None
+        if result.copy_done is not None:
+            return result.copy_done
+        # This event only paces the polls; the result processing keeps its own
+        # synchronization.
+        event = self.device_module.Event()
+        event.record()
+        return event
+
+    def _retire_transfers_during_forward(
+        self: Scheduler,
+        result: GenerationBatchResult,
+        forward_done_status: torch.Tensor,
+    ) -> None:
+        """Poll in-flight KV transfers until the launched forward finishes.
+
+        Each pass first reduces the forward's readiness over the shard, so every
+        rank runs the same transfer polls and leaves on the same pass.
+        """
+        if not self.disagg_prefill_transfer_queue:
+            return
+        parallel = get_parallel()
+        if parallel.attn_dp_enabled and parallel.attn_cp_size > 1:
+            # The transfer poll reduces over attention-CP peers, which sit outside
+            # dp_tp_group under attention DP: they could leave on different passes.
+            return
+        event = self._forward_done_event(result)
+        if event is None:
+            return
+        while self.disagg_prefill_transfer_queue:
+            local_state = 2 if event.query() else 1
+            if self._reduce_result_wait_state(local_state, forward_done_status) == 2:
+                return
             self.process_disagg_prefill_transfer_queue()
-
-            # Update last_batch
-            self.last_batch = batch
-            self.invariant_checker.run(CheckPhase.BUSY, batch)
+            time.sleep(PREFILL_TRANSFER_POLL_INTERVAL_S)
 
     def _supports_result_wait_polling(self: Scheduler) -> bool:
         """Whether the overlap loop can wait for a result without blocking.
@@ -1231,18 +1419,25 @@ class SchedulerDisaggregationPrefillMixin:
         ):
             # 1: copy unfinished; 2: copy finished locally.
             state = 2 if batch_result.copy_done.query() else 1
-        if self.dp_tp_group.world_size > 1:
-            batch_result_completion_status.fill_(state)
-            torch.distributed.all_reduce(
-                batch_result_completion_status,
-                op=torch.distributed.ReduceOp.MIN,
-                group=self.dp_tp_cpu_group,
-            )
-            state = batch_result_completion_status.item()
+        state = self._reduce_result_wait_state(state, batch_result_completion_status)
         if state == 0:
             # Every rank must submit delayed sampling before entering this wait.
             raise RuntimeError("Prefill result copy must be submitted before polling")
         return state == 2
+
+    def _reduce_result_wait_state(
+        self: Scheduler, state: int, status: torch.Tensor
+    ) -> int:
+        """The minimum of a result wait's local state over the shard's ranks."""
+        if self.dp_tp_group.world_size > 1:
+            status.fill_(state)
+            torch.distributed.all_reduce(
+                status,
+                op=torch.distributed.ReduceOp.MIN,
+                group=self.dp_tp_cpu_group,
+            )
+            state = status.item()
+        return state
 
     def process_batch_result_disagg_prefill(
         self: Scheduler,
@@ -1603,9 +1798,11 @@ class SchedulerDisaggregationPrefillMixin:
                 # todo: set Transferring correctly in backend
                 pass
             elif poll == KVPoll.Success:  # transfer done
+                # A launch-time poll may have finished and streamed it already.
+                streamed = req.disagg_output_streamed
                 if req.return_routed_experts:
                     self.batch_result_processor._maybe_collect_routed_experts(req)
-                if not isinstance(req.finished_reason, FINISH_ABORT):
+                if not isinstance(req.finished_reason, FINISH_ABORT) and not streamed:
                     if answered_by_prefill(
                         req,
                         disaggregation_mode=self.disaggregation_mode,
@@ -1620,7 +1817,8 @@ class SchedulerDisaggregationPrefillMixin:
                 # FIXME: clean up req's data in transfer engine
                 req.disagg_kv_sender.clear()
                 done_reqs.append(req)
-                req.time_stats.set_prefill_kv_transfer_finish_time()
+                if not streamed:
+                    req.time_stats.set_prefill_kv_transfer_finish_time()
             elif poll == KVPoll.Failed:
                 self.handle_inflight_transfer_failure(req)
                 done_reqs.append(req)
@@ -1630,7 +1828,8 @@ class SchedulerDisaggregationPrefillMixin:
                 )
 
         for req in done_reqs:
-            req.time_stats.set_completion_time()
+            if not req.disagg_output_streamed:
+                req.time_stats.set_completion_time()
 
         for req in done_reqs:
             if isinstance(req.finished_reason, FINISH_ABORT):
@@ -1650,10 +1849,11 @@ class SchedulerDisaggregationPrefillMixin:
                 if "speed_gb_s" in metrics:
                     self.metrics_reporter.kv_transfer_speed_gb_s = metrics["speed_gb_s"]
 
-        # Stream requests which have finished transfer
+        # Stream requests which have finished transfer, unless a launch-time poll did
+        to_stream = [req for req in done_reqs if not req.disagg_output_streamed]
         self.output_streamer.stream_output(
-            done_reqs,
-            any(req.return_logprob for req in done_reqs),
+            to_stream,
+            any(req.return_logprob for req in to_stream),
             None,
         )
         for req in done_reqs:
