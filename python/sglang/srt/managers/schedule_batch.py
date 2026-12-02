@@ -683,7 +683,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def custom_logit_processor_needs_sync(self, *, mixed_chunk: bool) -> bool:
         """Custom logit processors at verify read req.output_ids, which only
-        result processing extends. A mixed step samples without the barrier."""
+        result processing extends. A mixed step ignores the barrier's pending output ids."""
         info = self.sampling_info
         if (
             info is None
