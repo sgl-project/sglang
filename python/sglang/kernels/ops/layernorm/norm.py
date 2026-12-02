@@ -194,6 +194,10 @@ def can_use_fused_inplace_qknorm(head_dim: int, dtype: torch.dtype) -> bool:
     if head_dim not in [64, 128, 256, 512, 1024]:
         logger.warning(f"Unsupported head_dim={head_dim} for JIT QK-Norm kernel")
         return False
+    # qknorm.cuh static_asserts fp16/bf16; a failed build is not cached and would
+    # rerun nvcc on every call.
+    if dtype not in (torch.float16, torch.bfloat16):
+        return False
     try:
         _jit_qknorm_module(head_dim, dtype)
         return True

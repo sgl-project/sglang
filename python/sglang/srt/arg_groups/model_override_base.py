@@ -392,6 +392,8 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
     """
     Auto select the fastest attention backend.
 
+    0. float32 models on CUDA use triton; the other CUDA backends take only fp16/bf16.
+
     1. Models with MHA Architecture (e.g: Llama, QWen)
         1.1 We will turn on FA3 on hopper unless user use spec decode with topk > 1 or page_size > 1.
         1.2 Use trtllm_mha for SM100/SM103 (Blackwell B200/GB200/B300) excluding spec with topk > 1,
@@ -418,6 +420,12 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
         model_config.hf_config.architectures or []
     ):
         return "flashinfer"
+
+    import torch
+
+    # fa3, trtllm-gen and FlashInfer attention kernels take only fp16/bf16.
+    if get_platform().is_cuda and model_config.dtype == torch.float32:
+        return "triton"
 
     if not use_mla_backend:
         # MHA architecture
