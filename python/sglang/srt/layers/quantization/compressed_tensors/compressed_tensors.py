@@ -53,6 +53,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsW8A8Fp8MoE,
     CompressedTensorsW8A8Int8,
     CompressedTensorsW8A8MXFp8,
+    CompressedTensorsW8A8MXFp8MoE,
     CompressedTensorsW8A16Fp8,
     CompressedTensorsWNA16,
     CompressedTensorsWNA16MoE,
@@ -1029,6 +1030,8 @@ class CompressedTensorsConfig(QuantizationConfig):
 
         weight_quant = scheme_dict.get("weights")
         input_quant = scheme_dict.get("input_activations")
+        scheme_format = scheme_dict.get("format")
+        quant_format = scheme_format if scheme_format is not None else self.quant_format
 
         # MXFP4 MoE on NPU is served by NPUCompressedTensorsW4A8mxfp4MoE. Detect
         # it before the WNA16 branch: MXFP4 weights are FP4 (float) group-32 so
@@ -1121,6 +1124,15 @@ class CompressedTensorsConfig(QuantizationConfig):
                 "Activation quantization is ignored."
             )
             return CompressedTensorsW4A16Nvfp4MoE(has_input_global_scale=True)
+        elif self._is_mxfp8_w8a8(weight_quant, input_quant, quant_format):
+            if self._check_scheme_supported(
+                CompressedTensorsW8A8MXFp8MoE.get_min_capability(), error=False
+            ):
+                logger.info_once("Using CompressedTensorsW8A8MXFp8MoE")
+                return CompressedTensorsW8A8MXFp8MoE(weight_quant, input_quant)
+            raise NotImplementedError(
+                "Current platform does not support w8a8 mxfp8 MoE quantization."
+            )
         elif self._is_fp8_w8a8(weight_quant, input_quant):
             logger.info_once("Using CompressedTensorsW8A8Fp8MoE")
             return CompressedTensorsW8A8Fp8MoE(weight_quant, input_quant)

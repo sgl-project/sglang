@@ -15,6 +15,8 @@ from compressed_tensors.quantization import QuantizationStrategy
 from sglang.kernels.ops.quantization.fp8_utils import ue8m0_to_fp32
 from sglang.srt.arg_groups.overrides import _moe_runner_backend_quant_constraints
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.moe.moe_runner.intel_xpu import can_use_xpu_fp8_moe
+from sglang.srt.layers.moe.moe_runner.runner import MoeRunner
 from sglang.srt.layers.moe.token_dispatcher import (
     StandardCombineInput,
     StandardDispatchOutput,
@@ -25,13 +27,20 @@ from sglang.srt.layers.moe.utils import (
     MoeRunnerBackend,
     resolve_moe_runner_backend,
 )
+from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+    CompressedTensorsConfig,
+)
 from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_fp8_moe import (
     CompressedTensorsW8A8Fp8MoE,
 )
+from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_mxfp8_moe import (
+    CompressedTensorsW8A8MXFp8MoE,
+)
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
-from sglang.srt.layers.quantization.fp8_utils import (
-    can_use_xpu_fp8_moe,
-    mxfp8_group_quantize,
+from sglang.srt.layers.quantization.fp8_utils import mxfp8_group_quantize
+from sglang.srt.layers.quantization.modelopt_quant import (
+    ModelOptFp8Config,
+    ModelOptFp8MoEMethod,
 )
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.test.ci.ci_register import register_xpu_ci
@@ -293,6 +302,17 @@ class TestXpuMoeWna16(CustomTestCase):
             backend.is_intel_xpu(),
             "MoeRunnerBackend.INTEL_XPU.is_intel_xpu() must return True",
         )
+        runner = MoeRunner(
+            MoeRunnerBackend.INTEL_XPU,
+            MoeRunnerConfig(params_dtype=torch.bfloat16),
+        )
+        self.assertEqual(runner.runner_backend, MoeRunnerBackend.INTEL_XPU)
+        with self.assertRaisesRegex(NotImplementedError, "does not support LoRA"):
+            MoeRunner(
+                MoeRunnerBackend.INTEL_XPU,
+                MoeRunnerConfig(params_dtype=torch.bfloat16),
+                lora_enabled=True,
+            )
         view = MagicMock(quantization="mxfp8", moe_runner_backend="auto")
         self.assertEqual(_moe_runner_backend_quant_constraints(view), {})
 
@@ -938,6 +958,10 @@ class TestXpuMoeWna16(CustomTestCase):
                         MagicMock(strategy=QuantizationStrategy.TENSOR),
                         MagicMock(strategy=QuantizationStrategy.TENSOR, dynamic=True),
                     ),
+                    ModelOptFp8MoEMethod(
+                        ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
+                    ),
+                    CompressedTensorsW8A8MXFp8MoE(MagicMock(), MagicMock()),
                 )
                 for method in methods:
                     with self.subTest(backend=backend, method=type(method).__name__):
@@ -946,10 +970,19 @@ class TestXpuMoeWna16(CustomTestCase):
                             method,
                             runner_config=config,
                         )
+                        if isinstance(method, ModelOptFp8MoEMethod):
+                            layer.w13_weight_scale.data.fill_(1.0)
+                            layer.w2_weight_scale.data.fill_(1.0)
+                        elif isinstance(method, CompressedTensorsW8A8MXFp8MoE):
+                            layer.w13_weight_scale.data.fill_(127)
+                            layer.w2_weight_scale.data.fill_(127)
+                        self.assertEqual(
+                            method.runner.runner_backend, MoeRunnerBackend.INTEL_XPU
+                        )
                         layer.to(self.device)
                         method.process_weights_after_loading(layer)
                         dispatch = self._create_dispatch_output()
-                        # Exercise -1 sentinel masking across both native XPU entrypoints.
+                        # Exercise -1 sentinel masking across all native XPU entrypoints.
                         dispatch.topk_output.topk_ids[0, 1] = -1
                         reference = self._reference_moe(
                             dispatch,
@@ -957,6 +990,7 @@ class TestXpuMoeWna16(CustomTestCase):
                             layer.w2_weight,
                             layer.w13_weight_scale,
                             layer.w2_weight_scale,
+                            mxfp8=isinstance(method, CompressedTensorsW8A8MXFp8MoE),
                             runner_config=config,
                         )
                         with patch(
@@ -964,7 +998,13 @@ class TestXpuMoeWna16(CustomTestCase):
                         ) as native:
                             output = (
                                 method.apply_weights(layer, dispatch)
-                                if isinstance(method, CompressedTensorsW8A8Fp8MoE)
+                                if isinstance(
+                                    method,
+                                    (
+                                        CompressedTensorsW8A8Fp8MoE,
+                                        CompressedTensorsW8A8MXFp8MoE,
+                                    ),
+                                )
                                 else method.apply(layer, dispatch)
                             )
                             native.assert_called_once()
@@ -1001,6 +1041,162 @@ class TestXpuMoeWna16(CustomTestCase):
             native.assert_called_once()
             self.assertEqual(native.call_args.kwargs["activation"], "relu2")
         self._assert_output_matches_reference(output, reference)
+
+    def test_modelopt_fp8_moe_native_and_triton_fallback(self):
+        from sgl_kernel import fused_experts
+
+        # 1. BF16 native XPU path with distinct gate/up shard scales combined at load
+        method = ModelOptFp8MoEMethod(
+            ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
+        )
+        layer, _, _ = self._build_moe_layer(method, routed_scaling_factor=1.25)
+        layer.w13_weight_scale.data.copy_(
+            torch.linspace(
+                0.5, 1.5, layer.w13_weight_scale.numel(), dtype=torch.float32
+            ).view_as(layer.w13_weight_scale)
+        )
+        layer.w2_weight_scale.data.copy_(
+            torch.linspace(
+                1.25, 0.75, layer.w2_weight_scale.numel(), dtype=torch.float32
+            ).view_as(layer.w2_weight_scale)
+        )
+        self.assertEqual(method.runner.runner_backend, MoeRunnerBackend.INTEL_XPU)
+        layer.to(self.device)
+        method.process_weights_after_loading(layer)
+
+        dispatch = self._create_dispatch_output()
+        reference = self._reference_moe(
+            dispatch,
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
+            routed_scaling_factor=1.25,
+            runner_config=layer.moe_runner_config,
+        )
+        with patch("sgl_kernel.fused_experts", wraps=fused_experts) as native:
+            output = method.apply(layer, dispatch)
+            native.assert_called_once()
+        self._assert_output_matches_reference(output, reference)
+
+        # 2. FP16 activation automatically selects Triton fallback runner
+        fp16_config = MoeRunnerConfig(params_dtype=torch.float16)
+        method_fp16 = ModelOptFp8MoEMethod(
+            ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
+        )
+        layer_fp16, _, _ = self._build_moe_layer(method_fp16, runner_config=fp16_config)
+        layer_fp16.w13_weight_scale.data.fill_(0.75)
+        layer_fp16.w2_weight_scale.data.fill_(0.75)
+        self.assertEqual(method_fp16.runner.runner_backend, MoeRunnerBackend.TRITON)
+        layer_fp16.to(self.device)
+        method_fp16.process_weights_after_loading(layer_fp16)
+
+        dispatch_fp16 = self._create_dispatch_output(dtype=torch.float16)
+        ref_fp16 = self._reference_moe(
+            dispatch_fp16,
+            layer_fp16.w13_weight,
+            layer_fp16.w2_weight,
+            layer_fp16.w13_weight_scale,
+            layer_fp16.w2_weight_scale,
+            runner_config=fp16_config,
+        )
+        with patch("sgl_kernel.fused_experts") as native_fp16:
+            out_fp16 = method_fp16.apply(layer_fp16, dispatch_fp16)
+            native_fp16.assert_not_called()
+        self._assert_output_matches_reference(
+            out_fp16, ref_fp16, expected_dtype=torch.float16
+        )
+
+    def test_compressed_tensors_w8a8_mxfp8_moe_native_and_triton_fallback(self):
+        from sgl_kernel import fused_experts
+
+        # Verify CompressedTensorsConfig.get_moe_scheme selects CompressedTensorsW8A8MXFp8MoE
+        ct_cfg = CompressedTensorsConfig.from_config(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "mxfp8-quantized",
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "format": "mxfp8-quantized",
+                        "weights": {
+                            "num_bits": 8,
+                            "type": "float",
+                            "symmetric": True,
+                            "strategy": "group",
+                            "group_size": 32,
+                            "dynamic": False,
+                        },
+                        "input_activations": {
+                            "num_bits": 8,
+                            "type": "float",
+                            "symmetric": True,
+                            "strategy": "group",
+                            "group_size": 32,
+                            "dynamic": True,
+                        },
+                    }
+                },
+            }
+        )
+        dummy_moe = type("FusedMoE", (nn.Module,), {})()
+        scheme = ct_cfg.get_moe_scheme(dummy_moe, "model.layers.0.mlp.experts")
+        self.assertIsInstance(scheme, CompressedTensorsW8A8MXFp8MoE)
+
+        layer, w13_bf16, w2_bf16 = self._build_moe_layer(scheme)
+        w13_q, w13_s = mxfp8_group_quantize(w13_bf16.flatten(0, 1).to(self.device))
+        w2_q, w2_s = mxfp8_group_quantize(w2_bf16.flatten(0, 1).to(self.device))
+        layer.w13_weight.data.copy_(w13_q.view_as(layer.w13_weight).cpu())
+        layer.w2_weight.data.copy_(w2_q.view_as(layer.w2_weight).cpu())
+        layer.w13_weight_scale.data.copy_(w13_s.view_as(layer.w13_weight_scale).cpu())
+        layer.w2_weight_scale.data.copy_(w2_s.view_as(layer.w2_weight_scale).cpu())
+        self.assertEqual(scheme.runner.runner_backend, MoeRunnerBackend.INTEL_XPU)
+        layer.to(self.device)
+        scheme.process_weights_after_loading(layer)
+
+        dispatch = self._create_dispatch_output()
+        reference = self._reference_moe(
+            dispatch,
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
+            mxfp8=True,
+            runner_config=layer.moe_runner_config,
+        )
+        with patch("sgl_kernel.fused_experts", wraps=fused_experts) as native:
+            output = scheme.apply_weights(layer, dispatch)
+            native.assert_called_once()
+        self._assert_output_matches_reference(output, reference)
+
+        # Explicit --moe-runner-backend triton falls back to Triton UE8M0 decode path
+        with get_flags().moe.override(runner_backend=MoeRunnerBackend.TRITON):
+            scheme_triton = CompressedTensorsW8A8MXFp8MoE(
+                scheme.weight_quant, scheme.input_quant
+            )
+            layer_triton, _, _ = self._build_moe_layer(
+                scheme_triton,
+                runner_config=MoeRunnerConfig(inplace=False),
+            )
+            layer_triton.w13_weight.data.copy_(w13_q.view_as(layer.w13_weight).cpu())
+            layer_triton.w2_weight.data.copy_(w2_q.view_as(layer.w2_weight).cpu())
+            layer_triton.w13_weight_scale.data.copy_(
+                w13_s.view_as(layer.w13_weight_scale).cpu()
+            )
+            layer_triton.w2_weight_scale.data.copy_(
+                w2_s.view_as(layer.w2_weight_scale).cpu()
+            )
+            self.assertEqual(
+                scheme_triton.runner.runner_backend, MoeRunnerBackend.TRITON
+            )
+            layer_triton.to(self.device)
+            scheme_triton.process_weights_after_loading(layer_triton)
+            with patch("sgl_kernel.fused_experts") as native_triton:
+                out_triton = scheme_triton.apply_weights(layer_triton, dispatch)
+                native_triton.assert_not_called()
+            self._assert_output_matches_reference(
+                out_triton, reference, rtol=0.1, atol=0.1
+            )
 
 
 if __name__ == "__main__":

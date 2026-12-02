@@ -73,7 +73,12 @@ from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.utils.common import round_up
 from sglang.srt.utils.custom_op import register_custom_op
-from sglang.srt.utils.device import get_cuda_version, get_device_capability, is_cuda
+from sglang.srt.utils.device import (
+    get_cuda_version,
+    get_device_capability,
+    is_cuda,
+    is_xpu,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
@@ -450,6 +455,8 @@ class ModelOptFp8Config(ModelOptQuantConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
+        if is_xpu():
+            return 20
         return 89  # Minimum hardware capability (e.g., Hopper GPUs).
 
     @classmethod
@@ -1382,6 +1389,19 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
             self.runner = MoeRunner(
                 MoeRunnerBackend.FLASHINFER_CUTLASS, moe_runner_config
             )
+        elif (
+            is_xpu()
+            and self.quant_config.is_checkpoint_fp8_serialized
+            and (moe_runner_backend.is_auto() or moe_runner_backend.is_intel_xpu())
+        ):
+            from sglang.srt.layers.moe.moe_runner.intel_xpu import can_use_xpu_fp8_moe
+
+            resolved_backend = (
+                MoeRunnerBackend.INTEL_XPU
+                if can_use_xpu_fp8_moe(moe_runner_config, None)
+                else MoeRunnerBackend.TRITON
+            )
+            self.runner = MoeRunner(resolved_backend, moe_runner_config)
         else:
             self.runner = MoeRunner(MoeRunnerBackend.TRITON, moe_runner_config)
         # This per-tensor TRT-LLM adapter only supports logits routing. An
@@ -1486,6 +1506,20 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
                 swiglu_beta=swiglu_beta,
                 swiglu_limit=swiglu_limit,
                 apply_routed_scaling_factor=not layer.should_fuse_routed_scaling_factor_in_topk,
+            )
+            return self.runner.run(dispatch_output, quant_info)
+
+        if self._moe_runner_backend.is_intel_xpu():
+            from sglang.srt.layers.moe.moe_runner.intel_xpu import IntelXpuMoeQuantInfo
+
+            quant_info = IntelXpuMoeQuantInfo(
+                w13_weight=layer.w13_weight,
+                w2_weight=layer.w2_weight,
+                b13=getattr(layer, "w13_weight_bias", None),
+                b2=getattr(layer, "w2_weight_bias", None),
+                use_fp8_w8a8=True,
+                w13_scale=layer.w13_weight_scale,
+                w2_scale=layer.w2_weight_scale,
             )
             return self.runner.run(dispatch_output, quant_info)
 

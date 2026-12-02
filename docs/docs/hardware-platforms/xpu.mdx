@@ -157,8 +157,9 @@ sglang serve                        \
 ## FP8 and MXFP8 MoE Quantization
 
 FP8 and MXFP8 MoE models run on Intel GPUs through `sgl-kernel-xpu` grouped GEMM
-kernels and Triton. The `fp8` and `compressed-tensors` methods are supported
-automatically on `--device xpu` (default runner is `auto`):
+kernels (`MoeRunnerBackend.INTEL_XPU`) and Triton. The `fp8`, `mxfp8`, `modelopt` /
+`modelopt_fp8`, and `compressed-tensors` methods are supported automatically on
+`--device xpu` (default runner is `auto`, or `--moe-runner-backend intel_xpu`):
 
 ```bash
 sglang serve                 \

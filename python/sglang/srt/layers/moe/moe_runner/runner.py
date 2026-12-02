@@ -112,6 +112,15 @@ class MoeRunner:
             from sglang.srt.layers.moe.moe_runner.aiter import AiterRunnerCore
 
             self.runner_core = AiterRunnerCore(config)
+        elif runner_backend.is_intel_xpu():
+            if lora_enabled:
+                raise NotImplementedError(
+                    "Intel XPU MoE runner does not support LoRA; "
+                    "use --moe-runner-backend triton."
+                )
+            from sglang.srt.layers.moe.moe_runner.intel_xpu import IntelXpuRunnerCore
+
+            self.runner_core = IntelXpuRunnerCore(config)
         elif runner_backend.is_marlin():
             if lora_enabled:
                 from sglang.srt.lora.lora_moe_runner_marlin import MarlinLoraRunnerCore

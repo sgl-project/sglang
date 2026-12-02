@@ -34,6 +34,10 @@ from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
     FlashInferTrtllmFp8MoeQuantInfo,
 )
+from sglang.srt.layers.moe.moe_runner.intel_xpu import (
+    IntelXpuMoeQuantInfo,
+    can_use_xpu_fp8_moe,
+)
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
@@ -41,7 +45,6 @@ from sglang.srt.layers.moe.utils import (
     get_moe_padding_size,
     get_moe_runner_backend,
     get_moe_weight_sizes,
-    route_dropped_experts_to_local,
 )
 from sglang.srt.layers.parameter import (
     BlockQuantScaleParameter,
@@ -63,7 +66,6 @@ from sglang.srt.layers.quantization.fp8_utils import (
     block_fp8_scale_to_mxfp8_e8m0,
     can_auto_enable_marlin_fp8,
     can_serve_block_fp8_as_mxfp8,
-    can_use_xpu_fp8_moe,
     cutlass_fp8_supported,
     deepgemm_w8a8_block_fp8_linear_with_fallback,
     deepgemm_w8a8_mxfp8_linear_with_fallback,
@@ -2112,14 +2114,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             and not self._supports_blockwise_fp8_tail(layer)
             # apply() sends these to kernels that take the checkpoint block.
             and not _is_cpu
-            and not (
-                _is_xpu
-                and not get_moe_runner_backend().is_triton()
-                and can_use_xpu_fp8_moe(
-                    layer.moe_runner_config,
-                    self.weight_block_size,
-                )
-            )
+            and not self._resolve_moe_runner_backend(
+                layer.moe_runner_config
+            ).is_intel_xpu()
         ):
             return unrefined
         refined = _tp_refined_moe_block_sizes(
@@ -3247,13 +3244,32 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
             torch.cuda.empty_cache()
 
-    def _resolve_moe_runner_backend(self) -> MoeRunnerBackend:
+    def _resolve_moe_runner_backend(
+        self, moe_runner_config: Optional[MoeRunnerConfig] = None
+    ) -> MoeRunnerBackend:
         moe_runner_backend = get_moe_runner_backend()
+        cfg = (
+            moe_runner_config
+            if moe_runner_config is not None
+            else getattr(self, "moe_runner_config", None)
+        )
 
         if moe_runner_backend.is_auto() or (
             _is_xpu and moe_runner_backend.is_intel_xpu()
         ):
-            if self.is_deepgemm_moe_runner_backend_enabled():
+            if _is_xpu and (
+                self.is_fp4_expert
+                or (
+                    cfg is not None
+                    and can_use_xpu_fp8_moe(
+                        cfg,
+                        self.weight_block_size,
+                        use_mxfp8=self.use_mxfp8,
+                    )
+                )
+            ):
+                moe_runner_backend = MoeRunnerBackend.INTEL_XPU
+            elif self.is_deepgemm_moe_runner_backend_enabled():
                 moe_runner_backend = MoeRunnerBackend.DEEP_GEMM
             elif (
                 _is_gfx1250_supported
@@ -3322,6 +3338,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             moe_runner_backend.is_deep_gemm()
             or moe_runner_backend.is_triton()
             or moe_runner_backend.is_aiter()
+            or moe_runner_backend.is_intel_xpu()
             or moe_runner_backend.is_flashinfer_trtllm()
             or moe_runner_backend.is_flashinfer_trtllm_routed()
             or moe_runner_backend.is_hpc_ops()
@@ -3371,6 +3388,33 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             a2_scale=layer.w2_input_scale,
             block_shape=self.weight_block_size,
             w2_block_shape=self.w2_weight_block_size,
+        )
+
+    def get_intel_xpu_quant_info(self, layer: torch.nn.Module) -> IntelXpuMoeQuantInfo:
+        assert layer.w13_weight.dtype == layer.w2_weight.dtype
+        use_fp8_w8a8 = layer.w13_weight.dtype == torch.float8_e4m3fn
+        use_mxfp4_w4a16 = layer.w13_weight.dtype == torch.int8
+        assert self.is_fp4_expert == use_mxfp4_w4a16
+        return IntelXpuMoeQuantInfo(
+            w13_weight=layer.w13_weight,
+            w2_weight=layer.w2_weight,
+            b13=getattr(layer, "w13_weight_bias", None),
+            b2=getattr(layer, "w2_weight_bias", None),
+            use_mxfp4_w4a16=use_mxfp4_w4a16,
+            use_fp8_w8a8=use_fp8_w8a8,
+            w13_scale=(
+                layer.w13_weight_scale_inv
+                if self.block_quant
+                else layer.w13_weight_scale
+            ),
+            w2_scale=(
+                layer.w2_weight_scale_inv if self.block_quant else layer.w2_weight_scale
+            ),
+            block_shape=(
+                self.weight_block_size
+                if self.block_quant and use_fp8_w8a8 and not self.use_mxfp8
+                else None
+            ),
         )
 
     def apply(
@@ -3433,67 +3477,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
             if quant_info is not None:
                 return self.runner.run(dispatch_output, quant_info)
-
-        if (
-            _is_xpu
-            and not get_moe_runner_backend().is_triton()
-            and (
-                self.is_fp4_expert
-                or can_use_xpu_fp8_moe(
-                    moe_runner_config,
-                    self.weight_block_size,
-                    use_mxfp8=self.use_mxfp8,
-                )
-            )
-        ):
-            # sgl-kernel-xpu path
-            from sgl_kernel import fused_experts
-
-            topk_weights, topk_ids, _ = dispatch_output.topk_output
-            topk_weights, topk_ids = route_dropped_experts_to_local(
-                topk_weights=topk_weights, topk_ids=topk_ids
-            )
-            assert layer.w13_weight.dtype == layer.w2_weight.dtype
-            use_fp8_w8a8 = layer.w13_weight.dtype == torch.float8_e4m3fn
-            use_mxfp4_w4a16 = layer.w13_weight.dtype == torch.int8
-            assert self.is_fp4_expert == use_mxfp4_w4a16
-            output = fused_experts(
-                x,
-                layer.w13_weight,
-                layer.w2_weight,
-                topk_weights,
-                topk_ids,
-                b1=getattr(layer, "w13_weight_bias", None),
-                b2=getattr(layer, "w2_weight_bias", None),
-                use_mxfp4_w4a16=use_mxfp4_w4a16,
-                use_fp8_w8a8=use_fp8_w8a8,
-                w1_scale=(
-                    layer.w13_weight_scale_inv
-                    if self.block_quant
-                    else layer.w13_weight_scale
-                ),
-                w2_scale=(
-                    layer.w2_weight_scale_inv
-                    if self.block_quant
-                    else layer.w2_weight_scale
-                ),
-                block_shape=(
-                    self.weight_block_size
-                    if self.block_quant and use_fp8_w8a8 and not self.use_mxfp8
-                    else None
-                ),
-                # XPU "gelu" uses the tanh approximation.
-                activation=(
-                    "gelu"
-                    if use_fp8_w8a8 and moe_runner_config.activation == "gelu_tanh"
-                    else moe_runner_config.activation
-                ),
-                routed_scaling_factor=moe_runner_config.routed_scaling_factor,
-                gemm1_alpha=moe_runner_config.gemm1_alpha,
-                gemm1_limit=moe_runner_config.gemm1_clamp_limit,
-                swiglu_limit=moe_runner_config.swiglu_limit,
-            )
-            return StandardCombineInput(hidden_states=output)
 
         if get_moe_runner_backend().is_cutlass():
             from sglang.srt.layers.moe.cutlass_moe import cutlass_fused_experts_fp8
@@ -3662,6 +3645,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
         elif self.runner.runner_backend.is_hpc_ops():
             quant_info = self._get_hpc_ops_quant_info(layer)
+        elif self.runner.runner_backend.is_intel_xpu():
+            quant_info = self.get_intel_xpu_quant_info(layer)
         elif self.runner.runner_backend.is_triton():
             quant_info = self.get_triton_quant_info(layer)
         else:

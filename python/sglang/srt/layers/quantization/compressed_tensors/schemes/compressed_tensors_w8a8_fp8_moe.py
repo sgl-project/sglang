@@ -12,20 +12,20 @@ from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
     FlashInferTrtllmFp8MoeQuantInfo,
 )
+from sglang.srt.layers.moe.moe_runner.intel_xpu import (
+    IntelXpuMoeQuantInfo,
+    can_use_xpu_fp8_moe,
+)
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
     get_moe_weight_sizes,
-    route_dropped_experts_to_local,
 )
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsMoEScheme,
 )
-from sglang.srt.layers.quantization.fp8_utils import (
-    can_use_xpu_fp8_moe,
-    normalize_e4m3fn_to_e4m3fnuz,
-)
+from sglang.srt.layers.quantization.fp8_utils import normalize_e4m3fn_to_e4m3fnuz
 from sglang.srt.layers.quantization.utils import (
     all_close_1d,
     per_tensor_dequantize,
@@ -364,6 +364,12 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             _is_xpu and moe_runner_backend.is_intel_xpu()
         ):
             if (
+                _is_xpu
+                and self.weight_quant.strategy != QuantizationStrategy.CHANNEL
+                and can_use_xpu_fp8_moe(moe_runner_config, self.weight_block_size)
+            ):
+                moe_runner_backend = MoeRunnerBackend.INTEL_XPU
+            elif (
                 _use_aiter
                 and self.weight_quant.strategy == QuantizationStrategy.CHANNEL
                 and get_moe_a2a_backend().supports_aiter()
@@ -374,6 +380,7 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
 
         if (
             moe_runner_backend.is_aiter()
+            or moe_runner_backend.is_intel_xpu()
             or moe_runner_backend.is_triton()
             or moe_runner_backend.is_flashinfer_trtllm()
             or moe_runner_backend.is_flashinfer_trtllm_routed()
@@ -392,49 +399,20 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
 
-        x = dispatch_output.hidden_states
-        topk_output = dispatch_output.topk_output
-
         moe_runner_config = self.moe_runner_config
 
-        if (
-            _is_xpu
-            and not get_moe_runner_backend().is_triton()
-            and self.weight_quant.strategy != QuantizationStrategy.CHANNEL
-            and can_use_xpu_fp8_moe(moe_runner_config, self.weight_block_size)
-        ):
-            from sgl_kernel import fused_experts
-
-            from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
-
-            topk_weights, topk_ids, _ = topk_output
-            topk_weights, topk_ids = route_dropped_experts_to_local(
-                topk_weights=topk_weights, topk_ids=topk_ids
-            )
-            output = fused_experts(
-                x,
-                layer.w13_weight,
-                layer.w2_weight,
-                topk_weights,
-                topk_ids,
-                b1=getattr(layer, "w13_weight_bias", None),
+        if self.runner.runner_backend.is_intel_xpu():
+            quant_info = IntelXpuMoeQuantInfo(
+                w13_weight=layer.w13_weight,
+                w2_weight=layer.w2_weight,
+                b13=getattr(layer, "w13_weight_bias", None),
                 b2=getattr(layer, "w2_weight_bias", None),
                 use_fp8_w8a8=True,
-                w1_scale=layer.w13_weight_scale,
+                w13_scale=layer.w13_weight_scale,
                 w2_scale=layer.w2_weight_scale,
                 block_shape=self.weight_block_size if self.block_quant else None,
-                # XPU "gelu" uses the tanh approximation.
-                activation=(
-                    "gelu"
-                    if moe_runner_config.activation == "gelu_tanh"
-                    else moe_runner_config.activation
-                ),
-                routed_scaling_factor=moe_runner_config.routed_scaling_factor,
-                gemm1_alpha=moe_runner_config.gemm1_alpha,
-                gemm1_limit=moe_runner_config.gemm1_clamp_limit,
-                swiglu_limit=moe_runner_config.swiglu_limit,
             )
-            return StandardCombineInput(hidden_states=output)
+            return self.runner.run(dispatch_output, quant_info)
 
         if self.runner.runner_backend.is_aiter():
             from sglang.srt.layers.moe.moe_runner.aiter import (
