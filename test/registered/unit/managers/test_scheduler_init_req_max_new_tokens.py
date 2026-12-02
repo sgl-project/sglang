@@ -47,8 +47,8 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
       5. min_new_tokens <= max_new_tokens afterwards
 
     Each case asserts all rules hold and the result is tight: one more token
-    would violate a rule or exceed the request. Over-long inputs degenerate to
-    max_new_tokens = 0 and are rejected by later admission checks.
+    would violate a rule or exceed the request. An input the budget cannot
+    admit even with max_new_tokens = 0 aborts the request.
 
     PD-prefill requests bypass all rules: they always budget exactly one
     handoff token (test_pd_prefill_forces_one_handoff_token).

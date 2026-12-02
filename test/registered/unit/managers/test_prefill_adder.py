@@ -18,6 +18,7 @@ from sglang.srt.managers.schedule_policy import (
     SchedulePolicy,
 )
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
@@ -1019,6 +1020,51 @@ class TestPrefillAdder(CustomTestCase):
         req.prefix_len = prefix_len
         req.full_untruncated_fill_ids = list(range(prefix_len + extend_len))
         return req
+
+    def test_paged_clip_refuses_exactly_the_prompts_admission_never_runs(self):
+        """Bug regression (#39271): the paged clip turned a prompt within a page
+        of the pool into max_new_tokens=0 instead of None, so the scheduler queued
+        a request an empty pool never admits, and it blocked every request behind it."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.transfers_in_flight.return_value = False
+        size, page_size = 256, 16
+        accepted = refused = 0
+        for prompt in range(size - 3 * page_size, size + 2):
+            allocator = PagedTokenToKVPoolAllocator(
+                size=size,
+                page_size=page_size,
+                dtype=torch.int64,
+                device="cpu",
+                kvcache=None,
+                need_sort=False,
+            )
+            limit = allocator.max_new_tokens_for_memory(
+                prompt,
+                8,
+                token_capacity=size,
+                sliding_window_size=None,
+                chunk_size=None,
+                **RETIRE_AT_ONCE,
+            )
+            req = self.create_mock_req("lone", priority=0, max_new_tokens=limit or 0)
+            req.window_host_hit_lengths = {}
+            req.last_node = MagicMock()
+            req.full_untruncated_fill_ids = list(range(prompt))
+            adder = self.create_adder(
+                self.create_running_batch(),
+                page_size=page_size,
+                token_to_kv_pool_allocator=allocator,
+            )
+            adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+            with self.subTest(prompt=prompt, limit=limit):
+                self.assertEqual(limit is not None, adder.can_run_list == [req])
+            if limit is None:
+                refused += 1
+            else:
+                accepted += 1
+        self.assertGreater(accepted, 0)
+        self.assertGreater(refused, 0)
 
     def test_sharded_admission_defers_prefix_scratch_overflow(self):
         adder = self.create_sharded_adder()

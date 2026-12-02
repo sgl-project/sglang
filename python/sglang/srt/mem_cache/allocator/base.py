@@ -150,6 +150,10 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         cache's `window_checkpoint_interval`) matter only to pools that keep
         windows.
         """
+        # PrefillAdder admits a lone prompt only while input + max_new + one page
+        # < token_capacity; past that it never runs and, queued, blocks the rest.
+        if input_tokens + self.page_size >= token_capacity:
+            return None
         paged_input = -(-input_tokens // self.page_size) * self.page_size
         return max(
             0, min(max_new_tokens, token_capacity - paged_input - self.page_size - 1)
