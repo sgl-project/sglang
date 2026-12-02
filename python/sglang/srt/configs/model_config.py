@@ -2936,8 +2936,7 @@ def is_cross_encoding_pooler_model(model_architectures: List[str]) -> bool:
     return any(arch in _cross_encoding_pooler_archs for arch in model_architectures)
 
 
-# Their --language-only instances build no encoder, so every image must reach an
-# encoder instance; local multimodal processing would fail in the scheduler.
+# --language-only builds no encoder for these, so images cannot fall back to local work
 _encoderless_language_only_archs = [
     "KimiK3ForConditionalGeneration",
     "KimiK31ForConditionalGeneration",

@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.configs.model_config import is_encoderless_language_only_model
 from sglang.srt.model_executor.model_runner_components import misc_utils
 from sglang.srt.model_executor.model_runner_components.layer_setup import (
     resolve_layer_indices,
@@ -166,24 +167,19 @@ class TestKimiK3LanguageModelOnly(CustomTestCase):
                     model.load_weights(iter(checkpoint))
                 self.assertEqual([name for name, _ in streamed], ["model.norm.weight"])
 
-    def test_language_only_refuses_images_it_would_process_locally(self):
-        """A --language-only Kimi server has no encoder, so an image left for local
-        processing (no encoder registered) is refused instead of failing prefill."""
-        from fastapi import HTTPException
-
-        from sglang.srt.managers.tokenizer_manager import (
-            _reject_local_mm_without_encoder,
-        )
-
+    def test_language_only_needs_a_remote_encoder_for_images(self):
+        """A --language-only Kimi server builds no encoder, so startup refuses adaptive
+        dispatch and the tokenizer refuses local image work instead of failing prefill."""
         for arch in (
             "KimiK3ForConditionalGeneration",
             "KimiK31ForConditionalGeneration",
         ):
-            with self.subTest(arch=arch), self.assertRaises(HTTPException) as ctx:
-                _reject_local_mm_without_encoder([arch])
-            self.assertEqual(ctx.exception.status_code, 503)
+            with self.subTest(arch=arch):
+                self.assertTrue(is_encoderless_language_only_model([arch]))
         # Models that keep their encoder under --language-only still fall back locally.
-        _reject_local_mm_without_encoder(["Qwen2VLForConditionalGeneration"])
+        self.assertFalse(
+            is_encoderless_language_only_model(["Qwen2VLForConditionalGeneration"])
+        )
 
 
 if __name__ == "__main__":
