@@ -1,12 +1,19 @@
 from typing import List, Union
 
-from sglang.srt.configs.deepseek_ocr import is_ocr2_config, local_crop_size
+from sglang.srt.configs.deepseek_ocr import (
+    is_ocr2_config,
+    is_unlimited_svg_config,
+    local_crop_size,
+)
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
 from sglang.srt.models.deepseek_ocr import DeepseekOCRForCausalLM
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
 )
+
+
+UNLIMITED_SVG_GEOMETRY = {"base_size": 2048, "image_size": 2048, "crop_mode": False}
 
 
 def apply_ocr_geometry(processor, hf_config) -> None:
@@ -31,6 +38,9 @@ class DeepseekOCRProcessor(BaseMultimodalProcessor):
         self.mm_tokens = MultimodalSpecialTokens(
             image_token="<image>", image_token_id=self._processor.image_token_id
         ).build(_processor)
+        self.geometry_kwargs = (
+            UNLIMITED_SVG_GEOMETRY if is_unlimited_svg_config(hf_config) else {}
+        )
 
     async def process_mm_data_async(
         self, image_data: List[Union[str, bytes]], input_text, *args, **kwargs
@@ -42,7 +52,7 @@ class DeepseekOCRProcessor(BaseMultimodalProcessor):
         )
 
         mm_items, input_ids, _ = await self.process_and_combine_mm_data_async(
-            base_output, self.mm_tokens
+            base_output, self.mm_tokens, **self.geometry_kwargs
         )
 
         return MultimodalProcessorOutput(

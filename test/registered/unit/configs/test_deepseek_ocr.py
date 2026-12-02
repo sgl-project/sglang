@@ -1,4 +1,6 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from PIL import Image
 from tokenizers import Tokenizer, models, pre_tokenizers
@@ -6,7 +8,14 @@ from transformers import LlamaTokenizerFast
 
 from sglang.srt.configs.deepseek_ocr import DeepseekOCRProcessor
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()  # must precede any import that pulls in sgl_kernel
+
+from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
+from sglang.srt.multimodal.processors.deepseek_ocr import (
+    DeepseekOCRProcessor as DeepseekOCRMultimodalProcessor,
+)
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -73,6 +82,41 @@ class TestDeepseekOCRGeometry(CustomTestCase):
         self.assertAlmostEqual(float(red[1024, 0]), 1.0, places=2)
         self.assertAlmostEqual(float(red[1024, 1024]), 1.0, places=2)
         self.assertAlmostEqual(float(red[0, 1024]), _PAD_GRAY, places=2)
+
+
+class TestUnlimitedSvgDefaultGeometry(CustomTestCase):
+    def _image_tokens_served(self, auto_model: str) -> int:
+        hf_processor = _make_processor()
+        hf_config = SimpleNamespace(
+            auto_map={"AutoModel": auto_model},
+            vision_config=SimpleNamespace(model_name=""),
+            projector_config=SimpleNamespace(input_dim=2048),
+        )
+
+        def init_base(self, hf_config, server_args, _processor, *args, **kwargs):
+            self._processor = _processor
+
+        with patch.object(BaseMultimodalProcessor, "__init__", init_base):
+            served = DeepseekOCRMultimodalProcessor(hf_config, None, hf_processor)
+        output = hf_processor(
+            text=["<image> SVG:"],
+            images=[Image.new("RGB", (300, 200))],
+            **served.geometry_kwargs,
+        )
+        return _image_token_count(hf_processor, output)
+
+    def test_unlimited_svg_defaults_to_one_2048_view_and_deepseek_ocr_does_not(self):
+        """Unlimited-SVG reads 32 * (32 + 1) + 1 image tokens per page, as in
+        the authors' 2048 pad-to-square inference; DeepSeek-OCR stays at one
+        1024 view of 273 tokens."""
+        self.assertEqual(
+            self._image_tokens_served("modeling_unlimitedsvg.UnlimitedSVGForCausalLM"),
+            1057,
+        )
+        self.assertEqual(
+            self._image_tokens_served("modeling_deepseekocr.DeepseekOCRForCausalLM"),
+            273,
+        )
 
 
 if __name__ == "__main__":
