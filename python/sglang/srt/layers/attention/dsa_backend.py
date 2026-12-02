@@ -468,6 +468,8 @@ class DSAMetadata:
 
     # k_start and k_end in kv cache for each token.
     indexer_k_start_end: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+    # k_start on the host for the FP4 indexer; None otherwise or under the prefill CP split.
+    indexer_k_start_cpu: Optional[torch.Tensor] = None
     # Pool-managed index reads take logical page IDs and translate them once.
     # Raw attention/indexer kernels instead use the scratch-addressed tables.
     indexer_logical_page_table: Optional[torch.Tensor] = None
@@ -800,6 +802,8 @@ class DeepseekSparseAttnBackend(
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
+    # Only the gfx950 FP4 prefill logits read the host copy of the indexer ks
+    dsa_fp4_index_k: bool = False
     # Decode/verify/draft graph replay rebuilds metadata from static buffers
     # (page-table width) and never reads seq_lens_cpu / seq_lens_sum; opt out of
     # the D2H sync. The eager fallback derives lengths from GPU seq_lens, and the
@@ -869,6 +873,7 @@ class DeepseekSparseAttnBackend(
         # Every model's PAGED extend takes the packed v2 top-k for an unsharded
         # batch; this flag also sends prefill-CP shards to it (DSATopKBackend).
         self.dsa_packed_extend_topk = _is_hip or kimi_k31
+        self.dsa_fp4_index_k = get_exec().kernel.enable_dsa_fp4_indexer
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
         self.physical_page_size = model_runner.page_size // self.dsa_index_kpool
         self.dsa_shards_index_k = dsa_shards_index_k()
@@ -1907,8 +1912,8 @@ class DeepseekSparseAttnBackend(
         else:
             assert False, f"Unsupported {forward_batch.forward_mode = }"
 
-        indexer_k_start_end, token_to_batch_idx = self._cal_indexer_k_start_end(
-            forward_batch, bs_idx_cpu
+        indexer_k_start_end, token_to_batch_idx, indexer_k_start_cpu = (
+            self._cal_indexer_k_start_end(forward_batch, bs_idx_cpu)
         )
         # 1D, expanded seqlens (1D means cheap to compute, so always compute it)
         dsa_cache_seqlens_int32 = compute_dsa_seqlens(
@@ -1994,6 +1999,7 @@ class DeepseekSparseAttnBackend(
                 else None
             ),
             indexer_k_start_end=indexer_k_start_end,
+            indexer_k_start_cpu=indexer_k_start_cpu,
             indexer_logical_page_table=indexer_logical_page_table,
             indexer_seq_lens_cpu=indexer_seq_lens_cpu,
             indexer_seq_lens=indexer_seq_lens,
@@ -2019,10 +2025,10 @@ class DeepseekSparseAttnBackend(
         bs_idx: Optional[List[int]] = None,
     ):
         if not forward_batch.forward_mode.is_extend_without_speculative():
-            return None, None
+            return None, None, None
         if forward_batch.batch_size == 0 or (bs_idx is not None and len(bs_idx) == 0):
             empty_t = torch.empty(0, dtype=torch.int32, device=self.device)
-            return (empty_t, empty_t), empty_t
+            return (empty_t, empty_t), empty_t, None
 
         # Suppose there are two requests, with extend_seq_len = [3, 2]
         # and seq_lens = [10, 4]
@@ -2038,6 +2044,8 @@ class DeepseekSparseAttnBackend(
         # ks = [0, 0, 0, 10, 10]
         # ke = [8, 9, 10, 13, 14]
         ks_list = []
+        # The prefill CP split shards only the device ks
+        ks_cpu_list = [] if self.dsa_fp4_index_k and bs_idx is None else None
         ke_list = []
         token_to_batch_idx = []
 
@@ -2055,6 +2063,10 @@ class DeepseekSparseAttnBackend(
             ks = torch.full(
                 (extend_seq_len,), k_offset, dtype=torch.int32, device=self.device
             )
+            if ks_cpu_list is not None:
+                ks_cpu_list.append(
+                    torch.full((extend_seq_len,), k_offset, dtype=torch.int32)
+                )
             kv_len = seq_len
             if forward_batch.forward_mode.is_target_verify():
                 kv_len += self.speculative_num_draft_tokens
@@ -2080,6 +2092,7 @@ class DeepseekSparseAttnBackend(
                 k_offset += seq_len
 
         ks = torch.cat(ks_list, dim=0)
+        ks_cpu = None if ks_cpu_list is None else torch.cat(ks_cpu_list)
         ke = torch.cat(ke_list, dim=0)
         token_to_batch_idx = torch.cat(token_to_batch_idx, dim=0)
         if bs_idx is not None:
@@ -2088,7 +2101,7 @@ class DeepseekSparseAttnBackend(
             ks = split_per_token(ks)
             ke = split_per_token(ke)
             token_to_batch_idx = split_per_token(token_to_batch_idx)
-        return (ks, ke), token_to_batch_idx
+        return (ks, ke), token_to_batch_idx, ks_cpu
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
         """Initialize CUDA graph state for the attention backend.
