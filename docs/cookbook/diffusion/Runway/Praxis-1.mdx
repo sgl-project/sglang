@@ -3,6 +3,8 @@ title: Praxis-1
 metatags:
     description: "Deploy Runway Praxis-1 (DROID single-arm and YAM bimanual), a video-action world model that denoises future video and robot actions jointly, with SGLang's native multimodal_gen runtime."
 tag: WAM
+modalities: [action]
+use_cases: [robotics]
 ---
 
 ## 1. Model Introduction
