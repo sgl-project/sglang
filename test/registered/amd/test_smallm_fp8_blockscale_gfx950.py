@@ -9,10 +9,15 @@ from sglang.srt.layers.quantization import fp8_utils
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=20, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=35, suite="base-b-test-1-gpu-small-amd-mi35x")
 
-SHAPES = [(5120, 4096), (4608, 4096), (4096, 2048), (2560, 4096), (4096, 1024)]
 MS = (1, 3, 4, 8, 9, 16, 17, 24, 32)
+
+
+def _cases():
+    # every dispatched row up to its own max M, so a row without a compiled instance fails
+    for (n, k), cfgs in B.SHAPES.items():
+        yield n, k, [m for m in MS if m <= max(cfg[0] for cfg in cfgs)]
 
 
 def _x(m, k):
@@ -46,29 +51,30 @@ class TestSmallMFp8BlockscaleGfx950(CustomTestCase):
         materialize = fp8_utils.materialize_bpreshuffle_fp8_scale
         q = fp8_utils.aiter_per1x128_quant
 
-        for n, k in SHAPES:
+        for n, k, ms in _cases():
             wq = _w(torch.randn(n, k, device="cuda") * 0.5)
             ws = torch.rand(n // 128, k // 128, device="cuda") * 1e-2 + 1e-3
-            for m in MS:
+            for m in ms:
                 x = _x(m, k)
                 xq, xs = q(x, quant_dtype=torch.float8_e4m3fn, transpose_scale=False)
                 ref = gemm(xq, wq, materialize(xs), ws, dtype=torch.bfloat16)
                 out = B.try_smallm_fp8_bs_linear(x, wq, ws)
+                self.assertIsNotNone(out, f"{n=} {k=} {m=}")
                 torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
 
     def test_quant_bit_exact(self):
         # one-hot weights, unit scales: out[m, n] = bf16(q[m, k] * xs[m, k // 128])
         q = fp8_utils.aiter_per1x128_quant
-        for n, k in SHAPES:
+        for n, k, ms in _cases():
             col = torch.arange(n, device="cuda") % k
             wq = _w(torch.nn.functional.one_hot(col, k).float())
             ws = torch.ones(n // 128, k // 128, device="cuda")
-            for m in MS:
+            for m in ms:
                 x = _x(m, k)
                 xq, xs = q(x, quant_dtype=torch.float8_e4m3fn, transpose_scale=False)
                 ref = (xq.float() * xs.repeat_interleave(128, 1))[:, col].bfloat16()
                 out = B.try_smallm_fp8_bs_linear(x, wq, ws)
-                self.assertTrue(torch.equal(out, ref), f"{n=} {m=}")
+                self.assertTrue(torch.equal(out, ref), f"{n=} {k=} {m=}")
 
     def test_fallback(self):
         wq = _w(torch.zeros(4096, 2048, device="cuda"))
@@ -84,6 +90,13 @@ class TestSmallMFp8BlockscaleGfx950(CustomTestCase):
             self.assertIsNone(B.try_smallm_fp8_bs_linear(bad_x, bad_w, ws))
         with mock.patch.dict(os.environ, {"SGLANG_ROCM_SMALLM_FP8_BS": "0"}):
             self.assertIsNone(B.try_smallm_fp8_bs_linear(x, wq, ws))
+        # every row stops at its own max M, where the CK path starts to win
+        for (n, k), cfgs in B.SHAPES.items():
+            max_m = max(cfg[0] for cfg in cfgs)
+            wq = _w(torch.zeros(n, k, device="cuda"))
+            ws = torch.ones(n // 128, k // 128, device="cuda")
+            self.assertIsNotNone(B.try_smallm_fp8_bs_linear(_x(max_m, k), wq, ws))
+            self.assertIsNone(B.try_smallm_fp8_bs_linear(_x(max_m + 1, k), wq, ws))
 
     def test_graph_replay(self):
         wq = _w(torch.randn(5120, 4096, device="cuda") * 0.5)
