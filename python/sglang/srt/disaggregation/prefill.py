@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, List, Optional
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
@@ -52,6 +53,7 @@ from sglang.srt.disaggregation.utils import (
     NetworkTransferWaiter,
     ReqToMetadataIdxAllocator,
     TransferBackend,
+    all_reduce_flags,
     answered_by_prefill,
     build_kv_layer_ids,
     build_staging_slot_metadata,
@@ -617,7 +619,7 @@ class PrefillBootstrapQueue:
         if (
             deferred is not None
             and req.bootstrap_host != FAKE_BOOTSTRAP_HOST
-            and deferred.awaits_release(req.bootstrap_room)
+            and self._rooms_await_release(deferred, [req.bootstrap_room])[0]
         ):
             # Decode heard the previous request's Success from the transfer
             # worker and recomputes before this side released the room. Every
@@ -634,14 +636,30 @@ class PrefillBootstrapQueue:
         if not self.room_waiters:
             return
         deferred = self.kv_manager.deferred_bootstrap
-        for req, num_kv_heads in list(self.room_waiters.items()):
-            if deferred.awaits_release(req.bootstrap_room):
+        waiters = list(self.room_waiters.items())
+        awaiting = self._rooms_await_release(
+            deferred, [req.bootstrap_room for req, _ in waiters]
+        )
+        for (req, num_kv_heads), awaits in zip(waiters, awaiting):
+            if awaits:
                 continue
             # A refused request is retired out of room_waiters.
             if self._check_if_req_exceed_kv_capacity(req):
                 continue
             self.create_sender(req, num_kv_heads)
             move([req], self.queue)
+
+    def _rooms_await_release(self, deferred, rooms: List[int]) -> List[bool]:
+        """Whether each room still awaits release, agreed over the attention TP
+        and CP group: each rank's transfer worker concludes a room on its own
+        clock, and ranks that disagree would queue the request differently."""
+        flags = [int(deferred.awaits_release(room)) for room in rooms]
+        for group in (
+            self.scheduler.attn_tp_cpu_group,
+            self.scheduler.attn_cp_cpu_group,
+        ):
+            flags = all_reduce_flags(flags, group, dist.ReduceOp.MAX)
+        return [bool(f) for f in flags]
 
     def _abort_room_waiters(self, recv_req: AbortReq) -> None:
         # Waiters have no sender yet and hold no KV.
