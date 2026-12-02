@@ -4567,13 +4567,17 @@ class Scheduler(
             # Filter batch
             last_bs = last_batch.batch_size()
             last_batch.filter_batch(reqs_to_exclude=list(reqs_to_exclude))
-            if last_batch.batch_size() < last_bs:
+            if last_batch.batch_size() < last_bs or last_batch.is_prefill_only:
                 running_batch.batch_is_full = False
 
             # Merge the new batch into the running batch. A running batch that
             # DP attention converted to extend is last_batch itself: filtered
             # in place above, nothing to merge.
-            if not last_batch.is_empty() and last_batch is not running_batch:
+            if (
+                not last_batch.is_prefill_only
+                and not last_batch.is_empty()
+                and last_batch is not running_batch
+            ):
                 # Its prefills start running at the merge; its mixed decode rows
                 # are running already.
                 move(

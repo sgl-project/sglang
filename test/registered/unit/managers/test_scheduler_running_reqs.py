@@ -1,5 +1,6 @@
 import unittest
 from array import array
+from dataclasses import MISSING, fields
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -23,6 +24,9 @@ from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.batch_result_processor import (
+    SchedulerBatchResultProcessor,
+)
 from sglang.srt.managers.scheduler_components.invariant_checker import (
     SchedulerInvariantChecker,
 )
@@ -33,12 +37,21 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
+from sglang.srt.managers.utils import EmbeddingBatchResult
+from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.test.scheduler_test_utils import empty_request_lists, leaving_retirer
+from sglang.test.scheduler_test_utils import (
+    empty_request_lists,
+    leaving_retirer,
+    release_only_retirer,
+)
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -233,6 +246,186 @@ class TestRequestListsCheck(CustomTestCase):
 
         self.assertEqual(list(self.s.prefill_launched_reqs), [new])
         self.check(_batch([], ForwardMode.IDLE))
+
+
+class TestPrefillOnlyMerge(CustomTestCase):
+    """A pending prefill-only result keeps its requests out of decode ownership."""
+
+    def setUp(self):
+        super().setUp()
+        enter_scope(self, published_topology())
+        self.s = _scheduler()
+        _schedule_without_admission(self.s)
+        self.s.enable_overlap = True
+        self.s._should_defer_prefill = Mock(return_value=False)
+        self.s.get_new_batch_prefill = Mock(
+            side_effect=lambda batch: NextBatchPlan(None, batch)
+        )
+        self.s.update_running_batch = Mock(side_effect=lambda batch: batch)
+
+    def _prefill(self, req, *, prefill_only=True):
+        if prefill_only:
+            req.sampling_params.max_new_tokens = 0
+        req.sampling_params.normalize(None)
+        batch = _batch([req], ForwardMode.EXTEND)
+        batch.is_prefill_only = req.is_prefill_only
+        batch.enable_overlap = True
+        move([req], self.s.prefill_launched_reqs)
+        return batch
+
+    def test_prefill_only_reopens_admission_without_entering_decode(self):
+        req = _req("embed")
+        last = self._prefill(req)
+        running = ScheduleBatch(reqs=[], batch_is_full=True)
+
+        plan = self.s.get_next_batch_to_run(running, last)
+
+        self.assertIs(plan.running_batch, running)
+        self.assertIsNone(plan.batch_to_run)
+        self.assertFalse(running.batch_is_full)
+        self.assertEqual(last.reqs, [req])
+        self.assertEqual(list(self.s.prefill_launched_reqs), [req])
+        self.assertEqual(list(self.s.running_reqs), [])
+        self.s.update_running_batch.assert_not_called()
+        self.s.get_new_batch_prefill.assert_called_once_with(running)
+
+    def test_generation_prefill_still_merges(self):
+        req = _req("generate")
+        last = self._prefill(req, prefill_only=False)
+
+        plan = self.s.get_next_batch_to_run(ScheduleBatch(reqs=[]), last)
+
+        self.assertIs(plan.running_batch, last)
+        self.assertIs(plan.batch_to_run, last)
+        self.assertEqual(list(self.s.prefill_launched_reqs), [])
+        self.assertEqual(list(self.s.running_reqs), [req])
+
+    def test_existing_decode_requests_keep_running(self):
+        decoding, embedding = _req("decode"), _req("embed")
+        running = _batch([decoding], ForwardMode.DECODE)
+        running.batch_is_full = True
+        move([decoding], self.s.running_reqs)
+
+        plan = self.s.get_next_batch_to_run(running, self._prefill(embedding))
+
+        self.assertIs(plan.batch_to_run, running)
+        self.assertEqual(running.reqs, [decoding])
+        self.assertEqual(list(self.s.running_reqs), [decoding])
+        self.assertEqual(list(self.s.prefill_launched_reqs), [embedding])
+
+    def test_chunk_is_stashed_and_excluded_before_merge_is_skipped(self):
+        chunk = _req("chunk")
+        last = self._prefill(chunk)
+        chunk.extend_end = len(chunk.origin_input_ids)
+        move([chunk], self.s.chunked_reqs)
+        self.s.stash_chunked_request = Mock()
+
+        self.s.get_next_batch_to_run(ScheduleBatch(reqs=[]), last)
+
+        self.assertEqual(last.reqs, [])
+        self.assertEqual(list(self.s.chunked_reqs), [chunk])
+        self.assertEqual(list(self.s.running_reqs), [])
+        self.s.stash_chunked_request.assert_called_once_with(chunk)
+
+    def test_dllm_staging_is_preserved(self):
+        req = _req("dllm")
+        last = self._prefill(req)
+        move([req], self.s.dllm_manager.waiting_queue)
+        self.s.dllm_config = object()
+        self.s.dllm_manager.staged_reqs = lambda batch: [req]
+        self.s.finish_dllm_forward = Mock()
+        self.s.get_new_batch_dllm = Mock(return_value=None)
+        running = ScheduleBatch(reqs=[])
+
+        self.s.get_next_batch_to_run(running, last)
+
+        self.assertEqual(last.reqs, [])
+        self.assertEqual(list(self.s.dllm_manager.waiting_queue), [req])
+        self.assertEqual(list(self.s.running_reqs), [])
+        self.s.finish_dllm_forward.assert_called_once_with(req)
+        self.s.get_new_batch_dllm.assert_called_once_with(running, [req])
+
+    def test_running_extend_batch_is_not_merged_with_itself(self):
+        req = _req("converted")
+        running = _batch([req], ForwardMode.EXTEND)
+        move([req], self.s.running_reqs)
+
+        plan = self.s.get_next_batch_to_run(running, running)
+
+        self.assertIs(plan.running_batch, running)
+        self.assertEqual(running.reqs, [req])
+        self.assertEqual(list(self.s.running_reqs), [req])
+
+    def test_submitted_embedding_result_retires_request_and_kv(self):
+        """Selecting the next batch before result processing must preserve the
+        submitted row, deliver its embedding once, and release its CPU KV slots."""
+        req = _req("embed")
+        req.sampling_params.max_new_tokens = 0
+        req.sampling_params.normalize(None)
+        req_pool = ReqToTokenPool(2, 8, "cpu", enable_memory_saver=False)
+        allocator = TokenToKVPoolAllocator(
+            8, torch.float32, "cpu", SimpleNamespace(device="cpu"), need_sort=False
+        )
+        cache = RadixCache(
+            CacheInitParams(
+                disable=True,
+                req_to_token_pool=req_pool,
+                token_to_kv_pool_allocator=allocator,
+                page_size=1,
+                is_eagle=False,
+            )
+        )
+        self.s.req_to_token_pool = req_pool
+        self.s.token_to_kv_pool_allocator = allocator
+        req_pool.alloc([req])
+        tokens = allocator.alloc(len(req.origin_input_ids))
+        req_pool.write((req.kv.req_pool_idx, slice(0, len(tokens))), tokens)
+        req.kv.kv_committed_len = req.kv.kv_allocated_len = len(tokens)
+        last = self._prefill(req)
+        self.s._on_step_launch(last)
+        submitted = last.copy()
+        result = EmbeddingBatchResult(embeddings=torch.tensor([[1.0, 2.0]]))
+        running = ScheduleBatch(reqs=[], batch_is_full=True)
+
+        plan = self.s.get_next_batch_to_run(running, last)
+        self.s.running_batch = plan.running_batch
+        self.assertIs(req.owner_list, self.s.prefill_launched_reqs)
+        self.assertEqual(submitted.reqs, [req])
+        self.assertEqual(req.inflight_steps, 1)
+
+        delivered = []
+        kwargs = dict.fromkeys(
+            f.name
+            for f in fields(SchedulerBatchResultProcessor)
+            if f.default is MISSING
+        )
+        kwargs.update(
+            is_generation=False,
+            disaggregation_mode=DisaggregationMode.NULL,
+            token_to_kv_pool_allocator=allocator,
+            tree_cache=cache,
+            req_to_token_pool=req_pool,
+            request_retirer=release_only_retirer(tree_cache=cache),
+            still_in_batch=self.s.still_in_batch,
+            output_streamer=SimpleNamespace(
+                stream_output=lambda reqs, *_: delivered.extend(
+                    (r.rid, r.embedding) for r in reqs
+                )
+            ),
+        )
+        self.s.tree_cache = cache
+        self.s.batch_result_processor = SchedulerBatchResultProcessor(**kwargs)
+        with envs.SGLANG_ENABLE_RUNNING_REQS_CHECK.override(True):
+            self.s.process_batch_result(submitted, result)
+
+        self.assertEqual(delivered, [("embed", [1.0, 2.0])])
+        self.assertTrue(req.finished())
+        self.assertIsNone(req.owner_list)
+        self.assertEqual(req.inflight_steps, 0)
+        self.assertFalse(req.kv.holds_kv)
+        self.assertEqual(req_pool.available_size(), 2)
+        self.assertEqual(allocator.available_size(), 8)
+        self.assertIsNone(self.s.get_next_batch_to_run(running, last).batch_to_run)
 
 
 class TestRunningReqsHooks(CustomTestCase):
