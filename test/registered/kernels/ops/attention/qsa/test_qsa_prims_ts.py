@@ -384,12 +384,17 @@ def test_backend_keeps_default_path(server_args, width, draft_worker):
 
 
 @needs_sparse
-def test_backend_declines_pool_backed_without_zero_fill():
+@pytest.mark.parametrize("mode", ["post-capture", "memory-saver"])
+def test_backend_declines_pool_backed_without_zero_fill(mode):
     """The kernel reads the open block's unwritten slots, so a pool whose memory is
-    mapped without a fill (post-capture KV sizing) keeps the default path."""
-    backend, _, step, blocks, _ = backend_step(
-        7, pool_kwargs=dict(post_capture_active=True), **OPT_IN
-    )
+    mapped without a fill keeps the default path: post-capture KV sizing, and the
+    memory saver, which backs the pool again on resume."""
+    post_capture = dict(post_capture_active=True) if mode == "post-capture" else None
+    backend, pool, step, blocks, _ = backend_step(7, pool_kwargs=post_capture, **OPT_IN)
+    if mode == "memory-saver":
+        # The saver's own adapter allocates through an LD_PRELOAD hook that a test
+        # process does not have, so only what the backend reads from it is set.
+        pool.memory_saver_adapter = SimpleNamespace(enabled=True)
     assert backend._try_prims_ts_decode(**step, indices=blocks) is None
     assert backend._prims_ts is None
 
