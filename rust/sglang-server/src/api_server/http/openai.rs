@@ -61,11 +61,9 @@ pub(crate) fn render_chat_prompt(
     template::render_chat(formatter, body, request, defaults).map_err(|error| error.to_string())
 }
 
-/// Resolve the chat formatter, or `None` to disable the OpenAI chat-completions
-/// endpoint. Tokenization is the tokenizer pool's job (the api server never
-/// encodes); the formatter needs at most `tokenizer_config.json` — a built-in
-/// `--chat-template` name or a model-path-inferred legacy template resolve
-/// without it, so its absence must not disable chat.
+/// Resolve the formatter for OpenAI chat completions. The tokenizer pool
+/// encodes most prompts. DeepSeek recipe formatters encode their own prompts
+/// using the checkpoint tokenizer.
 pub(crate) fn load_chat_support(server_args: &ServerArgs) -> Option<ChatFormatter> {
     // Chat needs the tokenizer pool behind it: under `skip_tokenizer_init`
     // there is none (text cannot be submitted), so chat is disabled.
