@@ -324,6 +324,19 @@ class TestLegacyKvPoolHookDeprecation(CustomTestCase):
 class TestMpsDeviceMixin(CustomTestCase):
     """Tests for the built-in Apple MPS platform contract."""
 
+    def test_eager_does_not_load_the_compiled_allocator(self):
+        from sglang.srt.runtime_context import get_context
+
+        with (
+            get_context().override_server_args(
+                device="mps", mps_execution_backend="eager"
+            ),
+            patch.dict(
+                "sys.modules", {"sglang.srt.hardware_backend.mps.allocator": None}
+            ),
+        ):
+            self.assertIsNone(MpsSRTPlatform().get_paged_allocator_cls())
+
     @patch("torch.mps.driver_allocated_memory")
     @patch("torch.mps.recommended_max_memory")
     def test_common_device_helpers_handle_mps_inline(
