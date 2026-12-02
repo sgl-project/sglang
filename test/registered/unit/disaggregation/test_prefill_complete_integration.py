@@ -311,6 +311,82 @@ class TestAllocationIntegration(CustomTestCase):
             self.assertEqual(receiver.poll(), KVPoll.Failed)
         self.prefill.close_bootstrap_notify_worker()
 
+    def test_room_registration_conflict_does_not_emit_pre_sender_marker(self):
+        first = self.receiver(room=200)
+        second_mgr = self.manager("decode", 4)
+        self.endpoints[("decode", 4)] = second_mgr
+        conflict = self.receiver(room=200, decode=second_mgr)
+        self.flush()
+        self.assertEqual(first.poll(), KVPoll.Bootstrapping)
+        self.assertEqual(conflict.poll(), KVPoll.Failed)
+        with self.assertRaises(Exception) as ctx:
+            conflict.failure_exception()
+        self.assertNotIn("PD_PREFILL_BOOTSTRAP_FAILED:", str(ctx.exception))
+
+    def test_owned_room_fail_before_sender_does_not_emit_marker(self):
+        sender, receiver = self.sender(room=201), self.receiver(room=201)
+        self.flush()
+        # Room 201 already has an active sender; a second colliding request's
+        # fail_before_sender must be a no-op and must not mark the room.
+        self.prefill.fail_before_sender(201)
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
+        sender.mark_prefill_complete()
+        self.flush()
+        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+
+    def test_mm_receiver_waiting_list_removes_request_by_rid_on_completion_and_failure(
+        self,
+    ):
+        import time
+
+        from sglang.srt.disaggregation.encoder.receiver import (
+            MMReceiverHTTP,
+            WaitingMMRequestStatus,
+        )
+
+        receiver = MMReceiverHTTP.__new__(MMReceiverHTTP)
+        receiver.encoder_transfer_backend = "zmq_to_scheduler"
+        receiver.embedding_pool = None
+        receiver.registration_runner = None
+        receiver.recv_timeout = 60.0
+        receiver.tp_group = SimpleNamespace(cpu_group=None)
+        receiver._drain_scheduler_embeddings = lambda: None
+        receiver._sync_fail_info_across_tp = lambda _w: None
+        receiver.create_req = lambda req: req
+
+        def _make_waiter(rid, status):
+            return SimpleNamespace(
+                rid=rid,
+                recv_req=SimpleNamespace(rid=rid),
+                status=status,
+                start_time=time.time(),
+                error_msg="encoder failed"
+                if status == WaitingMMRequestStatus.FAIL
+                else None,
+                error_code=400 if status == WaitingMMRequestStatus.FAIL else None,
+                _try_recv_mm_data=lambda: None,
+                release_resources=lambda: None,
+                close_recv_socket=lambda: None,
+            )
+
+        w_pending = _make_waiter("rid-pending", WaitingMMRequestStatus.PENDING)
+        w_ok = _make_waiter("rid-ok", WaitingMMRequestStatus.SUCCESS)
+        w_fail = _make_waiter("rid-fail", WaitingMMRequestStatus.FAIL)
+        receiver.waiting_list = [w_pending, w_ok, w_fail]
+        receiver.waiting_by_rid = {w.rid: w for w in receiver.waiting_list}
+
+        with patch("torch.distributed.all_reduce", return_value=None):
+            new_recv_reqs, abort_reqs = MMReceiverHTTP.process_waiting_requests(
+                receiver, []
+            )
+
+        self.assertEqual([r.rid for r in new_recv_reqs], ["rid-ok"])
+        self.assertEqual([r.rid for r, _, _ in abort_reqs], ["rid-fail"])
+        remaining_rids = [w.rid for w in receiver.waiting_list]
+        self.assertEqual(remaining_rids, ["rid-pending"])
+        self.assertEqual(list(receiver.waiting_by_rid.keys()), ["rid-pending"])
+
     def test_decode_ranks_pulling_one_prefill_rank_all_admit(self):
         """Decode DCP ranks sharing a prefill rank all hear the room's readiness."""
         second = self.manager("decode", 3)

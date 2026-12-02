@@ -23,6 +23,7 @@ class BootstrapRoom(msgspec.Struct):
     ready: bool = False
     ready_notified: list[Endpoint] = []
     failed: bool = False
+    failure_reason: str | None = None
     expires_at: float = 0.0
     # The transfer succeeded and decode has been told; the owner has not
     # released the room yet.
@@ -131,7 +132,13 @@ class DeferredBootstrap:
             state = self.rooms.get(room)
             return state is not None and state.owner is not None and state.concluded
 
-    def fail(self, room: int, *, unowned_only: bool = False) -> BootstrapNotification:
+    def fail(
+        self,
+        room: int,
+        *,
+        unowned_only: bool = False,
+        failure_reason: str | None = None,
+    ) -> BootstrapNotification:
         with self.lock:
             state = self._room(room)
             if unowned_only and state.owner is not None:
@@ -141,9 +148,22 @@ class DeferredBootstrap:
                 # Decode already holds a concluded transfer's Success.
                 return None
             state.failed = True
+            if failure_reason is not None:
+                state.failure_reason = failure_reason
             if state.owner is None:
                 state.expires_at = time.monotonic() + self.timeout
             return self._notification(state, state.endpoints)
+
+    def failure_reason_for(self, room: int, endpoints: list[Endpoint]) -> str | None:
+        with self.lock:
+            state = self.rooms.get(room)
+            if state is None or not state.failed or state.failure_reason is None:
+                return None
+            # Rejections from register() (fan_in mismatch / excess receiver)
+            # are not added to state.endpoints and must stay unmarked.
+            if not any(ep in state.endpoints for ep in endpoints):
+                return None
+            return state.failure_reason
 
     def cancel(self, room: int) -> None:
         """Record decode's ABORT; on a concluded room it cancels the room's
