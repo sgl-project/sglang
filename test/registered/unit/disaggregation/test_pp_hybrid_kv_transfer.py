@@ -6,17 +6,19 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.prefill import _transfer_start_layer
 from sglang.srt.disaggregation.utils import (
     build_kv_layer_ids,
     build_transfer_entry_pairs,
+    setup_state_kv_args,
 )
 from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
-from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MLATokenToKVPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
@@ -200,6 +202,33 @@ def _npu_mla_pool(
 
 
 class TestNpuMlaLayerMetadata(CustomTestCase):
+    def test_state_setup_selects_indexer_transfer_from_pool(self):
+        indexed_pool = _npu_mla_pool(0, 2, indexer_layer_ids=[0])
+        dense_pool = _npu_mla_pool(0, 2)
+        indexed_pool.kpool_use_compress = dense_pool.kpool_use_compress = False
+        gpu_pool = object.__new__(MLATokenToKVPool)
+        gpu_pool.layer_num, gpu_pool.page_size = 2, 2
+        gpu_pool.kv_buffer = torch.empty((2, 2, 2, 1, 4))
+
+        kv_args = KVArgs()
+        mgr = object.__new__(MooncakeKVManager)
+        mgr.kv_args = kv_args
+        self.assertFalse(kv_args.dsa_index_k_replicated_on_decode)
+        self.assertTrue(mgr._dsa_index_k_relayout)
+
+        # Reuse the args to check that setup clears a previous pool's policy.
+        for name, pool, replicated in (
+            ("npu_indexer", indexed_pool, True),
+            ("npu_dense", dense_pool, False),
+            ("npu_indexer_again", indexed_pool, True),
+            ("gpu_mla", gpu_pool, False),
+        ):
+            with self.subTest(pool=name):
+                setup_state_kv_args(kv_args, _static_storage(pool), total_kv_layers=2)
+                self.assertEqual(kv_args.dsa_index_k_replicated_on_decode, replicated)
+                self.assertEqual(mgr._dsa_index_k_relayout, not replicated)
+                self.assertEqual(StateType.DSA in kv_args.state_types, replicated)
+
     def _ids(self, pool, draft=None):
         return build_kv_layer_ids(
             token_to_kv_pool=pool,

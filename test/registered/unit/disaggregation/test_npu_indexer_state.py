@@ -79,6 +79,7 @@ class TestNpuIndependentIndexerState(CustomTestCase):
     def _manager(self, manager_class, src_ids, dst_ids, widths, rank=0):
         mgr = object.__new__(manager_class)
         mgr.kv_args = SimpleNamespace(
+            dsa_index_k_replicated_on_decode=False,
             state_types=[StateType.DSA],
             state_data_ptrs=[[1_000_000 * (i + 1) for i in range(len(src_ids))]],
             state_item_lens=[widths],
@@ -117,7 +118,6 @@ class TestNpuIndependentIndexerState(CustomTestCase):
         )
         return mgr, info, writes
 
-    @patch.object(MooncakeKVManager, "_dsa_index_k_relayout", False)
     def test_every_decode_rank_receives_all_indexer_pages_and_scales(self):
         # 529 valid tokens in five physical pages, with a 17-token tail.
         source_pages = np.array([2, 3, 6, 7, 8], dtype=np.int32)
@@ -132,6 +132,7 @@ class TestNpuIndependentIndexerState(CustomTestCase):
                         widths=[32768, 32768, 512, 512],
                         rank=rank,
                     )
+                    mgr.kv_args.dsa_index_k_replicated_on_decode = True
                     req = SimpleNamespace(
                         room=17,
                         mooncake_session_id="decode",
@@ -157,8 +158,7 @@ class TestNpuIndependentIndexerState(CustomTestCase):
                     self.assertCountEqual(blocks, expected)
                     self.assertIsNone(mgr.dsa_index_k_dcp_entries(info))
 
-    @patch.object(MooncakeKVManager, "_dsa_index_k_relayout", True)
-    def test_gpu_only_skips_state_send_for_indexer_relayout(self):
+    def test_sharded_indexer_skips_state_send_during_relayout(self):
         for relayout in (False, True):
             with self.subTest(relayout=relayout):
                 width = 32768

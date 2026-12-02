@@ -560,6 +560,7 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
                         kv_data_ptrs=[10000],
                         num_draft_entries=0,
                         engine_rank=0,
+                        dsa_index_k_replicated_on_decode=False,
                         dsa_index_k_token_bytes=(value_bytes, scale_bytes),
                         state_types=[StateType.DSA],
                         state_data_ptrs=[[500000, 600000]],

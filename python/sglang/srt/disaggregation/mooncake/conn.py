@@ -103,7 +103,6 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils.device import is_npu
 from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
@@ -370,8 +369,6 @@ def _uses_flat_entry_layout(
 
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
-    _dsa_index_k_relayout = not is_npu()
-
     sender_trace_module = "mooncake"
 
     AUX_DATA_HEADER = b"AUX_DATA"
@@ -1793,6 +1790,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 for (src, src_offset), dst in zip(sources, index_k.dst_keys)
             ]
         return copies
+
+    @property
+    def _dsa_index_k_relayout(self) -> bool:
+        return not self.kv_args.dsa_index_k_replicated_on_decode
 
     def dsa_index_k_dcp_entries(
         self, registration_info: KVArgsRegisterInfo
