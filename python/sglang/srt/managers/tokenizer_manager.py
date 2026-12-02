@@ -1776,6 +1776,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._validate_for_matryoshka_dim(obj)
 
         self._validate_token_indices_to_pool(obj, input_ids)
+        self._validate_multi_item_delimiter_indices(obj, input_ids)
 
         # Validate generation-specific fields
         if isinstance(obj, GenerateReqInput):
@@ -2005,6 +2006,30 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             raise ValueError(
                 "token_indices_to_pool must be a non-empty list of prompt "
                 f"positions in [0, {seq_len}), got {indices!r}."
+            )
+
+    def _validate_multi_item_delimiter_indices(
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+        input_ids: Optional[List[int]],
+    ) -> None:
+        # The forward gathers the hidden states before these positions: an empty
+        # list, or a position past the prompt (as auto-truncation leaves them),
+        # breaks that gather.
+        indices = obj.multi_item_delimiter_indices
+        if indices is None or input_ids is None:
+            return
+        seq_len = len(input_ids)
+        if (
+            not isinstance(indices, list)
+            or not indices
+            or any(type(i) is not int or not 0 <= i < seq_len for i in indices)
+        ):
+            raise ValueError(
+                "multi_item_delimiter_indices must be a non-empty list of prompt positions "
+                f"in [0, {seq_len}). "
+                "A prompt cut by --allow-auto-truncate loses its later items: "
+                "send fewer or shorter items."
             )
 
     def _validate_logprob_start_len(self, obj: GenerateReqInput) -> None:

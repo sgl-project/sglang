@@ -1,7 +1,7 @@
 import unittest
 from types import SimpleNamespace
 
-from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
 from sglang.srt.runtime_context import get_context
@@ -96,6 +96,51 @@ class TestSamplingMaskValidation(CustomTestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, "token_indices_to_pool"):
                         self.manager._validate_one_request(req, req.input_ids)
+
+    def test_multi_item_delimiter_indices_must_be_prompt_positions(self):
+        """Multi-item scoring gathers the hidden state before each delimiter
+        position, so an empty list or a position outside the prompt used to
+        crash the forward instead of failing the request."""
+        for indices, accepted in (
+            ([1, 2], True),
+            ([], False),
+            ([3], False),
+            ([-1], False),
+        ):
+            with self.subTest(indices=indices):
+                req = GenerateReqInput(
+                    input_ids=[1, 2, 3],
+                    sampling_params={"max_new_tokens": 0},
+                    multi_item_delimiter_indices=indices,
+                )
+                if accepted:
+                    self.manager._validate_one_request(req, req.input_ids)
+                else:
+                    with self.assertRaisesRegex(
+                        ValueError, "multi_item_delimiter_indices"
+                    ):
+                        self.manager._validate_one_request(req, req.input_ids)
+
+    def test_auto_truncated_multi_item_request_is_rejected(self):
+        """--allow-auto-truncate cut a multi-item prompt but kept the delimiter
+        positions of the dropped items, which then pointed past the prompt and
+        crashed the forward."""
+        self.manager.allow_auto_truncate = True
+        self.manager._embedding_preserve_last_token_id = None
+        self.manager.model_config.is_matryoshka = False
+        for req_cls, is_generation, sampling_params in (
+            (GenerateReqInput, True, {"max_new_tokens": 0}),
+            (EmbeddingReqInput, False, {}),
+        ):
+            with self.subTest(req=req_cls.__name__):
+                self.manager.is_generation = is_generation
+                req = req_cls(
+                    input_ids=[1] * 200,
+                    sampling_params=sampling_params,
+                    multi_item_delimiter_indices=[10, 150, 199],
+                )
+                with self.assertRaisesRegex(ValueError, "multi_item_delimiter_indices"):
+                    self.manager._validate_one_request(req, req.input_ids)
 
     def test_logprob_start_len_must_be_at_least_minus_one(self):
         for logprob_start_len, return_logprob, accepted in (
