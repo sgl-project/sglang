@@ -550,6 +550,66 @@ class TestKtRoutedScaling(CustomTestCase):
                 )
                 self.assertIs(quant_info.apply_routed_scaling_factor, not fused_in_topk)
 
+    def test_cutlass_runner_honors_the_flag_for_every_quant_type(self):
+        """The runner used to apply the hook for bf16 and fp8 only, so an fp4
+        caller's apply_routed_scaling_factor=True had no effect."""
+        from sglang.srt.layers.moe.moe_runner import flashinfer_cutlass
+
+        kernel_out = torch.full((2, 4), 3.0)
+
+        def fake_kernel(*, output, **_):
+            return [output.copy_(kernel_out)]
+
+        runner_config = SimpleNamespace(
+            apply_router_weight_on_input=False,
+            is_gated=True,
+            routed_scaling_factor=self.ROUTED_SCALING_FACTOR,
+            moe_ep_size=1,
+            moe_ep_rank=0,
+            moe_tp_size=1,
+            moe_tp_rank=0,
+        )
+        dispatch_output = StandardDispatchOutput(
+            hidden_states=torch.zeros(2, 4, dtype=torch.bfloat16),
+            hidden_states_scale=None,
+            topk_output=StandardTopKOutput(
+                topk_weights=torch.ones(2, 1),
+                topk_ids=torch.zeros(2, 1, dtype=torch.int32),
+                router_logits=torch.zeros(2, 1),
+            ),
+        )
+        scales = [torch.zeros(1)] * 6
+        with (
+            patch.object(
+                flashinfer_cutlass,
+                "_flashinfer_cutlass_fused_moe",
+                return_value=(fake_kernel, None),
+            ),
+            patch.object(flashinfer_cutlass, "_activation_type", return_value=None),
+            patch.object(
+                flashinfer_cutlass, "_cutlass_moe_tune_max_num_tokens", return_value=8
+            ),
+            patch.object(flashinfer_cutlass, "is_sm120", return_value=False),
+        ):
+            for apply_scale in (True, False):
+                with self.subTest(apply_routed_scaling_factor=apply_scale):
+                    quant_info = flashinfer_cutlass.FlashInferCutlassMoeQuantInfo(
+                        quant_type="fp4",
+                        w13_weight=torch.zeros(8, dtype=torch.uint8),
+                        w2_weight=torch.zeros(8, dtype=torch.uint8),
+                        quant_scales=scales,
+                        output_dtype=torch.float32,
+                        apply_routed_scaling_factor=apply_scale,
+                    )
+                    output = flashinfer_cutlass._run_flashinfer_cutlass(
+                        dispatch_output=dispatch_output,
+                        quant_info=quant_info,
+                        runner_config=runner_config,
+                        output=torch.empty(2, 4),
+                    )
+                    scale = self.ROUTED_SCALING_FACTOR if apply_scale else 1.0
+                    torch.testing.assert_close(output, kernel_out * scale)
+
     def test_models_leave_kt_scaling_to_the_wrapper(self):
         """A model-side KT multiply scales the GPU experts a second time."""
         import sglang.srt.models
