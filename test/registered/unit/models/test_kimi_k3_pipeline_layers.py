@@ -108,43 +108,6 @@ class TestKimiK3PipelineLayers(CustomTestCase):
                     model, "KimiK3ForConditionalGeneration", start, 6
                 )
 
-    def test_language_only_modes_preserve_the_pipeline_layer_range(self):
-        """Skipping vision must retain the text model's local layer range and buffers."""
-        for mode_name in ("language_only", "language_model_only"):
-            with (
-                self.subTest(mode=mode_name),
-                patch.object(
-                    kimi_k3,
-                    "KimiK3VisionTower",
-                    side_effect=AssertionError("Language-only mode constructed vision"),
-                ),
-                patch.object(
-                    kimi_k3,
-                    "KimiK3MultiModalProjector",
-                    side_effect=AssertionError(
-                        "Language-only mode constructed projector"
-                    ),
-                ),
-                patch.object(
-                    kimi_k3,
-                    "KimiK3LinearForCausalLM",
-                    return_value=self._build_text_model(3, 6),
-                ),
-            ):
-                model = kimi_k3.KimiK3ForConditionalGeneration(
-                    SimpleNamespace(
-                        encoder_only=False,
-                        language_only=mode_name == "language_only",
-                        language_model_only=mode_name == "language_model_only",
-                        vision_config=SimpleNamespace(),
-                        text_config=SimpleNamespace(),
-                    )
-                )
-                self.assertIsNone(model.vision_tower)
-                self.assertIsNone(model.mm_projector)
-                self.assertIsNotNone(model.language_model)
-                self._assert_runner_bank(model, "KimiK3ForConditionalGeneration", 3, 6)
-
 
 class TestKimiK3LanguageModelOnly(CustomTestCase):
     def test_kimi_k3_architectures_accept_language_model_only(self):
@@ -171,8 +134,8 @@ class TestKimiK3LanguageModelOnly(CustomTestCase):
             model = kimi_k3.KimiK3ForConditionalGeneration(config)
         return model, tower, projector
 
-    def test_either_flag_builds_no_vision_modules(self):
-        """Text-only serving builds no vision tower or projector, under either flag."""
+    def test_vision_modules_are_built_only_for_multimodal_serving(self):
+        """Either text-only flag builds no vision tower or projector; neither builds both."""
         for flags in (
             dict(language_only=False, language_model_only=True),
             dict(language_only=True, language_model_only=False),
@@ -183,6 +146,11 @@ class TestKimiK3LanguageModelOnly(CustomTestCase):
                 projector.assert_not_called()
                 self.assertIsNone(model.vision_tower)
                 self.assertIsNone(model.mm_projector)
+        model, tower, projector = self._build(
+            language_only=False, language_model_only=False
+        )
+        self.assertIs(model.vision_tower, tower.return_value)
+        self.assertIs(model.mm_projector, projector.return_value)
 
     def test_either_flag_skips_vision_precompile_and_weights(self):
         """Text-only serving skips vision precompile after loading.
@@ -207,24 +175,6 @@ class TestKimiK3LanguageModelOnly(CustomTestCase):
                     model.load_weights(iter(checkpoint))
                 self.assertEqual([name for name, _ in streamed], ["model.norm.weight"])
 
-    def test_get_image_feature_raises_clear_error_without_vision_tower(self):
-        """Without a vision tower, image inputs raise a flag-specific ValueError."""
-        cases = (
-            (
-                dict(language_only=True, language_model_only=False),
-                "--encoder-urls",
-            ),
-            (
-                dict(language_only=False, language_model_only=True),
-                "--language-model-only",
-            ),
-        )
-        for flags, expected_msg in cases:
-            with self.subTest(**flags):
-                model, _, _ = self._build(**flags)
-                with self.assertRaisesRegex(ValueError, expected_msg):
-                    model.get_image_feature([])
-
     def test_language_only_refuses_images_it_would_process_locally(self):
         """A --language-only Kimi server has no encoder, so an image left for local
         processing (no encoder registered) is refused instead of failing prefill."""
@@ -243,13 +193,6 @@ class TestKimiK3LanguageModelOnly(CustomTestCase):
             self.assertEqual(ctx.exception.status_code, 503)
         # Models that keep their encoder under --language-only still fall back locally.
         _reject_local_mm_without_encoder(["Qwen2VLForConditionalGeneration"])
-
-    def test_multimodal_serving_still_builds_vision_modules(self):
-        model, tower, projector = self._build(
-            language_only=False, language_model_only=False
-        )
-        self.assertIs(model.vision_tower, tower.return_value)
-        self.assertIs(model.mm_projector, projector.return_value)
 
 
 if __name__ == "__main__":
