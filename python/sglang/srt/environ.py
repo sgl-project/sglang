@@ -2663,6 +2663,10 @@ class Envs:
     # localization in one kernel (DcpFusedTopK, SM100, multicast).
     SGLANG_ENABLE_DSA_DCP_FUSED_TOPK = EnvBool(False)
     SGLANG_DISABLE_DSA_INDEXER_FUSION = EnvBool(False)
+    # gfx950, --dsa-prefill-backend triton, raw fp8 KV, 8 or 16 heads: run prefill
+    # sparse MLA on AITER's fp8 kernel over compacted top-k indices. A bf16 q is then
+    # quantized per tile instead of cast unscaled, which changes numerics.
+    SGLANG_ENABLE_DSA_AITER_FP8_PREFILL = EnvBool(False)
     # Opt-in perf path for --dsa-prefill-backend flashmla_sparse_q8: fuse the
     # absorbed q bmm with the nope/rope concat + fp8 cast so q is written
     # directly in fp8 ("born fp8") and the standalone concat-cast kernel
