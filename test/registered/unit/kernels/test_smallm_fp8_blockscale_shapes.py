@@ -5,6 +5,7 @@ and covers K exactly, and a (max M,) band goes to the fallback GEMM."""
 import os
 import re
 import unittest
+from unittest import mock
 
 from sglang.kernels.ops.gemm import smallm_fp8_blockscale_gfx950 as B
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -75,6 +76,23 @@ class TestSmallMFp8BlockscaleShapes(CustomTestCase):
         self.assertIsNone(B._config(49, 6144, 4096))
         # an existing shape is unchanged
         self.assertEqual(B._config(32, 5120, 4096), (2, 4, 16, 1))
+        # no rows: the fallback GEMM
+        self.assertIsNone(B._config(0, 2624, 6144))
+
+    def test_deterministic_inference_takes_fallback(self):
+        # every band of a shape with a split-K band, split or not, goes to the
+        # fallback GEMM; shapes without one are unchanged
+        with mock.patch.dict(
+            os.environ, {"SGLANG_ENABLE_DETERMINISTIC_INFERENCE": "1"}
+        ):
+            for N, K in ((128, 6144), (2624, 6144), (6144, 4096)):
+                for M in range(1, 97):
+                    self.assertIsNone(B._config(M, N, K), f"{M=} {N=} {K=}")
+                    self.assertFalse(B.prefers_bf16_input(M, N, K))
+            self.assertEqual(B._config(32, 5120, 4096), (2, 4, 16, 1))
+            self.assertEqual(B._config(8, 4096, 2048), (1, 4, 8, 1))
+        self.assertEqual(B._config(8, 2624, 6144), (1, 6, 16, 1))
+        self.assertEqual(B._config(16, 6144, 4096), (2, 8, 8, 1))
 
 
 if __name__ == "__main__":

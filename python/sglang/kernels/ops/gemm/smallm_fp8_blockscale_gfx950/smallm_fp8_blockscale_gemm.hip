@@ -117,7 +117,8 @@ __device__ __forceinline__ void gemm_body(const Args& a) {
     }
 }
 
-// out[i] = bf16(sum_{ks < KS} part[ks][i]) over i < MN (MN % 4 == 0), summed in ks order from 0: deterministic.
+// out[i] = bf16(sum_{ks < KS} part[ks][i]) over i < MN (MN % 4 == 0), summed in ks order from 0.
+// Fixed order: stable run to run for a fixed batch.
 struct ReduceArgs {
     const float* part; uint16_t* out;
     int32_t MN, KS;

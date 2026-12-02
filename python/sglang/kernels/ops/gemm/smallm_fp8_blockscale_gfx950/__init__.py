@@ -3,10 +3,10 @@
 Split-K bands (SHAPES entries with a fifth field) write fp32 partials to a
 workspace; a second kernel on the same stream sums them in a fixed order, so
 stream order, not a cross-block fence, publishes them. The output is stable
-run to run for a fixed batch, but not batch-invariant: the split, and so the
-summation order, depends on the M band a batch falls in. Under SGLang's
-deterministic inference (--enable-deterministic-inference, which sets
-SGLANG_ENABLE_DETERMINISTIC_INFERENCE) split-K bands go to the fallback GEMM.
+run to run for a fixed batch, but not batch-invariant: the kernel, the split
+and so the summation order depend on the M band a batch falls in. When
+SGLANG_ENABLE_DETERMINISTIC_INFERENCE is set (--enable-deterministic-inference),
+every M of a shape with a split-K band goes to the fallback GEMM.
 
 Workspaces are keyed by (device, stream, N, K), so calls on two streams never
 share one; calls on one stream run in order. A captured call uses the workspace
@@ -88,9 +88,17 @@ _split_ws = {}
 _reduce_fn = None
 # (M, N, K) -> (kernel, grid.x, block, K splits, workspace size or None): the per-call setup, built once.
 _plans = {}
+# shapes with a split-K band: their kernel and split change with the M band, so
+# they all go to the fallback GEMM under SGLANG_ENABLE_DETERMINISTIC_INFERENCE
+_SPLIT_K_SHAPES = {nk for nk, bands in SHAPES.items() if any(len(b) > 4 for b in bands)}
 
 
 def _config(M, N, K):
+    """(N tiles/block, K steps/wave, waves, K splits) for (M, N, K), or None: the fallback GEMM."""
+    if M < 1 or (
+        (N, K) in _SPLIT_K_SHAPES and envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+    ):
+        return None
     cfg = next((cfg for max_m, *cfg in SHAPES.get((N, K), ()) if M <= max_m), None)
     return None if not cfg else (tuple(cfg) + (1,))[:4]
 
@@ -167,8 +175,6 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
     if plan is None:
         plan = _plans[(M, N, K)] = _plan(M, N, K, cfg)
     fn, grid, block, splits, size = plan
-    if splits > 1 and envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get():
-        return None
     stream = torch.cuda.current_stream().cuda_stream
     out = torch.empty(M, N, dtype=torch.bfloat16, device=x.device)
     part = _workspace(x.device, stream, N, K, size) if splits > 1 else None

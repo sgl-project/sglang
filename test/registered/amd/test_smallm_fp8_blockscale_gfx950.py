@@ -10,13 +10,17 @@ from sglang.srt.layers.quantization import fp8_utils
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=20, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 SHAPES = [(5120, 4096), (4608, 4096), (4096, 2048), (2560, 4096), (4096, 1024)]
 MS = (1, 3, 4, 8, 9, 16, 17, 24, 32)
 # Split-K stress: graph replays per (N, K, M). CI runs the default; set
 # SGLANG_SMALLM_FP8_BS_STRESS_REPLAYS=5000 for the full run.
 STRESS_REPLAYS = int(os.environ.get("SGLANG_SMALLM_FP8_BS_STRESS_REPLAYS", "200"))
+if STRESS_REPLAYS < 1:
+    raise ValueError(
+        f"SGLANG_SMALLM_FP8_BS_STRESS_REPLAYS must be >= 1, got {STRESS_REPLAYS}"
+    )
 STRESS_CALLS = 4  # kernel launches per graph, alternating two inputs
 # the M the split-K bands serve (GLM-5.3 TP4 decode and verify), band edges included
 STRESS_SHAPES = (
@@ -94,6 +98,7 @@ class TestSmallMFp8BlockscaleGfx950(CustomTestCase):
         x = _x(4, 2048)
         unaligned = torch.randn(4, 2052, device="cuda").bfloat16()[:, :2048]
         for bad_x, bad_w in (
+            (_x(0, 2048), wq),
             (_x(33, 2048), wq),
             (x.half(), wq),
             (unaligned, wq),
@@ -160,15 +165,38 @@ class TestSmallMFp8BlockscaleGfx950(CustomTestCase):
             self.assertTrue(torch.equal(out, eager))
 
     def test_split_k_off_in_deterministic_inference(self):
-        # split-K output depends on the M band: deterministic inference takes the fallback
-        wq = _w(torch.randn(2624, 6144, device="cuda") * 0.5)
-        ws = torch.rand(21, 48, device="cuda") * 1e-2
+        # a shape with a split-K band changes kernel and split with the M band:
+        # under deterministic inference all its bands, split or not, take the fallback
+        def weights(n, k):
+            ws = torch.rand((n + 127) // 128, k // 128, device="cuda") * 1e-2
+            return _w(torch.randn(n, k, device="cuda") * 0.5), ws
+
+        qkv_a, o_proj, idx_wk = (
+            weights(2624, 6144),
+            weights(6144, 4096),
+            weights(128, 6144),
+        )
+        cases = (
+            (32, qkv_a),  # split-K band
+            (8, qkv_a),  # non-split band of a split-K shape
+            (16, o_proj),  # non-split band of a split-K shape
+            (1, idx_wk),
+        )
         with mock.patch.dict(
             os.environ, {"SGLANG_ENABLE_DETERMINISTIC_INFERENCE": "1"}
         ):
-            self.assertIsNone(B.try_smallm_fp8_bs_linear(_x(32, 6144), wq, ws))
-            self.assertIsNotNone(B.try_smallm_fp8_bs_linear(_x(8, 6144), wq, ws))
-        self.assertIsNotNone(B.try_smallm_fp8_bs_linear(_x(32, 6144), wq, ws))
+            for m, (wq, ws) in cases:
+                n, k = wq.shape
+                self.assertIsNone(
+                    B.try_smallm_fp8_bs_linear(_x(m, k), wq, ws), f"{n=} {m=}"
+                )
+                self.assertFalse(B.prefers_bf16_input(m, n, k), f"{n=} {m=}")
+            # a shape without a split-K band is unchanged
+            self.assertIsNotNone(
+                B.try_smallm_fp8_bs_linear(_x(4, 4096), *weights(5120, 4096))
+            )
+        for m, (wq, ws) in cases:
+            self.assertIsNotNone(B.try_smallm_fp8_bs_linear(_x(m, wq.shape[1]), wq, ws))
 
     def test_split_k_workspace_per_stream(self):
         # the same shape on two streams at once: each stream has its own workspace
