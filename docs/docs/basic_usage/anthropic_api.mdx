@@ -282,6 +282,8 @@ The `/v1/messages` endpoint accepts the standard Anthropic Messages API paramete
 [Anthropic Messages API reference](https://docs.anthropic.com/en/api/messages) for the full list.
 
 Reasoning models are supported through the same `--reasoning-parser` mechanism as the OpenAI-compatible
-endpoint; pass the model's reasoning kwarg via the request (e.g. `thinking` for DeepSeek-V3-style models,
-`enable_thinking` for Qwen3-style models). See [OpenAI APIs - Completions](./openai_api_completions) for
+endpoint. Turn thinking on or off with the Anthropic `thinking` parameter (`{"type": "enabled"}`,
+`{"type": "disabled"}`, or `{"type": "adaptive"}`, which runs as enabled); SGLang maps it onto the model's
+own chat-template switch. `budget_tokens` is accepted but not enforced, and `output_config.effort` maps to
+the OpenAI `reasoning_effort` setting. See [OpenAI APIs - Completions](./openai_api_completions) for
 the reasoning-parser / chat-template mapping.

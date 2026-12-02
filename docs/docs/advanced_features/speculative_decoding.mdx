@@ -35,7 +35,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
 - **You have a UNO adapter for the target model**: Use **UNO** with `--speculative-algorithm UNO` and `--uno-lora-path ...`.
 - **You have a DFlash draft checkpoint**: Use **DFLASH** with `--speculative-algorithm DFLASH` and `--speculative-draft-model-path ...`.
 - **You have a smaller draft LLM**: Use **STANDALONE** (`--speculative-algorithm STANDALONE`).
-- **No extra model available**: Use **NGRAM** (`--speculative-algorithm NGRAM`, CUDA-only).
+- **No extra model available**: Use **NGRAM** (`--speculative-algorithm NGRAM`; CUDA, CPU, or Intel XPU).
 
 ### Method comparison (mini table)
 
@@ -115,7 +115,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Ngram cache from previous tokens</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>--speculative-algorithm NGRAM</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA-only; no DP attention (<code>--attn-dp-size</code> &gt; 1); disables overlap scheduler &amp; mixed chunked prefill</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA, CPU, or Intel XPU; no DP attention (<code>--attn-dp-size</code> &gt; 1); disables mixed chunked prefill</td>
     </tr>
 </tbody>
 </table>
@@ -803,9 +803,7 @@ print(response.choices[0].message.content)
 Speculative decoding runs the V2 speculative workers (e.g. `StandaloneWorkerV2`, `EAGLEWorkerV2`) with the overlap scheduler enabled by default. Pass `--disable-overlap-schedule` to fall back to the synchronous (non-overlap) path.
 
 Notes:
-- The overlap scheduler currently only supports `--speculative-eagle-topk 1`; **set `--speculative-eagle-topk 1` explicitly**.
-- If you explicitly set `--speculative-eagle-topk > 1`, the server will error.
-- If you omit `--speculative-eagle-topk`, auto-tuning may pick `topk > 1` for some models (e.g. Llama). This is incompatible with the overlap scheduler and may not always trigger an immediate config error, so set `--speculative-eagle-topk 1` explicitly.
+- `--speculative-eagle-topk` above 1 works with the overlap scheduler. The server rejects it only in these cases: MTP, the `trtllm_mha` attention backend, DSA drafts that attend to their own chain, and `page_size > 1` on an attention backend other than `flashinfer`, `fa3`, or `triton`.
 
 ```bash Command
 python3 -m sglang.launch_server \
@@ -866,7 +864,7 @@ Enable it with:
   <tbody>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-num-draft-tokens</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Number of draft tokens verified per step. If omitted, defaults to <code>min(--speculative-ngram-max-trie-depth, 12)</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Number of draft tokens verified per step. If omitted, defaults to <code>12</code>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>12</code> (with default ngram settings)</td>
     </tr>
     <tr>
@@ -898,9 +896,9 @@ Enable it with:
 </table>
 
 Notes:
-- Ngram speculative decoding **only supports CUDA**.
+- Ngram speculative decoding supports **CUDA, CPU, and Intel XPU** devices.
 - It currently **does not support** DP attention (`--attn-dp-size` > 1).
-- It disables the overlap scheduler and mixed chunked prefill.
+- It disables mixed chunked prefill. The overlap scheduler stays on, except on CPU.
 - If `--speculative-ngram-max-bfs-breadth > 1` (thus `speculative_eagle_topk > 1`) and `page_size > 1`, use `--attention-backend flashinfer`; otherwise the server will error.
 
 ```bash Command

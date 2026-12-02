@@ -95,7 +95,7 @@ for item in response_json:
 
 - `query` (required): The query text to rank documents against
 - `documents` (required): List of documents to be ranked
-- `model` (required): Model to use for reranking
+- `model` (optional): Accepted for client compatibility and ignored; the server reranks with the model it was launched with
 - `top_n` (optional): Maximum number of documents to return. Defaults to returning all documents. If specified value is greater than the total number of documents, all documents will be returned.
 - `return_documents` (optional): Whether to return documents in the response. Defaults to `True`.
 
@@ -140,7 +140,7 @@ curl -X POST http://127.0.0.1:8001/v1/rerank \
 
 - `query` (required): The query text to rank documents against
 - `documents` (required): List of documents to be ranked
-- `model` (required): Model to use for reranking
+- `model` (optional): Accepted for client compatibility and ignored; the server reranks with the model it was launched with
 - `instruct` (optional): Instruction text for the reranker
 - `top_n` (optional): Maximum number of documents to return. Defaults to returning all documents. If specified value is greater than the total number of documents, all documents will be returned.
 - `return_documents` (optional): Whether to return documents in the response. Defaults to `True`.
@@ -330,7 +330,7 @@ for item in results:
 - `documents` (required): List where each document can be a string or list of content parts (same format as query)
 - `instruct` (optional): Instruction text for the reranker
 - `top_n` (optional): Maximum number of documents to return
-- `return_documents` (optional): Whether to return documents in the response (default: `false`)
+- `return_documents` (optional): Whether to return documents in the response (default: `true`)
 
 ### Common Pitfalls
 

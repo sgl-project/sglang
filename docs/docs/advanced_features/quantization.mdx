@@ -51,10 +51,10 @@ The following table summarizes quantization method support across NVIDIA and AMD
     </tr>
     <tr>
       <td><code>mxfp8</code></td>
-      <td>No</td>
-      <td>No</td>
+      <td>Yes</td>
+      <td>Yes</td>
       <td>Yes (950PR/DT Series for Diffusion, LLM Dense Linear and LLM MoE)</td>
-      <td>Ascend NPU only; online + offline MXFP8 for Diffusion models (e.g., Wan2.2), LLM Dense Linear, and LLM MoE (FusedMoE, e.g. Qwen3-30B-A3B) on 950PR/DT Series; uses CANN <code>npu_dynamic_mx_quant</code> / <code>npu_quant_matmul</code> (dense) and <code>npu_grouped_matmul_swiglu_quant_v2</code> / <code>npu_grouped_matmul</code> (MoE) kernels</td>
+      <td>On NVIDIA: Blackwell with FlashInfer, or Hopper (SM90) with DeepGEMM. On AMD: ROCm gfx95. On Ascend NPU: online + offline MXFP8 for Diffusion models (e.g., Wan2.2), LLM Dense Linear, and LLM MoE (FusedMoE, e.g. Qwen3-30B-A3B) on 950PR/DT Series; uses CANN <code>npu_dynamic_mx_quant</code> / <code>npu_quant_matmul</code> (dense) and <code>npu_grouped_matmul_swiglu_quant_v2</code> / <code>npu_grouped_matmul</code> (MoE) kernels</td>
     </tr>
     <tr>
       <td><code>mxfp_w4a8</code></td>
@@ -259,7 +259,7 @@ Backend selection applies to **blockwise FP8**, **MXFP8** (dense linear), and **
 
 **`auto` selection order:** 1) DeepGEMM (SM90/SM100, installed); 2) FlashInfer TRTLLM (SM100, FlashInfer available); 3) CUTLASS (SM120); 4) AITER (AMD); 5) Triton (fallback).
 
-**MXFP8 dense linear:** `auto` uses `flashinfer_cutlass` on SM100 (else `triton`). `flashinfer_cutlass` is fastest on most shapes; `flashinfer_trtllm` is faster only at small M.
+**MXFP8 dense linear:** `auto` picks `flashinfer_cutedsl` on Blackwell GPUs where FlashInfer's CuTe DSL kernel is supported and `flashinfer_cutlass` on other Blackwell GPUs, DeepGEMM on Hopper (SM90), the gfx95 kernel on ROCm, and `xpu_scaled_mm` on Intel XPU. Other devices have no MXFP8 dense kernel and raise an error. `flashinfer_cutlass` is fastest on most shapes; `flashinfer_trtllm` is faster only at small M.
 
 **MXFP8 dense linear, HALOps (opt-in):** `--fp8-gemm-backend halops` routes MXFP8 (group-32) dense linear GEMM through [HALOps](https://github.com/PaddlePaddle/HALOps) w8a8 kernels on SM100. The package is published on PaddlePaddle's CUDA 13.2 package page rather than PyPI; the official Docker image installs it, and outside Docker install it explicitly:
 

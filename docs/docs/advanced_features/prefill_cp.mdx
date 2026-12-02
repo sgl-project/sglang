@@ -106,11 +106,11 @@ CP subdivides the existing TP world; it does not add another GPU multiplier. Wit
 ```text
 TP world size = attention DP size × attention CP size × attention TP size
 
-Example: --tp 4 --dp 1 --attn-cp-size 2
+Example: --tp 4 --attn-dp-size 1 --attn-cp-size 2
          → one attention DP group, CP=2, attention TP=2
 ```
 
-The server requires `--tp` to be divisible by `--dp × --attn-cp-size`. The attention layout does not by itself specify the dense FFN or MoE layout; those use their own parallelism settings.
+The server requires `--tp` to be divisible by `--attn-dp-size × --attn-cp-size`. The attention layout does not by itself specify the dense FFN or MoE layout; those use their own parallelism settings.
 
 <Warning>
 For DSA models, such as the GLM-5 series and DeepSeek V3.2, use `interleave`; `zigzag` is currently unavailable. Do not use a smaller `--attn-cp-size` to request hybrid attention TP/CP for DSA models. Broader compatibility is planned for future support.

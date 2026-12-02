@@ -6,14 +6,14 @@ metatags:
 Apart from the OpenAI compatible APIs, the SGLang Runtime also provides its native server APIs. We introduce the following APIs:
 
 - `/generate` (text generation model)
-- `/get_model_info`
+- `/model_info`
 - `/server_info`
 - `/health`
 - `/health_generate`
 - `/flush_cache`
 - `/update_weights`
 - `/encode`(embedding model)
-- `/v1/rerank`(cross encoder rerank model)
+- `/v1/rerank`(rerank model)
 - `/v1/score`(decoder-only scoring)
 - `/v1/decisions`(typed decisions on a chat model)
 - `/classify`(reward model)
@@ -76,7 +76,7 @@ Get the information of the model.
 - `embedding`: The resolved embedding-serving plan. It includes pooling, normalization, execution and attention style, Matryoshka dimensions, cache policy, and effective BCG prefill settings. This field is available when the model configuration exposes an embedding capability contract.
 
 ```python Example
-url = f"http://localhost:{port}/get_model_info"
+url = f"http://localhost:{port}/model_info"
 
 response = requests.get(url)
 response_json = response.json()
@@ -101,10 +101,7 @@ assert response_json.keys() == {
 
 ## Get Server Info
 Gets the server information including CLI arguments, token limits, and memory pool sizes.
-- Note: `get_server_info` merges the following deprecated endpoints:
-  - `get_server_args`
-  - `get_memory_pool_size`
-  - `get_max_total_num_tokens`
+- Note: `/get_model_info` and `/get_server_info` are deprecated aliases of `/model_info` and `/server_info`.
 
 ```python Example
 url = f"http://localhost:{port}/server_info"
@@ -222,7 +219,7 @@ terminate_process(embedding_process)
 ```
 
 ## v1/rerank (cross encoder rerank model)
-Rerank a list of documents given a query using a cross-encoder model. Note that this API is only available for cross encoder model like [BAAI/bge-reranker-v2-m3](https://huggingface.co/BAAI/bge-reranker-v2-m3) with `attention-backend` `triton` and `torch_native`.
+Rerank a list of documents given a query. This API serves cross-encoder models like [BAAI/bge-reranker-v2-m3](https://huggingface.co/BAAI/bge-reranker-v2-m3) (with `attention-backend` `triton` and `torch_native`) and decoder-only rerankers such as Qwen3-Reranker and Qwen3-VL-Reranker. See [Rerank Models](../supported-models/rerank_models) for the launch command of each kind.
 
 ```python Example
 reranker_process, port = launch_server_cmd("""

@@ -17,7 +17,7 @@ To address these challenges, we introduce Encoder–Prefill–Decode (EPD) Disag
 You can launch a language-only model using `--language-only`, or an encoder-only model using `--encoder-only`.
 When launching a language-only model, you must additionally specify the encoder service endpoints via `--encoder-urls`.
 
-We support multiple encoder transfer backends, including zmq_to_scheduler, zmq_to_tokenizer, and mooncake (the default is zmq_to_scheduler). The backend can be selected using `--encoder-transfer-backend`.
+We support multiple encoder transfer backends, including zmq_to_scheduler, zmq_to_tokenizer, and mooncake. The default is `auto`, which selects a backend based on the model and the TP size. The backend can be selected using `--encoder-transfer-backend`.
 
 ### Encoder transfer with Mooncake
 

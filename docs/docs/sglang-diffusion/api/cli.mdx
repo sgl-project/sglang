@@ -339,7 +339,7 @@ width: 1280
 num_inference_steps: 6
 seed: 1024
 fps: 24
-precision: bf16
+dit_precision: bf16
 vae_precision: fp16
 vae_tiling: true
 vae_sp: true

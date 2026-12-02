@@ -62,11 +62,11 @@ shape, but long video sampling can amplify small floating-point differences.
 
 Throughput serving. A single encode call must carry more than one prompt for DP
 to engage, so raise the batching ceiling too; an encoder flag deliberately does
-not change DiT batching for you:
+not change DiT batching for you. Dynamic batching only merges requests on text-to-image and text-to-video pipelines, so use one of those:
 
 ```bash
 sglang serve \
-  --model-path Wan-AI/Wan2.2-TI2V-5B-Diffusers \
+  --model-path Wan-AI/Wan2.2-T2V-A14B-Diffusers \
   --model-type diffusion \
   --num-gpus 2 \
   --tp-size 1 \

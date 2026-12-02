@@ -18,7 +18,7 @@ PD Disaggregation resolves these by separating the two stages, enabling tailored
 
 For the design details, please refer to [link](https://docs.google.com/document/d/1rQXJwKd5b9b1aOzLh98mnyMhBMhlxXA5ATZTHoQrwvc/edit?tab=t.0).
 
-Currently, we support Mooncake and NIXL as the transfer engine.
+The transfer engine is selected with `--disaggregation-transfer-backend`: `mooncake` (default), `mooncake_tcp`, `nixl`, `mori`, or `ascend`.
 
 ## Decode allocation policy
 
@@ -130,7 +130,7 @@ Serving-side capability enforcement is tracked in [#39122](https://github.com/sg
 ### Requirements
 
 ```bash
-uv pip install mooncake-transfer-engine
+uv pip install "mooncake-transfer-engine-cuda13==0.3.14"
 ```
 
 On Intel XPU, the PyPI wheel has no XPU support. Use the XPU Docker image (`docker/xpu.Dockerfile`), or build Mooncake from source with icpx and `-DUSE_XPU=ON -DUSE_TENT=ON`; see [Intel GPUs (XPU)](../hardware-platforms/xpu) for the runtime settings.
@@ -610,7 +610,7 @@ To use per-GPU CLI selection, unset `UCX_NET_DEVICES`; keep it configured on hos
 Use ascend backend with [memfabric_hybrid](https://gitcode.com/Ascend/memfabric_hybrid) and ASCEND_MF_STORE_URL being set
 
 ```bash Command
-pip install memfabric-hybrid==1.0.0
+pip install "memfabric-hybrid==1.5.0.dev20261127"
 export ASCEND_MF_STORE_URL="tcp://xxx.xx.xxx.xxx:xxxx"
 ```
 Use mooncake backend, more details can be found in mooncake section.
