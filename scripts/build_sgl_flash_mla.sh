@@ -1,27 +1,26 @@
 #!/bin/bash
 # Build the sgl-flash-mla wheel inside a CUDA-versioned container.
 #
-# Usage: build_sgl_flash_mla.sh <PYTHON_VERSION> <CUDA_VERSION> <FLASHMLA_SRC> [ARCH] [CU_TAG]
+# Usage: build_sgl_flash_mla.sh <PYTHON_VERSION> <CUDA_VERSION> <FLASHMLA_SRC> [ARCH]
 #   PYTHON_VERSION: e.g. 3.12 -- only picks the interpreter that drives the build.
 #                   The wheel is abi3 and serves CPython 3.10+ whichever is used.
 #   CUDA_VERSION:   13.4
 #   FLASHMLA_SRC:   path to a checkout of sgl-project/FlashMLA (submodules included)
 #   ARCH:           x86_64 (default) or aarch64
-#   CU_TAG:         cu134 (default) or cu130 -- the PyTorch CUDA channel the wheel
-#                   is built against and published for. TORCH_VER in the
-#                   environment picks the torch version (default: the Dockerfile's).
+#
+# Env:
+#   TORCH_VER: torch the wheel is built against, from the PyTorch cu134 channel
+#              (default: the Dockerfile's).
 #
 # Writes:
-#   <FLASHMLA_SRC>/dist/      — wheel tagged +<CU_TAG> and manylinux2014
-#   <FLASHMLA_SRC>/dist-pypi/ — the same wheel with +<CU_TAG> stripped
+#   <FLASHMLA_SRC>/dist/      — wheel tagged +cu134 and manylinux2014
+#   <FLASHMLA_SRC>/dist-pypi/ — the same wheel with +cu134 stripped
 #                               (PyPI rejects local-version segments)
 #
 # On the two version numbers: the kernels are compiled by CUDA 13.4, because they
 # use `cvt` with `.scaled::n2::ue8m0` (nvcc >= 13.1) and older toolkits emit
-# suboptimal instructions for them. The +<CU_TAG> tag describes the *runtime* the
-# wheel is published for: the extensions link libcudart.so.13, whose SONAME
-# carries only the major version, and call no cudart API newer than 13.0, so the
-# wheel also loads against a torch from an older CUDA 13 channel.
+# suboptimal instructions for them. The +cu134 tag describes the *runtime* the
+# wheel is published for (torch from the PyTorch cu134 channel).
 set -ex
 
 if [ $# -lt 3 ]; then
@@ -33,22 +32,14 @@ PYTHON_VERSION="$1"
 CUDA_VERSION="$2"
 FLASHMLA_SRC="$(cd "$3" && pwd)"
 ARCH="${4:-$(uname -i)}"
-CU_TAG="${5:-cu134}"
+CU_TAG=cu134
 
 if [ "${CUDA_VERSION}" != "13.4" ]; then
   echo "Unsupported CUDA_VERSION: ${CUDA_VERSION} (the kernels require 13.4)" >&2
   exit 1
 fi
 
-case "${CU_TAG}" in
-  cu130|cu134) ;;
-  *)
-    echo "Unsupported CU_TAG: ${CU_TAG} (expected cu130 or cu134)" >&2
-    exit 1
-    ;;
-esac
-
-TORCH_BUILD_ARGS=(--build-arg TORCH_CUDA_TAG="${CU_TAG}")
+TORCH_BUILD_ARGS=()
 if [ -n "${TORCH_VER:-}" ]; then
   TORCH_BUILD_ARGS+=(--build-arg TORCH_VER="${TORCH_VER}")
 fi
