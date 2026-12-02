@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
@@ -219,6 +219,7 @@ def _cache_for_wrapper(**kwargs):
         "pp_size": 1,
         "pp_group": None,
         "metrics_collector": None,
+        "token_to_kv_pool_allocator": None,
     }
     defaults.update(kwargs)
     # The stand-in's window slots, as a tree with these slots reports them.
