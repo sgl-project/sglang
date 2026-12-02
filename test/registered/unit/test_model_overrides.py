@@ -1045,5 +1045,71 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
 
 
+class TestGptOssSm90Mxfp4Overrides(CustomTestCase):
+    """SM90 GPT-OSS MXFP4 defaults to Marlin MoE while SM100/SM120 keep FlashInfer."""
+
+    @staticmethod
+    def _args(**overrides):
+        from sglang.srt.server_args import ServerArgs
+
+        return ServerArgs(model_path="dummy", **overrides)
+
+    @staticmethod
+    def _hf_config(quant_method: str | None = "mxfp4"):
+        qcfg = {"quant_method": quant_method} if quant_method is not None else None
+        return SimpleNamespace(
+            architectures=["GptOssForCausalLM"],
+            quantization_config=qcfg,
+        )
+
+    def test_sm90_mxfp4_selects_marlin_moe_runner(self):
+        from sglang.srt.arg_groups.model_overrides import gpt_oss as gpt_oss_module
+
+        server_args = self._args()
+        with override_platform(
+            is_sm90=True, is_sm100=False, is_sm120=False, is_hip=False, is_xpu=False
+        ):
+            updates = gpt_oss_module._gpt_oss_overrides(
+                server_args, self._hf_config("mxfp4")
+            )
+
+        self.assertEqual(updates["moe_runner_backend"], "marlin")
+        self.assertEqual(updates["attention_backend"], "fa3")
+        self.assertEqual(updates["dtype"], "bfloat16")
+        validate_declarations(server_args, [("_gpt_oss_overrides", updates)])
+
+    def test_sm100_and_sm120_mxfp4_keep_flashinfer_mxfp4(self):
+        from sglang.srt.arg_groups.model_overrides import gpt_oss as gpt_oss_module
+
+        for arch_flag in ("is_sm100", "is_sm120"):
+            with self.subTest(arch_flag=arch_flag):
+                server_args = self._args()
+                flags = {
+                    "is_sm90": False,
+                    "is_sm100": False,
+                    "is_sm120": False,
+                    "is_hip": False,
+                    "is_xpu": False,
+                }
+                flags[arch_flag] = True
+                with override_platform(**flags):
+                    updates = gpt_oss_module._gpt_oss_overrides(
+                        server_args, self._hf_config("mxfp4")
+                    )
+                self.assertEqual(updates["moe_runner_backend"], "flashinfer_mxfp4")
+
+    def test_explicit_moe_runner_backend_is_preserved(self):
+        from sglang.srt.arg_groups.model_overrides import gpt_oss as gpt_oss_module
+
+        server_args = self._args(moe_runner_backend="flashinfer_mxfp4")
+        with override_platform(
+            is_sm90=True, is_sm100=False, is_sm120=False, is_hip=False, is_xpu=False
+        ):
+            updates = gpt_oss_module._gpt_oss_overrides(
+                server_args, self._hf_config("mxfp4")
+            )
+        self.assertNotIn("moe_runner_backend", updates)
+
+
 if __name__ == "__main__":
     unittest.main()

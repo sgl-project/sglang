@@ -181,6 +181,48 @@ class TestMxfp4CutlassTpShard(CustomTestCase):
             self.assertTrue(torch.equal(got, expected), name)
             self.assertFalse((got == 127).any(), name)
 
+    def test_marlin_supports_gpt_oss_whole_block_tp_shards(self):
+        from sglang.srt.layers.quantization.marlin_utils import (
+            check_moe_marlin_supports_layer,
+        )
+
+        runner_cfg = types.SimpleNamespace(
+            apply_router_weight_on_input=False,
+            is_gated=True,
+            activation="silu",
+        )
+        # Without whole-block loaded_intermediate_size, 2880 // 4 = 720 (720 % 32 == 16)
+        # is rejected even with allow_tile_padding=True.
+        unloaded_layer = types.SimpleNamespace(
+            hidden_size=GPT_OSS_HIDDEN,
+            intermediate_size_per_partition=GPT_OSS_INTERMEDIATE // 4,
+            moe_runner_config=runner_cfg,
+        )
+        self.assertFalse(
+            check_moe_marlin_supports_layer(unloaded_layer, 32, allow_tile_padding=True)
+        )
+
+        # GptOssForCausalLM._load_mxfp4_experts_weights shards by whole 32-element MXFP4
+        # blocks (e.g. TP=4 -> [736, 736, 736, 672], TP=8 -> [384 x 7, 192]).
+        for tp_size in (1, 2, 4, 8):
+            per_rank_inter = loader_rank_intermediate(GPT_OSS_INTERMEDIATE, tp_size)
+            for tp_rank in range(tp_size):
+                start = tp_rank * per_rank_inter
+                end = min((tp_rank + 1) * per_rank_inter, GPT_OSS_INTERMEDIATE)
+                loaded = max(0, end - start)
+                with self.subTest(tp_size=tp_size, tp_rank=tp_rank, loaded=loaded):
+                    layer = types.SimpleNamespace(
+                        hidden_size=GPT_OSS_HIDDEN,
+                        intermediate_size_per_partition=GPT_OSS_INTERMEDIATE // tp_size,
+                        loaded_intermediate_size=loaded,
+                        moe_runner_config=runner_cfg,
+                    )
+                    self.assertTrue(
+                        check_moe_marlin_supports_layer(
+                            layer, 32, allow_tile_padding=True
+                        )
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

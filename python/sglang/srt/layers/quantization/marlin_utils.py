@@ -274,7 +274,12 @@ def check_moe_marlin_supports_layer(
     layer: FusedMoE, group_size: int, allow_tile_padding: bool = False
 ) -> bool:
     hidden_size = layer.hidden_size
-    intermediate_size_per_partition = layer.intermediate_size_per_partition
+    loaded_intermediate_size = getattr(layer, "loaded_intermediate_size", None)
+    intermediate_size_per_partition = (
+        layer.intermediate_size_per_partition
+        if loaded_intermediate_size is None
+        else loaded_intermediate_size
+    )
     # apply_router_weight_on_input is not supported for moe marlin
     supports_router_weight = not layer.moe_runner_config.apply_router_weight_on_input
     if layer.moe_runner_config.is_gated:
