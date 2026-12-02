@@ -62,12 +62,15 @@ from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitche
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
-    request_allows_lossless,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
+from sglang.multimodal_gen.runtime.models.dits.common import (
+    rocm_gated_residual_operands_ok,
+    rocm_lossless,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
@@ -158,11 +161,6 @@ def _eager_rope(x, rope):
     return torch.view_as_real(z * rope[None, :, None]).flatten(-2).to(x.dtype)
 
 
-def _rocm_lossless():
-    # The Triton fast paths are not bit-exact on ROCm, so they need the lossless tier.
-    return _is_rocm and not torch.compiler.is_compiling() and request_allows_lossless()
-
-
 def _rope_table_matches(x, rope, half):
     return (
         x.ndim == 4
@@ -176,7 +174,7 @@ def _rope_table_matches(x, rope, half):
 
 def apply_rope(x, rope):
     if (
-        _rocm_lossless()
+        rocm_lossless()
         and x.is_cuda
         and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and x.shape[-1] % 2 == 0
@@ -208,7 +206,7 @@ def apply_qk_norm_rope(x, norm, rope):
             logger=logger,
         )
     if (
-        _rocm_lossless()
+        rocm_lossless()
         and x.is_cuda
         and x.dtype in (torch.float16, torch.bfloat16)
         and x.shape[-1] == 128
@@ -311,7 +309,7 @@ def projected_residual_gate_add(layer, hidden, residual, gate):
 
 
 def apply_modulation(x, norm, scale):
-    if _rocm_lossless() and can_use_gated_residual_layernorm_modulate(x, scale):
+    if rocm_lossless() and can_use_gated_residual_layernorm_modulate(x, scale):
         return layernorm_modulate(x, scale, norm.eps)
     if x.is_cuda and can_use_fused_layernorm_modulate(x.dtype, x.shape[-1]):
         return _MODULATION_FUSION.run(
@@ -323,12 +321,8 @@ def apply_modulation(x, norm, scale):
 
 
 def _fused_gated_residual(residual, update, gate, *per_batch):
-    return (
-        _rocm_lossless()
-        and update.shape == residual.shape
-        and update.is_contiguous()
-        and update.dtype == residual.dtype
-        and can_use_gated_residual_layernorm_modulate(residual, gate, *per_batch)
+    return rocm_lossless() and rocm_gated_residual_operands_ok(
+        residual, update, gate, *per_batch
     )
 
 
