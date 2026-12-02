@@ -1976,6 +1976,113 @@ class TestMnnvlPrefillSizingAndHardening(CustomTestCase):
                 create.assert_not_called()
                 self.assertTrue(fusion.is_flashinfer_allreduce_unavailable())
 
+    def test_repeated_warmup_reuse_still_syncs_unavailable_across_tp(self):
+        """Repeated warmup (e.g. elastic graph recapture) where a cross-node
+        subgroup reuses its 2048-token workspace must still enter the full-TP
+        availability vote so resizing peers never hang, and must clean up its
+        reused workspaces if a peer resize fails."""
+        moe_coord = MagicMock()
+        moe_coord.device_group = object()
+        moe_coord.cpu_group = object()
+        attn_coord = MagicMock()
+        attn_coord.device_group = object()
+        attn_coord.cpu_group = object()
+
+        def split_groups(*, use_attn_tp_group):
+            if use_attn_tp_group:
+                return (4, 0, attn_coord)
+            return (12, 4, moe_coord)
+
+        def same_node_middle_rank(pg, source_rank=0):
+            if pg is attn_coord.cpu_group:
+                return [True, True, False, False]
+            return [True] * 6 + [False] * 6
+
+        fake_comm = _FakeFlashInferComm()
+        created = []
+
+        def make_ws(**kwargs):
+            ws = fake_comm.create_allreduce_fusion_workspace(**kwargs)
+            created.append(ws)
+            return ws
+
+        create = MagicMock(side_effect=make_ws)
+        sync_calls = [0]
+        fail_on_sync_call = [None]
+
+        def fake_sync_unavail():
+            sync_calls[0] += 1
+            if fail_on_sync_call[0] == sync_calls[0]:
+                fusion._flashinfer_allreduce_unavailable = True
+
+        buffers = get_resources().buffers
+        with (
+            get_context().override_server_args(
+                flashinfer_allreduce_fusion_backend="mnnvl",
+                tp_size=12,
+                attn_dp_size=3,
+                nnodes=2,
+            ),
+            override_platform(is_sm100=True, device_sm=103),
+            patch.object(fusion, "is_flashinfer_available", return_value=True),
+            patch.object(fusion, "_flashinfer_comm", fake_comm),
+            patch.object(fusion, "_TorchDistBackend", return_value=MagicMock()),
+            patch.object(fusion, "_create_allreduce_fusion_workspace", create),
+            patch.object(
+                fusion, "_preflight_check_workspace_memory", return_value=True
+            ),
+            patch.object(
+                fusion, "in_the_same_node_as", side_effect=same_node_middle_rank
+            ),
+            patch.object(fusion, "is_one_nvlink_clique", return_value=True),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(
+                fusion,
+                "_sync_allreduce_unavailable_across_tp",
+                side_effect=fake_sync_unavail,
+            ),
+            patch.object(fusion, "resolve_fusion_group", side_effect=split_groups),
+        ):
+            # Warmup 1: allocates both 2048-token workspaces and syncs twice.
+            fusion.pre_initialize_workspaces(
+                max_token_num=2048,
+                hidden_dim=2560,
+                dtype=torch.bfloat16,
+                prefill_token_budget=16384,
+            )
+            self.assertEqual(create.call_count, 2)
+            self.assertEqual(sync_calls[0], 2)
+
+            # Warmup 2: both workspaces are reused, yet both TP availability
+            # votes still run so resizing outer subgroups never hang.
+            fusion.pre_initialize_workspaces(
+                max_token_num=2048,
+                hidden_dim=2560,
+                dtype=torch.bfloat16,
+                prefill_token_budget=16384,
+            )
+            self.assertEqual(create.call_count, 2)
+            self.assertEqual(sync_calls[0], 4)
+            self.assertFalse(fusion.is_flashinfer_allreduce_unavailable())
+            self.assertTrue(all(not ws.destroyed for ws in created))
+
+            # Warmup 3: an outer peer fails during its attention resize (sync
+            # call #6); reusing rank learns unavailability and cleans up.
+            fail_on_sync_call[0] = 6
+            fusion.pre_initialize_workspaces(
+                max_token_num=2048,
+                hidden_dim=2560,
+                dtype=torch.bfloat16,
+                prefill_token_budget=16384,
+            )
+            self.assertEqual(create.call_count, 2)
+            self.assertEqual(sync_calls[0], 6)
+            self.assertTrue(fusion.is_flashinfer_allreduce_unavailable())
+            self.assertTrue(all(ws.destroyed for ws in created))
+            self.assertNotIn("flashinfer_fusion_moe_tp_workspace", buffers)
+            self.assertNotIn("flashinfer_fusion_attn_tp_workspace", buffers)
+            self.assertNotIn("flashinfer_fusion_workspaces_by_group", buffers)
+
 
 if __name__ == "__main__":
     unittest.main()

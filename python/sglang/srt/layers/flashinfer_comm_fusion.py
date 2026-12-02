@@ -1286,6 +1286,7 @@ def ensure_workspace_initialized(
     use_attn_tp_group: bool = True,
     fallback_max_token_num: Optional[int] = None,
     allow_resize: bool = True,
+    sync_unavailable: bool = True,
 ):
     """Ensure workspace is initialized."""
     if _flashinfer_allreduce_unavailable or uses_cutedsl_ar_fusion():
@@ -1401,10 +1402,11 @@ def ensure_workspace_initialized(
             fallback_max_token_num=fallback_max_token_num,
         )
 
-        _sync_allreduce_unavailable_across_tp()
-        if _flashinfer_allreduce_unavailable and owner.initialized:
-            owner.cleanup()
-            return False
+        if sync_unavailable:
+            _sync_allreduce_unavailable_across_tp()
+            if _flashinfer_allreduce_unavailable and owner.initialized:
+                owner.cleanup()
+                return False
 
     if not owner.initialized or _flashinfer_allreduce_unavailable:
         return False
@@ -1740,14 +1742,24 @@ def pre_initialize_workspaces(
         if ws <= 1:
             return False
         fallback = max_token_num if group_max_token_num > max_token_num else None
-        return ensure_workspace_initialized(
+        ok = ensure_workspace_initialized(
             max_token_num=group_max_token_num,
             hidden_dim=hidden_dim,
             dtype=dtype,
             use_oneshot=use_oneshot,
             use_attn_tp_group=use_attn_tp_group,
             fallback_max_token_num=fallback,
+            sync_unavailable=False,
         )
+        # Always synchronize availability across the full TP group even when a
+        # subgroup reuses its existing owner (e.g. repeated warmup after an OOM
+        # fallback where only some heterogeneous subgroups retry enlarging), so
+        # reusing ranks never skip the collective while resizing peers wait.
+        _sync_allreduce_unavailable_across_tp()
+        if _flashinfer_allreduce_unavailable:
+            cleanup_flashinfer_workspace()
+            return False
+        return ok
 
     if same_group:
         # When attention-TP and MoE share the exact same communicator group,
@@ -1884,12 +1896,11 @@ def pre_initialize_workspaces(
 
     # Initialize MoE workspace
     _init_group(False, moe_ws, moe_coord, moe_target)
+    if _flashinfer_allreduce_unavailable:
+        return
 
     # Initialize attention workspace
     _init_group(True, attn_ws, attn_coord, attn_target)
-
-    if _flashinfer_allreduce_unavailable:
-        cleanup_flashinfer_workspace()
 
 
 def cleanup_flashinfer_workspace():
