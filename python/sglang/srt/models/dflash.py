@@ -805,9 +805,25 @@ class DFlashMLAAttention(DeepseekV2AttentionMLA):
         swa_cache_loc: Optional[torch.Tensor] = None,
         cache_loc_2d: Optional[torch.Tensor] = None,
         commit_lens: Optional[torch.Tensor] = None,
+        ring_pool=None,
+        ring_cache_loc_2d: Optional[torch.Tensor] = None,
     ) -> None:
-        """With cache_loc_2d, writes only each request's first commit_lens rows."""
+        """With cache_loc_2d, writes only each request's first commit_lens rows.
+        ``ring_pool``: the same rows also go to a rank-local draft window ring at
+        ``ring_cache_loc_2d`` (dflash_draft_window_ring.py)."""
         k_nope, k_pe = self.project_context_kv(positions, hidden_states)
+        if ring_pool is not None:
+            if cache_loc_2d is None or ring_cache_loc_2d is None:
+                raise ValueError(
+                    "A draft window ring takes a verify block's prefix writes only."
+                )
+            ring_pool.layer_router.layer(self.attn_mqa.layer_id).store_mla_prefix(
+                self.attn_mqa,
+                KVWriteLoc(ring_cache_loc_2d, physical=True),
+                commit_lens,
+                k_nope,
+                k_pe,
+            )
         if cache_loc_2d is None:
             pool.set_mla_kv_buffer(
                 self.attn_mqa,

@@ -23,6 +23,7 @@ from sglang.srt.configs.hybrid_arch import (
 from sglang.srt.configs.model_config import (
     AttentionArch,
     ModelConfig,
+    dflash_draft_attends_rank_local,
     dsa_layer_skips_topk,
     get_dsa_index_head_dim,
     get_dsa_index_kpool,
@@ -399,6 +400,10 @@ def _draft_quant_config(draft_model_config: ModelConfig):
 
 
 def draft_loc_space_scale(*, hf_config, use_mla_backend: bool, dcp_size: int) -> int:
+    if use_mla_backend and dflash_draft_attends_rank_local(hf_config, dcp_size):
+        # Its pool keeps the target's DCP layout; a rank-local window ring next to
+        # it serves the rank-local attention.
+        return 1
     execution_width = (
         mla_attention_dcp_size(hf_config, dcp_size=dcp_size, is_nextn=True)
         if use_mla_backend
@@ -3068,6 +3073,48 @@ class KVCacheConfigurator:
         )
         return ring_bytes
 
+    def _dflash_draft_window_ring_bytes(self) -> int:
+        """The rank-local window ring a rank-local DFLASH draft attention reads,
+        next to the draft's DCP-sharded pool (dflash_draft_window_ring.py)."""
+        aux = self.spec_aux_config
+        if (
+            self.is_draft_worker
+            or not self.spec_algorithm.is_dflash_family()
+            or aux.draft_model_config is None
+            or aux.draft_model_config.attention_arch != AttentionArch.MLA
+            or not self.dflash_draft_cell_size_per_token
+        ):
+            return 0
+        draft_hf_config = aux.draft_model_config.hf_config
+        if not dflash_draft_attends_rank_local(
+            draft_hf_config, get_parallel().attn_dcp_size
+        ):
+            return 0
+        from sglang.srt.speculative.dflash_draft_window_ring import (
+            draft_window_ring_pool_rows,
+        )
+
+        max_num_reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
+        page_size = get_schedule().page_size
+        rows = draft_window_ring_pool_rows(
+            draft_hf_config,
+            block_size=int(get_spec().speculative_num_draft_tokens),
+            # Request rows, PD pre-alloc rows and the padding row.
+            req_to_token_rows=(
+                self._req_pool_rows(max_num_reqs) + self._req_pool_pre_alloc_size() + 1
+            ),
+            page_size=page_size,
+        )
+        # The pool adds one padding page.
+        ring_bytes = (rows + page_size) * int(self.dflash_draft_cell_size_per_token)
+        logger.info(
+            "DFLASH draft window ring (rank-local draft attention): %d rows, "
+            "%.3f GB charged to the KV budget.",
+            rows,
+            ring_bytes / (1 << 30),
+        )
+        return ring_bytes
+
     def _hybrid_full_attention_pool_class(
         self, *, mha_pool_class: type, mla_pool_class: type, dsa_pool_class: type
     ) -> type:
@@ -3430,6 +3477,7 @@ class KVCacheConfigurator:
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
         rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)
+        rest_memory -= self._dflash_draft_window_ring_bytes() / (1 << 30)
 
         # Loaded weights (target + draft) can exceed the static budget
         if rest_memory <= 0:
