@@ -1697,7 +1697,8 @@
                     "group": "Kandinsky",
                     "pages": [
                       "cookbook/diffusion/Kandinsky/Kandinsky6",
-                      "cookbook/diffusion/Kandinsky/Kandinsky6-SR"
+                      "cookbook/diffusion/Kandinsky/Kandinsky6-SR",
+                      "cookbook/diffusion/Kandinsky/KandinskyS2V"
                     ]
                   },
                   {

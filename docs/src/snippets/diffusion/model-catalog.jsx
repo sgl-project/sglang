@@ -187,6 +187,15 @@ export const DiffusionModelCatalog = ({ category }) => {
       note: "Use VSR-distilled2steps. The non-distilled VSR output head is incompatible with the current Euler path.",
     },
     {
+      name: "Kandinsky S2V 1.0",
+      modelIds: [
+        "kandinskylab/Kandinsky-S2V-1.0-Lite-distill-Diffusers",
+        "kandinskylab/Kandinsky-S2V-1.0-Pro-distill-Diffusers",
+      ],
+      cookbook: "/cookbook/diffusion/Kandinsky/KandinskyS2V",
+      note: "Speech-to-video from a reference frame and a speech track; distilled checkpoints only, 512 buckets, monolithic serving.",
+    },
+    {
       name: "Wan 2.1",
       modelIds: [
         "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",

@@ -1,0 +1,261 @@
+---
+title: Kandinsky S2V 1.0
+description: "Deploy Kandinsky S2V 1.0 to animate a reference frame from a speech track."
+metatags:
+    description: "Serve Kandinsky S2V 1.0 Lite-distill and Pro-distill for speech-driven avatar video with SGLang Diffusion."
+modalities: [video]
+---
+
+import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+import { Deployment } from '/src/snippets/_deployment.jsx';
+import { config } from '/src/snippets/configs/Kandinsky/kandinsky-s2v.jsx';
+
+<DiffusionModelTags tags={["video", "speech-to-video", "reference frame", "whole-figure motion", "5-second chunks"]} />
+
+## 1. Quick start
+
+Use Linux with NVIDIA CUDA and a checkout containing this implementation. Install
+from the repo root:
+
+```bash
+uv pip install -e "python[diffusion]" --prerelease=allow
+```
+
+Start with Lite-distill on one H100. Every request needs a reference frame and a
+speech track; the prompt is optional. See the
+[installation guide](/docs/sglang-diffusion/installation) for platform setup.
+
+<Deployment config={config} />
+
+The request returns a video job ID. Poll `GET /v1/videos/{id}` until `status` is
+`completed`, then download `GET /v1/videos/{id}/content`: an MP4 at 25 fps whose
+audio track is the speech you sent. See
+[Download a completed video](#5-download-a-completed-video).
+
+## 2. Model capabilities
+
+[Kandinsky S2V 1.0](https://huggingface.co/kandinskylab) animates a person in a
+reference frame so that they speak the given track. It animates the whole
+figure, not only the mouth: the head and shoulders move with the rhythm of
+speech. Speech conditions the video frame by frame: each latent frame attends
+only to the audio features of its own time span.
+
+The video is generated in 5-second chunks, as many as cover the speech, and
+trimmed to its length; one request takes up to 300 s of speech. Choose Lite-distill
+for throughput and Pro-distill, the larger model, when the clip justifies about four
+times the time. Both run at three 512-pixel buckets, picked from the reference
+frame's aspect ratio.
+
+| Checkpoint | DiT | Steps | Guidance |
+| --- | ---: | ---: | ---: |
+| `kandinskylab/Kandinsky-S2V-1.0-Lite-distill-Diffusers` | 2B | 16 (pi-Flow) | distilled, 1.0 only |
+| `kandinskylab/Kandinsky-S2V-1.0-Pro-distill-Diffusers` | 21B | 16 (pi-Flow) | distilled, 1.0 only |
+
+Text and speech conditioning come from the Qwen2.5-Omni-7B Thinker (prompt hidden
+states and audio-tower features at 25 tokens per second), plus a pooled CLIP-L
+embedding. The visual stream is one packed sequence of FramePack memory at three
+temporal scales, the reference frame and the noisy chunk; the memory carries the
+previous chunk forward.
+
+## 3. Deployment details
+
+### Placement
+
+The default memory policy fits both checkpoints on one 80 GB H100: the DiT
+(4.7 GB on Lite, 44 GB on Pro) stays resident, and the Omni Thinker (16.6 GB),
+CLIP and the VAE stream their blocks from host memory. The Omni Thinker and CLIP
+load as Transformers models, wrapped so that their blocks offload layer by
+layer: the Thinker has no native implementation, and the native CLIP does not
+reproduce Diffusers bit for bit.
+
+`--layerwise-offload-components all` streams the DiT blocks too. It produces the
+same frames and costs no measurable time. On Pro it lowers the peak by 15 GiB;
+on Lite the VAE decode sets the peak either way. One GPU per run, same setup as
+the tables below, the four runs side by side:
+
+| Checkpoint | Placement | First request (s) | Hot request (s) | Peak (GiB) |
+| --- | --- | ---: | ---: | ---: |
+| Lite-distill | default | 183.9 | 179.0 | 42.7 |
+| Lite-distill | `--layerwise-offload-components all` | 178.0 | 176.1 | 42.7 |
+| Pro-distill | default | 710.5 | 676.0 | 57.5 |
+| Pro-distill | `--layerwise-offload-components all` | 675.2 | 672.9 | 42.8 |
+
+### Choosing a topology
+
+Ulysses sequence parallelism shards the packed visual sequence; the text and
+speech streams stay replicated. Two, four and eight GPUs produce the same frames
+as one GPU, bit for bit. Eight GPUs are for Pro only (eight does not divide
+Lite's 28 heads) and cut a Pro clip from about 11 minutes to under 2.
+
+Batch 1, 12 s of speech (three chunks), 512 x 768, 16 steps, BF16, SDPA,
+`quality="exact"`, on H100 80 GB:
+
+| Checkpoint | GPUs | First request (s) | Hot request (s) | Peak (GiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Lite-distill | 1 | 182.5 | 176.7 | 42.7 |
+| Lite-distill | 2 | 107.9 | 99.1 | 43.4 |
+| Lite-distill | 4 | 62.9 | 54.4 | 43.1 |
+| Pro-distill | 1 | 707.7 | 672.5 | 57.5 |
+| Pro-distill | 2 | 399.5 | 359.3 | 55.6 |
+| Pro-distill | 4 | 228.4 | 187.9 | 53.9 |
+| Pro-distill | 8 | 160.8 | 109.8 | 52.8 |
+
+Times are measured around `DiffGenerator.generate` and exclude model loading;
+startup warmup is disabled. The first request saves the MP4; hot requests are
+the median of three that follow it and do not. Peak is the device memory peak
+the request reports on the output rank.
+
+### Tensor parallelism
+
+`tp_size` splits the DiT's attention heads and feed-forward layers across GPUs,
+alone or times Ulysses. It is not bit-exact: the all-reduce changes the summation
+order, and the difference grows through the FramePack memory from chunk to chunk.
+On the same GPUs it is slower than Ulysses. What it buys is a lower peak on Pro,
+whose DiT weights are the largest resident component. Same setup as above:
+
+| Checkpoint | TP x Ulysses | First request (s) | Hot request (s) | Peak (GiB) | PSNR, chunks 1 / 2 / 3 (dB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Lite-distill | 2 x 1 | 113.4 | 108.6 | 42.7 | 52.3 / 52.0 / 49.9 |
+| Lite-distill | 2 x 2 | 67.2 | 60.4 | 43.1 | 52.3 / 52.0 / 49.9 |
+| Lite-distill | 4 x 1 | 75.0 | 70.5 | 42.7 | 53.9 / 48.2 / 50.1 |
+| Pro-distill | 2 x 1 | 422.1 | 396.9 | 42.7 | 53.6 / 43.5 / 34.3 |
+| Pro-distill | 4 x 1 | 272.5 | 253.0 | 42.7 | 53.5 / 42.3 / 29.4 |
+| Pro-distill | 2 x 4 | 147.5 | 116.5 | 43.2 | 53.6 / 43.5 / 34.3 |
+| Pro-distill | 8 x 1 | 202.5 | 181.9 | 42.7 | 53.5 / 48.5 / 37.1 |
+
+PSNR is against Diffusers. Prefer Ulysses; for a lower peak on one GPU,
+`--layerwise-offload-components all` keeps the frames exact.
+
+### Deployment limits
+
+- Monolithic serving only; encoder/denoiser/decoder disaggregation is not supported.
+- No Ring attention. TP must divide the heads (28 on Lite, 32 on Pro), and
+  Ulysses the heads left on each TP rank.
+- Distilled checkpoints only. Guidance is baked in: `guidance_scale` other than
+  1.0 is rejected, and a negative prompt has no effect.
+- The 512 buckets only: 512 x 512, 768 x 512 and 512 x 768 (height x width).
+- No LoRA, Cache-DiT or CFG parallelism.
+- No spatial-shard VAE decode; see [VAE decode](#vae-decode).
+
+## 4. Request examples
+
+### Request fields
+
+| Field | Meaning |
+| --- | --- |
+| `image_path` / `input_reference` | The reference frame. |
+| `audio_path` / `audio_reference` | The speech track, decoded with PyAV and resampled to 16 kHz for the encoder; the MP4 carries it at its own rate. |
+| `prompt` | Optional. Omitted or blank, the reference prompt the model was tuned with is used. |
+| `height`, `width` | Optional, together, and one of the three buckets. By default the bucket closest to the reference frame. |
+| `num_chunks` | Optional. By default as many 5-second chunks as cover the speech. |
+| `seed` | Seeds the noise and the VAE posterior sample of the reference frame. |
+| `quality` | `exact` (default) or `lossless`; see [Exactness and quality](#exactness-and-quality). |
+
+The frame rate is fixed at 25 fps, the clock the speech features are aligned to;
+another `fps` is rejected. `num_frames` does not control the length: the speech
+does.
+
+### Offline generation
+
+```bash
+sglang generate \
+  --model-path kandinskylab/Kandinsky-S2V-1.0-Lite-distill-Diffusers \
+  --attention-backend torch_sdpa --warmup-mode off \
+  --image-path /path/to/reference.png --audio-path /path/to/speech.wav \
+  --seed 42 --save-output
+```
+
+### Python API
+
+```python
+from sglang.multimodal_gen import DiffGenerator
+
+generator = DiffGenerator.from_pretrained(
+    model_path="kandinskylab/Kandinsky-S2V-1.0-Lite-distill-Diffusers",
+    num_gpus=1,
+    attention_backend="torch_sdpa",
+    warmup_mode="off",
+)
+try:
+    result = generator.generate(sampling_params_kwargs={
+        "image_path": "/path/to/reference.png",
+        "audio_path": "/path/to/speech.wav",
+        "seed": 42,
+        "save_output": True,
+        "output_path": "kandinsky_s2v_samples",
+    })
+    print(result.output_file_path)
+finally:
+    generator.shutdown()
+```
+
+For two, four or (Pro only) eight GPUs, set `num_gpus` and `ulysses_degree` to the GPU count,
+with `tp_size=1` and `ring_degree=1`. For [tensor parallelism](#tensor-parallelism), set
+`tp_size` too, with `num_gpus` equal to `tp_size` times `ulysses_degree`.
+
+## 5. Download a completed video
+
+```python Download
+import json
+import time
+import urllib.request
+
+base_url = "http://localhost:30000"
+video_id = "REPLACE_WITH_RETURNED_ID"
+deadline = time.monotonic() + 3600
+
+while time.monotonic() < deadline:
+    with urllib.request.urlopen(f"{base_url}/v1/videos/{video_id}", timeout=30) as response:
+        status = json.load(response)["status"]
+    if status == "completed":
+        break
+    if status == "failed":
+        raise RuntimeError(f"video {video_id} failed")
+    time.sleep(10)
+else:
+    raise TimeoutError(video_id)
+
+urllib.request.urlretrieve(f"{base_url}/v1/videos/{video_id}/content", "kandinsky_s2v.mp4")
+```
+
+## 6. Feature details
+
+### Exactness and quality
+
+With the default `quality="exact"`, SGLang reproduces the Diffusers
+implementation (`ModularPipeline`, diffusers 9904951) bit for bit on the same
+machine with SDPA: the conditioning, the reference latent, the latents of every
+chunk and every decoded frame, on both checkpoints. Compare on one machine: the
+speech features start as a Whisper log-mel spectrogram computed in NumPy on the
+CPU, whose rounding differs between CPU models, and that difference grows through
+the FramePack memory to 30-45 dB PSNR by the later chunks.
+
+`quality="lossless"` mounts the fused GroupNorm+SiLU kernel in the video VAE. It
+keeps the math and the precision but moves the rounding, and the shift in the
+reference latent (one bf16 ULP) grows through the FramePack memory from chunk to
+chunk. Against Diffusers, 12 s of speech:
+
+| Checkpoint | Chunk 1 | Chunk 2 | Chunk 3 |
+| --- | ---: | ---: | ---: |
+| Lite-distill | 51.1 dB | 51.4 dB | 52.6 dB |
+| Pro-distill | 53.5 dB | 47.6 dB | 36.2 dB |
+
+It saves 2 to 5% of the end-to-end time. Both outputs are valid videos; `exact`
+is the default because a long clip on Pro otherwise departs visibly from the
+reference.
+
+### VAE decode
+
+Each chunk is decoded in temporal tiles of 16 frames with a stride of 12, the
+Diffusers default, and never in spatial tiles: those shift pixels at the seams.
+A whole chunk cannot be decoded in one piece; the mid-block's causal attention
+mask alone would take 144 GiB. With Ulysses on N GPUs, GPU k decodes chunks
+k, k + N, ... and sends them to the others, so the decode of a three-chunk clip
+takes one chunk's time from three GPUs on. For memory, `--vae-tiling true` adds
+256-pixel spatial tiles, and `--vae-config.use-parallel-tiling true` spreads
+them over the GPUs, each of which then takes part in every chunk: on two GPUs
+the Lite peak drops to 12.3 GiB, and the decode takes 37.7 s instead of
+20.4 s. Spatial tiles shift pixels at the seams (38 to 40 dB against the
+default decode). The spatial-shard parallel decode
+(`--vae-config.use-parallel-decode`) is rejected: it decodes a chunk's 125
+frames in one piece and runs out of memory.
