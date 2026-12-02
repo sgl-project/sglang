@@ -603,6 +603,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # None for decode and synthetic capture batches. Running decode requests in
     # a mixed batch also end at a prediction boundary.
     extend_is_final_cpu: Optional[List[bool]] = None
+    # For input logprobs
+    input_logprob_temperatures: Optional[List[float]] = None
     # For LoRA
     lora_ids: Optional[List[str]] = None
     # For dumper: request IDs for cross-step sequence tracking
@@ -1103,6 +1105,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             top_logprobs_nums=batch.top_logprobs_nums,
             input_candidate_selectors=input_candidate_selectors(batch),
             token_ids_logprobs=batch.token_ids_logprobs,
+            input_logprob_temperatures=(
+                [req.logprob.input_logprob_temperature for req in batch.reqs]
+                if batch.return_logprob
+                else None
+            ),
             mm_inputs=batch.multimodal_inputs,
             encoder_cached=batch.encoder_cached,
             encoder_lens_cpu=batch.encoder_lens_cpu,

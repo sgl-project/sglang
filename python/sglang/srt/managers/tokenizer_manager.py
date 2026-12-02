@@ -2095,6 +2095,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 logprob_start_len=obj.logprob_start_len,
                 # A logprob batch gathers every request's count, including disabled ones.
                 top_logprobs_num=obj.top_logprobs_num if obj.return_logprob else 0,
+                input_logprob_temperature=obj.input_logprob_temperature,
                 token_ids_logprob=obj.token_ids_logprob,
                 token_ids_logprob_rows=obj.token_ids_logprob_rows,
                 return_sampling_mask=obj.return_sampling_mask,
@@ -3430,6 +3431,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 meta_info.update(_scheduler_time_stats(request_stats).to_meta_info())
 
             if getattr(state.obj, "return_logprob", False):
+                meta_info["input_logprob_temperature"] = getattr(
+                    state.obj, "input_logprob_temperature", 1.0
+                )
                 self.convert_logprob_style(
                     meta_info,
                     state,
