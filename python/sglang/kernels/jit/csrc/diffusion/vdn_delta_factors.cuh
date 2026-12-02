@@ -20,6 +20,9 @@
 // same swizzle is used for the smem copy of M^-1 consumed by the register-tiled GEMM B M^-1.
 //
 // Accuracy: the relative error vs fp64 matches the cholesky path; both are dominated by cond(M).
+//
+// HIP: the shuffles stay 32 lanes wide (half a wave64), so the lane mapping is the CUDA one.  The
+// 68 KB of shared memory per CTA fits only the 160 KB LDS of gfx95x.
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
@@ -38,7 +41,6 @@ constexpr int kDim = 128;                                                // dk =
 constexpr int kBlockSize = 256;                                          // 16 x 16 tiles of 8 x 8
 constexpr int kMinBlocksPerSm = 2;                                       // 128 registers per thread
 constexpr int kXsBytes = kDim * kDim * static_cast<int>(sizeof(float));  // 64 KB dynamic smem
-constexpr unsigned kFullMask = 0xffffffffu;
 
 // thread tj's tile columns 8tj..8tj+3 land at 4tj.., 8tj+4..8tj+7 at 64+4tj.., so a quarter warp
 // reads 8 consecutive 16-byte chunks
@@ -50,9 +52,20 @@ SGL_DEVICE int swz_hi(int tj) {
 }
 
 SGL_DEVICE float rcp_nr(float p) {
+#ifndef USE_ROCM
   float r;
   asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(p));
+#else
+  const float r = __builtin_amdgcn_rcpf(p);
+#endif
   return fmaf(r, fmaf(-p, r, 1.f), r);  // one Newton step: ~0.5 ulp
+}
+SGL_DEVICE float shfl(float v, int src_lane) {
+#ifndef USE_ROCM
+  return __shfl_sync(0xffffffffu, v, src_lane);
+#else
+  return __shfl(v, src_lane, device::kWarpThreads);
+#endif
 }
 SGL_DEVICE float4 ld4(const float* p) {
   return *reinterpret_cast<const float4*>(p);
@@ -91,10 +104,10 @@ template <int R1, int BUF>
 SGL_DEVICE void prepare(float2 (&t)[8][4], Smem& sm, int kt1, int ti, int tj, int i0) {
   constexpr int CP = R1 >> 1;
   const int src = ((kt1 & 1) << 4) | kt1;  // lane of the diagonal tile inside the row-owner warp
-  const float pa = __shfl_sync(kFullMask, t[R1][CP].x, src);
-  const float pb = __shfl_sync(kFullMask, t[R1][CP].y, src);
-  const float pc = __shfl_sync(kFullMask, t[R1 + 1][CP].x, src);
-  const float pd = __shfl_sync(kFullMask, t[R1 + 1][CP].y, src);
+  const float pa = shfl(t[R1][CP].x, src);
+  const float pb = shfl(t[R1][CP].y, src);
+  const float pc = shfl(t[R1 + 1][CP].x, src);
+  const float pd = shfl(t[R1 + 1][CP].y, src);
   if (tj == kt1) {
     const bool diag = (ti == kt1);
     float* dst = &sm.col[BUF][i0 * 2];
@@ -276,7 +289,7 @@ __global__ void __launch_bounds__(kBlockSize, kMinBlocksPerSm) vdn_delta_factors
     float4 b[8];
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
-      b[r] = __ldg(reinterpret_cast<const float4*>(Bp + r * kDim + k));
+      b[r] = SGLANG_LDG(reinterpret_cast<const float4*>(Bp + r * kDim + k));
     }
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
@@ -328,7 +341,7 @@ struct VdnDeltaFactorsKernel {
     const int64_t rank = A.ndim();
     CHECK_HOST(rank >= 2) << "vdn_delta_factors expects [..., 128, 128] matrices";
     auto device = SymbolicDevice{};
-    device.set_options<kDLCUDA>();
+    device.set_options<kDLGPU>();
     const auto verify = [&](const tvm::ffi::TensorView t, int64_t t_rank) {
       CHECK_HOST(t.ndim() == t_rank && is_type<fp32_t>(t.dtype()) && t.is_contiguous())
           << "vdn_delta_factors expects contiguous fp32 [..., 128, 128] matrices and [..., 128] alpha";

@@ -1,8 +1,8 @@
 """Fused VDN-H3 delta-rule factors: (I + A)^-1 folded into the transition and injection.
 
-One CUDA kernel (block Gauss-Jordan inverse in registers + the two products) replaces the
+One CUDA/HIP kernel (block Gauss-Jordan inverse in registers + the two products) replaces the
 cholesky / solve_triangular / GEMM chain of ``delta_factor_apply`` for the ``vdn_solve`` and
-``vdn_scaled`` rules.  fp32, head_dim 128 only.
+``vdn_scaled`` rules.  fp32, head_dim 128 only; SM80+ or gfx95x.
 """
 
 from __future__ import annotations
@@ -18,16 +18,26 @@ from sglang.srt.utils.custom_op import register_custom_op
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
+    from sglang.kernels.arch.base import DeviceArch
+
 HEAD_DIM = 128
 _FLOAT4_BYTES = 16
 
 
+def _is_gfx95(arch: DeviceArch) -> bool:
+    return arch.hip is not None and arch.hip.gcn_arch.startswith("gfx95")
+
+
 @cache_once
 def _jit_vdn_delta_factors_module() -> Module:
-    cuda = current_arch().cuda
-    if cuda is not None and cuda.major < 8:
+    arch = current_arch()
+    if arch.cuda is not None and arch.cuda.major < 8:
         raise RuntimeError(
             "vdn_delta_factors needs SM80 or later (2 x 70 KB shared memory per SM)"
+        )
+    if arch.hip is not None and not _is_gfx95(arch):
+        raise RuntimeError(
+            "vdn_delta_factors needs gfx95x on ROCm (68 KB of LDS per workgroup)"
         )
     return load_jit(
         "diffusion_vdn_delta_factors",
@@ -76,14 +86,11 @@ def vdn_delta_factors(
 def can_use_vdn_delta_factors(
     device: torch.device, dtype: torch.dtype, head_dim: int
 ) -> bool:
-    """The register inverse is specialized to FP32, 128-wide heads on SM80+."""
-    return (
-        device.type == "cuda"
-        and not torch.version.hip
-        and dtype is torch.float32
-        and head_dim == HEAD_DIM
-        and current_arch().is_sm_at_least(8)
-    )
+    """The register inverse is specialized to FP32, 128-wide heads on SM80+ or gfx95x."""
+    if device.type != "cuda" or dtype is not torch.float32 or head_dim != HEAD_DIM:
+        return False
+    arch = current_arch()
+    return arch.is_sm_at_least(8) or _is_gfx95(arch)
 
 
 __all__ = [

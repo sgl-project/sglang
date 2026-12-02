@@ -6,13 +6,20 @@ import sys
 import pytest
 import torch
 
-from sglang.kernels.ops.diffusion import vdn_delta_factors
+from sglang.kernels.ops.diffusion import can_use_vdn_delta_factors, vdn_delta_factors
 from sglang.multimodal_gen.runtime.models.dits import minimax_h3_vdn as vdn
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_amd_ci(est_time=60, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 HEAD_DIM = 128
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not can_use_vdn_delta_factors(torch.device("cuda"), torch.float32, HEAD_DIM),
+    reason="vdn_delta_factors needs SM80+ or gfx95x",
+)
 
 
 def _inputs(
