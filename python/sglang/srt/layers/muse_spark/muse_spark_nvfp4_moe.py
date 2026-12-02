@@ -89,7 +89,7 @@ _LOGGED_EXPERT_PATHS = set()
 _PENDING_RUNTIME_DEVICES = set()
 
 
-def init_fused_w4a16_runtime(model: torch.nn.Module) -> None:
+def init_fused_w4a16_runtime() -> None:
     """Allocate the fused W4A16 kernels' shared workspace (~1 GiB) once per device
     that repacked a layer, sized for the largest SP chunk. The model calls it after
     loading, when every post-load staging context has released its layer's native
@@ -99,7 +99,6 @@ def init_fused_w4a16_runtime(model: torch.nn.Module) -> None:
         return
     from sglang.kernels.ops.moe.muse_spark_nvfp4_w4a16_moe import (
         init_runtime,
-        runtime_state,
     )
     from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
     from sglang.srt.layers.muse_spark.muse_spark_sp_experts import max_tokens
@@ -109,19 +108,10 @@ def init_fused_w4a16_runtime(model: torch.nn.Module) -> None:
     saver = TorchMemorySaverAdapter.create(
         enable=get_exec().features.enable_memory_saver
     )
-    # With the weights: release_memory_occupation frees it, resume maps it back at the
-    # same addresses (CUDA graphs keep them) but without its contents.
-    with saver.region(GPU_MEMORY_TYPE_WEIGHTS):
-        for device in _PENDING_RUNTIME_DEVICES:
-            init_runtime(device, max_tokens())
     for device in _PENDING_RUNTIME_DEVICES:
-        for name, tensor in runtime_state(device).items():
-            # Model buffers are stashed at release and copied back at resume;
-            # the kernels update them, so they are not weights to checksum.
-            tensor._skip_weight_check = True
-            model.register_buffer(
-                f"_fused_w4a16_{name}_{device.index}", tensor, persistent=False
-            )
+        init_runtime(
+            device, max_tokens(), scratch_region=saver.region(GPU_MEMORY_TYPE_WEIGHTS)
+        )
     _PENDING_RUNTIME_DEVICES.clear()
 
 

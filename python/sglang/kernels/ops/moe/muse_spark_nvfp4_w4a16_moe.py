@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import functools
+from contextlib import nullcontext
 from typing import NamedTuple, Optional
 
 import torch
@@ -215,15 +216,23 @@ def _module(device_index: int) -> _Module:
 
 
 @functools.cache
-def _workspace(device_index: int) -> dict:
+def _scratch(device_index: int) -> dict:
     dev = torch.device("cuda", device_index)
     i32 = dict(dtype=torch.int32, device=dev)
     sms = torch.cuda.get_device_properties(dev).multi_processor_count
     return {
         "sms": sms,
-        "ctr": torch.zeros(_CTR_WORDS, **i32),
         "scratch": torch.empty(sms * 64 * 1040 // 4, **i32),
         "ptj": torch.empty(MAX_TOKENS * _TOP_K, **i32),
+    }
+
+
+@functools.cache
+def _workspace(device_index: int) -> dict:
+    i32 = dict(dtype=torch.int32, device=torch.device("cuda", device_index))
+    return {
+        **_scratch(device_index),
+        "ctr": torch.zeros(_CTR_WORDS, **i32),
         "split": torch.tensor([0] * 257 + [1024] * 8, **i32),
     }
 
@@ -249,17 +258,25 @@ def _weight_map(ptr: int, nblocks: int, kblocks: int, groups: int) -> bytes:
 
 
 @functools.cache
-def _big_workspace(device_index: int) -> dict:
+def _big_scratch(device_index: int) -> dict:
     dev = torch.device("cuda", device_index)
     i32 = dict(dtype=torch.int32, device=dev)
-    ws = {
+    return {
         "xt": torch.empty((_BIG_SLOTS, _HIDDEN), dtype=torch.bfloat16, device=dev),
         "h": torch.empty((_BIG_SLOTS, _INTER), dtype=torch.bfloat16, device=dev),
         # per expert a list of up to 8 routes per token (ids may repeat in a token), then ranks
         "rev": torch.empty((_BIG_NE + 1) * _TOP_K * _BIG_MAXT, **i32),
         # count_unit writes 64 words for every started 128-token unit
         "ucnt": torch.empty(-(-_BIG_MAXT // 128) * 64, **i32),
-        "ctr": torch.zeros(_BIG_CTR, **i32),
+    }
+
+
+@functools.cache
+def _big_workspace(device_index: int) -> dict:
+    dev = torch.device("cuda", device_index)
+    ws = {
+        **_big_scratch(device_index),
+        "ctr": torch.zeros(_BIG_CTR, dtype=torch.int32, device=dev),
     }
     p = _BigParams()
     maps = b"".join(
@@ -281,28 +298,24 @@ def _big_workspace(device_index: int) -> dict:
     return ws
 
 
-def init_runtime(device: torch.device, max_tokens: int) -> None:
+def init_runtime(
+    device: torch.device, max_tokens: int, *, scratch_region=nullcontext()
+) -> None:
     global _BIG_MAXT
     # SP pads a chunk to tp * ceil(chunk / tp) tokens: a multiple of 128 covers tp 1, 2, 4, 8
     max_tokens = -(-max_tokens // 128) * 128
     if max_tokens > _BIG_MAXT:
         _BIG_MAXT = max_tokens
-        _big_workspace.cache_clear()  # rev / ucnt are sized by _BIG_MAXT
+        _big_workspace.cache_clear()
+        _big_scratch.cache_clear()  # rev / ucnt are sized by _BIG_MAXT
     _module(device.index)
+    # Only scratch can lose its contents on release. The counters, split table and
+    # TMA descriptors must survive even when the standalone draft is their only user.
+    with scratch_region:
+        _scratch(device.index)
+        _big_scratch(device.index)
     _workspace(device.index)
     _big_workspace(device.index)
-
-
-def runtime_state(device: torch.device) -> dict:
-    """The workspace tensors whose contents init_runtime() sets: counters, the split
-    table and the TMA descriptors. The rest is scratch that every launch rewrites."""
-    ws, big = _workspace(device.index), _big_workspace(device.index)
-    return {
-        "ctr": ws["ctr"],
-        "split": ws["split"],
-        "big_ctr": big["ctr"],
-        "big_maps": big["maps"],
-    }
 
 
 def _local_ids(ids: torch.Tensor) -> torch.Tensor:

@@ -2194,9 +2194,7 @@ def bind_hopper_post_load_hook(model: nn.Module) -> None:
     runtime; it runs after the quant hooks, whose staging contexts free the native
     experts. Without the hook, other GPUs load as on main."""
     if _hopper_kernels_enabled():
-        model.precompile_kernels_after_loading = functools.partial(
-            init_fused_w4a16_runtime, model
-        )
+        model.precompile_kernels_after_loading = init_fused_w4a16_runtime
 
 
 # Preserve the CUDA implementation and its FlashInfer/JIT optimizations.
