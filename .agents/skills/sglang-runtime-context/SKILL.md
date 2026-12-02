@@ -176,11 +176,22 @@ bag to override at all.
   `ModelRunner._load_format_scope` follows this shape: it selects the draft's
   `--speculative-draft-load-format` through `get_model().override(load_format=...)`
   for exactly the duration of the draft build, because model construction reads
-  that leaf. So does the shared-expert layout, `get_model().shared_experts` (see
-  "Adding a model-specific config adjustment"), and so do the linear-attention
-  kernels, `get_model().linear_attn_backends`: the scheduler resolves them for
-  each model role before any runner exists, and `ModelRunner.model_context()`
-  selects the runner's role. These are the intended pattern,
+  that leaf. The values the scheduler resolves for each model role before any
+  runner exists follow it too: the linear-attention kernels
+  (`get_model().linear_attn_backends`), the shared-expert layout
+  (`get_model().shared_experts`, see "Adding a model-specific config
+  adjustment") and the MoE runner and all-to-all choices
+  (`get_model().moe_backends`), one `ModelExecutionConfig` per role. Who selects
+  them: a runner's `ModelRunner.model_context()` for everything it loads, builds,
+  captures and executes; `model_role_scope(role)` / `draft_model_scope()` for
+  code without a runner in hand (a speculative worker building its draft, or
+  calling into it between the draft runner's forwards; a function that only
+  works on the draft takes `@in_draft_model_scope`); and the scheduler, which
+  selects the served model's entry for its own per-batch work right after
+  installing. Read them through `current_moe_backends()` / the MoE accessors,
+  `current_shared_experts()` and `bound_linear_attn_backends()`: in a process
+  that installed the configs, a read outside every scope raises rather than
+  answering with some model's value. These are the intended pattern,
   not exceptions to the rule above. A value whose handling predates this shape, in
   code or in a description elsewhere in this file, is brought to it by the change
   that reworks how that value is resolved, held or read; other values handled the
@@ -538,9 +549,10 @@ not for a new per-model value: a flag group is process-wide, so it follows
   reads `exec.moe` / `spec` / `model`, and takes no record). Its runner, all-to-all and
   FP4-allgather fields are the served model's seeded choices, not the active values: each
   model's MoE choices are resolved into its execution entry, and accessors
-  (`get_moe_a2a_backend` etc.) read the current model's `get_model().moe_backends` and
-  fall back to these flags only when no model's choices are selected. A draft's MoE
-  choices are its own resolved entry, never a swapped flag.
+  (`get_moe_a2a_backend` etc.) read the current model's `get_model().moe_backends`; they
+  fall back to these flags only in a process that installed no model execution configs
+  (tools, unit tests), and raise when read outside every model scope in one that did. A
+  draft's MoE choices are its own resolved entry, never a swapped flag.
 - `flags.dp` is materialized by `initialize_dp_attention`; `is_dp_attention_enabled()` is a
   shim over `flags.dp.enabled`.
 - Adding a leaf: declare the dataclass field with a default equal to the pre-init behavior,
