@@ -233,6 +233,10 @@ class PixtralForConditionalGeneration(nn.Module):
         # Now we call the language model load with the generator
         self.language_model.load_weights(llm_weights_generator())
 
+    def post_load_weights(self) -> None:
+        if hasattr(self.language_model, "post_load_weights"):
+            self.language_model.post_load_weights()
+
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         images = [item.feature for item in items]
         # Process images through vision encoder
