@@ -481,7 +481,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         scheduler = self._scheduler()
         req = self._req(scheduler)
         req.sampling_params.frequency_penalty = 1.0
-        penalties = scheduler.sampling_params_pool.penalty_status_pool
+        penalties = scheduler.sampling_params_pool.penalty_state_pool
         penalties.alloc([req])
         self.assertIsNotNone(req.penalty_index)
         move([req], scheduler.waiting_queue)
