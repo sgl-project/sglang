@@ -22,9 +22,17 @@ from sglang.srt.layers.moe.moe_runner import flashinfer_cutlass as runner
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
-from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+from sglang.srt.layers.moe.utils import (
+    MoeA2ABackend,
+    MoeRunnerBackend,
+    filter_moe_weight_param_global_expert,
+)
 from sglang.srt.layers.offloader import OffloaderV1
+from sglang.srt.layers.quantization import w4afp8
 from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config, W4AFp8MoEMethod
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    _unsupported_derived_weight_cache_error,
+)
 from sglang.srt.runtime_context import get_context
 
 # Python's stdlib also has a `test` package; load the existing reference by path.
@@ -204,7 +212,12 @@ def test_payload_and_fail_fast():
     assert q.quant_scales[6] is params["w13_alpha"]
     assert q.quant_scales[7] is params["w2_alpha"]
     assert q.w13_weight is params["w13_weight"] and q.w2_weight is params["w2_weight"]
-    assert "Online weight updates" in layer._derived_weight_cache_error
+    # EPLB migrates per-expert tensors only; the derived scales are rank-wide.
+    assert {
+        name
+        for name, param in layer.named_parameters()
+        if filter_moe_weight_param_global_expert(name, param, 32)
+    } == {"w13_weight", "w2_weight", "w13_weight_scale_inv", "w2_weight_scale_inv"}
     assert [t.numel() for t in q.quant_scales[2:]] == [6144, 2048, 0, 0, 32, 32]
     assert all(t.is_contiguous() for t in q.quant_scales)
     assert all(t.dtype == torch.bfloat16 for t in q.quant_scales[:6])
@@ -386,10 +399,40 @@ def test_routed_scaling_opt_out():
     )
 
 
+def test_weight_updates_rejected_on_every_rank(monkeypatch):
+    # Set while building any layer, so a pipeline stage without MoE layers
+    # rejects the update too.
+    monkeypatch.setattr(w4afp8, "_flashinfer_moe_enabled", False)
+    assert _unsupported_derived_weight_cache_error(None) is None
+    with patch(
+        "sglang.srt.layers.moe.utils.get_moe_runner_backend",
+        return_value=MoeRunnerBackend.CUTLASS,
+    ):
+        W4AFp8Config().get_quant_method(torch.nn.Module(), "model.norm")
+    assert _unsupported_derived_weight_cache_error(None) is None
+    with patch(
+        "sglang.srt.layers.moe.utils.get_moe_runner_backend",
+        return_value=MoeRunnerBackend.FLASHINFER_CUTLASS,
+    ):
+        W4AFp8Config().get_quant_method(torch.nn.Module(), "model.norm")
+    assert "FlashInfer W4AFP8" in _unsupported_derived_weight_cache_error(None)
+
+
 def test_config_and_kt_fail_fast():
-    with pytest.raises(ValueError, match="group_size 128 only"):
-        W4AFp8Config.from_config({"quant_method": "w4afp8", "group_size": 64})
+    # The parser keeps the declared size (Humming reads it); the W4AFP8 MoE
+    # method rejects it for both runners.
+    config = W4AFp8Config.from_config({"quant_method": "w4afp8", "group_size": 64})
+    assert config.group_size == 64
     assert W4AFp8Config.from_config({"quant_method": "w4afp8"}).group_size == 128
+    with pytest.raises(ValueError, match="group_size 128 only"):
+        W4AFp8MoEMethod(config).create_weights(
+            torch.nn.Module(),
+            32,
+            6144,
+            2048,
+            torch.bfloat16,
+            weight_loader=lambda *a: None,
+        )
     methods, _, _ = make_layer(8, 3)
     method, _ = methods[1]
     with (
