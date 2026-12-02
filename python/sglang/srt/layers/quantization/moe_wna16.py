@@ -516,24 +516,23 @@ class MoeWNA16Method(FusedMoEMethodBase):
                     loaded_weight = loaded_weight.T
 
             # repeat the qzeros/scales to fit new group size
-            if (
-                layer.group_size_div_factor > 1
-                and "qzeros" in weight_name
-                or "scales" in weight_name
+            if layer.group_size_div_factor > 1 and (
+                "qzeros" in weight_name or "scales" in weight_name
             ):
                 loaded_weight = loaded_weight.repeat_interleave(
                     layer.group_size_div_factor, 1
                 )
 
             if "w13_qzeros" in weight_name:
+                qzero_shard_size = shard_size // layer.quant_config.bit8_pack_factor
                 tensor = loaded_weight.view(
                     layer.moe_tp_size, -1, loaded_weight.size(1)
                 )[moe_tp_rank]
                 for local_expert_id in _local_expert_ids(layer, expert_id):
                     if shard_id == "w1":
-                        param.data[local_expert_id, : shard_size // 2] = tensor
+                        param.data[local_expert_id, :qzero_shard_size] = tensor
                     else:
-                        param.data[local_expert_id, shard_size // 2 :] = tensor
+                        param.data[local_expert_id, qzero_shard_size:] = tensor
             elif "w2_qzeros" in weight_name:
                 tensor = loaded_weight.view(
                     loaded_weight.size(0), layer.moe_tp_size, -1
