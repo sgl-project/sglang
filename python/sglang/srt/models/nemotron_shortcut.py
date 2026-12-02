@@ -267,6 +267,7 @@ class NemotronShortcutAttention(nn.Module):
         layer_id: int,
         quant_config: Optional[QuantizationConfig],
         prefix: str,
+        use_sdsa: bool = True,
     ):
         super().__init__()
         self.head_dim = config.head_dim
@@ -292,8 +293,12 @@ class NemotronShortcutAttention(nn.Module):
         )
         # SDSA: the indexer's one-head query/key pick each query's top-k keys
         # (layers/attention/sdsa_backend.py).
-        self.indexer = NemotronShortcutIndexer(
-            config, quant_config=quant_config, prefix=add_prefix("indexer", prefix)
+        self.indexer = (
+            NemotronShortcutIndexer(
+                config, quant_config=quant_config, prefix=add_prefix("indexer", prefix)
+            )
+            if use_sdsa
+            else None
         )
         self.attn = RadixAttention(
             self.num_heads,
@@ -309,11 +314,14 @@ class NemotronShortcutAttention(nn.Module):
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        index_q, _ = self.indexer.q_proj(hidden_states)
-        index_k, _ = self.indexer.k_proj(hidden_states)
-        out = self.attn(
-            q, k, v, forward_batch, sdsa_index_q=index_q, sdsa_index_k=index_k
-        )
+        if self.indexer is None:
+            out = self.attn(q, k, v, forward_batch)
+        else:
+            index_q, _ = self.indexer.q_proj(hidden_states)
+            index_k, _ = self.indexer.k_proj(hidden_states)
+            out = self.attn(
+                q, k, v, forward_batch, sdsa_index_q=index_q, sdsa_index_k=index_k
+            )
         out, _ = self.o_proj(out)
         return out
 
@@ -362,13 +370,14 @@ def route_logit_space(
 
 def _check_clamped_relu2_backend() -> None:
     """The experts' soft-clamped squared ReLU runs on FlashInfer's CuTe-DSL
-    NVFP4 MoE and on Triton (BF16 experts)."""
+    NVFP4 MoE and on Triton (BF16 experts, as in the MTP head)."""
     backend = get_moe_runner_backend()
     if backend.is_flashinfer_cutedsl() or backend.is_triton():
         return
     raise ValueError(
         "Nemotron Shortcut experts use a soft-clamped squared ReLU; launch with "
-        "--moe-runner-backend flashinfer_cutedsl (triton for BF16 experts)."
+        "--moe-runner-backend flashinfer_cutedsl (triton for BF16 experts) "
+        "and --speculative-moe-runner-backend triton."
     )
 
 
@@ -551,6 +560,35 @@ class ShortcutMoELayer(nn.Module):
         return self.moe_residual_connection.write(streams, update)
 
 
+class NemotronShortcutMoEAttentionLayer(nn.Module):
+    """Attention then latent MoE on a plain residual: the MTP block. Routed and
+    shared experts both read the post-attention state; the attention is dense."""
+
+    def __init__(self, config, layer_id, quant_config, prefix):
+        super().__init__()
+        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.self_attn = NemotronShortcutAttention(
+            config,
+            layer_id,
+            quant_config,
+            prefix=add_prefix("self_attn", prefix),
+            use_sdsa=False,
+        )
+        self.pre_moe_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.moe = NemotronShortcutMoE(
+            config, layer_id, quant_config, prefix=add_prefix("moe", prefix)
+        )
+
+    def forward(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        hidden_states = hidden_states + self.self_attn(
+            self.input_layernorm(hidden_states), forward_batch
+        )
+        moe_input = self.pre_moe_layernorm(hidden_states)
+        return hidden_states + self.moe(moe_input, moe_input)
+
+
 class NemotronShortcutTextModel(nn.Module):
     def __init__(
         self,
@@ -663,6 +701,9 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.language_model.embed_tokens
 
+    def get_embed_and_head(self):
+        return self.model.language_model.embed_tokens.weight, self.lm_head.weight
+
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
 
@@ -710,17 +751,8 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
-        stacked_params_mapping = [
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-        ]
-        # Non-gated experts: the checkpoint's up_proj is FusedMoE's w1.
-        expert_params_mapping = FusedMoE.make_expert_params_mapping(
-            ckpt_gate_proj_name="up_proj",
-            ckpt_down_proj_name="down_proj",
-            ckpt_up_proj_name="",
-            num_experts=self.text_config.n_routed_experts,
+        expert_params_mapping = nemotron_shortcut_expert_params_mapping(
+            self.text_config.n_routed_experts
         )
         params_dict = dict(self.named_parameters())
         loaded: set[str] = set()
@@ -733,64 +765,75 @@ class NemotronShortcutForConditionalGeneration(nn.Module):
                     (name.removeprefix("model.vision_tower."), loaded_weight)
                 )
                 continue
-            if ".self_attn." in name and ".indexer." not in name:
-                for param_name, weight_name, shard_id in stacked_params_mapping:
-                    if f".{weight_name}." not in name:
-                        continue
-                    mapped = name.replace(weight_name, param_name)
-                    param = params_dict[mapped]
-                    param.weight_loader(param, loaded_weight, shard_id)
-                    loaded.add(mapped)
-                    break
-                else:
-                    self._load_plain(params_dict, name, loaded_weight, loaded)
-                continue
-            if ".moe.experts." in name:
-                for (
-                    param_name,
-                    weight_name,
-                    expert_id,
-                    shard_id,
-                ) in expert_params_mapping:
-                    if weight_name not in name:
-                        continue
-                    mapped = name.replace(weight_name, param_name)
-                    param = params_dict[mapped]
-                    param.weight_loader(
-                        param,
-                        loaded_weight,
-                        mapped,
-                        shard_id=shard_id,
-                        expert_id=expert_id,
-                    )
-                    loaded.add(mapped)
-                    break
-                else:
-                    raise KeyError(f"Unmapped Nemotron Shortcut expert weight: {name}")
-                continue
-            self._load_plain(params_dict, name, loaded_weight, loaded)
+            load_nemotron_shortcut_weight(
+                params_dict, name, loaded_weight, loaded, expert_params_mapping
+            )
 
         if vision_tower_weights:
             self.model.vision_tower.load_weights(vision_tower_weights)
             loaded.update(
                 name for name in params_dict if name.startswith("model.vision_tower.")
             )
-        missing = sorted(set(params_dict) - loaded)
-        if missing:
-            logger.warning(
-                "Nemotron Shortcut: %d parameters not loaded from the checkpoint, e.g. %s",
-                len(missing),
-                missing[:8],
-            )
+        warn_unloaded_params(params_dict, loaded)
 
-    @staticmethod
-    def _load_plain(params_dict, name, loaded_weight, loaded) -> None:
-        if name not in params_dict:
-            raise KeyError(f"Unexpected Nemotron Shortcut checkpoint weight: {name}")
-        param = params_dict[name]
-        weight_loader = getattr(param, "weight_loader", default_weight_loader)
-        weight_loader(param, loaded_weight)
-        loaded.add(name)
+
+_STACKED_QKV = (
+    ("qkv_proj", "q_proj", "q"),
+    ("qkv_proj", "k_proj", "k"),
+    ("qkv_proj", "v_proj", "v"),
+)
+
+
+def nemotron_shortcut_expert_params_mapping(num_experts: int):
+    # Non-gated experts: the checkpoint's up_proj is FusedMoE's w1.
+    return FusedMoE.make_expert_params_mapping(
+        ckpt_gate_proj_name="up_proj",
+        ckpt_down_proj_name="down_proj",
+        ckpt_up_proj_name="",
+        num_experts=num_experts,
+    )
+
+
+def load_nemotron_shortcut_weight(
+    params_dict, name, loaded_weight, loaded, expert_params_mapping
+) -> None:
+    """Load one checkpoint tensor whose name already matches the module tree,
+    stacking q/k/v into qkv_proj and routing per-expert tensors into FusedMoE."""
+    if ".self_attn." in name and ".indexer." not in name:
+        for param_name, weight_name, shard_id in _STACKED_QKV:
+            if f".{weight_name}." in name:
+                mapped = name.replace(weight_name, param_name)
+                param = params_dict[mapped]
+                param.weight_loader(param, loaded_weight, shard_id)
+                loaded.add(mapped)
+                return
+    if ".moe.experts." in name:
+        for param_name, weight_name, expert_id, shard_id in expert_params_mapping:
+            if weight_name in name:
+                mapped = name.replace(weight_name, param_name)
+                param = params_dict[mapped]
+                param.weight_loader(
+                    param, loaded_weight, mapped, shard_id=shard_id, expert_id=expert_id
+                )
+                loaded.add(mapped)
+                return
+        raise KeyError(f"Unmapped Nemotron Shortcut expert weight: {name}")
+    if name not in params_dict:
+        raise KeyError(f"Unexpected Nemotron Shortcut checkpoint weight: {name}")
+    param = params_dict[name]
+    weight_loader = getattr(param, "weight_loader", default_weight_loader)
+    weight_loader(param, loaded_weight)
+    loaded.add(name)
+
+
+def warn_unloaded_params(params_dict, loaded) -> None:
+    missing = sorted(set(params_dict) - loaded)
+    if missing:
+        logger.warning(
+            "Nemotron Shortcut: %d parameters not loaded from the checkpoint, e.g. %s",
+            len(missing),
+            missing[:8],
+        )
 
 
 class Nemotron4ForConditionalGeneration(NemotronShortcutForConditionalGeneration):
