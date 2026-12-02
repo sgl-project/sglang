@@ -286,6 +286,38 @@ def commit_kda_replayssm_spec_all_layers(
     the same per-slot recurrent replay. ssm_state_indices / accept_lens / track
     are per-request and shared across layers.
     """
+    from sglang.kernels.ops.attention.linear.kda_replayssm_fold_sm103 import (
+        commit_kda_replayssm_spec_all_layers_sm103,
+        is_kda_fold_sm103_enabled,
+        kda_fold_sm103_supported,
+    )
+
+    if is_kda_fold_sm103_enabled() and kda_fold_sm103_supported(
+        checkpoint_state=checkpoint_state,
+        rawv_cache=rawv_cache,
+        rawk_cache=rawk_cache,
+        gk_cache=gk_cache,
+        beta_cache=beta_cache,
+        max_cache_len=max_cache_len,
+    ):
+        commit_kda_replayssm_spec_all_layers_sm103(
+            checkpoint_state=checkpoint_state,
+            rawv_cache=rawv_cache,
+            rawk_cache=rawk_cache,
+            gk_cache=gk_cache,
+            beta_cache=beta_cache,
+            ssm_state_indices=ssm_state_indices,
+            accept_lens=accept_lens,
+            max_cache_len=max_cache_len,
+            num_k_heads=num_k_heads,
+            mamba_track_indices=mamba_track_indices,
+            mamba_steps_to_track=mamba_steps_to_track,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            null_block_id=null_block_id,
+            ring_indices=ring_indices,
+        )
+        return
+
     num_layers, num_slots, HV, V, K = checkpoint_state.shape
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
