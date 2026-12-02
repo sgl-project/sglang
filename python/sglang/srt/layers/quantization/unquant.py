@@ -1031,6 +1031,15 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         return F.linear(x, layer.weight, bias)
 
     def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        if _is_npu and layer.weight.dtype in (
+            torch.float8_e4m3fn,
+            torch.float8_e5m2,
+        ):
+            # aclnnEmbedding does not accept FP8 directly, but uint8 gather is
+            # bit-exact and zero-copy; caller casts to output_dtype.
+            return F.embedding(input_, layer.weight.view(torch.uint8)).view(
+                layer.weight.dtype
+            )
         return F.embedding(input_, layer.weight)
 
 
