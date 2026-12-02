@@ -62,6 +62,12 @@ SGL_DEVICE uint32_t round_robin_tid() {
   return global_warp_id * kWarpThreads + threadIdx.x % kWarpThreads;
 }
 
+/// `rsqrtf` is approximate on ROCm; the norm scale must be correctly rounded,
+/// as `torch.rsqrt` is, or the fused path loses accuracy against the unfused one.
+SGL_DEVICE float rsqrt_rn(double x) {
+  return static_cast<float>(1.0 / sqrt(x));
+}
+
 template <typename T, uint32_t kBlockSize, uint32_t kMaxVecs>
 struct RowEpilogue {
   static constexpr uint32_t kVecSize = 16 / (sizeof(T) * 2);
@@ -100,12 +106,13 @@ struct RowEpilogue {
       uint32_t row,
       const vec_t (&x)[kMaxVecs],
       Operands& ops,
-      float* smem) {
+      double* smem) {
     using namespace device;
     const auto row_vecs = params.row_vecs;
     const auto base = static_cast<int64_t>(row) * row_vecs;
     fp32x2_t acc[kMaxVecs][kVecSize];
-    float sum_sq = 0.0f;
+    // in double: the fp32 sum's rounding shifts the scale enough to cost accuracy
+    double sum_sq = 0.0;
 #pragma unroll
     for (uint32_t k = 0; k < kMaxVecs; ++k) {
       const auto v = threadIdx.x + k * kBlockSize;
@@ -116,13 +123,13 @@ struct RowEpilogue {
         const auto a = cast<fp32x2_t>(x[k][j]);
         const auto b = cast<fp32x2_t>(res[j]);
         acc[k][j] = fp32x2_t{a.x + b.x, a.y + b.y};
-        sum_sq += acc[k][j].x * acc[k][j].x + acc[k][j].y * acc[k][j].y;
+        sum_sq += static_cast<double>(acc[k][j].x) * acc[k][j].x + static_cast<double>(acc[k][j].y) * acc[k][j].y;
         res[j] = cast<T2>(acc[k][j]);
       }
       res.store(params.residual_out, base + v);
     }
     sum_sq = cta::reduce_sum<kBlockSize>(sum_sq, smem);
-    const auto scale = math::rsqrt(sum_sq * params.inv_hidden + params.eps);
+    const auto scale = rsqrt_rn(sum_sq * params.inv_hidden + params.eps);
 #pragma unroll
     for (uint32_t k = 0; k < kMaxVecs; ++k) {
       const auto v = threadIdx.x + k * kBlockSize;
@@ -144,7 +151,7 @@ struct RowEpilogue {
   /// its slots and normalise it.
   template <typename Lamport, uint32_t kWorldSize>
   SGL_DEVICE static void drain_apply(
-      const AllReduceRMSNormParams<kWorldSize>& params, uint32_t row, void* poll_ptr, uint32_t offset, float* smem) {
+      const AllReduceRMSNormParams<kWorldSize>& params, uint32_t row, void* poll_ptr, uint32_t offset, double* smem) {
     using namespace device;
     const auto row_vecs = params.row_vecs;
     const auto base = offset + threadIdx.x;
@@ -323,7 +330,7 @@ all_reduce_rmsnorm_1shot_push_kernel(const __grid_constant__ AllReduceRMSNormPar
     }
     const auto total = warp::reduce_sum(part);
     if (valid) {
-      const auto scale = math::rsqrt(total * params.inv_hidden + params.eps);
+      const auto scale = rsqrt_rn(static_cast<double>(total) * params.inv_hidden + params.eps);
       vec_t y;
 #pragma unroll
       for (uint32_t j = 0; j < kVecSize; ++j) {
@@ -349,7 +356,7 @@ all_reduce_rmsnorm_2shot_push_kernel(const __grid_constant__ AllReduceRMSNormPar
   using Epilogue = RowEpilogue<T, kBlockSize, kMaxVecs>;
   using vec_t = typename Epilogue::vec_t;
   using Lamport = distributed::LamportTrait<T, Epilogue::kVecSize * 2, /*kAtom=*/4>;
-  __shared__ float smem[kBlockSize / kWarpThreads];
+  __shared__ double smem[kBlockSize / kWarpThreads];
   const auto r = params.rank;
   const auto row_vecs = params.row_vecs;
   const auto rows_per_rank = params.rows_per_rank;
