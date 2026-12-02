@@ -561,6 +561,15 @@ for _fn in ("score_local_blocks", "select_local_candidates", "merge_candidates")
         )
     )
 del _fn
+# gfx950 only: supports_aiter_sparse_mla_prefill checks the arch.
+register_kernel(
+    KernelSpec(
+        op="attention.aiter_sparse_mla_prefill",
+        backend=KernelBackend.AITER,
+        target="sglang.kernels.ops.attention.dsa.aiter_sparse_mla_prefill:aiter_sparse_mla_prefill",
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
 register_kernel(
     KernelSpec(
         op="attention.gluon_sparse_prefill",

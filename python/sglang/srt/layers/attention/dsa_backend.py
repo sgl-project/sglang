@@ -938,6 +938,17 @@ class DeepseekSparseAttnBackend(
         ) and self._kv_shard_pool is None
         self.dsa_prefill_impl: _DSA_IMPL_T = get_exec().kernel.dsa_prefill_backend
         self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
+        self.use_aiter_fp8_sparse_mla_prefill = (
+            _IS_GFX95
+            and self.dsa_prefill_impl == "triton"
+            and self.dsa_index_kpool <= 1
+            and envs.SGLANG_ENABLE_DSA_AITER_FP8_PREFILL.get()
+        )
+        if self.use_aiter_fp8_sparse_mla_prefill:
+            # Fail at startup, not at the first prefill, on an AITER without the kernel.
+            from aiter.ops.triton.attention.sparse_mla import (  # noqa: F401
+                sparse_mla_fwd,
+            )
         if (
             not _is_hip
             and self.token_to_kv_pool.dtype == torch.float8_e4m3fn
@@ -3128,6 +3139,33 @@ class DeepseekSparseAttnBackend(
                 return dsa_backend_hip.forward_triton_dcp_partial(
                     self, q_nope, q_rope, kv_cache, page_table_1, layer
                 )
+            # AITER's fp8 kernel beats Triton on long raw-fp8 prefill (measured at 8 and
+            # 16 heads); prefill only, since decode-phase batches get graph-captured.
+            max_topk_length = (
+                min(metadata.max_seq_len_k, page_table_1.shape[-1])
+                if self.dsa_index_kpool <= 1
+                else None
+            )
+            if self.use_aiter_fp8_sparse_mla_prefill and phase == "prefill":
+                from sglang.kernels.ops.attention.dsa.aiter_sparse_mla_prefill import (
+                    aiter_sparse_mla_prefill,
+                    supports_aiter_sparse_mla_prefill,
+                )
+
+                if supports_aiter_sparse_mla_prefill(
+                    q_nope=q_nope,
+                    q_rope=q_rope,
+                    kv=kv_cache,
+                    indices=page_table_1,
+                    max_topk_length=max_topk_length,
+                ):
+                    return aiter_sparse_mla_prefill(
+                        q_nope=q_nope,
+                        q_rope=q_rope,
+                        kv=kv_cache,
+                        indices=page_table_1,
+                        sm_scale=layer.scaling,
+                    )
             from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
                 triton_sparse_mla_fwd,
             )
@@ -3140,11 +3178,7 @@ class DeepseekSparseAttnBackend(
                 sm_scale=layer.scaling,
                 d_v=layer.v_head_dim,
                 topk_length=None,
-                max_topk_length=(
-                    min(metadata.max_seq_len_k, page_table_1.shape[-1])
-                    if self.dsa_index_kpool <= 1
-                    else None
-                ),
+                max_topk_length=max_topk_length,
             ).squeeze(0)
         elif dsa_impl in (
             "flashmla_sparse",
