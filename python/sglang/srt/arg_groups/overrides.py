@@ -628,10 +628,14 @@ def _check_dsa_backend_constraints(
     # layout rule below refuses it, since that rule wants tilelang on both
     # phases unless the Q8-raw/TileLang geometry applies. trtllm is the
     # auto-selected FP8 default on every SM >= 10, so this also covers a launch
-    # with no DSA flag at all on SM11x/SM12x. The accepted set is the pinned flashinfer's own dispatch
-    # condition (_resolve_dsv4_sparse_mla_backend, mla/_core.py): 0.7.2 builds
-    # TRT-LLM-GEN MLA for SM100/SM103/SM107, 0.7.1 only for SM100/SM103 -- move
-    # this set when the pin moves.
+    # with no DSA flag at all on SM11x/SM12x. The accepted set mirrors the
+    # dispatch this backend triggers by name: deepseek_v4_trtllm_backend.py
+    # requests backend="trtllm-gen", and _resolve_dsv4_sparse_mla_backend in
+    # flashinfer's mla/_core.py gates that on cc in ((10, 0), (10, 3), (10, 7)) at
+    # the 0.7.5.post1 pin. Refusing rather than rerouting is deliberate -- the
+    # sparse route flashinfer answers for SM120 under "auto" is a different sglang
+    # DSA backend, not this one. Re-read the set when the pin moves: it was
+    # SM100/SM103 alone at the pin in force when this arm was written.
     if not hip and "trtllm" in chosen and "tilelang" not in chosen:
         import torch
 
