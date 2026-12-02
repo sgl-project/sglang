@@ -778,6 +778,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and self.seed_dsa_topk_from_draft_extend
             and draft_input.dsa_topk_indices is None
             and not get_parallel().attn_dp_enabled
+            and not envs.SGLANG_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get()
         ):
             can_run_decode_cuda_graph = False
         self.draft_runtime.begin_draft_round(
