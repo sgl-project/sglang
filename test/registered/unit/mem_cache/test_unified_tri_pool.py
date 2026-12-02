@@ -973,7 +973,7 @@ class TestTriFactorySizing(_PoolTestCase):
                                 "get_schedule",
                                 return_value=SimpleNamespace(
                                     max_mamba_cache_size=20,
-                                    decode_result_lags=True,
+                                    launches_before_result=True,
                                     mamba_full_memory_ratio=None,
                                 ),
                             ),

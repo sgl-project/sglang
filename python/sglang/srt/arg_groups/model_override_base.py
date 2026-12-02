@@ -274,23 +274,26 @@ def startup_weight_load_overlap_of(cfg: Any) -> bool:
     return cfg.startup_weight_load_mode == "overlap"
 
 
-def decode_result_lags_of(cfg: Any) -> bool:
-    """`decode_result_lags`: the overlap loop only, which the
-    scheduler selects after the PP loop. MLX runs its own overlap loop on
-    mx.async_eval, which none of the readers cover."""
+def launches_before_result_of(cfg: Any) -> bool:
+    """`launches_before_result`: the overlap loop only (the scheduler picks the
+    PP loop first). MLX's own overlap loop is not covered by any reader."""
     from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 
     return cfg.pp_size == 1 and not cfg.disable_overlap_schedule and not use_mlx()
 
 
-def max_forwards_in_flight_of(cfg: Any) -> int:
-    """`max_forwards_in_flight`: 0 for the normal loop (and MLX, as above), 1
-    for the overlap loop. A PP stage cycles through pp_size +
-    pp_async_batch_depth microbatches and processes each one's result only
-    right before it relaunches it."""
-    if cfg.pp_size > 1:
-        return cfg.pp_size + cfg.pp_async_batch_depth - 1
-    return int(decode_result_lags_of(cfg))
+def runs_ahead_of_forwards_of(cfg: Any) -> bool:
+    """`runs_ahead_of_forwards`: the overlap and PP loops, and MLX's own overlap
+    loop, which the scheduler picks outside PD disaggregation only."""
+    from sglang.srt.hardware_backend.mlx.runtime import use_mlx
+
+    if cfg.pp_size > 1 or launches_before_result_of(cfg):
+        return True
+    return (
+        use_mlx()
+        and not cfg.disable_overlap_schedule
+        and cfg.disaggregation_mode == "null"
+    )
 
 
 def decode_state_free_radix_of(cfg: Any) -> bool:

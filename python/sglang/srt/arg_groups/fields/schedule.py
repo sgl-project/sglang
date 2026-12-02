@@ -24,19 +24,15 @@ class Schedule(msgspec.Struct):
     _NS_PATH = "schedule"
 
     # ---- derived: computed at publish from the leaves below.
-    decode_result_lags = Derived(
-        fn="sglang.srt.arg_groups.model_override_base.decode_result_lags_of",
-        doc="Whether a request's next decode step is built and launched before "
-        "its previous step's sampled result is processed: its inputs come from "
-        "the device relay, and a request seen as finished may still have one "
-        "more forward in flight.",
+    launches_before_result = Derived(
+        fn="sglang.srt.arg_groups.model_override_base.launches_before_result_of",
+        doc="Whether a request's next step launches before its previous result "
+        "is processed, so a finished request may still have a forward in flight.",
     )
-    max_forwards_in_flight = Derived(
-        fn="sglang.srt.arg_groups.model_override_base.max_forwards_in_flight_of",
-        doc="How many launched forwards may still be unprocessed while the "
-        "scheduler builds the next batch: 0 when it processes each result "
-        "before the next launch, more when its host work runs ahead of them. "
-        "A chunked request's previous chunk is among them.",
+    runs_ahead_of_forwards = Derived(
+        fn="sglang.srt.arg_groups.model_override_base.runs_ahead_of_forwards_of",
+        doc="Whether an earlier forward may still be unprocessed while the "
+        "scheduler builds the next batch.",
     )
 
     # -------------------------------------------------------------------------

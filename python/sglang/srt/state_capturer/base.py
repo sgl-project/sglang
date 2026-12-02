@@ -119,11 +119,8 @@ class TopkCaptureOutput:
 
 
 class BaseTopkCapturer:
-    # Whether on_forward_end leaves the capture on the device for its caller to
-    # move: the overlap loop sets it at entry (its launch copies the capture with
-    # the rest of the result), and RoutedExpertsCapturer under PP (the rows go to
-    # the next stage).
-    no_copy_to_cpu: bool = False
+    # Leave the capture on the device for the caller to move; each subclass sets it.
+    no_copy_to_cpu: bool
 
     def __init__(
         self,

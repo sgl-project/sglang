@@ -51,7 +51,7 @@ class UOCRDecodeGraphIO:
         sampling = batch.sampling_info
         # Only the overlap launch passes input_ids_from_graph to the forward.
         return bool(
-            get_schedule().decode_result_lags
+            get_schedule().launches_before_result
             and batch.forward_mode.is_decode()
             and batch.spec_algorithm.is_none()
             and batch.input_ids is None

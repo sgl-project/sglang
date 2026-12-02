@@ -745,7 +745,7 @@ def build_test_unified_pools(
         enable_mamba_extra_buffer=enable_mamba_extra_buffer,
         enable_mamba_extra_buffer_lazy=enable_mamba_extra_buffer_lazy,
         speculative_num_draft_tokens=speculative_num_draft_tokens,
-        decode_result_lags=not disable_overlap_schedule,
+        launches_before_result=not disable_overlap_schedule,
         decode_pre_alloc_size=decode_pre_alloc_size,
         mamba_full_memory_ratio=mamba_full_memory_ratio,
     )

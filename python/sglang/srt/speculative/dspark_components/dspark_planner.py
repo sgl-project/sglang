@@ -164,7 +164,9 @@ class DSparkVerifyPlanner:
                 and is_uninitialized_sps_table(sps_table)
             )
             relay_lag_steps = (
-                CONFIDENCE_RELAY_RING_LAG if get_schedule().decode_result_lags else 0
+                CONFIDENCE_RELAY_RING_LAG
+                if get_schedule().launches_before_result
+                else 0
             )
             self._budget_planner = HostConfidenceBudgetPlanner(
                 sps_table=sps_table,
@@ -181,7 +183,7 @@ class DSparkVerifyPlanner:
                 and require_mlp_tp_gather()
                 # Ranks agree on the tier at schedule time only when the budget
                 # is planned there, before the last result is processed.
-                and get_schedule().decode_result_lags
+                and get_schedule().launches_before_result
                 and get_disagg().disaggregation_mode == "null"
                 and get_parallel().pp_size == 1
                 and not envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
@@ -396,9 +398,8 @@ class DSparkVerifyPlanner:
         prepare_verify_budget if the launch runs it; otherwise computed now."""
         if not self.schedules_verify_budget or confidence is None:
             return None
-        # The budget is prepared at launch only when the next step launches
-        # before the result.
-        if get_schedule().decode_result_lags:
+        # Prepared at launch only when the next step launches before the result.
+        if get_schedule().launches_before_result:
             return draft_input.verify_token_budget
         if not self.plans_verify_budget(num_reqs=int(req_pool_indices.shape[0])):
             draft_input.verify_token_budget = None

@@ -368,8 +368,8 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
             count_unprocessed_results=lambda ignore_idle_batches: 0,
         )
 
-    def _enter_overlap_loop(self):
-        self.loop_steps = SimpleNamespace(
+    def _overlap_loop_steps(self):
+        return SimpleNamespace(
             drain_before_retract=self._drain_overlap_result_before_retract,
             count_unprocessed_results=self._pending_results,
         )

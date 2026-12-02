@@ -11,18 +11,15 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class EventLoopSteps:
-    """The steps of shared scheduler code whose body depends on the event loop.
-    The scheduler starts with the normal loop's; a loop that differs installs
-    its own at entry."""
+    """Steps of shared scheduler code whose body depends on the event loop; the
+    scheduler starts with the normal loop's and another loop installs its own."""
 
     # Launch a generation forward; the PP proxy tensors are None outside PP.
     run_generation: Callable[
         [ScheduleBatch, Optional[PPProxyTensors]], GenerationBatchResult
     ]
     run_embedding: Callable[[ScheduleBatch], EmbeddingBatchResult]
-    # Process every launched result the loop has not processed, before a
-    # retract pause takes the requests back.
+    # Process every unprocessed launched result before a retract pause.
     drain_before_retract: Callable[[], None]
-    # How many launched results the loop has not processed; the argument skips
-    # request-free batches.
+    # Launched results not yet processed; the argument skips request-free batches.
     count_unprocessed_results: Callable[[bool], int]

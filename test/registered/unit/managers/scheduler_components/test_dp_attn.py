@@ -45,7 +45,7 @@ class TestDPBalanceStats(CustomTestCase):
         get_idle_batch=None,
         sync_wait_carry=None,
         wait_seconds=None,
-        max_forwards_in_flight=0,
+        runs_ahead_of_forwards=False,
         disable_overlap_schedule=True,
     ):
         if reqs is None:
@@ -111,7 +111,7 @@ class TestDPBalanceStats(CustomTestCase):
                 dp_attn,
                 "get_schedule",
                 return_value=SimpleNamespace(
-                    max_forwards_in_flight=max_forwards_in_flight,
+                    runs_ahead_of_forwards=runs_ahead_of_forwards,
                     disable_overlap_schedule=disable_overlap_schedule,
                 ),
             ),
@@ -150,17 +150,17 @@ class TestDPBalanceStats(CustomTestCase):
         self.assertGreater(stats.sync_wait_seconds, 0)
 
     def test_gather_group_follows_forwards_in_flight(self):
-        """The MLP-sync gather rides the device group only when no forward is in
-        flight at schedule time. The overlap loop, PP stages, and MLX's overlap
-        loop (which publishes none in flight) gather on the CPU group."""
+        """The MLP-sync gather rides the device group only when overlap is disabled
+        and no forward runs ahead; every other config gathers on the CPU group."""
         loops = {
-            # name: (max_forwards_in_flight, disable_overlap_schedule, group)
-            "normal": (0, True, _DEVICE_GROUP),
-            "overlap": (1, False, _CPU_GROUP),
-            "pp2": (1, True, _CPU_GROUP),
-            "mlx_overlap": (0, False, _CPU_GROUP),
+            # name: (runs_ahead_of_forwards, disable_overlap_schedule, group)
+            "normal": (False, True, _DEVICE_GROUP),
+            "overlap": (True, False, _CPU_GROUP),
+            "pp2": (True, True, _CPU_GROUP),
+            "mlx_overlap": (True, False, _CPU_GROUP),
+            "mlx_pd": (False, False, _CPU_GROUP),
         }
-        for name, (depth, overlap_off, group) in loops.items():
+        for name, (runs_ahead, overlap_off, group) in loops.items():
             with (
                 self.subTest(loop=name),
                 patch.object(
@@ -174,7 +174,7 @@ class TestDPBalanceStats(CustomTestCase):
                     ForwardMode.DECODE,
                     local_tokens=4,
                     peer_tokens=8,
-                    max_forwards_in_flight=depth,
+                    runs_ahead_of_forwards=runs_ahead,
                     disable_overlap_schedule=overlap_off,
                 )
                 self.assertIs(all_gather.call_args.kwargs["group"], group)
@@ -456,7 +456,7 @@ class TestDPShutdownVote(CustomTestCase):
                 dp_attn,
                 "get_schedule",
                 return_value=SimpleNamespace(
-                    max_forwards_in_flight=0, disable_overlap_schedule=True
+                    runs_ahead_of_forwards=False, disable_overlap_schedule=True
                 ),
             ),
             patch.object(dp_attn, "exchange_sync_rows", side_effect=fake_exchange),

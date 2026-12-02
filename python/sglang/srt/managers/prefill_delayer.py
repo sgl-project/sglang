@@ -107,9 +107,8 @@ class PrefillDelayer:
         self.attn_dp_enabled = parallel.attn_dp_enabled
         dp_size_dim = self.num_dp_ranks if self.attn_dp_enabled else 1
 
-        # Mirror dp_attn's NCCL all-gather path when the env flag
-        # is on; otherwise gloo on CPU. The delayer runs only beside an overlap
-        # loop (check_server_args), where the host must not wait on the forward.
+        # Mirror dp_attn's NCCL all-gather path when the env flag is on, else gloo
+        # on CPU: the delayer runs only beside an overlap loop (check_server_args).
         use_nccl = envs.SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH.get()
         tp_group = parallel.tp_group
         if use_nccl:

@@ -420,14 +420,8 @@ from sglang.srt.speculative.spec_sampling_mask import (
     validate_spec_sampling_mask_request,
 )
 from sglang.srt.speculative.uno_validation import validate_uno_request
-from sglang.srt.state_capturer.indexer_topk import (
-    destroy_global_indexer_capturer,
-    get_global_indexer_capturer,
-)
-from sglang.srt.state_capturer.routed_experts import (
-    destroy_global_experts_capturer,
-    get_global_experts_capturer,
-)
+from sglang.srt.state_capturer.indexer_topk import destroy_global_indexer_capturer
+from sglang.srt.state_capturer.routed_experts import destroy_global_experts_capturer
 from sglang.srt.utils import (
     DynamicGradMode,
     configure_gc_logging,
@@ -706,6 +700,12 @@ class Scheduler(
                 )
                 cache_controller.write_fence_stream = (
                     self.tp_worker.model_runner.forward_stream
+                )
+                # The overlap loop rules out a current-stream writer into a freed
+                # slot (a Mamba no_buffer state copy), so the write-back fences
+                # only forward_stream.
+                cache_controller.forward_on_fence_stream = (
+                    get_schedule().launches_before_result
                 )
         self.emit_metrics_constants()
         self.maybe_init_hccl_dp_prewarm()
@@ -1834,7 +1834,8 @@ class Scheduler(
         # A scheduler that runs ahead of forwards gets its own stream so its
         # work does not queue behind them; otherwise both share one stream.
         self.forward_stream = model_runner.forward_stream
-        if get_schedule().max_forwards_in_flight > 0:
+        # MLX overlaps with mx.async_eval, not torch streams.
+        if get_schedule().runs_ahead_of_forwards and not use_mlx():
             self.schedule_stream = torch.get_device_module(model_runner.device).Stream(
                 priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
             )
@@ -1879,13 +1880,20 @@ class Scheduler(
             needs_confidence_relay=needs_confidence_relay,
         )
 
-        # The overlap launch's resources; _enter_overlap_loop builds them.
         self._confidence_budget_prepare = None
+        if (
+            needs_confidence_relay
+            and get_schedule().launches_before_result
+            and self.draft_worker is not None
+        ):
+            self._confidence_budget_prepare = (
+                self.draft_worker.get_confidence_budget_prepare()
+            )
+
         # If enable async D2H copy when overlap is enabled
         # Currently used by NVIDIA Confidential Computing (CC) only
         self.enable_async_d2h_copy = False
         self.async_d2h_worker = None
-        self.batch_record_buf = None
 
         if use_mlx():
             # MLX uses its own overlap loop and does not create CUDA streams,
@@ -1910,45 +1918,8 @@ class Scheduler(
             self.copy_stream
         )
 
-    def _normal_loop_steps(self) -> EventLoopSteps:
-        return EventLoopSteps(
-            run_generation=self._run_generation_normal,
-            run_embedding=self._run_embedding_normal,
-            drain_before_retract=lambda: None,
-            count_unprocessed_results=lambda ignore_idle_batches: 0,
-        )
-
-    def _enter_overlap_loop(self) -> None:
-        """Install the overlap loop's steps and the overlap-only settings of the
-        components it shares with other loops; the first entry also builds the
-        launch resources only the steps use."""
-        if self.batch_record_buf is None:
-            self._init_overlap_launch()
-        self.loop_steps = EventLoopSteps(
-            run_generation=self._run_generation_overlap,
-            run_embedding=self._run_embedding_overlap,
-            drain_before_retract=self._drain_overlap_result_before_retract,
-            count_unprocessed_results=self._pending_results,
-        )
-        # The launch copies a forward's captures to the host with the rest of its
-        # result. The PP loops do not: a PP result is rebuilt from the stage
-        # outputs and drops the forward's own.
-        for capturer in (get_global_experts_capturer(), get_global_indexer_capturer()):
-            if capturer is not None:
-                capturer.no_copy_to_cpu = True
-        if self.enable_hierarchical_cache:
-            # The write-back then fences only the forward stream: overlap rules out
-            # a current-stream writer into a freed slot (a Mamba no_buffer state
-            # copy), which PP, also running ahead of forwards, does not.
-            cache_controller = self.tree_cache.cache_controller
-            if cache_controller is not None:
-                cache_controller.forward_on_fence_stream = True
-
-    def _init_overlap_launch(self) -> None:
-        if decide_needs_confidence_relay() and self.draft_worker is not None:
-            self._confidence_budget_prepare = (
-                self.draft_worker.get_confidence_budget_prepare()
-            )
+        if not get_schedule().launches_before_result:
+            return
 
         # Under NVIDIA Confidential Computing (CC) the per-step D2H result readback is
         # forced synchronous and blocks the scheduler thread at issue, serializing the
@@ -1965,6 +1936,22 @@ class Scheduler(
 
         self.batch_record_buf = [None] * 2
         self.batch_record_ct = 0
+
+    def _normal_loop_steps(self) -> EventLoopSteps:
+        return EventLoopSteps(
+            run_generation=self._run_generation_normal,
+            run_embedding=self._run_embedding_normal,
+            drain_before_retract=lambda: None,
+            count_unprocessed_results=lambda ignore_idle_batches: 0,
+        )
+
+    def _overlap_loop_steps(self) -> EventLoopSteps:
+        return EventLoopSteps(
+            run_generation=self._run_generation_overlap,
+            run_embedding=self._run_embedding_overlap,
+            drain_before_retract=self._drain_overlap_result_before_retract,
+            count_unprocessed_results=self._pending_results,
+        )
 
     def maybe_init_ngram_embedding(self):
         self.ngram_embedding_manager = (
@@ -2320,7 +2307,7 @@ class Scheduler(
     @DynamicGradMode()
     def event_loop_overlap(self):
         """A scheduler loop that overlaps the CPU processing and GPU computation."""
-        self._enter_overlap_loop()
+        self.loop_steps = self._overlap_loop_steps()
         self.enable_skip_finishing_decode = True
         self.result_queue: Deque[
             Tuple[ScheduleBatch, Union[GenerationBatchResult, EmbeddingBatchResult]]
@@ -5191,7 +5178,7 @@ class Scheduler(
                 new_batch.mix_with_running(running_batch)
                 new_batch.decoding_reqs = running_batch.reqs
                 if (
-                    not get_schedule().decode_result_lags
+                    not get_schedule().launches_before_result
                     and not self.spec_algorithm.is_none()
                 ):
                     # Non-overlap spec never writes the relay; stash the
@@ -5619,13 +5606,12 @@ class Scheduler(
             if (
                 self.enable_unified_memory
                 and batch_result.unified_forward_done is None
-                and get_schedule().max_forwards_in_flight > 0
+                and get_schedule().runs_ahead_of_forwards
             ):
                 # A pipeline stage schedules its next microbatch while this
                 # forward runs; the current stream is the one the forward ran on.
-                # The overlap launch records its own forward. A scheduler that
-                # does not run ahead processes the result before the next
-                # allocation, so it records nothing.
+                # The overlap launch records its own forward; a scheduler that does
+                # not run ahead processes the result before the next allocation.
                 batch_result.unified_forward_done = self._record_unified_forward(
                     batch=batch,
                     stream=self.device_module.current_stream(),
@@ -5670,8 +5656,6 @@ class Scheduler(
         batch: ScheduleBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> GenerationBatchResult:
-        """Launch on the forward stream and relay the next step's inputs
-        through the future map; the overlap loop's generation step."""
         # Self-gates on batch.spec_info.future_indices; non-spec_v2
         # no-ops (ForwardBatch.init_new lazily computes the sum).
         gpu_only_lens = (
@@ -7456,7 +7440,7 @@ def _dispatch_event_loop_once(scheduler: Scheduler):
     scheduler.enable_skip_finishing_decode = False
     scheduler.loop_steps = scheduler._normal_loop_steps()
     # The overlap loops are the ones that launch a step before the last result.
-    overlap = get_schedule().decode_result_lags
+    overlap = get_schedule().launches_before_result
     disaggregation_mode: DisaggregationMode = scheduler.disaggregation_mode
     if disaggregation_mode == DisaggregationMode.NULL:
         if get_parallel().pp_size > 1:

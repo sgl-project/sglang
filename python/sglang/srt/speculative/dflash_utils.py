@@ -1276,7 +1276,7 @@ def validate_dflash_request(
 ) -> Optional[str]:
     """bound_runtime is the same on every rank, so every rank rejects alike."""
     # The overlap launch path does not carry hidden states for DFLASH yet.
-    if get_schedule().decode_result_lags and req.return_hidden_states:
+    if get_schedule().launches_before_result and req.return_hidden_states:
         return "DFLASH speculative decoding does not support return_hidden_states yet."
     params = req.sampling_params
     if not supports_grammar and any(

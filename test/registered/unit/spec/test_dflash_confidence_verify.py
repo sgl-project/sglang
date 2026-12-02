@@ -116,7 +116,9 @@ def _patch_planner_context(monkeypatch):
     monkeypatch.setattr(
         dspark_planner,
         "get_schedule",
-        lambda: types.SimpleNamespace(decode_result_lags=True, max_running_requests=4),
+        lambda: types.SimpleNamespace(
+            launches_before_result=True, max_running_requests=4
+        ),
     )
     monkeypatch.setattr(dspark_planner, "is_dp_attention_enabled", lambda: False)
 

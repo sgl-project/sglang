@@ -547,6 +547,7 @@ class TestWriteIds(CustomTestCase):
                 )
                 fb = _FakeForwardBatch(out_cache_loc=virt)
                 fb.out_cache_loc_virtual = virt
+                cap.no_copy_to_cpu = False
                 cap.on_forward_end(fb, False, None)
                 req_pool = SimpleNamespace(req_to_token=virt[None, :])
                 self.assertTrue(

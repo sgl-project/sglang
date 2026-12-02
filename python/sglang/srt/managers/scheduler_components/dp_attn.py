@@ -710,11 +710,11 @@ def prepare_mlp_sync_batch_raw(
         group = torch.distributed.group.WORLD
         device = world.device
     elif len(offload_tags) == 0 and (
-        # Gathering on the device then reading it back would make the host
-        # wait for the forwards still in flight. MLX's overlap loop runs ahead
-        # too but publishes none in flight, so it is told apart by the switch.
+        # A device gather read back on the host would wait for a forward in
+        # flight. MLX's PD loops run none ahead but gather on the CPU group with
+        # overlap on, so check the overlap switch too.
         (
-            get_schedule().max_forwards_in_flight == 0
+            not get_schedule().runs_ahead_of_forwards
             and get_schedule().disable_overlap_schedule
         )
         or envs.SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH.get()

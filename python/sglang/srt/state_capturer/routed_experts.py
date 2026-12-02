@@ -122,8 +122,9 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             allocate_host_cache=is_scheduler_io_rank(),
             allocate_device_cache=is_scheduler_io_rank() or self.is_pipelined,
         )
-        # Under PP the rows ride to the next stage instead of the host cache.
-        self.no_copy_to_cpu = self.is_pipelined
+        # The overlap launch copies the rows to the host with its result; under PP
+        # they ride to the next stage instead.
+        self.no_copy_to_cpu = get_schedule().launches_before_result or self.is_pipelined
 
         # Rebuild the full token batch before routed-expert readback.
         if _is_scattered_a2a_backend():

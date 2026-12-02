@@ -23,7 +23,7 @@ def build_dflash_disagg_draft_input(
         bonus_tokens=last_tokens_tensor,
         new_seq_lens=batch.seq_lens,
     )
-    if get_schedule().decode_result_lags:
+    if get_schedule().launches_before_result:
         spec_info.future_indices = batch.req_pool_indices
         future_map.publish(spec_info.future_indices, batch.seq_lens)
         future_map.stash(
