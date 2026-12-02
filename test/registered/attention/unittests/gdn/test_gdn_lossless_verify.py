@@ -453,6 +453,7 @@ class TestLosslessVerifyDefault(CustomTestCase):
             ("flashinfer verify", dict(linear_attn_verify_backend="flashinfer")),
             ("unified memory", dict(enable_unified_memory=True)),
             ("ragged verify", dict(ragged="compact")),
+            ("amd monokernel", dict(enable_amd_monokernel=True)),
         ):
             with self.subTest(name):
                 self.assertFalse(self._enabled(**kwargs))
