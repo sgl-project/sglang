@@ -138,7 +138,7 @@ def bench_kineto(
         profiler.export_chrome_trace(trace_path)
 
     # Return average kernel times
-    units = {"ms": 1e3, "us": 1e6}
+    units = {"ms": 1e3, "us": 1e6, "s": 1}
     kernel_times = []
     for name in kernel_names:
         total_time = 0
@@ -148,9 +148,9 @@ def bench_kineto(
                 time_str = line.split()[-2]
                 num_str = line.split()[-1]
                 for unit, scale in units.items():
-                    if unit in time_str:
+                    if time_str.endswith(unit):
                         total_time += (
-                            float(time_str.replace(unit, "")) / scale * int(num_str)
+                            float(time_str.removesuffix(unit)) / scale * int(num_str)
                         )
                         total_num += int(num_str)
                         break
