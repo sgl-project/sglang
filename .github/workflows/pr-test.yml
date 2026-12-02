@@ -142,6 +142,10 @@ jobs:
             ]
           max-wait-minutes: '240'
 
+      - name: Report base-a producer health-check failures
+        if: failure() && steps.wait.outputs.only-health-check-failures == 'true'
+        run: echo 'Base-a producers were stopped by the PR test health check.'
+
   wait-for-base-b:
     needs: [check-changes, call-gate, wait-for-base-a]
     if: |

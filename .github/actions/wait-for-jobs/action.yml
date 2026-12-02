@@ -29,6 +29,9 @@ inputs:
     default: ${{ github.token }}
 
 outputs:
+  only-health-check-failures:
+    description: 'Whether every producer that failed was stopped by its health check'
+    value: ${{ steps.wait.outputs.only-health-check-failures }}
   result:
     description: 'Overall result: success, failure, or timeout'
     value: ${{ steps.wait.outputs.result }}
@@ -206,7 +209,7 @@ runs:
                 if (job.status === 'completed') {
                   completedCount++;
                   if (job.conclusion !== 'success' && job.conclusion !== 'skipped') {
-                    failedJobs.push(job.name);
+                    failedJobs.push(job);
                   }
                 } else {
                   allCompleted = false;
@@ -246,7 +249,13 @@ runs:
             // Fail fast if any jobs failed
             if (failedJobs.length > 0) {
               core.setOutput('result', 'failure');
-              core.setFailed(`${stageName} jobs failed: ${failedJobs.join(', ')}`);
+              const healthCheckFailuresOnly = failedJobs.every(job => {
+                const failed = (job.steps || []).filter(step => step.conclusion === 'failure');
+                return job.conclusion === 'failure' && failed.length === 1 &&
+                  failed[0].name === 'Run ./.github/actions/check-pr-test-health';
+              });
+              core.setOutput('only-health-check-failures', healthCheckFailuresOnly);
+              core.setFailed(`${stageName} jobs failed: ${failedJobs.map(job => job.name).join(', ')}`);
               return;
             }
 
