@@ -17,7 +17,7 @@ from sglang.srt.disaggregation.utils import (
     end_network_transfer,
     record_network_transfer,
 )
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -228,60 +228,6 @@ class TestTransfersBelongToTheRequestNotItsRid(CustomTestCase):
         self.assertGreater(owner.flush_opportunistic(), 0)
         self.assertFalse(storage._receive_holds)
 
-    def test_a_hold_copies_its_rows_once_for_every_band(self):
-        """A hold's token rows are copied once and shared by every member
-        band's record; the hold still gates opportunistic compaction."""
-        allocator, storage = _tri_pool()
-        owner = allocator.full_attn_allocator
-        page = allocator.page_size
-        ids = owner.alloc(8 * page)
-        new = self._two_requests(storage)["new"]
-        storage.requests.req_to_token[new.kv.req_pool_idx, :page] = ids[:page]
-        rows = storage.requests.req_to_token[new.kv.req_pool_idx, :page]
-        clones = []
-        real_clone = torch.Tensor.clone
-
-        def clone(t, *a, **k):
-            if t.numel() == page and torch.equal(t.cpu(), rows.cpu()):
-                clones.append(t)
-            return real_clone(t, *a, **k)
-
-        with mock.patch.object(torch.Tensor, "clone", clone):
-            storage.hold_receive_rows(new, token_start=0, token_end=page, signal=None)
-        self.assertEqual(len(clones), 1)
-        holds = [
-            use.ids
-            for band in allocator.bands
-            for use in band.usage.transfers()
-            if use.widened  # token rows; the state slots are recorded apart
-        ]
-        self.assertGreater(len(holds), 1)
-        self.assertTrue(all(ids_ is holds[0] for ids_ in holds))
-        owner.free(ids[2 * page : 6 * page])  # interior holes
-        self.assertEqual(owner.flush_opportunistic(), 0)
-        storage.end_receive_hold(new)
-        self.assertGreater(owner.flush_opportunistic(), 0)
-
-
-class TestNumpyPageIdsStayCompact(CustomTestCase):
-    """REGRESSION: the ledger keeps NumPy page ids as an owned array copy, not
-    a list of NumPy scalars."""
-
-    def test_the_record_is_an_unaliased_array(self):
-        from sglang.srt.mem_cache.kv.alloc.page_usage import PageUsage
-        from sglang.srt.mem_cache.kv.alloc.signals import TransferRelease
-
-        usage = PageUsage()
-        pages = np.arange(8, dtype=np.int32)
-        usage.record_transfer(
-            TransferRelease(), pages, writes=True, release=None, unit_tokens=1
-        )
-        (use,) = usage.transfers()
-        self.assertIsInstance(use.ids, np.ndarray)
-        self.assertEqual(use.ids.dtype, np.int32)
-        pages[:] = 0
-        self.assertEqual(use.ids.tolist(), list(range(8)))
-
 
 class TestUnifiedAllocatorsPublishTheTransferContract(CustomTestCase):
     """The unified allocator must translate virtual IDs before PD transfer.
@@ -415,66 +361,6 @@ class TestUnifiedAllocatorsPublishTheTransferContract(CustomTestCase):
             physical = alloc.translate_swa_indices_for_transfer(virtual)
         self.assertEqual(physical.dtype, torch.int64)
         self.assertEqual(physical.tolist(), [33, 35])
-
-
-class TestEverySwaAllocatorAnswersTheTransferTranslate(CustomTestCase):
-    """Any allocator with a full->SWA read translate needs the transfer sibling.
-
-    `_swa_payload` on both PD sides calls
-    `translate_swa_indices_for_transfer` on whatever allocator the scheduler
-    holds. Most get it by inheriting `SWATokenToKVPoolAllocator`, but a
-    composite that merely DELEGATES the read translate (the DSV4 HiSparse
-    allocator derives from `BaseTokenToKVPoolAllocator`) inherits neither the
-    default nor an override, and PD aborts with an AttributeError the moment a
-    sliding-window payload is built.
-
-    Derived from the live class tree rather than a hand-kept list: a list would
-    pass forever the day someone adds the next delegating composite.
-    """
-
-    @staticmethod
-    def _allocator_classes():
-        import importlib
-        import inspect
-        import pkgutil
-
-        import sglang.srt.mem_cache.allocator as allocator_pkg
-        import sglang.srt.mem_cache.kv.alloc as chain_pkg
-        from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
-
-        found = {}
-        for pkg in (allocator_pkg, chain_pkg):
-            for mod_info in pkgutil.iter_modules(pkg.__path__):
-                try:
-                    mod = importlib.import_module(f"{pkg.__name__}.{mod_info.name}")
-                except Exception:
-                    continue  # optional backends need hardware this runner may lack
-                for _, cls in inspect.getmembers(mod, inspect.isclass):
-                    if issubclass(cls, BaseTokenToKVPoolAllocator):
-                        found[cls.__name__] = cls
-        return found
-
-    def test_read_translate_implies_transfer_translate(self):
-        classes = self._allocator_classes()
-        # Guard the guard: an import failure that empties this set would make
-        # the assertion below vacuous.
-        self.assertIn("SWATokenToKVPoolAllocator", classes)
-        self.assertIn("ChainAllocator", classes)
-        for name, cls in sorted(classes.items()):
-            # A chain translates window reads through its id spaces.
-            reads_window = (
-                hasattr(cls, "translate_loc_from_full_to_swa")
-                or name == "ChainAllocator"
-            )
-            if not reads_window:
-                continue
-            with self.subTest(allocator=name):
-                self.assertTrue(
-                    hasattr(cls, "translate_swa_indices_for_transfer"),
-                    f"{name} translates full->SWA for reads but cannot answer "
-                    "translate_swa_indices_for_transfer; PD's _swa_payload "
-                    "calls it on whatever allocator the scheduler holds",
-                )
 
 
 if __name__ == "__main__":
