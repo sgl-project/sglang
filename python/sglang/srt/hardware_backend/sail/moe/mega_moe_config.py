@@ -10,6 +10,10 @@ from sglang.srt.hardware_backend.sail.quantization.fp8_mega_moe import (
 from sglang.srt.runtime_context import attn_dp_enabled_of
 from sglang.srt.utils.common import ceil_align, parse_connector_type
 
+SAIL_MEGA_MOE_NO_FALLBACK_ARCHS = frozenset(
+    {"GlmMoeDsaForCausalLM", "Glm5NextForConditionalGeneration"}
+)
+
 
 def channelwise_fp8_routed_experts(hf_quant_config: dict) -> bool:
     if hf_quant_config.get("quant_method") != "compressed-tensors":
@@ -138,8 +142,12 @@ def validate_mega_moe_token_budget_for_model(server_args, cfg) -> None:
         require_eager_decode_bound=sm80_int8,
         channelwise_fp8=channelwise_fp8,
     )
-    if sail_budget or mega_moe_needs_token_budget(
-        model_arch, model_config.hf_quant_config, cfg.quantization
+    if (
+        sail_budget
+        or model_arch in SAIL_MEGA_MOE_NO_FALLBACK_ARCHS
+        or mega_moe_needs_token_budget(
+            model_arch, model_config.hf_quant_config, cfg.quantization
+        )
     ):
         validate_mega_moe_token_budget(
             cfg,

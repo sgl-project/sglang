@@ -73,6 +73,7 @@ def process_mega_moe_weights(layer, *, mma_type: str, with_bias: bool) -> None:
     layer.w2_weight.data = l2_pair[0]
     layer.w2_weight_scale.data = l2_pair[1]
     layer._mega_moe_mma_type = mma_type
+    layer._mega_moe_weights_localized = True
     layer._mega_moe_weights_built = True
     layer._mxfp4_backend = "deep_gemm"
     torch.cuda.empty_cache()

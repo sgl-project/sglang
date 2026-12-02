@@ -821,12 +821,15 @@ class TestPrepareServerArgs(CustomTestCase):
             "MellumForCausalLM",
             "Qwen3MoeForCausalLM",
             "DeepseekV4ForCausalLM",
-            "GlmMoeDsaForCausalLM",
-            "Glm5NextForConditionalGeneration",
         ):
             self.assertTrue(mega_moe_needs_token_budget(arch, {}, None), arch)
         # MXFP4 DeepSeek-family models keep their runtime fallback.
-        self.assertFalse(mega_moe_needs_token_budget("DeepseekV3ForCausalLM", {}, None))
+        for arch in (
+            "DeepseekV3ForCausalLM",
+            "GlmMoeDsaForCausalLM",
+            "Glm5NextForConditionalGeneration",
+        ):
+            self.assertFalse(mega_moe_needs_token_budget(arch, {}, None), arch)
         # NVFP4 experts are repacked at load: every model is checked.
         self.assertTrue(
             mega_moe_needs_token_budget(
@@ -4535,16 +4538,6 @@ class TestGrpcServerArgs(CustomTestCase):
     def test_start_sidecar_passes_endpoint_and_provider_argv_separately(self):
         from sglang.srt.runtime_context import get_context as get_context_for_config
 
-        server_args = SimpleNamespace(
-            sidecar="example.sidecar",
-            sidecar_args=[
-                "--sidecar-shutdown-timeout",
-                "42",
-                "--grpc-connections",
-                "2",
-            ],
-            host="127.0.0.1",
-        )
         # Every value the sidecar reads is resolved config, so the case states
         # them all through the context rather than half here and half in a
         # stand-in the readers no longer consult.

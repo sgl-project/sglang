@@ -164,6 +164,14 @@ class TestSailMoeA2aBackend(CustomTestCase):
 
     def test_sail_megamoe_requires_only_selected_precision_apis(self):
         """Require selected precision APIs without depending on unselected ones."""
+        from sglang.srt.hardware_backend.sail.moe.mega_moe_config import (
+            validate_resolved_model,
+        )
+
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["DeepseekV3ForCausalLM"]),
+            hf_quant_config={},
+        )
         args = SimpleNamespace(
             moe_a2a_backend="megamoe",
             enable_two_batch_overlap=False,
@@ -186,19 +194,28 @@ class TestSailMoeA2aBackend(CustomTestCase):
                 envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.override(precision == "w4a16"),
             ):
                 check_mega_moe_compat(args)
+                self.assertEqual(
+                    validate_resolved_model(args, model_config), (False, False)
+                )
                 for name in (*common, compute, transform):
                     with (
                         self.subTest(missing=name),
                         patch.object(vendor, name, None),
-                        self.assertRaisesRegex(ValueError, name),
                     ):
-                        check_mega_moe_compat(args)
+                        if name in common:
+                            with self.assertRaisesRegex(ValueError, name):
+                                check_mega_moe_compat(args)
+                        else:
+                            check_mega_moe_compat(args)
+                        with self.assertRaisesRegex(ValueError, name):
+                            validate_resolved_model(args, model_config)
                 with (
                     envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.override(True),
                     envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.override(True),
-                    self.assertRaisesRegex(ValueError, "mutually exclusive"),
                 ):
                     check_mega_moe_compat(args)
+                    with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+                        validate_resolved_model(args, model_config)
 
     def test_sail_preserves_supported_backends_and_waterfill_resolution(self):
         cases = (

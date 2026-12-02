@@ -24,6 +24,7 @@ from sglang.srt.hardware_backend.sail.moe import mega_moe as sail
 from sglang.srt.hardware_backend.sail.moe import mega_moe_config as config
 from sglang.srt.hardware_backend.sail.moe import mega_moe_sm80 as int8
 from sglang.srt.hardware_backend.sail.quantization import fp8_mega_moe as fp8
+from sglang.srt.hardware_backend.sail.quantization import mxfp4
 from sglang.srt.hardware_backend.sail.quantization.fp8_mega_moe_scheme import (
     SailFp8MegaMoEScheme,
 )
@@ -410,6 +411,108 @@ class TestSailMegaMoEQuantization(CustomTestCase):
         ):
             with self.assertRaisesRegex(ValueError, "separate shared"):
                 self.run_experts(experts, **options)
+
+    def test_mxfp4_packing_blocks_local_and_dp_oversized_fallback(self):
+        for mma, transform_name in (
+            ("mxf4xmxf4", "transform_weights_for_mega_moe"),
+            ("fp8xmxfp4", "transform_weights_for_w4a8_mega_moe"),
+            ("bf16xmxfp4", "transform_weights_for_w4a16_mega_moe"),
+        ):
+            with self.subTest(mma=mma):
+                layer = torch.nn.Module()
+                layer.num_experts = 2
+                for name, shape in (
+                    ("w13_weight", (2, 8, 8)),
+                    ("w2_weight", (2, 8, 4)),
+                    ("w13_weight_scale", (2, 8, 1)),
+                    ("w2_weight_scale", (2, 8, 1)),
+                ):
+                    layer.register_parameter(
+                        name,
+                        torch.nn.Parameter(
+                            torch.ones(shape, dtype=torch.uint8), requires_grad=False
+                        ),
+                    )
+                transform = Mock(
+                    side_effect=lambda a, b: (
+                        (a[0] + 1, a[1] + 1),
+                        (b[0] + 1, b[1] + 1),
+                    )
+                )
+                setattr(self.dg, transform_name, transform)
+                with patch("torch.cuda.empty_cache"):
+                    mxfp4.process_mega_moe_weights(layer, mma_type=mma, with_bias=False)
+                    pointer = layer.w13_weight.data_ptr()
+                    mxfp4.process_mega_moe_weights(layer, mma_type=mma, with_bias=False)
+                transform.assert_called_once()
+                self.assertEqual(pointer, layer.w13_weight.data_ptr())
+                self.assertTrue(torch.all(layer.w13_weight == 2))
+                self.assertTrue(torch.all(layer.w2_weight_scale == 2))
+                regular_runner = Mock()
+
+                def admit(tokens):
+                    hidden = torch.ones(tokens, 256, dtype=torch.bfloat16)
+                    selected = mega_moe.should_use_mega_moe(NS(experts=layer), hidden)
+                    if not selected:
+                        regular_runner(hidden)
+                    return selected
+
+                with (
+                    patch.object(sail, "get_is_capture_mode", return_value=False),
+                    patch.object(sail, "get_dp_global_num_tokens", return_value=None),
+                    patch.object(sail, "is_dsa_enable_prefill_cp", return_value=False),
+                    patch.object(sail, "_log_mega_moe_hit"),
+                ):
+                    for tokens in (0, 1, 64):
+                        self.assertTrue(admit(tokens))
+                    with self.assertRaisesRegex(AssertionError, "no non-mega fallback"):
+                        admit(65)
+                    with patch.object(
+                        sail, "get_dp_global_num_tokens", return_value=[1, 65]
+                    ):
+                        with self.assertRaisesRegex(
+                            AssertionError, "65 tokens per rank"
+                        ):
+                            admit(1)
+                        with patch.object(
+                            sail, "is_dsa_enable_prefill_cp", return_value=True
+                        ):
+                            self.assertTrue(admit(1))
+                            with self.assertRaisesRegex(
+                                AssertionError, "no non-mega fallback"
+                            ):
+                                admit(65)
+                    with patch.object(sail, "get_is_capture_mode", return_value=True):
+                        self.assertTrue(admit(64))
+                        with self.assertRaisesRegex(AssertionError, "exceeds cap"):
+                            self.run_experts(layer, 65)
+                self.assertTrue(layer._mega_moe_weights_localized)
+                regular_runner.assert_not_called()
+                self.dg.mega_moe_pre_dispatch.assert_not_called()
+
+    def test_glm_mxfp4_startup_budget_is_sail_only(self):
+        self.dg.fp4_fp4_mega_moe = Mock()
+        self.dg.transform_weights_for_mega_moe = Mock()
+        for arch in ("GlmMoeDsaForCausalLM", "Glm5NextForConditionalGeneration"):
+            cfg = args(disaggregation_mode="prefill", chunked_prefill_size=65)
+            checkpoint = model(arch)
+            with (
+                self.subTest(arch=arch),
+                patch.object(hook, "resolving_view", return_value=cfg),
+                patch.object(config, "model_config_of", return_value=checkpoint),
+                envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.override(False),
+                envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.override(False),
+                envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.override(False),
+            ):
+                with self.assertRaisesRegex(ValueError, "required_per_rank=65"):
+                    hook.validate_mega_moe_token_budget_for_model(None)
+                with (
+                    override_platform(is_sail=False),
+                    patch.object(hook, "model_config_of", return_value=checkpoint),
+                    patch.object(hook, "validate_mega_moe_token_budget") as validate,
+                ):
+                    hook.validate_mega_moe_token_budget_for_model(None)
+                    validate.assert_not_called()
 
     def test_int8_sm_budget_and_dispatch_are_isolated(self):
         experts = self.experts("int8xint8")
