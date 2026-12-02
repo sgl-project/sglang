@@ -43,8 +43,9 @@ class LogitBiasEntries(NamedTuple):
 
 
 class LogitBiasRows(NamedTuple):
-    """One launch's logit_bias entries, gathered by slot: entry i adds values[i]
-    to batch row rows[i] at token_ids[i]."""
+    """The logit_bias entries of a batch's requests, gathered by slot: entry i
+    adds values[i] to batch row rows[i] at token_ids[i]. Only read, so decode
+    launches of an unchanged batch share them."""
 
     rows: torch.Tensor  # [n] int64
     token_ids: torch.Tensor  # [n] int64

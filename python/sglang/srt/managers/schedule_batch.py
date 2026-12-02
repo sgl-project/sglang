@@ -67,7 +67,7 @@ from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
 from sglang.srt.environ import envs
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import FINISH_ABORT, MM_PAD_SHIFT_VALUE, TokenIdRows
+from sglang.srt.managers.req_types import FINISH_ABORT, TokenIdRows
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
 )
@@ -114,16 +114,6 @@ def get_batch_return_hidden_states_mode(reqs: List[Req]) -> CaptureHiddenMode:
     for req in reqs:
         mode = max(mode, req.return_hidden_states_mode)
     return mode
-
-
-@lru_cache(maxsize=1)
-def sanity_check_mm_pad_shift_value(vocab_size: int) -> None:
-    if vocab_size > MM_PAD_SHIFT_VALUE:
-        raise ValueError(
-            f"Model vocab_size ({vocab_size}) exceeds MM_PAD_SHIFT_VALUE ({MM_PAD_SHIFT_VALUE}). "
-            f"MM pad_values may overlap with valid token IDs. "
-            f"Please increase MM_PAD_SHIFT_VALUE in req_types.py."
-        )
 
 
 def split_cached_prefix_by_tier(
@@ -689,6 +679,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.has_grammar
             and not self.spec_algorithm.is_none()
             and not self.spec_algorithm.supports_grammar_overlap()
+        )
+
+    def custom_logit_processor_needs_sync(self) -> bool:
+        """Custom logit processors at verify read req.output_ids, which only
+        result processing extends."""
+        return (
+            self.sampling_info is not None
+            and self.sampling_info.facts.custom_logit_processor
+            and not self.spec_algorithm.is_none()
         )
 
     def prepare_encoder_info_extend(
@@ -1593,7 +1592,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             vocab_size=self.model_config.vocab_size, device=self.device
         )
         # Workers launch some idle batches themselves, without the scheduler's builds.
-        self.sampling_info.set_step_state(
+        self.sampling_info.set_launch_state(
             [], SamplingRows.empty(self.device), num_prefill_rows=0
         )
 
@@ -1745,7 +1744,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 self.req_pool_indices_cpu,
             )
 
-        if get_exec().mamba.enable_mamba_extra_buffer:
+        if get_exec().mamba.enable_mamba_decode_tracking:
             mamba_track_interval = mamba_track_grid(self.tree_cache.page_size)
             track_remainders_cpu = self.seq_lens_cpu % mamba_track_interval
             track_mask_cpu = track_remainders_cpu == 0
@@ -1778,6 +1777,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.mamba_track_mask = track_mask_cpu.pin_memory().to(
                 device=self.device, non_blocking=True
             )
+        elif self.mamba_track_mask is not None or self.mamba_track_mask_cpu is not None:
+            # An intact prefill batch can still point at its prompt checkpoint.
+            self.mamba_track_mask = None
+            self.mamba_track_indices = None
+            self.mamba_track_seqlens = None
+            self.mamba_track_buffer_indices = None
+            self.mamba_track_mask_cpu = None
+            self.mamba_track_mask_next_cpu = None
+            self.mamba_decode_batch_idx_cpu = None
 
     def filter_batch(
         self,
