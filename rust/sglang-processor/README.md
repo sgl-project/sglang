@@ -123,13 +123,15 @@ message schema (which lacks `root`, `latest_reminder`, and `developer`-level
 Tool-parameter schema validation runs locally in two passes using `jsonschema`
 (Draft 2020-12). First, every tool's `parameters` schema is structurally
 validated so an invalid schema on any tool always returns a 400 error. Second,
-when `ChatPrepareOptions::allow_unverified_schema_regex` is `false` (the
-default), any schema using JSON Schema regex keywords (`pattern` or
-`patternProperties` in actual schema positions, ignoring ordinary property names
-under `properties` or literals under `default`/`enum`/`const`/`examples`)
-returns `NeedsRenderFallback` so a host with a Python worker can defer to
-CPython's `re` semantics. Rendering and sampling receive the original pattern
-spelling.
+`pattern` and `patternProperties` in actual Draft 2020-12 schema positions
+(ignoring ordinary property names under `properties` or literals under
+`default`/`enum`/`const`/`examples`) are verified by a pure-Rust regex checker:
+portable regexes pass directly, definite Python `re` syntax errors fail
+immediately with 400, and Python-only constructs (lookarounds, backreferences,
+possessive quantifiers, verbose mode, etc.) return `NeedsRenderFallback` when
+`ChatPrepareOptions::allow_unverified_schema_regex` is `false` (the default) so
+a host with a Python worker can defer to CPython's `re` semantics. Rendering
+and sampling receive the original pattern spelling.
 
 Host capability queries (`allows_compat_fallback`, `supports_openai_lowering`)
 and `prompt_starts_in_reasoning` keep model-specific and parser-specific rules

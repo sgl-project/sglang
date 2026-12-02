@@ -9,6 +9,7 @@ pub(super) mod minimax_m3;
 pub(super) mod nemotron;
 mod pydantic_dump;
 mod qwen38;
+mod schema_regex;
 mod schema_types;
 mod step3p5;
 mod template_context;

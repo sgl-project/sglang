@@ -107,17 +107,7 @@ pub(in crate::render) fn validated_tools(
         stripped_schemas.push((index, stripped));
         prepared.push((tool, function));
     }
-    if !allow_unverified_schema_regex {
-        for (index, schema) in stripped_schemas {
-            if let Some(schema) = schema
-                && contains_schema_regex(&schema)
-            {
-                return Err(RenderError::Declined(format!(
-                    "Tool {index} tool schema regex requires Python validation"
-                )));
-            }
-        }
-    }
+    check_stripped_schema_regexes(&stripped_schemas, allow_unverified_schema_regex)?;
     prepared
         .into_iter()
         .map(|(tool, function)| build_tool_dump(tool, function).map_err(RenderError::Failed))
@@ -202,69 +192,28 @@ fn validate_schema_structure(
     Ok(Some(schema))
 }
 
-/// Whether a JSON Schema uses `pattern` or `patternProperties` in actual
-/// schema-keyword positions (ignoring property names under `properties` /
-/// `$defs` / `definitions` and literal values under `default` / `enum` /
-/// `const` / `examples`). Python validates regex syntax with `re.compile`,
-/// which differs from Rust's `regex` crate.
-fn contains_schema_regex(schema: &Value) -> bool {
-    let Some(map) = schema.as_object() else {
-        return false;
-    };
-    if map.get("pattern").is_some_and(Value::is_string)
-        || map
-            .get("patternProperties")
-            .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
-    {
-        return true;
-    }
-    for key in ["properties", "$defs", "definitions", "dependentSchemas"] {
-        if let Some(subschemas) = map.get(key).and_then(Value::as_object)
-            && subschemas.values().any(contains_schema_regex)
-        {
-            return true;
-        }
-    }
-    if let Some(deps) = map.get("dependencies").and_then(Value::as_object)
-        && deps
-            .values()
-            .filter(|v| v.is_object() || v.is_boolean())
-            .any(contains_schema_regex)
-    {
-        return true;
-    }
-    for key in [
-        "additionalProperties",
-        "items",
-        "additionalItems",
-        "contains",
-        "not",
-        "if",
-        "then",
-        "else",
-        "propertyNames",
-        "unevaluatedItems",
-        "unevaluatedProperties",
-        "contentSchema",
-    ] {
-        if let Some(sub) = map.get(key) {
-            if let Some(list) = sub.as_array() {
-                if list.iter().any(contains_schema_regex) {
-                    return true;
+fn check_stripped_schema_regexes(
+    stripped_schemas: &[(usize, Option<Value>)],
+    allow_unverified_schema_regex: bool,
+) -> Result<(), RenderError> {
+    let mut declined = None;
+    for (index, schema) in stripped_schemas {
+        if let Some(schema) = schema {
+            match super::schema_regex::check_schema_regexes(*index, schema) {
+                Ok(()) => {}
+                Err(RenderError::Declined(reason)) => {
+                    if declined.is_none() {
+                        declined = Some(reason);
+                    }
                 }
-            } else if contains_schema_regex(sub) {
-                return true;
+                Err(error) => return Err(error),
             }
         }
     }
-    for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
-        if let Some(list) = map.get(key).and_then(Value::as_array)
-            && list.iter().any(contains_schema_regex)
-        {
-            return true;
-        }
+    if !allow_unverified_schema_regex && let Some(reason) = declined {
+        return Err(RenderError::Declined(reason));
     }
-    false
+    Ok(())
 }
 
 /// Validate the bundled meta-schema, never compile or resolve client schemas.
@@ -317,17 +266,7 @@ pub(in crate::render) fn validate_tokenize_tools(
             normalize(message.get_mut("tools"))?;
         }
     }
-    if !allow_unverified_schema_regex {
-        for (index, schema) in stripped_schemas {
-            if let Some(schema) = schema
-                && contains_schema_regex(&schema)
-            {
-                return Err(RenderError::Declined(format!(
-                    "Tool {index} tool schema regex requires Python validation"
-                )));
-            }
-        }
-    }
+    check_stripped_schema_regexes(&stripped_schemas, allow_unverified_schema_regex)?;
     Ok(())
 }
 
