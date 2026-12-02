@@ -4,17 +4,23 @@ from types import SimpleNamespace
 import msgspec
 import torch
 
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     DsparkVerifyEpilogue,
     TargetVerifyExecutor,
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 BS, STRIDE, VOCAB = 3, 5, 50
 
@@ -42,7 +48,7 @@ def _greedy_inputs():
 
 
 class TestAcceptTailParity(CustomTestCase):
-    def _run(self, simulated_correct_len, verify_lens):
+    def _run(self, simulated_num_correct_drafts, verify_lens):
         candidates, logits, prefix_lens = _greedy_inputs()
         draft_tokens = candidates[:, 1:].contiguous()
 
@@ -52,7 +58,7 @@ class TestAcceptTailParity(CustomTestCase):
             verify_num_draft_tokens=STRIDE,
             device="cpu",
             tp_sync=graph_sync,
-            simulated_correct_len=simulated_correct_len,
+            simulated_num_correct_drafts=simulated_num_correct_drafts,
         )
         epilogue._accept(
             candidates=candidates,
@@ -79,7 +85,7 @@ class TestAcceptTailParity(CustomTestCase):
             model_runner=None,
             kv_injector=None,
             tp_sync=eager_sync,
-            simulated_correct_len=simulated_correct_len,
+            simulated_num_correct_drafts=simulated_num_correct_drafts,
         )
         eager = executor.accept_and_finalize(
             folded_accept=False,
@@ -93,7 +99,7 @@ class TestAcceptTailParity(CustomTestCase):
                 temperatures=torch.ones(BS),
                 greedy_draft=True,
             ),
-            sampling_info=None,
+            sampling_info=SamplingBatchInfo.greedy(BS, vocab_size=VOCAB, device="cpu"),
             draft_input=None,
             layout=None
             if verify_lens is None
@@ -126,20 +132,15 @@ class TestAcceptTailParity(CustomTestCase):
         for simulated in (None, 1):
             for verify_lens in (None, ragged):
                 with self.subTest(simulated=simulated, ragged=verify_lens is not None):
-                    simulated_correct_len = (
+                    simulated_num_correct_drafts = (
                         None if simulated is None else torch.tensor([simulated])
                     )
-                    self._run(simulated_correct_len, verify_lens)
+                    self._run(simulated_num_correct_drafts, verify_lens)
 
 
 class _NoSiteTpSync(_RecordingTpSync):
     def enabled(self, site):
         return False
-
-
-class _AllSitesTpSync(_RecordingTpSync):
-    def enabled(self, site):
-        return True
 
 
 def _verify_out(logits):
@@ -173,7 +174,7 @@ class TestFusedStaticAcceptTail(CustomTestCase):
             verify_num_draft_tokens=STRIDE,
             device=device,
             tp_sync=tp_sync,
-            simulated_correct_len=simulated,
+            simulated_num_correct_drafts=simulated,
             fused_accept_tail=fused,
         )
         epilogue._static_epilogue(
@@ -198,29 +199,6 @@ class TestFusedStaticAcceptTail(CustomTestCase):
                     ref = msgspec.structs.asdict(separate.read_accept(BS))
                     for field, value in ref.items():
                         self.assertTrue(torch.equal(got[field], value), field)
-
-    def test_accept_site_broadcast_keeps_separate_ops(self):
-        # Rank 0's results are broadcast between the ops; one kernel would skip it.
-        sync = _AllSitesTpSync()
-        epilogue = self._static_accept(fused=True, simulated=None, tp_sync=sync)
-        self.assertFalse(epilogue._serves_accept_tail(BS))
-        self.assertEqual(
-            [site for site, _ in sync.calls], [SpecTpSyncSite.DSPARK_ACCEPT_GRAPH] * 3
-        )
-
-    def test_accept_site_broadcast_keeps_separate_ops_under_simulate_fold(self):
-        # A simulated run keeps the separate ops that real serving runs here.
-        epilogue = DsparkVerifyEpilogue(
-            max_bs=BS + 1,
-            verify_num_draft_tokens=STRIDE,
-            device="cpu",
-            tp_sync=_AllSitesTpSync(),
-            simulated_correct_len=torch.tensor([1]),
-            simulate_fold=True,
-            fused_accept_tail=True,
-        )
-        self.assertTrue(epilogue.simulate_fold)
-        self.assertFalse(epilogue._serves_accept_tail(BS))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")

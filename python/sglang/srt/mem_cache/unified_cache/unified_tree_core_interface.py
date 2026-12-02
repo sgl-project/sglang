@@ -133,7 +133,7 @@ class InsertStepResult(msgspec.Struct, frozen=True):
 if TYPE_CHECKING:
     import torch
 
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.base_prefix_cache import (
         DecLockRefParams,
         DecLockRefResult,
@@ -246,6 +246,11 @@ class UnifiedTreeCoreInterface(ABC):
     @abstractmethod
     def is_backuped(self, node_id: NodeId) -> bool:
         """Whether the node's KV is already backed up to host."""
+        ...
+
+    @abstractmethod
+    def needs_incremental_component_backup(self, node_id: NodeId) -> bool:
+        """Whether an auxiliary component has device data missing from host."""
         ...
 
     @abstractmethod
@@ -634,6 +639,11 @@ class UnifiedTreeCoreInterface(ABC):
     @abstractmethod
     def set_host_memory_buffer_only(self) -> None:
         """Mark the host tier as buffer-only: one node staged per backup intent."""
+        ...
+
+    @abstractmethod
+    def set_mamba_path_cap_counts_host(self, enabled: bool) -> None:
+        """Make the per-path Mamba cap count and free host copies (HiCache init)."""
         ...
 
     @abstractmethod

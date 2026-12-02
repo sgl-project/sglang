@@ -14,6 +14,11 @@ from sglang.multimodal_gen.configs.pipeline_configs.moss_image import (
     MOSSImagePipelineConfig,
 )
 from sglang.multimodal_gen.configs.sample.moss_image import MOSSImageSamplingParams
+from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
+    _flatten_kwargs,
+    _map_tensors,
+    _signature_kwargs,
+)
 from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.dits.moss_image import (
@@ -513,6 +518,42 @@ def test_prepared_conditioning_matches_steps_and_requests(
                 for tensor in (group.text, *group.rope)
             ]
             assert all(torch.equal(a, b) for a, b in zip(saved, current))
+
+
+def test_graph_inputs_refresh_prepared_conditioning(small_model):
+    def prepare(mask, height=2, width=3):
+        with torch.no_grad(), set_forward_context(0, None):
+            conditioning = small_model.prepare_conditioning(
+                torch.randn(4, 3, 32),
+                torch.tensor(mask),
+                height,
+                width,
+                torch.float32,
+                batch_samples=True,
+            )
+        return {"prepared_conditioning": conditioning}
+
+    mask = [[1, 1, 0], [1, 0, 0], [1, 1, 0], [1, 0, 0]]
+    first = prepare(mask)
+    second = prepare([mask[0], mask[1], mask[3], mask[2]])
+    assert _signature_kwargs(first) == _signature_kwargs(second)
+    assert _signature_kwargs(first) != _signature_kwargs(prepare(mask, 3, 2))
+
+    buffers = _map_tensors(first, torch.clone)
+    leaves = _flatten_kwargs(buffers)
+    # Both groups carry sample indices, refined text and two RoPE tensors.
+    assert len(leaves) == 8
+    for buf, live in zip(leaves, _flatten_kwargs(second), strict=True):
+        assert buf.data_ptr() != live.data_ptr()
+        buf.copy_(live)
+    groups = buffers["prepared_conditioning"].groups
+    for group, expected in zip(
+        groups, second["prepared_conditioning"].groups, strict=True
+    ):
+        assert torch.equal(group.indices, expected.indices)
+        assert torch.equal(group.text, expected.text)
+        for lhs, rhs in zip(group.rope, expected.rope, strict=True):
+            assert torch.equal(lhs, rhs)
 
 
 @pytest.mark.parametrize("skip", [(), (1,)])
@@ -1063,3 +1104,88 @@ def test_pipeline_auto_uses_supported_encoder_offload(
     if expected == "component-offload":
         assert "text_encoder" not in (args.layerwise_offload_components or [])
     assert not args.enable_torch_compile and not args.enable_cfg_parallel
+
+
+def _size_server_args(pipeline_config):
+    return SimpleNamespace(
+        model_path="OpenMOSS-Team/MOSS-Image-SFT",
+        model_id=None,
+        backend="sglang",
+        performance_mode="manual",
+        pipeline_class_name=None,
+        pipeline_config=pipeline_config,
+        output_path=None,
+        comfyui_mode=True,
+        enable_cfg_parallel=False,
+        enable_breakable_cuda_graph=False,
+        enable_torch_compile=False,
+        enable_trace=False,
+        attention_backend_config={},
+        num_gpus=1,
+        warmup_steps=1,
+        warmup_num_frames=None,
+    )
+
+
+def _build_image_sampling(server_args, fields):
+    from unittest.mock import patch
+
+    from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+    from sglang.multimodal_gen.configs.task_type import DataType
+    from sglang.multimodal_gen.runtime.entrypoints.openai import utils as openai_utils
+
+    with (
+        patch.object(openai_utils, "get_global_server_args", return_value=server_args),
+        patch.object(
+            SamplingParams, "from_pretrained", return_value=MOSSImageSamplingParams()
+        ),
+    ):
+        return openai_utils.build_sampling_params(
+            "size",
+            prompt="a cat",
+            request_data_type=DataType.IMAGE,
+            num_frames=1,
+            **fields,
+        )
+
+
+@pytest.mark.parametrize(
+    "fields,expected",
+    [
+        ({"size": "1920x1080"}, (1920, 1072)),
+        ({"size": "854x480"}, (848, 480)),
+        ({"size": "1000x1000"}, (992, 992)),
+        ({"width": 1080, "height": 1920}, (1072, 1920)),
+        ({"size": "1280x720"}, (1280, 720)),
+        ({"size": "1024x1024"}, (1024, 1024)),
+    ],
+)
+def test_http_size_aligns_to_the_patch_grid(fields, expected):
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages import (
+        moss_image,
+    )
+
+    server_args = _size_server_args(MOSSImagePipelineConfig())
+    sampling = _build_image_sampling(server_args, fields)
+    assert (sampling.width, sampling.height) == expected
+    batch = Req(sampling_params=sampling)
+    moss_image.MOSSImageBeforeDenoisingStage._validate_request(batch, server_args)
+
+
+def test_warmup_resolution_aligns_to_the_patch_grid():
+    from unittest.mock import patch
+
+    from sglang.multimodal_gen.runtime.warmup_request_builder import build_warmup_reqs
+
+    server_args = _size_server_args(MOSSImagePipelineConfig())
+    with patch(
+        "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+        return_value=MOSSImageSamplingParams(),
+    ):
+        reqs = build_warmup_reqs(
+            server_args,
+            warmup_resolutions=["1920x1080"],
+            warmup_input_path=None,
+            server_based_warmup=True,
+        )
+    assert [(r.width, r.height) for r in reqs] == [(1920, 1072)]
