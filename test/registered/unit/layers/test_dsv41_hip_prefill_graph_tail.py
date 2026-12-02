@@ -39,6 +39,7 @@ def _backend():
     backend.prefill_graph_late_layer_saved = None
     backend.candidate_masks = None
     backend.tail_source_kv_layer_id = None
+    backend.encoder_row_floor = None
     backend.model_runner = SimpleNamespace(
         server_args=SimpleNamespace(max_running_requests=MAX_REQS),
         spec_algorithm=SpeculativeAlgorithm.NONE,
