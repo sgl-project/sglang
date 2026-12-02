@@ -7,14 +7,8 @@ name: PR Test Extra
 # `_pr-test-stage.yml` and `_pr-test-check-changes.yml` from pr-test.yml.
 
 on:
-  # No `labeled` trigger: a label event would join the concurrency group and
-  # cancel the run in progress. Adding `run-ci-nv-extra` after a push takes a
-  # rerun (/run-extra-ci nv, or a manual rerun), which the live label
-  # gate in pr-gate.yml then passes.
-  # Workflow file from the base branch, never the PR.
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [main, 'release/**']
   workflow_dispatch:
     inputs:
       force_continue_on_error:

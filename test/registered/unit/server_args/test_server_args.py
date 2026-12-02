@@ -53,6 +53,7 @@ from sglang.srt.arg_groups.kv_cache_hook import (
     handle_cache_compatibility,
     handle_int8_kv_cache_compatibility,
     handle_kv4_compatibility,
+    handle_mxfp8_kv_cache_compatibility,
     handle_nvfp4_prefill_kv_dequant_dtype,
     handle_platform_kv_cache_dtype_compatibility,
     validate_prefill_only_disable_kv_cache_args,
@@ -661,6 +662,69 @@ class TestPrepareServerArgs(CustomTestCase):
         ):
             with self.subTest(device=device, pool=pool):
                 self._check_with_custom_mem_pool(device, pool)
+
+    def test_mlu_disables_custom_all_reduce_by_default(self):
+        """MLU must not enable unsupported Custom AllReduce by default."""
+        from sglang.srt.environ import envs
+        from sglang.srt.platforms.cuda import CudaSRTPlatform
+        from sglang.srt.platforms.mlu import MluSRTPlatform
+        from sglang.srt.runtime_context import get_exec, publish, reset_context
+
+        self.addCleanup(reset_context)
+        with (
+            tempfile.TemporaryDirectory() as model_path,
+            patch.dict(os.environ),
+            envs.SGLANG_USE_HND_KVCACHE.override(None),
+            patch(
+                "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                return_value=None,
+            ),
+        ):
+            envs.SGLANG_USE_HND_KVCACHE.clear()
+            Path(model_path, "config.json").write_text(
+                json.dumps(
+                    {"model_type": "llama", "architectures": ["LlamaForCausalLM"]}
+                )
+            )
+            cases = (
+                (
+                    "mlu",
+                    True,
+                    {
+                        "is_mlu": True,
+                        "is_cuda": False,
+                        "is_hip": False,
+                        "is_sail": False,
+                    },
+                    MluSRTPlatform(),
+                ),
+                (
+                    "cuda",
+                    False,
+                    {
+                        "is_mlu": False,
+                        "is_cuda": True,
+                        "is_hip": False,
+                        "is_sail": False,
+                    },
+                    CudaSRTPlatform(),
+                ),
+            )
+            for device, disabled, platform_facts, platform_obj in cases:
+                with (
+                    self.subTest(device=device),
+                    override_platform(**platform_facts),
+                    patch(
+                        "sglang.srt.arg_groups.model_override_base.current_platform",
+                        platform_obj,
+                    ),
+                    patch("sglang.srt.platforms.current_platform", platform_obj),
+                ):
+                    args = ServerArgs(
+                        model_path=model_path, device=device, random_seed=42
+                    )
+                    publish(args, role="scheduler")
+                    self.assertIs(get_exec().comm.disable_custom_all_reduce, disabled)
 
     def test_enable_w4a4_mxfp4_megamoe_preserves_legacy_deepgemm_env(self):
         deepgemm_env = {
@@ -1831,6 +1895,52 @@ class TestPlatformKVCacheDtypeCompatibility(CustomTestCase):
             with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, flag):
                 self._resolve(
                     out_of_tree=True, declared={_PLATFORM_KV_CACHE_DTYPE}, **overrides
+                )
+
+
+class TestMxfp8KVCacheCompatibility(CustomTestCase):
+    """MXFP8 KV cache: Blackwell for any model; SM90 only for Inkling 2, whose
+    decode kernel is the only SM90 reader of MXFP8 pages."""
+
+    @staticmethod
+    def _resolve(*, sm, arch, **overrides):
+        args = ServerArgs(model_path="dummy", kv_cache_dtype="mxfp8", **overrides)
+        hf = SimpleNamespace(architectures=[arch])
+        args._model_config = SimpleNamespace(hf_config=hf)
+        with override_platform(
+            is_cuda=True,
+            device_sm=sm,
+            is_sm90=sm == 90,
+            is_sm120=sm == 120,
+            is_blackwell=sm >= 100,
+        ):
+            handle_mxfp8_kv_cache_compatibility(args)
+
+    def test_sm90_accepts_only_inkling2(self):
+        for arch in (
+            "Inkling2ForConditionalGeneration",
+            "Inkling2LoopForConditionalGeneration",
+        ):
+            with self.subTest(arch=arch):
+                self._resolve(sm=90, arch=arch)
+        with self.assertRaisesRegex(ValueError, "only Inkling 2"):
+            self._resolve(sm=90, arch="LlamaForCausalLM")
+
+    def test_blackwell_accepts_any_model_and_older_gpus_reject(self):
+        self._resolve(sm=100, arch="LlamaForCausalLM")
+        with self.assertRaisesRegex(ValueError, "requires an SM90"):
+            self._resolve(sm=80, arch="Inkling2ForConditionalGeneration")
+
+    def test_bf16_copy_path_rejects_unified_memory(self):
+        for sm in (90, 120):
+            with (
+                self.subTest(sm=sm),
+                self.assertRaisesRegex(ValueError, "--enable-unified-memory"),
+            ):
+                self._resolve(
+                    sm=sm,
+                    arch="Inkling2ForConditionalGeneration",
+                    enable_unified_memory=True,
                 )
 
 
@@ -3282,6 +3392,28 @@ class TestHiCacheArgs(CustomTestCase):
                 "expected_mem_layout": "page_first_direct",
             },
             {
+                "name": "kvcr_kernel_with_layer_first",
+                "overrides": {
+                    "enable_hierarchical_cache": True,
+                    "hicache_storage_backend": "kvcr",
+                    "hicache_io_backend": "kernel",
+                    "hicache_mem_layout": "layer_first",
+                },
+                "expected_io_backend": "kernel",
+                "expected_mem_layout": "page_first",
+            },
+            {
+                "name": "kvcr_direct_with_layer_first",
+                "overrides": {
+                    "enable_hierarchical_cache": True,
+                    "hicache_storage_backend": "kvcr",
+                    "hicache_io_backend": "direct",
+                    "hicache_mem_layout": "layer_first",
+                },
+                "expected_io_backend": "direct",
+                "expected_mem_layout": "page_first_direct",
+            },
+            {
                 "name": "dcp_mooncake_layer_first",
                 "overrides": {
                     "enable_hierarchical_cache": True,
@@ -3368,6 +3500,37 @@ class TestHiCacheArgs(CustomTestCase):
                     expected_mem_layout=case["expected_mem_layout"],
                     expected_decode_backend=case.get("expected_decode_backend"),
                 )
+
+    def test_kvcr_rejects_decode_offload_with_decode_radix_cache(self):
+        # Each would build a KVCR store binding the same rank-local ports.
+        base = dict(
+            enable_hierarchical_cache=True,
+            hicache_storage_backend="kvcr",
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_offload_kvcache=True,
+        )
+        with self.assertRaisesRegex(ValueError, "decode radix cache"):
+            handle_hicache(
+                self._make_args(disaggregation_decode_enable_radix_cache=True, **base)
+            )
+
+        # Accepted: offload without the decode radix cache, the radix cache
+        # without offload, and other backends with both.
+        handle_hicache(
+            self._make_args(disaggregation_decode_enable_radix_cache=False, **base)
+        )
+        handle_hicache(
+            self._make_args(
+                disaggregation_decode_enable_radix_cache=True,
+                **{**base, "disaggregation_decode_enable_offload_kvcache": False},
+            )
+        )
+        handle_hicache(
+            self._make_args(
+                disaggregation_decode_enable_radix_cache=True,
+                **{**base, "hicache_storage_backend": "mooncake"},
+            )
+        )
 
     def test_hicache_kernel_keeps_implicit_fa3_decode_backend(self):
         args = self._make_args(
@@ -4213,7 +4376,7 @@ class TestBreakableCudaGraphMultimodalAllowlist(CustomTestCase):
 
     def test_multimodal_arch_disables_prefill_breakable(self):
         args = self._handled_args(
-            architectures=["Qwen3VLForConditionalGeneration"],
+            architectures=["Qwen2_5_VLForConditionalGeneration"],
             is_multimodal=True,
             allowlisted=False,
         )
@@ -4238,19 +4401,17 @@ class TestBreakableCudaGraphMultimodalAllowlist(CustomTestCase):
             is_multimodal_breakable_cuda_graph_supported,
         )
 
-        self.assertTrue(
-            is_multimodal_breakable_cuda_graph_supported(
-                ["Qwen3_5MoeForConditionalGeneration"]
-            )
-        )
-        self.assertTrue(
-            is_multimodal_breakable_cuda_graph_supported(
-                ["Qwen3_5ForConditionalGeneration"]
-            )
-        )
+        for arch in (
+            "Qwen3_5MoeForConditionalGeneration",
+            "Qwen3_5ForConditionalGeneration",
+            "Qwen3VLForConditionalGeneration",
+            "Qwen3VLMoeForConditionalGeneration",
+        ):
+            with self.subTest(arch=arch):
+                self.assertTrue(is_multimodal_breakable_cuda_graph_supported([arch]))
         self.assertFalse(
             is_multimodal_breakable_cuda_graph_supported(
-                ["Qwen3VLForConditionalGeneration"]
+                ["Qwen2_5_VLForConditionalGeneration"]
             )
         )
 
@@ -6051,9 +6212,6 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         "ssl_ca_certs": ["--ssl-ca-certs", "ca.pem"],
         "ssl_keyfile_password": ["--ssl-keyfile-password", "pw"],
         "enable_ssl_refresh": ["--enable-ssl-refresh"],
-        "allowed_media_domains": ["--allowed-media-domains", "example.com"],
-        "allow_private_media_hosts": ["--allow-private-media-hosts"],
-        "media_url_max_file_size_mb": ["--media-url-max-file-size-mb", "0"],
         "enable_trace": ["--enable-trace"],
         "completion_template": ["--completion-template", "deepseek_coder"],
         "hf_chat_template_name": ["--hf-chat-template-name", "tool_use"],
@@ -6083,6 +6241,29 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         # `override` leaves the variable set when its body raises.
         with patch.dict(os.environ), envs.SGLANG_RUST_SERVER.override(rust_server):
             args.resolve_once()
+        return args
+
+    def test_media_policy_reaches_rust_server_config(self):
+        from sglang.srt.multimodal.media_io import (
+            configure_media_url_security,
+            media_url_security_config,
+        )
+        from sglang.srt.runtime_context import create_context
+
+        self.addCleanup(configure_media_url_security, *media_url_security_config())
+        args = self._resolve(
+            [
+                "--allowed-media-domains",
+                "Media.Example.com.",
+                "--allow-private-media-hosts",
+                "--media-url-max-file-size-mb",
+                "8",
+            ]
+        )
+        mm = create_context(args, role="test").config_bag("mm")
+        self.assertEqual(list(mm.allowed_media_domains), ["media.example.com"])
+        self.assertTrue(mm.allow_private_media_hosts)
+        self.assertEqual(mm.media_url_max_file_size_mb, 8)
 
     def test_every_unsupported_arg_is_refused_by_name(self):
         self.assertEqual(
@@ -6159,8 +6340,6 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
                 "--gc-warning-threshold-secs",
                 "1",
                 # Refused arguments at their default values.
-                "--media-url-max-file-size-mb",
-                "64",
                 "--tokenizer-mode",
                 "auto",
                 "--tokenizer-backend",
