@@ -21,6 +21,7 @@ from transformers import PretrainedConfig
 from transformers.image_processing_backends import PilBackend
 from transformers.image_processing_utils import BaseImageProcessor
 
+import sglang.srt.configs.deepseek_ocr as deepseek_ocr_config
 import sglang.srt.hf_transformers.processor as processor_utils
 import sglang.srt.hf_transformers.tokenizer as tokenizer_utils
 from sglang.srt.configs.speculators import (
@@ -557,6 +558,41 @@ class TestResolveHfGgufReference(CustomTestCase):
 # ---------------------------------------------------------------------------
 # _is_deepseek_ocr_model / _is_deepseek_ocr2_model
 # ---------------------------------------------------------------------------
+
+
+class TestUnlimitedSvgConfigRouting(CustomTestCase):
+    @staticmethod
+    def _load(auto_model):
+        raw = {
+            "architectures": ["SomeRenamedClass", "DeepseekOCRForCausalLM"],
+            "model_type": "deepseek_vl_v2",
+            "auto_map": {"AutoModel": auto_model},
+            "language_config": {"model_type": "deepseek_v2", "v_head_dim": 0},
+            "vision_config": {},
+            "projector_config": {},
+        }
+        with tempfile.TemporaryDirectory() as model_dir:
+            (Path(model_dir) / "config.json").write_text(json.dumps(raw))
+            return get_config(
+                model_dir,
+                trust_remote_code=True,
+                model_config_parser="hf",
+                local_files_only=True,
+            )
+
+    def test_unlimited_svg_is_routed_to_the_deepseek_ocr_path(self):
+        """An Unlimited-SVG checkpoint was reloaded as a plain DeepSeek-VL2 config
+        with the DeepseekVL2ForCausalLM architecture and could not be served."""
+        config = self._load("modeling_unlimitedsvg.UnlimitedSVGForCausalLM")
+
+        self.assertEqual(config.architectures, ["DeepseekOCRForCausalLM"])
+        self.assertTrue(deepseek_ocr_config.is_unlimited_svg_config(config))
+
+    def test_deepseek_ocr_stays_on_its_path_and_is_not_unlimited_svg(self):
+        config = self._load("modeling_deepseekocr.DeepseekOCRForCausalLM")
+
+        self.assertEqual(config.architectures, ["DeepseekOCRForCausalLM"])
+        self.assertFalse(deepseek_ocr_config.is_unlimited_svg_config(config))
 
 
 # ---------------------------------------------------------------------------

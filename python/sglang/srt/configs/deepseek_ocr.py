@@ -25,6 +25,7 @@ IMAGE_SIZE = 640  # DeepSeek-OCR local crop; OCR-2 uses OCR2_IMAGE_SIZE
 OCR2_IMAGE_SIZE = 768
 MIN_CROPS = 2
 MAX_CROPS = 6  # max:9; If your GPU memory is small, it is recommended to set it to 6.
+UNLIMITED_SVG_AUTO_MODEL = "modeling_unlimitedsvg.UnlimitedSVGForCausalLM"
 
 
 def get_image_size(img: DeepseekOCRImage) -> Tuple[int, int]:
@@ -240,6 +241,11 @@ def is_ocr2_config(config) -> bool:
     )
 
 
+def is_unlimited_svg_config(config) -> bool:
+    auto_map = getattr(config, "auto_map", None) or {}
+    return auto_map.get("AutoModel") == UNLIMITED_SVG_AUTO_MODEL
+
+
 def local_crop_size(config) -> int:
     """Local-crop pixel size: 768 for OCR-2, 640 for DeepSeek-OCR."""
     return OCR2_IMAGE_SIZE if is_ocr2_config(config) else IMAGE_SIZE
@@ -321,7 +327,14 @@ class DeepseekOCRProcessor(ProcessorMixin):
             **kwargs,
         )
 
-    def format_messages_v2(self, messages: str, pil_images):
+    def format_messages_v2(
+        self,
+        messages: str,
+        pil_images,
+        base_size: Optional[int] = None,
+        image_size: Optional[int] = None,
+        crop_mode: Optional[bool] = None,
+    ):
         """play the role of format_messages_v2 and get_images_info in the last version"""
         masked_tokenized_data = []  # labels
         images_list = []
@@ -343,7 +356,9 @@ class DeepseekOCRProcessor(ProcessorMixin):
             pil_images[image_index : image_index + image_token_cnt],
             bos=True,
             eos=True,
-            cropping=len(pil_images) <= 2,
+            cropping=len(pil_images) <= 2 if crop_mode is None else crop_mode,
+            base_size=base_size,
+            image_size=image_size,
         )
 
         image_index = image_token_cnt
@@ -394,6 +409,9 @@ class DeepseekOCRProcessor(ProcessorMixin):
         inference_mode: bool = True,
         system_prompt: str = "",
         cropping: bool = True,
+        base_size: Optional[int] = None,
+        image_size: Optional[int] = None,
+        crop_mode: Optional[bool] = None,
         **kwargs,
     ):
         """
@@ -425,7 +443,13 @@ class DeepseekOCRProcessor(ProcessorMixin):
             images_seq_mask,
             images_spatial_crop,
             images_crop,
-        ) = self.format_messages_v2(prompt, images)
+        ) = self.format_messages_v2(
+            prompt,
+            images,
+            base_size=base_size,
+            image_size=image_size,
+            crop_mode=crop_mode,
+        )
 
         target_ids = torch.LongTensor(masked_tokenized_str)
 
@@ -468,6 +492,9 @@ class DeepseekOCRProcessor(ProcessorMixin):
         inference_mode: bool = True,
         system_prompt: str = "",
         text: list[str] = None,
+        base_size: Optional[int] = None,
+        image_size: Optional[int] = None,
+        crop_mode: Optional[bool] = None,
         **kwargs,
     ):
         assert text is None or isinstance(text, list)
@@ -480,6 +507,9 @@ class DeepseekOCRProcessor(ProcessorMixin):
             apply_sft_format=apply_sft_format,
             inference_mode=inference_mode,
             system_prompt=system_prompt,
+            base_size=base_size,
+            image_size=image_size,
+            crop_mode=crop_mode,
         )
 
         return prepare
@@ -491,9 +521,13 @@ class DeepseekOCRProcessor(ProcessorMixin):
         bos: bool = True,
         eos: bool = True,
         cropping: bool = True,
+        base_size: Optional[int] = None,
+        image_size: Optional[int] = None,
     ):
         """Tokenize text with <image> tags."""
 
+        base_size = base_size or self.base_size
+        image_size = image_size or self.image_size
         assert conversation.count(self.image_token) == len(images)
         text_splits = conversation.split(self.image_token)
         images_list, images_crop_list, images_seq_mask, images_spatial_crop = (
@@ -517,26 +551,25 @@ class DeepseekOCRProcessor(ProcessorMixin):
 
             # Both official processors threshold on their own crop size (640 for
             # OCR-1, 768 for OCR-2), which is what `image_size` holds here.
-            if img_w <= self.image_size and img_h <= self.image_size:
+            if img_w <= image_size and img_h <= image_size:
                 crop_ratio = [1, 1]
             else:
                 if cropping:
                     images_crop_raw, crop_ratio = dynamic_preprocess(
-                        image, image_size=self.image_size
+                        image, image_size=image_size
                     )
                 else:
                     crop_ratio = [1, 1]
 
             """process the global view"""
-            # Upstream compares against the model's own crop constant, which is
-            # exactly what `image_size` holds, so the test is always true and the
-            # guard reduces to `not cropping`.
-            if not cropping:
-                image = resize_image(image, (self.image_size, self.image_size))
+            # Upstream stretches only up to the model's own crop size, which is what
+            # `self.image_size` holds; a larger per-call size pads instead.
+            if not cropping and image_size <= self.image_size:
+                image = resize_image(image, (image_size, image_size))
 
             global_view = pad_image(
                 image,
-                (self.base_size, self.base_size),
+                (base_size, base_size),
                 tuple(int(x * 255) for x in self.image_transform.mean),
             )
             images_list.append(self.image_transform(global_view))
@@ -550,10 +583,10 @@ class DeepseekOCRProcessor(ProcessorMixin):
 
             """add image tokens"""
             num_queries = math.ceil(
-                (self.image_size // self.patch_size) / self.downsample_ratio
+                (image_size // self.patch_size) / self.downsample_ratio
             )
             num_queries_base = math.ceil(
-                (self.base_size // self.patch_size) / self.downsample_ratio
+                (base_size // self.patch_size) / self.downsample_ratio
             )
 
             if self.ocr2_mode:
