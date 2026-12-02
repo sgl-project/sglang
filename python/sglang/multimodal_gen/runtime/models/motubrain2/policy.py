@@ -442,6 +442,11 @@ class Motubrain2PolicyModel(nn.Module):
             raise ValueError(f"Motubrain2 robot profile not found: {profile}")
 
         device = _resolve_device()
+        if (
+            config.encoder_offload
+            and torch.device(config.encoder_device or device).type != "cuda"
+        ):
+            raise ValueError("encoder_offload requires a CUDA encoder_device")
         dtype = _materialize_dtype(config.materialize_dtype)
         bf16 = dtype == torch.bfloat16
         if config.mxfp8:

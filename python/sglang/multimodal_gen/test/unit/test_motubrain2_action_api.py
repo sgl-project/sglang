@@ -79,6 +79,7 @@ class NativeOutputValidityTest(unittest.TestCase):
         )
 
         options = dict(
+            encoder_device="cuda",
             encoder_offload=True,
             dit_cache_enabled=True,
             dit_cache_threshold=0.9,
@@ -159,6 +160,11 @@ class NativeOutputValidityTest(unittest.TestCase):
                 ):
                     Motubrain2PolicyModel.from_pretrained(bundle, config)
                 for bad_direct, msg in (
+                    (
+                        {"encoder_offload": True, "encoder_device": "cpu"},
+                        "CUDA encoder_device",
+                    ),
+                    ({"encoder_offload": True}, "CUDA encoder_device"),
                     ({"mxfp8": "true"}, "boolean"),
                     (
                         {"mxfp8": True, "materialize_dtype": "fp32"},
@@ -171,6 +177,7 @@ class NativeOutputValidityTest(unittest.TestCase):
                     )
                     with (
                         self.subTest(bad_direct=bad_direct),
+                        patch("torch.cuda.is_available", return_value=False),
                         patch.object(bad_cfg, "load_serving_profile"),
                         self.assertRaisesRegex(ValueError, msg),
                     ):

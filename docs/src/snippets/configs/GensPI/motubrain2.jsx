@@ -303,7 +303,7 @@ export const config = {
     if (s.request_type === "generate") {
       const body = {
         input: {
-          task: "pick up the cup and place it on the tray",
+          task: "<PROMPT_RENDERED_FROM_SAMPLING_JSON>",
           observation: {
             images: {
               head: { b64_json: "<BASE64_PNG>" },

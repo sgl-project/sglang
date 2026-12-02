@@ -32,7 +32,7 @@ Install the native runtime with Nano and CUDA encoder offload support. Use the `
 pip install 'motubrain2[geometry] @ git+https://github.com/shengshu-ai/Motubrain-2.0.git@9d2ff20cdd3802312c7a54965c7834bee4976820'
 ```
 
-Download the matching robot profile and normalization statistics together from your checkpoint repository. For Nano-Base these are `astribot_s1_profile.json` and `astribot_s1_action_stats.json`.
+Download the robot profile and normalization statistics listed in the selected checkpoint’s `sampling.json` under `io_contract.embodiments`. Use `astribot_s1` for Base, Distill and Nano-Base, or `agilex_piper` for Base-AgileX-Piper. The `profile.path` and `action_stats.path` values are relative to the checkpoint directory.
 
 To add an optional explicit `--model-type motubrain2` CLI alias alongside default `sglang serve` auto-detection:
 
@@ -42,7 +42,7 @@ pip install -e examples/runtime/multimodal/motubrain2_backend
 
 </Accordion>
 
-Create `sglang.json` pointing at your frozen encoders and robot profile (add `"action_stats"` when normalization stats sit outside the profile directory, and `"wan_config"` / `"da3_config"` for standalone `.pth` files):
+Create `sglang.json` with your encoder paths and the profile for your checkpoint. The example uses Astribot S1. For PiPER, set `profile` to `agilex-piper-qpos.json` in the PiPER checkpoint directory. Keep the matching statistics beside the profile, or supply their path as `action_stats`. For standalone encoder files, supply `wan_config` or `da3_config` as applicable.
 
 ```json Config
 {
@@ -141,6 +141,18 @@ References: [Motubrain 2.0 repo](https://github.com/shengshu-ai/Motubrain-2.0), 
 
 Query `GET /v1/actions/metadata` once at startup (or read the initial `action.metadata` frame on WebSocket connect), then send observations over HTTP or OpenPI WebSockets. `/v1/actions/realtime` accepts the same enveloped payload as HTTP over WebSockets, while `/openpi/policy` accepts flat OpenPI payloads and preserves per-connection RNG and RTC state.
 
+For either direct client below, render the instruction once with the selected embodiment’s template before sending it. RealWorldInference formats the instruction for you.
+
+```python Example
+import json
+from pathlib import Path
+
+sampling = json.loads(Path("/path/to/checkpoint/sampling.json").read_text())
+embodiment = "astribot_s1"  # Use "agilex_piper" for the PiPER checkpoint.
+template = sampling["io_contract"]["embodiments"][embodiment]["prompt_template"]
+prompt = template.format(instruction="拿起杯子，放到托盘上。")
+```
+
 <Tabs>
   <Tab title="HTTP (MessagePack)">
 
@@ -162,7 +174,7 @@ if inp["camera_extrinsic_required"]:
 if inp["history_frames"] is not None:
     obs["history_cameras"] = {c: np.zeros((inp["history_frames"], 256, 256, 3), dtype=np.uint8) for c in inp["image_keys"]}
 
-body = {"input": {"task": "pick up the cup and place it on the tray", "observation": obs}, "parameters": {"seed": 42}, "runtime": {"output_format": "numpy"}}
+body = {"input": {"task": prompt, "observation": obs}, "parameters": {"seed": 42}, "runtime": {"output_format": "numpy"}}
 hdrs = {"Content-Type": "application/msgpack", "Accept": "application/msgpack"}
 resp = requests.post(f"{BASE}/v1/actions/generations", data=pack_msgpack(body), headers=hdrs, timeout=60)
 resp.raise_for_status()
@@ -183,7 +195,7 @@ async def main():
     async with websockets.connect("ws://127.0.0.1:30000/openpi/policy", max_size=None) as ws:
         inp = unpack_msgpack(await ws.recv())["input"]
         clip = np.zeros((inp["observation_frames"], 256, 256, 3), dtype=np.uint8)
-        obs = {"prompt": "pick up the cup and place it on the tray", "images": {c: clip for c in inp["image_keys"]}, "reset": True}
+        obs = {"prompt": prompt, "images": {c: clip for c in inp["image_keys"]}, "reset": True}
         if inp["state_required"]:
             obs["state"] = np.zeros(inp["state_dim"], dtype=np.float32)
         if inp["camera_extrinsic_required"]:
