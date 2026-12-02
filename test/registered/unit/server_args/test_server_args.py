@@ -4530,11 +4530,11 @@ class TestDeepEPv2Args(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "instance connector"):
             handle_a2a_moe(args)
 
-    def test_direct_mode_rejected_across_nodes(self):
-        # direct is NVLink-only; multi-node must ask for hybrid up front.
+    def test_direct_mode_warns_across_nodes(self):
         args = self._args(moe_runner_backend="deep_gemm", nnodes=2)
-        with self.assertRaisesRegex(ValueError, "--deepep-v2-mode hybrid"):
+        with self.assertLogs("sglang.srt.arg_groups.moe_hook", level="WARNING") as logs:
             handle_a2a_moe(args)
+        self.assertTrue(any("one NVLink domain" in message for message in logs.output))
         handle_a2a_moe(
             self._args(
                 moe_runner_backend="deep_gemm", nnodes=2, deepep_v2_mode="hybrid"
