@@ -10,11 +10,11 @@ from sglang.srt.compilation.compile_phase import (
     is_in_torch_compile_warmup,
 )
 from sglang.srt.compilation.cuda_piecewise_backend import CUDAPiecewiseBackend
-from sglang.srt.model_executor.runner_backend_utils.weak_ref_tensor import (
-    weak_ref_tensors,
-)
 from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
     arc_allreduce_graph_capture,
+)
+from sglang.srt.model_executor.runner_backend_utils.weak_ref_tensor import (
+    weak_ref_tensors,
 )
 from sglang.srt.utils.log_utils import print_warning_once
 
