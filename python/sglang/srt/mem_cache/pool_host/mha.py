@@ -7,6 +7,7 @@ from typing import Sequence
 import torch
 
 from sglang.kernels.ops.kvcache.hicache import (
+    TMA_BLOCK_QUOTA,
     can_use_hicache_jit_kernel,
     can_use_write_back_jit_kernel,
 )
@@ -33,6 +34,9 @@ from sglang.kernels.ops.kvcache.hicache import (
 )
 from sglang.kernels.ops.kvcache.hicache import (
     transfer_hicache_one_layer_page_unified_lf as jit_transfer_hicache_one_layer_page_unified_lf,
+)
+from sglang.kernels.ops.kvcache.hicache import (
+    use_hicache_tma_kernel,
 )
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyBufferInfo,
@@ -99,6 +103,9 @@ if _is_npu:
     )
 
 logger = logging.getLogger(__name__)
+
+# Mirrors kHicacheTmaMaxMapRowBytes (256 * 8) in kvcacheio/hicache_tma.cuh.
+_TMA_MAX_SRC_MAP_ROW_BYTES = 256 * 8
 
 
 def prepare_mha_write_back_staging(
@@ -462,6 +469,65 @@ class MHATokenToKVPoolHost(HostKVCache):
                 ),
             },
         }
+
+    def can_load_to_device_all_layer(self, io_backend: str) -> bool:
+        if (
+            type(self) is not MHATokenToKVPoolHost
+            or io_backend != "kernel"
+            or self.layout not in ("page_first", "layer_first")
+            or not self.can_use_jit
+            or self.target_layer_num != self.layer_num
+            or self.k_data_ptrs is None
+            or self.v_data_ptrs is None
+            or getattr(self, "device_k_data_ptrs", None) is None
+            or getattr(self, "device_v_data_ptrs", None) is None
+        ):
+            return False
+
+        element_size = self.element_dim * self.dtype.itemsize
+        if (
+            self.layout == "page_first"
+            and self.layer_num > 1
+            and element_size <= _TMA_MAX_SRC_MAP_ROW_BYTES
+            and use_hicache_tma_kernel(
+                element_size=element_size,
+                block_quota=TMA_BLOCK_QUOTA,
+                page_size=self.page_size,
+            )
+        ):
+            # On sm_90+, the per-layer TMA kernel builds 2D tensor maps for
+            # strided page_first rows <= 2048 B, whereas run_all_impl sets
+            # has_src_map=false and would fall back to per-row 1D TMA ops.
+            return False
+        return True
+
+    def load_to_device_all_layer(
+        self, device_pool, host_indices, device_indices, io_backend
+    ) -> None:
+        if not self.can_load_to_device_all_layer(io_backend):
+            raise ValueError(
+                f"All-layer H2D load is unsupported for {type(self).__name__} "
+                f"with layout={self.layout!r}, io_backend={io_backend!r}."
+            )
+        if host_indices.numel() == 0:
+            return
+
+        jit_transfer_hicache_all_layer(
+            page_size=self.page_size,
+            k_ptr_dst=self.device_k_data_ptrs,
+            v_ptr_dst=self.device_v_data_ptrs,
+            indices_dst=device_indices,
+            k_ptr_src=self.k_data_ptrs,
+            v_ptr_src=self.v_data_ptrs,
+            indices_src=host_indices,
+            kv_cache_src_stride_bytes=(
+                self.layout_dim
+                if self.layout == "page_first"
+                else self.token_stride_size
+            ),
+            kv_cache_dst_stride_bytes=self.device_row_stride_bytes,
+            element_size=self.element_dim * self.dtype.itemsize,
+        )
 
     def load_to_device_per_layer(
         self,

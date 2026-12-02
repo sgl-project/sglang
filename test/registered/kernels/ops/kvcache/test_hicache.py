@@ -1,8 +1,11 @@
 import sys
+from contextlib import contextmanager
+from unittest.mock import patch
 
 import pytest
 import torch
 
+import sglang.srt.mem_cache.pool_host.mha as mha_module
 from sglang.kernels.ops.kvcache.hicache import (
     can_use_hicache_jit_kernel,
     can_use_page_unified_load_back_jit_kernel,
@@ -1071,6 +1074,298 @@ def test_hybrid_draft_restores_full_and_swa_layers():
         for entry in entries:
             entry.host_pool.destroy()
         reset_context()
+
+
+@contextmanager
+def _all_layer_restore_pools(
+    layout="page_first",
+    page_size=16,
+    num_layers=3,
+    element_dim=2048,
+    kv_cache_layout="nhd",
+    host_cls=MHATokenToKVPoolHost,
+    packed=False,
+    backend="kernel",
+):
+    """Back up scattered pages and retain a full-pool byte oracle for restore."""
+    torch.manual_seed(42)
+    pool = MHATokenToKVPool(
+        size=8 * page_size,
+        page_size=page_size,
+        dtype=torch.bfloat16,
+        head_num=element_dim // 128,
+        head_dim=128,
+        layer_num=num_layers,
+        device=DEVICE,
+        enable_memory_saver=False,
+        kv_cache_layout=kv_cache_layout,
+    )
+    info = pool.get_device_pool_infos()[0].buffer_info
+    draft = None
+    if packed:
+        draft = MHATokenToKVPool(
+            size=pool.size,
+            page_size=page_size,
+            dtype=pool.dtype,
+            head_num=pool.head_num,
+            head_dim=pool.head_dim,
+            layer_num=1,
+            device=DEVICE,
+            enable_memory_saver=False,
+        )
+    host = host_cls(
+        buffer_info=info,
+        device_capacity_tokens=pool.size,
+        start_layer=pool.start_layer,
+        end_layer=pool.end_layer,
+        host_to_device_ratio=2.0,
+        host_size=0,
+        page_size=page_size,
+        layout=layout,
+        pin_memory=True,
+        device="cpu",
+        allocator_type="default",
+        draft_buffer_infos=(draft.get_device_pool_infos()[0].buffer_info,)
+        if packed
+        else (),
+        write_back_staging=pool.hicache_write_back_staging,
+    )
+    engine = L2TransferEngine(backend)
+    index_device = DEVICE if backend == "kernel" else "cpu"
+    src, dst, host_ids = [
+        _token_indices_for_pages(torch.tensor(pages), page_size, index_device)
+        for pages in ([1, 5], [2, 6], [3, 0])
+    ]
+    buffers = (*host.device_k_buffers[:num_layers], *host.device_v_buffers[:num_layers])
+    try:
+        for buf in (*host.device_k_buffers, *host.device_v_buffers):
+            buf.copy_(torch.randn_like(buf))
+        saved = [buf[src.to(DEVICE)].clone() for buf in buffers]
+        backup_ids = host_ids.cpu() if host.can_use_write_back_jit else host_ids
+        engine.submit_device_to_host(
+            [L2Transfer(host, pool, backup_ids, src)]
+        ).finish_event.synchronize()
+        for buf in buffers:
+            buf.fill_(-7)
+        transfer = L2Transfer(host, pool, host_ids, dst)
+        yield host, engine, transfer, buffers, saved
+    finally:
+        torch.cuda.synchronize()
+        host.destroy()
+
+
+def _assert_restore_dispatch(
+    host,
+    engine,
+    transfers,
+    buffers,
+    saved,
+    *,
+    layers,
+    restored_layers,
+    all_calls,
+    per_calls,
+    callback=None,
+):
+    """Check dispatch and every byte, including slots outside the transfer."""
+    with (
+        patch.object(
+            host,
+            "load_to_device_all_layer_physical",
+            wraps=host.load_to_device_all_layer_physical,
+        ) as all_layer,
+        patch.object(
+            host,
+            "load_to_device_per_layer_physical",
+            wraps=host.load_to_device_per_layer_physical,
+        ) as per_layer,
+        patch.object(
+            mha_module,
+            "jit_transfer_hicache_all_layer",
+            wraps=mha_module.jit_transfer_hicache_all_layer,
+        ) as jit_all,
+        patch.object(
+            mha_module,
+            "jit_transfer_hicache_one_layer",
+            wraps=mha_module.jit_transfer_hicache_one_layer,
+        ) as jit_one,
+    ):
+        engine.submit_host_to_device(
+            transfers,
+            transfer_layer_id_max=layers,
+            on_layer_done=callback,
+        ).finish_event.synchronize()
+        assert all_layer.call_count == all_calls
+        assert per_layer.call_count == per_calls
+        nonempty = any(t.host_indices.numel() for t in transfers)
+        assert jit_all.call_count == (all_calls if nonempty else 0)
+        if engine.io_backend == "kernel":
+            assert jit_one.call_count == per_calls
+
+    dst = torch.cat([t.device_indices for t in transfers]).to(DEVICE)
+    num_layers = len(buffers) // 2
+    for i, (buf, source) in enumerate(zip(buffers, saved)):
+        expected = torch.full_like(buf, -7)
+        if i % num_layers in restored_layers and dst.numel():
+            expected[dst] = source
+        assert torch.equal(
+            buf.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8)
+        )
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("page_size", [1, 16])
+@pytest.mark.parametrize("kv_cache_layout", ["nhd", "hnd"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_mha_all_layer_restore(layout, page_size, kv_cache_layout, empty):
+    # Rows exceed the TMA 2D-map limit, so this must batch on CUDA and ROCm.
+    with _all_layer_restore_pools(
+        layout, page_size, kv_cache_layout=kv_cache_layout
+    ) as (host, engine, transfer, buffers, saved):
+        assert host.can_load_to_device_all_layer("kernel")
+        if empty:
+            transfer = transfer._replace(
+                host_indices=transfer.host_indices[:0],
+                device_indices=transfer.device_indices[:0],
+            )
+        _assert_restore_dispatch(
+            host,
+            engine,
+            [transfer],
+            buffers,
+            saved,
+            layers=3,
+            restored_layers=range(3),
+            all_calls=1,
+            per_calls=0,
+        )
+
+
+@pytest.mark.parametrize(
+    "guard",
+    [
+        "callback",
+        "delay",
+        "partial_mapper",
+        "identity_mapper",
+        "draft",
+        "layer_limit",
+        "zero_layers",
+        "multiple_transfers",
+        "direct",
+        "subclass",
+        "packed",
+    ],
+)
+def test_mha_all_layer_restore_guards(guard, monkeypatch):
+    class DerivedHost(MHATokenToKVPoolHost):
+        """A derived pool must explicitly opt into batched restores."""
+
+    if guard == "delay" and not is_cuda():
+        pytest.skip("The delay hook uses CUDA sleep")
+    backend = "direct" if guard == "direct" else "kernel"
+    with _all_layer_restore_pools(
+        "layer_first",
+        backend=backend,
+        packed=guard == "packed",
+        host_cls=DerivedHost if guard == "subclass" else MHATokenToKVPoolHost,
+    ) as (host, engine, transfer, buffers, saved):
+        layers, restored = 3, [0, 1, 2]
+        callbacks = []
+        callback = callbacks.append if guard == "callback" else None
+        if guard == "delay":
+            monkeypatch.setenv("SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES", "1000")
+        if guard == "partial_mapper":
+            transfer = transfer._replace(layer_mapper=lambda i: None if i == 1 else i)
+            restored = [0, 2]
+        if guard == "identity_mapper":
+            transfer = transfer._replace(layer_mapper=lambda i: i)
+        if guard == "draft":
+            transfer = transfer._replace(is_draft=True)
+        if guard in ("layer_limit", "zero_layers"):
+            layers = 2 if guard == "layer_limit" else 0
+            restored = list(range(layers))
+        transfers = [transfer]
+        if guard == "multiple_transfers":
+            transfers = [
+                transfer._replace(host_indices=h, device_indices=d)
+                for h, d in zip(
+                    transfer.host_indices.chunk(2), transfer.device_indices.chunk(2)
+                )
+            ]
+        fast = guard == "identity_mapper"
+        _assert_restore_dispatch(
+            host,
+            engine,
+            transfers,
+            buffers,
+            saved,
+            layers=layers,
+            restored_layers=restored,
+            all_calls=int(fast),
+            per_calls=0 if fast else len(restored) * len(transfers),
+            callback=callback,
+        )
+        if callback is not None:
+            assert callbacks == list(range(layers))
+        if guard in ("subclass", "packed", "direct"):
+            assert not host.can_load_to_device_all_layer(backend)
+
+
+@pytest.mark.parametrize(
+    "layout,num_layers,element_dim,eligible",
+    [
+        ("page_first", 3, 1024, False),
+        ("page_first", 3, 2048, True),
+        ("layer_first", 3, 1024, True),
+        ("page_first", 1, 1024, True),
+    ],
+)
+def test_mha_all_layer_restore_tma_guard(layout, num_layers, element_dim, eligible):
+    with _all_layer_restore_pools(
+        layout, num_layers=num_layers, element_dim=element_dim
+    ) as (host, engine, transfer, buffers, saved):
+        with patch(
+            "sglang.srt.mem_cache.pool_host.mha.use_hicache_tma_kernel",
+            return_value=True,
+        ):
+            assert host.can_load_to_device_all_layer("kernel") is eligible
+            _assert_restore_dispatch(
+                host,
+                engine,
+                [transfer],
+                buffers,
+                saved,
+                layers=num_layers,
+                restored_layers=range(num_layers),
+                all_calls=int(eligible),
+                per_calls=0 if eligible else num_layers,
+            )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("can_use_jit", False),
+        ("layout", "page_first_direct"),
+        ("k_data_ptrs", None),
+        ("v_data_ptrs", None),
+        ("device_k_data_ptrs", None),
+        ("device_v_data_ptrs", None),
+    ],
+)
+def test_mha_all_layer_restore_rejects_unsupported_pool(field, value):
+    with _all_layer_restore_pools() as (host, _, transfer, _, _):
+        with patch.object(host, field, value):
+            assert not host.can_load_to_device_all_layer("kernel")
+            with pytest.raises(ValueError, match="All-layer H2D load is unsupported"):
+                host.load_to_device_all_layer(
+                    transfer.device_pool,
+                    transfer.host_indices,
+                    transfer.device_indices,
+                    "kernel",
+                )
+        assert not host.can_load_to_device_all_layer("kernel_ascend")
 
 
 if __name__ == "__main__":

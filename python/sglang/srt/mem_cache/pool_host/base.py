@@ -752,6 +752,25 @@ class HostKVCache(abc.ABC):
             device_pool, host_indices, device_indices, io_backend
         )
 
+    def can_load_to_device_all_layer(self, io_backend: str) -> bool:
+        """Whether this pool supports a single all-layer H2D load for the backend."""
+        return False
+
+    def load_to_device_all_layer(
+        self, device_pool, host_indices, device_indices, io_backend
+    ) -> None:
+        """Load KV data from the host pool to the device pool for all layers."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement load_to_device_all_layer."
+        )
+
+    def load_to_device_all_layer_physical(
+        self, device_pool, host_indices, device_indices, io_backend
+    ) -> None:
+        self.load_to_device_all_layer(
+            device_pool, host_indices, device_indices, io_backend
+        )
+
     def load_to_device_per_layer_physical(
         self,
         device_pool,

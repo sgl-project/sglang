@@ -137,6 +137,7 @@ class TestDecodeRetractionBackup(CustomTestCase):
         shared_receive=False,
         page_size=1,
         io_backend="kernel",
+        layout="page_first",
         draft_mode=None,
         radix_cache=False,
         host_receive_threshold=0.5,
@@ -149,7 +150,7 @@ class TestDecodeRetractionBackup(CustomTestCase):
             page_size=page_size,
             hicache_ratio=hicache_ratio,
             hicache_io_backend=io_backend,
-            hicache_mem_layout="page_first",
+            hicache_mem_layout=layout,
             disable_radix_cache=not radix_cache,
             hicache_write_policy="write_back",
             disaggregation_mode="decode" if shared_receive else "null",
@@ -360,6 +361,70 @@ class TestDecodeRetractionBackup(CustomTestCase):
         allocator.free(blocker_indices)
         allocator.free(destination_indices)
         req_to_token_pool.free(req)
+
+    def test_eager_restore_all_layer_dispatch(self):
+        """Eager retraction restores batch eligible pools without changing KV bytes."""
+        for layout, backend, asynchronous in product(
+            ("page_first", "layer_first"), ("kernel", "direct"), (False, True)
+        ):
+            if layout == "page_first" and backend == "direct":
+                continue
+            with self.subTest(
+                layout=layout, backend=backend, asynchronous=asynchronous
+            ):
+                env = self._build_cache(
+                    hicache_ratio=2.0,
+                    layout=layout,
+                    io_backend=backend,
+                    draft_mode=HiCacheDraftMode.NONE,
+                )
+                req, indices = self._admit_req(env, self.num_tokens)
+                self._seed_pool(env.target_pool, indices, base=1000)
+                expected = self._snapshot_pool(env.target_pool, indices)
+                backup = env.cache.backup_kv_cache(req)
+                self.assertIsNotNone(backup)
+                for buf in (*env.target_pool.k_buffer, *env.target_pool.v_buffer):
+                    buf.fill_(-7)
+                host = env.cache.host_pool_group.anchor_entry.host_pool
+                with (
+                    patch.object(
+                        host,
+                        "load_to_device_all_layer_physical",
+                        wraps=host.load_to_device_all_layer_physical,
+                    ) as all_layer,
+                    patch.object(
+                        host,
+                        "load_to_device_per_layer_physical",
+                        wraps=host.load_to_device_per_layer_physical,
+                    ) as per_layer,
+                ):
+                    restore = (
+                        env.cache.start_restore_kv_cache
+                        if asynchronous
+                        else env.cache.restore_kv_cache
+                    )
+                    restore(req, backup)
+                    req.kv.restore_done_event.synchronize()
+                    self.assertEqual(all_layer.call_count, int(backend == "kernel"))
+                    self.assertEqual(
+                        per_layer.call_count, 0 if backend == "kernel" else 2
+                    )
+                for (key, value), (want_k, want_v) in zip(
+                    zip(env.target_pool.k_buffer, env.target_pool.v_buffer), expected
+                ):
+                    self.assertTrue(
+                        torch.equal(
+                            key[indices].view(torch.uint8), want_k.view(torch.uint8)
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            value[indices].view(torch.uint8), want_v.view(torch.uint8)
+                        )
+                    )
+                self._finish_restores(env.cache)
+                env.allocator.free(indices)
+                env.req_to_token_pool.free(req)
 
     def _receive_queue(self, env):
         hybrid_swa = isinstance(env.target_pool, SWAKVPool)
