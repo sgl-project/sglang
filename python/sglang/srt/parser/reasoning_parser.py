@@ -123,6 +123,12 @@ class BaseReasoningFormatDetector:
     def get_think_end_token_ids(self, tokenizer: PreTrainedTokenizerBase) -> List[int]:
         return tokenizer.encode(self.think_end_token, add_special_tokens=False)
 
+    def get_think_end_lookahead_id(
+        self, tokenizer: PreTrainedTokenizerBase
+    ) -> Optional[int]:
+        """Token that ends the reasoning without belonging to it; None if none."""
+        return None
+
     def get_self_opened_think_start_token_ids(
         self, tokenizer: PreTrainedTokenizerBase
     ) -> Optional[List[int]]:
