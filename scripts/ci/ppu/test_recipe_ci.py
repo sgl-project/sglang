@@ -10620,6 +10620,90 @@ class MultiNodeRecipeTest(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0 if exp == "success" else 1)
                 self.assertIn(f"result={exp}", out.read_text(encoding="utf-8"))
 
+    def test_recipe_container_uses_local_hf_home_and_cleans_up(self):
+        container_script = REPO_ROOT / "scripts/ci/ppu/recipe_container.sh"
+        for should_fail in (False, True):
+            with (
+                self.subTest(should_fail=should_fail),
+                tempfile.TemporaryDirectory() as raw_root,
+            ):
+                root = Path(raw_root)
+                source = root / "source"
+                scripts = source / "scripts/ci/ppu"
+                scripts.mkdir(parents=True)
+                shutil.copy2(container_script, scripts / "recipe_container.sh")
+                (scripts / "check_dependencies.py").write_text(
+                    "import pathlib, sys\n"
+                    "if sys.argv[1] == 'snapshot':\n"
+                    "    pathlib.Path(sys.argv[2]).write_text('{}', encoding='utf-8')\n",
+                    encoding="utf-8",
+                )
+                (scripts / "ppu_recipe.py").write_text(
+                    "import json, os, pathlib, sys\n"
+                    "hf_home = pathlib.Path(os.environ['HF_HOME'])\n"
+                    "hf_home.mkdir(parents=True, exist_ok=True)\n"
+                    "(hf_home / 'marker.txt').write_text('ok', encoding='utf-8')\n"
+                    "record = {\n"
+                    "    'HF_HOME': os.environ.get('HF_HOME'),\n"
+                    "    'HF_MODULES_CACHE': os.environ.get('HF_MODULES_CACHE'),\n"
+                    "    'HF_HUB_CACHE': os.environ.get('HF_HUB_CACHE'),\n"
+                    "    'HUGGINGFACE_HUB_CACHE': os.environ.get('HUGGINGFACE_HUB_CACHE'),\n"
+                    "}\n"
+                    "pathlib.Path(os.environ['PPU_CI_ARTIFACT_DIR'], 'hf-env.json').write_text(\n"
+                    "    json.dumps(record), encoding='utf-8'\n"
+                    ")\n"
+                    "if os.environ.get('TEST_FAIL_VALIDATE') == '1':\n"
+                    "    raise SystemExit(7)\n",
+                    encoding="utf-8",
+                )
+                artifacts = root / "artifacts"
+                artifacts.mkdir()
+                jit = root / "jit"
+                jit.mkdir()
+                tmpdir = root / "local-tmp"
+                tmpdir.mkdir()
+                hf_cache_root = root / "shared-hf-cache"
+                (hf_cache_root / "hub").mkdir(parents=True)
+                env = {
+                    **os.environ,
+                    "PATH": os.pathsep.join(
+                        (str(Path(sys.executable).parent), os.environ["PATH"])
+                    ),
+                    "TMPDIR": str(tmpdir),
+                    "PPU_CI_ARTIFACT_DIR": str(artifacts),
+                    "PPU_CI_RECIPE_SOURCE_DIR": str(source),
+                    "PPU_CI_RECIPE_JIT_DIR": str(jit),
+                    "PPU_CI_HF_CACHE_ROOT": str(hf_cache_root),
+                    "PPU_CI_SKIP_WHEEL_INSTALL": "true",
+                    "TEST_FAIL_VALIDATE": "1" if should_fail else "0",
+                }
+                proc = subprocess.run(
+                    ["bash", str(scripts / "recipe_container.sh"), "validate"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    7 if should_fail else 0,
+                    proc.stdout + proc.stderr,
+                )
+                recorded = json.loads(
+                    (artifacts / "hf-env.json").read_text(encoding="utf-8")
+                )
+                hf_home = Path(recorded["HF_HOME"])
+                self.assertEqual(hf_home.parent.resolve(), tmpdir.resolve())
+                self.assertEqual(
+                    Path(recorded["HF_MODULES_CACHE"]), hf_home / "modules"
+                )
+                self.assertEqual(recorded["HF_HUB_CACHE"], str(hf_cache_root / "hub"))
+                self.assertEqual(
+                    recorded["HUGGINGFACE_HUB_CACHE"], str(hf_cache_root / "hub")
+                )
+                self.assertFalse((artifacts / "hf-cache").exists())
+                self.assertFalse(hf_home.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
