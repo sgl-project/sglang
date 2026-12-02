@@ -48,6 +48,17 @@ _is_gfx1250 = _is_hip and is_gfx1250_supported()
 # ROCm stage 2 tree-merges up to this many FP32 values (splits x padded head dim)
 STAGE2_TREE_MAX_ELEMENTS = 16384
 
+
+def _grouped_decode_stages() -> int:
+    """Software pipeline stages of the grouped stage 1 (non-MLA).
+
+    SM86 (RTX 30 series, A10, A40) keeps three key/value tiles in flight: the same
+    results as two, and faster on an RTX 3080 from 1 to 64 requests, most at small
+    batches, where each program walks a long run of keys."""
+    cuda = current_arch().cuda
+    return 3 if cuda is not None and cuda.capability == (8, 6) else 2
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -894,7 +905,7 @@ def _decode_grouped_att_m_fwd(
     head_tiles = _grouped_head_tiles(head_num, kv_group_num)
 
     extra_kargs = {}
-    num_stages = 2
+    num_stages = _grouped_decode_stages()
     num_warps = 4
     if _is_hip:
         # https://rocm.docs.amd.com/en/docs-6.2.0/how-to/llm-fine-tuning-optimization/optimizing-triton-kernel.html
