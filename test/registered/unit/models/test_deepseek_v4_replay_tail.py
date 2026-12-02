@@ -180,6 +180,21 @@ class TestMaybeCreate(CustomTestCase):
         tail, _ = self._create(cuda=True, attn_dp_size=2)
         self.assertIsInstance(tail, DecoderReplayTail)
 
+    def test_hip_attention_dp_logs_the_refusal_once(self):
+        with self.assertLogs(replay_tail.logger, level="INFO") as logs:
+            self._create(cuda=False, hip_opt_in=True, attn_dp_size=2)
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("off under attention DP", logs.output[0])
+        for kwargs in (
+            dict(cuda=False, hip_opt_in=False),
+            dict(cuda=False, hip_opt_in=True, breakable=False),
+            dict(cuda=False, hip_opt_in=True, model=_model(False)),
+            dict(cuda=True, hip_opt_in=True),
+        ):
+            with self.subTest(**kwargs):
+                with self.assertNoLogs(replay_tail.logger, level="INFO"):
+                    self._create(attn_dp_size=2, **kwargs)
+
     def test_graph_pool_borrow_refuses_the_tail_on_every_platform(self):
         for cuda in (True, False):
             with self.subTest(cuda=cuda):

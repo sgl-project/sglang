@@ -179,10 +179,19 @@ class DecoderReplayTail:
             is_hip()
             and envs.SGLANG_OPT_HIP_PREFILL_GRAPH_EXACT_TAIL.get()
             and check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+        )
+        if (
+            hip_graph
+            and model.tail_writes_source_kv
+            and get_parallel().attn_dp_size > 1
+        ):
             # Not validated on HIP: eager prefill under attention DP would replay
             # the tail graphs through plan()'s DP branch.
-            and get_parallel().attn_dp_size == 1
-        )
+            logger.info(
+                "HIP breakable prefill graphs and the exact decoder SWA tail are off "
+                "under attention DP: every prefill step runs eagerly."
+            )
+            return None
         if not (
             model.tail_writes_source_kv
             and (is_cuda() or hip_graph)
