@@ -2066,6 +2066,9 @@ class Envs:
     # Python loop / CPU<->GPU sync). Bit-exact with the legacy implementation;
     # set False to fall back to the per-image loop.
     SGLANG_VIT_ENABLE_VECTORIZED_POS_EMBED = EnvBool(True)
+    # Mistral-format Pixtral ViT: attend within each image (same-size images
+    # batched, no mask) instead of one masked attention over all images' patches.
+    SGLANG_ENABLE_PIXTRAL_GROUPED_VIT = EnvBool(False)
     SGLANG_MM_SKIP_COMPUTE_HASH = EnvBool(False)
     # Name every media identity of a request in its KV namespace, even those its
     # padded prompt binds; requests then share KV only with identical media lists.
