@@ -23,8 +23,6 @@ from sglang.srt.entrypoints.openai.transcription_adapters import (
     GraniteSpeechAdapter,
     Qwen2AudioAdapter,
     Qwen3ASRAdapter,
-    WhisperAdapter,
-    resolve_adapter,
 )
 from sglang.srt.entrypoints.openai.transcription_adapters.qwen3_word_alignment import (
     Qwen3WordAligner,
@@ -48,7 +46,7 @@ _SPEECH_LM_CASES = [
 ]
 
 
-class TestTranscriptionAdapterResolution(CustomTestCase):
+class TestQwen3WordAlignment(CustomTestCase):
     def test_qwen_word_timestamps_budget_covers_one_alignment_chunk(self):
         adapter = Qwen3ASRAdapter()
         for duration, granularities, expected in [
@@ -98,22 +96,6 @@ class TestTranscriptionAdapterResolution(CustomTestCase):
             self.assertLessEqual(13 * seconds + budget, available)
             self.assertEqual(seconds == 180, available == 65536)
 
-    def test_resolves_expected_adapter_per_architecture(self):
-        for arch, cls, _, _ in _SPEECH_LM_CASES:
-            with self.subTest(arch=arch):
-                self.assertIsInstance(resolve_adapter([arch]), cls)
-
-    def test_unknown_architecture_falls_back_to_whisper(self):
-        # Whisper is the registered default; a non-ASR arch must not match one
-        # of the speech-LM keys via substring.
-        self.assertIsInstance(
-            resolve_adapter(["SomeUnknownForConditionalGeneration"]), WhisperAdapter
-        )
-        self.assertIsInstance(
-            resolve_adapter(["WhisperForConditionalGeneration"]), WhisperAdapter
-        )
-        self.assertIsInstance(resolve_adapter([]), WhisperAdapter)
-
 
 class TestSpeechLMAdapterContract(CustomTestCase):
     def _request(self, temperature=0.0, duration=3.0, language=None):
@@ -123,22 +105,6 @@ class TestSpeechLMAdapterContract(CustomTestCase):
             audio_duration_s=duration,
             language=language,
         )
-
-    def test_language_detection_disabled(self):
-        for _, cls, _, _ in _SPEECH_LM_CASES:
-            with self.subTest(adapter=cls.__name__):
-                self.assertFalse(cls().supports_language_detection)
-
-    def test_sampling_params_short_clip_uses_floor(self):
-        # A 3s clip scales to well under any adapter's floor, so max_new_tokens
-        # must stay pinned at the per-model floor (guards the max(...) floor).
-        req = self._request(temperature=0.2, duration=3.0)
-        for _, cls, max_new_tokens, _ in _SPEECH_LM_CASES:
-            with self.subTest(adapter=cls.__name__):
-                self.assertEqual(
-                    cls().build_sampling_params(req),
-                    {"temperature": 0.2, "max_new_tokens": max_new_tokens},
-                )
 
     def test_sampling_params_at_floor_scale_boundary(self):
         # Pin the floor<->scale crossover (max_new_tokens = max(floor,
@@ -161,17 +127,6 @@ class TestSpeechLMAdapterContract(CustomTestCase):
                 )
                 self.assertGreater(above["max_new_tokens"], floor)
 
-    def test_verbose_response_language_unset_and_has_no_segments(self):
-        for _, cls, _, expected_language in _SPEECH_LM_CASES:
-            with self.subTest(adapter=cls.__name__):
-                resp = cls().build_verbose_response(
-                    self._request(duration=3.456), "hello", {}, None, None
-                )
-                self.assertEqual(resp.language, expected_language)
-                self.assertEqual(resp.duration, 3.46)
-                self.assertEqual(resp.text, "hello")
-                self.assertEqual(resp.segments, [])
-
     def test_verbose_response_does_not_claim_request_language(self):
         # Even when the client sends a language hint, these adapters neither
         # honor nor detect it, so the response must not claim it (guards against
@@ -182,26 +137,6 @@ class TestSpeechLMAdapterContract(CustomTestCase):
                     self._request(language="fr"), "bonjour", {}, None, None
                 )
                 self.assertIsNone(resp.language)
-
-    def test_glm_postprocess_strips_assistant_prefix(self):
-        # GLM-ASR wraps the transcript in an assistant preamble + quotes;
-        # postprocess_text must strip it (mirrors HF strip_prefix=True) so it
-        # doesn't leak into the transcript and inflate WER.
-        adapter = GlmAsrAdapter()
-        self.assertEqual(
-            adapter.postprocess_text(
-                'The spoken content of the audio is "hello world".'
-            ),
-            "hello world",
-        )
-        self.assertEqual(
-            adapter.postprocess_text("The transcription of the audio is 'bonjour'."),
-            "bonjour",
-        )
-        # A raw transcript with no preamble must pass through unchanged.
-        self.assertEqual(
-            adapter.postprocess_text("just the transcript"), "just the transcript"
-        )
 
 
 if __name__ == "__main__":

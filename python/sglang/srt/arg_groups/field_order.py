@@ -153,7 +153,6 @@ POSITIONAL_FIELD_ORDER = (
     "sampling_defaults",
     "asr_max_buffer_seconds",
     "asr_max_concurrent_sessions",
-    "asr_word_aligner",
     "preferred_sampling_params",
     "allow_auto_truncate",
     "stream_interval",
@@ -600,5 +599,13 @@ POSITIONAL_FIELD_ORDER = (
     "allow_private_media_hosts",
     "_moe_runner_backend_explicitly_set",
     "_speculative_moe_runner_backend_explicitly_set",
+    "speculative_dfly_block_size",
+    "prefill_delayer_mode",
+    "prefill_delayer_fill_ratio",
+    "prefill_delayer_stall_ticks",
+    "prefill_delayer_ttft_ticks",
+    "prefill_delayer_kv_high_watermark",
+    "disable_mamba_decode_tracking",
+    "asr_word_aligner",
 )
 # fmt: on

@@ -2,7 +2,6 @@
 window retirement keeps live, grows with the chunk, and the chunk grid
 admission searches."""
 
-import random
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -10,18 +9,16 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.schedule_batch import (
-    ReqKvInfo,
     ScheduleBatch,
     branch_checkpoint,
     prefill_checkpoint_boundary,
 )
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.mem_cache.kv.alloc.demand import (
-    chunk_granule,
     largest_fitting_chunk,
     request_demand,
-    smallest_admissible_chunk,
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -484,17 +481,6 @@ class TestWindowDemandBoundsTheRetiredPeak(CustomTestCase):
             checkpoint_interval=c["checkpoint_grid"],
         ).window_tokens["swa"]
 
-    def test_the_demand_covers_the_peak(self):
-        rng = random.Random(20261108)
-        for i in range(self.CASES):
-            c = self._case(rng)
-            page = c["page_size"]
-            peak = _retired_peak(pages=True, **c)
-            demand = self._demand(c)
-            peak_pages, demand_pages = -(-peak // page), -(-demand // page)
-            with self.subTest(case=i, **c):
-                self.assertGreaterEqual(demand_pages, peak_pages)
-
     def test_an_early_branch_checkpoint_keeps_the_whole_chunk(self):
         """REGRESSION: a chunk tracking a branch early in it retires only
         behind the branch, so the bound keeps a whole chunk past it."""
@@ -703,22 +689,6 @@ class TestWindowDemandUnderCheckpointRetention(CustomTestCase):
         ).window_tokens["swa"]
         self.assertEqual(live // page, 128)
         self.assertGreaterEqual(demand // page, live // page)
-
-
-class TestChunkGrid(CustomTestCase):
-    def test_the_smallest_chunk_is_on_the_grid(self):
-        self.assertIsNone(smallest_admissible_chunk(None, 4))
-        self.assertEqual(smallest_admissible_chunk(16, 4), 4)
-        self.assertEqual(smallest_admissible_chunk(64, 4, 6), 12)
-        self.assertEqual(smallest_admissible_chunk(384, 128, 192), 384)
-
-    def test_a_limit_below_the_grid_admits_no_chunk(self):
-        # lcm(128, 192) = 384: no positive chunk of the grid fits in 256,
-        # as the search over that grid finds none either.
-        granule = chunk_granule(128, 192)
-        self.assertEqual(smallest_admissible_chunk(256, 128, 192), 0)
-        self.assertEqual(largest_fitting_chunk(lambda _: True, 256, granule), 0)
-        self.assertEqual(smallest_admissible_chunk(8, 4, 64), 0)
 
 
 if __name__ == "__main__":

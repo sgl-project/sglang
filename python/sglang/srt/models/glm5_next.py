@@ -75,6 +75,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     get_embedding_tp_kwargs,
 )
+from sglang.srt.lora.utils import get_default_hidden_dim
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
@@ -1418,18 +1419,15 @@ class Glm5NextForConditionalGeneration(nn.Module):
     }
     fall_back_to_pt_during_load = False
 
-    @classmethod
-    def register_modelslim_projection_aliases(
-        cls, quant_config: Optional[QuantizationConfig]
-    ) -> None:
-        if quant_config is None or quant_config.get_name() != "modelslim":
-            return
-        quant_config.update_packed_modules_mapping(
-            {
-                "f_a_proj": ["forget_gate.f_a_proj"],
-                "f_b_proj": ["forget_gate.f_b_proj"],
-            }
-        )
+    def get_hidden_dim(self, module_name: str, layer_idx: int):
+        if self.config.is_kda_layer(layer_idx):
+            linear = self.config.linear_attn_config
+            width = linear["num_heads"] * linear["head_dim"]
+            if module_name == "qkv_proj":
+                return self.config.hidden_size, 3 * width
+            if module_name == "o_proj":
+                return width, self.config.hidden_size
+        return get_default_hidden_dim(module_name, self.config, layer_idx)
 
     def __init__(
         self,
@@ -1452,7 +1450,6 @@ class Glm5NextForConditionalGeneration(nn.Module):
         self.pp_group = get_parallel().pp_group
         self.config = text_config
         self.quant_config = quant_config
-        self.register_modelslim_projection_aliases(quant_config)
         self.use_dsa = is_deepseek_dsa(text_config)
         self.num_fused_shared_experts = 0
         self.model = None
