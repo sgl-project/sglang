@@ -1052,9 +1052,10 @@ def _deepseek_moe_quant_resolution(view: Any) -> dict:
                 quantization
                 in ["fp8", "modelopt_fp8", "modelopt_fp4", "modelopt_mixed"]
                 or is_kimi_k2_k25_thinking_int4
-                # The unquantized trtllm MoE kernels are BF16 only.
-                or (quantization is None and not _serves_float16(hf_config, view))
+                or quantization is None
             )
+            # The trtllm MoE kernels take BF16 activations only.
+            and not _serves_float16(hf_config, view)
         ):
             overrides["moe_runner_backend"] = "flashinfer_trtllm"
             if is_kimi_k2_k25_thinking_int4:

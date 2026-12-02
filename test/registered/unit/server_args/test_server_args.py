@@ -826,20 +826,28 @@ class TestPrepareServerArgs(CustomTestCase):
                 return None
 
         cases = (
-            ("bfloat16", "auto", "flashinfer_trtllm"),
-            ("bfloat16", "float16", None),
-            ("float16", "auto", None),
-            ("float16", "bfloat16", "flashinfer_trtllm"),
+            ("bfloat16", "auto", None, "flashinfer_trtllm"),
+            ("bfloat16", "float16", None, None),
+            ("float16", "auto", None, None),
+            ("float16", "bfloat16", None, "flashinfer_trtllm"),
+            # Block-FP8 checkpoints: the FP8 trtllm MoE also needs BF16.
+            ("bfloat16", "auto", "fp8", "flashinfer_trtllm"),
+            ("bfloat16", "float16", "fp8", None),
         )
-        for checkpoint_dtype, dtype, expected in cases:
-            with self.subTest(checkpoint=checkpoint_dtype, dtype=dtype):
+        for checkpoint_dtype, dtype, quantization, expected in cases:
+            with self.subTest(
+                checkpoint=checkpoint_dtype, dtype=dtype, quantization=quantization
+            ):
                 hf_config = PretrainedConfig(
                     architectures=["DeepseekV3ForCausalLM"],
                     model_type="deepseek_v3",
                     torch_dtype=checkpoint_dtype,
                 )
                 view = View(
-                    moe_a2a_backend="none", moe_runner_backend="auto", dtype=dtype
+                    moe_a2a_backend="none",
+                    moe_runner_backend="auto",
+                    dtype=dtype,
+                    quantization=quantization,
                 )
                 with (
                     override_platform(
