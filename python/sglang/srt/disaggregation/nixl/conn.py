@@ -69,6 +69,7 @@ from sglang.srt.disaggregation.utils import (
     build_dsa_tail_transfer_blocks,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
+    draft_kv_ring_row_pairs,
     is_elided_entry,
     resolve_dcp_dst_entry_indices,
     slice_dsa_tail_dst_ptrs_for_pp,
@@ -1718,7 +1719,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         room,
                     )
                     self.note_send_finished(room, kv_chunk.send_record)
-                    self._staging_outstanding.pop(room, None)
+                    self._pop_staging_outstanding(room)
                     if self.enable_deferred_decode_kv_release:
                         # clear() keeps the target while a chunk is counted.
                         self._maybe_ack_drained_abort(room)
@@ -1729,7 +1730,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # the predicate the abort ack relies on. The flag survives
                 # re-enqueue on defer.
                 if not kv_chunk.staging_counted:
-                    self._staging_outstanding[room] += 1
+                    self._add_staging_outstanding(room, 1)
                     kv_chunk.staging_counted = True
 
                 # Same wait as mooncake's worker: before reading source KV, skipped
@@ -1757,7 +1758,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     kv_chunk.indices_event = None
                 if self.check_status(room) == KVPoll.Failed:
                     self.note_send_finished(room, kv_chunk.send_record)
-                    self._staging_outstanding.pop(room, None)
+                    self._pop_staging_outstanding(room)
                     if self.enable_deferred_decode_kv_release:
                         # Skipped => nothing written for this aborted room; ack.
                         self._maybe_ack_drained_abort(room)
@@ -1774,7 +1775,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         room,
                     )
                     self.note_send_finished(room, kv_chunk.send_record)
-                    self._staging_outstanding.pop(room, None)
+                    self._pop_staging_outstanding(room)
                     if self.enable_deferred_decode_kv_release:
                         self._maybe_ack_drained_abort(room)
                     continue
@@ -2064,7 +2065,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # flag, so a raise after this point must not uncount twice.
                 self.note_send_finished(room, kv_chunk.send_record)
                 kv_chunk.staging_counted = False
-                self._staging_outstanding[room] -= 1
+                self._add_staging_outstanding(room, -1)
                 if self.enable_deferred_decode_kv_release:
                     # Handles all DONE => this room's writes landed; ack if it
                     # was aborted and nothing else is outstanding.
@@ -2083,7 +2084,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         and self.check_status(room) == KVPoll.Failed
                     )
                 ):
-                    self._staging_outstanding.pop(room, None)
+                    self._pop_staging_outstanding(room)
                     self.transfer_infos.pop(room, None)
                     self.req_to_decode_prefix_len.pop(room, None)
                     if self.enable_staging and self._staging_ctx is not None:
@@ -2123,7 +2124,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     # the room's abort ack could never fire.
                     if kv_chunk.staging_counted:
                         kv_chunk.staging_counted = False
-                        self._staging_outstanding[room] -= 1
+                        self._add_staging_outstanding(room, -1)
                     if self.enable_deferred_decode_kv_release:
                         self._maybe_ack_drained_abort(room)
                 else:
@@ -3478,6 +3479,45 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     src_keys=src_keys,
                     dst_keys=dst_keys,
                 )
+            elif st in (StateType.DRAFT_RING, StateType.REQUEST_ROW):
+                # PP stages without the draft register empty components.
+                if not src_ptrs or not dst_ptrs:
+                    continue
+                if (
+                    st == StateType.DRAFT_RING
+                    and self.kv_args.draft_kv_ring_paged
+                    and self.attn_tp_size != decode_tp_size
+                ):
+                    raise RuntimeError(
+                        "A DFLASH MHA draft KV ring needs the same attention TP size: "
+                        f"prefill={self.attn_tp_size}, decode={decode_tp_size}"
+                    )
+                if len(src_indices) != len(dst_indices):
+                    raise RuntimeError(
+                        f"State index length mismatch at component {i}: "
+                        f"prefill={len(src_indices)}, dst={len(dst_indices)}"
+                    )
+                if len(src_ptrs) != len(dst_ptrs) or src_lens != dst_lens:
+                    raise RuntimeError(f"{st} draft ring buffer layout mismatch")
+                if st == StateType.DRAFT_RING:
+                    src_indices, dst_indices = draft_kv_ring_row_pairs(
+                        src_indices, dst_indices
+                    )
+                    if not src_indices:
+                        continue
+                h = self._send_kvcache_generic(
+                    peer_name=peer_name,
+                    src_keys=src_keys,
+                    dst_keys=dst_keys,
+                    item_lens=src_lens,
+                    prefill_data_indices=np.array(src_indices, dtype=np.int32),
+                    dst_data_indices=np.array(dst_indices, dtype=np.int32),
+                    state_type=st,
+                    force_flat=True,
+                    src_layer_ids=src_lids,
+                    dst_layer_ids=dst_lids,
+                    dst_item_lens=dst_lens,
+                )
             elif st == StateType.DSA:
                 if len(src_indices) != len(dst_indices):
                     raise RuntimeError(
@@ -3537,7 +3577,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 StateType.QSA_COMPRESSED,
                 StateType.SWA_RING,
                 StateType.DSV4_REQUEST_STATE,
-                StateType.REQUEST_ROW,
             ):
                 # QSA state is whole on every rank, so it pairs by state TP.
                 src_tp_size = (
@@ -3757,17 +3796,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 ].required_dst_info_num
                 logger.debug(f"got info {room=} {agent_name=} {required_dst_info_num=}")
                 if len(self.transfer_infos[room]) == required_dst_info_num:
-                    self.resolve_kv_replica_factor(self.transfer_infos[room])
-                    self.req_to_decode_prefix_len[room] = next(
-                        (
-                            info.decode_prefix_len
-                            for info in self.transfer_infos[room].values()
-                            if info.decode_prefix_len is not None
-                        ),
-                        0,
-                    )
                     logger.debug(f"{room=} is bootstrapped")
-                    self.update_status(room, KVPoll.WaitingForInput)
+                    self._on_transfer_info_ready(room)
 
         def bootstrap_thread_guarded():
             try:

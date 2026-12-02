@@ -221,10 +221,10 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
         unsupported.append("aggregated serving")
     if cfg.disaggregation_transfer_backend != "mooncake":
         unsupported.append("transfer backends other than Mooncake")
-    if cfg.pp_size != 1 or cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
-        unsupported.append("pipeline or attention context parallelism")
-    if cfg.tp_size != cfg.attn_dp_size:
-        unsupported.append("attention tensor parallelism greater than one")
+    if cfg.attn_cp_size != 1:
+        unsupported.append("attention context parallelism")
+    if cfg.disaggregation_mode == "decode" and cfg.pp_size != 1:
+        unsupported.append("decode pipeline parallelism")
     if cfg.decoupled_spec_role != "null":
         unsupported.append("decoupled speculation")
     if cfg.enable_pd_role_switch:
@@ -316,6 +316,7 @@ def handle_encoder_disaggregation(server_args: Any):
     from sglang.srt.arg_groups.model_hook import handle_language_model_only
     from sglang.srt.arg_groups.validation_hook import validate_ib_devices
     from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+    from sglang.srt.configs.model_config import is_encoderless_language_only_model
     from sglang.srt.server_args import resolve_encoder_transfer_backend
 
     cfg = resolving_view(server_args)
@@ -402,7 +403,7 @@ def handle_encoder_disaggregation(server_args: Any):
         )
 
     if (
-        model_arch in ("MuseSparkForConditionalGeneration", *INKLING2_ARCHS)
+        is_encoderless_language_only_model([model_arch])
         and cfg.language_only
         and cfg.enable_adaptive_dispatch_to_encoder
     ):
