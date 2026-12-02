@@ -7,6 +7,8 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=62, suite="base-a-test-cpu")
 
 import unittest
+from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,8 +16,13 @@ import torch
 
 from sglang.srt.batch_overlap.operations import _StateDict
 from sglang.srt.layers.moe import topk as topk_module
-from sglang.srt.layers.moe.topk import TopK, TopKConfig
-from sglang.srt.layers.moe.utils import MoeA2ABackend
+from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.moe.token_dispatcher.standard import (
+    StandardCombineInput,
+    StandardDispatchOutput,
+)
+from sglang.srt.layers.moe.topk import StandardTopKOutput, TopK, TopKConfig
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
 from sglang.srt.model_executor.model_runner_components import moe_ep_setup
 from sglang.srt.models import deepseek_v2 as deepseek_v2_module
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
@@ -418,6 +425,142 @@ class TestFusedSharedExpertScaling(CustomTestCase):
         torch.testing.assert_close(
             weights[:, :8].gather(-1, order), ref_weights.gather(-1, ref_order)
         )
+
+
+class TestKtRoutedScaling(CustomTestCase):
+    """KTEPWrapperMethod runs the wrapped method on the GPU experts and adds the
+    kt_kernel CPU experts' sum. On CUDA the GPU runner applies the routed scale
+    (or top-k folds it into the weights); the CPU experts never do. Models then
+    multiplied the combined output again under KT, so the GPU experts carried the
+    scale twice. The wrapper now scales its CPU part to match the GPU runner."""
+
+    ROUTED_SCALING_FACTOR = 2.5
+    NUM_GPU_EXPERTS = 4
+
+    @contextmanager
+    def _cpu_tp1(self):
+        with (
+            get_context().override_server_args(model_path="dummy", device="cpu"),
+            get_parallel().override(tp_size=1, tp_rank=0),
+        ):
+            yield
+
+    def _wrap(self, gpu_method):
+        from sglang.srt.layers.moe import kt_ep_wrapper
+
+        with patch.object(kt_ep_wrapper, "KTRANSFORMERS_AVAILABLE", True):
+            return kt_ep_wrapper.KTEPWrapperMethod(
+                gpu_method, SimpleNamespace(num_gpu_experts=self.NUM_GPU_EXPERTS)
+            )
+
+    def test_cpu_experts_get_the_scale_the_gpu_runner_applies(self):
+        torch.manual_seed(0)
+        x = torch.randn(3, 8)
+        gpu_out = torch.randn(3, 8)
+        cpu_out = torch.randn(3, 8)
+        dispatch_output = StandardDispatchOutput(
+            hidden_states=x,
+            hidden_states_scale=None,
+            topk_output=StandardTopKOutput(
+                topk_weights=torch.rand(3, 2),
+                topk_ids=torch.tensor([[0, 5], [1, 2], [6, 7]], dtype=torch.int32),
+                router_logits=torch.randn(3, 8),
+            ),
+        )
+        for fused_in_topk in (False, True):
+            with self.subTest(fused_in_topk=fused_in_topk), self._cpu_tp1():
+                method = self._wrap(
+                    SimpleNamespace(
+                        apply=lambda layer, d: StandardCombineInput(gpu_out.clone())
+                    )
+                )
+                method.moe_runner_config = MoeRunnerConfig(
+                    routed_scaling_factor=self.ROUTED_SCALING_FACTOR
+                )
+                layer = SimpleNamespace(
+                    should_fuse_routed_scaling_factor_in_topk=fused_in_topk
+                )
+                with (
+                    patch.object(method, "submit"),
+                    patch.object(method, "sync", return_value=cpu_out),
+                ):
+                    output = method.apply(layer, dispatch_output).hidden_states
+
+                # Top-k fusion already scaled the weights the CPU experts used.
+                cpu_scale = 1.0 if fused_in_topk else self.ROUTED_SCALING_FACTOR
+                torch.testing.assert_close(output, gpu_out + cpu_scale * cpu_out)
+
+    def test_topk_fusion_follows_the_wrapped_method(self):
+        from sglang.srt.layers.moe.fused_moe_triton.layer import (
+            _fuses_routed_scaling_factor_in_topk,
+        )
+        from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
+
+        with self._cpu_tp1():
+            gpu = Fp8MoEMethod(
+                Fp8Config(
+                    is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
+                )
+            )
+            wrapped = self._wrap(gpu)
+        for backend in (MoeRunnerBackend.CUTLASS, MoeRunnerBackend.TRITON):
+            self.assertEqual(
+                _fuses_routed_scaling_factor_in_topk(wrapped, backend),
+                _fuses_routed_scaling_factor_in_topk(gpu, backend),
+            )
+        # Fp8 + CUTLASS folds the factor into top-k; it must under KT too.
+        self.assertTrue(
+            _fuses_routed_scaling_factor_in_topk(wrapped, MoeRunnerBackend.CUTLASS)
+        )
+
+    def test_ct_nvfp4_cutlass_applies_the_scale_unless_topk_fused(self):
+        """The wrapper assumes the GPU runner scales; this CUTLASS path never
+        did, so compressed-tensors NVFP4 routed experts were left unscaled."""
+        from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4_moe import (
+            CompressedTensorsW4A4Nvfp4MoE,
+        )
+
+        # Skip __init__: it requires a Blackwell GPU.
+        scheme = object.__new__(CompressedTensorsW4A4Nvfp4MoE)
+        scheme.use_flashinfer_trtllm = False
+        scheme.moe_runner_config = MoeRunnerConfig()
+        scheme.runner = SimpleNamespace(run=lambda d, quant_info: quant_info)
+        weights = {
+            name: torch.zeros(1)
+            for name in (
+                "w13_weight",
+                "w2_weight",
+                "w13_input_scale_quant",
+                "w13_weight_scale",
+                "g1_alphas",
+                "w2_input_scale_quant",
+                "w2_weight_scale",
+                "g2_alphas",
+            )
+        }
+        for fused_in_topk in (False, True):
+            with self.subTest(fused_in_topk=fused_in_topk):
+                layer = SimpleNamespace(
+                    _cutlass_swiglu_params=(None, None, None),
+                    should_fuse_routed_scaling_factor_in_topk=fused_in_topk,
+                    **weights,
+                )
+                quant_info = scheme.apply_weights(
+                    layer, SimpleNamespace(hidden_states=torch.zeros(2, 4))
+                )
+                self.assertIs(quant_info.apply_routed_scaling_factor, not fused_in_topk)
+
+    def test_models_leave_kt_scaling_to_the_wrapper(self):
+        """A model-side KT multiply scales the GPU experts a second time."""
+        import sglang.srt.models
+
+        offenders = [
+            path.name
+            for models_dir in map(Path, sglang.srt.models.__path__)
+            for path in sorted(models_dir.rglob("*.py"))
+            if "KTEPWrapperMethod" in path.read_text()
+        ]
+        self.assertEqual(offenders, [])
 
 
 if __name__ == "__main__":
