@@ -406,7 +406,7 @@ def handle_moe_runner_backend_alias(server_args: ServerArgs) -> None:
     if cfg.moe_runner_backend != "megamoe":
         return
 
-    if cfg.moe_a2a_backend not in ("none", "megamoe"):
+    if cfg.moe_a2a_backend not in (None, "none", "megamoe"):
         logger.warning(
             "--moe-runner-backend megamoe is an alias for "
             "--moe-a2a-backend megamoe; overriding "

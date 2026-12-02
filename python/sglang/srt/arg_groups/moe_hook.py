@@ -25,6 +25,7 @@ from sglang.srt.arg_groups.overrides import (
     run_post_process_pass,
 )
 from sglang.srt.configs.moe_model_registry import (
+    model_deepep_v2_prefill_dispatch_breaks_graph,
     model_deepep_v2_prefill_dispatch_tokens,
     model_supports_deepep_v2,
 )
@@ -587,18 +588,24 @@ def handle_a2a_moe(server_args: Any):
                 "--moe-a2a-backend deepep_v2."
             )
         if cfg.deepep_v2_mode == "direct" and cfg.nnodes > 1:
-            raise ValueError(
-                "--deepep-v2-mode direct is NVLink-only and cannot run across "
-                f"nodes (nnodes={cfg.nnodes}); pass --deepep-v2-mode hybrid."
+            # Nodes of one NVLink rack (e.g. NVL72) share an NVLink domain, which
+            # cannot be told from here; other topologies need hybrid mode.
+            logger.warning(
+                "--deepep-v2-mode direct is NVLink-only: all %d nodes must share "
+                "one NVLink domain, otherwise pass --deepep-v2-mode hybrid.",
+                cfg.nnodes,
             )
-        # Prefill reads host counts and is not graph-capturable.
-        declare_resolution(
-            server_args,
-            "_handle_a2a_moe",
-            cuda_graph_config=with_phase(
-                cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
-            ),
-        )
+        # Host receive counts require an eager break between captured segments.
+        if not _deepep_v2_prefill_graph_enabled(
+            cfg, model_config_of(server_args).hf_config
+        ):
+            declare_resolution(
+                server_args,
+                "_handle_a2a_moe",
+                cuda_graph_config=with_phase(
+                    cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+                ),
+            )
         logger.warning(
             f"DeepEP v2 MoE is enabled. The expert parallel size is adjusted to be the same as the tensor parallel size[{cfg.tp_size}]."
         )
@@ -822,15 +829,57 @@ def resolve_ascend_ops_speculative_draft(view: Any) -> dict:
     return {}
 
 
+def _deepep_v2_prefill_graph_enabled(cfg: Any, hf_config: Any) -> bool:
+    cg_config = cfg.cuda_graph_config
+    return (
+        cg_config is not None
+        and cg_config.prefill.backend == Backend.BREAKABLE
+        and model_deepep_v2_prefill_dispatch_breaks_graph(hf_config)
+    )
+
+
+def _prefill_graph_dispatch_tokens(
+    view: Any, model_config: Any, prefill_cfg: Any
+) -> int:
+    """Largest prefill graph bucket that survives cuda_graph_setup's pool/context filter."""
+    max_capture_tokens: int | None = None
+    context_length = getattr(model_config, "context_len", None) or view.context_length
+    if (
+        view.max_running_requests is not None
+        and context_length is not None
+        and context_length > 0
+    ):
+        max_capture_requests = max(1, view.max_running_requests // view.attn_dp_size)
+        max_capture_tokens = max_capture_requests * context_length
+    if prefill_cfg.bs is not None:
+        if max_capture_tokens is not None:
+            return max(
+                (n for n in prefill_cfg.bs if n <= max_capture_tokens),
+                default=0,
+            )
+        return max(prefill_cfg.bs, default=0)
+    max_bs = prefill_cfg.max_bs or 0
+    if max_capture_tokens is not None:
+        return min(max_bs, max_capture_tokens)
+    return max_bs
+
+
 def required_deepep_v2_prefill_tokens_per_rank(server_args: Any) -> int:
     """Largest prefill dispatch on one rank, after topology and model sharding."""
     view = resolved_view(server_args)
+    model_config = model_config_of(server_args)
+    hf_config = model_config.hf_config
     ceiling = max_prefill_buffer_tokens(server_args) or (view.max_prefill_tokens or 0)
+    if _deepep_v2_prefill_graph_enabled(view, hf_config):
+        prefill_graph_tokens = _prefill_graph_dispatch_tokens(
+            view, model_config, view.cuda_graph_config.prefill
+        )
+        ceiling = max(ceiling, prefill_graph_tokens)
     # A per-DP chunk is scattered across tp_size // attn_dp_size ranks before
     # dispatch, so that is the per-EP-rank divisor (pure TP scatters across all).
     scatter_ranks = max(1, view.tp_size // view.attn_dp_size)
     return model_deepep_v2_prefill_dispatch_tokens(
-        hf_config=model_config_of(server_args).hf_config,
+        hf_config=hf_config,
         cfg=view,
         ceiling=ceiling,
         default_tokens=-(-ceiling // scatter_ranks),
@@ -848,7 +897,11 @@ def _decode_graph_dispatch_tokens_per_rank(server_args: Any) -> tuple[int, int]:
         or cg_config.decode.backend == Backend.DISABLED
     ):
         return 0, 1
-    graph_bs = cg_config.decode.max_bs or 0
+    graph_bs = (
+        max(cg_config.decode.bs)
+        if cg_config.decode.bs
+        else (cg_config.decode.max_bs or 0)
+    )
     if view.max_running_requests is not None:
         per_rank_pool_bs = max(1, view.max_running_requests // view.attn_dp_size)
         graph_bs = min(graph_bs, per_rank_pool_bs)
@@ -875,7 +928,7 @@ def validate_deepep_v2_dispatch_token_budget(server_args: Any) -> None:
                 "SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK: "
                 f"required={prefill_tokens}, capacity={capacity}. Raise the "
                 "environment value or lower --chunked-prefill-size/"
-                "--max-prefill-tokens."
+                "--max-prefill-tokens/--cuda-graph-max-bs-prefill."
             )
 
     graph_bs, tokens_per_req = _decode_graph_dispatch_tokens_per_rank(server_args)
