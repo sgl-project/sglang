@@ -353,7 +353,26 @@ def fa4_sm100_serves_head_dims(model_config) -> bool:
     )
 
 
+def attn_logit_soft_cap(model_config) -> float:
+    """Attention logit soft cap from the HF config (Gemma 2's
+    ``attn_logit_softcapping``); 0.0 when the model has none."""
+    cap = getattr(
+        getattr(model_config, "hf_text_config", None), "attn_logit_softcapping", None
+    )
+    return float(cap) if isinstance(cap, (int, float)) and cap > 0 else 0.0
+
+
 def _sm100_mha_backend(model_config) -> str:
+    # trtllm-gen has no attention logit soft cap and fa4 rejects one for some
+    # head dims on SM100; FlashInfer and triton both apply it.
+    if attn_logit_soft_cap(model_config) > 0:
+        if (
+            get_platform().has_flashinfer
+            and not model_config.has_attention_sinks
+            and flashinfer_fa2_serves_head_dims(model_config)
+        ):
+            return "flashinfer"
+        return "triton"
     # trtllm_mha requires equal K/V row widths; fa4 carries v_head_dim through.
     if model_config.has_asymmetric_kv:
         return "fa4"
@@ -397,6 +416,8 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
         1.2 Use trtllm_mha for SM100/SM103 (Blackwell B200/GB200/B300) excluding spec with topk > 1,
            when trtllm-gen ships kernels for the model's head dims. Otherwise use fa4 if it
            supports them (and for asymmetric K/V), else triton.
+           Models with an attention logit soft cap (Gemma 2) use flashinfer, else triton:
+           trtllm-gen cannot apply the cap.
            Note: trtllm_mha does not support SM120, which will fall back to flashinfer.
         1.3 In other cases, we will use flashinfer if available and its FA2 prefill
             handles the model's head dims, otherwise use triton.

@@ -991,11 +991,14 @@ class TestQwen3VLHopperServingOverrides(CustomTestCase):
         self.assertEqual(envs.SGLANG_MM_FEATURE_CACHE_MB.get(), 3 * 1024)
 
 
-def _sm100_head_dim_model_config(head_dim, v_head_dim=None, *, swa_head_dim=None):
+def _sm100_head_dim_model_config(
+    head_dim, v_head_dim=None, *, swa_head_dim=None, attn_logit_softcapping=None
+):
     v_head_dim = head_dim if v_head_dim is None else v_head_dim
     swa_head_dim = head_dim if swa_head_dim is None else swa_head_dim
     return SimpleNamespace(
         hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"]),
+        hf_text_config=SimpleNamespace(attn_logit_softcapping=attn_logit_softcapping),
         head_dim=head_dim,
         v_head_dim=v_head_dim,
         swa_head_dim=swa_head_dim,
@@ -1060,6 +1063,21 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
 
     def test_asymmetric_kv_still_uses_fa4(self):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
+
+    def test_attn_logit_soft_cap_leaves_trtllm_mha(self):
+        # trtllm-gen cannot apply Gemma 2's attention logit soft cap.
+        config = _sm100_head_dim_model_config(256, attn_logit_softcapping=50.0)
+        self.assertEqual(self._default(config), "flashinfer")
+
+    def test_attn_logit_soft_cap_uses_triton_when_fa2_lacks_head_dims(self):
+        config = _sm100_head_dim_model_config(96, attn_logit_softcapping=50.0)
+        self.assertEqual(self._default(config), "triton")
+
+    def test_unset_or_zero_attn_logit_soft_cap_keeps_trtllm_mha(self):
+        for cap in (None, 0.0):
+            with self.subTest(cap=cap):
+                config = _sm100_head_dim_model_config(256, attn_logit_softcapping=cap)
+                self.assertEqual(self._default(config), "trtllm_mha")
 
 
 if __name__ == "__main__":
