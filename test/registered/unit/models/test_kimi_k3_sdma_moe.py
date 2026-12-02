@@ -9,6 +9,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from sglang.srt.models.kimi_k3_amd import env_defaults
@@ -24,7 +26,7 @@ def _aiter_mode(**values):
     )
 
 
-def _make_hip():
+def _make_hip(*, tp_size: int = 8, w13_rows: int = 1024):
     """A KimiK3MoEHip over a K3.1-shaped layer, built from the current environment."""
     method = mock.Mock(spec=Mxfp4MoEMethod, hidden_pad=0, intermediate_pad=0)
     experts = SimpleNamespace(
@@ -32,18 +34,20 @@ def _make_hip():
         moe_runner_config=SimpleNamespace(activation="situ", gemm1_clamp_limit=7.0),
         num_local_experts=256,
         num_experts=256,
-        w13_weight=SimpleNamespace(shape=(2, 1024, 4)),
+        w13_weight=SimpleNamespace(shape=(2, w13_rows, 4)),
     )
     moe = SimpleNamespace(
         experts=experts,
         topk=SimpleNamespace(topk_config=SimpleNamespace(top_k=16)),
         routed_scaling_factor=1.0,
+        tp_size=tp_size,
     )
     return k3_moe.KimiK3MoEHip(moe)
 
 
 class TestSdmaReserve(CustomTestCase):
-    """The op starves HSA queue scratch at 128K, so the flag reserves 22 GiB unless set."""
+    """The op starves HSA queue scratch at 128K, so the flag reserves 22 GiB
+    unless 0 (opt-out) or already 22+."""
 
     def _reserve(self, flag: str, reserve: str | None = None):
         with (
@@ -59,14 +63,21 @@ class TestSdmaReserve(CustomTestCase):
             env_defaults.apply_kimi_k31_rocm_env_defaults()
             return envs.SGLANG_ROCM_RUNTIME_RESERVE_GB.get()
 
-    def test_flag_reserves_22_gib_unless_set(self):
+    def test_flag_reserves_22_gib_unless_opted_out(self):
         self.assertEqual(self._reserve("0"), 0.0)
         self.assertEqual(self._reserve("1"), 22.0)
-        self.assertEqual(self._reserve("1", reserve="8"), 8.0)
+        self.assertEqual(self._reserve("yes"), 22.0)
+        # cookbook 6/10 is below 22: bump
+        with self.assertLogs(env_defaults.logger.name, level="WARNING"):
+            self.assertEqual(self._reserve("1", reserve="8"), 22.0)
+        # explicit opt-out
+        self.assertEqual(self._reserve("1", reserve="0"), 0.0)
+        # already enough
+        self.assertEqual(self._reserve("1", reserve="30"), 30.0)
 
 
 class TestSdmaActivationDtype(CustomTestCase):
-    """Activations follow AITER's SiTU mode: A8W4 wins over A4W4, and neither gives MXFP8."""
+    """Activations follow AITER's SiTU mode: A8W4 wins over A4W4, and neither gives MXFP4."""
 
     def test_dtype_follows_aiter_mode(self):
         cases = [
@@ -97,6 +108,61 @@ class TestSdmaBatchRange(CustomTestCase):
             ),
         ):
             self.assertEqual(_make_hip()._a8w4_moe_min_tokens, 1025)
+
+    def test_flag_off_keeps_a8w4_min_2048(self):
+        with (
+            envs.SGLANG_ROCM_K3_SDMA_MOE.override("0"),
+            mock.patch.object(k3_moe, "_use_aiter", True),
+            mock.patch.object(k3_moe, "_is_gfx95", True),
+            mock.patch(
+                "sglang.srt.layers.quantization.mxfp4._aiter_situ_uses_a8w4",
+                return_value=True,
+            ),
+        ):
+            self.assertEqual(_make_hip()._a8w4_moe_min_tokens, 2048)
+
+    def test_max_tokens_follows_chunked_prefill_size(self):
+        with (
+            envs.SGLANG_ROCM_K3_SDMA_MOE.override("1"),
+            mock.patch.object(
+                k3_moe,
+                "get_schedule",
+                return_value=SimpleNamespace(chunked_prefill_size=16384),
+            ),
+        ):
+            self.assertEqual(_make_hip()._a8w4_moe_max_tokens, 16384)
+
+    def test_ineligible_layer_asserts_when_flag_on(self):
+        with (
+            envs.SGLANG_ROCM_K3_SDMA_MOE.override("1"),
+            mock.patch.object(k3_moe, "_use_aiter", True),
+            mock.patch.object(k3_moe, "_is_gfx95", True),
+        ):
+            with self.assertRaisesRegex(AssertionError, "eligible"):
+                _ = _make_hip(w13_rows=1)._a8w4_moe_min_tokens
+
+    def test_unsupported_tp_size_asserts_when_flag_on(self):
+        with (
+            envs.SGLANG_ROCM_K3_SDMA_MOE.override("1"),
+            mock.patch.object(k3_moe, "_use_aiter", True),
+            mock.patch.object(k3_moe, "_is_gfx95", True),
+        ):
+            with self.assertRaisesRegex(AssertionError, "eligible"):
+                _ = _make_hip(tp_size=1)._a8w4_moe_min_tokens
+
+
+class TestSdmaContext(CustomTestCase):
+    """TpAsmContext must be built outside CUDA-graph capture."""
+
+    def test_ctx_refuses_graph_capture(self):
+        with (
+            envs.SGLANG_ROCM_K3_SDMA_MOE.override("1"),
+            mock.patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=True
+            ),
+        ):
+            with self.assertRaisesRegex(AssertionError, "outside CUDA graph capture"):
+                _make_hip()._ensure_sdma_ctx()
 
 
 if __name__ == "__main__":

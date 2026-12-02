@@ -49,15 +49,21 @@ if _is_gfx95:
         row_shard,
     )
 
-    # needs AITER with ROCm/aiter#7941
+    # needs AITER with ROCm/aiter#7941 (still a draft; not in released nightlies)
     if envs.SGLANG_ROCM_K3_SDMA_MOE.get():
-        from aiter.ops.asm.fmoe_tp_sdma import (
-            TpAsmContext,
-            TpMoeCall,
-            quantize_moe_input,
-            sp_pad_rows,
-            tp_moe_layer_asm,
-        )
+        try:
+            from aiter.ops.asm.fmoe_tp_sdma import (
+                TpAsmContext,
+                TpMoeCall,
+                quantize_moe_input,
+                sp_pad_rows,
+                tp_moe_layer_asm,
+            )
+        except ImportError as e:
+            raise ImportError(
+                "SGLANG_ROCM_K3_SDMA_MOE=1 needs AITER with ROCm/aiter#7941 "
+                "(module aiter.ops.asm.fmoe_tp_sdma)"
+            ) from e
 # Up to this many rows the column tail's slice comes from split-K partials (faster than the
 # replicated tail on MI350X); above it, from a GEMM of the RMSNorm'd latent.
 _COLUMN_TAIL_PARTIALS_MAX_TOKENS = 64
@@ -72,6 +78,8 @@ _ROW_SHARDED_TAIL_MIN_TOKENS = 4096
 _A8W4_MOE_MIN_TOKENS = 2048
 # fmoe_tp_sdma (SGLANG_ROCM_K3_SDMA_MOE) takes batches from here: AITER ignores gate_mode above this
 _SDMA_MOE_MIN_TOKENS = 1025
+# precompiled fmoe_tp_sdma binaries exist only for these TP worlds
+_SDMA_TP_SIZES = (2, 4, 8)
 
 
 class NextAttnRead(msgspec.Struct, frozen=True):
@@ -147,7 +155,7 @@ class KimiK3MoEHip:
         # left on row shards (SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_STREAM, PP1).
         self.row_stream = False
         self._sdma = envs.SGLANG_ROCM_K3_SDMA_MOE.get()
-        # activations follow AITER's SiTU mode: A8W4 wins over A4W4, neither gives A8W4
+        # activations follow AITER's SiTU mode: A8W4 wins over A4W4, neither gives MXFP4
         self._sdma_dtype = (
             "fp4"
             if get_bool_env_var("AITER_SITUV2_A4W4", "false")
@@ -176,6 +184,11 @@ class KimiK3MoEHip:
             and moe.routed_expert_up_proj is not None
             and moe.routed_expert_up_proj.weight.dtype == torch.bfloat16
         )
+        if self._sdma:
+            # fail closed if the layer cannot run the op; build the context
+            # before any prefill graph capture (AITER: not during capture)
+            assert self._a8w4_moe_min_tokens is not None
+            self._ensure_sdma_ctx()
 
     def _select_prefill_up_proj_columns(self) -> None:
         """Prefill-sized batches compute only this rank's 1/tp columns of the
@@ -210,7 +223,12 @@ class KimiK3MoEHip:
         )
         up_proj_cols = (
             self._prefill_up_proj_cols
-            if num_tokens >= _UP_PROJ_COLUMN_SPLIT_MIN_TOKENS and not row_sharded
+            if (
+                num_tokens >= _UP_PROJ_COLUMN_SPLIT_MIN_TOKENS
+                and not row_sharded
+                # AITER: do not overlap shared experts with the 512-CTA persistent grid
+                and not self._sdma
+            )
             else None
         )
         # fp32 front, single-collective tail: the shared SiTU launch also casts the
@@ -644,6 +662,7 @@ class KimiK3MoEHip:
             and moe.topk.topk_config.top_k == 16
             and experts.num_experts <= 1024
             and experts.moe_runner_config.gemm1_clamp_limit is not None
+            and (not self._sdma or moe.tp_size in _SDMA_TP_SIZES)
         ):
             assert not self._sdma, "SGLANG_ROCM_K3_SDMA_MOE needs eligible MoE layers"
             print_info_once(
@@ -657,7 +676,7 @@ class KimiK3MoEHip:
         """The down GEMM's output holds up to T * top_k + E * block_m sorted rows and
         must stay under 4 GB."""
         if self._sdma:  # the op's buffers bound the batch instead
-            return 1 << 62
+            return self._sdma_max_tokens()
         experts = self.moe.experts
         max_rows = ((1 << 32) - 1) // (2 * experts.w2_weight.shape[1])
         return (max_rows - experts.num_experts * 64) // 16
@@ -685,8 +704,8 @@ class KimiK3MoEHip:
             self._sdma_op(
                 routed_input,
                 None,
-                topk_output.topk_ids.to(torch.int32),
-                topk_output.topk_weights.to(torch.float32),
+                topk_output.topk_ids.to(torch.int32).contiguous(),
+                topk_output.topk_weights.to(torch.float32).contiguous(),
                 "raw_bf16",
                 latent,
             )
@@ -702,25 +721,45 @@ class KimiK3MoEHip:
         )
         return True
 
-    def _sdma_op(self, x, x_scale, topk_ids, topk_weights, mode: str, out):
-        """fmoe_tp_sdma: routed experts and the latent's TP sum in one op. The first call
-        builds the shared context (a collective every rank reaches in step)."""
+    def _sdma_max_tokens(self) -> int:
+        """Largest batch the op's buffers hold: --chunked-prefill-size, or the
+        context's cap once prepare_paths has built it."""
+        if self._sdma_ctx is not None:
+            return self._sdma_ctx.max_tokens
+        max_tokens = get_schedule().chunked_prefill_size
+        assert max_tokens and max_tokens > 0, (
+            "SDMA MoE needs --chunked-prefill-size > 0"
+        )
+        return max_tokens
+
+    def _ensure_sdma_ctx(self) -> None:
+        """Build TpAsmContext eagerly. AITER forbids this during CUDA-graph
+        capture; it pools identical (group, device, max_tokens, ...) keys across layers."""
+        if self._sdma_ctx is not None:
+            return
+        assert not torch.cuda.is_current_stream_capturing(), (
+            "SDMA MoE TpAsmContext must be built outside CUDA graph capture"
+        )
+        assert not is_in_breakable_cuda_graph(), (
+            "SDMA MoE TpAsmContext must be built outside CUDA graph capture"
+        )
         moe = self.moe
         experts = moe.experts
-        if self._sdma_ctx is None:
-            max_tokens = get_schedule().chunked_prefill_size  # the largest forward
-            assert max_tokens and max_tokens > 0, (
-                "SDMA MoE needs --chunked-prefill-size"
-            )
-            self._sdma_ctx = TpAsmContext(
-                get_parallel().tp_group.cpu_group,
-                experts.w13_weight.device,
-                max_tokens,
-                moe.moe_hidden_size,
-                moe.topk.topk_config.top_k,
-                experts.num_experts,
-                experts.w2_weight.shape[2] * 2,
-            )
+        self._sdma_ctx = TpAsmContext(
+            get_parallel().tp_group.cpu_group,
+            experts.w13_weight.device,
+            self._sdma_max_tokens(),
+            moe.moe_hidden_size,
+            moe.topk.topk_config.top_k,
+            experts.num_experts,
+            experts.w2_weight.shape[2] * 2,
+        )
+
+    def _sdma_op(self, x, x_scale, topk_ids, topk_weights, mode: str, out):
+        """fmoe_tp_sdma: routed experts and the latent's TP sum in one op.
+        prepare_paths builds the shared context (a collective every rank reaches in step)."""
+        self._ensure_sdma_ctx()
+        experts = self.moe.experts
         assert x.shape[0] <= self._sdma_ctx.max_tokens, "batch exceeds the op's buffers"
         call = TpMoeCall(
             x=x,

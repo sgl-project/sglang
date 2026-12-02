@@ -1168,8 +1168,10 @@ class Envs:
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_ROUTED_FRONT = EnvBool(False)
     # Kimi-K3 gfx950 prefill: leave the stream on each rank's rows after the row-sharded tail
     SGLANG_ENABLE_ROCM_K3_ROW_SHARDED_STREAM = EnvBool(False)
-    # Kimi-K3.1 gfx950: AITER's fmoe_tp_sdma (ROCm/aiter#7941) runs prefill batches of 1025+ tokens.
-    # Activations: MXFP4 with AITER_SITUV2_A4W4=1 (A8W4 unset), else MXFP8. Tested with prefill graphs disabled or breakable.
+    # Kimi-K3.1 gfx950: AITER's fmoe_tp_sdma (ROCm/aiter#7941; not in released AITER yet)
+    # runs prefill batches of 1025+ tokens. Activations: MXFP4 with AITER_SITUV2_A4W4=1
+    # (A8W4 unset), else MXFP8. TpAsmContext is built post-load, outside graph capture.
+    # Tested with prefill graphs disabled or breakable.
     SGLANG_ROCM_K3_SDMA_MOE = EnvBool(False)
     # GiB of gfx950 memory kept out of torch's allocator for HSA queue scratch (0: none)
     SGLANG_ROCM_RUNTIME_RESERVE_GB = EnvFloat(0.0)

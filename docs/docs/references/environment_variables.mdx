@@ -2041,12 +2041,12 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ROCM_K3_SDMA_MOE</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Kimi-K3.1 on gfx950: run prefill MoE batches of 1025+ tokens through AITER's <code>fmoe_tp_sdma</code> op (needs AITER with ROCm/aiter#7941). The op fuses the latent's TP sum with the routed experts. Its activations are MXFP4 with <code>AITER_SITUV2_A4W4=1</code> (and <code>AITER_SITUV2_A8W4</code> unset), otherwise MXFP8. Decode and batches of up to 1024 tokens stay on AITER. Sets <code>SGLANG_ROCM_RUNTIME_RESERVE_GB</code> to 22 unless it is set. Tested with prefill CUDA graphs <code>disabled</code> and <code>breakable</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Kimi-K3.1 on gfx950: run prefill MoE batches of 1025+ tokens through AITER's <code>fmoe_tp_sdma</code> op (needs AITER with ROCm/aiter#7941; that PR is not in released AITER yet). The op fuses the latent's TP sum with the routed experts. Its activations are MXFP4 with <code>AITER_SITUV2_A4W4=1</code> (and <code>AITER_SITUV2_A8W4</code> unset), otherwise MXFP8. Decode and batches of up to 1024 tokens stay on AITER. Raises <code>SGLANG_ROCM_RUNTIME_RESERVE_GB</code> to 22 when it is unset or between 0 and 22; set <code>0</code> to reserve nothing. Tested with prefill CUDA graphs <code>disabled</code> and <code>breakable</code>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ROCM_RUNTIME_RESERVE_GB</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>GiB of gfx950 device memory kept out of torch's allocator for HSA queue scratch. The Kimi-K3.1 server sets 22 when <code>SGLANG_ROCM_K3_SDMA_MOE</code> is on and this is unset, because torch's cache otherwise starves the queue scratch at 128K context. Set a value to override it, or <code>0</code> to reserve nothing.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>GiB of gfx950 device memory kept out of torch's allocator for HSA queue scratch. When <code>SGLANG_ROCM_K3_SDMA_MOE</code> is on, the Kimi-K3.1 server uses 22 if this is unset or in <code>(0, 22)</code>, because torch's cache otherwise starves the queue scratch at 128K context (cookbook 6/10 is below that). Set <code>0</code> to reserve nothing, or 22 or more to keep a chosen cap.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0</code></td>
     </tr>
   </tbody>
