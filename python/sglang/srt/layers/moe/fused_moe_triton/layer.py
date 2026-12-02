@@ -548,6 +548,11 @@ class FusedMoE(torch.nn.Module):
             if self.quant_method is None and quant_config is not None:
                 self.quant_method = quant_config.get_quant_method(self, prefix)
             if self.quant_method is None:
+                if (
+                    get_moe_runner_backend().is_flashinfer_cutedsl()
+                    and get_moe_a2a_backend().is_flashinfer()
+                ):
+                    self.use_flashinfer_trtllm_moe = True
                 self.quant_method = UnquantizedFusedMoEMethod(
                     self.use_flashinfer_trtllm_moe,
                     self.use_deep_gemm,
