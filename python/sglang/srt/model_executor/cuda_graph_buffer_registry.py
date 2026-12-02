@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import dp_capacity_for
 from sglang.srt.model_executor.input_buffers import (
     INDEX_SEMANTIC_BUFFERS,
     share_input_buffer,
@@ -43,7 +44,6 @@ if TYPE_CHECKING:
 
 
 _has_foreach_copy = hasattr(torch, "_foreach_copy_")
-_FIELD_COPY_PLAN = envs.SGLANG_OPT_CUDA_GRAPH_FIELD_COPY_PLAN.get()
 
 
 def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -> None:
@@ -60,13 +60,6 @@ def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -
                 dst.copy_(src)
 
     if dsts and dsts[0].is_cuda:
-        if _FIELD_COPY_PLAN:
-            from sglang.kernels.ops.memory.small_field_copy import (
-                cached_small_field_copy,
-            )
-
-            if cached_small_field_copy(dsts, srcs):
-                return
         fast_path = envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.get()
         if fast_path and _has_foreach_copy and _one_dense_int_pair(dsts, srcs):
             # One foreach launch already writes what the small copy would; that kernel
@@ -231,6 +224,12 @@ class GraphSlot:
 
     # runtime
     buffer: Optional[torch.Tensor] = field(default=None, repr=False)
+    # (buffer, n, view): the last head view, reused while the buffer and the row
+    # count repeat (steady-state decode). One entry, so a slot whose count varies
+    # every step (eager or prefill) does not accumulate views.
+    _last_head: Optional[Tuple[torch.Tensor, int, torch.Tensor]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         if self.axis not in ("bs", "tokens", "none"):
@@ -253,6 +252,21 @@ class GraphSlot:
         if self.axis == "tokens":
             return raw_num_tokens
         return self.buffer.shape[0] if self.buffer is not None else 0
+
+    def head(self, n: int) -> torch.Tensor:
+        """The buffer's leading ``n`` rows as ``fill_from`` writes them
+        (``slice_fn`` when set; the whole buffer for axis ``"none"``)."""
+        last = self._last_head
+        if last is not None and last[0] is self.buffer and last[1] == n:
+            return last[2]
+        if self.slice_fn is not None:
+            view = self.slice_fn(self.buffer, n)
+        elif self.axis == "none":
+            view = self.buffer
+        else:
+            view = self.buffer[:n]
+        self._last_head = (self.buffer, n, view)
+        return view
 
     def slice_for(self, padded_bs: int, padded_num_tokens: int) -> torch.Tensor:
         """Return the ``[:padded_n]`` slice of the buffer consumed by callers.
@@ -501,13 +515,7 @@ class CudaGraphBufferRegistry:
                     # Non-tensor FB fields (e.g. dicts, dataclasses) are not
                     # auto-copied — caller handles via source_fn or post_fill.
                     continue
-                raw_n = slot._raw_n(raw_bs, raw_num_tokens)
-                if slot.slice_fn is not None:
-                    dst = slot.slice_fn(slot.buffer, raw_n)
-                elif slot.axis == "none":
-                    dst = slot.buffer
-                else:
-                    dst = slot.buffer[:raw_n]
+                dst = slot.head(slot._raw_n(raw_bs, raw_num_tokens))
             # foreach_copy_ requires same-device tensors per call — bucket
             # by device.
             if dst.device.type == "cpu":
@@ -538,7 +546,12 @@ class CudaGraphBufferRegistry:
         dsts: List[torch.Tensor] = []
         srcs: List[torch.Tensor] = []
         for name, src in sources.items():
-            dst = self._slots[name].buffer[: src.shape[0]]
+            slot = self._slots[name]
+            dst = (
+                slot.head(src.shape[0])
+                if slot.slice_fn is None and slot.axis != "none"
+                else slot.buffer[: src.shape[0]]
+            )
             if not same_tensor_view(dst, src):
                 dsts.append(dst)
                 srcs.append(src)
@@ -721,6 +734,7 @@ def build_decode_registry(
     if enable_num_token_non_padded:
         from sglang.srt.model_executor.forward_batch_info import (
             compute_local_num_token_non_padded,
+            compute_local_num_token_non_padded_cpu,
         )
 
         def _num_token_non_padded_post_fill(buf, fb, ctx):
@@ -739,6 +753,17 @@ def build_decode_registry(
             sharded = not enable_prefill_cp and attn_tp_sharded_fn(
                 ctx.padded_num_tokens
             )
+            if fb.global_num_token_non_padded_cpu is not None:
+                # Every writer of the device scalar sets the host count with it,
+                # so one fill replaces the subtract, clamp and copy launches.
+                buf.fill_(
+                    compute_local_num_token_non_padded_cpu(
+                        global_num_token_non_padded=fb.global_num_token_non_padded_cpu,
+                        num_tokens_per_dp=ctx.padded_num_tokens,
+                        sharded=sharded,
+                    )
+                )
+                return
             buf.copy_(
                 compute_local_num_token_non_padded(
                     global_num_token_non_padded=fb.global_num_token_non_padded,
@@ -765,10 +790,14 @@ def build_decode_registry(
         def _global_num_tokens_post_fill(buf, fb, ctx):
             # Only the gathered (DP) path writes a value; otherwise left as init.
             if require_gathered_buffer:
-                buf.fill_(ctx.padded_num_tokens)
+                # Retired slots (the contiguous tail) must contribute no tokens.
+                live = min(get_parallel().num_dp_ranks, buf.shape[0])
+                buf[:live].fill_(ctx.padded_num_tokens)
+                buf[live:].zero_()
 
+        _dp_capacity = dp_capacity_for(num_dp_ranks)
         _global_shape = (
-            (lambda _bs, _mt: (num_dp_ranks,))
+            (lambda _bs, _mt: (_dp_capacity,))
             if require_mlp_tp_gather
             else (lambda _bs, _mt: (1,))
         )
@@ -900,6 +929,7 @@ def build_prefill_registry(
     is_multimodal: bool = False,
     hidden_size: int = 0,
     embed_dtype: Optional[torch.dtype] = None,
+    deepstack_replay_width: int = 0,
     enable_mamba_track: bool = False,
     enable_num_token_non_padded: bool = False,
     require_gathered_buffer: bool = False,
@@ -994,6 +1024,17 @@ def build_prefill_registry(
                 copy_from_fb=False,
             )
         )
+        if is_multimodal and deepstack_replay_width > 0:
+            slots.append(
+                GraphSlot(
+                    "input_deepstack_embeds",
+                    lambda _bs2, mt: (mt, deepstack_replay_width),
+                    embed_dtype,
+                    axis="tokens",
+                    padding_policy=PaddingPolicy.ZERO,
+                    copy_from_fb=False,
+                )
+            )
     if enable_mamba_track:
         slots.append(GraphSlot("mamba_track_indices", _bs, torch.int64, axis="bs"))
         slots.append(GraphSlot("mamba_track_mask", _bs, torch.bool, axis="bs"))

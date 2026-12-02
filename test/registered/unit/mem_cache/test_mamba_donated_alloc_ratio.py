@@ -13,12 +13,11 @@ eviction -- which is why the peak, not the decode steady state, sets the floor.
 import unittest
 from array import array
 from types import MethodType, SimpleNamespace
-from unittest.mock import Mock, PropertyMock, patch
+from unittest.mock import PropertyMock, patch
 
 import torch
 
-from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     IncLockRefResult,
@@ -160,34 +159,6 @@ class TestMambaRatioEnvGate(CustomTestCase):
             ):
                 return KVCacheConfigurator._calculate_mamba_ratio(fake)
 
-    def test_flag_off_restores_original_ratios(self):
-        def r(**kwargs):
-            return self._ratio(skip=False, **kwargs)
-
-        self.assertEqual(
-            r(extra_buffer=False, lazy=False, disable_overlap=True), 3
-        )  # no_buffer
-        self.assertEqual(
-            r(extra_buffer=True, lazy=True, disable_overlap=False), 4
-        )  # lazy
-        self.assertEqual(
-            r(extra_buffer=True, lazy=False, disable_overlap=False), 5
-        )  # overlap
-
-    def test_flag_on_drops_base_but_keeps_no_buffer(self):
-        def r(**kwargs):
-            return self._ratio(skip=True, **kwargs)
-
-        self.assertEqual(
-            r(extra_buffer=False, lazy=False, disable_overlap=True), 3
-        )  # no_buffer
-        self.assertEqual(
-            r(extra_buffer=True, lazy=True, disable_overlap=False), 3
-        )  # lazy
-        self.assertEqual(
-            r(extra_buffer=True, lazy=False, disable_overlap=False), 4
-        )  # overlap
-
     def test_lazy_donation_releases_only_its_prefix_state(self):
         from sglang.srt import runtime_context as rc
 
@@ -228,20 +199,6 @@ class TestMambaRatioEnvGate(CustomTestCase):
                         self.assertEqual(len(full.released), released + 1)
                     self.assertEqual(len(full.released), N)
 
-    def test_host_only_drops_gpu_prefix_floor(self):
-        """Host checkpoints keep no GPU donate or locked-prefix slot.
-
-        The pool is the live slot plus ping-pong slots extra-buffer still
-        writes: no_buffer 1, lazy 2, overlap 3.
-        """
-
-        def r(**kwargs):
-            return self._ratio(skip=False, host_only=True, **kwargs)
-
-        self.assertEqual(r(extra_buffer=False, lazy=False, disable_overlap=True), 1)
-        self.assertEqual(r(extra_buffer=True, lazy=True, disable_overlap=False), 2)
-        self.assertEqual(r(extra_buffer=True, lazy=False, disable_overlap=False), 3)
-
     def _cleanup(self, *, host_only: bool, mamba_exist: bool):
         from sglang.srt.mem_cache.base_prefix_cache import InsertParams, InsertResult
 
@@ -271,10 +228,6 @@ class TestMambaRatioEnvGate(CustomTestCase):
             insert_params=InsertParams(),
         )
         return freed, req
-
-    def test_flag_off_keeps_a_donated_gpu_slot(self):
-        freed, _req = self._cleanup(host_only=False, mamba_exist=False)
-        self.assertEqual(freed, [])
 
     def test_host_only_no_buffer_frees_the_request_slot(self):
         freed, req = self._cleanup(host_only=True, mamba_exist=False)
@@ -638,7 +591,14 @@ class TestPPMambaPoolSizing(CustomTestCase):
 class TestExtraMambaCacheSizing(CustomTestCase):
     @staticmethod
     def _size(
-        extra_bytes, *, row_bytes=0, pp_size=1, dp_size=1, draft_tokens=None, **schedule
+        extra_bytes,
+        *,
+        row_bytes=0,
+        pp_size=1,
+        dp_size=1,
+        draft_tokens=None,
+        tuple_bytes_per_req=None,
+        **schedule,
     ):
         from sglang.srt import runtime_context as rc
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -660,6 +620,10 @@ class TestExtraMambaCacheSizing(CustomTestCase):
             pp_size=pp_size,
             model_config=SimpleNamespace(num_hidden_layers=4),
             _calculate_mamba_ratio=lambda: 2,
+            _linear_lossless_verify_enabled=lambda: tuple_bytes_per_req is not None,
+        )
+        fake._spec_intermediate_bytes = MethodType(
+            KVCacheConfigurator._spec_intermediate_bytes, fake
         )
         args = dict(
             disable_radix_cache=False,
@@ -670,7 +634,14 @@ class TestExtraMambaCacheSizing(CustomTestCase):
             speculative_num_draft_tokens=draft_tokens,
         )
         args.update(schedule)
-        with rc.get_context().override_server_args(**args):
+        # The tuple verify's per-request scratch, as memory_pool prices it.
+        with (
+            rc.get_context().override_server_args(**args),
+            patch(
+                "sglang.srt.mem_cache.kv_cache_configurator.spec_intermediate_bytes_per_req",
+                return_value=tuple_bytes_per_req,
+            ),
+        ):
             remaining = KVCacheConfigurator._handle_max_mamba_cache(fake, 120 / 1024)
             return get_schedule().max_mamba_cache_size, remaining * (1 << 30)
 
@@ -711,6 +682,45 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         self.assertEqual(self._size(0, draft_tokens=2), (3, 88 << 20))
         self.assertEqual(self._size(4 << 20, draft_tokens=2), (2, 80 << 20))
 
+    def test_tuple_verify_auto_capacity_never_shrinks_slots_or_kv(self):
+        """The auto solve prices each running request's scratch as per-draft
+        snapshots. The tuple verify spends the difference on slots only while
+        they cap the running requests, and leaves the rest to the KV cache."""
+        # Snapshot: 3 slots // ratio 2 -> 1 running req, 2 rows of 2 x 4 MiB.
+        self.assertEqual(self._size(0, draft_tokens=2), (3, 88 << 20))
+        # The freed 2 x 7 MiB lifts the cap to 2 running reqs (one more slot
+        # and tuple row); the other 9 MiB goes to KV.
+        self.assertEqual(
+            self._size(0, draft_tokens=2, tuple_bytes_per_req=1 << 20),
+            (4, 97 << 20),
+        )
+        # Already at max_running_requests: every freed byte goes to KV.
+        self.assertEqual(
+            self._size(
+                0,
+                draft_tokens=2,
+                tuple_bytes_per_req=1 << 20,
+                max_running_requests=1,
+            ),
+            (3, 102 << 20),
+        )
+
+    def test_tuple_verify_fixed_capacity_frees_scratch_for_kv(self):
+        """With the slots fixed, the tuple verify only shrinks each request's
+        scratch row, and the difference goes to the KV cache."""
+        for schedule, scratch_rows in (
+            (dict(max_mamba_cache_size=8), 5),
+            (dict(disable_radix_cache=True, max_running_requests=8), 9),
+        ):
+            with self.subTest(**schedule):
+                slots, kv = self._size(0, draft_tokens=2, **schedule)
+                tuple_slots, tuple_kv = self._size(
+                    0, draft_tokens=2, tuple_bytes_per_req=1 << 20, **schedule
+                )
+                self.assertEqual(tuple_slots, slots)
+                # Each row drops 2 x 4 MiB of snapshots for 1 MiB of tuples.
+                self.assertEqual(tuple_kv - kv, scratch_rows * (7 << 20))
+
     def test_pd_prefill_does_not_reserve_speculative_scratch(self):
         """A PD prefill server's hybrid req pool never allocates the per-draft-token
         verify snapshots, so none of the three capacity branches may charge them."""
@@ -748,76 +758,6 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                     ),
                     (8, 44 << 20),
                 )
-
-
-class _FakeCopyEvent:
-    def __init__(self):
-        self.synchronize = Mock()
-
-
-def _host_only_component():
-    """A MambaComponent whose HiCache D2H copy and state storage are recorded, not run."""
-    comp = MambaComponent.__new__(MambaComponent)
-    comp._parked, comp._step = [], 0
-    done = _FakeCopyEvent()
-    engine = SimpleNamespace(
-        device_to_host_stream=SimpleNamespace(wait_event=Mock()),
-        host_to_device_stream=SimpleNamespace(wait_event=Mock()),
-        submit_device_to_host=Mock(return_value=SimpleNamespace(finish_event=done)),
-    )
-    controller = SimpleNamespace(
-        l2_transfer_engine=engine,
-        write_fence_stream=SimpleNamespace(wait_event=Mock()),
-        _move_write_operation=lambda op: (None, None, op.pool_transfers),
-        _l2_transfers=lambda host, device, pools: pools,
-    )
-    comp.cache = SimpleNamespace(cache_controller=controller)
-    comp._mamba_pool_host = SimpleNamespace(alloc=lambda n: torch.tensor([7]))
-    storage = SimpleNamespace(free_state_slots=Mock())
-    comp._state = lambda: (storage, "state")
-    return comp, controller, engine, done, storage
-
-
-class TestHostOnlyParkedCheckpointCopy(CustomTestCase):
-    def _copy(self, comp, *, finished, keep_idx, master=True):
-        params = InsertParams()
-        comp._stash_host_checkpoint_source(
-            params, torch.tensor([3]), is_finished=finished, keep_idx=keep_idx
-        )
-        with envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(master):
-            comp._copy_mamba_slot_to_host(params, params.mamba_host_src)
-        return params
-
-    def test_only_a_freed_unparked_source_waits_on_the_host(self):
-        for finished, keep_idx, master, host_wait, parked in (
-            (False, None, True, False, False),  # a running request keeps the slot
-            (True, None, True, True, False),  # the request slot is freed next
-            (True, 1, True, False, True),  # the tracking slot is parked instead
-            (True, 1, False, True, False),  # master off: the stock blocking copy
-        ):
-            comp, _, engine, done, _ = _host_only_component()
-            with self.subTest(finished=finished, keep_idx=keep_idx, master=master):
-                params = self._copy(
-                    comp, finished=finished, keep_idx=keep_idx, master=master
-                )
-                self.assertEqual(done.synchronize.called, host_wait)
-                self.assertIs(params.mamba_host_parked, parked)
-                self.assertEqual(len(comp._parked), int(parked))
-                self.assertEqual(
-                    engine.host_to_device_stream.wait_event.called, not host_wait
-                )
-
-    def test_parked_slots_are_freed_two_steps_later_or_on_demand(self):
-        comp, _, _, done, storage = _host_only_component()
-        self._copy(comp, finished=True, keep_idx=0)
-        comp.reap_parked_slots()
-        storage.free_state_slots.assert_not_called()
-        comp.reap_parked_slots()
-        done.synchronize.assert_called_once()
-        self.assertEqual(comp.parked_slot_count(), 0)
-        self._copy(comp, finished=True, keep_idx=0)
-        comp.reap_parked_slots(force=True)
-        self.assertEqual(storage.free_state_slots.call_count, 2)
 
 
 if __name__ == "__main__":

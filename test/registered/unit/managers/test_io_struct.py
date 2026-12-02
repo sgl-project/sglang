@@ -9,6 +9,7 @@ from unittest.mock import patch
 import msgspec
 import numpy as np
 import torch
+from pydantic import TypeAdapter, ValidationError
 
 from sglang.srt.entrypoints.openai.protocol import OPENAI_MAX_N
 from sglang.srt.environ import envs
@@ -48,8 +49,8 @@ from sglang.test.test_utils import (
 )
 
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=8, suite="stage-b-test-1-gpu-small-amd")
-register_cpu_ci(est_time=6, suite="stage-b-test-cpu-intel")
+register_amd_ci(est_time=8, suite="base-b-test-1-gpu-small-amd")
+register_cpu_ci(est_time=6, suite="extra-test-cpu-intel")
 
 
 class TestTokenizedReqInputMsgpack(unittest.TestCase):
@@ -118,11 +119,40 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
                 "GetInternalStateReq",
                 "FlushCacheReqInput",
                 "CheckWeightsReqInput",
+                "FreezeGCReq",
+                "SetInternalStateReq",
+                "ProfileReq",
+                "ExpertDistributionReq",
+                "SlowDownReqInput",
+                "ReleaseMemoryOccupationReqInput",
+                "ResumeMemoryOccupationReqInput",
+                "GetWeightsByNameReqInput",
+                "InitWeightsUpdateGroupReqInput",
+                "DestroyWeightsUpdateGroupReqInput",
+                "InitWeightsSendGroupForRemoteInstanceReqInput",
+                "SendWeightsToRemoteInstanceReqInput",
+                "AddExternalCorpusReqInput",
+                "RemoveExternalCorpusReqInput",
+                "ListExternalCorporaReqInput",
+                "OpenSessionReqInput",
+                "CloseSessionReqInput",
+                "GetHiCacheL3LayoutReq",
+                "ConfigureLoggingReq",
+                "DumperControlReqInput",
+                "UpdateWeightFromDiskReqInput",
+                "UpdateWeightsFromDistributedReqInput",
+                "UpdateWeightsFromTensorReqInput",
+                "UpdateWeightsFromIPCReqInput",
+                "BeginWeightUpdateReqInput",
+                "EndWeightUpdateReqInput",
+                "PluginWeightUpdateReqInput",
+                "PauseGenerationReqInput",
+                "ContinueGenerationReqInput",
+                "PdRoleSwitchReqInput",
+                "UpdateWeightVersionReqInput",
                 "ClearHiCacheReqInput",
                 "DetachHiCacheStorageReqInput",
                 "AttachHiCacheStorageReqInput",
-                "ProfileReq",
-                "FreezeGCReq",
             },
         )
         for name, body in messages:
@@ -463,23 +493,6 @@ class TestGenerateReqInputNormalization(CustomTestCase):
                             req[i].sampling_params["max_new_tokens"], 5 + i
                         )
                         self.assertEqual(params, original)
-
-    def test_parent_session_id_reaches_every_batch_item(self):
-        req = GenerateReqInput(
-            text=["Hello", "World"],
-            sampling_params=[{}, {}],
-            session_id="child",
-            parent_session_id="parent",
-        )
-        req.normalize_batch_and_arguments()
-        for i in range(2):
-            self.assertEqual(req[i].session_id, "child")
-            self.assertEqual(req[i].parent_session_id, "parent")
-        self.assertIsNone(GenerateReqInput(text="Hi").parent_session_id)
-        fields = TokenizedGenerateReqInput.__struct_fields__
-        defaults = TokenizedGenerateReqInput.__struct_defaults__
-        self.assertEqual(fields[-1], "parent_session_id")
-        self.assertIsNone(defaults[-1])
 
     def test_single_request_preserves_caller_sampling_params(self):
         """Reusing defaults after a per-request adjustment must keep the original budget."""
@@ -1384,29 +1397,55 @@ class TestGenerateReqInputNormalization(CustomTestCase):
             )
             req.normalize_batch_and_arguments()
 
-    def test_data_parallel_rank_alias_maps_to_routed_dp_rank(self):
-        req = GenerateReqInput(text="Hello", sampling_params={}, data_parallel_rank=2)
-        req.normalize_batch_and_arguments()
-        self.assertEqual(req.routed_dp_rank, 2)
-        self.assertIsNone(req.data_parallel_rank)
-
-    def test_data_parallel_rank_alias_does_not_override_routed_dp_rank(self):
-        req = GenerateReqInput(
-            text="Hello", sampling_params={}, data_parallel_rank=2, routed_dp_rank=1
-        )
-        req.normalize_batch_and_arguments()
-        self.assertEqual(req.routed_dp_rank, 1)
-
-    def test_data_parallel_rank_alias_propagates_to_batch_items(self):
+    def test_routed_dp_rank_propagates_to_batch_items(self):
         req = GenerateReqInput(
             text=["Hello", "World"],
             sampling_params=[{}, {}],
             rid=["id1", "id2"],
-            data_parallel_rank=3,
+            routed_dp_rank=3,
         )
         req.normalize_batch_and_arguments()
         self.assertEqual(req[0].routed_dp_rank, 3)
         self.assertEqual(req[1].routed_dp_rank, 3)
+
+
+class TestGenerateReqInputBodyBinding(CustomTestCase):
+    """TypeAdapter matches FastAPI binding; direct dataclass construction skips validation."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.adapter = TypeAdapter(GenerateReqInput)
+
+    def _bind(self, input_embeds):
+        return self.adapter.validate_python({"input_embeds": input_embeds})
+
+    def test_input_embeds_preserves_shape_and_coerces_ints(self):
+        """Normalization distinguishes single from batch by the bound float type."""
+        single = self._bind([[0, 1], [2.5, 3]])
+        self.assertEqual(single.input_embeds, [[0.0, 1.0], [2.5, 3.0]])
+        self.assertIsInstance(single.input_embeds[0][0], float)
+
+        batch = self._bind([[[0, 1]], [[2, 3.5]]])
+        self.assertEqual(batch.input_embeds, [[[0.0, 1.0]], [[2.0, 3.5]]])
+        self.assertIsInstance(batch.input_embeds[0][0][0], float)
+
+    def test_input_embeds_rejects_malformed_shapes(self):
+        for malformed in ([[0.5], [[1.5]]], [[[0.5]], [1.5]], [1.0, 2.0], "abc"):
+            with self.subTest(malformed=malformed), self.assertRaises(ValidationError):
+                self._bind(malformed)
+
+    def test_input_embeds_null_binds(self):
+        """Optional must wrap the discriminator so null bypasses tag selection."""
+        self.assertIsNone(self._bind(None).input_embeds)
+
+    def test_input_embeds_bad_value_collects_one_error(self):
+        """A bad value must not collect errors from both union members."""
+        for body in ([[0.5, 1.5], [2.5, "x"]], [[[0.5, 1.5]], [[2.5, "x"]]]):
+            with self.subTest(body=body):
+                with self.assertRaises(ValidationError) as caught:
+                    self._bind(body)
+                self.assertEqual(caught.exception.error_count(), 1)
 
 
 class TestKvHintsTransport(CustomTestCase):

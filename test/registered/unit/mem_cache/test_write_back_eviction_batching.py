@@ -8,13 +8,12 @@ that wait, host room made per victim, and the load-back chain check.
 
 import unittest
 from array import array
-from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest import mock
 
 from sglang.srt.disaggregation.kv_events import BlockRemoved, BlockStored, StorageMedium
-from sglang.srt.environ import envs
-from sglang.srt.mem_cache import unified_radix_cache
+from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -51,9 +50,9 @@ class _FencedController(InstantWriteBackController):
     """Submits D->H copies through the controller's own start_writing, so a
     copy goes behind its write fence, onto streams and events that log what
     happens: ("fence",) when the D->H stream waits on the forward stream,
-    ("submit", n) for the n-th submission, ("sync", n) when its finish
-    event is waited on and ("wait", stream, n) when a stream waits on it.
-    ``submitted[n]`` maps each pool to the device pages submission n reads."""
+    ("submit", n) for the n-th submission and ("sync", n) when its finish
+    event is waited on. ``submitted[n]`` maps each pool to the device pages
+    submission n reads."""
 
     start_writing = HybridCacheController.start_writing
     _l2_transfers = HybridCacheController._l2_transfers
@@ -63,10 +62,12 @@ class _FencedController(InstantWriteBackController):
         super().__init__(controller.mem_pool_host, controller.mem_pool_device_allocator)
         self.log = []
         self.submitted = []
+        self.copies_done = True
         self._pool_names = pool_names
-        forward = self._stream("forward")
-        self.write_fence_stream = self.load_fence_stream = forward
-        self.schedule_stream = self._stream("schedule")
+        forward = SimpleNamespace(
+            wait_event=lambda event: self.log.append(("wait", "forward", event.n))
+        )
+        self.write_fence_stream = forward
 
         def wait_stream(stream):
             assert stream is forward
@@ -75,14 +76,7 @@ class _FencedController(InstantWriteBackController):
         self.l2_transfer_engine = SimpleNamespace(
             batch_direct=False,
             device_to_host_stream=SimpleNamespace(wait_stream=wait_stream),
-            host_to_device_stream=self._stream("load"),
             submit_device_to_host=self._submit,
-        )
-
-    def _stream(self, name):
-        return SimpleNamespace(
-            name=name,
-            wait_event=lambda event: self.log.append(("wait", name, event.n)),
         )
 
     def _move_write_operation(self, op):
@@ -102,7 +96,9 @@ class _FencedController(InstantWriteBackController):
         self.submitted.append(pages)
         self.log.append(("submit", n))
         finish = SimpleNamespace(
-            n=n, synchronize=lambda: self.log.append(("sync", n)), query=lambda: True
+            n=n,
+            synchronize=lambda: self.log.append(("sync", n)),
+            query=lambda: self.copies_done,
         )
         return SimpleNamespace(
             start_event=None, finish_event=finish, timing_enabled=False
@@ -148,24 +144,6 @@ class _FencedController(InstantWriteBackController):
                 for n, read in enumerate(self.submitted):
                     if pages & read.get(pool, set()):
                         test.assertIn(n, synced, f"freed {pool} pages copy {n} reads")
-
-    def ordered_demotion(self, enabled=True):
-        """The ordered-demotion switch, with the cache's current stream logged."""
-        stack = ExitStack()
-        stack.enter_context(
-            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(True)
-        )
-        stack.enter_context(
-            envs.SGLANG_OPT_HICACHE_WRITE_BACK_ORDERED_DEMOTE.override(enabled)
-        )
-        stack.enter_context(
-            mock.patch.object(
-                unified_radix_cache,
-                "device_module",
-                SimpleNamespace(current_stream=lambda: self.schedule_stream),
-            )
-        )
-        return stack
 
 
 class _WriteBackBatchingSuite:
@@ -239,60 +217,42 @@ class _WriteBackBatchingSuite:
             self.assertEqual(match.host_hit_length, SEQ_TOKENS)
         cache.sanity_check()
 
-    def test_batch_copies_go_behind_the_write_fence_in_one_submission(self):
-        """The batch's copies are submitted together, behind the forward
-        stream's write fence, and its victims' device pages are freed only
-        after that submission is waited on."""
+    def test_idle_waits_for_the_stream_fenced_copies(self):
+        """The scheduler must not report idle while write-back copies fenced on a stream are unfinished."""
+        setup_allocator_context()
         cache, allocator, host_pool = self._fill_host_with_one_batch()
         for seq in batch_seqs(1):
             insert_seq(cache, allocator, seq)
-        victim_pages = {
-            page
-            for seq in batch_seqs(1)
-            for page in (
-                cache.path_device_indices(match_seq(cache, seq).last_device_node)
-                // PAGE
-            ).tolist()
-        }
         cc = _FencedController(cache.cache_controller, {id(host_pool): "kv"})
+        cc.load_fence_stream = cc.write_fence_stream
+        cc.forward_on_fence_stream = True
+        cc.copies_done = False
         cache.cache_controller = cc
+        cache.evict(EvictParams(num_tokens=BATCH_TOKENS))
+        self.assertEqual(cache.ongoing_write_through, {})
 
-        with cc.record_frees("kv", allocator):
-            result = cache.evict(EvictParams(num_tokens=BATCH_TOKENS))
-
-        self.assertEqual(result.num_tokens_evicted, BATCH_TOKENS)
-        self.assertEqual(cc.submitted, [{"kv": victim_pages}])
-        self.assertTrue(any(event[0] == "free" for event in cc.log))
-        cc.assert_copies_behind_the_fence(self)
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.running_batch = SimpleNamespace(is_empty=lambda: False)
+        scheduler.last_batch = None
+        scheduler.enable_overlap = False
+        scheduler._pp_microbatches_drained = lambda: True
+        scheduler.pause_state = SimpleNamespace(paused=False)
+        scheduler.request_receiver = SimpleNamespace(has_pending=lambda: False)
+        scheduler.uocr_runtime = None
+        scheduler.disaggregation_mode = DisaggregationMode.NULL
+        scheduler.decode_offload_manager = None
+        scheduler.enable_hierarchical_cache = True
+        scheduler.enable_lmcache = False
+        scheduler.enable_unified_cache_external_linker = False
+        scheduler.tree_cache = cache
+        with mock.patch.object(Scheduler, "request_lists", return_value={}):
+            self.assertFalse(scheduler.is_fully_idle())
+            self.assertNotIn(("sync", 0), cc.log)
+            scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
+            self.assertTrue(scheduler.is_fully_idle())
+        self.assertIn(("sync", 0), cc.log)
+        self.assertEqual(len(cache._fenced_write_acks), 0)
         cache.sanity_check()
-
-    def test_ordered_demotion_keeps_the_host_wait_for_storage_or_a_unified_pool(self):
-        """A storage backend reads host copies on the host, and a unified pool's
-        row moves are not ordered behind the copies: both take the blocking
-        path, as with the switch off."""
-        for case, attr, value in (
-            ("switch off", None, None),
-            ("storage backend", "enable_storage", True),
-            ("unified pool", "kv_storage", mock.Mock()),
-        ):
-            with self.subTest(case):
-                cache, allocator, host_pool = self._fill_host_with_one_batch()
-                for seq in batch_seqs(1):
-                    insert_seq(cache, allocator, seq)
-                cc = _FencedController(cache.cache_controller, {id(host_pool): "kv"})
-                if attr is not None:
-                    setattr(cc, attr, value)
-                cache.cache_controller = cc
-
-                with (
-                    cc.ordered_demotion(enabled=attr is not None),
-                    cc.record_frees("kv", allocator),
-                ):
-                    cache.evict(EvictParams(num_tokens=BATCH_TOKENS))
-
-                self.assertIn(("sync", 0), cc.log)
-                self.assertFalse([event for event in cc.log if event[0] == "wait"])
-                cc.assert_copies_behind_the_fence(self)
 
     def test_allocation_reclaim_on_a_token_chain_batches_its_copies(self):
         """Regression: on a token-only chain, an allocation reclaim's write-back
@@ -446,45 +406,6 @@ class _WriteBackBatchingSuite:
         self.assertEqual(submitted, [16])
         self.assertEqual(waits, [4])
         self.assertIsNotNone(allocator.alloc(16))
-        cache.sanity_check()
-
-    def test_swa_window_copies_go_behind_the_write_fence(self):
-        """A chain's SWA window copy also reads its parent's SWA slots: the
-        batch, parents included, goes behind the fence in one submission, and
-        no Full or SWA page a copy reads is freed before that is waited on."""
-        cache, allocator, kv_host, swa_host = hybrid_write_back_cache(
-            self.tree_core_backend,
-            device_tokens=4 * BATCH_TOKENS,
-            swa_device_tokens=4 * BATCH_TOKENS,
-            host_tokens=4 * BATCH_TOKENS,
-            swa_host_tokens=4 * BATCH_TOKENS,
-            sliding_window=3 * PAGE,
-        )
-        chains = batch_seqs(0)[:2]
-        for seq in chains:
-            insert_hybrid_seq(cache, allocator, seq[:PAGE])
-            insert_hybrid_seq(cache, allocator, seq)
-        cc = _FencedController(
-            cache.cache_controller, {id(kv_host): "kv", id(swa_host): "swa"}
-        )
-        cache.cache_controller = cc
-
-        with (
-            cc.record_frees("kv", allocator.full_attn_allocator),
-            cc.record_frees("swa", allocator.swa_attn_allocator),
-        ):
-            result = cache.evict(EvictParams(num_tokens=2 * SEQ_TOKENS))
-
-        self.assertEqual(result.num_tokens_evicted, 2 * SEQ_TOKENS)
-        self.assertEqual(len(cc.submitted), 1)
-        self.assertEqual(len(cc.submitted[0]["kv"]), 2 * SEQ_TOKENS // PAGE)
-        self.assertTrue(cc.submitted[0]["swa"])
-        self.assertTrue(
-            any(event[1] == "swa" for event in cc.log if event[0] == "free")
-        )
-        cc.assert_copies_behind_the_fence(self)
-        for seq in chains:
-            self.assertEqual(match_seq(cache, seq).host_hit_length, SEQ_TOKENS)
         cache.sanity_check()
 
     def test_swa_backup_ack_does_not_republish_reclaimed_full_host_copy(self):

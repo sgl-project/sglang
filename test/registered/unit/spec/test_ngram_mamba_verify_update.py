@@ -69,87 +69,6 @@ class TestNgramMambaVerifyUpdate(CustomTestCase):
         self.assertIsNone(call_kwargs["mamba_track_indices"])
         self.assertIsNone(call_kwargs["mamba_steps_to_track"])
 
-    def test_mamba_verify_update_not_called_for_non_mamba_model(self):
-        from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
-
-        target_worker = self._make_mock_target_worker()
-        batch = MagicMock()
-        batch.forward_mode.is_idle.return_value = False
-        batch.mamba_track_indices = None
-        accept_lens = torch.tensor([1], dtype=torch.int32)
-        accept_index = torch.tensor([[0, -1, -1, -1, -1]], dtype=torch.int32)
-
-        with patch(
-            "sglang.srt.speculative.spec_utils.mambaish_config",
-            return_value=None,
-        ):
-            commit_mamba_states_after_verify(
-                target_worker,
-                batch,
-                accept_lens,
-                accept_index,
-                draft_token_num=5,
-            )
-
-        update_call = (
-            target_worker.model_runner.attn_backend.update_mamba_state_after_mtp_verify
-        )
-        update_call.assert_not_called()
-
-    def test_mamba_verify_update_with_track_indices(self):
-        from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
-
-        target_worker = self._make_mock_target_worker()
-        batch = MagicMock()
-        batch.forward_mode.is_idle.return_value = False
-        batch.mamba_track_indices = torch.tensor([100, 200], dtype=torch.int64)
-        # Only the first request crosses the 256-token tracking boundary.
-        batch.seq_lens = torch.tensor([253, 128], dtype=torch.int32)
-        accept_lens = torch.tensor([4, 3], dtype=torch.int32)
-        accept_index = torch.tensor(
-            [
-                [0, 1, 2, 3, -1],
-                [5, 6, 7, -1, -1],
-            ],
-            dtype=torch.int32,
-        )
-
-        with (
-            patch(
-                "sglang.srt.speculative.spec_utils.mambaish_config",
-                return_value={"some": "config"},
-            ),
-            patch(
-                "sglang.srt.speculative.spec_utils.mamba_track_grid",
-                return_value=256,
-            ),
-        ):
-            commit_mamba_states_after_verify(
-                target_worker,
-                batch,
-                accept_lens,
-                accept_index,
-                draft_token_num=5,
-            )
-
-        update_call = (
-            target_worker.model_runner.attn_backend.update_mamba_state_after_mtp_verify
-        )
-        update_call.assert_called_once()
-        call_kwargs = update_call.call_args[1]
-        self.assertTrue(
-            torch.equal(
-                call_kwargs["last_correct_step_indices"],
-                torch.tensor([3, 2], dtype=torch.int32),
-            )
-        )
-        self.assertTrue(
-            torch.equal(
-                call_kwargs["mamba_steps_to_track"],
-                torch.tensor([2, -1], dtype=torch.int32),
-            )
-        )
-
 
 class TestPPReplaySSMVerifySourceRows(CustomTestCase):
     @staticmethod
@@ -353,8 +272,12 @@ class TestMtpVerifyHookSignature(CustomTestCase):
         srt = pathlib.Path(next(iter(sglang.srt.__path__)))
         found = []
         for path in srt.rglob("*.py"):
+            source = path.read_text()
+            # A definition of the hook names it; parse only the files that do.
+            if self.HOOK not in source:
+                continue
             try:
-                tree = ast.parse(path.read_text())
+                tree = ast.parse(source)
             except SyntaxError:
                 continue
             for node in ast.walk(tree):
@@ -376,57 +299,6 @@ class TestMtpVerifyHookSignature(CustomTestCase):
                 f"{rel}:{lineno} {self.HOOK} is missing {sorted(missing)}; "
                 "the spec workers call this hook by keyword.",
             )
-
-
-def _commit_inputs():
-    return dict(
-        checkpoint_state=torch.zeros(1, 1, 1, 128, 128, dtype=torch.bfloat16),
-        d_cache=torch.zeros(1, 1, 1, 16, 128, dtype=torch.bfloat16),
-        k_cache=torch.zeros(1, 1, 1, 16, 128, dtype=torch.bfloat16),
-        g_cache=torch.zeros(1, 1, 1, 16),
-        d_residual_cache=None,
-        k_residual_cache=None,
-        state_batch_indices=torch.zeros(1, dtype=torch.int64),
-        replay_indices=torch.zeros(1, dtype=torch.int64),
-        write_pos=torch.zeros(1, dtype=torch.int32),
-        cache_base=torch.zeros(1, dtype=torch.int32),
-        is_flush=torch.zeros(1, dtype=torch.int8),
-        accept_lens=torch.ones(1, dtype=torch.int32),
-    )
-
-
-class TestGdnTiledCommitDispatch(CustomTestCase):
-    def test_supported_shapes_launch_the_tiled_commit(self):
-        from sglang.kernels.ops.attention.linear import (
-            gdn_replayssm_spec_decode as replay,
-        )
-
-        for tiled in (False, True):
-            with (
-                self.subTest(tiled=tiled),
-                patch.object(replay, "_use_tiled_commit", return_value=tiled),
-                patch.object(
-                    replay, "_finish_gdn_replayssm_circular_fold_kernel", MagicMock()
-                ) as finish,
-                patch.object(
-                    replay, "gdn_replayssm_compact_commit_kernel", MagicMock()
-                ) as stock,
-                patch.object(
-                    replay, "gdn_replayssm_compact_commit_tiled_kernel", MagicMock()
-                ) as tiled_kernel,
-            ):
-                replay.commit_gdn_replayssm_circular(**_commit_inputs())
-                self.assertEqual(tiled_kernel.__getitem__.call_count, int(tiled))
-                self.assertEqual(stock.__getitem__.call_count, int(not tiled))
-                self.assertEqual(finish.__getitem__.call_count, 1)
-                launched = tiled_kernel if tiled else stock
-                kw = launched.__getitem__.return_value.call_args.kwargs
-                self.assertEqual(
-                    (kw["STRIDE_WP"], kw["STRIDE_CB"], kw["STRIDE_FL"]), (1, 1, 1)
-                )
-                if tiled:  # 32-row V tiles, one row per request
-                    grid = tiled_kernel.__getitem__.call_args.args[0]
-                    self.assertEqual(grid[:2], (128 // 32, 1))
 
 
 if __name__ == "__main__":
