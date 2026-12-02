@@ -61,6 +61,34 @@ class TestScheduleBatchExecutionDevice(CustomTestCase):
                 self.assertEqual(req_pool.req_to_token.device.type, "cpu")
                 self.assertEqual(allocator.free_pages.device.type, "cpu")
 
+    def test_same_device_cuda_declarations_preserve_selection(self):
+        # CUDA is a device declaration here. The allocator's actual metadata
+        # tensors remain on CPU, and this construction launches no CUDA work.
+        for device in ("cuda", "cuda:3", torch.device("cuda:3")):
+            with self.subTest(device=device):
+                req_pool = SimpleNamespace(device=device)
+                allocator = TokenToKVPoolAllocator(
+                    size=8,
+                    dtype=torch.float32,
+                    device="cpu",
+                    kvcache=SimpleNamespace(device=device),
+                    need_sort=False,
+                )
+                req = Req("req", "", array("q", [1, 2]), SamplingParams())
+
+                batch = ScheduleBatch.init_new(
+                    reqs=[req],
+                    req_to_token_pool=req_pool,
+                    token_to_kv_pool_allocator=allocator,
+                    tree_cache=None,
+                    model_config=SimpleNamespace(token_id_vocab_size=16),
+                    spec_algorithm=SpeculativeAlgorithm.NONE,
+                )
+
+                self.assertEqual(batch.device, req_pool.device)
+                self.assertEqual(batch.device, allocator.get_kvcache().device)
+                self.assertEqual(allocator.free_pages.device.type, "cpu")
+
 
 if __name__ == "__main__":
     unittest.main()
