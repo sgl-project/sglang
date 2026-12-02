@@ -211,6 +211,19 @@ def test_zimage_forward_joint_sp_shards_blocks_and_runs_final_layer_before_gathe
     monkeypatch.setattr(sps, "get_sp_world_size", lambda: 2)
     monkeypatch.setattr(sps, "get_sp_parallel_rank", lambda: local_rank.rank)
     monkeypatch.setattr(zimage_mod, "get_sp_world_size", lambda: 2)
+    monkeypatch.setattr(zimage_mod, "get_ulysses_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(zimage_mod, "request_allows_lossless", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    with torch.no_grad(), pytest.raises(ValueError, match="Unpadded SP requires"):
+        _Host(shard_joint_sequence=True)(
+            hidden,
+            cap,
+            t,
+            freqs_cis=freqs,
+            image_seq_len_target=64,
+            image_sp_unpadded=True,
+        )
 
     barrier = threading.Barrier(2)
     gather_slots: list[torch.Tensor | None] = [None, None]
@@ -231,6 +244,7 @@ def test_zimage_forward_joint_sp_shards_blocks_and_runs_final_layer_before_gathe
         shard_joint_sequence: bool,
         img: torch.Tensor,
         rotary: tuple,
+        caption: list[torch.Tensor] = cap,
     ) -> dict[int, torch.Tensor]:
         for rec in observed.values():
             rec["events"].clear()
@@ -244,9 +258,10 @@ def test_zimage_forward_joint_sp_shards_blocks_and_runs_final_layer_before_gathe
         def _run_rank(rank: int) -> None:
             local_rank.rank = rank
             try:
-                outs[rank] = _Host(shard_joint_sequence=shard_joint_sequence)(
-                    img, cap, t, freqs_cis=rotary
-                )
+                with torch.no_grad():
+                    outs[rank] = _Host(shard_joint_sequence=shard_joint_sequence)(
+                        img, caption, t, freqs_cis=rotary
+                    )
             except BaseException as exc:
                 errors.append(exc)
                 barrier.abort()
@@ -282,6 +297,20 @@ def test_zimage_forward_joint_sp_shards_blocks_and_runs_final_layer_before_gathe
         assert observed[rank]["events"][2] == ("gather", (1, 48, 4), 96)
         torch.testing.assert_close(outs[rank], ref)
 
+    long_cap = [torch.arange(384, dtype=torch.float32).view(96, 4)]
+    long_cap_cos = torch.arange(384, dtype=torch.float32).view(96, 4)
+    long_cap_sin = torch.arange(384, 768, dtype=torch.float32).view(96, 4)
+    _run_two_ranks(
+        shard_joint_sequence=True,
+        img=hidden,
+        caption=long_cap,
+        rotary=((long_cap_cos, long_cap_sin), (img_cos, img_sin)),
+    )
+    for rank in (0, 1):
+        assert observed[rank]["events"][1] == ("final_layer", (1, 80, 8))
+        assert observed[rank]["events"][2] == ("gather", (1, 80, 4), 160)
+
+    monkeypatch.setattr(zimage_mod, "request_allows_lossless", lambda: False)
     spatial_freqs = ((cap_cos, cap_sin), (img_cos[:32], img_sin[:32]))
     _run_two_ranks(
         shard_joint_sequence=False, img=hidden[..., :16], rotary=spatial_freqs
@@ -289,7 +318,7 @@ def test_zimage_forward_joint_sp_shards_blocks_and_runs_final_layer_before_gathe
     for rank in (0, 1):
         assert observed[rank]["noise_shapes"] == [(1, 32, 8)]
         assert observed[rank]["layer_calls"] == [((1, 64, 8), 32)]
-        assert observed[rank]["events"] == [("final_layer", (1, 64, 8))]
+        assert observed[rank]["events"] == [("final_layer", (1, 32, 8))]
 
 
 def test_plan_shard_divisible(monkeypatch):
