@@ -89,17 +89,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
     # The chunk kernel steps slots by the pool's stride(0) in int64.
     extend_honors_slot_pitch: bool = True
 
-    def __init__(
-        self,
-        *,
-        round_beta_to_input_dtype: bool = False,
-        beta_scale: float = 1.0,
-        round_beta_scaled_keys: bool = False,
-    ):
-        self._beta_scale = beta_scale
-        self._chunk_kwargs = (
-            {"round_beta_scaled_keys": True} if round_beta_scaled_keys else {}
-        )
+    def __init__(self, *, round_beta_to_input_dtype: bool = False):
         self._recurrent_kwargs = (
             {"round_beta_to_input_dtype": True} if round_beta_to_input_dtype else {}
         )
@@ -117,6 +107,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
         cache_indices: torch.Tensor,
         num_v_heads: int,
         head_v_dim: int,
+        beta_scale: float = 1.0,
         **kwargs,
     ) -> torch.Tensor:
         """Packed decode fast path: fuse QKV extraction + gating + recurrent
@@ -133,6 +124,8 @@ class TritonGDNKernel(LinearAttnKernelBase):
             cache_indices: [B] per-request state slot indices.
             num_v_heads: number of value heads (after TP sharding).
             head_v_dim: dimension per value head.
+            beta_scale: multiplier on sigmoid(b); 2.0 allows negative
+                eigenvalues (FLA's allow_neg_eigval).
 
         Returns:
             output tensor of shape [1, B, HV, V] matching the existing
@@ -194,7 +187,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             initial_state=ssm_states,
             out=out,
             ssm_state_indices=cache_indices,
-            beta_scale=self._beta_scale,
+            beta_scale=beta_scale,
         )
 
         # Convert [B, 1, HV, V] → [1, B, HV, V] to match existing output
@@ -307,7 +300,6 @@ class TritonGDNKernel(LinearAttnKernelBase):
             **track_args,
             **graph_table_args,
             **output_args,
-            **self._chunk_kwargs,
         )
 
     def target_verify(

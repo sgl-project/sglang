@@ -47,10 +47,9 @@ def fused_gdn_gating_kernel(
         blk_A_log, blk_a, blk_b, blk_bias, beta, threshold
     )
     tl.store(g + off, blk_g.to(g.dtype.element_ty), mask=mask)
-    if BETA_SCALE == 1.0:
-        blk_beta_output = blk_beta_output.to(b.dtype.element_ty)
-    else:
-        blk_beta_output = blk_beta_output * BETA_SCALE
+    blk_beta_output = blk_beta_output.to(b.dtype.element_ty)
+    if BETA_SCALE != 1.0:
+        blk_beta_output = blk_beta_output.to(tl.float32) * BETA_SCALE
     tl.store(beta_output + off, blk_beta_output, mask=mask)
 
 

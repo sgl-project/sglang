@@ -254,10 +254,8 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     x = a_val + dt_bias_val
     softplus_x = tl.where(x <= SOFTPLUS_THRESHOLD, tl.log(1.0 + tl.exp(x)), x)
     g_val = -tl.exp(A_log_val) * softplus_x
-    beta_val = tl.sigmoid(b_val)
-    if BETA_SCALE == 1.0:
-        beta_val = beta_val.to(b.dtype.element_ty).to(tl.float32)
-    else:
+    beta_val = tl.sigmoid(b_val).to(b.dtype.element_ty).to(tl.float32)
+    if BETA_SCALE != 1.0:
         beta_val *= BETA_SCALE
 
     b_h *= exp(g_val)

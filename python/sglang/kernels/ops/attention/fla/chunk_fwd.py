@@ -54,8 +54,6 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     BK: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
-    ROUND_BETA_SCALED_KEYS: tl.constexpr,
-    MERGE_DOT_PRECISION: tl.constexpr,
     HEAD_MAJOR: tl.constexpr = False,
 ):
     """
@@ -154,47 +152,35 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
         m_k = o_k < K
         p_k0 = k + (i_tc0 + o_i)[:, None] * (Hg * K) + o_k[None, :]
         b_k0 = tl.load(p_k0, mask=m_tc0[:, None] & m_k[None, :], other=0.0)
-        b_kb0 = b_k0
-        if ROUND_BETA_SCALED_KEYS:
-            b_kb0 = (b_k0.to(tl.float32) * b_b0[:, None]).to(b_k0.dtype)
         # diagonal block 0
-        b_A00 += tl.dot(b_kb0, tl.trans(b_k0))
+        b_A00 += tl.dot(b_k0, tl.trans(b_k0))
 
         if i_tc1 < T:
             p_k1 = k + (i_tc1 + o_i)[:, None] * (Hg * K) + o_k[None, :]
             b_k1 = tl.load(p_k1, mask=m_tc1[:, None] & m_k[None, :], other=0.0)
-            b_kb1 = b_k1
-            if ROUND_BETA_SCALED_KEYS:
-                b_kb1 = (b_k1.to(tl.float32) * b_b1[:, None]).to(b_k1.dtype)
             # diagonal block 1
-            b_A11 += tl.dot(b_kb1, tl.trans(b_k1))
+            b_A11 += tl.dot(b_k1, tl.trans(b_k1))
             # off-diagonal (1,0)
-            b_A10 += tl.dot(b_kb1, tl.trans(b_k0))
+            b_A10 += tl.dot(b_k1, tl.trans(b_k0))
 
             if i_tc2 < T:
                 p_k2 = k + (i_tc2 + o_i)[:, None] * (Hg * K) + o_k[None, :]
                 b_k2 = tl.load(p_k2, mask=m_tc2[:, None] & m_k[None, :], other=0.0)
-                b_kb2 = b_k2
-                if ROUND_BETA_SCALED_KEYS:
-                    b_kb2 = (b_k2.to(tl.float32) * b_b2[:, None]).to(b_k2.dtype)
                 # diagonal block 2
-                b_A22 += tl.dot(b_kb2, tl.trans(b_k2))
+                b_A22 += tl.dot(b_k2, tl.trans(b_k2))
                 # off-diagonal (2,0), (2,1)
-                b_A20 += tl.dot(b_kb2, tl.trans(b_k0))
-                b_A21 += tl.dot(b_kb2, tl.trans(b_k1))
+                b_A20 += tl.dot(b_k2, tl.trans(b_k0))
+                b_A21 += tl.dot(b_k2, tl.trans(b_k1))
 
                 if i_tc3 < T:
                     p_k3 = k + (i_tc3 + o_i)[:, None] * (Hg * K) + o_k[None, :]
                     b_k3 = tl.load(p_k3, mask=m_tc3[:, None] & m_k[None, :], other=0.0)
-                    b_kb3 = b_k3
-                    if ROUND_BETA_SCALED_KEYS:
-                        b_kb3 = (b_k3.to(tl.float32) * b_b3[:, None]).to(b_k3.dtype)
                     # diagonal block 3
-                    b_A33 += tl.dot(b_kb3, tl.trans(b_k3))
+                    b_A33 += tl.dot(b_k3, tl.trans(b_k3))
                     # off-diagonal (3,0), (3,1), (3,2)
-                    b_A30 += tl.dot(b_kb3, tl.trans(b_k0))
-                    b_A31 += tl.dot(b_kb3, tl.trans(b_k1))
-                    b_A32 += tl.dot(b_kb3, tl.trans(b_k2))
+                    b_A30 += tl.dot(b_k3, tl.trans(b_k0))
+                    b_A31 += tl.dot(b_k3, tl.trans(b_k1))
+                    b_A32 += tl.dot(b_k3, tl.trans(b_k2))
 
     ############################################################################
     # Step 2: apply gate and beta scaling
@@ -214,13 +200,6 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
         b_A30 *= safe_exp(b_g3[:, None] - b_g0[None, :])
         b_A31 *= safe_exp(b_g3[:, None] - b_g1[None, :])
         b_A32 *= safe_exp(b_g3[:, None] - b_g2[None, :])
-
-    if ROUND_BETA_SCALED_KEYS:
-        # The row scale has already been applied and rounded with the key.
-        b_b0 = tl.full((BC,), 1.0, tl.float32)
-        b_b1 = tl.full((BC,), 1.0, tl.float32)
-        b_b2 = tl.full((BC,), 1.0, tl.float32)
-        b_b3 = tl.full((BC,), 1.0, tl.float32)
 
     # apply beta to row dimension and mask
     m_d = o_i[:, None] > o_i[None, :]
@@ -292,39 +271,39 @@ def chunk_gated_delta_rule_fwd_kkt_solve_kernel(
     ############################################################################
 
     b_Ai10 = -tl.dot(
-        tl.dot(b_Ai11, b_A10, input_precision=MERGE_DOT_PRECISION),
+        tl.dot(b_Ai11, b_A10, input_precision=_MERGE_DOT_PRECISION),
         b_Ai00,
-        input_precision=MERGE_DOT_PRECISION,
+        input_precision=_MERGE_DOT_PRECISION,
     )
     b_Ai21 = -tl.dot(
-        tl.dot(b_Ai22, b_A21, input_precision=MERGE_DOT_PRECISION),
+        tl.dot(b_Ai22, b_A21, input_precision=_MERGE_DOT_PRECISION),
         b_Ai11,
-        input_precision=MERGE_DOT_PRECISION,
+        input_precision=_MERGE_DOT_PRECISION,
     )
     b_Ai32 = -tl.dot(
-        tl.dot(b_Ai33, b_A32, input_precision=MERGE_DOT_PRECISION),
+        tl.dot(b_Ai33, b_A32, input_precision=_MERGE_DOT_PRECISION),
         b_Ai22,
-        input_precision=MERGE_DOT_PRECISION,
+        input_precision=_MERGE_DOT_PRECISION,
     )
 
     b_Ai20 = -tl.dot(
         b_Ai22,
-        tl.dot(b_A20, b_Ai00, input_precision=MERGE_DOT_PRECISION)
-        + tl.dot(b_A21, b_Ai10, input_precision=MERGE_DOT_PRECISION),
-        input_precision=MERGE_DOT_PRECISION,
+        tl.dot(b_A20, b_Ai00, input_precision=_MERGE_DOT_PRECISION)
+        + tl.dot(b_A21, b_Ai10, input_precision=_MERGE_DOT_PRECISION),
+        input_precision=_MERGE_DOT_PRECISION,
     )
     b_Ai31 = -tl.dot(
         b_Ai33,
-        tl.dot(b_A31, b_Ai11, input_precision=MERGE_DOT_PRECISION)
-        + tl.dot(b_A32, b_Ai21, input_precision=MERGE_DOT_PRECISION),
-        input_precision=MERGE_DOT_PRECISION,
+        tl.dot(b_A31, b_Ai11, input_precision=_MERGE_DOT_PRECISION)
+        + tl.dot(b_A32, b_Ai21, input_precision=_MERGE_DOT_PRECISION),
+        input_precision=_MERGE_DOT_PRECISION,
     )
     b_Ai30 = -tl.dot(
         b_Ai33,
-        tl.dot(b_A30, b_Ai00, input_precision=MERGE_DOT_PRECISION)
-        + tl.dot(b_A31, b_Ai10, input_precision=MERGE_DOT_PRECISION)
-        + tl.dot(b_A32, b_Ai20, input_precision=MERGE_DOT_PRECISION),
-        input_precision=MERGE_DOT_PRECISION,
+        tl.dot(b_A30, b_Ai00, input_precision=_MERGE_DOT_PRECISION)
+        + tl.dot(b_A31, b_Ai10, input_precision=_MERGE_DOT_PRECISION)
+        + tl.dot(b_A32, b_Ai20, input_precision=_MERGE_DOT_PRECISION),
+        input_precision=_MERGE_DOT_PRECISION,
     )
 
     ############################################################################
@@ -402,7 +381,6 @@ def chunk_gated_delta_rule_fwd_intra(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
-    round_beta_scaled_keys: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     r"""
     GDN intra-chunk forward: fused kkt + solve_tril + recompute_w_u.
@@ -452,10 +430,6 @@ def chunk_gated_delta_rule_fwd_intra(
         (B * H, NT) if head_major else (NT, B * H)
     ](
         HEAD_MAJOR=head_major,
-        ROUND_BETA_SCALED_KEYS=round_beta_scaled_keys,
-        MERGE_DOT_PRECISION="ieee"
-        if round_beta_scaled_keys
-        else _MERGE_DOT_PRECISION.value,
         k=k,
         g=g,
         beta=beta,

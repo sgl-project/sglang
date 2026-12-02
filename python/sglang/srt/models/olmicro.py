@@ -99,6 +99,7 @@ class OlmicroGDN(nn.Module):
             conv_weights=self.conv_weight,
             A_log=self.A_log,
             dt_bias=self.dt_bias,
+            beta_scale=2.0 if config.linear_allow_neg_eigval else 1.0,
         )
 
     def forward(self, x, batch):

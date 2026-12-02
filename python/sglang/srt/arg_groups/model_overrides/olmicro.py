@@ -13,6 +13,16 @@ def _olmicro_overrides(server_args: Any, hf_config: Any) -> dict:
             "Olmicro does not support speculative decoding, multi-item scoring, "
             "or ReplaySSM"
         )
+    # Only the Triton GDN gating kernels apply beta_scale (negative-eigenvalue beta).
+    backends = (
+        cfg.linear_attn_backend,
+        cfg.linear_attn_decode_backend,
+        cfg.linear_attn_prefill_backend,
+    )
+    if any(backend not in (None, "triton") for backend in backends):
+        raise ValueError("Olmicro requires the Triton linear-attention backend")
+    if cfg.mamba_ssm_dtype not in (None, "float32"):
+        raise ValueError("Olmicro requires a float32 GDN recurrent state")
     return {
         **({"dtype": "bfloat16"} if cfg.dtype == "auto" else {}),
         "disable_radix_cache": True,
