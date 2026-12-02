@@ -2118,6 +2118,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 topk_weights=topk_weights, topk_ids=topk_ids
             )
             moe_runner_config = self.moe_runner_config
+            # MXFP4 rows from quantize_mxfp4_rows (XPU prefill-CP MoE): x then
+            # only carries the shape and dtype.
+            prequant = (
+                {"a_mxfp4": dispatch_output.hidden_states_pre_quant}
+                if dispatch_output.hidden_states_pre_quant is not None
+                else {}
+            )
             output = sgl_fused_experts(
                 x,
                 layer.w13_weight,
@@ -2136,6 +2143,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 gemm1_alpha=moe_runner_config.gemm1_alpha,
                 gemm1_limit=moe_runner_config.gemm1_clamp_limit,
                 swiglu_limit=moe_runner_config.swiglu_limit,
+                **prequant,
             )
             return StandardCombineInput(hidden_states=output)
 

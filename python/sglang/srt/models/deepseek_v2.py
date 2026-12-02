@@ -164,6 +164,10 @@ from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     routed_hidden_size,
 )
 from sglang.srt.layers.quantization.unquant import prefer_bf16_splitk_over_fused_a
+from sglang.srt.layers.quantization.xpu_mxfp8_fused import (
+    swiglu_clamp_mxfp8,
+    takes_xpu_mxfp8_input,
+)
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
 from sglang.srt.layers.utils import PPMissingLayer
@@ -589,6 +593,9 @@ class DeepseekV2MLP(nn.Module):
                     bias=0,
                     interleaved=False,
                 )
+            elif _is_xpu and takes_xpu_mxfp8_input(self.down_proj):
+                # down_proj takes the MXFP8 straight from the activation kernel.
+                x = swiglu_clamp_mxfp8(gate_up, float(self.swiglu_limit))
             else:
                 M, N = gate_up.shape
                 x = gate_up.new_empty((M, N // 2))

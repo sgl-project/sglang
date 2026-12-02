@@ -49,7 +49,7 @@ from .types import (
     PrefillInputs,
     gather_row_buffers,
     get_tail_row_indices,
-    request_row_segments,
+    segment_row_runs,
     shard_row_buffers,
 )
 
@@ -230,14 +230,9 @@ class DenseBlocksBackend:
         self.use_deep_gemm_consume = use_deep_gemm_consume
         self.use_sm90_deep_gemm_consume = use_sm90_deep_gemm_consume
         self.selector = selector
-        self.xpu_sparse_logits = (
-            is_xpu() and envs.SGLANG_OPT_DSV41_XPU_SPARSE_CANDIDATE_LOGITS.get()
-        )
-        if self.xpu_sparse_logits and candidate_block_size not in (8, 16):
-            raise ValueError(
-                "SGLANG_OPT_DSV41_XPU_SPARSE_CANDIDATE_LOGITS needs a candidate block "
-                f"size of 8 or 16, got {candidate_block_size}"
-            )
+        # deepklox's paged sparse MQA logits over the published candidate blocks;
+        # the index-K pool is paged at 128 slots for it (deepseek_v4_memory_pool).
+        self.xpu_sparse_logits = is_xpu() and candidate_block_size in (8, 16)
 
     def publish_prefill(self, inputs: PrefillInputs):
         if is_xpu():
@@ -604,15 +599,21 @@ class DenseBlocksBackend:
         # publish's blocks) are all-gathered; buffer rows are relative to the
         # share's first row.
         shard = inputs.row_shard
-        local_rows = slice(0, rows) if shard is None else shard.local_rows(rows)
+        segments = (
+            [(slice(0, rows), 0)] if shard is None else shard.local_segments(rows)
+        )
         outputs = [inputs.out_page_indices, inputs.out_raw_indices]
         if published is None:
             outputs.append(blocks)
         buffers = shard_row_buffers(shard, rows, outputs)
         page_out, raw_out = buffers[0], buffers[1]
         block_out = buffers[2] if published is None else None
-        for _, start, end in request_row_segments(inputs.rows_per_request, local_rows):
-            local = slice(start - local_rows.start, end - local_rows.start)
+        for local_rows, offset, start, end in segment_row_runs(
+            inputs.rows_per_request, segments
+        ):
+            local = slice(
+                offset + start - local_rows.start, offset + end - local_rows.start
+            )
             result = self._xpu_paged_rows(
                 q[start:end].unsqueeze(1),
                 scales[start:end].unsqueeze(1),

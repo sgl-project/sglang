@@ -39,7 +39,7 @@ from typing import Dict, Optional, Tuple
 import torch
 
 from sglang.kernels.ops.attention.dsv4.dequant_k_cache import DIM_NOPE, DIM_ROPE
-from sglang.srt.utils.device import async_h2d
+from sglang.srt.utils.device import async_h2d, repeat_by_counts
 
 # Bf16 workspace per-token width, matching ``dequantize_k_cache_paged_dsv4``'s
 # output: 448 fp8 nope (dequanted) + 64 bf16 rope = 512.
@@ -451,9 +451,9 @@ class SparsePrefillChunkCache:
         compressed_base = ends - lengths
         swa_base = total_compressed + self.swa_offsets[:-1]
 
-        # output_size is known on the host, so repeat_interleave does not need
+        # output_size is known on the host, so the repeat does not need
         # to synchronize the device to determine its output allocation.
-        request_ids = torch.repeat_interleave(
+        request_ids = repeat_by_counts(
             torch.arange(self.num_reqs, device=device),
             lengths,
             output_size=total_compressed,

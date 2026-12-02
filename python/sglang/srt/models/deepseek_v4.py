@@ -133,6 +133,10 @@ from sglang.srt.layers.quantization.mxfp8_input import (
     deepgemm_pair_takes_flashinfer,
     zero_deepgemm_mxfp8_scale_rows,
 )
+from sglang.srt.layers.quantization.xpu_mxfp8_fused import (
+    rmsnorm_mxfp8 as xpu_rmsnorm_mxfp8,
+)
+from sglang.srt.layers.quantization.xpu_mxfp8_fused import takes_xpu_mxfp8_input
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -655,12 +659,14 @@ def _apply_wo_a_xpu_mxfp8(
         num_tokens, num_groups, o_lora_rank, device=o.device, dtype=torch.bfloat16
     )
     for group_index in range(num_groups):
-        output[:, group_index, :] = torch._scaled_mm(
+        # Written in place into the strided group slice; no extra copy kernel.
+        torch._scaled_mm(
             codes[group_index],
             grouped_weight[group_index].t(),
             scales[group_index],
             scale_t[group_index],
             out_dtype=torch.bfloat16,
+            out=output[:, group_index, :],
         )
     return output
 
@@ -1465,6 +1471,16 @@ class MqaAttentionBase(nn.Module):
         # The indexer needs the BF16 normalized row; wq_b needs the quantized one.
         if _is_hip:
             return _hip.q_norm_for_wq_b(self, q)
+        if (
+            _is_xpu
+            and q.ndim == 2
+            and q.dtype == self.q_norm.weight.dtype == torch.bfloat16
+            and q.stride(1) == 1
+            and takes_xpu_mxfp8_input(self.wq_b)
+        ):
+            return xpu_rmsnorm_mxfp8(
+                q, self.q_norm.weight, self.q_norm.variance_epsilon
+            )
         # A LoRA wrapper needs the BF16 input and quantizes inside its base layer.
         method = getattr(self.wq_b, "quant_method", None)
         if (
@@ -5203,6 +5219,12 @@ class DeepseekV4ForCausalLM(
             install_aiter_intree_tune()
             if envs.SGLANG_DSV4_DENSE_MXSCALE.get():
                 set_dense_mxscale(True)
+        if _is_xpu:
+            from sglang.srt.models.deepseek_common import dsv41_xpu
+
+            dsv41_xpu.configure(
+                hf_config=config, enable_prefill_cp=is_dsa_enable_prefill_cp()
+            )
         self.config = config
         self.tp_size = get_parallel().tp_size
         self.quant_config = quant_config

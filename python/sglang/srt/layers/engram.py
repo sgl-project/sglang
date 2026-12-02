@@ -84,6 +84,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
 )
+from sglang.srt.models.deepseek_common import dsv41_xpu
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
@@ -92,6 +93,7 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
+from sglang.srt.utils.device import repeat_by_counts
 
 logger = logging.getLogger(__name__)
 
@@ -445,7 +447,7 @@ class EngramHasher(nn.Module):
             lens = forward_batch.extend_seq_lens.to(torch.int64)
             starts = forward_batch.extend_start_loc.to(torch.int64)
             lens_cpu = forward_batch.extend_seq_lens_cpu
-            row = torch.repeat_interleave(
+            row = repeat_by_counts(
                 torch.arange(bs, device=device),
                 lens,
                 # The host total skips the device sum's sync.
@@ -1659,6 +1661,8 @@ class EngramEmbedding(nn.Module):
             )
             attn_cp_all_gather_into_tensor(all_indices, indices.contiguous())
             start = parallel.attn_cp_rank * local_rows
+            if self._cp_column_a2a(all_indices):
+                return self._cp_column_lookup(all_indices, local_rows)
             return self._lookup(all_indices)[start : start + local_rows]
         if self.tp_size > 1 and get_parallel().attn_dp_size > 1:
             return self._dp_sharded_lookup(indices, forward_batch)
@@ -1717,6 +1721,39 @@ class EngramEmbedding(nn.Module):
             and self.npu_host_table is None
             and self.peer is None
             and indices.dim() == 2
+        )
+
+    def _cp_column_a2a(self, all_indices: torch.Tensor) -> bool:
+        """XPU prefill CP over the whole TP group with column-sharded tables: each
+        rank needs only its own tokens' rows, so an all-to-all replaces the column
+        all-gather of every token."""
+        parallel = get_parallel()
+        return (
+            dsv41_xpu.cp_enabled()
+            and self._gathers_columns(all_indices)
+            and parallel.attn_cp_size == self.tp_size
+            and parallel.attn_cp_rank == parallel.tp_rank
+        )
+
+    def _cp_column_lookup(
+        self, all_indices: torch.Tensor, local_rows: int
+    ) -> torch.Tensor:
+        """[cp * L, n_cols] ids (rank-major, as gathered) -> this rank's [L, n_cols,
+        dim]: look up this rank's columns for every token, send rank d the rows of
+        rank d's tokens, and concatenate the received column blocks in rank order,
+        which is the column order of the all-gather it replaces."""
+        start, end = self.column_shard
+        local = self._owned_rows(all_indices[:, start:end]).contiguous()
+        world = self.tp_size
+        received = torch.empty_like(local)
+        torch.distributed.all_to_all_single(
+            received, local, group=get_parallel().tp_group.device_group
+        )
+        cols = end - start
+        return (
+            received.view(world, local_rows, cols, -1)
+            .transpose(0, 1)
+            .reshape(local_rows, world * cols, -1)
         )
 
     def _column_lookup(self, indices: torch.Tensor) -> torch.Tensor:

@@ -35,7 +35,7 @@ from .types import (
     DecodeInputs,
     PrefillInputs,
     gather_row_buffers,
-    request_row_segments,
+    segment_row_runs,
     shard_row_buffers,
 )
 
@@ -192,11 +192,17 @@ class FullTopKIndexer:
         # With a row shard this rank scores its share and the selections are
         # all-gathered; buffer rows are relative to the share's first row.
         shard = inputs.row_shard
-        rows = slice(0, num_rows) if shard is None else shard.local_rows(num_rows)
+        segments = (
+            [(slice(0, num_rows), 0)]
+            if shard is None
+            else shard.local_segments(num_rows)
+        )
         outputs = [inputs.out_page_indices, inputs.out_raw_indices]
         page_out, raw_out = shard_row_buffers(shard, num_rows, outputs)
-        for _, start, end in request_row_segments(inputs.rows_per_request, rows):
-            local = slice(start - rows.start, end - rows.start)
+        for rows, offset, start, end in segment_row_runs(
+            inputs.rows_per_request, segments
+        ):
+            local = slice(offset + start - rows.start, offset + end - rows.start)
             self._xpu_logits_and_topk(
                 q_fp4[start:end].unsqueeze(1),
                 q_scales[start:end].unsqueeze(1),

@@ -39,9 +39,10 @@ from sglang.srt.models.deepseek_common.amd.routed_mxfp8_gather import (
     routed_mxfp8_gather_applies,
 )
 from sglang.srt.runtime_context import get_forward, get_parallel
-from sglang.srt.utils import get_bool_env_var, is_hip
+from sglang.srt.utils import get_bool_env_var, is_hip, is_xpu
 
 _is_hip = is_hip()
+_is_xpu = is_xpu()
 SHARED_EXPERT_LOCAL = get_bool_env_var("SGLANG_DP_SHARED_EXPERT_LOCAL")
 
 
@@ -104,6 +105,31 @@ def _attn_tp_all_gather_chunks(
             for i, rows in enumerate(chunk_rows)
         ]
     )
+
+
+def cp_reduce_to_local_shard(hidden_states: torch.Tensor) -> torch.Tensor:
+    """Sum the rank-major MoE output over TP and keep this CP rank's shard."""
+    parallel = get_parallel()
+    cp_size, cp_rank = parallel.attn_cp_size, parallel.attn_cp_rank
+    # XPU: when CP spans the whole TP group the shard is exactly this rank's
+    # reduce-scatter chunk, which moves half the bytes of all-reduce + slice.
+    if _is_xpu and cp_size == parallel.tp_size and parallel.tp_rank == cp_rank:
+        local = hidden_states.new_empty(
+            (hidden_states.shape[0] // cp_size, *hidden_states.shape[1:])
+        )
+        hidden_states = hidden_states.contiguous()
+        from sgl_kernel import ccl
+
+        # DeepSymm reduce-scatter (dsv41_xpu): oneCCL's large one waits on the host
+        # for the whole MoE, draining the queue once per layer; DeepSymm does not.
+        group = parallel.tp_group.device_group
+        if ccl.uses_deepsymm_reduce_scatter(local, hidden_states, group):
+            ccl.reduce_scatter(local, hidden_states, group)
+        else:
+            parallel.tp_group.reduce_scatter_tensor(local, hidden_states)
+        return local
+    hidden_states = parallel.tp_group.all_reduce(hidden_states)
+    return hidden_states.tensor_split(cp_size)[cp_rank].contiguous()
 
 
 class MoeRowTransport(ComputeTransport):
@@ -253,7 +279,9 @@ class MoeRowTransport(ComputeTransport):
                 parallel = get_parallel()
                 cp_size = parallel.attn_cp_size
                 rows = hidden_states.shape[0]
-                if (
+                if _is_xpu:
+                    hidden_states = cp_reduce_to_local_shard(hidden_states)
+                elif (
                     hidden_states.is_cuda
                     and not _is_hip
                     and parallel.tp_size == cp_size

@@ -1077,59 +1077,6 @@ def resolve_mxfp8_dense_gemm_backend() -> Mxfp8DenseGemmBackend:
     return Mxfp8DenseGemmBackend.UNSUPPORTED
 
 
-XPU_MXFP8_GROUP_SIZE = 32
-
-
-def _xpu_mxfp8_quantize_torch(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Pure-torch twin of the sgl-kernel quantizer: scale ``2**ceil(log2(amax / 448))``."""
-    m, k = x.shape
-    fp8_info = torch.finfo(torch.float8_e4m3fn)
-    xf = x.to(torch.float32).view(m, k // XPU_MXFP8_GROUP_SIZE, XPU_MXFP8_GROUP_SIZE)
-    amax = xf.abs().amax(dim=-1).clamp_min(1e-10)
-    exp = torch.ceil(torch.log2(amax / fp8_info.max)).clamp(-127, 127)
-    q = (
-        torch.clamp(xf / torch.exp2(exp).unsqueeze(-1), fp8_info.min, fp8_info.max)
-        .to(torch.float8_e4m3fn)
-        .view(m, k)
-    )
-    scale = (exp.to(torch.int32) + 127).to(torch.uint8).view(torch.float8_e8m0fnu)
-    return q, scale
-
-
-def xpu_mxfp8_quantize(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """MXFP8-quantize a [M, K] tensor to e4m3 and row-major [M, K // 32] e8m0
-    scales, the layout ``torch._scaled_mm``'s BlockWise1x32 probe expects on XPU."""
-    m, k = x.shape
-    if k % XPU_MXFP8_GROUP_SIZE != 0:
-        raise ValueError(f"K={k} must be divisible by {XPU_MXFP8_GROUP_SIZE} for MXFP8.")
-    # The v2 kernel is instantiated for bf16 and fp16 only.
-    if x.dtype not in (torch.bfloat16, torch.float16):
-        x = x.to(torch.bfloat16)
-    x = x.contiguous()
-    try:
-        from sgl_kernel import sgl_per_token_group_quant_8bit
-    except ImportError:
-        return _xpu_mxfp8_quantize_torch(x)
-
-    fp8_info = torch.finfo(torch.float8_e4m3fn)
-    q = torch.empty(m, k, dtype=torch.float8_e4m3fn, device=x.device)
-    scale = torch.empty(
-        m, k // XPU_MXFP8_GROUP_SIZE, dtype=torch.float8_e8m0fnu, device=x.device
-    )
-    sgl_per_token_group_quant_8bit(
-        input=x,
-        output_q=q,
-        output_s=scale,
-        group_size=XPU_MXFP8_GROUP_SIZE,
-        eps=1e-10,
-        fp8_min=fp8_info.min,
-        fp8_max=fp8_info.max,
-        scale_ue8m0=True,
-        enable_v2=True,
-    )
-    return q, scale
-
-
 def _unsupported_mxfp8_linear(*args, **kwargs) -> torch.Tensor:
     raise RuntimeError(
         "No MXFP8 dense GEMM kernel is available on this device. MXFP8 dense linear "
@@ -1288,6 +1235,88 @@ def dispatch_w8a8_mxfp8_linear() -> Callable:
     return dot_scaled_mxfp8_blockscaled_linear
 
 
+XPU_MXFP8_GROUP_SIZE = 32
+
+
+def _xpu_mxfp8_quantize_torch(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Pure-torch twin of the sgl-kernel quantizer: scale ``2**ceil(log2(amax / 448))``."""
+    m, k = x.shape
+    fp8_info = torch.finfo(torch.float8_e4m3fn)
+    xf = x.to(torch.float32).view(m, k // XPU_MXFP8_GROUP_SIZE, XPU_MXFP8_GROUP_SIZE)
+    amax = xf.abs().amax(dim=-1).clamp_min(1e-10)
+    exp = torch.ceil(torch.log2(amax / fp8_info.max)).clamp(-127, 127)
+    q = (
+        torch.clamp(xf / torch.exp2(exp).unsqueeze(-1), fp8_info.min, fp8_info.max)
+        .to(torch.float8_e4m3fn)
+        .view(m, k)
+    )
+    scale = (exp.to(torch.int32) + 127).to(torch.uint8).view(torch.float8_e8m0fnu)
+    return q, scale
+
+
+# Where the Triton MXFP8 act quant beats SYCL v2 on CRI (M=8192 K=5120: 189 vs
+# 331 us); at K=1280 or decode-sized M the SYCL kernel is faster.
+XPU_MXFP8_TRITON_MIN_M = 2048
+XPU_MXFP8_TRITON_MIN_K = 4096
+
+
+def _dsv41_xpu_enabled() -> bool:
+    # The Triton quant is validated on DeepSeek-V4.1 only; other models keep SYCL.
+    from sglang.srt.models.deepseek_common import dsv41_xpu
+
+    return dsv41_xpu.enabled()
+
+
+# deepklox moe_gemm beats oneDNN _scaled_mm for the DSv4.1 dense linears at 8192
+# rows (1.4x-3x) and 2048 rows (1.3x summed), is even at 1024 and loses at decode
+# sizes (wo_b at 120 rows: 103 vs 79 us).
+XPU_MXFP8_DEEPKLOX_MIN_M = 2048
+
+
+def xpu_mxfp8_quantize(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """MXFP8-quantize a [M, K] tensor to e4m3 and row-major [M, K // 32] e8m0
+    scales, the layout ``torch._scaled_mm``'s BlockWise1x32 probe expects on XPU."""
+    m, k = x.shape
+    if k % XPU_MXFP8_GROUP_SIZE != 0:
+        raise ValueError(
+            f"K={k} must be divisible by {XPU_MXFP8_GROUP_SIZE} for MXFP8."
+        )
+    # The v2 kernel is instantiated for bf16 and fp16 only.
+    if x.dtype not in (torch.bfloat16, torch.float16):
+        x = x.to(torch.bfloat16)
+    x = x.contiguous()
+    if (
+        _dsv41_xpu_enabled()
+        and m >= XPU_MXFP8_TRITON_MIN_M
+        and k >= XPU_MXFP8_TRITON_MIN_K
+    ):
+        from sgl_kernel.mxfp8_act_quant import mxfp8_quantize
+
+        return mxfp8_quantize(x)
+    try:
+        from sgl_kernel import sgl_per_token_group_quant_8bit
+    except ImportError:
+        return _xpu_mxfp8_quantize_torch(x)
+
+    fp8_info = torch.finfo(torch.float8_e4m3fn)
+    q = torch.empty(m, k, dtype=torch.float8_e4m3fn, device=x.device)
+    scale = torch.empty(
+        m, k // XPU_MXFP8_GROUP_SIZE, dtype=torch.float8_e8m0fnu, device=x.device
+    )
+    sgl_per_token_group_quant_8bit(
+        input=x,
+        output_q=q,
+        output_s=scale,
+        group_size=XPU_MXFP8_GROUP_SIZE,
+        eps=1e-10,
+        fp8_min=fp8_info.min,
+        fp8_max=fp8_info.max,
+        scale_ue8m0=True,
+        enable_v2=True,
+    )
+    return q, scale
+
+
 def xpu_mxfp8_scaled_mm_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -1345,6 +1374,89 @@ def xpu_mxfp8_scaled_mm_linear(
         output_dtype=output_dtype,
     )
     return output.view(*input.shape[:-1], weight.shape[0])
+
+
+def xpu_mxfp8_scaled_mm_linear_kmajor(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    output_dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    """MXFP8 dense linear on Intel XPU: weight is [N, K] e4m3, weight_scale is a
+    contiguous [K // 32, N] e8m0, since ``torch._scaled_mm`` on XPU copies a
+    non-contiguous scale_b on every call; the activation is quantized per call
+    unless it arrives as an already quantized (e4m3 [M, K], e8m0 [M, K // 32]) tuple."""
+    if isinstance(input, tuple):
+        q_input, x_scale = input
+        output = torch._scaled_mm(
+            q_input,
+            weight.t(),
+            x_scale,
+            weight_scale,
+            bias=bias,
+            out_dtype=output_dtype or torch.bfloat16,
+        )
+        return output
+    q_input, x_scale = xpu_mxfp8_quantize(input.reshape(-1, input.shape[-1]))
+    # v1 op: the v2 F.scaled_mm validator demands the CUDA swizzled scale layout,
+    # which the XPU kernel rejects.
+    output = torch._scaled_mm(
+        q_input,
+        weight.t(),
+        x_scale,
+        weight_scale,
+        bias=bias,
+        out_dtype=output_dtype or input.dtype,
+    )
+    return output.view(*input.shape[:-1], weight.shape[0])
+
+
+def xpu_mxfp8_deepklox_linear(
+    input: torch.Tensor,
+    weight_packed: torch.Tensor,
+    weight_scale: torch.Tensor,
+) -> torch.Tensor:
+    """``xpu_mxfp8_scaled_mm_linear`` on deepklox ``moe_gemm`` with one expert:
+    ``weight_packed`` is the weight [N, K] prepacked by ``prepack_moe_weights_xe3``
+    (as [1, N, K]); ``weight_scale`` the contiguous [K // 32, N] e8m0 scale, which
+    for N a multiple of 64 is already moe_gemm's single-expert B surface. bf16 out."""
+    from deepklox import moe_gemm
+    from sgl_kernel.mxfp8_act_quant import DEEPKLOX_SCALE_ALIGN, mxfp8_quantize
+
+    n = weight_packed.shape[1]
+    if isinstance(input, tuple):
+        q_input, x_scale = input
+        m, k = q_input.shape
+        # Row-major [M, K // 32] scales from a fused producer: transpose into the
+        # K-major surface, rows padded to the alignment with zeros.
+        padded = -(-m // DEEPKLOX_SCALE_ALIGN) * DEEPKLOX_SCALE_ALIGN
+        surface = x_scale.new_zeros(
+            (k // XPU_MXFP8_GROUP_SIZE, padded), dtype=torch.uint8
+        )
+        surface[:, :m] = x_scale.view(torch.uint8).t()
+        a_scale = surface.view(torch.float8_e8m0fnu).reshape(1, -1)
+        lead = q_input.shape[:-1]
+    else:
+        lead = input.shape[:-1]
+        x = input.reshape(-1, input.shape[-1])
+        if x.dtype != torch.bfloat16:
+            x = x.to(torch.bfloat16)
+        q_input, a_scale = mxfp8_quantize(x.contiguous(), deepklox_scales=True)
+        m = q_input.shape[0]
+    out = q_input.new_empty((m, n), dtype=torch.bfloat16)
+    if m:
+        counts = torch.full((1,), m, dtype=torch.int32, device=q_input.device)
+        moe_gemm(
+            q_input,
+            weight_packed,
+            a_scale,
+            weight_scale.reshape(-1),
+            m_counts=counts,
+            out=out,
+            uniform_m=m,
+        )
+    return out.view(*lead, n)
 
 
 def deepgemm_w8a8_mxfp8_linear_with_fallback(

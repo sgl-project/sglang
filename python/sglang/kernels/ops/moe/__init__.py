@@ -21,6 +21,14 @@ for _ep_op in ("ep_scatter_sail", "ep_gather"):
     )
 del _ep_op
 
+for _fn in ("finish_route_xpu", "map_local_experts_xpu"):
+    register_op(
+        f"moe.{_fn}",
+        KernelBackend.TRITON,
+        target=f"sglang.kernels.ops.moe.xpu_routing_fused:{_fn}",
+    )
+del _fn
+
 register_op("moe.moe_finalize_gate_add", KernelBackend.TRITON, spec.CUDA_ONLY)
 register_op(
     "moe.pack_shared_routed", KernelBackend.TRITON, spec.CUDA_OR_HIP, module="ergo"

@@ -104,7 +104,12 @@ def hpc_bf16xfp32_gemm_enabled() -> bool:
 
 
 def _linear_bf16_fp32_cublas(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    if x.is_cuda and x.dtype == torch.bfloat16 and y.dtype == torch.bfloat16:
+    if (
+        (x.is_cuda or x.device.type == "xpu")
+        and x.dtype == torch.bfloat16
+        and y.dtype == torch.bfloat16
+    ):
+        # XPU: the fp32-cast fallback below costs ~19x at 32K tokens (11.9 vs 0.62 ms).
         return torch.mm(x, y.t(), out_dtype=torch.float32)
     return torch.mm(x.float(), y.float().t())
 

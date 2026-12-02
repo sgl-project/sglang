@@ -74,6 +74,7 @@ def _inv_rope_mxfp8_quant_kernel(
     BLOCK: tl.constexpr,
     E4M3_MAX: tl.constexpr,
     SCALE_MIN: tl.constexpr,
+    HW_CONVERT: tl.constexpr = False,
 ):
     # One (token, group, HEADS_PER_PROGRAM consecutive heads) per program, as a
     # [HEADS_PER_PROGRAM * HEAD_DIM // BLOCK, BLOCK] tile: every MXFP8 block is a
@@ -119,9 +120,15 @@ def _inv_rope_mxfp8_quant_kernel(
     s_bits = tl.maximum(amax / E4M3_MAX, SCALE_MIN).to(tl.int32, bitcast=True)
     exp = ((s_bits >> 23) & 0xFF) - 127 + ((s_bits & 0x7FFFFF) != 0).to(tl.int32)
     inv_scale = ((127 - exp) << 23).to(tl.float32, bitcast=True)
-    mag = tl.minimum(tl.abs(x) * inv_scale[:, None], E4M3_MAX)
-    # The sign of x, -0.0 included, as the fp32 -> e4m3 conversion keeps it.
-    codes = _e4m3_codes(mag, x.to(tl.int32, bitcast=True) < 0)
+    if HW_CONVERT:
+        # The hardware conversion (fp32 -> fp16 -> e4m3, as mxfp8_act_quant does);
+        # rounds twice, so a tie may land one code away from _e4m3_codes.
+        v = tl.minimum(tl.maximum(x * inv_scale[:, None], -E4M3_MAX), E4M3_MAX)
+        codes = v.to(tl.float16).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    else:
+        mag = tl.minimum(tl.abs(x) * inv_scale[:, None], E4M3_MAX)
+        # The sign of x, -0.0 included, as the fp32 -> e4m3 conversion keeps it.
+        codes = _e4m3_codes(mag, x.to(tl.int32, bitcast=True) < 0)
 
     K: tl.constexpr = HEADS_PER_GROUP * HEAD_DIM
     row = group * num_tokens + token
@@ -141,6 +148,7 @@ def inv_rope_mxfp8_quantize_grouped(
     rope_dim: int,
     heads_per_program: int = 4,
     num_warps: int = 4,
+    hw_convert: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Inverse-RoPE and MXFP8-quantize the attention output for the wo_a GEMM.
 
@@ -152,7 +160,8 @@ def inv_rope_mxfp8_quantize_grouped(
     Returns e4m3 codes ``[G, T, K]`` and e8m0 scales ``[G, T, K // 32]``, both
     contiguous, so ``codes[g]`` / ``scales[g]`` are the operands
     ``torch._scaled_mm`` takes for group ``g``. ``o`` is not modified.
-    ``heads_per_program`` and ``num_warps`` only change the launch, not the bytes.
+    ``heads_per_program`` and ``num_warps`` only change the launch, not the bytes;
+    ``hw_convert`` uses the hardware e4m3 conversion instead of the bit-exact one.
     """
     assert o.dim() == 3 and o.stride(2) == 1, (o.shape, o.stride())
     assert o.dtype == torch.bfloat16, o.dtype
@@ -197,6 +206,7 @@ def inv_rope_mxfp8_quantize_grouped(
         BLOCK=_MXFP8_BLOCK,
         E4M3_MAX=_E4M3_MAX,
         SCALE_MIN=_SCALE_MIN,
+        HW_CONVERT=hw_convert,
         # Defaults are a guess (2048 values per program), not tuned on CRI yet;
         # benchmark/kernels/deepseek/benchmark_wo_a_xpu.py sweeps both.
         num_warps=num_warps,

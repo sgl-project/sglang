@@ -183,6 +183,17 @@ for _mod, _fn in (
 del _mod, _fn
 
 
+# XPU DeepSeek-V4.1 low-ratio compressor; no XPU capability requirement exists yet.
+for _fn in ("low_ratio_c2_pool_norm", "compress_finish"):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.attention.dsv4.low_ratio_compress_xpu:{_fn}",
+        )
+    )
+del _fn
+
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
 for _mod, _fn, _backend, _caps in [
     ("attn_res", "attn_res_fused_tma", KernelBackend.JIT, spec.CUDA_ONLY),
