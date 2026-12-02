@@ -98,7 +98,7 @@ class NpuVmmShardStore(ShardStore):
         import acl
         import torch_npu
 
-        numel = self._prepare_shards(group, group_rank)
+        self.group, self.group_rank = group, group_rank
         rt = acl.rt
         device = self.slots.device
         es = self.slots.element_size()
@@ -142,6 +142,18 @@ class NpuVmmShardStore(ShardStore):
             gran = _value(
                 rt.mem_get_allocation_granularity(prop, 0), "allocation granularity"
             )
+            unbound = [
+                layer
+                for layer, layout in zip(self.unit_layers, self.layouts)
+                if layout is None
+            ]
+            if unbound:
+                raise RuntimeError(f"DWDP: layers {unbound} were never bound")
+            self._unit_offset = []
+            numel = 0
+            for layout in self.layouts:
+                self._unit_offset.append(numel)
+                numel += layout.shard_numel
             nbytes = numel * es
             size = (nbytes + gran - 1) // gran * gran
         with ExitStack() as resources:
